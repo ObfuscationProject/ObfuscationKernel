@@ -25,7 +25,9 @@
 // getpgrp, getsid: under the task table), the caller's own ids (getuid,
 // geteuid, getgid, getegid and their 32-bit forms) and thread pointer
 // (set_thread_area, arch_prctl, arm_set_tls); a cpuN/online write
-// (hotplug, named from its descriptor: SMP_SCALING_WP7B.md).
+// (hotplug, named from its descriptor: SMP_SCALING_WP7B.md); the Linux
+// signal calls and native kill, under the signal gate (and the task table for
+// a kill's lookups) instead of the kernel lock.
 #include "ok/abi/linux_profile_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
@@ -71,7 +73,7 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
                                                Family::cow_fault, Family::affinity, Family::fd,
                                                Family::vfs,      Family::pipe,      Family::unix_socket,
                                                Family::tty,      Family::net,       Family::poll,
-                                               Family::hotplug};
+                                               Family::hotplug,  Family::signal};
 // The I/O families WP7a converts (the OS gate requires them free on two or
 // more CPUs of an SMP stress boot where the probe exercises them).
 [[nodiscard]] constexpr bool wp7a_family(Family family) noexcept
@@ -175,6 +177,9 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case O::getuid: case O::geteuid: case O::getgid: case O::getegid:
     case O::getuid32: case O::geteuid32: case O::getgid32: case O::getegid32:
     case O::set_thread_area: case O::arch_prctl: case O::arm_set_tls:
+    case O::rt_sigaction: case O::rt_sigprocmask: case O::rt_sigreturn: case O::sigreturn: case O::kill:
+    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::rt_sigtimedwait:
+    case O::rt_sigtimedwait_time64: case O::sigaltstack: case O::rt_sigqueueinfo: case O::rt_tgsigqueueinfo:
         return true;
     default:
         return wp7a_family(linux_family(operation));
@@ -261,6 +266,7 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case N::getrandom:
     case N::getppid: case N::getpgid: case N::getpgrp: case N::getsid:
     case N::getuid: case N::getgid: case N::geteuid: case N::getegid:
+    case N::kill: case N::rt_sigaction: case N::rt_sigprocmask:
         return true;
     default:
         return wp7a_family(native_family(number));

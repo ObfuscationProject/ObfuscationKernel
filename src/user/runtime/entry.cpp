@@ -105,6 +105,13 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         if (number == N::geteuid) return process->credential_word(W::euid);
         if (number == N::getgid) return process->credential_word(W::gid);
         if (number == N::getegid) return process->credential_word(W::egid);
+        // The native signal calls (WP7b): native processes keep no signal mask
+        // (the table answers rt_sigprocmask with a no-op success), and
+        // rt_sigaction is native_signal_action below, under the signal gate.
+        if (number == N::rt_sigprocmask) return 0;
+#ifndef OK_PRIVATE_POLL_MASK
+        if (number == N::rt_sigaction) return 0;
+#endif
     }
     if (!free)
     {
@@ -1109,6 +1116,7 @@ InterruptedWait resume_interrupted_wait([[maybe_unused]] Kernel &kernel, [[maybe
 // audit_repairs. Returns the repairs.
 usize audit_signal_probes([[maybe_unused]] Kernel &kernel, [[maybe_unused]] u64 now)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     usize repairs = 0;
 #if defined(OK_STEP_SIGNALS)
     for (auto &candidate : kernel.scheduler().processes())
@@ -1157,6 +1165,9 @@ bool housekeeping(Kernel &kernel, StepLock &lock, smp::CpuId cpu, u64 now)
     if (!due) return true;
     const HousekeepingTurn turn{lock, cpu == 0};
     if (!turn) return true;
+    // Timers, the tty outbox, owed signals, settle, reap and the signal audit
+    // read or write signal state (WP7b).
+    const SignalHold signals;
     // Retained owner/pin cleanup, only while something is retained.
     if (auto retired = retry_quarantined_retirement(); !retired) runtime_failure = retired;
     if (auto retired = shared_files.retry_retirement(); !retired) runtime_failure = retired;
@@ -1259,6 +1270,7 @@ void settle_park([[maybe_unused]] Kernel &kernel, [[maybe_unused]] StepLock &loc
             return;
         }
     lock.take();
+    const SignalHold signals;
     const bool interruptible = private_signal_admit_blocked(kernel, process, thread);
     const bool pending = interruptible && private_wait_signal_ready(kernel, process, thread, 0);
     kernel.scheduler().settle_park(cpu, interruptible ? sched::WaitClass::interruptible : sched::WaitClass::none,
@@ -1762,6 +1774,12 @@ i64 free_call(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thread
         return 0;
     }
     const auto native = [&](hw::Syscall call, bool &done) { return dispatch(kernel, pid, call, done, true); };
+#if defined(OK_STEP_SIGNALS)
+    // The signal calls (WP7b) run under the signal gate the step holds; the
+    // locked route runs private_signal_call first in the same way.
+    if (linux && route.family == smp::KernelFamily::signal)
+        if (i64 result{}; private_signal_call(kernel, process, thread, complete, result)) return result;
+#endif
     if (linux) return linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
     return dispatch(kernel, pid, hw::syscall(thread.native_frame), complete, true);
 }
@@ -1893,6 +1911,7 @@ bool step(Kernel &kernel)
         // reported completes it here. This comes first: a probed wait that
         // no signal interrupts stays parked in resume_interrupted_wait.
         if (picked->probed) audit_probed_poll(kernel, chosen);
+        const SignalHold signals;
         if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value());
             settled != InterruptedWait::proceed)
         {
@@ -1959,7 +1978,10 @@ bool step(Kernel &kernel)
     if (!running->syscall_pending)
     {
 #if defined(OK_STEP_SIGNALS)
-        if (lock.held() && !private_signal_deliver(kernel, *process, *running))
+        if (lock.held() && ![&] {
+                const SignalHold signals;
+                return private_signal_deliver(kernel, *process, *running);
+            }())
         {
             put_prev();
             return true;
@@ -2183,6 +2205,14 @@ bool step(Kernel &kernel)
         if (!fresh)
             refine_held_route(kernel, *process, *running, route,
                               !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced);
+        // The signal gate (WP7b) for the calls that read or write signal state:
+        // the signal family (free or not) and the locked process and wait calls
+        // (fork, exec, exit, wait, setpgid...). Taken after the kernel lock;
+        // released before anything below takes the kernel lock again.
+        std::optional<SignalHold> signals;
+        using F = smp::KernelFamily;
+        if (route.family == F::signal || (!route.free && (route.family == F::process || route.family == F::wait)))
+            signals.emplace();
         bool complete = true;
         i64 result{};
 #ifdef OK_PRIVATE_PPC32_SIGNAL
@@ -2369,6 +2399,7 @@ bool step(Kernel &kernel)
                 })
             : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
         }
+        signals.reset();
         // A free call leaves its process and thread in place; a locked one
         // (exit, exec) may have ended them: look again under the lock.
         auto *after = route.free ? process : kernel.scheduler().find(chosen.pid);

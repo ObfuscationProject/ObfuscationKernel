@@ -300,18 +300,21 @@ template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequenc
                           // WP7b: lineage reads, the caller's own ids and thread pointer.
                           O::getppid, O::getpgid, O::getpgrp, O::getsid, O::getuid, O::geteuid, O::getgid,
                           O::getegid, O::getuid32, O::geteuid32, O::getgid32, O::getegid32, O::set_thread_area,
-                          O::arch_prctl, O::arm_set_tls})
+                          O::arch_prctl, O::arm_set_tls,
+                          // WP7b: the signal calls, under the signal gate.
+                          O::kill, O::tkill, O::tgkill, O::rt_sigaction, O::rt_sigprocmask, O::rt_sigreturn,
+                          O::rt_sigpending, O::rt_sigsuspend, O::rt_sigtimedwait, O::rt_sigtimedwait_time64,
+                          O::sigaltstack})
         check(policy::linux_unlocked(op));
-    for (const auto op : {O::clone, O::fork, O::execve, O::exit_group, O::wait4, O::kill, O::tgkill,
-                          O::rt_sigaction, O::rt_sigprocmask, O::rt_sigreturn, O::timer_settime, O::setitimer,
-                          O::clock_settime, O::setsid, O::setpgid, O::setuid, O::setresuid, O::getresuid,
-                          O::uname})
+    for (const auto op : {O::clone, O::fork, O::execve, O::exit_group, O::wait4, O::waitid, O::timer_settime,
+                          O::setitimer, O::clock_settime, O::setsid, O::setpgid, O::setuid, O::setresuid,
+                          O::getresuid, O::uname})
         check(!policy::linux_unlocked(op));
     for (const auto family : {smp::KernelFamily::fd, smp::KernelFamily::vfs, smp::KernelFamily::pipe,
                               smp::KernelFamily::unix_socket, smp::KernelFamily::tty, smp::KernelFamily::net,
                               smp::KernelFamily::poll})
         check(policy::converted(family) && policy::wp7a_family(family));
-    check(!policy::converted(smp::KernelFamily::signal) && !policy::converted(smp::KernelFamily::process) &&
+    check(policy::converted(smp::KernelFamily::signal) && !policy::converted(smp::KernelFamily::process) &&
           !policy::converted(smp::KernelFamily::other) && policy::converted(smp::KernelFamily::hotplug));
     // Every row of a converted family is unlocked (the OS gate's
     // BKL_FAMILIES = 0 for them assumes it): a row that stays locked, such
@@ -337,10 +340,10 @@ template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequenc
                               N::nanosleep, N::sched_yield, N::getcpu, N::open, N::close, N::poll, N::pipe2,
                               N::socket, N::sendto, N::socketpair, N::recvmsg, N::pty_pair, N::getrandom,
                               N::getppid, N::getpgid, N::getpgrp, N::getsid, N::getuid, N::geteuid, N::getgid,
-                              N::getegid})
+                              N::getegid, N::kill, N::rt_sigaction, N::rt_sigprocmask})
         check(!policy::native_bkl_required(static_cast<u64>(number)));
-    for (const auto number : {N::fork, N::execve, N::kill, N::wait4, N::rt_sigaction, N::clock_settime,
-                              N::console_claim, N::load_module, N::mount_info, N::setsid, N::setpgid})
+    for (const auto number : {N::fork, N::execve, N::wait4, N::clock_settime, N::console_claim, N::load_module,
+                              N::mount_info, N::setsid, N::setpgid})
         check(policy::native_bkl_required(static_cast<u64>(number)));
     check(policy::native_family(static_cast<u64>(N::socket)) == smp::KernelFamily::net &&
           policy::native_family(static_cast<u64>(N::socketpair)) == smp::KernelFamily::unix_socket &&
