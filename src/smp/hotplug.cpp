@@ -6,6 +6,7 @@
 #include "ok/arch/smp.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/interrupt/platform.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_lock.hpp"
@@ -117,10 +118,22 @@ void hotplug_attach(Kernel &kernel) noexcept
 bool hotplug_service_pass() noexcept
 {
 #if defined(OK_ARCH_SMP_START)
-    // On CPU 0, under the kernel lock that stop and restart require.
-    if (!hotplug_kernel || current_cpu() != 0 || !kernel_lock.owned_by_current_cpu()) return false;
+    // On CPU 0, serialized with every stop and restart by the hotplug turn
+    // (WP7b): the pass runs without the kernel lock. CPU 0's kernel loop
+    // holds it here, so the pass releases it and takes it again; the cheap
+    // test comes first, so an idle pass never drops the lock.
+    if (!hotplug_kernel || current_cpu() != 0) return false;
+    if (service.pending() == 0 && !service.wedged()) return false;
+    const bool held = kernel_lock.owned_by_current_cpu();
+    if (held) bkl_unlock();
     KernelBackend backend{};
-    return service.pass(backend);
+    const bool served = service.pass(backend);
+    if (held)
+    {
+        interrupt::lock_kernel_serving_interrupts();
+        bkl_mark_work();
+    }
+    return served;
 #else
     return false;
 #endif

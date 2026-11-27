@@ -156,39 +156,46 @@ class HotplugTurn
 // read by its requester once it parked.
 constinit std::array<std::atomic<bool>, max_cpus> leave_faults{};
 
-// The caller holds the kernel lock: releases it while `done` does not hold,
-// for at most `timeout_ns`, serving this CPU's interrupts meanwhile (lines
-// routed here, IPIs), and takes it again.
+// Waits until `done` holds, for at most `timeout_ns`, serving this CPU's
+// interrupts meanwhile (lines routed here, IPIs). A caller that holds the
+// kernel lock (the smp_hotplug_test knob, the boot check) releases it for
+// the wait and takes it again (rule W0): the CPU waited for may need it.
 template <typename Done> bool wait_unlocked(Done done, u64 timeout_ns)
 {
     static_cast<void>(check_class_wait("hotplug wait under a spin lock"));
-    bkl_unlock();
+    const bool held = kernel_lock.owned_by_current_cpu();
+    if (held) bkl_unlock();
     const bool met = wait_for(
         [&] {
             interrupt::serve_local_interrupts();
             return done();
         },
         timeout_ns);
-    interrupt::lock_kernel_serving_interrupts();
+    if (held) interrupt::lock_kernel_serving_interrupts();
     return met;
 }
 
+// Stops and restarts are serialized by the hotplug turn alone (WP7b): the
+// kernel lock is not required. They run on CPU 0, which owns the topology
+// (Kernel::tick and the hotplug service run there).
 [[nodiscard]] Status hotplug_request(CpuId cpu)
 {
     if (cpu == 0 || cpu >= max_cpus || cpu == current_cpu())
         return Status::invalid_argument("hotplug acts on a secondary CPU other than the caller");
-    if (!kernel_lock.owned_by_current_cpu())
-        return Status::denied("hotplug runs under the kernel lock");
+    if (current_cpu() != 0)
+        return Status::denied("hotplug runs on the boot CPU");
     if ((started_mask() & (u32{1} << cpu)) == 0)
         return Status::invalid_argument("hotplug acts on a CPU bring-up started");
     return Status::success();
 }
 
-// The CPU leaving, at a loop pass outside user code (stop_secondary_cpu).
+// The CPU leaving, at a loop pass outside user code (stop_secondary_cpu),
+// while its requester holds the hotplug turn. It takes no kernel lock
+// (WP7b): its runtime hook touches only this CPU's slot and records, and the
+// line moves run under the router lock.
 [[noreturn]] void leave(CpuId cpu)
 {
     auto &record = cpu_record(cpu);
-    interrupt::lock_kernel_serving_interrupts();
     bool clean = ok_smp_cpu_leaving == nullptr || ok_smp_cpu_leaving(cpu);
     // Its last section ended with its last step; it returns with an idle record.
     clean = section_records[cpu].load() == SectionState::idle && clean;
@@ -201,7 +208,6 @@ template <typename Done> bool wait_unlocked(Done done, u64 timeout_ns)
     // of the move.
     detail::online.fetch_and(~(u32{1} << cpu), std::memory_order_seq_cst);
     static_cast<void>(interrupt::retarget_platform_irqs_away(cpu));
-    bkl_unlock();
     // What reached it before the others saw it leave, then nothing more.
     interrupt::serve_local_interrupts();
     arch::smp::stop_local();
@@ -412,8 +418,8 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
     const HotplugTurn turn;
     if (!turn)
         return failed("turn-busy", Status::busy("another CPU hotplug request is running"));
-    // The requester holds the kernel lock but only waits for another CPU
-    // (its user window, its park): overlap evidence must not count it.
+    // The requester only waits for another CPU (its user window, its park):
+    // overlap evidence must not count it.
     const SpinningScope waiting;
     const u32 bit = u32{1} << cpu;
     if (state_of(cpu) != CpuState::online || (online_mask() & bit) == 0)
@@ -428,8 +434,8 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
         return failed(status.code() == StatusCode::busy ? "mask-busy" : "scheduler", status);
     }
     drain_cpu(cpu);
-    // Out of user mode: it then needs the kernel lock to finish that entry,
-    // so only its window is waited for here, the rest with the lock released.
+    // Out of user mode first (its window), then its park; a held kernel lock
+    // is released for the park wait (wait_unlocked).
     const auto generation = record.user_generation.load(std::memory_order_acquire);
     send_ipi(cpu, ipi_kick | ipi_reschedule);
     if ((generation & 1) != 0)
@@ -462,9 +468,8 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] C
     const HotplugTurn turn;
     if (!turn)
         return failed("turn-busy", Status::busy("another CPU hotplug request is running"));
-    // The requester holds the kernel lock but only waits for another CPU
-    // (the start and its clock handshake, its first IPI): overlap evidence
-    // must not count it.
+    // The requester only waits for another CPU (the start and its clock
+    // handshake, its first IPI): overlap evidence must not count it.
     const SpinningScope waiting;
     const u32 bit = u32{1} << cpu;
     auto &record = cpu_record(cpu);
@@ -483,8 +488,8 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] C
     }
     // Online once it ran C++ and reported its identity. It then rejoins the
     // mask (a running CPU joining needs no lock; only leaving does) and must
-    // answer an IPI, with the kernel lock released: a CPU spinning for the
-    // lock may not take IPIs.
+    // answer an IPI, with any kernel lock hold released: a CPU spinning for
+    // the lock may not take IPIs.
     bool came_online = false, identified = false, delivered = false;
     static_cast<void>(wait_unlocked(
         [&] {
