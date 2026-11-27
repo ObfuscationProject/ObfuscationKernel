@@ -2066,14 +2066,18 @@ bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock
     case sched::SchedulerState::WaitView::parked:
         break;
     }
-    // Parked: nobody but a quiescer changes the wait's objects, so the old
-    // predicate may read them as the class's shadow (spec 4.7, until WP7b).
-    const bool admitted = private_signal_admit_blocked(kernel, process, thread);
-    if (thread.wait_class == sched::WaitClass::unknown) return admitted;
-    const bool recorded = thread.wait_class == sched::WaitClass::interruptible;
-    if (recorded != admitted)
-        smp::count_check(smp::KernelCheck::admit_shadow_mismatch, "interruptible class differs from its predicate");
-    return recorded;
+    // Parked: the class its owner recorded from its own wait objects when it
+    // parked decides (spec 4.7). The shadow evaluation of the old predicate
+    // is gone (WP7b). Every park of the kernel records a class (settle_park),
+    // so a parked wait without one is a protocol fault, counted in
+    // admit_shadow_mismatch; it is decided by the predicate, which then reads
+    // objects nobody but a quiescer changes. A hosted model's direct park
+    // records none.
+    if (thread.wait_class != sched::WaitClass::unknown) return thread.wait_class == sched::WaitClass::interruptible;
+#if defined(OK_KERNEL_FREESTANDING)
+    smp::count_check(smp::KernelCheck::admit_shadow_mismatch, "parked wait without a recorded class");
+#endif
+    return private_signal_admit_blocked(kernel, process, thread);
 }
 bool private_wait_signal_ready(Kernel &kernel, const sched::ProcessControlBlock &process,
                                const sched::ThreadControlBlock &thread, u64 now)
