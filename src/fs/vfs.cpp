@@ -681,12 +681,15 @@ Result<DirectoryListing> RamNode::list(DirectoryReadIntent) const
 
 Result<u64> VirtualFileSystem::enter_operation(OperationContention *contention, OperationMode mode) const
 {
-    // The namespace stays under the kernel lock; a section never enters it.
-    smp::check_exclusive("VirtualFileSystem::enter_operation");
-    // The gate is only tried: an exclusive holder (a mount) or a re-entry on
-    // this CPU is contention the caller defers, as before.
+    // Namespace operations hold the gate shared and run without the kernel
+    // lock since WP7a; mount, detach and the boot imports hold it exclusive
+    // under the kernel lock. The gate is only tried: an exclusive holder or a
+    // re-entry on this CPU is contention the caller defers, as before. A free
+    // call that meets it runs again under the kernel lock, which the mount's
+    // holder keeps until it leaves (nothing changed yet).
     const bool entered = mode == OperationMode::exclusive ? namespace_.try_enter_exclusive()
                                                           : namespace_.try_enter_shared();
+    if (!entered) static_cast<void>(smp::request_locked_retry());
     smp::ScopedSpinLock guard(lock_);
     if (!entered)
     {

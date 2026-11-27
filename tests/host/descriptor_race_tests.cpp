@@ -576,7 +576,7 @@ void tty_commit_retry()
                         for (usize index = 0; index < bytes.size(); ++index) out[index] = bytes[index];
                         staged = bytes.size();
                         return {};
-                    });
+                    }, [](usize) { return true; });
                 if (!got)
                 {
                     if (got.status().code() != StatusCode::would_block)
@@ -628,7 +628,7 @@ void tty_commit_retry()
     auto retried = f.scheduler.read_pty_prepared(master, endpoint, 6, false, {}, [&](std::span<const std::byte> bytes) {
         CHECK(bytes.size() == 6 && bytes[0] == std::byte{'c'} && bytes[5] == std::byte{'h'});
         return Status{};
-    });
+    }, [](usize) { return true; });
     CHECK(retried && retried.value() == 6);
     for (const auto fd : fds) CHECK(f.scheduler.close_descriptor(resources, fd));
     expect_clean_checks();

@@ -211,9 +211,9 @@ i64 begin_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::
         return pipe_scatter(space, output, {buffer.data(), read.value()}, vectors) ? static_cast<i64>(read.value()) : -14;
     if (read.status().code() != StatusCode::would_block || (description->flags & posix::o_NONBLOCK))
         return error(read.status());
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pipe_read_waits)
-        if (!entry.pid) { slot = &entry; break; }
+    // The caller's own lease entry (a free call arms without the kernel lock).
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pipe_read_waits, *own) : nullptr;
     if (!slot) return -12;
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return error(status);
@@ -530,12 +530,18 @@ i64 begin_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     auto write = attempt_pipe_write(kernel, process, initial);
     if (write) initial.committed = write.value();
     const bool blocking = !(description->flags & posix::o_NONBLOCK);
-    if (!write && write.status().code() == StatusCode::broken_pipe) queue_pipe_sigpipe(kernel, process, tid);
+    if (!write && write.status().code() == StatusCode::broken_pipe)
+    {
+        // SIGPIPE is signal state, still written under the kernel lock: a
+        // free call runs again under it (this first attempt wrote nothing).
+        if (smp::request_locked_retry()) return 0;
+        queue_pipe_sigpipe(kernel, process, tid);
+    }
     if ((write && (initial.committed == count || !blocking)) ||
         (!write && (write.status().code() != StatusCode::would_block || !blocking)))
         return pipe_write_terminal_result(initial, write ? 0 : error(write.status()));
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pipe_write_waits) if (!entry.pid) { slot = &entry; break; }
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pipe_write_waits, *own) : nullptr;
     if (!slot) return pipe_write_terminal_result(initial, -12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return pipe_write_terminal_result(initial, error(status));

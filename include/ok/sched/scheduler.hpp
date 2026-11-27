@@ -820,17 +820,20 @@ class SchedulerState
     // A PTY read as prepare and preview (tty lock), copy-out (`copy`, no lock)
     // and commit (tty lock, revision check; spec 4.13). A commit another
     // reader or a writer overtook (busy) is prepared again. The last attempt
-    // dequeues while it stages, so a read always progresses; only its copy-out
-    // runs after the dequeue (a fault there loses the bytes, as a pipe read's
-    // does).
+    // dequeues while it stages, so a read always progresses; before it, the
+    // whole destination is checked again (`writable(count)`, which resolves
+    // withheld pages), so a bad buffer fails EFAULT with the input kept. Only
+    // a sibling thread unmapping the buffer between that check and the
+    // copy-out still loses the bytes, as Linux's tty_read does (WP7a).
     static constexpr usize pty_read_attempts = 8;
-    template <typename Copy>
+    template <typename Copy, typename Writable>
     Result<usize> read_pty_prepared(u16 description, private_pty::Handle endpoint, usize count, bool timer_expired,
-                                    private_pty::ReadTimer timer, Copy &&copy)
+                                    private_pty::ReadTimer timer, Copy &&copy, Writable &&writable)
     {
         for (usize attempt = 0;; ++attempt)
         {
             const bool last = attempt + 1 == pty_read_attempts;
+            if (last && !writable(count)) return Status::fault("PTY read destination is not writable");
             std::array<std::byte, private_pty::RawPtyTable<>::queue_capacity> staged{};
             std::optional<PreparedPtyRead> preview;
             auto size = stage_pty_read(description, endpoint, count, timer_expired, timer, staged,
@@ -1588,6 +1591,9 @@ class SchedulerState
     user::native::SharedMemoryFiles *shared_memory_files_{};
     bool shutdown_admission_closed_{};
     ResourceDrainReport resource_drain_report_{};
+    // A release's failure record (record_resource_failure): free calls of
+    // several CPUs release descriptions at once (WP7a). Unranked leaf.
+    smp::SpinLock resource_failure_lock_{};
     ProcessResources boot_resources_{};
     SchedulingMode mode_{SchedulingMode::round_robin};
     // Process slots never move or compact (task_table.hpp). Slot allocation

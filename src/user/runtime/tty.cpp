@@ -150,6 +150,9 @@ TtyGate tty_check(Kernel &kernel, sched::ProcessControlBlock &process, sched::Th
     if (!terminal || (access == TtyAccess::write && !(terminal->termios.lflag & tty::lflag::tostop))) return TtyGate::go;
     const auto facts = scheduler.terminal_job_facts(process.pid(), ref);
     if (!facts.is_ctty || !facts.has_foreground || facts.in_foreground) return TtyGate::go;
+    // A background call sends a job-control signal or parks: signal state,
+    // still under the kernel lock. A free call runs again under it (WP7a).
+    if (smp::request_locked_retry()) return TtyGate::io_error;
 #ifdef OK_PRIVATE_POLL_MASK
     switch (private_terminal_background(kernel, process, thread, access == TtyAccess::read ? job::native.ttin : job::native.ttou))
     {
@@ -198,6 +201,10 @@ Status tty_gate(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thre
 
 bool tty_drain_outbox(Kernel &kernel)
 {
+    // Sending signals is kernel-lock work until WP7b: a free call leaves the
+    // outbox to the housekeeping drain (CPU 0's next pass), which also wakes
+    // a master writer stopped at a full outbox (WP7a).
+    if (smp::in_kernel_free()) return false;
     auto &scheduler = kernel.scheduler();
     bool drained = false;
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)
@@ -340,13 +347,16 @@ i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     // prepare (tty lock), copy-out (no lock), commit (tty lock, revision): a
     // commit another reader or new input overtook is prepared again (spec
     // 4.13). The last attempt stages and consumes in one hold, so a steady
-    // input stream cannot starve the read; only its copy-out follows the
-    // dequeue (a fault then loses the bytes, as Linux's tty_read does through
-    // its kernel buffer).
+    // input stream cannot starve the read; its destination is checked again
+    // first, so a bad buffer fails EFAULT with the input kept (WP7a). Only a
+    // sibling thread unmapping it before the copy-out still loses the bytes,
+    // as Linux's tty_read does through its kernel buffer.
     for (usize attempt = 0;; ++attempt)
     {
         if (attempt + 1 == sched::SchedulerState::pty_read_attempts)
         {
+            for (const auto &vector : vectors)
+                if (vector.length && !uaccess::user_range(space, vector.base, vector.length, true)) return -14;
             std::array<std::byte, tty_console_read_limit> staged{};
             const auto size = scheduler.stage_console_read(process.pid(), epoch, total.value(), nonblocking, staged);
             if (!size) return unready(size.status());
@@ -422,6 +432,13 @@ Status terminal_request_gate(Kernel &kernel, sched::ProcessId pid, const sched::
                              sched::ConsoleControlOperation operation, i32 fd, bool &parked)
 {
     using Op = sched::ConsoleControlOperation;
+    // Requests that change or report a session's terminal association
+    // (TIOCSCTTY, TIOCNOTTY, TIOCSPGRP, TIOCGSID, TIOCGPGRP) read and write
+    // other processes' lineage, still under the kernel lock: a free call runs
+    // again under it before anything changed (WP7a).
+    if ((operation == Op::acquire || operation == Op::detach || operation == Op::set_foreground ||
+         operation == Op::get_session || operation == Op::get_foreground) && smp::request_locked_retry())
+        return Status::busy("terminal association request runs under the kernel lock");
     const bool checked = operation == Op::set_now || operation == Op::set_drain || operation == Op::set_flush ||
         operation == Op::set_foreground ||
         (subject.side != sched::TerminalSide::pty_master && (operation == Op::drain_break || operation == Op::flush));

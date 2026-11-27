@@ -159,7 +159,7 @@ Result<usize> attempt_pty_io(Kernel &kernel, sched::ProcessControlBlock &process
                 wait.vtime, [&](std::span<const std::byte> staged) -> Status {
                     return pipe_scatter(space, wait.address, staged, wait.vectors)
                         ? Status{} : Status::fault("PTY output copy failed before dequeue");
-                });
+                }, [&](usize) { return pipe_ranges(space, wait.address, wait.count, wait.vectors, true); });
         }();
         if (auto status = kernel.scheduler().release_description(wait.description); !status)
         { runtime_failure = status; return status; }
@@ -367,8 +367,8 @@ i64 begin_pty_io(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thr
         (!transferred && (transferred.status().code() != StatusCode::would_block || !blocking)))
         return pty_terminal_result(initial, transferred ? static_cast<i64>(transferred.value()) : error(transferred.status()));
     if (pty_wait_object(process.pid(), tid).pool) return pty_terminal_result(initial, -22);
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pty_waits) if (!entry.pid) { slot = &entry; break; }
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pty_waits, *own) : nullptr;
     if (!slot) return pty_terminal_result(initial, -12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return pty_terminal_result(initial, error(status));

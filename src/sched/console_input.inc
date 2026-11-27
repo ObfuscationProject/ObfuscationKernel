@@ -153,6 +153,10 @@ Result<TerminalSubject> SchedulerState::terminal_subject(u16 description) const
 std::optional<TerminalRef> SchedulerState::controlling_terminal(const ProcessControlBlock &process) const
 {
     if (process.ctty_detached_ || !process.session_id()) return std::nullopt;
+    // Every terminal's session under tty (WP7a: free terminal calls and
+    // opens ask without the kernel lock).
+    std::optional<TtyLock::Guard> tty;
+    if (!tty_lock_.owned_by_current_cpu()) tty.emplace(tty_lock_);
     if (console_terminal_.session == process.session_id() && console_terminal_.console_epoch &&
         console_terminal_.console_epoch == console_input_.epoch() && console_input_.active())
         return console_terminal_ref;
@@ -167,6 +171,9 @@ std::optional<TerminalRef> SchedulerState::controlling_terminal(const ProcessCon
 TerminalJobFacts SchedulerState::terminal_job_facts(ProcessId pid, TerminalRef ref) const
 {
     const auto *process = find(pid);
+    // The terminal's association and foreground under tty (WP7a: a free
+    // terminal call checks them without the kernel lock).
+    const TtyLock::Guard tty(tty_lock_);
     const auto *target = terminal(ref);
     if (!process || !target) return {};
     const auto ctty = controlling_terminal(*process);
@@ -203,10 +210,10 @@ Status SchedulerState::acquire_terminal(TerminalRef ref, ProcessControlBlock &ca
         }
         target->session = caller.session_id();
         target->foreground = caller.process_group_id();
+        // Linux __proc_set_tty drops tty_old_pgrp.
+        caller.hangup_old_foreground_ = 0;
+        caller.hangup_terminal_ = 0;
     }
-    // Linux __proc_set_tty drops tty_old_pgrp.
-    caller.hangup_old_foreground_ = 0;
-    caller.hangup_terminal_ = 0;
     wake_waiters(ThreadWaitReason::job_control, job_control_key(ref));
     return {};
 }
@@ -228,10 +235,10 @@ void SchedulerState::clear_association(TerminalRef ref, Terminal &target)
 void SchedulerState::hangup_exiting_leader(ProcessControlBlock &process)
 {
     if (process.session_id() != process.pid()) return;
-    const auto old = std::exchange(process.hangup_old_foreground_, ProcessId{});
     const auto ctty = controlling_terminal(process);
     auto *target = ctty ? terminal(*ctty) : nullptr;
     const TtyLock::Guard tty(tty_lock_);
+    const auto old = std::exchange(process.hangup_old_foreground_, ProcessId{});
     if (!target)
     {
         auto &storage = terminal_storage(process.hangup_terminal_);
@@ -245,11 +252,19 @@ void SchedulerState::hangup_exiting_leader(ProcessControlBlock &process)
 
 // Linux tty_signal_session_leader: the leader of a hung-up session keeps its
 // terminal's foreground group (tty_old_pgrp) for its exit.
+// The hangup record is terminal state: written and read under tty. The
+// leader is another process, so it is pinned while its record changes
+// (WP7a: a free close reaches here).
 void SchedulerState::remember_hangup(ProcessId leader, ProcessId foreground, u16 terminal)
 {
-    auto *process = find(leader);
-    if (!process || !foreground || process->session_id() != leader ||
-        process->state() == ProcessState::zombie || process->state() == ProcessState::exited) return;
+    smp::check_held(tty_lock_, "SchedulerState::remember_hangup");
+    if (!leader || !foreground) return;
+    const auto pinned = pin(leader);
+    auto *process = pinned.get();
+    if (!process) return;
+    const TaskGuard task{*pinned.slot()};
+    if (process->session_id() != leader || process->state() == ProcessState::zombie ||
+        process->state() == ProcessState::exited) return;
     process->hangup_old_foreground_ = foreground;
     process->hangup_terminal_ = terminal;
 }
@@ -277,6 +292,10 @@ void SchedulerState::hangup_console(u32 epoch)
 Status SchedulerState::terminal_check(const TerminalSubject &subject, ConsoleControlOperation operation)
 {
     using Op = ConsoleControlOperation;
+    // Terminal fields under tty (WP7a); terminal_control checks again inside
+    // its own hold.
+    std::optional<TtyLock::Guard> tty;
+    if (!tty_lock_.owned_by_current_cpu()) tty.emplace(tty_lock_);
     if (subject.terminal != console_terminal_ref) return pty_terminal_check(subject, operation);
     switch (operation)
     {

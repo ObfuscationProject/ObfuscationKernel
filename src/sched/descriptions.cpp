@@ -8,13 +8,15 @@
 #include "ok/fs/vfs.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "resource_drain.hpp"
+#include "ok/net/service_gate.hpp"
 
 namespace ok::sched
 {
 
 Result<u16> SchedulerState::allocate_description(OpenFileDescription description)
 {
-    smp::check_exclusive("SchedulerState::allocate_description");
+    // The table under ofd_table, the providers under their own locks (WP7a:
+    // free calls of several CPUs allocate at once).
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     if (description.reservation)
         return Status::invalid_argument("new description cannot import prepared reservation authority");
@@ -44,6 +46,7 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     }
     if (description.native_tcp_handle)
     {
+        const net::ServiceScope net;
         if (!native_tcp_service_ || !native_tcp_service_->valid(description.native_tcp_handle))
             return Status::bad_descriptor("TCP description has no canonical stream owner");
         if (description.native_udp_handle || description.native_shared_file || description.unix_endpoint || description.node || description.pipe != invalid_description ||
@@ -150,7 +153,7 @@ void SchedulerState::count_pipe_endpoints(const OpenFileDescription &description
 
 Status SchedulerState::install_descriptor(ProcessResources &resources, i32 fd, u16 description, bool close_on_exec)
 {
-    smp::check_exclusive("SchedulerState::install_descriptor");
+    // The slot under files, the description under ofd_table.
     smp::check_drained(resources_owner(resources), "SchedulerState::install_descriptor");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *slot = resources.files.entry(fd);
@@ -193,7 +196,6 @@ Status SchedulerState::install_descriptor(ProcessResources &resources, i32 fd, u
 }
 Status SchedulerState::retain_description(u16 id)
 {
-    smp::check_exclusive("SchedulerState::retain_description");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     fs::Node *first{};
     {
@@ -246,8 +248,10 @@ bool SchedulerState::release_unless_last(u16 id)
 Status SchedulerState::release_description(u16 id)
 {
     // A reference that is not the last one (a pin a free syscall drops) needs
-    // only ofd_table; a last release runs its unlocked phase under the kernel
-    // lock until WP7a converts the descriptor families.
+    // only ofd_table; a last release runs its unlocked phase with no
+    // scheduler lock: each provider, the PTY table, the socket path and the
+    // shared files under their own locks, TCP and UDP under the network
+    // service gate (WP7a).
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
     bool last{};
@@ -278,7 +282,6 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
-        smp::check_exclusive("SchedulerState::release_description");
         const auto node = retired.node;
         const auto endpoint = retired.native_udp_handle;
         const auto stream = retired.native_tcp_handle;
@@ -298,14 +301,16 @@ Status SchedulerState::release_description(u16 id)
                 auto retired = pty_transport_.retire(pty_endpoint);
                 // Linux devpts_pty_kill: /dev/pts/N goes with the master's last open.
                 if (retired && master && retired.value().master_retired)
+                {
                     terminal_namespace_.remove(pty_endpoint.slot, pty_endpoint.generation);
+                    remember_hangup(retired.value().hangup_leader, retired.value().hangup_foreground,
+                                    static_cast<u16>(pty_endpoint.slot + 1));
+                }
                 return retired;
             }();
             if (!retired_pty) result = retired_pty.status();
             else if (master && retired_pty.value().master_retired)
             {
-                remember_hangup(retired_pty.value().hangup_leader, retired_pty.value().hangup_foreground,
-                                static_cast<u16>(pty_endpoint.slot + 1));
                 wake_waiters(ThreadWaitReason::job_control,
                              job_control_key({static_cast<u16>(pty_endpoint.slot + 1), pty_endpoint.generation}));
             }
@@ -326,6 +331,8 @@ Status SchedulerState::release_description(u16 id)
                 : Status::not_initialized("shared file owner is unavailable");
             if (result && !released) result = released;
         }
+        std::optional<net::ServiceScope> net_service;
+        if (stream || endpoint) net_service.emplace();
         if (stream)
         {
             const auto released = native_tcp_service_ ? native_tcp_service_->close(stream)
@@ -373,13 +380,16 @@ Status SchedulerState::retire_closed_slot(ProcessResources &resources, i32 fd, u
             const auto *open = open_description(description);
             stream = open && open->native_tcp_handle;
         }
-        if (stream) native_tcp_service_->descriptor_closed(&resources, fd, description);
+        if (stream)
+        {
+            const net::ServiceScope net;
+            native_tcp_service_->descriptor_closed(&resources, fd, description);
+        }
     }
     return release_description(description);
 }
 Status SchedulerState::close_descriptor(ProcessResources &resources, i32 fd)
 {
-    smp::check_exclusive("SchedulerState::close_descriptor");
     smp::check_drained(resources_owner(resources), "SchedulerState::close_descriptor");
     auto *slot = resources.files.entry(fd);
     u16 description = invalid_description;
@@ -395,7 +405,6 @@ Status SchedulerState::close_descriptor(ProcessResources &resources, i32 fd)
 template <typename Select>
 Status SchedulerState::close_descriptors(ProcessResources &resources, i32 first, i32 last, Select select)
 {
-    smp::check_exclusive("SchedulerState::close_descriptors");
     if (first < 0) first = 0;
     if (last >= static_cast<i32>(max_process_fds)) last = static_cast<i32>(max_process_fds) - 1;
     Status result{};
@@ -467,7 +476,6 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
 Status SchedulerState::install_reserved_descriptor(ProcessResources &resources, DescriptorSlot &reserved,
                                                    u16 description, bool close_on_exec)
 {
-    smp::check_exclusive("SchedulerState::install_reserved_descriptor");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *slot = resources.files.entry(reserved.fd);
     if (!reserved || !slot) return Status::invalid_argument("invalid descriptor reservation");
@@ -519,6 +527,7 @@ void SchedulerState::release_resources(ProcessResources &resources)
 void SchedulerState::record_resource_failure(Status status, i32 fd, u16 description, usize mount_id, bool cwd)
 {
     if (status) return;
+    const smp::ScopedSpinLock guard(resource_failure_lock_);
     count_resource_event(resource_drain_report_.failed_releases);
     if (resource_drain_report_.first_failure)
     {
@@ -587,11 +596,11 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
     if (pipe >= pipes_.size()) return false;
     const bool counted = (writable ? pipes_[pipe].writers : pipes_[pipe].readers) != 0;
     // The scan reads the description table, which is valid only under
-    // ofd_table or the kernel lock (debug kernels only). A caller holding
-    // just the pipe lock (ofd_table is a lower rank) outside the kernel lock
-    // skips it rather than compare against a moving table.
-    const bool scan_valid = ofd_table_.owned_by_current_cpu() || !smp::exclusive_armed.load(std::memory_order_relaxed) ||
-        smp::kernel_lock.owned_by_current_cpu();
+    // ofd_table (debug kernels only; before the runtime armed its checks
+    // nothing else runs). Free calls change the table without the kernel lock
+    // since WP7a, so a caller holding just the pipe lock (ofd_table is a lower
+    // rank) skips it rather than compare against a moving table.
+    const bool scan_valid = ofd_table_.owned_by_current_cpu() || !smp::exclusive_armed.load(std::memory_order_relaxed);
     if constexpr (smp::lock_debug_enabled)
         if (scan_valid && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
         {
@@ -755,7 +764,6 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(ProcessResourc
 }
 Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking)
 {
-    smp::check_exclusive("SchedulerState::read_pipe");
     if (pipe >= pipes_.size())
         return Status::invalid_argument("invalid pipe");
     UnixRightsRecord detached{};
@@ -800,7 +808,6 @@ Result<usize> SchedulerState::write_pipe(u16 pipe, std::span<const std::byte> in
 }
 Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std::byte> in, bool atomic_request)
 {
-    smp::check_exclusive("SchedulerState::write_pipe_fragment");
     if (pipe >= pipes_.size())
         return Status::invalid_argument("invalid pipe");
     usize count{};
