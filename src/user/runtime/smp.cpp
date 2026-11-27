@@ -285,7 +285,8 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     {
         // Not serving threads yet: drain a line this CPU took only while the
         // kernel lock is free (the boot CPU idles), since that idle wait does
-        // not end for top halves taken here.
+        // not end for top halves taken here; boot still attaches drivers
+        // under the lock.
         if (ok::interrupt::platform_irq_pending() && ok::smp::bkl_try_lock())
         {
             static_cast<void>(ok::interrupt::drain_platform_irqs());
@@ -293,12 +294,10 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
         }
         return false;
     }
+    // Bottom halves need no kernel lock (spec 2, WP7a): a line's handlers
+    // run on one CPU at a time and take only ranks from `device` up.
     if (ok::interrupt::platform_irq_pending())
-    {
-        ok::interrupt::lock_kernel_serving_interrupts();
         static_cast<void>(ok::interrupt::drain_platform_irqs());
-        ok::smp::bkl_unlock();
-    }
     if (!started || runtime_kernel == nullptr) return false;
     if constexpr (dispatch_policy::bkl_dispatch_forced)
         ok::interrupt::lock_kernel_serving_interrupts();
