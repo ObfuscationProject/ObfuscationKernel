@@ -2491,6 +2491,14 @@ void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sch
 {
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     if (process.resources().personality != Personality::linux) return;
+    // Signal queues are written under the kernel lock until WP7b: a free call
+    // owes the signal, and its step queues it under the lock once the call
+    // returned, before the thread leaves its CPU (WP7a).
+    if (smp::in_kernel_free())
+    {
+        owe_free_sigpipe(tid);
+        return;
+    }
     auto *thread = kernel.scheduler().find_thread(process.pid(), tid);
     if (kernel.scheduler().find(process.pid()) != &process || !thread ||
         kernel.scheduler().current_thread() != thread || !thread->native_active || !thread->syscall_pending)

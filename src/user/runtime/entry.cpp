@@ -2151,7 +2151,15 @@ bool step(Kernel &kernel)
                 route.bail_out = true;
                 complete = true;
                 result = 0;
+                static_cast<void>(take_free_sigpipe());
             }
+        }
+        // A SIGPIPE the free call owes its thread is queued under the lock,
+        // before the result is published (signal state, WP7b).
+        if (const auto owed = route.free ? take_free_sigpipe() : 0)
+        {
+            lock.take();
+            queue_pipe_sigpipe(kernel, *process, owed);
         }
         if (!route.free && route.bail_out && trapped_this_step && !lock.held() && lock.take_for(chosen.pid))
         {

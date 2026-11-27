@@ -530,13 +530,7 @@ i64 begin_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     auto write = attempt_pipe_write(kernel, process, initial);
     if (write) initial.committed = write.value();
     const bool blocking = !(description->flags & posix::o_NONBLOCK);
-    if (!write && write.status().code() == StatusCode::broken_pipe)
-    {
-        // SIGPIPE is signal state, still written under the kernel lock: a
-        // free call runs again under it (this first attempt wrote nothing).
-        if (smp::request_locked_retry()) return 0;
-        queue_pipe_sigpipe(kernel, process, tid);
-    }
+    if (!write && write.status().code() == StatusCode::broken_pipe) queue_pipe_sigpipe(kernel, process, tid);
     if ((write && (initial.committed == count || !blocking)) ||
         (!write && (write.status().code() != StatusCode::would_block || !blocking)))
         return pipe_write_terminal_result(initial, write ? 0 : error(write.status()));

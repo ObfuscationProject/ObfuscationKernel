@@ -850,6 +850,19 @@ i64 begin_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::
 
 // Signal policy uses the ordinary serialized native signal service.
 void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadId tid);
+// The SIGPIPE a free call owes its own thread (queue_pipe_sigpipe), per CPU;
+// the step takes it once the call returned and queues it under the lock.
+inline constinit std::array<std::atomic<u32>, smp::max_cpus> free_sigpipes{};
+inline void owe_free_sigpipe(sched::ThreadId tid)
+{
+    if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
+        free_sigpipes[cpu].store(static_cast<u32>(tid), std::memory_order_relaxed);
+}
+[[nodiscard]] inline sched::ThreadId take_free_sigpipe()
+{
+    const auto cpu = smp::current_cpu();
+    return cpu < smp::max_cpus ? free_sigpipes[cpu].exchange(0, std::memory_order_relaxed) : 0;
+}
 
 memory::ObjectHandle pipe_write_object(sched::ProcessId pid, sched::ThreadId tid);
 void cancel_pipe_write(Kernel &kernel, memory::ObjectHandle object,
