@@ -483,6 +483,9 @@ class RamNode final : public Node
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
+    // Data and metadata change under the node's own lock (WP7a: RAM file
+    // I/O runs without the kernel lock).
+    [[nodiscard]] bool concurrent_io() const override { return true; }
     Status retain() override;
     Status release() override;
     Status expose_borrowed_identity() override;

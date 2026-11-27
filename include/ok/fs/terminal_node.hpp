@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ok/smp/smp.hpp"
+
 #include "ok/core/types.hpp"
 #include "ok/fs/attributes.hpp"
 
@@ -69,8 +71,11 @@ struct PtsEntryView
 };
 
 // Owned by the scheduler and constant-initialized. The scheduler alone
-// publishes entries; the device filesystem reads them, and bind_provider
-// records the device filesystem whose identity terminal descriptors report.
+// publishes entries (under its tty lock); the device filesystem reads them,
+// and bind_provider records the device filesystem whose identity terminal
+// descriptors report. Since WP7a device-filesystem lookups and stats run
+// without the kernel lock, so an entry is copied under the unranked leaf
+// lock_ and never seen half published.
 class TerminalNamespace final
 {
   public:
@@ -78,8 +83,17 @@ class TerminalNamespace final
     TerminalNamespace(const TerminalNamespace &) = delete;
     TerminalNamespace &operator=(const TerminalNamespace &) = delete;
 
-    [[nodiscard]] PtsEntryView entry(usize index) const { return index < entries_.size() ? entries_[index] : PtsEntryView{}; }
-    [[nodiscard]] u64 revision() const { return revision_; }
+    [[nodiscard]] PtsEntryView entry(usize index) const
+    {
+        if (index >= entries_.size()) return PtsEntryView{};
+        const smp::ScopedSpinLock guard(lock_);
+        return entries_[index];
+    }
+    [[nodiscard]] u64 revision() const
+    {
+        const smp::ScopedSpinLock guard(lock_);
+        return revision_;
+    }
     [[nodiscard]] const void *provider() const { return provider_; }
     Status bind_provider(const void *identity)
     {
@@ -91,6 +105,7 @@ class TerminalNamespace final
     void publish(usize index, const PtsEntryView &view)
     {
         if (index >= entries_.size()) return;
+        const smp::ScopedSpinLock guard(lock_);
         entries_[index] = view;
         ++revision_;
     }
@@ -111,6 +126,7 @@ class TerminalNamespace final
     }
 
   private:
+    mutable smp::SpinLock lock_{};
     std::array<PtsEntryView, pts_capacity> entries_{};
     u64 revision_{};
     const void *provider_{};
