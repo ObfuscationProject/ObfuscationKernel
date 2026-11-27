@@ -642,18 +642,31 @@ inline bool require_lock_depth([[maybe_unused]] usize expected, [[maybe_unused]]
     return true;
 }
 
-// Holding only the kernel lock: waits for `pid`'s working sections on other
-// CPUs and commits their returning ones.
+// A drain holds the kernel lock and nothing a section's CPU could need: at
+// most the runtime's signal gate besides it (WP7b; a section takes neither).
+inline bool require_drain_locks([[maybe_unused]] const char *site) noexcept
+{
+    if constexpr (!lock_debug_enabled) return true;
+    if (!kernel_lock.owned_by_current_cpu() || lock_debug_holds_above(current_cpu(), LockRank::signal))
+    {
+        detail::section_assert(&SectionCpu::depth_asserts, site);
+        return false;
+    }
+    return true;
+}
+
+// Holding the kernel lock (and at most the signal gate): waits for `pid`'s
+// working sections on other CPUs and commits their returning ones.
 inline void drain(u64 pid) noexcept
 {
-    require_lock_depth(1, "drain");
+    require_drain_locks("drain");
     detail::drain<false>(pid);
 }
 
 // The same for every process.
 inline void drain_all() noexcept
 {
-    require_lock_depth(1, "drain_all");
+    require_drain_locks("drain_all");
     detail::drain<true>(0);
 }
 

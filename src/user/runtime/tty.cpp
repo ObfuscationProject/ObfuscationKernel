@@ -204,10 +204,11 @@ Status tty_gate(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thre
 
 bool tty_drain_outbox(Kernel &kernel)
 {
-    // Sending signals is kernel-lock work until WP7b: a free call leaves the
-    // outbox to the housekeeping drain (CPU 0's next pass), which also wakes
-    // a master writer stopped at a full outbox (WP7a).
+    // A free call leaves the outbox to the housekeeping drain (CPU 0's next
+    // pass), which also wakes a master writer stopped at a full outbox
+    // (WP7a); the drain's signals are signal state (WP7b).
     if (smp::in_kernel_free()) return false;
+    const SignalHold signal_hold;
     auto &scheduler = kernel.scheduler();
     bool drained = false;
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)

@@ -751,7 +751,7 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock &process, ThreadC
 
 ThreadControlBlock *SchedulerState::find_thread_by_tid(ThreadId tid)
 {
-    smp::check_exclusive("SchedulerState::find_thread_by_tid");
+    check_lookup("SchedulerState::find_thread_by_tid");
     if (!tid) return nullptr;
     for (auto &process : process_range())
     {
@@ -2426,7 +2426,7 @@ ThreadControlBlock *SchedulerState::find_thread(ProcessId pid, ThreadId tid)
 {
     // The caller's own thread; its siblings are looked up under the kernel lock.
     if (const auto *own = own_slot(pid); own && own->tid == tid && own->thread->tid == tid) return own->thread;
-    smp::check_exclusive("SchedulerState::find_thread");
+    check_lookup("SchedulerState::find_thread");
     if (auto *process = find(pid))
         for (auto &thread : process->thread_records())
             if (thread.tid == tid)

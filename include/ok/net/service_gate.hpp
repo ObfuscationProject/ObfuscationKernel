@@ -8,9 +8,11 @@
 // (and may resolve a page under mm) between service calls, which no class A
 // holder may do. Socket calls of every CPU serialize on it; they no longer
 // need the big kernel lock. The transmit backlog stays under net_stack,
-// taken inside the gate. Rank net_service (12) sits below every other gate,
-// so the holder may take mm, a provider gate or any spin lock, and a
-// kernel-lock holder may enter it; its holder never takes the kernel lock.
+// taken inside the gate. Rank net_service (13) sits above the signal gate
+// (12, WP7b: a signal holder may tear down socket state) and below every
+// other gate, so the holder may take mm, a provider gate or any spin lock,
+// and a kernel-lock holder may enter it; its holder never takes the kernel
+// lock or the signal gate.
 #include "ok/smp/gate.hpp"
 
 namespace ok::net

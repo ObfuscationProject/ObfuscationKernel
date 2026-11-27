@@ -27,6 +27,12 @@ void fail_runtime(const Status &status)
     runtime_failure.store_locked(status);
     started = false;
 }
+constinit smp::ServingGate<smp::LockRank::signal> signal_gate{};
+void check_signal_held(const char *site)
+{
+    if (smp::exclusive_armed.load(std::memory_order_relaxed) && !signal_gate.owned_by_current_cpu())
+        smp::count_check(smp::KernelCheck::held, site);
+}
 ShutdownOwner original_shutdown_owner{};
 // Admission is read by steps on every CPU without the kernel lock.
 std::atomic<bool> shutdown_admission_closed{};
@@ -52,6 +58,7 @@ Status retire_native_thread(sched::ThreadControlBlock &thread
 #endif
 )
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (linux_udp_receive_object(thread.owner, thread.tid).pool)
         return Status::busy("native thread retirement must first retire its Linux UDP receive owner");
     cpu_control_retire(thread); // Its hotplug record goes first (docs/modules/sysfs.md).
@@ -306,6 +313,7 @@ Status set_result(const sched::ProcessControlBlock &process, hw::UserFrame &fram
 
 void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     // exit_group (spec 4.8): no other thread of the group runs on a CPU from
     // here on, or the exit is left to the group itself. A kill accepted
     // before the claim decides the status.
@@ -376,6 +384,7 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
 }
 sched::ExitRequest owed_exit([[maybe_unused]] sched::ProcessId pid, sched::ExitRequest request)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #ifdef OK_PRIVATE_POLL_MASK
     // A fatal signal decision is applied: the signal state's record of it
     // names the signal (SIGKILL wins), and goes.
@@ -390,6 +399,7 @@ sched::ExitRequest owed_exit([[maybe_unused]] sched::ProcessId pid, sched::ExitR
 }
 bool deliver_pending_exit(Kernel &kernel, sched::ProcessId pid)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto request = kernel.scheduler().pending_exit(pid);
     if (!request) return false;
     *request = owed_exit(pid, *request);
@@ -704,6 +714,7 @@ Status runtime_status()
 }
 Status terminate_native_process(Kernel &kernel, u64 pid, u8 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     const auto *process = kernel.scheduler().find(pid);
     if (!pid || !process) return Status::not_found("native termination process not found");
     if (process->execution() != sched::ProcessExecution::user_process || process->state() == sched::ProcessState::created)

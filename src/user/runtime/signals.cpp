@@ -530,6 +530,7 @@ std::array<sched::SignalAltstack, memory::KernelEntryStackPool::capacity> privat
 // pid check; an entry made without the runtime kernel is found by its pid.
 PrivateSignalActions *private_signal_find(sched::ProcessId pid)
 {
+    check_signal_held("private_signal_find");
     if (!pid) return nullptr;
     if (runtime_kernel)
         if (const auto slot = runtime_kernel->scheduler().slot_of(pid);
@@ -541,9 +542,15 @@ PrivateSignalActions *private_signal_find(sched::ProcessId pid)
 
 PrivateSignalActions *private_signal_process(Kernel &kernel, sched::ProcessId pid)
 {
-    const auto *process = kernel.scheduler().find(pid);
-    if (!pid || !process || process->state() == sched::ProcessState::zombie ||
-        process->state() == sched::ProcessState::exited) return nullptr;
+    check_signal_held("private_signal_process");
+    // Lock-free slot tests (spec 3.2): the signal gate, not the kernel lock,
+    // keeps the entries; a process whose slot is not visible has none.
+    const auto lifecycle = kernel.scheduler().lifecycle_of(pid);
+    if (!pid || (lifecycle != sched::ProcessLifecycle::live && lifecycle != sched::ProcessLifecycle::exiting))
+        return nullptr;
+    if (const auto *process = kernel.scheduler().visible_process(pid);
+        !process || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited)
+        return nullptr;
     if (auto *entry = private_signal_find(pid)) return entry;
     const auto claim = [&](PrivateSignalActions &entry) -> PrivateSignalActions * {
         if (!entry.shared.reset({pid, pid, ++entry.epoch})) return nullptr;
@@ -557,10 +564,10 @@ PrivateSignalActions *private_signal_process(Kernel &kernel, sched::ProcessId pi
     // The process's own slot; its previous owner's process is gone.
     const auto slot = kernel.scheduler().slot_of(pid);
     if (slot && private_signal_actions[*slot].epoch != ~u64{0} &&
-        (!private_signal_actions[*slot].pid || !kernel.scheduler().find(private_signal_actions[*slot].pid)))
+        (!private_signal_actions[*slot].pid || !kernel.scheduler().visible_process(private_signal_actions[*slot].pid)))
         return claim(private_signal_actions[*slot]);
     for (auto &entry : private_signal_actions)
-        if ((!entry.pid || !kernel.scheduler().find(entry.pid)) && entry.epoch != ~u64{0})
+        if ((!entry.pid || !kernel.scheduler().visible_process(entry.pid)) && entry.epoch != ~u64{0})
             return claim(entry);
     return nullptr;
 }
@@ -600,6 +607,7 @@ PrivateProcessQueue *private_signal_shared(Kernel &kernel, sched::ProcessId pid)
 } // namespace
 void private_signal_retire(sched::ProcessId pid)
 {
+    const SignalHold hold;
     private_timer_retire(pid);
     private_jobctl_retire(pid);
     for (auto &entry : private_signal_actions)
@@ -616,6 +624,7 @@ void private_signal_retire(sched::ProcessId pid)
 }
 PrivateSignalQueue *private_signal_queue(const sched::ThreadControlBlock &thread)
 {
+    check_signal_held("private_signal_queue");
     if (!thread.entry_stack.pool || thread.entry_stack.slot >= private_signal_queues.size()) return nullptr;
     auto &queue = private_signal_queues[thread.entry_stack.slot];
     const PrivateSignalQueue::Identity identity{thread.owner, thread.tid, thread.entry_stack.generation};
@@ -628,6 +637,7 @@ PrivateSignalQueue *private_signal_queue(const sched::ThreadControlBlock &thread
 }
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease)
 {
+    const SignalHold hold;
     if (!lease.pool || lease.slot >= private_signal_queues.size()) return;
     auto &queue = private_signal_queues[lease.slot];
     if (queue.identity() != PrivateSignalQueue::Identity{pid, tid, lease.generation}) return;
@@ -713,6 +723,7 @@ bool private_signal_restorer(const sched::ProcessControlBlock &process, u64 &add
 } // namespace
 Status private_signal_fork(Kernel &kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto *parent_thread = kernel.scheduler().find_thread(parent, caller);
     auto *child_process = kernel.scheduler().find(child);
     if (!parent_thread || !child_process || child_process->record_count() == 0)
@@ -750,6 +761,7 @@ Status private_signal_fork(Kernel &kernel, sched::ProcessId parent, sched::Threa
 void private_signal_exec(Kernel &kernel, sched::ProcessControlBlock &process, PrivateSignalQueue *previous,
                          sched::SignalAltstack old_stack)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto *owner = private_signal_find(process.pid());
     auto *actions = owner ? &owner->table : nullptr;
     auto *next = private_signal_queue(process.leader());
@@ -1932,6 +1944,7 @@ bool private_signal_wait_call(Kernel &kernel, sched::ProcessControlBlock &proces
 } // namespace
 bool private_signal_wait_pending(Kernel &kernel)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     for (const auto &record : signal_waits.records())
     {
         if (record.phase == PrivateSignalWaitState::Phase::none) continue;
@@ -2060,9 +2073,13 @@ bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock
         return false;
     case sched::SchedulerState::WaitView::armed:
         // Its owner still runs and may change its wait objects: its own
-        // record decides, or the predicate for a wait not parked yet.
-        return thread.wait_class == sched::WaitClass::interruptible ||
-               (thread.wait_class == sched::WaitClass::unknown && private_signal_admit_blocked(kernel, process, thread));
+        // record decides, or for a wait not parked yet the predicate under
+        // the kernel lock (which every locked arm site holds). A generator in
+        // a free syscall (a kill without the kernel lock, WP7b) must not read objects
+        // their owner is still changing: it takes the wait as interruptible,
+        // and the owner's resume re-evaluates it.
+        if (thread.wait_class != sched::WaitClass::unknown) return thread.wait_class == sched::WaitClass::interruptible;
+        return smp::in_kernel_free() || private_signal_admit_blocked(kernel, process, thread);
     case sched::SchedulerState::WaitView::parked:
         break;
     }
@@ -2093,6 +2110,7 @@ bool private_wait_signal_ready(Kernel &kernel, const sched::ProcessControlBlock 
 }
 void private_signal_probe(Kernel &kernel, sched::ProcessControlBlock &process)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto &scheduler = kernel.scheduler();
     if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited) return;
     for (auto &thread : process.live_threads())
@@ -2102,8 +2120,23 @@ void private_signal_probe(Kernel &kernel, sched::ProcessControlBlock &process)
         if (view == sched::SchedulerState::WaitView::not_waiting || !private_wait_interruptible(kernel, process, thread))
             continue;
         // The per-family readiness the resume settles (a pending signal that
-        // interrupts the wait, or an ignored one a signal wait discards).
-        if (!private_wait_signal_ready(kernel, process, thread, 0)) continue;
+        // interrupts the wait, or an ignored one a signal wait discards). It
+        // reads the waiter's objects and syscall origin records, which only
+        // their owner or a kernel-lock holder may: a generator in a free
+        // syscall (WP7b) decides from signal state alone (spec 4.7): a
+        // signal wait is probed, any other interruptible waiter when a pending
+        // signal it does not block would interrupt it; the resume parks again
+        // what the wait's own readiness does not end.
+        if (!smp::in_kernel_free())
+        {
+            if (!private_wait_signal_ready(kernel, process, thread, 0)) continue;
+        }
+        else if (!signal_waits.find(thread))
+        {
+            u32 pending{};
+            sched::SignalAction action{};
+            if (!private_signal_interrupting(kernel, process, thread, pending, action)) continue;
+        }
         // A parked waiter is queued (a stopped or frozen group keeps the
         // probe for its continue or thaw); an armed one is queued by put_prev.
         if (view == sched::SchedulerState::WaitView::armed) static_cast<void>(scheduler.probe_armed(process, thread));
@@ -2164,6 +2197,8 @@ i64 native_process_kill_one(Kernel &kernel, user::ProcessSignalSender sender, u6
 }
 i64 private_process_kill(Kernel &kernel, const sched::ProcessControlBlock &sender, u64 raw_pid, u64 raw_signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
+    const TaskTableLookup table{kernel.scheduler().task_table_lock()};
     const auto captured = user::process_signal_sender(sender);
     if (static_cast<i32>(raw_pid) > 0)
         return private_process_kill_one(kernel, captured, raw_pid, raw_signal);
@@ -2176,6 +2211,8 @@ i64 private_process_kill(Kernel &kernel, const sched::ProcessControlBlock &sende
 } // namespace
 i64 native_process_kill(Kernel &kernel, const sched::ProcessControlBlock &sender, u64 raw_pid, u64 raw_signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
+    const TaskTableLookup table{kernel.scheduler().task_table_lock()};
     const auto captured = user::process_signal_sender(sender);
     if (static_cast<i32>(raw_pid) > 0)
         return native_process_kill_one(kernel, captured, raw_pid, raw_signal);
@@ -2195,6 +2232,7 @@ bool private_signal_ignored(Kernel &kernel, sched::ProcessId pid, u32 signal)
 PrivateTimerSend private_timer_signal(Kernel &kernel, sched::ProcessControlBlock &process,
                                       sched::ThreadId tid, sched::PendingSignalInfo info, bool replay)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     using Codec = SignalActionCodec<private_signal_profile>;
     const auto signal = info.signal;
     if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited ||
@@ -2232,9 +2270,19 @@ PrivateTimerSend private_timer_signal(Kernel &kernel, sched::ProcessControlBlock
     default: return PrivateTimerSend::retry;
     }
 }
+// A sigreturn whose frame cannot be restored ends the process with SIGSEGV.
+// Under the kernel lock it exits now; a call dispatched without it (a free
+// syscall, WP7b) leaves a pending exit that the thread applies at its next
+// pick, since the exit's teardown still needs the kernel lock.
+void private_signal_frame_fault(Kernel &kernel, sched::ProcessId pid)
+{
+    if (!smp::in_kernel_free()) finish(kernel, pid, 0, 11);
+    else request_group_exit(kernel, pid, {0, 11});
+}
 bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
                          sched::ThreadControlBlock &thread, bool &complete, i64 &result)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (process.resources().personality != Personality::linux) return false;
     if (private_signal_wait_call(kernel, process, thread, complete, result)) return true;
     if (private_timer_call(kernel, process, thread, result)) return true;
@@ -2255,6 +2303,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
         !is(Operation::sigaltstack)) return false;
     if (is(Operation::kill))
     {
+        const TaskTableLookup table{kernel.scheduler().task_table_lock()};
         result = private_process_kill(kernel, process, call.arguments[0], call.arguments[1]);
         return true;
     }
@@ -2279,6 +2328,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
         std::array<u64, 6> arguments{};
         for (usize index = 0; index < arguments.size(); ++index)
             arguments[index] = call.arguments[index];
+        const TaskTableLookup table{kernel.scheduler().task_table_lock()};
         result = user::send_directed_signal<private_signal_profile>(kernel.scheduler(), process,
             is(Operation::tkill), arguments,
             [&](sched::ProcessControlBlock &recipient, sched::ThreadControlBlock &target,
@@ -2343,7 +2393,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
             readiness->stage_sigreturn(identity, thread.native_frame, restored.frame, capability);
         complete = false;
         thread.syscall_pending = false;
-        if (!valid) finish(kernel, process.pid(), 0, 11);
+        if (!valid) private_signal_frame_fault(kernel, process.pid());
         else
         {
             auto stack = *private_signal_altstack(thread);
@@ -2370,7 +2420,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
             private_signal_stack_size);
         complete = false;
         thread.syscall_pending = false;
-        if (!valid) finish(kernel, process.pid(), 0, 11);
+        if (!valid) private_signal_frame_fault(kernel, process.pid());
         else if (!readiness->publish_sigreturn(identity, thread.native_frame, capability))
         { runtime_failure = Status::fault("private n64 return publication lost readiness"); started = false; }
 #elif defined(OK_PRIVATE_MIPS_O32_SIGNAL)
@@ -2388,7 +2438,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
             private_signal_stack_size);
         complete = false;
         thread.syscall_pending = false;
-        if (!valid) finish(kernel, process.pid(), 0, 11);
+        if (!valid) private_signal_frame_fault(kernel, process.pid());
         else if (!readiness->publish_sigreturn(identity, thread.native_frame, capability))
         { runtime_failure = Status::fault("private MIPS return publication lost readiness"); started = false; }
         // No normal completion: edited v0 and a3 belong to the restored frame.
@@ -2402,7 +2452,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
         // cache overrides r2 on entry. Pending SIGFPE is selected before entry.
         complete = false;
         thread.syscall_pending = false;
-        if (!valid) finish(kernel, process.pid(), 0, 11);
+        if (!valid) private_signal_frame_fault(kernel, process.pid());
 #else
         PrivateSignalFrame::Restored restored;
 #if defined(__arm__)
@@ -2421,7 +2471,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
 #endif
         complete = false;
         thread.syscall_pending = false;
-        if (!valid) finish(kernel, process.pid(), 0, 11);
+        if (!valid) private_signal_frame_fault(kernel, process.pid());
         else
         {
             thread.native_frame = restored.frame;
@@ -2453,6 +2503,7 @@ bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
 }
 Status private_child_exit_commit(Kernel &kernel, PrivateChildExit::Completion &completion)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     PrivateChildExit::Notification notification{};
     const auto status = PrivateChildExit::commit(kernel.scheduler(), completion, private_signal_find, notification);
     if (!status) return status;
@@ -2481,6 +2532,7 @@ Status private_child_exit_commit(Kernel &kernel, PrivateChildExit::Completion &c
 
 bool private_child_reap(Kernel &kernel)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     sched::OrphanReapProgress progress{};
     const auto status = kernel.scheduler().reap_orphans_checked(progress);
     if (native_signal_diagnostics && (progress.reaped || !status))
@@ -2496,6 +2548,7 @@ bool private_child_reap(Kernel &kernel)
 #endif
 void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadId tid)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     if (process.resources().personality != Personality::linux) return;
     // Signal queues are written under the kernel lock until WP7b: a free call
@@ -2765,6 +2818,7 @@ bool private_linux_udp_signal_complete(Kernel &kernel, sched::ProcessControlBloc
 // fixtures keep their state; only departed Linux UDP receives are retired.
 Status private_signal_before_process_reap(sched::SchedulerState &scheduler)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (runtime_kernel && &runtime_kernel->scheduler() == &scheduler)
         if (auto status = prune_departed_linux_udp_receives(*runtime_kernel); !status) return status;
     return Status::success();

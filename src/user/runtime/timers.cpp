@@ -520,6 +520,7 @@ bool private_timer_call(Kernel &kernel, sched::ProcessControlBlock &process,
 
 bool private_timer_service(Kernel &kernel, u64 now)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     bool pending = false;
     for (auto &timers : process_timers)
     {
@@ -534,6 +535,7 @@ bool private_timer_service(Kernel &kernel, u64 now)
 
 void private_timer_service_due(Kernel &kernel, u64 now, std::span<const u16> slots)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     for (const auto slot : slots)
     {
         if (slot >= process_timers.size()) continue;

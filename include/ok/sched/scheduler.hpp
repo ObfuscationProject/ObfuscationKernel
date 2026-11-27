@@ -1424,6 +1424,21 @@ class SchedulerState
         check_lookup("SchedulerState::processes");
         return {slots_.data(), slots_.size()};
     }
+    // Lock-free slot tests (spec 3.2): the visible process named `pid`, and
+    // its slot's lifecycle (free when no slot names it). The PCB pointer is
+    // valid only under a pin, the CPU slot or the task table; callers that
+    // hold none use it only for state their own lock orders (the runtime's
+    // signal records, under the signal gate).
+    [[nodiscard]] const ProcessControlBlock *visible_process(ProcessId pid) const
+    {
+        const auto *slot = visible_slot(pid);
+        return slot ? &slot->pcb : nullptr;
+    }
+    [[nodiscard]] ProcessLifecycle lifecycle_of(ProcessId pid) const
+    {
+        const auto *slot = visible_slot(pid);
+        return slot ? slot->state() : ProcessLifecycle::free;
+    }
     // A lookup's protection: the task table on this CPU, else the kernel lock.
     void check_lookup(const char *site) const
     {

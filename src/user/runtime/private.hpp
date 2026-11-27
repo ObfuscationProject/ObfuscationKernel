@@ -2,6 +2,7 @@
 // Private to the native runtime units (src/user/runtime.cpp and src/user/runtime/).
 // The runtime is one serialized boot-CPU owner; every declaration here has
 // exactly one definition in one unit, and all state is constant-initialized.
+#include "ok/smp/gate.hpp"
 #include "ok/user/native_signal_config.hpp"
 #include "ok/uapi/signal.h"
 #include "ok/uapi/job_control.h"
@@ -986,6 +987,56 @@ RobustWalkReport retire_robust(Kernel &kernel, sched::ProcessControlBlock &proce
 void clear_child_tid(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadLocalState &tls, bool peers);
 void clear_group_tids(Kernel &kernel, sched::ProcessControlBlock &process);
 void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal = 0);
+// The signal gate (WP7b): one class B gate (rank `signal`, above the kernel
+// lock) over the runtime's signal state: the per-process actions, queues
+// and records (private_signal_actions), the per-thread queues and
+// altstacks, the threads' signal masks, the signal-wait and poll-mask
+// records, owed kernel signals and the timer tables. Every path that reads
+// or writes that state holds it: the signal calls (which then need no
+// kernel lock), and under the kernel lock the delivery, the interrupted-wait
+// resumes, the park's owner check, housekeeping, and the process and wait
+// calls. Its holder may copy to and from user memory (class B) but never
+// takes the kernel lock; a group quiesce releases it while it waits (rule
+// W0). A hold is re-entrant on its CPU.
+extern constinit smp::ServingGate<smp::LockRank::signal> signal_gate;
+class SignalHold final
+{
+  public:
+    SignalHold() noexcept : entered_(!signal_gate.owned_by_current_cpu() && signal_gate.enter().ok()) {}
+    ~SignalHold()
+    {
+        if (entered_) signal_gate.leave();
+    }
+    SignalHold(const SignalHold &) = delete;
+    SignalHold &operator=(const SignalHold &) = delete;
+
+  private:
+    bool entered_;
+};
+// The task table for a signal call's lookups of other processes and their
+// generation (spec 3.2 (c), 4.7), which a kill made without the kernel lock
+// needs; re-entrant on its CPU. No user copy may run under it.
+class TaskTableLookup final
+{
+  public:
+    explicit TaskTableLookup(sched::TaskTableLock &lock) noexcept : lock_(lock), taken_(!lock.owned_by_current_cpu())
+    {
+        if (taken_) lock_.lock();
+    }
+    ~TaskTableLookup()
+    {
+        if (taken_) lock_.unlock();
+    }
+    TaskTableLookup(const TaskTableLookup &) = delete;
+    TaskTableLookup &operator=(const TaskTableLookup &) = delete;
+
+  private:
+    sched::TaskTableLock &lock_;
+    bool taken_;
+};
+// Counts held_asserts when the runtime armed its checks and this CPU does not
+// hold the signal gate.
+void check_signal_held(const char *site);
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
 // Ordinary bounded boot-CPU service; diagnostics have a separate Debug gate.
 inline constexpr auto private_signal_profile = lu::configured_native_profile();

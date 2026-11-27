@@ -25,15 +25,32 @@ static_assert(arch::execution::fixed_space_slots ==
 // The runtime's side of quiesce_group: the kernel lock (released while the
 // claimer waits, taken again serving this CPU's device lines), this CPU's
 // interrupts and the monotonic clock.
+// The holds a group quiesce releases while it waits for other CPUs (rule
+// W0): the kernel lock and the signal gate (WP7b), which a sibling may need
+// to reach its put_prev. They are taken again in rank order.
 struct RuntimeQuiesceHost
 {
-    bool kernel_lock_held() const { return smp::kernel_lock.owned_by_current_cpu(); }
-    void release_kernel_lock() { smp::bkl_unlock(); }
+    bool kernel_lock_held() const
+    {
+        return smp::kernel_lock.owned_by_current_cpu() || signal_gate.owned_by_current_cpu();
+    }
+    void release_kernel_lock()
+    {
+        signal_held_ = signal_gate.owned_by_current_cpu();
+        kernel_held_ = smp::kernel_lock.owned_by_current_cpu();
+        if (signal_held_) signal_gate.leave();
+        if (kernel_held_) smp::bkl_unlock();
+    }
     void retake_kernel_lock()
     {
-        interrupt::lock_kernel_serving_interrupts();
-        smp::bkl_mark_work();
+        if (kernel_held_)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            smp::bkl_mark_work();
+        }
+        if (signal_held_) static_cast<void>(signal_gate.enter());
     }
+    bool kernel_held_{}, signal_held_{};
     void serve() { interrupt::serve_local_interrupts(); }
     u64 now_ns() const
     {

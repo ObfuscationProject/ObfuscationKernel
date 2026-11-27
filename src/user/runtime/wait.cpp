@@ -54,6 +54,7 @@ void emit_poll_arm(const PollWait &wait)
 } // namespace
 void cancel_poll(Kernel &kernel, memory::ObjectHandle object, std::string_view reason, i64 result)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto found = poll_objects.resolve(object);
     if (!found)
     {
@@ -210,6 +211,7 @@ constexpr u64 poll_retry_ns = 10'000'000;
 Result<usize> arm_poll(Kernel &kernel, sched::ThreadControlBlock &thread, memory::ObjectHandle object, PollWait &wait,
                        bool rearm)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto &scheduler = kernel.scheduler();
     auto registration = scheduler.register_current_wait(sched::ThreadWaitReason::poll, 0);
     if (!registration) return registration.status();
@@ -626,6 +628,7 @@ void finish_poll_timeout(const hw::AddressSpace &space, const PollTimeoutOutput 
 
 i64 begin_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, sched::SignalMask requested)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #ifdef OK_PRIVATE_POLL_MASK
     auto *process = kernel.scheduler().find(pid);
     auto *thread = kernel.scheduler().current_thread();
@@ -641,6 +644,7 @@ i64 begin_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, sched::SignalMa
 }
 void finish_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, bool complete)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #ifdef OK_PRIVATE_POLL_MASK
     auto *thread = kernel.scheduler().current_thread();
     if (complete && thread && thread->owner == pid) poll_signal_masks.restore(*thread);

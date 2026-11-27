@@ -278,6 +278,7 @@ void jobctl_orphan_pass(Kernel &kernel, sched::ProcessId pid, sched::ProcessId p
 
 bool private_jobctl_discard_stop(Kernel &kernel, const sched::ProcessControlBlock &process, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     // Linux get_signal: TSTP, TTIN and TTOU to an orphaned group are dropped,
     // and init (SIGNAL_UNKILLABLE) never stops on a default action. The signal
     // is in the recipient's numbering: native SIGSTOP is 19, Linux MIPS is 23.
@@ -287,6 +288,7 @@ bool private_jobctl_discard_stop(Kernel &kernel, const sched::ProcessControlBloc
 
 void private_jobctl_stop(Kernel &kernel, sched::ProcessControlBlock &process, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (process.job_control().stopped) return;
     // Under the task table (spec 4.9): stop_process sets the flag under the
     // task lock and kicks every CPU running a thread of the process out of
@@ -303,6 +305,7 @@ void private_jobctl_stop(Kernel &kernel, sched::ProcessControlBlock &process, u3
 
 void private_jobctl_settle(Kernel &kernel)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     for (auto &process : kernel.scheduler().processes())
     {
         if (process.resources().personality != Personality::linux || process.job_control().stopped ||
@@ -450,6 +453,7 @@ JobSignalOutcome generate_signal(Kernel &kernel, sched::ProcessControlBlock &rec
 JobSignalOutcome private_generate_signal(Kernel &kernel, sched::ProcessControlBlock &recipient,
                                          const JobSignalRequest &request)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     const auto &numbering = jobctl_numbering(recipient);
     const auto signal = request.info.signal;
     const bool lineage = signal && signal <= numbering.max &&
@@ -469,6 +473,7 @@ JobSignalOutcome private_generate_signal(Kernel &kernel, sched::ProcessControlBl
 // queued on the parent before the child existed cannot miss the child.
 void private_fork_condemn(Kernel &kernel, sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (process.resources().personality != Personality::linux || process.pid() == sched::user_init_pid) return;
     auto *state = private_signal_process(kernel, process.pid());
     if (!state || state->group_kill || state->deferred_fatal) return;
@@ -495,6 +500,7 @@ void private_fork_condemn(Kernel &kernel, sched::ProcessControlBlock &process, c
 bool private_jobctl_admit_blocked(Kernel &kernel, const sched::ProcessControlBlock &recipient,
                                   const sched::ThreadControlBlock &target, i32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     const auto &numbering = jobctl_numbering(recipient);
     const auto value = static_cast<u32>(signal);
     return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont ||
@@ -503,6 +509,7 @@ bool private_jobctl_admit_blocked(Kernel &kernel, const sched::ProcessControlBlo
 
 KernelSignalSend send_kernel_process_signal(Kernel &kernel, sched::ProcessId pid, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto *recipient = kernel.scheduler().find(pid);
     if (!recipient || recipient->execution() != sched::ProcessExecution::user_process ||
         recipient->state() == sched::ProcessState::created || jobctl_completed(*recipient))
@@ -523,6 +530,7 @@ KernelSignalSend send_kernel_process_signal(Kernel &kernel, sched::ProcessId pid
 
 KernelGroupSignal send_kernel_group_signal(Kernel &kernel, sched::ProcessId group, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     // The group is enumerated and signalled under the task table (spec 4.7).
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
     // Snapshot PIDs only; each send may change the process table.
@@ -545,6 +553,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel &kernel, sched::ProcessId grou
 
 bool private_jobctl_service(Kernel &kernel)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     for (auto &entry : jobctl_owed)
     {
         if (!entry.bits) continue;
@@ -581,6 +590,7 @@ void private_jobctl_discard_owed(sched::ProcessId pid, u32 signal)
 bool private_signal_ignored_or_blocked(Kernel &kernel, const sched::ProcessControlBlock &process,
                                        const sched::ThreadControlBlock &thread, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     const auto translated = job::translate(job::native, jobctl_numbering(process), signal);
     auto *state = translated ? private_signal_process(kernel, process.pid()) : nullptr;
     if (!state) return false;
@@ -603,6 +613,7 @@ bool private_group_orphaned(Kernel &kernel, sched::ProcessId group)
 BackgroundAccess private_terminal_background(Kernel &kernel, sched::ProcessControlBlock &caller,
                                              sched::ThreadControlBlock &thread, u32 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (private_signal_ignored_or_blocked(kernel, caller, thread, signal))
         return signal == job::native.ttin ? BackgroundAccess::io_error : BackgroundAccess::allowed;
     const auto group = caller.process_group_id();
@@ -622,6 +633,7 @@ BackgroundAccess private_terminal_background(Kernel &kernel, sched::ProcessContr
 i64 private_job_control_park(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
                              u64 key, i32 fd, bool &complete)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::job_control, key);
     if (!ticket) return error(ticket.status());
     thread.console_wait_epoch = 0;
@@ -639,6 +651,7 @@ i64 private_job_control_park(Kernel &kernel, sched::ProcessControlBlock &process
 
 i64 native_signal_action(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     // Order: sigsetsize, act copy, number, KILL/STOP, handler, flags/mask,
     // SIGCHLD SIG_IGN, commit, oact copy (a fault there follows the commit).
     if (a[3] != 8) return -22;
@@ -954,6 +967,7 @@ bool private_terminal_signal_complete(Kernel &kernel, sched::ProcessControlBlock
 // and runs __tty_check_change again: a new signal, EIO, or the call itself.
 void private_terminal_park_settle(Kernel &kernel)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     for (auto &process : kernel.scheduler().processes())
     {
         if (process.resources().personality != Personality::linux || process.job_control().stopped) continue;

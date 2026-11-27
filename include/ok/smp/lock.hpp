@@ -22,7 +22,8 @@ namespace ok::smp
 enum class LockRank : u8
 {
     big_kernel = 10,
-    net_service = 12,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
+    signal = 12,        // The runtime's signal state (WP7b): one gate, above the kernel lock.
+    net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
     vfs_namespace = 14, // Mount table and mount crossing (shared gate).
     ofd_position = 16,  // One open description's offset and flags across one I/O.
     fs_provider = 18,   // A filesystem's operation gate (a hold recorded by the gate).
