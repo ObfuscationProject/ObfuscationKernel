@@ -153,6 +153,10 @@ void test_current_thread_exec_and_fork()
     MemoryMap empty;
     CHECK(f.scheduler.replace_image(parent, f.context, empty));
     CHECK(f.scheduler.find(parent)->record_count() == 1);
+    // The new leader keeps the caller's CPU until the step's put_prev.
+    CHECK(f.scheduler.current_thread() && f.scheduler.current_thread()->tid == first_tid &&
+          f.scheduler.current_thread()->state == ProcessState::runnable);
+    f.scheduler.put_prev(0);
     CHECK(!f.scheduler.current_thread());
     CHECK(!f.scheduler.complete_wait(second_again, WaitCompletion::ready));
     CHECK(!f.scheduler.complete_wait(first_wait, WaitCompletion::timeout));
@@ -529,7 +533,14 @@ void test_queue_path_exec_from_sibling()
         CHECK(f.thread(pid).on_cpu == no_cpu && f.thread(pid).queued_cpu == no_cpu);
         f.run(pid, sibling.value());
         CHECK(f.scheduler.replace_image(pid, user, {}));
-        CHECK(f.scheduler.find(pid)->record_count() == 1 && !f.scheduler.cpu_slot(0).occupied());
+        // The leader takes the caller's CPU slot; the step's put_prev queues
+        // it, so no lock-free pick elsewhere starts it while exec finishes.
+        CHECK(f.scheduler.find(pid)->record_count() == 1 && f.scheduler.cpu_slot(0).occupied());
+        CHECK(f.scheduler.current_tid(0) == pid && f.thread(pid).on_cpu == 0);
+        CHECK(f.thread(pid).state == ProcessState::runnable && f.thread(pid).queued_cpu == no_cpu);
+        CHECK(f.scheduler.run_queue(0).size() == 0 && f.scheduler.audit_queues() == 0);
+        f.scheduler.put_prev(0);
+        CHECK(!f.scheduler.cpu_slot(0).occupied() && f.thread(pid).on_cpu == no_cpu);
         CHECK(f.thread(pid).state == ProcessState::runnable && f.thread(pid).queued_cpu == 0);
         CHECK(f.scheduler.run_queue(0).size() == 1 && f.scheduler.audit_queues() == 0);
         // The loader's install gives the new image its native context.

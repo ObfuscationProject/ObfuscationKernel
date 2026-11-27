@@ -389,6 +389,25 @@ void exec_quiesces_free_siblings()
 // its turn: a secondary that held the token gave it back before the lock.
 void housekeeping_token_exclusion()
 {
+    // A secondary skips while CPU 0 holds its turn, and leaves the lock and
+    // the token as it found them. Forced here: the contended run below need
+    // not overlap on a host that serializes its threads.
+    {
+        const smp::ScopedHostedCpu hosted{0};
+        ModelStepLock lock;
+        const user::native::HousekeepingTurn turn{lock, true};
+        CHECK(turn && smp::housekeeping.owned_by_current_cpu());
+        std::thread secondary{[] {
+            const smp::ScopedHostedCpu other{1};
+            ModelStepLock lock;
+            const user::native::HousekeepingTurn skipped{lock, false};
+            CHECK(!skipped && !lock.held() && !smp::kernel_lock.owned_by_current_cpu());
+            CHECK(!smp::housekeeping.owned_by_current_cpu());
+        }};
+        secondary.join();
+        CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
+    }
+    CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
     constexpr usize passes = 20000;
     std::atomic<usize> inside{0};
     std::array<std::atomic<usize>, cpus> turns{}, skips{};
@@ -438,7 +457,9 @@ void housekeeping_token_exclusion()
         secondary_turns += turns[cpu].load();
         secondary_skips += skips[cpu].load();
     }
-    CHECK(secondary_turns > 0 && secondary_skips > 0);
+    // Every secondary pass either swept or skipped; how many collided
+    // depends on how the host interleaves the threads.
+    CHECK(secondary_turns > 0 && secondary_turns + secondary_skips == passes * (cpus - 1));
     expect_clean_checks();
     std::printf("housekeeping_turn passes=%zu cpu0=%zu secondary_turns=%zu secondary_skips=%zu\n", passes,
                 turns[0].load(), secondary_turns, secondary_skips);

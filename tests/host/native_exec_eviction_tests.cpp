@@ -193,6 +193,20 @@ i64 exec(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller, bool &com
 }
 // The old eviction report is gone: a quiesced exec takes no entry over.
 bool nothing_reported() { return console::view().find("OK_NATIVE_EXEC_EVICT") == std::string_view::npos; }
+// The new image's leader takes the exec caller's CPU (0) and is queued only
+// by that step's put_prev: picks take no kernel lock, so a leader queued
+// inside exec could start elsewhere before the exec finished.
+void step_queues_leader(Kernel &kernel, sched::ProcessId pid)
+{
+    const auto &leader = process(kernel, pid).leader();
+    EXPECT(leader.state == sched::ProcessState::runnable && leader.on_cpu == 0 &&
+           leader.queued_cpu == sched::no_cpu && kernel.scheduler().current_tid(0) == pid);
+    smp::bkl_lock(); // The exec's step still holds the kernel lock.
+    kernel.scheduler().put_prev(0);
+    smp::bkl_unlock();
+    EXPECT(leader.state == sched::ProcessState::runnable && leader.on_cpu == sched::no_cpu &&
+           leader.queued_cpu != sched::no_cpu && kernel.scheduler().current_tid(0) == 0);
+}
 // A quiesced sibling is off its CPU with its frame, lease and pending call,
 // and is queued again once the group thawed.
 void thawed(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, uptr pc, bool pending)
@@ -328,7 +342,7 @@ void exec_quiesces_leader(Kernel &kernel)
     EXPECT(native::runtime_status().ok() && native::started);
     auto &p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && p.leader().entry_stack == leader_lease);
-    EXPECT(p.leader().on_cpu == sched::no_cpu && p.leader().queued_cpu != sched::no_cpu);
+    step_queues_leader(kernel, g.pid);
     EXPECT(native::entry_stacks.validate_inactive(leader_lease, {g.pid, g.pid}));
     EXPECT(!native::entry_stacks.validate_inactive(caller_lease, {g.pid, g.sibling}));
     EXPECT(native::entry_stacks.accounting().active_slots == 0);
@@ -517,8 +531,7 @@ void leaseless_leader_exec(Kernel &kernel)
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && p.leader().entry_stack.pool);
     EXPECT(p.leader().entry_stack != sibling_lease && p.leader().entry_stack != caller_lease);
     // The revived leader is queued: nothing else would select the new image.
-    EXPECT(p.leader().state == sched::ProcessState::runnable && p.leader().on_cpu == sched::no_cpu &&
-           p.leader().queued_cpu != sched::no_cpu);
+    step_queues_leader(kernel, g.pid);
     EXPECT(!native::entry_stacks.validate_inactive(sibling_lease, {g.pid, g.sibling}));
     EXPECT(!native::entry_stacks.validate_inactive(caller_lease, {g.pid, caller.value()}));
     EXPECT(native::entry_stacks.accounting().active_slots == 0 &&
@@ -560,8 +573,7 @@ void exec_drops_leader_hotplug_request(Kernel &kernel)
     EXPECT(p.leader().wait_registration.ticket() == ticket && !p.leader().wait_registration.active());
     // The parked leader carries the new image: nothing but its queue entry
     // would select it, and its placement mirrors match.
-    EXPECT(p.leader().state == sched::ProcessState::runnable && p.leader().on_cpu == sched::no_cpu &&
-           p.leader().queued_cpu != sched::no_cpu);
+    step_queues_leader(kernel, g.pid);
     EXPECT(kernel.scheduler().audit_queues() == 0);
     EXPECT(kernel.scheduler().thread_affinity(p, p.leader()) == 0x1);
     EXPECT(smp::hotplug::pending() == 0 && !smp::hotplug::finished(p.leader().entry_stack.slot));
