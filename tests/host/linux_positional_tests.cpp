@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <tuple>
+#include <utility>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -137,7 +138,10 @@ class FaultNode final : public fs::Node
     fs::Metadata info{};
     bool fail_metadata{}, fail_read{}, fail_write{};
     mutable usize reads{}, last_offset{}, last_count{};
-    usize writes{};
+    usize writes{}, appends{};
+    // Bytes another description appends between a positioned O_APPEND
+    // write's capacity check and its write (another CPU, no kernel lock).
+    usize raced{};
     std::string_view name() const override { return "positional-fault"; }
     fs::Metadata metadata() const override { return info; }
     Result<fs::Metadata> query_metadata() const override
@@ -152,6 +156,11 @@ class FaultNode final : public fs::Node
     {
         ++writes;last_offset=offset;last_count=bytes.size();
         return fail_write?Status::io_error():Status::success();
+    }
+    Result<usize> append(std::span<const std::byte> bytes) override
+    {
+        ++appends;info.size+=std::exchange(raced,0);
+        return Node::append(bytes);
     }
     fs::Node *lookup(std::string_view) override { return nullptr; }
     Status create(std::string_view,fs::NodeType) override { return Status::unsupported(); }
@@ -273,6 +282,10 @@ void positional(Kernel &kernel, sched::ProcessId parent, usize number_slot, std:
     CHECK(write(fd,output,1,0)==-75 && fault.writes==writes && position()==2);
     fault.info.size=17;
     CHECK(write(fd,output,1,3)==1 && fault.last_offset==17 && position()==2);
+    // The write is the provider's atomic append: it lands at the end the
+    // provider finds then, not at the size the capacity check read.
+    auto appends=fault.appends;fault.raced=5;
+    CHECK(write(fd,output,1,3)==1 && fault.appends==appends+1 && fault.last_offset==22 && position()==2);
     description->node=original;CHECK(kernel.posix().fcntl(fd,posix::f_SETFL,0));
     CHECK(kernel.posix().unlink("/positioned-model"));
     auto child=kernel.posix().fork(parent);CHECK(child);

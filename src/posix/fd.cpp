@@ -835,10 +835,19 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
         if (!append) position.release();
         if (append)
         {
+            // The size bounds the capacity check only. The write itself is
+            // the provider's atomic append (Node::append, spec 4.13), as
+            // write()'s: another description's append, on another CPU
+            // without the kernel lock, may move the end meanwhile.
             auto metadata = entry->node->query_metadata();
             if (!metadata)
                 return metadata.status();
             offset = metadata.value().size;
+            if (offset > maximum_offset || in.size() > maximum_offset - offset)
+                return Status::overflow("positioned write exceeds native offset capacity");
+            if (auto appended = entry->node->append(in); !appended)
+                return appended.status();
+            return in.size();
         }
         if (offset > maximum_offset || in.size() > maximum_offset - offset)
             return Status::overflow("positioned write exceeds native offset capacity");
