@@ -197,10 +197,13 @@ sched::PinnedDescription PosixService::pin(Fd fd) const
     // Only the caller's own thread closes a single-threaded process's slots.
     const auto bound = caller();
     const bool shared = !bound.process || bound.process->live_count() > 1;
-    // The pin changes only the description's reference, never the table.
-    auto pinned = scheduler_->pin_descriptor(const_cast<sched::ProcessResources &>(resources()), fd, shared);
-    if (pinned && expectation_refuses(fd, pinned.id())) return {};
-    return pinned;
+    // The pin changes only the description's reference, never the table. An
+    // expectation (a free call's) pins its own description or none.
+    std::optional<u16> required{};
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size() && expectations_[cpu].fd >= 0 &&
+                                             expectations_[cpu].fd == fd)
+        required = expectations_[cpu].id;
+    return scheduler_->pin_descriptor(const_cast<sched::ProcessResources &>(resources()), fd, shared, required);
 }
 void PosixService::expect_description(Fd fd, u16 id)
 {

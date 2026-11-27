@@ -1,8 +1,9 @@
 // Files and IPC locks of smp-scaling WP5 (spec 3.6, 4.13) on the real spin
 // locks (OK_HOSTED_LOCK_MODEL) with the lock-order checks on (OK_LOCK_DEBUG):
-// a close racing a pinned read, two threads reserving and publishing
-// descriptor slots (the openat reservation), a pipe reader arming against a
-// writer (no lost wake), and the AF_UNIX rights collection racing a send.
+// a close racing a pinned read and a free call's pin drop, two threads
+// reserving and publishing descriptor slots (the openat reservation), a pipe
+// reader arming against a writer (no lost wake), and the AF_UNIX rights
+// collection racing a send.
 // Host threads stand in for CPUs; no AP starts, no IPI is sent and no guest
 // runs (scope=model). The kernel still runs these paths under the big kernel
 // lock; the model checks that the fine locks alone keep them correct.
@@ -214,6 +215,75 @@ void close_versus_pinned_read()
     expect_clean_checks();
     std::printf("close_vs_pinned_read rounds=%zu pinned=%zu late=%zu read=%zu\n", rounds, pinned_rounds.load(),
                 late_pins.load(), read_bytes.load());
+}
+
+// A free syscall's pin dropped against a sibling's close (smp-scaling WP6,
+// entry.cpp drop_route_pin): a CPU without the kernel lock drops its
+// reference only when it is not the description's last
+// (release_unless_last); a last one stays with the pin until reset() (the
+// kernel takes its lock for it), so the provider, socket and terminal
+// release never runs from the unlocked drop. Either order retires the
+// description exactly once.
+void close_versus_pin_drop()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto &resources = f.resources(pid);
+    constexpr usize rounds = 20000;
+    Barrier barrier{2};
+    std::atomic<usize> dropped{0}, kept{0};
+    Order order;
+    std::array<i32, 2> fds{};
+    std::thread closer([&] {
+        const smp::ScopedHostedCpu cpu{1};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            barrier.arrive_and_wait();
+            delay(round, 1);
+            order.before(round, 1);
+            CHECK(f.scheduler.close_descriptor(resources, fds[0]));
+            order.after(round, 1);
+            barrier.arrive_and_wait();
+        }
+    });
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            auto created = f.scheduler.create_pipe(resources);
+            CHECK(created);
+            fds = created.value();
+            const auto reader = f.description(pid, fds[0]);
+            auto pinned = f.scheduler.pin_descriptor(resources, fds[0], true);
+            CHECK(pinned && pinned.referenced() && pinned.id() == reader);
+            barrier.arrive_and_wait();
+            delay(round, 0);
+            order.before(round, 0);
+            const bool gone = pinned.release_unless_last();
+            order.after(round, 0);
+            if (gone)
+            {
+                CHECK(!pinned && !pinned.referenced());
+                dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+            {
+                // The close came first: the pin holds the last reference and
+                // the description is still live until the locked reset.
+                CHECK(pinned && pinned.referenced() && pinned->used && pinned->references == 1);
+                CHECK(f.scheduler.open_description(reader) == pinned.get());
+                CHECK(pinned.reset());
+                kept.fetch_add(1, std::memory_order_relaxed);
+            }
+            barrier.arrive_and_wait();
+            CHECK(f.scheduler.close_descriptor(resources, fds[1]));
+            CHECK(f.scheduler.open_description_count() == f.baseline);
+        }
+    }
+    closer.join();
+    CHECK(dropped.load() > 0 && kept.load() > 0);
+    expect_clean_checks();
+    std::printf("close_vs_pin_drop rounds=%zu dropped=%zu kept=%zu\n", rounds, dropped.load(), kept.load());
 }
 
 // Two threads opening at once (spec 4.13): each reserves the lowest free
@@ -661,6 +731,7 @@ void append_versus_append()
 int main()
 {
     close_versus_pinned_read();
+    close_versus_pin_drop();
     two_thread_openat();
     pipe_no_lost_wake();
     unix_gc_versus_send();

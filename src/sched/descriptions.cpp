@@ -113,6 +113,18 @@ Status PinnedDescription::reset()
     if (!owner || !std::exchange(referenced_, false)) return {};
     return owner->release_description(id);
 }
+bool PinnedDescription::release_unless_last()
+{
+    if (!owner_ || !referenced_ || owner_->release_unless_last(id_))
+    {
+        owner_ = nullptr;
+        open_ = nullptr;
+        id_ = invalid_description;
+        referenced_ = false;
+        return true;
+    }
+    return false;
+}
 PinnedDescription::~PinnedDescription()
 {
     // The pin may hold the last reference (a sibling closed the slot): a
@@ -220,6 +232,16 @@ Status SchedulerState::retain_description(u16 id)
     smp::count_check(smp::KernelCheck::audit_repairs, "description changed during its first retain");
     record_resource_failure(first->release(), -1, id, 0, false);
     return Status::busy("open description changed during its first retain");
+}
+bool SchedulerState::release_unless_last(u16 id)
+{
+    // The non-last branch of release_description: only the count changes
+    // (endpoint counts move with a description's first and last reference).
+    const OfdGuard table(ofd_table_);
+    auto *open = open_description(id);
+    if (!open || open->references <= 1) return false;
+    --open->references;
+    return true;
 }
 Status SchedulerState::release_description(u16 id)
 {
@@ -407,7 +429,8 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources &resources)
     return close_descriptors(resources, 0, static_cast<i32>(max_process_fds) - 1,
                              [](const FileDescriptor &slot) { return slot.close_on_exec; });
 }
-PinnedDescription SchedulerState::pin_descriptor(ProcessResources &resources, i32 fd, bool shared)
+PinnedDescription SchedulerState::pin_descriptor(ProcessResources &resources, i32 fd, bool shared,
+                                                 std::optional<u16> required)
 {
     u16 id = invalid_description;
     {
@@ -415,6 +438,9 @@ PinnedDescription SchedulerState::pin_descriptor(ProcessResources &resources, i3
         const auto *slot = resources.files.entry(fd);
         if (!slot || !slot->used) return {};
         id = slot->description;
+        // Another description than the one required is never referenced: its
+        // release could otherwise be the last, wherever the pin is dropped.
+        if (required && id != *required) return {};
         if (!shared) return PinnedDescription{*this, id, open_description(id), false};
         // ofd_table nests inside files: the slot cannot change before the
         // reference is taken.

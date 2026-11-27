@@ -1273,12 +1273,18 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     route.fd = fd;
     // PosixService::pin for the CPU's own caller: a reference only when a
     // sibling thread could close the slot meanwhile.
-    auto pinned = kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() > 1);
+    // The route keeps the pin whatever it decides: the step drops it, and
+    // its reference may be the description's last (a sibling closed the
+    // slot), which runs under the kernel lock (drop_route_pin).
+    auto &pinned = route.pinned.emplace(
+        kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() > 1));
     const auto *description = pinned.get();
     if (!description || !description->used)
     {
         // A closed descriptor fails EBADF in the handler, without the lock.
-        route.free = true;
+        route.free = !pinned.referenced();
+        route.bail_out = !route.free;
+        if (route.free) route.pinned.reset();
         return;
     }
     if (description->control.kind == fs::ControlNodeKind::cpu_online) { route.family = F::hotplug; return; }
@@ -1291,7 +1297,22 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     if (description->native_shared_file || !description->node) { route.family = F::fd; return; }
     if (!description->node->concurrent_io()) { route.bail_out = true; return; }
     route.free = true;
-    route.pinned.emplace(std::move(pinned));
+}
+
+// Drops a route's pin (spec 3.6): a reference that is not the description's
+// last goes without the kernel lock; a last one (a sibling closed the slot
+// during the call) releases the description's node, socket or terminal and
+// runs under the lock until WP7a converts the descriptor families.
+template <typename Lock> void drop_route_pin(Lock &lock, SyscallRoute &route)
+{
+    if (!route.pinned) return;
+    if (!lock.held() && route.pinned->release_unless_last())
+    {
+        route.pinned.reset();
+        return;
+    }
+    lock.take();
+    route.pinned.reset();
 }
 
 // The single-threaded caller rule of the mm rows: a sibling thread's syscall
@@ -2137,6 +2158,7 @@ bool step(Kernel &kernel)
                 finish(kernel, chosen.pid, 127);
             }
         }
+        drop_route_pin(lock, route);
     }
     settle_park(kernel, lock, cpu);
     put_prev();

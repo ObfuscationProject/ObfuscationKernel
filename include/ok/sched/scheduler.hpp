@@ -635,6 +635,10 @@ class PinnedDescription final
     [[nodiscard]] bool referenced() const noexcept { return referenced_; }
     // Drops the pin now; its release status (for a last release) is returned.
     Status reset();
+    // Drops the pin unless its reference is the description's last (a sibling
+    // closed the slot meanwhile): true when the pin is gone, false when it
+    // still holds that reference, for a reset() under the kernel lock.
+    [[nodiscard]] bool release_unless_last();
 
   private:
     SchedulerState *owner_{};
@@ -888,6 +892,11 @@ class SchedulerState
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
+    // Drops one reference of `id` only when it is not the last one (the
+    // locked phase alone, under ofd_table); false, keeping the reference,
+    // when a release would be the last. A CPU without the kernel lock drops
+    // a pin this way and leaves a last release to the lock (WP7a).
+    [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources &resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources &resources, i32 fd);
     // pin(fd) (spec 3.6): the description slot `fd` of `resources` names, read
@@ -895,8 +904,10 @@ class SchedulerState
     // thread (more than one live thread, or an unknown caller); the pin then
     // takes a reference under ofd_table, so a sibling's close cannot retire
     // the description before the pin goes. A single-threaded caller skips it:
-    // only its own thread closes its slots.
-    [[nodiscard]] PinnedDescription pin_descriptor(ProcessResources &resources, i32 fd, bool shared);
+    // only its own thread closes its slots. `required`: pin only that
+    // description (an expectation's), taking no reference on another one.
+    [[nodiscard]] PinnedDescription pin_descriptor(ProcessResources &resources, i32 fd, bool shared,
+                                                   std::optional<u16> required = std::nullopt);
     // A slot reserved under the files lock between an open's path walk and its
     // publication (spec 4.13; Linux get_unused_fd_flags then fd_install): two
     // threads opening at once get different slots.
