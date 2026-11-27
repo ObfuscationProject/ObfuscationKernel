@@ -101,6 +101,15 @@ and UAPI numbers are not changed; exported layouts change (`PosixService`,
   The lease-indexed records (`SyscallOriginTable`, `VfsStatContinuation`)
   check owner-or-BKL (`check_owner_or_bkl`, the runtime's `runs_thread`
   hook) instead of the BKL alone.
+- **Nothing a locked call creates or revives is picked before the call
+  ends.** Picks no longer wait for the BKL, so a thread a locked syscall
+  queues may start on another CPU while that syscall still runs. Exec's
+  `replace_image` therefore hands the caller's CPU slot to the new leader
+  instead of queueing it (the step's `put_prev` queues it; before, an exec at
+  4 vCPUs could fail `VFS image cancellation found a replacement live wait or
+  lease` when another CPU picked the leader mid-commit), and clone stores the
+  PARENT_SETTID word and the creator's affinity before the new thread is
+  queued (`install_thread`). Fork publishes its child last, as before.
 - **The futex wait index** (`futex_waits`) is indexed by the waiter's
   entry-stack lease slot (spec 3.8) with atomic identity words
   (`FutexWaitIndex`); a thread without a lease (hosted models) takes the
