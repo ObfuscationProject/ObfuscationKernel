@@ -176,12 +176,16 @@ void pending(Kernel &kernel)
     thread.native_frame.registers[9] = 1;
     CHECK(!native::step(kernel));
     CHECK(!thread.syscall_pending && thread.native_frame.registers[0] == 0);
-    CHECK(native_shutdown_pending() && !native::runtime_step_active);
+    CHECK(native_shutdown_pending() && !native::any_step_active());
     CHECK(native::shutdown_outer_boundary(kernel));
+    // The boundary's wait for other CPUs' steps closed them (spec 1.4): a step
+    // publishes itself active and then sees the close, so none can start
+    // after the wait looked; the refused step leaves no active flag.
+    CHECK(native::steps_closed.load());
     const auto before = native::shutdown_report(kernel);
     CHECK(!before.retirement_started && before.address_spaces == 1 && before.leased_entries == 1);
     CHECK(!native::shutdown_admission_closed && !storage_seals && !mock::entries);
-    CHECK(!native::step(kernel) && !mock::entries);
+    CHECK(!native::step(kernel) && !mock::entries && !native::any_step_active());
 }
 void console(Kernel &kernel)
 {

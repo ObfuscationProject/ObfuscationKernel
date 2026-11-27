@@ -88,10 +88,10 @@ void authority(Kernel &kernel)
     CHECK(!native::shutdown_caller(kernel)); CHECK(!native::shutdown_check_commit(kernel, owner.value()));
     CHECK(kernel.scheduler().exit_thread(1, peer.value(), 0));
     CHECK(native::shutdown_caller(kernel));
-    native::runtime_step_active = true;
+    native::runtime_step_active[0] = true;
     CHECK(!native::shutdown_outer_boundary(kernel));
     CHECK(!native::shutdown_close_admission(kernel));
-    native::runtime_step_active = false;
+    native::runtime_step_active[0] = false;
     CHECK(native::shutdown_outer_boundary(kernel));
     mock::shutdown_backend_executing = true; CHECK(!native::shutdown_outer_boundary(kernel));
     mock::shutdown_backend_executing = false;

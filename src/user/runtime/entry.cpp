@@ -37,8 +37,8 @@ using Candidate = sched::ThreadRef;
 struct RuntimeStepGuard
 {
     smp::CpuId cpu{smp::current_cpu()};
-    RuntimeStepGuard() { runtime_step_active[cpu] = true; }
-    ~RuntimeStepGuard() { runtime_step_active[cpu] = false; }
+    RuntimeStepGuard() { runtime_step_active[cpu].store(true, std::memory_order_seq_cst); }
+    ~RuntimeStepGuard() { runtime_step_active[cpu].store(false, std::memory_order_release); }
 };
 namespace
 {
@@ -1600,7 +1600,12 @@ bool step(Kernel &kernel)
     if (shutdown_admission_closed || native_shutdown_pending()) return false;
     if (runtime_step_active[cpu])
     { fail_runtime(Status::busy("native step is not reentrant")); return false; }
+    // Active first, then the shutdown check again (spec 1.4): the shutdown
+    // wait closes steps before it scans the active flags (wait_other_steps),
+    // so a step it does not see active sees the close here.
     RuntimeStepGuard step_guard;
+    if (steps_closed.load(std::memory_order_seq_cst) || shutdown_admission_closed || native_shutdown_pending())
+        return false;
     StepLock lock;
 #ifdef OK_KERNEL_FREESTANDING
     if (auto status = require_cpu_service_stack(); !status)

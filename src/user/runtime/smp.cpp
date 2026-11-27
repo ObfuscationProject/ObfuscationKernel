@@ -55,6 +55,7 @@ void kick(u32 cpus)
 // the kernel lock, and never while bring-up still pings them.
 constinit std::atomic<bool> secondary_admission{};
 constinit std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active{};
+constinit std::atomic<bool> steps_closed{};
 
 Status require_cpu_service_stack()
 {
@@ -201,10 +202,14 @@ void wait_other_steps(Kernel &kernel)
     // starts (step() returns at its top); one that runs ends in bounded time
     // (user mode traps at its next tick, sooner on the kick) and may need the
     // lock meanwhile, so it is released for the wait (rule W0).
+    // Closing before the scan pairs with step()'s store of its active flag
+    // before its check (both sequentially consistent): a step either sees
+    // the close and leaves, or is seen active here and waited for.
+    steps_closed.store(true, std::memory_order_seq_cst);
     const auto self = smp::current_cpu();
     auto busy = [&] {
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-            if (cpu != self && (runtime_step_active[cpu].load(std::memory_order_acquire) ||
+            if (cpu != self && (runtime_step_active[cpu].load(std::memory_order_seq_cst) ||
                                 (cpu < kernel.scheduler().cpu_count() && kernel.scheduler().cpu_slot(cpu).occupied())))
                 return true;
         return false;

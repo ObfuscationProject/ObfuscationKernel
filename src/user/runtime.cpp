@@ -28,7 +28,9 @@ void fail_runtime(const Status &status)
     started = false;
 }
 ShutdownOwner original_shutdown_owner{};
-bool shutdown_admission_closed{}, shutdown_retirement_started{}, shutdown_retirement_completed{};
+// Admission is read by steps on every CPU without the kernel lock.
+std::atomic<bool> shutdown_admission_closed{};
+bool shutdown_retirement_started{}, shutdown_retirement_completed{};
 namespace
 {
 Status shutdown_failure{};

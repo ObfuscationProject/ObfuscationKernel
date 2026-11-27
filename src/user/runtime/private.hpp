@@ -308,10 +308,15 @@ void drain_if_pinned(sched::ProcessId pid);
 extern Kernel *runtime_kernel;
 extern RuntimeFailure runtime_failure;
 extern ShutdownOwner original_shutdown_owner;
-extern bool shutdown_admission_closed, shutdown_retirement_started, shutdown_retirement_completed;
+extern std::atomic<bool> shutdown_admission_closed;
+extern bool shutdown_retirement_started, shutdown_retirement_completed;
 // Per CPU: inside step(). Whether its last step found nothing to run is the
 // scheduler's idle flag (SchedulerState::enter_idle).
 extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
+// Set by the shutdown wait for other CPUs' steps (wait_other_steps) before it
+// scans runtime_step_active; a step that published itself active and then
+// finds it set returns at once.
+extern std::atomic<bool> steps_closed;
 bool any_step_active();
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
