@@ -180,14 +180,16 @@ usize PosixService::open_file_count() const
 PosixService::FileDescriptor *PosixService::descriptor(Fd fd)
 {
     const auto *slot = resources().files.entry(fd);
-    return scheduler_ == nullptr || slot == nullptr || !slot->used ? nullptr
-                                                                   : scheduler_->open_description(slot->description);
+    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
+        return nullptr;
+    return scheduler_->open_description(slot->description);
 }
 const PosixService::FileDescriptor *PosixService::descriptor(Fd fd) const
 {
     const auto *slot = resources().files.entry(fd);
-    return scheduler_ == nullptr || slot == nullptr || !slot->used ? nullptr
-                                                                   : scheduler_->open_description(slot->description);
+    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
+        return nullptr;
+    return scheduler_->open_description(slot->description);
 }
 sched::PinnedDescription PosixService::pin(Fd fd) const
 {
@@ -196,7 +198,28 @@ sched::PinnedDescription PosixService::pin(Fd fd) const
     const auto bound = caller();
     const bool shared = !bound.process || bound.process->live_count() > 1;
     // The pin changes only the description's reference, never the table.
-    return scheduler_->pin_descriptor(const_cast<sched::ProcessResources &>(resources()), fd, shared);
+    auto pinned = scheduler_->pin_descriptor(const_cast<sched::ProcessResources &>(resources()), fd, shared);
+    if (pinned && expectation_refuses(fd, pinned.id())) return {};
+    return pinned;
+}
+void PosixService::expect_description(Fd fd, u16 id)
+{
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size()) expectations_[cpu] = {fd, id};
+}
+const sched::OpenFileDescription *PosixService::expected_description(Fd fd) const
+{
+    return descriptor(fd);
+}
+void PosixService::end_expectation()
+{
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size()) expectations_[cpu] = {};
+}
+bool PosixService::expectation_refuses(Fd fd, u16 id) const
+{
+    const auto cpu = smp::current_cpu();
+    if (cpu >= expectations_.size()) return false;
+    const auto &expected = expectations_[cpu];
+    return expected.fd >= 0 && expected.fd == fd && expected.id != id;
 }
 Result<Fd> PosixService::allocate_fd(Fd minimum)
 {

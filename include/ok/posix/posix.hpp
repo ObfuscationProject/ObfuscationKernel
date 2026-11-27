@@ -204,6 +204,15 @@ class PosixService final
     // CPU slot names. Without either, the boot fallback applies.
     void bind_cpu_caller(smp::CpuId cpu, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread);
     void unbind_cpu_caller(smp::CpuId cpu);
+    // A syscall dispatched without the kernel lock that pinned description
+    // `id` for `fd` binds it for this CPU's caller: until the binding ends,
+    // every lookup of `fd` (descriptor, pin) resolves to that description or
+    // to none, never to one a sibling installed meanwhile (dup2 over it). Set
+    // and cleared by the CPU itself; invalid_description for a closed fd.
+    void expect_description(Fd fd, u16 id);
+    void end_expectation();
+    // The description `fd` names for this CPU's caller, within the expectation.
+    [[nodiscard]] const sched::OpenFileDescription *expected_description(Fd fd) const;
     [[nodiscard]] sched::ProcessId getppid() const;
     Result<sched::ProcessId> getpgid(i32 pid = 0) const;
     Result<sched::ProcessId> getsid(i32 pid = 0) const;
@@ -443,6 +452,15 @@ class PosixService final
     driver::EntropySource *entropy_source_{nullptr};
     // Each entry is written and read only by its own CPU.
     std::array<CpuCaller, smp::max_cpus> cpu_callers_{};
+    struct Expectation
+    {
+        Fd fd{-1};
+        u16 id{};
+    };
+    // Per CPU, like cpu_callers_ (expect_description).
+    std::array<Expectation, smp::max_cpus> expectations_{};
+    // Whether this CPU's expectation refuses `fd` resolving to description `id`.
+    [[nodiscard]] bool expectation_refuses(Fd fd, u16 id) const;
 };
 
 template <DirectoryPolicy Policy, typename Consumer>
