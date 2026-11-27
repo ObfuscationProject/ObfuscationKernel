@@ -32,7 +32,7 @@ Group create(Kernel &kernel)
     p->leader().native_active=false;
     CHECK(kernel.scheduler().set_runnable(g.pid)); CHECK(kernel.scheduler().activate_thread(g.pid,g.pid));
     auto fds=kernel.posix().pipe(0); CHECK(fds); g.fds=fds.value();
-    native::runtime_kernel=&kernel; native::started=true; native::last_pid=native::last_tid=0;
+    native::runtime_kernel=&kernel; native::started=true;
     return g;
 }
 void activate(Kernel &kernel, Group g, bool writer=false)
@@ -59,7 +59,7 @@ void frame(Kernel &kernel, Group g, bool vector, usize count=3, i32 fd=-2, uptr 
     const std::array<native::PipeVector,2> values{{{pointer,count},{~uptr{0},0}}};
     std::memcpy(mock::memory.data()+array_address-hw::user_begin,values.data(),sizeof(values));
     mock::memory[site-hw::user_begin]=std::byte{0x0f}; mock::memory[site-hw::user_begin+1]=std::byte{0x05};
-    mock::entry_trap={hw::TrapKind::syscall,256}; native::last_pid=native::last_tid=0;
+    mock::entry_trap={hw::TrapKind::syscall,256};
 }
 void fill(Kernel &kernel, Group g, usize bytes=sched::pipe_capacity)
 {
@@ -72,7 +72,7 @@ i64 result(Kernel &kernel, Group g)
 { return static_cast<i64>(kernel.scheduler().find_thread(g.pid,g.writer)->native_frame.registers[14]); }
 void run(Kernel &kernel, Group g)
 {
-    native::last_pid=native::last_tid=0; expect(native::step(kernel));
+    expect(native::step(kernel));
     auto *t=kernel.scheduler().find_thread(g.pid,g.writer); expect(t&&!t->syscall_pending);
     expect(t->native_frame.pc==site+2); expect(!native::pipe_write_object(g.pid,g.writer).pool);
 }
@@ -123,7 +123,7 @@ void caught(Kernel &kernel, Group g, sched::PendingSignalInfo info={})
     expect(t->native_frame.registers==original.registers);
     expect(native::pipe_write_objects.accounting().allocations==allocations && !native::pipe_write_object(g.pid,g.writer).pool);
     // Another user-entry boundary sees no replay of the completed write.
-    mock::entry_trap={hw::TrapKind::timer}; native::last_pid=native::last_tid=0;
+    mock::entry_trap={hw::TrapKind::timer};
     expect(native::step(kernel)); expect(mock::last_frame.pc==site+2 && static_cast<i64>(mock::last_frame.registers[14])==-32);
     expect(!queue(kernel,g).pending_mask().contains(13));
 }
@@ -217,7 +217,7 @@ int main()
         auto g=create(kernel); frame(kernel,g,vector);
         if(deferred) { fill(kernel,g); expect(native::step(kernel)); expect(native::pipe_write_object(g.pid,g.writer).pool); }
         close_reader(kernel,g); run(kernel,g); expect(result(kernel,g)==-32);
-        mock::entry_trap={hw::TrapKind::timer}; native::last_pid=native::last_tid=0;
+        mock::entry_trap={hw::TrapKind::timer};
         const auto entries=mock::entries;
         expect(native::step(kernel)); expect(static_cast<i64>(mock::last_frame.registers[14])==-32);
         expect(mock::entries==entries+1 && kernel.scheduler().find(g.pid));

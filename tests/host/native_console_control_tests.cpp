@@ -383,10 +383,8 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
                     thread.native_active = false;
                 }
         const auto started = native::started;
-        const auto last_pid = native::last_pid;
-        const auto last_tid = native::last_tid;
         const auto entries = mock::entries;
-        native::started = true; native::last_pid = 0; native::last_tid = 0;
+        native::started = true;
         const auto audit_ready = smp::check_total(smp::KernelCheck::poll_audit_ready);
         if (audited)
         {
@@ -432,7 +430,7 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
             auto *thread = scheduler.find_thread(saved[index].pid, saved[index].tid); CHECK(thread);
             thread->native_active = saved[index].active;
         }
-        native::started = started; native::last_pid = last_pid; native::last_tid = last_tid;
+        native::started = started;
         CHECK(call(kernel, login, N::read, {0, output, 1}) == -5);
         CHECK(call(kernel, peer, N::read, {0, output, 1}) == 1 && mock::memory[128] == static_cast<std::byte>(nonce));
         CHECK(invoke(kernel, peer, N::read, {0, output, 1}) == std::pair(i64{-11}, false));

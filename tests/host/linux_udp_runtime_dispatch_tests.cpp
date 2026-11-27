@@ -80,7 +80,7 @@ i64 invoke(Kernel &kernel, Group group, lu::UdpCall call, std::array<uptr, 6> ar
     caller.native_frame = frame; caller.syscall_pending = false;
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(mock::owned_hook == nullptr);
-    native::last_pid = native::last_tid = 0;
+
     const auto entries = mock::entries;
     expect(native::step(kernel)); ++invocations;
     expect(mock::entries == entries + 1);

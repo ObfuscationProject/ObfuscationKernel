@@ -161,7 +161,7 @@ void linux_stop_continue(Kernel &kernel)
     expect(kernel.scheduler().stopped_processes() == 1 && !shared(child).pending_mask().contains(20));
     expect_child_signal(parent, child, 5, 20);
     // The stopped thread is never entered while the others run.
-    native::started = true; native::last_pid = 0; native::last_tid = 0;
+    native::started = true;
     usize entered = 0;
     for (unsigned i = 0; i < 6; ++i)
     {

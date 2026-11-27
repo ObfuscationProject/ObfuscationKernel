@@ -84,7 +84,7 @@ template <bool Writing> void arm(Kernel &kernel, Group group, i32 fd)
     const auto fp = native::X86SignalFrame::reset_fp(); for (usize i = 0; i < fp.size(); ++i) f.fp_state[i] = static_cast<u8>(fp[i]);
     f.registers[9] = fd; f.registers[10] = array_address; f.registers[11] = 4; f.registers[14] = Writing ? 20 : 19;
     mock::memory[site-hw::user_begin] = std::byte{0x0f}; mock::memory[site-hw::user_begin+1] = std::byte{0x05};
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel)); expect(thread->syscall_pending && object<Writing>(group).pool);
     expect(native::syscall_origins.live(native::syscall_origins.identity(*kernel.scheduler().find(group.pid), *thread)));
 }
@@ -124,7 +124,7 @@ template <bool Writing> void publication(Kernel &kernel, bool restart, unsigned 
     {
         // Reexecute the restored call frame after sigreturn. The new request
         // admits the peer's changed array, without reusing the retired snapshot.
-        thread->native_frame.pc += 2; native::last_pid = native::last_tid = 0; expect(native::step(kernel));
+        thread->native_frame.pc += 2; expect(native::step(kernel));
         auto next = wait<Writing>(group);
         expect(next.request > saved.request && next.vectors.entries[0].base == payload+64);
         expect(next.vectors != saved.vectors && next.vectors.count == saved.vectors.count);

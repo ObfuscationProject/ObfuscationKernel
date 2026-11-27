@@ -70,7 +70,7 @@ void arm(Kernel &kernel, Group group, i32 fd, unsigned kind, bool timed)
     }
     put(timeout, 3); put(timeout + 8, 0);
     mock::memory[site - hw::user_begin] = std::byte{0x0f}; mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::poll);
     expect(native::poll_object(group.pid, group.waiter).pool != nullptr);

@@ -51,7 +51,7 @@ void arm(Kernel &kernel, Group group, bool timed, u32 operation = 128)
     f.registers[11] = 7; f.registers[5] = timed ? timeout : 0;
     put(word, 7, 4); put(timeout, 3); put(timeout + 8, 19);
     mock::memory[site - hw::user_begin] = std::byte{0x0f}; mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::futex);
     expect(native::syscall_origins.live(native::syscall_origins.identity(*kernel.scheduler().find(group.pid), *thread)));

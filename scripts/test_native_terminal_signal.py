@@ -2,11 +2,10 @@
 """Run Linux terminal waits on the actual runtime: PTY read/write/ppoll of the Linux personality on all ten profiles,
 caught signals interrupting PTY and console waits (EINTR, SA_RESTART, partial writes) and PTY VTIME timers.
 
-Each profile runs twice: on the queue path (the default selection; the model
-sets the other queued threads aside for each step it steers) and with
-OK_LEGACY_SELECT (xmake option legacy_select=y), whose (pid, tid) cursor it
-steers instead. A signal interrupting a parked wait is settled after pick on
-the first and before mark_on_cpu on the second."""
+The model runs on the queue path (the run queues; it sets the other queued
+threads aside for each step it steers). A signal interrupting a parked wait
+is settled after pick (the (pid, tid) scan and its legacy_select option went
+in smp-scaling WP6)."""
 from pathlib import Path
 import argparse,hashlib,json,os,re,shutil,subprocess,resource,sys
 
@@ -53,12 +52,12 @@ def main():
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-native-terminal-signal")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
-   for variant,defines in (('',''),('legacy-',', "OK_LEGACY_SELECT"')):
+   for variant,defines in (('',''),):
     lua += ['target("native-terminal-signal-'+variant+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'"'+defines+')','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']
   (source/'xmake.lua').write_text('\n'.join(lua)+'\n');record['generated_project_sha256']=sha(source/'xmake.lua');record['status']='running';save()
   run([xmake,'f','-P',source,'-c','-y','--ccache=n'],'configure')
   for arch in arches:
-   for variant,selection in (('','queue'),('legacy-','legacy_select')):
+   for variant,selection in (('','queue'),):
     name='native-terminal-signal-'+variant+arch
     run([xmake,'build','-P',source,'-j2','-v',name],variant+arch+'-build')
     binary=source/'bin'/name;output=run([binary],variant+arch+'-run')

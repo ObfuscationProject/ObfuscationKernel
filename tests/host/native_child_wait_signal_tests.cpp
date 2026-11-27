@@ -56,7 +56,7 @@ void frame(Kernel &kernel,Group g,i32 selector,bool reset=true)
 }
 void arm(Kernel &kernel,Group g,i32 selector,bool reset=true)
 {
-    frame(kernel,g,selector,reset);mock::entry_trap={hw::TrapKind::syscall,256};native::last_pid=native::last_tid=0;
+    frame(kernel,g,selector,reset);mock::entry_trap={hw::TrapKind::syscall,256};
     expect(native::step(kernel));auto *t=kernel.scheduler().find_thread(g.pid,g.waiter);
     expect(t->syscall_pending&&t->wait_reason==sched::ThreadWaitReason::child);
     expect(native::syscall_origins.live(native::syscall_origins.identity(*kernel.scheduler().find(g.pid),*t)));
@@ -207,7 +207,7 @@ void ignored_and_late(Kernel &kernel)
         auto *current=native::runtime_kernel->scheduler().current_thread();CHECK(current);
         auto *q=native::private_signal_queue(*current);CHECK(q);CHECK(q->enqueue({10,-6,static_cast<u32>(current->owner),0})==native::PrivateSignalQueue::Enqueue::queued);
     };
-    mock::entry_trap={hw::TrapKind::syscall,256};native::last_pid=native::last_tid=0;expect(native::step(kernel));mock::owned_hook=nullptr;
+    mock::entry_trap={hw::TrapKind::syscall,256};expect(native::step(kernel));mock::owned_hook=nullptr;
     t=kernel.scheduler().find_thread(g.pid,g.waiter);expect(t->syscall_pending&&native::child_wait_object(g.pid,g.waiter).pool);
     mock::entry_trap={hw::TrapKind::timer};expect(native::step(kernel));expect(mock::last_frame.pc==handler&&!t->syscall_pending);retire(kernel,g);
 }

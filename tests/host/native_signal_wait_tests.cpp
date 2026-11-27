@@ -151,7 +151,7 @@ void sigreturn(Kernel &kernel, Group g, u64 tid, hw::UserFrame frame)
     expect(!result.complete && result.result == 0);
 }
 void only_waiter(Kernel &kernel, Group g)
-{ thread(kernel, g.pid, g.pid).native_active = false; native::last_pid = native::last_tid = 0; }
+{ thread(kernel, g.pid, g.pid).native_active = false; }
 void finish_service(Kernel &kernel, Group g, u64 tid, i64 result, sched::SignalMask original)
 {
     auto &t = thread(kernel, g.pid, tid);

@@ -251,7 +251,7 @@ void poll_retained(Kernel &kernel,unsigned mode)
     write(kernel,g,other[0],"wrong");expect(native::poll_ready(kernel,*resolved.value()).value()==0);
     if(mode==1)mock::now+=1000000;else write(kernel,g,g.fds[0],"p");
     if(mode==2)mock::partial_output=1;
-    kernel.scheduler().find_thread(g.pid,g.pid)->native_active=false;native::started=true;native::last_pid=native::last_tid=0;
+    kernel.scheduler().find_thread(g.pid,g.pid)->native_active=false;native::started=true;
     static_cast<void>(native::step(kernel));mock::partial_output=0;
     const auto *thread=kernel.scheduler().find_thread(g.pid,g.peer);
     expect(!native::poll_objects.resolve(object)&&!kernel.scheduler().open_description(id));
@@ -348,7 +348,7 @@ void actual_step(Kernel &kernel)
 {
     auto g=create(kernel);arm(kernel,g);write(kernel,g,g.fds[0],"xyz");
     kernel.scheduler().find_thread(g.pid,g.pid)->native_active=false;
-    native::started=true;native::last_pid=native::last_tid=0;const auto entries=mock::entries;
+    native::started=true;const auto entries=mock::entries;
     expect(native::step(kernel));const auto *thread=kernel.scheduler().find_thread(g.pid,g.peer);
     expect(!thread->syscall_pending&&static_cast<i64>(thread->native_frame.registers[0])==3&&mock::entries==entries);
     expect(!native::pty_wait_object(g.pid,g.peer).pool&&mock::memory[output-hw::user_begin]==std::byte{'x'});retire(kernel,g);

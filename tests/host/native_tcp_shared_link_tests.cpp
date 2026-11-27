@@ -123,7 +123,7 @@ void readiness_exhaustion_wakes_both(Kernel &kernel, Link &extension)
     frame.registers[14] = OK_SYS_RECVFROM;
     frame.registers[9] = descriptor.value(); frame.registers[10] = hw::user_begin + 128; frame.registers[11] = 8;
     udp_thread->native_frame = frame;
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     const auto object = native::native_udp_receive_object(udp.pid, udp.pid);
     const auto saved = native::native_udp_receive_objects.resolve(object); CHECK(saved);

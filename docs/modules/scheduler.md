@@ -207,8 +207,8 @@ itself idle.
   `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
 - Completed waits are counted per CPU and per source (`wakes()` sums them).
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
-  `clear_on_cpu` remain for the hosted models and the `legacy_select=y`
-  scan; they take the same task locks.
+  `clear_on_cpu` remain for the hosted models; they take the same task
+  locks.
 
 Group transitions (spec 4.8, `src/sched/group_transition.inc`,
 `include/ok/sched/group_quiesce.hpp`): exec and exit_group claim their
@@ -222,7 +222,7 @@ second exec gets `exec_held` and returns to the boundary; an exit wanted
 while an exec runs sets `pending_exit` (exit beats exec at the exec's
 commit check, `exec_superseded`). A failed exec thaws the group
 (`unfreeze`). A CPU that claims for no thread of the group (its kernel
-loop, a legacy scan's delivery) claims as `kernel_claimer(cpu)`, an
+loop, boot) claims as `kernel_claimer(cpu)`, an
 identity above every task id, so two such claims never take each other's
 for their own. An exit claim taken while `pending_exit` is recorded returns
 that status (`GroupClaim::owed`): a kill accepted first decides how the
@@ -236,9 +236,8 @@ transition. A syscall a frozen thread trapped stays pending with
 `syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
 
 The native step uses the queues on every profile, UP and `-smp 1` included
-(queue 0 only on one CPU), so threads run in FIFO order. `xmake f
---legacy_select=y` keeps the earlier `(pid, tid)` scan of the step as the A/B
-arm until it is deleted; the transitions above queue threads in both builds.
+(queue 0 only on one CPU), so threads run in FIFO order; the earlier `(pid,
+tid)` scan and its `legacy_select` A/B option are gone (smp-scaling WP6).
 
 `python3 -B scripts/test_run_queues.py --sanitize` is the hosted queue model
 (`OK_RUN_QUEUES scope=model`); `scripts/test_scheduler_waits.py` models the

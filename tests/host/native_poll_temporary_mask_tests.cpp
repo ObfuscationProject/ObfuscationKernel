@@ -93,7 +93,7 @@ void invoke(Kernel &kernel, Group g, i32 fd, bool select, bool timed=true, unsig
     if(error==4)mock::forbidden=output;
     if(error==5)put(timeout+8,1000000000);
     if(error==6){put(timeout,0);put(timeout+8,0);}
-    mock::entry_trap={hw::TrapKind::syscall,256};native::last_pid=native::last_tid=0;
+    mock::entry_trap={hw::TrapKind::syscall,256};
     expect(native::step(kernel));mock::forbidden=0;
 }
 u64 saved_mask(const hw::UserFrame &frame)

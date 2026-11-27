@@ -387,7 +387,7 @@ void stale_generation(Kernel &kernel)
 {
     const auto group = owner(kernel, 2); put(source, 7);
     const auto object = wait(kernel, group, 1);
-    native::PollWaitIndex *index{};
+    native::FutexWaitIndex *index{};
     for (auto &entry : native::futex_waits) if (entry.object == object) index = &entry;
     CHECK(index); ++index->object.generation; // Test-only stale-handle injection.
     // The queues hold the records themselves: the requeue wakes the waiter.

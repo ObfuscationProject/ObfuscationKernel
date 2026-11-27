@@ -84,7 +84,7 @@ memory::ObjectHandle arm(Kernel &kernel, Group g, usize count = 8, bool address 
     if (address) { constexpr u32 capacity = 16; std::memcpy(mock::memory.data() + 640, &capacity, sizeof(capacity)); }
     caller->native_frame = frame(request);
     mock::entry_trap = {hw::TrapKind::syscall, 256};
-    native::last_pid = native::last_tid = 0;
+
     const auto entries = mock::entries;
     expect(native::step(kernel));
     expect(mock::entries == entries + 1);
@@ -348,7 +348,7 @@ void poll_sleeps_on_socket_queue(Kernel &kernel)
         captured.registers[14] = OK_SYS_POLL; captured.registers[9] = fds; captured.registers[10] = 1;
         captured.registers[11] = ~uptr{0};
         caller.native_frame = captured; mock::entry_trap = {hw::TrapKind::syscall, 256};
-        native::last_pid = native::last_tid = 0;
+
         expect(native::step(kernel)); expect(caller.syscall_pending);
         // A completed poll may resume in the same pass; let it take a timer trap.
         mock::entry_trap = {hw::TrapKind::timer};
@@ -463,7 +463,7 @@ void poll_links_every_descriptor(Kernel &kernel)
     captured.registers[14] = OK_SYS_POLL; captured.registers[9] = hw::user_begin + 1024;
     captured.registers[10] = fds.size(); captured.registers[11] = ~uptr{0};
     caller.native_frame = captured; mock::entry_trap = {hw::TrapKind::syscall, 256};
-    native::last_pid = native::last_tid = 0;
+
     expect(native::step(kernel)); expect(caller.syscall_pending);
     mock::entry_trap = {hw::TrapKind::timer};
     auto *wait = poll_wait(g.pid);

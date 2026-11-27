@@ -120,7 +120,7 @@ i64 invoke(Kernel &kernel, Group group, u32 number, std::array<uptr, 6> argument
     constexpr std::array<usize, 6> slots{9, 10, 11, 5, 7, 6};
     for (usize at = 0; at < slots.size(); ++at) frame.registers[slots[at]] = arguments[at];
     caller->native_frame = frame; caller->syscall_pending = false;
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     const auto entries = mock::entries; expect(native::step(kernel)); expect(mock::entries == entries + 1);
     expect(native::runtime_status().ok() && !caller->syscall_pending);
     expect(!native::TcpImmediateAccess<lu::Profile::x86_64>::acquire(native::syscall_origins, *process, *caller));
@@ -306,7 +306,7 @@ void poll_until_data(Kernel &kernel, Group group, i32 fd, Peer &peer, std::span<
     frame.registers[14] = group.linux ? 7 : OK_SYS_POLL; frame.registers[9] = fds; frame.registers[10] = 1;
     frame.registers[11] = ~uptr{0};
     caller->native_frame = frame; caller->syscall_pending = false;
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     expect(caller->syscall_pending);
     mock::entry_trap = {hw::TrapKind::timer};

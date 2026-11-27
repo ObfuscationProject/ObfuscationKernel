@@ -121,7 +121,7 @@ void step_arm(Kernel &kernel, Group g, i32 fd, bool thumb = false)
     auto *thread = kernel.scheduler().find_thread(g.pid, g.reader);
     thread->native_frame = read_frame(fd, hw::user_begin + 1024, 3, thumb);
     mock::entry_trap = syscall_trap();
-    native::last_pid = native::last_tid = 0;
+
     const auto entries = mock::entries;
     expect(native::step(kernel)); expect(mock::entries == entries + 1);
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::pipe_read);
@@ -455,7 +455,7 @@ void immediate(Kernel &kernel)
         if (mode == 1) { CHECK(kernel.posix().fcntl(a.value()[0], posix::f_SETFL, posix::o_NONBLOCK)); }
         if (mode == 2) { CHECK(kernel.posix().fcntl(a.value()[0], posix::f_SETFL, 0)); put(kernel, a.value()[1], 'I'); }
         thread->native_frame = read_frame(a.value()[0], hw::user_begin + 1024, mode == 0 ? 0 : 3);
-        mock::entry_trap = syscall_trap(); native::last_pid = native::last_tid = 0;
+        mock::entry_trap = syscall_trap();
         const auto entries = mock::entries; expect(native::step(kernel)); expect(mock::entries == entries + 1);
         expect(!thread->syscall_pending && !native::pipe_read_object(g.pid, g.reader).pool);
         expect(!native::syscall_origins.live(origin(kernel, g)));

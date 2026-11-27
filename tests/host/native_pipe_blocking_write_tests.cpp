@@ -39,7 +39,7 @@ Group create(Kernel &kernel)
     for(auto &t:p->thread_records()){CHECK(native::prepare_native_thread(t));t.native_active=true;}
     p->leader().native_active=false;CHECK(kernel.scheduler().set_runnable(g.pid));
     CHECK(kernel.scheduler().activate_thread(g.pid,g.pid));auto fds=kernel.posix().pipe(0);CHECK(fds);g.fds=fds.value();
-    native::runtime_kernel=&kernel;native::started=true;native::last_pid=native::last_tid=0;
+    native::runtime_kernel=&kernel;native::started=true;
     for(usize i=0;i<32768;++i)mock::memory[data-hw::user_begin+i]=static_cast<std::byte>((i*29+7)%251);
     return g;
 }
@@ -65,12 +65,12 @@ void frame(Kernel &kernel,Group g,bool vector,usize count)
         {data+first,second},{data+first+second,count-first-second}}};
     std::memcpy(mock::memory.data()+array_address-hw::user_begin,vectors.data(),sizeof(vectors));
     mock::memory[site-hw::user_begin]=std::byte{0x0f};mock::memory[site-hw::user_begin+1]=std::byte{0x05};
-    mock::entry_trap={hw::TrapKind::syscall,256};native::last_pid=native::last_tid=0;
+    mock::entry_trap={hw::TrapKind::syscall,256};
 }
 memory::ObjectHandle object(Group g){return native::pipe_write_object(g.pid,g.writer);}
 native::PipeWriteWait snapshot(Group g)
 {auto w=native::pipe_write_objects.resolve(object(g));expect(bool(w));return *w.value();}
-void step(Kernel &kernel){native::last_pid=native::last_tid=0;expect(native::step(kernel));}
+void step(Kernel &kernel){expect(native::step(kernel));}
 i64 result(Kernel &kernel,Group g)
 {return static_cast<i64>(kernel.scheduler().find_thread(g.pid,g.writer)->native_frame.registers[14]);}
 void filled(Kernel &kernel,Group g,usize count=sched::pipe_capacity)

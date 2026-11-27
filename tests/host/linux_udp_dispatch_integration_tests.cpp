@@ -116,7 +116,7 @@ void packet(Kernel &kernel, Group g)
 void drive(Kernel &kernel)
 {
     const auto entries=mock::entries, decoded=mock::syscall_decodes, inputs=mock::copies;
-    native::last_pid=native::last_tid=0;
+    
     CHECK(native::step(kernel)); ++resumes;
     expect(mock::entries==entries && mock::syscall_decodes==decoded && mock::copies==inputs);
     expect(native::runtime_status().ok());

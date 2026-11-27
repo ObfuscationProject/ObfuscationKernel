@@ -48,7 +48,7 @@ void arm(Kernel &kernel, Group group, i32 fd, usize count = 3)
     for (usize i = 0; i < fp.size(); ++i) f.fp_state[i] = static_cast<u8>(fp[i]);
     f.registers[9] = fd; f.registers[10] = input; f.registers[11] = count; f.registers[14] = 1;
     mock::memory[site - hw::user_begin] = std::byte{0x0f}; mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::pipe_write);
     expect(native::syscall_origins.live(native::syscall_origins.identity(*kernel.scheduler().find(group.pid), *thread)));
