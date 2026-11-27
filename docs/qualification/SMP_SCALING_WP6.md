@@ -101,6 +101,18 @@ and UAPI numbers are not changed; exported layouts change (`PosixService`,
   close, so a step that passed the plain shutdown check just before the wait
   is either seen active and waited for or sees the close and returns.
   `shutdown_admission_closed` is atomic.
+- **Run-queue entries are numbered** (`ThreadHandle::sequence`, the
+  thread's `queue_sequence` at the push). A CPU that popped an entry and had
+  not yet validated it under the task lock, when a group transition forgot
+  the thread and an unfreeze queued it again on the same queue, used to
+  accept the old entry as the current one and leave the newer one behind as
+  a duplicate; the old entry now carries an older number and is discarded.
+  Found by `exec_quiesces_free_siblings` under host load (1 failure in 12 to
+  18 loaded runs of `test_group_transition.py`, two threads queued twice;
+  0 in 24 after the fix). The duplicate never ran a thread twice (on_cpu
+  is set under the task lock and a later pop of it was discarded or taken
+  as the only entry), but it held a queue slot and broke the one-entry
+  invariant the audit and the models rely on.
 - **Positioned O_APPEND writes** (Linux `pwrite64` on an `O_APPEND`
   description, which appends) use the provider's atomic `Node::append`, as
   `write()` does; reading the size and writing at it raced another
@@ -353,3 +365,35 @@ Logs stay outside the tree (`~/.cache/smp-scaling/waveC/WP6/logs`).
   `park_versus_complete` not seen on one profile under host load average
   20+; failed on x86_64 and then aarch64, passed three later runs).
 - `test_net_runtime.py --sanitize`: 18/18 pass.
+
+### Review round
+
+Kernel sources at `1b089fc` (the run-queue numbering; `r2`) with the OS
+patch's review changes (`BAIL_FAMILIES` parsing and floors, the close,
+own-affinity and positioned-append races in the probe). Logs under
+`~/.cache/smp-scaling/waveC/WP6/logs/r1` (sources before the run-queue fix)
+and `.../r2`.
+
+- Stress gates (`r2`, and the same matrix in `r1`): on x86_64, aarch64 and
+  rv64 debug `--user-hotplug` at 2 and 4 vCPUs, release at 2 and 4,
+  `futex_smp_atomic` at 2, `smp_hotplug_test` with `--require-hotplug` at
+  2, `smp_sections=n` at 2 (x86_64 also at 4); x86_64 also the stress probe
+  at `-smp 1` and the CPU sysfs probe at 4; arm32 (UP) the stress probe and
+  the CPU sysfs probe at 1: 26/26 pass, every check counter 0, `unqueued=0`,
+  every converted family free and never under the BKL, the bail families
+  adding up to `bail_outs` (for example x86_64 at 4 vCPUs:
+  `free_syscalls=20122 free_concurrent=12618 max_free_parallel=4
+  bail_outs=6128`, bail-outs `file_io` (other nodes), `mm` (callers with
+  siblings) and `affinity` (another thread) only).
+- Distro boots of the ten profiles at `-smp 1`: 10/10 (r1 and r2).
+- `xmake test` at `-smp 1` on the ten profiles and at 2 and 4 on x86_64,
+  aarch64 and rv64: 16/16 (r1 and r2).
+- Hosted suite (r2): 178 pass, 0 fail, 59 not run (inputs, quarantine,
+  ext4 fixture). In r1 the one failure was `test_group_transition.py`
+  (`exec_quiesces_free_siblings`, the run-queue duplicate fixed in
+  `1b089fc`).
+- `test_net_runtime.py --sanitize`: 18/18 (r1 and r2).
+- `test_native_shutdown_runtime.py --power`: 10/10 modes pass (run by hand;
+  the suite keeps the runner quarantined for its shared mode, which still
+  fails for its recorded reason).
+- OS `tests/tools/test_smp_stress_runner.py`: 6 tests OK.
