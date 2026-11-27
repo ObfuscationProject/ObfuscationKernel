@@ -344,12 +344,16 @@ struct RobustUserAccess
     {
         const auto pointer = static_cast<uptr>(address);
         if (pointer % sizeof(u32)) return Status::fault("robust owner word is not aligned");
+        // The resolved pointer is used under the owner's mm (spec 4.11): a
+        // sibling's copy-on-write fault or munmap runs without the kernel lock.
+        const FutexMmHold hold{process};
         return futex_word_load(FutexUserWords{process.resources().native_space}, pointer, big_endian);
     }
     Result<u32> compare_exchange32(u64 address, u32 expected, u32 desired)
     {
         const auto pointer = static_cast<uptr>(address);
         if (pointer % sizeof(u32)) return Status::fault("robust owner word is not writable and aligned");
+        const FutexMmHold hold{process};
         return futex_word_compare_exchange(FutexUserWords{process.resources().native_space}, pointer,
                                            expected, desired, big_endian);
     }
@@ -384,8 +388,13 @@ void clear_child_tid(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     {
         auto &space = process.resources().native_space;
         // An aligned TID word is cleared by one atomic store, like a user store.
+        // Under the owner's mm, like the robust owner words (spec 4.11); the
+        // wake below resolves the key itself, outside it.
         if (address % sizeof(u32) == 0)
+        {
+            const FutexMmHold hold{process};
             static_cast<void>(futex_word_store(FutexUserWords{space}, address, 0, RobustUserAccess::big_endian));
+        }
         else
         {
             const u32 zero = 0;
