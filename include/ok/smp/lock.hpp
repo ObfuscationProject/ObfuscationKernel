@@ -56,6 +56,7 @@ enum class LockRank : u8
     irq_router = 80, // The lowest rank a top half takes.
     realtime_clock = 82,
     monotonic_clock = 84,
+    affinity_report = 86, // Leaf: the scheduler's broken-affinity ring.
     hotplug_request = 88, // Leaf.
     console = 90,
     runtime_status = 92, // Leaf: the runtime's failure record.

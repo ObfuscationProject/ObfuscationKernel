@@ -484,7 +484,7 @@ Status SchedulerState::configure_cpus(usize cpu_count)
         for (auto &thread : slot.pcb.thread_records())
             set_on_cpu_locked(slot, thread, no_cpu);
     }
-    online_cpus_ &= configured_cpu_mask();
+    online_cpus_.store(online_cpus() & configured_cpu_mask(), std::memory_order_release);
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         run_queues_.get(cpu).set_closed(!cpu_online(cpu));
     // Entries of removed CPUs are placed again; a stale one is dropped here.
@@ -499,7 +499,7 @@ Status SchedulerState::set_online_cpus(u32 mask)
         return Status::invalid_argument("the boot CPU must stay online");
     if ((mask & ~static_cast<u32>(configured_cpu_mask())) != 0)
         return Status::invalid_argument("online CPU is not configured");
-    online_cpus_ = mask;
+    online_cpus_.store(mask, std::memory_order_release);
     // An offline CPU's queue refuses pushes; entries already there stay.
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         run_queues_.get(cpu).set_closed(!cpu_online(cpu));
@@ -514,12 +514,21 @@ Status SchedulerState::offline_cpu(smp::CpuId cpu)
         return Status::invalid_argument("offline CPU is not configured");
     // A process mask is kernel placement policy: it must keep an online CPU.
     // Thread masks do not refuse; such a thread's affinity breaks instead.
-    const u32 remaining = online_cpus_ & ~(1u << cpu);
-    for (const auto &process : process_range())
-        if (process.state() != ProcessState::zombie && process.state() != ProcessState::exited &&
-            (process.cpu_affinity_mask() & remaining) == 0)
-            return Status::busy("a process allows no other online CPU");
-    online_cpus_ = remaining;
+    // Under the hotplug turn, without the kernel lock (WP7b): the task table
+    // keeps the visible slots in place, and each process mask is read from
+    // its slot's mirror (stored under the task lock).
+    const u32 remaining = online_cpus() & ~(1u << cpu);
+    {
+        const TableHold table{task_table_};
+        for (const auto &slot : slots_)
+        {
+            if (!slot.visible() || slot.state() == ProcessLifecycle::zombie) continue;
+            if ((slot.affinity.load(std::memory_order_acquire) & remaining) == 0)
+                return Status::busy("a process allows no other online CPU");
+        }
+        // Stored before the table is released: the slots it checked stay put.
+        online_cpus_.store(remaining, std::memory_order_seq_cst);
+    }
     // The closed queue refuses new entries. Each remaining entry is popped
     // once and placed again on an online queue; one whose thread no longer
     // names this queue is stale and dropped. A thread none of whose CPUs
@@ -554,7 +563,7 @@ Status SchedulerState::online_cpu(smp::CpuId cpu)
 {
     if (cpu >= cpu_count_)
         return Status::invalid_argument("online CPU is not configured");
-    online_cpus_ |= 1u << cpu;
+    online_cpus_.store(online_cpus() | (1u << cpu), std::memory_order_release);
     run_queues_.get(cpu).set_closed(false);
     return Status::success();
 }
@@ -593,7 +602,7 @@ smp::CpuId SchedulerState::select_cpu(ProcessControlBlock &process, ThreadContro
 {
     // Last allowed CPU gone offline: the thread mask resets (broken affinity).
     static_cast<void>(repair_affinity(process, thread));
-    return select_from(thread, effective_affinity(process, thread) & online_cpus_);
+    return select_from(thread, effective_affinity(process, thread) & online_cpus());
 }
 
 smp::CpuId SchedulerState::select_from(const ThreadControlBlock &thread, u32 allowed) const
@@ -627,7 +636,7 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot &slot, ThreadControlBlock 
         slot.state() != ProcessLifecycle::live)
         return no_cpu;
     static_cast<void>(repair_affinity(process, thread));
-    u32 allowed = effective_affinity(process, thread) & online_cpus_;
+    u32 allowed = effective_affinity(process, thread) & online_cpus();
     auto handle = handle_of(process, thread);
     handle.sequence = ++thread.queue_sequence;
     for (;;)
@@ -711,12 +720,15 @@ bool SchedulerState::repair_affinity(ProcessControlBlock &process, ThreadControl
 {
     const u16 allowed = effective_affinity(process, thread);
     // Only the thread mask breaks; a process mask keeps an online CPU (offline_cpu).
-    if ((allowed & online_cpus_) != 0 || thread_affinity(process, thread) == cpu_affinity_any ||
-        (process.cpu_affinity_mask() & online_cpus_) == 0)
+    const u32 online = online_cpus();
+    if ((allowed & online) != 0 || thread_affinity(process, thread) == cpu_affinity_any ||
+        (process.cpu_affinity_mask() & online) == 0)
         return false;
     smp::CpuId first = 0;
     while (first + 1u < smp::max_cpus && (allowed & (1u << first)) == 0) ++first;
     store_thread_affinity(process, thread, cpu_affinity_any);
+    // Threads of different processes break under different task locks.
+    const decltype(affinity_lock_)::Guard ring(affinity_lock_);
     affinity_broken_[affinity_broken_total_ % affinity_broken_.size()] = {process.pid(), thread.tid, first};
     ++affinity_broken_total_;
     return true;
@@ -724,7 +736,7 @@ bool SchedulerState::repair_affinity(ProcessControlBlock &process, ThreadControl
 
 Status SchedulerState::set_thread_affinity(ProcessControlBlock &process, ThreadControlBlock &thread, u16 mask)
 {
-    if ((process.cpu_affinity_mask() & mask & online_cpus_) == 0)
+    if ((process.cpu_affinity_mask() & mask & online_cpus()) == 0)
         return Status::invalid_argument("affinity names no online CPU the process allows");
     // Under the task lock, where enqueue_locked reads and repairs it (spec 3.4).
     if (!in_table(process))
@@ -750,8 +762,15 @@ ThreadControlBlock *SchedulerState::find_thread_by_tid(ThreadId tid)
     return nullptr;
 }
 
+u64 SchedulerState::affinity_broken() const
+{
+    const decltype(affinity_lock_)::Guard ring(affinity_lock_);
+    return affinity_broken_total_;
+}
+
 std::optional<AffinityBroken> SchedulerState::take_affinity_broken()
 {
+    const decltype(affinity_lock_)::Guard ring(affinity_lock_);
     if (affinity_broken_taken_ == affinity_broken_total_) return std::nullopt;
     // Older records than the ring holds are counted, not reported.
     if (affinity_broken_total_ - affinity_broken_taken_ > affinity_broken_.size())
@@ -1461,7 +1480,7 @@ const CpuSlot *SchedulerState::own_slot(ProcessId pid) const
 ProcessControlBlock *SchedulerState::find(ProcessId pid)
 {
     if (const auto *own = own_slot(pid)) return own->process;
-    smp::check_exclusive("SchedulerState::find");
+    check_lookup("SchedulerState::find");
     auto *slot = visible_slot(pid);
     return slot ? &slot->pcb : nullptr;
 }
@@ -1469,7 +1488,7 @@ ProcessControlBlock *SchedulerState::find(ProcessId pid)
 const ProcessControlBlock *SchedulerState::find(ProcessId pid) const
 {
     if (const auto *own = own_slot(pid)) return own->process;
-    smp::check_exclusive("SchedulerState::find");
+    check_lookup("SchedulerState::find");
     const auto *slot = visible_slot(pid);
     return slot ? &slot->pcb : nullptr;
 }
@@ -1923,7 +1942,12 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_thread.tls.robust_list = 0;
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
-    static_cast<void>(source->add_child(child_pid.value()));
+    {
+        // Lineage changes under the task table (spec 4.12), which lineage
+        // readers without the kernel lock hold (getppid, getpgid, getsid).
+        const TableHold table{task_table_};
+        static_cast<void>(source->add_child(child_pid.value()));
+    }
     if (publish) static_cast<void>(set_runnable(child_pid.value()));
     return child_pid;
 }
@@ -1976,7 +2000,10 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
                 same_session_group = true;
         if (!same_session_group) return Status::permission("process group does not exist in the calling session");
     }
-    process->group_.id = static_cast<ProcessId>(pgid);
+    {
+        const TableHold table{task_table_};
+        process->group_.id = static_cast<ProcessId>(pgid);
+    }
     if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
     return Status::success();
 }
@@ -1991,8 +2018,11 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
     for (const auto &member : process_range())
         if (member.process_group_id() == caller)
             return Status::permission("calling process identity already names a process group");
-    process->session_.id = caller;
-    process->group_.id = caller;
+    {
+        const TableHold table{task_table_};
+        process->session_.id = caller;
+        process->group_.id = caller;
+    }
     process->ctty_detached_ = false;
     if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
     return caller;
@@ -2196,6 +2226,7 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
     }
     if (init && init->children().size() + adopted > max_process_children)
         return Status::overflow("init child table full");
+    const TableHold table{task_table_};
     for (const auto child_pid : source->children())
     {
         auto *child = find(child_pid);
@@ -2246,6 +2277,7 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
         return Status::not_found("reparent process not found");
     if (target != nullptr && target->children().size() + source->children().size() > max_process_children)
         return Status::overflow("reparent child table full");
+    const TableHold table{task_table_};
     for (const auto child : source->children())
     {
         auto *process = find(child);
@@ -2283,7 +2315,10 @@ Status SchedulerState::reap_process(ProcessId pid)
 #endif
     const auto parent = process->parent_pid();
     if (auto *owner = find(parent))
+    {
+        const TableHold table{task_table_};
         static_cast<void>(owner->remove_child(pid));
+    }
     static_cast<void>(reparent_children(pid, 0));
     release_resources(process->resources());
     clear_current(pid);
@@ -2339,6 +2374,7 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
             return Status::busy("completed child mappings must be released first");
     // Every rejection above is read-only. Erasing one scalar child-list entry
     // cannot relocate either canonical process or thread storage.
+    const TableHold table{task_table_};
     if (auto status = owner->remove_child(child); !status) return status;
     process->set_parent(0);
     return Status::success();

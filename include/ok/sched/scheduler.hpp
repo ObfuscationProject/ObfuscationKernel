@@ -316,9 +316,30 @@ class ProcessControlBlock
     {
         return credentials_;
     }
+    // Word stores: the process's own threads read single ids without the
+    // kernel lock (credential_word, WP7b) while a sibling's setuid, under the
+    // lock, replaces them.
     void set_credentials(user::Credentials credentials)
     {
-        credentials_ = credentials;
+        __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.egid, credentials.egid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.kernel_space, credentials.kernel_space, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.suid, credentials.suid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_.sgid, credentials.sgid, __ATOMIC_RELAXED);
+    }
+    enum class CredentialWord : u8 { uid, gid, euid, egid };
+    [[nodiscard]] u32 credential_word(CredentialWord word) const
+    {
+        switch (word)
+        {
+        case CredentialWord::uid: return __atomic_load_n(&credentials_.uid, __ATOMIC_RELAXED);
+        case CredentialWord::gid: return __atomic_load_n(&credentials_.gid, __ATOMIC_RELAXED);
+        case CredentialWord::euid: return __atomic_load_n(&credentials_.euid, __ATOMIC_RELAXED);
+        case CredentialWord::egid: break;
+        }
+        return __atomic_load_n(&credentials_.egid, __ATOMIC_RELAXED);
     }
     [[nodiscard]] u8 priority() const
     {
@@ -1171,7 +1192,7 @@ class SchedulerState
     // Broken-affinity records not yet reported, oldest first; the ring keeps
     // the last 16, the count every one.
     [[nodiscard]] std::optional<AffinityBroken> take_affinity_broken();
-    [[nodiscard]] u64 affinity_broken() const { return affinity_broken_total_; }
+    [[nodiscard]] u64 affinity_broken() const;
     // Once native userland started, the kernel tick and the preemption tick
     // place only kernel_thread records: native threads belong to the
     // runtime's step, which honors their thread masks.
@@ -1180,7 +1201,7 @@ class SchedulerState
     // Round robin over the kernel_thread records allowed on `cpu`, after the
     // one it runs; dispatches the choice there.
     Result<ProcessId> schedule_kernel_thread_on_cpu(smp::CpuId cpu);
-    [[nodiscard]] u32 online_cpus() const { return online_cpus_; }
+    [[nodiscard]] u32 online_cpus() const { return online_cpus_.load(std::memory_order_acquire); }
     // Per-CPU run queues are a mechanism; nothing enqueues implicitly, so a
     // thread woken while still on its CPU must be enqueued again by whoever
     // vacates that CPU (the native runtime enqueues every runnable thread that
@@ -1391,16 +1412,22 @@ class SchedulerState
     // This CPU's slot when it names `pid`, else null.
     [[nodiscard]] const CpuSlot *own_slot(ProcessId pid) const;
     // The [live, zombie] processes in slot order. The PCBs never move; the
-    // caller holds the kernel lock (the task table once it exists).
+    // caller holds the kernel lock or the task table (spec 3.2 (c): neither
+    // a reap nor a fork's publication runs while it is held).
     [[nodiscard]] ProcessRange processes()
     {
-        smp::check_exclusive("SchedulerState::processes");
+        check_lookup("SchedulerState::processes");
         return {slots_.data(), slots_.size()};
     }
     [[nodiscard]] ConstProcessRange processes() const
     {
-        smp::check_exclusive("SchedulerState::processes");
+        check_lookup("SchedulerState::processes");
         return {slots_.data(), slots_.size()};
+    }
+    // A lookup's protection: the task table on this CPU, else the kernel lock.
+    void check_lookup(const char *site) const
+    {
+        if (!task_table_.owned_by_current_cpu()) smp::check_exclusive(site);
     }
     // What `cpu` runs: its caller binding, written by that CPU.
     [[nodiscard]] const CpuSlot &cpu_slot(smp::CpuId cpu) const { return cpu_slots_[cpu]; }
@@ -1417,7 +1444,7 @@ class SchedulerState
     }
     [[nodiscard]] bool cpu_online(smp::CpuId cpu) const
     {
-        return cpu < cpu_count_ && (online_cpus_ & (1u << cpu)) != 0;
+        return cpu < cpu_count_ && (online_cpus() & (1u << cpu)) != 0;
     }
     // Drops the thread's queue entry, if any.
     void forget_queued(const ProcessControlBlock &process, ThreadControlBlock &thread);
@@ -1608,10 +1635,15 @@ class SchedulerState
     u64 next_address_space_id_{1};
     usize cpu_count_{1};
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
-    u32 online_cpus_{1};
+    // CPU 0 (configuration and the hotplug turn) is its single writer, by
+    // store; selection on every CPU loads it without a lock (spec 6.6).
+    std::atomic<u32> online_cpus_{1};
     smp::PerCpu<SchedulerRunQueue> run_queues_{};
+    // The broken-affinity ring: written under a thread's task lock on any
+    // CPU, drained by CPU 0; affinity_lock_ (a leaf) orders the writers.
     std::array<AffinityBroken, 16> affinity_broken_{};
     u64 affinity_broken_total_{}, affinity_broken_taken_{};
+    mutable smp::RankedSpinLock<smp::LockRank::affinity_report> affinity_lock_{};
     bool native_userland_{};
     // Wait channels and the entries each thread slot's waits linked there
     // (written by the owner, or by the quiescer of a thread it retires).
