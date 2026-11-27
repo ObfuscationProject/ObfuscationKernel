@@ -2046,6 +2046,9 @@ std::optional<bool> private_free_wait_admitted(Kernel &kernel, const sched::Proc
     }
     if (thread.native_deadline.armed())
         return PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket());
+    // A cpuN/online write waits uninterruptibly (D); a kill ends it through
+    // the pending exit (docs/modules/sysfs.md).
+    if (thread.wait_reason == sched::ThreadWaitReason::cpu_hotplug) return false;
     return std::nullopt;
 }
 bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock &process,

@@ -1,5 +1,6 @@
 // poll/select readiness waits and wait4 child waits.
 #include "private.hpp"
+#include "ok/smp/hotplug.hpp"
 #include <ok/net/tcp_stream_poll.hpp>
 
 namespace ok::user::native
@@ -873,13 +874,22 @@ std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock 
     if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
         return resume_futex(kernel, process, thread, object);
     if (thread.native_deadline.armed()) return resume_sleep(thread);
+    if (free_hotplug_result(thread)) return cpu_control_resume(thread);
     return std::nullopt;
 }
 
 bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
 {
     return !thread.wait_registration.active() &&
-           (futex_object(process.pid(), thread.tid).pool || thread.native_deadline.armed());
+           (futex_object(process.pid(), thread.tid).pool || thread.native_deadline.armed() ||
+            free_hotplug_result(thread));
+}
+
+// A cpuN/online write whose request the CPU 0 service finished (WP7b): its
+// result waits in the writer's own record, consumed once by ticket.
+bool free_hotplug_result(const sched::ThreadControlBlock &thread)
+{
+    return thread.syscall_pending && thread.entry_stack.pool && smp::hotplug::finished(thread.entry_stack.slot);
 }
 
 std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
@@ -889,6 +899,7 @@ std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &
     if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
         return resume_futex(kernel, process, thread, object);
     if (thread.native_deadline.armed()) return resume_sleep(thread);
+    if (free_hotplug_result(thread)) return cpu_control_resume(thread);
     return std::nullopt;
 }
 

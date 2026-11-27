@@ -84,6 +84,27 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         if (call.number == static_cast<uptr>(N::getpid)) return static_cast<i64>(kernel.posix().getpid());
         if (call.number == static_cast<uptr>(N::gettid)) return static_cast<i64>(kernel.posix().gettid());
         if (call.number == static_cast<uptr>(N::sched_yield)) return 0;
+        // Lineage reads (WP7b): under the task table, which every lineage
+        // writer (fork, setpgid, setsid, reparent, reap) holds for its change.
+        const auto number = static_cast<N>(call.number);
+        if (number == N::getppid || number == N::getpgid || number == N::getpgrp || number == N::getsid)
+        {
+            auto &table = kernel.scheduler().task_table_lock();
+            const bool taken = !table.owned_by_current_cpu();
+            if (taken) table.lock();
+            Result<sched::ProcessId> answer = number == N::getppid ? Result<sched::ProcessId>(kernel.posix().getppid())
+                : number == N::getsid ? kernel.posix().getsid(static_cast<i32>(call.arguments[0]))
+                : kernel.posix().getpgid(number == N::getpgrp ? 0 : static_cast<i32>(call.arguments[0]));
+            if (taken) table.unlock();
+            return answer ? static_cast<i64>(answer.value()) : error(answer.status());
+        }
+        // The caller's own ids, one word each (a sibling's setuid replaces
+        // them word by word under the kernel lock).
+        using W = sched::ProcessControlBlock::CredentialWord;
+        if (number == N::getuid) return process->credential_word(W::uid);
+        if (number == N::geteuid) return process->credential_word(W::euid);
+        if (number == N::getgid) return process->credential_word(W::gid);
+        if (number == N::getegid) return process->credential_word(W::egid);
     }
     if (!free)
     {
@@ -1284,7 +1305,18 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
         if (route.free) route.pinned.reset();
         return;
     }
-    if (description->control.kind == fs::ControlNodeKind::cpu_online) { route.family = F::hotplug; return; }
+    if (description->control.kind == fs::ControlNodeKind::cpu_online)
+    {
+        // A cpuN/online write files a hotplug request without the kernel lock
+        // (WP7b); another call on the attribute is a sysfs node's (a bail-out).
+        if (route.named == smp::FreeSyscall::write || route.named == smp::FreeSyscall::pwrite64)
+        {
+            route.family = F::hotplug;
+            route.free = true;
+        }
+        else route.bail_out = true;
+        return;
+    }
     if (description->unix_endpoint) { route.family = F::unix_socket; return; }
     if (description->pipe != sched::invalid_description || description->unix_write_pipe != sched::invalid_description)
     { route.family = F::pipe; return; }
@@ -1686,6 +1718,30 @@ i64 free_call(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thread
     const bool linux = process.resources().personality == Personality::linux;
     if (route.family == smp::KernelFamily::file_io)
         return free_file_call<profile>(kernel, process, thread, route, linux, complete);
+    if (route.family == smp::KernelFamily::hotplug)
+    {
+        // write and pwrite64 take (fd, buffer, count) first on every profile;
+        // the offset of pwrite64 is ignored, as the locked route ignores it.
+        const auto *pinned = route.pinned ? route.pinned->get() : nullptr;
+        if (!pinned || !pinned->writable) return -9;
+        uptr buffer{};
+        usize count{};
+        if (linux)
+        {
+            const auto call = lu::NativeBridge<profile>::decode_call(thread.native_frame, 3);
+            if (!call) return -14;
+            constexpr u64 mask = lu::Codec<profile>::word_mask;
+            buffer = static_cast<uptr>(call.value().arguments[1] & mask);
+            count = static_cast<usize>(call.value().arguments[2] & mask);
+        }
+        else
+        {
+            const auto call = hw::syscall(thread.native_frame);
+            buffer = call.arguments[1];
+            count = call.arguments[2];
+        }
+        return cpu_control_write(kernel, pid, pinned->control.index, buffer, count, complete);
+    }
     // A socket call holds the network service gate throughout (WP7a), as the
     // locked path does; the TCP and captured Linux UDP calls go to their own
     // runtimes, which publish the result themselves.

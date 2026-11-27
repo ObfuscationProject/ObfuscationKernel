@@ -971,6 +971,7 @@ std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock 
 bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread);
 std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
                                     sched::ThreadControlBlock &thread);
+bool free_hotplug_result(const sched::ThreadControlBlock &thread);
 // A completed futex WAIT's result (spec 4.4): ready 0, timeout -110, any
 // other completion -4. The wait leaves its queue if it is still listed (a
 // timeout or a cancel left it there) and its record is retired. Empty when

@@ -20,6 +20,12 @@
 // the lock (a bail-out) where its handler is not lock-safe yet: a caller
 // with sibling threads, a call in progress, a signal mask for a wait (see
 // SMP_SCALING_WP7A.md).
+//
+// Unlocked since WP7b: the process family's lineage reads (getppid, getpgid,
+// getpgrp, getsid: under the task table), the caller's own ids (getuid,
+// geteuid, getgid, getegid and their 32-bit forms) and thread pointer
+// (set_thread_area, arch_prctl, arm_set_tls); a cpuN/online write
+// (hotplug, named from its descriptor: SMP_SCALING_WP7B.md).
 #include "ok/abi/linux_profile_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
@@ -64,7 +70,8 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
                                                Family::futex,    Family::sleep,     Family::mm,
                                                Family::cow_fault, Family::affinity, Family::fd,
                                                Family::vfs,      Family::pipe,      Family::unix_socket,
-                                               Family::tty,      Family::net,       Family::poll};
+                                               Family::tty,      Family::net,       Family::poll,
+                                               Family::hotplug};
 // The I/O families WP7a converts (the OS gate requires them free on two or
 // more CPUs of an SMP stress boot where the probe exercises them).
 [[nodiscard]] constexpr bool wp7a_family(Family family) noexcept
@@ -164,6 +171,10 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case O::mmap: case O::mmap2: case O::munmap: case O::mprotect: case O::brk:
     case O::sched_getaffinity: case O::sched_setaffinity: case O::getcpu:
     case O::getrandom:
+    case O::getppid: case O::getpgid: case O::getpgrp: case O::getsid:
+    case O::getuid: case O::geteuid: case O::getgid: case O::getegid:
+    case O::getuid32: case O::geteuid32: case O::getgid32: case O::getegid32:
+    case O::set_thread_area: case O::arch_prctl: case O::arm_set_tls:
         return true;
     default:
         return wp7a_family(linux_family(operation));
@@ -248,6 +259,8 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case N::mmap: case N::munmap: case N::mprotect: case N::brk:
     case N::sched_yield: case N::sched_getaffinity: case N::sched_setaffinity: case N::getcpu:
     case N::getrandom:
+    case N::getppid: case N::getpgid: case N::getpgrp: case N::getsid:
+    case N::getuid: case N::getgid: case N::geteuid: case N::getegid:
         return true;
     default:
         return wp7a_family(native_family(number));

@@ -2,7 +2,10 @@
 // /sys/devices/system/cpu/cpuN/online, sched_getaffinity, sched_setaffinity
 // and getcpu, and the OK_SMP_HOTPLUG_USER, OK_SMP_HOTPLUG_RECORDS,
 // OK_SMP_HOTPLUG_FAIL and OK_SMP_AFFINITY_BROKEN reports.
-// Everything here runs under the big kernel lock (smp-scaling WP1).
+// The write route and the affinity calls of the caller's own thread run
+// without the big kernel lock (WP6, WP7b): the record table has its own leaf
+// lock, the wait is the writer's own, and every user copy goes through
+// uaccess.
 #include "private.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "ok/user/cpu_control.hpp"
@@ -223,7 +226,7 @@ i64 cpu_control_write(Kernel &kernel, sched::ProcessId pid, u16 cpu, uptr buffer
     std::array<char, hotplug::parsed_bytes> text{};
     const usize copied = count < text.size() ? count : text.size();
     auto *process = kernel.scheduler().find(pid);
-    if (copied && !hw::copy_from_user(process->resources().native_space, text.data(), buffer, copied))
+    if (copied && !uaccess::copy_from_user(process->resources().native_space, text.data(), buffer, copied))
         return -errno_fault;
     return file_request(kernel, pid, *caller, cpu, {text.data(), copied}, count, complete);
 }
@@ -236,7 +239,7 @@ i64 cpu_control_writev(Kernel &kernel, sched::ProcessId pid, u16 cpu, uptr vecto
     std::array<PipeVector, PipeVectors::capacity> vector{};
     if (vector_count > vector.size()) return -hotplug::errno_invalid;
     auto &space = kernel.scheduler().find(pid)->resources().native_space;
-    if (vector_count && !hw::copy_from_user(space, vector.data(), vectors, vector_count * sizeof(PipeVector)))
+    if (vector_count && !uaccess::copy_from_user(space, vector.data(), vectors, vector_count * sizeof(PipeVector)))
         return -errno_fault;
     usize count = 0;
     for (usize i = 0; i < vector_count; ++i)
@@ -250,7 +253,7 @@ i64 cpu_control_writev(Kernel &kernel, sched::ProcessId pid, u16 cpu, uptr vecto
     for (usize i = 0; i < vector_count && copied < text.size(); ++i)
     {
         const usize part = vector[i].length < text.size() - copied ? vector[i].length : text.size() - copied;
-        if (part && !hw::copy_from_user(space, text.data() + copied, vector[i].base, part)) return -errno_fault;
+        if (part && !uaccess::copy_from_user(space, text.data() + copied, vector[i].base, part)) return -errno_fault;
         copied += part;
     }
     return file_request(kernel, pid, *caller, cpu, {text.data(), copied}, count, complete);
