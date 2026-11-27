@@ -255,6 +255,15 @@ void report_kernel_free()
             field(smp::kernel_family_names[family], total);
         }
     }
+    // On how many CPUs each family ran free (WP7a: the I/O families must run
+    // free on two or more CPUs of an SMP stress boot).
+    emit("\nOK_SMP_KERNEL_FREE_FAMILY_CPUS scope=hardware");
+    for (usize family = 0; family < smp::kernel_family_count; ++family)
+    {
+        u64 cpus = 0;
+        for (const auto &cpu : smp::free_cpus) cpus += cpu.free_families[family].load(std::memory_order_relaxed) != 0;
+        field(smp::kernel_family_names[family], cpus);
+    }
     emit("\n");
     // The first failure per CPU, to locate a non-zero count.
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)

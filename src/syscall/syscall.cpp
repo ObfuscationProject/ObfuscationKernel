@@ -20,7 +20,9 @@ Status Table::register_handler(Number number, Handler &handler)
     }
     if (key < direct_handlers_.size())
     {
-        direct_handlers_[static_cast<usize>(key)] = &handlers_[handlers_.size() - 1];
+        // Published last: a free dispatch reads the entry it finds.
+        __atomic_store_n(&direct_handlers_[static_cast<usize>(key)], &handlers_[handlers_.size() - 1],
+                         __ATOMIC_RELEASE);
     }
     return Status::success();
 }
@@ -47,7 +49,9 @@ Status Table::register_callback(Number number, std::string_view name, void *cont
     }
     if (key < direct_handlers_.size())
     {
-        direct_handlers_[static_cast<usize>(key)] = &handlers_[handlers_.size() - 1];
+        // Published last: a free dispatch reads the entry it finds.
+        __atomic_store_n(&direct_handlers_[static_cast<usize>(key)], &handlers_[handlers_.size() - 1],
+                         __ATOMIC_RELEASE);
     }
     return Status::success();
 }
@@ -107,6 +111,17 @@ Response Table::dispatch(const Request &request)
         return entry.callback(entry.context, request);
     }
     return Response{.value = -1, .status = Status::unsupported("syscall not implemented")};
+}
+
+std::optional<Response> Table::dispatch_free(const Request &request)
+{
+    const auto key = static_cast<u64>(request.number);
+    if (key >= direct_handlers_.size()) return std::nullopt;
+    auto *entry = __atomic_load_n(&direct_handlers_[static_cast<usize>(key)], __ATOMIC_ACQUIRE);
+    if (entry == nullptr) return std::nullopt;
+    const DispatchCaller caller(request.caller);
+    if (entry->handler != nullptr) return entry->handler->invoke(request);
+    return entry->callback(entry->context, request);
 }
 
 bool Table::has_handler(Number number) const

@@ -329,6 +329,11 @@ class FreeSyscallScope final
         if (cpu_ >= max_cpus)
             return;
         auto &stats = free_cpus[cpu_];
+        if (retried_)
+        {
+            clear_cpu_mode(cpu_, cpu_mode_kernel_free);
+            return;
+        }
         if (cpu_modes[cpu_].spins.load(std::memory_order_relaxed) == spins_)
         {
             uptr others = 0;
@@ -356,9 +361,13 @@ class FreeSyscallScope final
     }
     FreeSyscallScope(const FreeSyscallScope &) = delete;
     FreeSyscallScope &operator=(const FreeSyscallScope &) = delete;
+    // The call asked to run again under the kernel lock (request_locked_retry):
+    // it is not counted free.
+    void retried() noexcept { retried_ = true; }
 
   private:
     CpuId cpu_;
+    bool retried_{};
     uptr spins_{};
     uptr others_{};
     std::array<uptr, max_cpus> done_{};
@@ -396,6 +405,33 @@ inline void count_syscall_family(KernelFamily family, bool free, bool bail_out, 
         detail::owner_add(stats.bkl_families[index]);
     if (!free && syscall)
         detail::owner_add(stats.bkl_syscalls);
+}
+
+// A free syscall's handler that reaches work still under the kernel lock
+// (signal generation, another process's records, a module's handler) before
+// any side effect asks for the whole call to run again under the lock
+// (WP7a); the step counts it a bail-out. Outside a free syscall the handler
+// already holds what it needs: false, and it goes on.
+inline constinit std::array<std::atomic<bool>, max_cpus> locked_retry{};
+[[nodiscard]] inline bool request_locked_retry() noexcept
+{
+    const auto cpu = current_cpu();
+    if (cpu >= max_cpus || (cpu_mode(cpu) & cpu_mode_kernel_free) == 0)
+        return false;
+    locked_retry[cpu].store(true, std::memory_order_relaxed);
+    return true;
+}
+// Consumes this CPU's retry request.
+[[nodiscard]] inline bool take_locked_retry() noexcept
+{
+    const auto cpu = current_cpu();
+    return cpu < max_cpus && locked_retry[cpu].exchange(false, std::memory_order_relaxed);
+}
+// Whether this CPU's free call already asked for the retry.
+[[nodiscard]] inline bool locked_retry_requested() noexcept
+{
+    const auto cpu = current_cpu();
+    return cpu < max_cpus && locked_retry[cpu].load(std::memory_order_relaxed);
 }
 
 inline void count_free_syscall(FreeSyscall name) noexcept

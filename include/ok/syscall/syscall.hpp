@@ -5,6 +5,7 @@
 #include "ok/sched/scheduler.hpp"
 
 #include <array>
+#include <optional>
 #include <concepts>
 #include <string_view>
 
@@ -216,6 +217,11 @@ class Table final
     Status register_handler(Number number, Handler &handler);
     Status register_callback(Number number, std::string_view name, void *context, Callback callback);
     Response dispatch(const Request &request);
+    // A free syscall's dispatch (WP7a): the direct handlers only, which never
+    // change once registered (registration publishes an entry with release
+    // order and nothing unregisters). A number without one is nullopt: the
+    // caller retries under the kernel lock.
+    [[nodiscard]] std::optional<Response> dispatch_free(const Request &request);
     [[nodiscard]] bool has_handler(Number number) const;
     [[nodiscard]] usize handler_count() const
     {
