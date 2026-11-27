@@ -17,10 +17,16 @@ inline constexpr bool copy_on_write_fork = true;
 inline constexpr bool copy_on_write_fork = false;
 #endif
 
-// Boot-lifetime counters for the serialized runtime's diagnostics line.
+// Boot-lifetime counters for the runtime's diagnostics line. Faults resolve on
+// several CPUs at once (under their own process's mm): word atomics, bumped by
+// a load and a store, so a concurrent bump may be lost (statistics only).
 struct CopyOnWriteStats
 {
-    u64 shared{}, copied{}, reused{};
+    std::atomic<uptr> shared{}, copied{}, reused{};
+    static void bump(std::atomic<uptr> &counter) noexcept
+    {
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
 };
 inline constinit CopyOnWriteStats copy_on_write_stats{};
 
@@ -53,7 +59,7 @@ inline Status share_private_page(MappingPages &child, const arch::execution::Pag
     settle_access(shared, intended_access(page), false);
     auto status = child.push_back(shared, frame);
     if (!status) static_cast<void>(pool.release_reference(frame));
-    else ++copy_on_write_stats.shared;
+    else CopyOnWriteStats::bump(copy_on_write_stats.shared);
     return status;
 }
 
@@ -120,7 +126,7 @@ inline Result<bool> resolve_copy_on_write_at(MappingPages &pages, const arch::ex
     if (!exclusive)
         if (auto status = pool.release_reference(previous); !status) return status;
     if (!mapped) return mapped;
-    ++(exclusive ? copy_on_write_stats.reused : copy_on_write_stats.copied);
+    CopyOnWriteStats::bump(exclusive ? copy_on_write_stats.reused : copy_on_write_stats.copied);
     if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
         smp::detail::owner_add(exclusive ? smp::evidence_cpus[cpu].cow_reused : smp::evidence_cpus[cpu].cow_copied);
     return true;
