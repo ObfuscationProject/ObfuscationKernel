@@ -390,6 +390,7 @@ void report_interrupts()
     report_hotplug();
     report_kernel_checks();
     report_cpu_hotplug();
+    flush_emit();
 }
 inline namespace runtime_detail
 {

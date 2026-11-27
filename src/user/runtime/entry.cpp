@@ -38,7 +38,11 @@ struct RuntimeStepGuard
 {
     smp::CpuId cpu{smp::current_cpu()};
     RuntimeStepGuard() { runtime_step_active[cpu].store(true, std::memory_order_seq_cst); }
-    ~RuntimeStepGuard() { runtime_step_active[cpu].store(false, std::memory_order_release); }
+    ~RuntimeStepGuard()
+    {
+        flush_emit();
+        runtime_step_active[cpu].store(false, std::memory_order_release);
+    }
 };
 namespace
 {

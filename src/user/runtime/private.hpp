@@ -458,6 +458,9 @@ extern std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity>
 // For markers emitted when a preemption interrupted user output: starts a new
 // line first, so the marker never joins a partial user line.
 void emit_line(std::string_view text);
+// Writes this CPU's staged diagnostic text that ends no line yet (emit keeps
+// each CPU's lines whole on the console).
+void flush_emit();
 #ifdef OK_PRIVATE_POLL_MASK
 extern PollSignalMasks poll_signal_masks;
 extern SignalWaitState<lu::configured_native_profile()> signal_waits;
