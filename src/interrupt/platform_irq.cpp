@@ -469,10 +469,11 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void *context)
 
 usize drain_platform_irqs()
 {
-    // Bottom halves run only under the kernel lock; inside a section the
-    // drain is skipped (and counted), the driver keeps polling.
-    if (!smp::require_exclusive("drain_platform_irqs") && smp::in_section())
+    // Bottom halves run only under the kernel lock; inside a section or a
+    // free syscall (WP6) the drain is skipped, the driver keeps polling.
+    if (smp::in_section() || smp::in_kernel_free())
         return 0;
+    static_cast<void>(smp::require_exclusive("drain_platform_irqs"));
     const usize serviced = router.drain();
     if (serviced != 0)
     {
@@ -665,11 +666,11 @@ bool wait_device(u32 waits)
 {
     // A device wait never holds a spin lock (I2).
     static_cast<void>(smp::check_class_wait("device wait under a spin lock"));
-    // A kernel section polls: it may not drain the bottom halves. It still
-    // runs the top halves pending here, as its poll loop does on every pass
-    // (smp::serve_while_polling), so a kernel-lock holder waiting for a line
-    // routed to this CPU is not stalled behind the section.
-    if (smp::in_section())
+    // A kernel section or a free syscall (WP6) polls: it may not drain the
+    // bottom halves. It still runs the top halves pending here, as its poll
+    // loop does on every pass (smp::serve_while_polling), so a kernel-lock
+    // holder waiting for a line routed to this CPU is not stalled behind it.
+    if (smp::in_section() || smp::in_kernel_free())
     {
         serve_local_interrupts();
         return false;
@@ -904,9 +905,9 @@ void count_device_wait(DeviceWait device, bool interrupt)
     const auto cpu = smp::current_cpu();
     if (index >= device_wait_count || cpu >= smp::max_cpus)
         return;
-    // Inside a kernel section wait_for_interrupt() refuses, so a driver
-    // waiting on its bound line polled.
-    if (smp::in_section())
+    // Inside a kernel section or a free syscall wait_for_interrupt() refuses,
+    // so a driver waiting on its bound line polled.
+    if (smp::in_section() || smp::in_kernel_free())
         interrupt = false;
     auto &waits = device_waits[cpu];
     bump(interrupt ? waits.interrupt[index] : waits.polled[index]);
