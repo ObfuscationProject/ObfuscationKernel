@@ -2047,8 +2047,16 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
                                                                      : ProcessExecution::kernel_thread);
     process->set_address_space_id(next_address_space_id_++);
     process->has_execed_ = true;
-    // A leader that was parked or had exited while a sibling called exec is
-    // on no CPU: nothing else queues it. On its CPU, put_prev below does.
+    // The exec runs on the caller's CPU, whose slot names the process: the
+    // leader takes that slot (a sibling caller's record was freed above) and
+    // stays on this CPU until the step's put_prev queues it. Picks run
+    // without the kernel lock (WP6), so a leader queued here could start on
+    // another CPU while this exec still finishes with its records. A leader
+    // that was parked or had exited is queued only when no CPU of this
+    // process runs the exec (a kernel claimer).
+    const auto cpu = smp::current_cpu();
+    const bool on_this_cpu = cpu < cpu_count_ && cpu_slots_[cpu].occupied() && cpu_slots_[cpu].pid == pid &&
+                             cpu_slots_[cpu].process == process;
     smp::CpuId placed = no_cpu;
     if (in_table(*process))
     {
@@ -2063,10 +2071,19 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
             slot.transition_tid = 0;
             slot.set_flag(RunFlag::frozen, false);
         }
-        if (thread.on_cpu == no_cpu) placed = enqueue_locked(slot, thread);
+        if (on_this_cpu && (thread.on_cpu == no_cpu || thread.on_cpu == cpu))
+        {
+            forget_queued_locked(slot, thread);
+            set_on_cpu_locked(slot, thread, cpu);
+            auto &current = cpu_slots_[cpu];
+            current.tid = thread.tid;
+            current.thread = &thread;
+        }
+        else if (thread.on_cpu == no_cpu)
+            placed = enqueue_locked(slot, thread);
     }
     notify_cpu(placed);
-    clear_current(pid);
+    if (!on_this_cpu || !in_table(*process)) clear_current(pid);
     return Status::success();
 }
 Status SchedulerState::exit_process(ProcessId pid, i32 code)
