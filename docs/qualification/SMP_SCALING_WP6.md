@@ -1,0 +1,262 @@
+# SMP scaling WP6: the step skeleton off the big kernel lock
+
+Skeleton package of the smp-scaling work (spec sections 1, 4.8, 4.10, 5, 7
+WP6 and 8 "Subsumed in WP6"). The native step no longer runs under the big
+kernel lock (BKL) on any CPU: selection, the resume of a thread whose wait
+finished without a lock-protected record, user entry, capture, the
+copy-on-write fault, the syscalls of the converted families, the write-back
+and `put_prev` run without it, and the step takes it only for the work that
+still needs it. Kernel sections are off (their code stays until WP7c), and
+`OK_SMP_KERNEL` changes format once, with the paired OS parser. Baseline:
+554470d (waves A and B integrated with kernel main e87567e). The module ABI
+and UAPI numbers are not changed; exported layouts change (`PosixService`,
+`CopyOnWriteStats`, `PendingSignals`, the new evidence arrays in
+`kernel_section.hpp`), so every OS object is rebuilt against this SDK.
+
+## What changed
+
+- **The step's lock hold** (`src/user/runtime/step_lock.hpp`,
+  `BasicStepLock`). A step starts without the BKL and takes it, with the
+  serving acquire (`lock_kernel_serving_interrupts`), only for:
+  housekeeping; a picked thread whose resume needs it (a pending exit, a
+  probe, a kept trap, a pending syscall other than a finished futex WAIT or
+  sleep, or a signal the lock-free hint may see queued); a trap that ends its
+  process (enter failure, a contained fault); a syscall whose `bkl_required`
+  row is true, a continuation or a kept trap; and the owner check at park
+  when the wait is not a futex or sleep, or a signal may be pending. It is
+  released before user entry. A caller that already holds the lock (the
+  `smp_sections=n` arm and the hosted step models) keeps it throughout, and
+  `enter_unlocked` releases it for user mode only then; otherwise
+  `enter_unlocked` no longer unlocks or relocks.
+- **Callers.** `ok_smp_secondary_step` drains pending bottom halves under the
+  BKL (only when a line is pending) and steps without it. CPU 0's kernel
+  loop releases the BKL around its userland step
+  (`step_from_kernel_loop`). The `smp_sections=n` build (still the option's
+  name until WP7c; `OK_BKL_DISPATCH_FORCED`) runs the whole step under the
+  BKL as before and forces every row.
+- **Dispatch** (`route_linux`, `route_native`, `free_call` in entry.cpp). A
+  syscall trapped by this step is routed by the profile's lock table
+  (`dispatch_policy.hpp`): a free row runs without the BKL inside a
+  `FreeSyscallScope` (mode `KERNEL_FREE`, the overlap sample); every other
+  call takes the BKL through `take_for`, which asks the frozen check (spec
+  4.8) after acquiring: a frozen group's call is kept (`syscall_deferred`,
+  its delay-slot exclusion) and the thread leaves through `put_prev`.
+- **Unlocked rows** (the same on every Linux profile; the native table
+  mirrors them):
+  - identity: getpid, gettid;
+  - clock: clock_gettime and clock_getres in every time format (native:
+    also time, gettimeofday);
+  - file I/O: read, write, pread64, pwrite64, lseek, _llseek, fsync,
+    fdatasync on a regular file whose provider serves concurrent I/O (ext4).
+    The route pins the descriptor (`pin_descriptor`, a reference when a
+    sibling thread could close it) and binds the expectation
+    (`PosixService::expect_description`): every lookup of that fd during the
+    call resolves to the pinned description or to none, never to one a
+    sibling installed meanwhile. Any other descriptor goes to the lock and
+    names its own family (pipe, tty, net, unix, hotplug, fd); another node
+    (RAM, devfs, sysfs) is a bail-out;
+  - futex, futex_time64, set_tid_address, set_robust_list, get_robust_list
+    of the caller (another tid is a bail-out);
+  - nanosleep, clock_nanosleep;
+  - mmap (anonymous), mprotect, munmap, brk of a single-threaded caller (a
+    file mapping or a caller with siblings is a bail-out: see the
+    deviations), and every copy-on-write fault;
+  - sched_getaffinity and sched_setaffinity of the caller's own thread,
+    getcpu, native sched_yield.
+- **Housekeeping** (`housekeeping()`, `HousekeepingTurn`): retirement
+  retries, the CPU 0 affinity report, the clock publication, the UDP
+  prunes and scans, the wait-table prunes, reaping, deadline expiry and the
+  timer service, the tty outbox, the job-control service and settle, and
+  every 256th CPU 0 pass the audit. CPU 0 runs them on every pass and waits
+  for the BKL; another CPU only when a deadline is due and only by trying
+  the BKL; the try-only `housekeeping` token comes second, so its holder
+  always holds the BKL and one CPU at a time sweeps. A skipped turn is run
+  by CPU 0's next pass.
+- **Section admission is off** (spec 8): `start_sections` installs the
+  commit handler and the spin service but no longer opens admission, and
+  the step no longer calls `admit_section`/`run_section`. The per-process
+  `smp::drain` at the dispatch choke point is deleted. The section code
+  stays until WP7c.
+- **The (pid, tid) scan and `legacy_select` are deleted** (the option, its
+  `OK_LEGACY_SELECT` code in entry.cpp, `forget_cpu_cursor`,
+  `mark_idle`, the legacy variant of `test_native_terminal_signal.py`, and
+  the `last_pid`/`last_tid` resets of 22 hosted step models).
+- **Shutdown waits on the CPU slots** (spec 1.4): once shutdown is pending,
+  the outer boundary (`shutdown_outer_boundary`) waits, with the BKL
+  released and serving interrupts, until no other CPU runs a step and every
+  other CPU slot is empty (`wait_other_steps`; steps refuse to start once
+  shutdown is pending). `runtime_step_active` is atomic.
+- **The capture of a multi-threaded process** holds its process's `mm` from
+  the return from user mode until both observers ran
+  (`BackendCapture::SpaceHold`): a sibling's mmap, munmap, mprotect or brk
+  replaces the address space under `mm`, and without the BKL it could
+  otherwise fall between the capture's reading of the live space and its
+  observers' claims (seen as `enter=failed reason=... no shared owned
+  capture stage` before the hold).
+- **Own-thread lookups.** `find`, `find_thread` and `current_thread` answer
+  the caller's own process and thread from its CPU slot without the BKL
+  (spec 3.2 (b)); other lookups keep their `check_exclusive`.
+  `register_current_wait`, `complete_wait` (by ticket index) and
+  `wake_waiters` lose their markers (task, deadline and channel locks).
+  The lease-indexed records (`SyscallOriginTable`, `VfsStatContinuation`)
+  check owner-or-BKL (`check_owner_or_bkl`, the runtime's `runs_thread`
+  hook) instead of the BKL alone.
+- **The futex wait index** (`futex_waits`) is indexed by the waiter's
+  entry-stack lease slot (spec 3.8) with atomic identity words
+  (`FutexWaitIndex`); a thread without a lease (hosted models) takes the
+  first free entry. Shared futex keys resolve their page record under the
+  process's `mm`.
+- **Device waits inside a free syscall poll** (`wait_device`,
+  `drain_platform_irqs`, `count_device_wait`), as a section's did: bottom
+  halves stay with the BKL until WP7a.
+- **Runtime failure state** is written under `runtime_status_lock` without a
+  BKL requirement (`bkl_sink` keeps one), and `started` is a plain atomic.
+
+## The OK_SMP_KERNEL format change (spec 5)
+
+Every profile prints, once the runtime armed its checks:
+
+```
+OK_SMP_KERNEL scope=hardware debug= online= free_syscalls= bkl_syscalls= free_steps= free_concurrent=
+  free_witnessed= max_free_parallel= bail_outs= bkl_acquired= bkl_contended= lock_violations=
+  max_lock_depth= cpuN=free:concurrent:witnessed:bkl_acquired:bkl_contended:bkl_syscalls ...
+OK_SMP_KERNEL_FREE_SYSCALLS scope=hardware getpid= gettid= clock_gettime= clock_getres= read= write=
+  pread64= pwrite64= lseek= fsync= fdatasync=
+OK_SMP_KERNEL_FREE_FAMILIES scope=hardware identity= clock= file_io= fd= vfs= pipe= unix= tty= net= poll=
+  futex= sleep= signal= timer= mm= cow_fault= process= wait= affinity= hotplug= other=
+OK_SMP_KERNEL_BKL_FAMILIES scope=hardware (the same names)
+```
+
+The section fields, `OK_SMP_KERNEL_FAMILIES` and `OK_SMP_KERNEL_DECLINES`
+are gone; `OK_SMP_KERNEL_CHECKS` is printed by every build (the
+`OK_SMP_CHECKS` variant of a `smp_sections=n` kernel is gone).
+`free_concurrent` counts free syscalls during which another CPU was
+productive (at the start or the end, when neither spun), `free_witnessed`
+those during which another CPU finished a BKL stretch or a free syscall,
+`max_free_parallel` the highest 1 + productive others, `free_steps` the
+steps that served a thread and never took the BKL, and `bail_outs` the
+calls of an unlocked row that a runtime check sent to the BKL (they count
+in neither family line). Copy-on-write faults count in the family lines
+only.
+
+**OS parser** (`scripts/test_smp_stress.py`, OS patch): `check_sections` is
+replaced by `check_free`: the same floors on `OK_SMP_KERNEL_FREE_SYSCALLS`
+(`fsync >= files`, `read`/`write`/`lseek >= 2 * files`), `free_syscalls >
+0`, the converted families (`identity clock file_io futex sleep mm cow_fault
+affinity`) at 0 in `OK_SMP_KERNEL_BKL_FAMILIES`, and with two or more CPUs
+free syscalls on at least two CPUs, `free_concurrent > 0` and
+`max_free_parallel >= 2` (exempt at one CPU and on UP); every
+`OK_SMP_KERNEL_CHECKS` counter must be 0 in both modes and
+`max_lock_depth <= 12` (`RELEASE_ASSERTS` names the release subset:
+`bkl_asserts quiesce_timeouts pin_asserts queue_asserts audit_repairs
+poll_audit_ready`). `--smp-sections` defaults to on on every profile; off
+(the `smp_sections=n` kernel) requires that nothing ran free. The stress
+probe gains the `OK_SMP_MM` races every eighth round (`mm=` in its PASS
+line): a thread reading a file into pages the worker unmaps meanwhile (the
+reads succeed until one fails EFAULT), a fork storm writing copy-on-write
+pages, and worker 0's eight processes churning their address spaces.
+`tests/tools/test_smp_stress_runner.py` and `docs/qualification/SMP_STRESS.md`
+follow. The scratch `scale/checks.py` reads both formats and applies the
+WP6 floors to runs that print the free-work line.
+
+## Audit of the flipped handlers
+
+Every global a free handler touches, and what protects it:
+
+| Path | State | Protection |
+|---|---|---|
+| step skeleton | CPU slot, run queues, task slots | `pick`/`put_prev` task and run-queue locks (WP4a); the slot pointers are the CPU-slot pin |
+| prelude, park | the thread's own records (futex index entry, sleep deadline, wait registration) | owner CPU; registration under `task` |
+| signal hint | thread and process pending queues | lock-free word loads (`maybe_pending`); delivery itself under the BKL |
+| capture | lease-indexed origin and VFS records, backend entries | owner CPU (`check_owner_or_bkl`); `mm` held for a multi-threaded process |
+| identity | caller binding | the CPU slot |
+| clock | public clocks | `realtime_clock`/`monotonic_clock` locks, atomics |
+| file I/O | descriptor slot, description, offset, provider | `files` -> `ofd_table` pin, the expectation, `ofd_position`, `fs_provider` (ext4 gate), `block_request` (OS) |
+| futex | `futex_waits`, futex objects, buckets, frames | lease-slot entry with atomic ids, object pool lock, bucket locks, `page_pool` pin, `mm` for shared keys and WAKE_OP/REQUEUE, `task`/`deadline` for the arm |
+| sleep | registration, deadline heap | `task` -> `deadline` |
+| mm (single-threaded) | page records, spaces, quarantine, origin records | `mm` (writer order, windows, `quiesce_root`), `mm_retire`, `page_pool`; origin records: the caller's own only (other processes' records are only compared) |
+| copy-on-write | page records, frames, statistics | `mm`, `page_pool`; statistics are word atomics |
+| affinity | thread mask, process mask, credentials | `task` (`set_thread_affinity`), atomics; user copies through `uaccess` |
+| robust list, set_tid_address | the caller's `tls` | owner field |
+
+Fixed by this package: the `futex_waits` free-slot scan (now the lease
+slot), the shared futex key's page-record walk (now under `mm`), the
+copy-on-write counters, `runtime_step_active`, the reported-once statics of
+the step, the affinity copies (now `uaccess`, so a withheld page resolves),
+and `set_thread_affinity` (now under `task`).
+
+## Deviations from the specification
+
+- **Signal and timer syscalls stay under the BKL.** The row lists
+  rt_sigprocmask, sigaction, sigpending, sigaltstack, sigtimedwait,
+  sigsuspend and the timers. Signal queues, action tables, masks and the
+  per-process timer table are still written by generation, delivery and the
+  timer service under the BKL alone, without the `task` lock (a WP4d open
+  item handed to WP7b, "signal queues written under the task lock"); taking
+  their syscalls off the BKL before that conversion would race those
+  writers. `signal` and `timer` are therefore not converted families, and
+  signal delivery itself runs in the step only when the lock-free hint sees
+  a queued signal, under the BKL.
+- **Map changes of a multi-threaded process go to the BKL** (bail-outs).
+  A replaced address space rewrites the syscall origin records of every
+  thread of the process (`SyscallOriginTable::commit_space`), and a
+  sibling's own record writes run on its CPU without a lock. A
+  single-threaded caller has no sibling records; its free mmap, munmap,
+  mprotect and brk only compare other processes' records. Copy-on-write
+  faults are free for every process. A file mapping is a bail-out (it reads
+  its description outside the pin).
+- **Housekeeping on CPU 0 runs on every pass**, not only when an event word
+  is set (spec 4.10): the sweeps have no per-kind event words yet. CPU 0
+  waits for the BKL for them; secondaries run them only when a deadline is
+  due. `bkl_acquired` counts CPU 0's passes.
+- **The capture holds `mm`** for a multi-threaded process (see above). The
+  spec has the capture run lock-free; without the BKL its read of the live
+  space and its observers' claims need the replacement excluded.
+- **Device waits inside a free syscall poll** instead of halting, as a
+  section's did, because bottom halves still need the BKL (WP7a). On the UP
+  profiles a free ext4 call therefore polls its block device.
+- **A free call's descriptor is held to the pinned description**: a sibling
+  that `dup2`s over the fd during the call makes the call's later lookups
+  fail EBADF; Linux keeps using the file it looked up.
+- **The free resume of a finished futex WAIT or sleep needs
+  `syscall_pending`** (always set for a trapped call). The hosted step
+  models arm waits without a trap, so in hosted builds a resume without a
+  pending syscall stays under the BKL.
+- **`get_robust_list` of another tid and `sched_{get,set}affinity` of
+  another thread** are bail-outs (the lookup scans every process).
+- **`smp_hotplug_test`/user hotplug offline** still run under the BKL and may
+  now overlap a leaving CPU's lock-free step; the closed queue and
+  `put_prev` cover it (WP7b moves them under the hotplug turn).
+
+## Tests
+
+- `tests/host/group_transition_tests.cpp` (`test_group_transition.py`, ten
+  profiles, `OK_HOSTED_LOCK_MODEL`, `OK_LOCK_DEBUG`):
+  - `exec_quiesces_free_siblings`: siblings run the WP6 step (pick, user
+    mode, the lock-free post-capture frozen check, free syscalls without the
+    BKL) and take the BKL through the step's own `BasicStepLock::take_for`
+    only for locked calls; CPU 0 claims exec holding the BKL and quiesces
+    with it released. A locked dispatch never runs while its group is frozen,
+    no sibling is on a CPU while the claim holds, and some locked calls are
+    refused at the acquire (`acquire_skips`).
+  - `housekeeping_token_exclusion`: four host CPUs take `HousekeepingTurn`
+    (CPU 0 waiting for the BKL, the others trying) against locked dispatches:
+    one sweeper at a time, always holding the BKL, CPU 0 never misses a turn,
+    secondaries both sweep and skip.
+- `tests/host/kernel_section_protocol_tests.cpp`: `check_free_evidence`
+  (a free syscall is productive while it runs, counts its overlap only with
+  another productive CPU or finished work, family, bail-out and
+  copy-on-write counting, the report names).
+- `tests/host/static_dispatch_tests.cpp`: the WP6 tables on ten profiles
+  (exactly the converted rows unlocked, every other and every unknown number
+  locked, the family map, the number-to-operation lookup).
+- The legacy variant of `test_native_terminal_signal.py` is removed with the
+  scan it tested; the queue-path variant (the step the kernel runs) stays.
+- OS: the `OK_SMP_MM` races in `tests/musl/smp_stress.c` and
+  `test_free_work_requirements` in `tests/tools/test_smp_stress_runner.py`.
+
+## Validation
+
+Recorded in the package report and the logs under
+`~/.cache/smp-scaling/waveC/WP6/logs` (see the report for the exact runs and
+their results).
