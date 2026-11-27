@@ -158,9 +158,11 @@ threads are. No thread transition rewrites a process state.
 Transitions queue a `user_process` thread whenever it may run and is neither
 on a CPU nor queued (`enqueue_locked`, spec 4.2): completion of a parked wait
 (`complete_wait`), `put_prev`, clone (`install_thread`), `set_runnable`
-(spawn, fork, init), `continue_process`, exec (`replace_image` queues a
-leader that was parked or had exited when a sibling called exec; a leader
-that called exec itself is queued by the `put_prev` of its CPU), the probe of
+(spawn, fork, init), `continue_process`, exec (the leader takes the exec
+caller's CPU slot, also when it was parked or had exited and a sibling
+called exec, and that CPU's `put_prev` queues it: picks take no kernel lock,
+so a leader queued inside exec could start elsewhere first; only an exec
+without a CPU of the process, a kernel claimer's, queues it), the probe of
 an interruptible wait and the repair audit. `kernel_thread` records are never queued this way; the
 kernel tick keeps dispatching them through its policy. A thread may run when
 it is runnable, or blocked with `probe` set (a pending signal may interrupt

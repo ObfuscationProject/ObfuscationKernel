@@ -251,7 +251,13 @@ and `set_thread_affinity` (now under `task`).
   - `housekeeping_token_exclusion`: four host CPUs take `HousekeepingTurn`
     (CPU 0 waiting for the BKL, the others trying) against locked dispatches:
     one sweeper at a time, always holding the BKL, CPU 0 never misses a turn,
-    secondaries both sweep and skip.
+    every secondary pass sweeps or skips. The skip is forced once (a
+    secondary tries while CPU 0 holds its turn) because a host that
+    serializes the threads need not collide in the contended run.
+- `native_exec_eviction_tests.cpp` and `scheduler_wait_tests.cpp` follow the
+  exec leader kept on the caller's CPU: after `replace_image` the leader
+  occupies that CPU's slot, runnable and unqueued, and the step's `put_prev`
+  queues it (before, exec queued it and cleared the slot).
 - `tests/host/kernel_section_protocol_tests.cpp`: `check_free_evidence`
   (a free syscall is productive while it runs, counts its overlap only with
   another productive CPU or finished work, family, bail-out and
