@@ -299,6 +299,18 @@ template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequenc
                           O::rt_sigprocmask, O::rt_sigreturn, O::timer_settime, O::setitimer, O::clock_settime,
                           O::getppid, O::setsid, O::getuid})
         check(!policy::linux_unlocked(op));
+    // Every row of a converted family is unlocked (the OS gate's
+    // BKL_FAMILIES = 0 for them assumes it): a row that stays locked, such
+    // as clock_settime, names another family.
+    for (usize operation = 0; operation < policy::linux_operation_count; ++operation)
+    {
+        const auto op = static_cast<O>(operation);
+        if (policy::converted(policy::linux_family(op))) check(policy::linux_unlocked(op));
+    }
+    for (u64 number = 0; number < policy::native_syscall_limit; ++number)
+        if (policy::converted(policy::native_family(number))) check(policy::native_unlocked(number));
+    check(policy::linux_family(O::clock_settime) == smp::KernelFamily::other &&
+          policy::native_family(static_cast<u64>(N::clock_settime)) == smp::KernelFamily::other);
     check(policy::linux_family(O::read) == smp::KernelFamily::file_io &&
           policy::linux_family(O::futex) == smp::KernelFamily::futex &&
           policy::linux_family(O::set_robust_list) == smp::KernelFamily::futex &&

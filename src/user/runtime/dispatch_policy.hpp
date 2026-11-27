@@ -50,6 +50,20 @@ template <typename Table> [[nodiscard]] consteval Table all_bkl()
     return table;
 }
 
+// The families whose every row is unlocked (WP6): the OS gate requires that
+// none of their calls was dispatched under the lock but a bail-out. A row
+// that stays locked belongs to another family (clock_settime, which also
+// re-arms realtime timers, counts as `other`, spec 1).
+inline constexpr std::array converted_families{Family::identity, Family::clock,    Family::file_io,
+                                               Family::futex,    Family::sleep,    Family::mm,
+                                               Family::cow_fault, Family::affinity};
+[[nodiscard]] constexpr bool converted(Family family) noexcept
+{
+    for (const auto each : converted_families)
+        if (each == family) return true;
+    return false;
+}
+
 // The family of a Linux operation. Descriptor calls (read, write and the
 // rest) are file_io here; the runtime names their real family (pipe, tty,
 // net...) from the descriptor.
@@ -62,7 +76,6 @@ template <typename Table> [[nodiscard]] consteval Table all_bkl()
         return Family::identity;
     case O::clock_gettime: case O::clock_gettime32: case O::clock_gettime64:
     case O::clock_getres: case O::clock_getres_time32: case O::clock_getres_time64:
-    case O::clock_settime: case O::clock_settime32: case O::clock_settime64:
         return Family::clock;
     case O::read: case O::write: case O::pread64: case O::pwrite64: case O::lseek: case O::_llseek:
     case O::fsync: case O::fdatasync:
@@ -161,7 +174,7 @@ template <typename Table> [[nodiscard]] consteval Table all_bkl()
     {
     case N::getpid: case N::gettid:
         return Family::identity;
-    case N::clock_gettime: case N::clock_getres: case N::time: case N::gettimeofday: case N::clock_settime:
+    case N::clock_gettime: case N::clock_getres: case N::time: case N::gettimeofday:
         return Family::clock;
     case N::read: case N::write: case N::pread64: case N::pwrite64: case N::lseek: case N::fsync:
     case N::fdatasync:
