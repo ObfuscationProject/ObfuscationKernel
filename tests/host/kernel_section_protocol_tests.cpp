@@ -399,8 +399,8 @@ void check_family_counters()
 // The WP6 free-work evidence (OK_SMP_KERNEL, its FREE_SYSCALLS and family
 // lines): a free syscall is productive while it runs, counts once, and
 // counts its overlap only when another CPU was productive or finished work;
-// held calls count by family, bail-outs apart, and a copy-on-write fault
-// counts its family but no syscall.
+// held calls count by family, bail-outs apart (by family too), and a
+// copy-on-write fault counts its family but no syscall.
 void check_free_evidence()
 {
     on_cpu(13, [] {
@@ -432,6 +432,8 @@ void check_free_evidence()
                    self.bkl_families[static_cast<usize>(smp::KernelFamily::pipe)].load() == 1 &&
                    self.bkl_families[static_cast<usize>(smp::KernelFamily::mm)].load() == 0 &&
                    self.bail_outs.load() == 1 && self.bkl_syscalls.load() == 2 &&
+                   self.bail_families[static_cast<usize>(smp::KernelFamily::mm)].load() == 1 &&
+                   self.bail_families[static_cast<usize>(smp::KernelFamily::pipe)].load() == 0 &&
                    self.free_families[static_cast<usize>(smp::KernelFamily::cow_fault)].load() == 1 &&
                    self.named[static_cast<usize>(smp::FreeSyscall::lseek)].load() == 1,
                "free and held family counters");

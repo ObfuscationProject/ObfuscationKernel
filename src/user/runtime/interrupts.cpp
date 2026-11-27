@@ -181,10 +181,11 @@ u64 runtime_lock_stat(smp::LockStat stat, bool contended)
 //                               the lock checks; per CPU
 //                               free:concurrent:witnessed:bkl_acquired:bkl_contended:bkl_syscalls;
 //   OK_SMP_KERNEL_FREE_SYSCALLS the former section families' calls that ran free;
-//   OK_SMP_KERNEL_FREE_FAMILIES / OK_SMP_KERNEL_BKL_FAMILIES
-//                               every dispatched syscall (and copy-on-write
-//                               fault) by family, free or held (bail-outs
-//                               count apart);
+//   OK_SMP_KERNEL_FREE_FAMILIES / OK_SMP_KERNEL_BKL_FAMILIES /
+//   OK_SMP_KERNEL_BAIL_FAMILIES every dispatched syscall (and copy-on-write
+//                               fault) by family: free, held, or a bail-out
+//                               (a call of an unlocked row that a runtime
+//                               check sent to the lock);
 //   OK_SMP_KERNEL_VIOLATION, OK_SMP_KERNEL_ASSERT the first failure per CPU.
 // The smp_unlocked=n arm (still smp_sections=n) prints the same lines with
 // nothing free.
@@ -236,14 +237,21 @@ void report_kernel_free()
         for (const auto &cpu : smp::free_cpus) total += cpu.named[name].load(std::memory_order_relaxed);
         field(smp::free_syscall_names[name], total);
     }
-    for (const bool free : {true, false})
+    using Families = std::array<std::atomic<uptr>, smp::kernel_family_count>;
+    struct FamilyLine
     {
-        emit(free ? "\nOK_SMP_KERNEL_FREE_FAMILIES scope=hardware" : "\nOK_SMP_KERNEL_BKL_FAMILIES scope=hardware");
+        std::string_view head;
+        Families smp::FreeCpu::*counts;
+    };
+    for (const auto &line : {FamilyLine{"\nOK_SMP_KERNEL_FREE_FAMILIES scope=hardware", &smp::FreeCpu::free_families},
+                             FamilyLine{"\nOK_SMP_KERNEL_BKL_FAMILIES scope=hardware", &smp::FreeCpu::bkl_families},
+                             FamilyLine{"\nOK_SMP_KERNEL_BAIL_FAMILIES scope=hardware", &smp::FreeCpu::bail_families}})
+    {
+        emit(line.head);
         for (usize family = 0; family < smp::kernel_family_count; ++family)
         {
             u64 total = 0;
-            for (const auto &cpu : smp::free_cpus)
-                total += (free ? cpu.free_families[family] : cpu.bkl_families[family]).load(std::memory_order_relaxed);
+            for (const auto &cpu : smp::free_cpus) total += (cpu.*line.counts)[family].load(std::memory_order_relaxed);
             field(smp::kernel_family_names[family], total);
         }
     }

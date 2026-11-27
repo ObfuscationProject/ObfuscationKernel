@@ -223,7 +223,8 @@ inline constinit std::array<EvidenceCpu, max_cpus> evidence_cpus{};
 
 // Kernel work without the big kernel lock (spec 1 and 5): the step skeleton
 // and every syscall whose bkl_required row is false. Syscall families, in
-// report order (OK_SMP_KERNEL_FREE_FAMILIES, OK_SMP_KERNEL_BKL_FAMILIES).
+// report order (OK_SMP_KERNEL_FREE_FAMILIES, OK_SMP_KERNEL_BKL_FAMILIES,
+// OK_SMP_KERNEL_BAIL_FAMILIES).
 enum class KernelFamily : u8
 {
     identity,
@@ -288,6 +289,7 @@ struct alignas(64) FreeCpu
     std::atomic<uptr> bail_outs{};         // Calls of an unlocked row that a runtime check sent to the lock.
     std::array<std::atomic<uptr>, kernel_family_count> free_families{};
     std::array<std::atomic<uptr>, kernel_family_count> bkl_families{};
+    std::array<std::atomic<uptr>, kernel_family_count> bail_families{}; // bail_outs by family.
     std::array<std::atomic<uptr>, free_syscall_count> named{};
 };
 inline constinit std::array<FreeCpu, max_cpus> free_cpus{};
@@ -386,7 +388,10 @@ inline void count_syscall_family(KernelFamily family, bool free, bool bail_out, 
     if (free)
         detail::owner_add(stats.free_families[index]);
     else if (bail_out)
+    {
         detail::owner_add(stats.bail_outs);
+        detail::owner_add(stats.bail_families[index]);
+    }
     else
         detail::owner_add(stats.bkl_families[index]);
     if (!free && syscall)
