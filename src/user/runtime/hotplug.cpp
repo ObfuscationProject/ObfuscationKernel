@@ -115,7 +115,7 @@ i64 sched_affinity_get(Kernel &kernel, sched::ProcessId pid, u64 target, u64 len
     if (!process) return -errno_search;
     const auto bytes = encode_mask(kernel.scheduler().effective_affinity(*process, *thread) & view.online);
     auto &space = kernel.scheduler().find(pid)->resources().native_space;
-    if (!hw::copy_to_user(space, output, bytes.data(), bytes.size())) return -errno_fault;
+    if (!uaccess::copy_to_user(space, output, bytes.data(), bytes.size())) return -errno_fault;
     return static_cast<i64>(word_bytes);
 }
 
@@ -126,7 +126,7 @@ i64 sched_affinity_set(Kernel &kernel, sched::ProcessId pid, u64 target, u64 len
     // A shorter mask is zero-filled, a longer one read up to the CPUs this kernel has.
     std::array<u8, word_bytes> bytes{};
     const usize copied = length < word_bytes ? static_cast<usize>(length) : word_bytes;
-    if (copied && !hw::copy_from_user(caller->resources().native_space, bytes.data(), input, copied))
+    if (copied && !uaccess::copy_from_user(caller->resources().native_space, bytes.data(), input, copied))
         return -errno_fault;
     const auto mask = static_cast<u16>(decode_mask(bytes) & smp::cpu_view().present);
     auto *thread = target_thread(kernel, pid, target);
@@ -150,7 +150,7 @@ i64 cpu_number(Kernel &kernel, sched::ProcessId pid, uptr cpu, uptr node)
     auto put = [&](uptr address, u32 value) {
         std::array<u8, 4> bytes{};
         for (usize i = 0; i < bytes.size(); ++i) bytes[big_endian ? 3 - i : i] = static_cast<u8>(value >> (8 * i));
-        return !address || hw::copy_to_user(space, address, bytes.data(), bytes.size());
+        return !address || uaccess::copy_to_user(space, address, bytes.data(), bytes.size());
     };
     if (!put(cpu, smp::current_cpu()) || !put(node, 0)) return -errno_fault;
     return 0;

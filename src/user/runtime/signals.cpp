@@ -2019,6 +2019,35 @@ bool private_signal_admit_blocked(Kernel &kernel, const sched::ProcessControlBlo
            private_poll_signal_owned(kernel, recipient, target, poll) ||
            private_terminal_signal_owned(kernel, recipient, target);
 }
+bool private_signal_maybe_pending(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                  const sched::ThreadControlBlock &thread)
+{
+    // A native process has no private signal queues (delivery ignores it).
+    if (process.resources().personality != Personality::linux) return false;
+    // The thread's queue lives at its lease slot; a previous owner's leftover
+    // there reads as pending, and the locked delivery resets it.
+    if (thread.entry_stack.pool && thread.entry_stack.slot < private_signal_queues.size() &&
+        private_signal_queues[thread.entry_stack.slot].maybe_pending())
+        return true;
+    // The shared queue lives at the process slot.
+    if (const auto slot = kernel.scheduler().slot_of(process.pid()))
+        return private_signal_actions[*slot].shared.maybe_pending();
+    return true;
+}
+std::optional<bool> private_free_wait_admitted(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                               const sched::ThreadControlBlock &thread)
+{
+    // One wait object at a time: for a futex or sleep waiter every other
+    // clause of private_signal_admit_blocked is false.
+    if (futex_object(process.pid(), thread.tid).pool)
+    {
+        PrivateFutexSignal futex;
+        return private_futex_signal_owned(kernel, process, thread, futex);
+    }
+    if (thread.native_deadline.armed())
+        return PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket());
+    return std::nullopt;
+}
 bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock &process,
                                 const sched::ThreadControlBlock &thread)
 {

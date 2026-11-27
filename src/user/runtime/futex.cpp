@@ -38,7 +38,7 @@ SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, c
         wait.timeout_address, wait.timeout.deadline(), wait.timeout.generation()};
 }
 constinit FutexObjects futex_objects{page_pool, sched::max_processes};
-std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits{};
+constinit std::array<FutexWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits{};
 constinit FutexBucketTable futex_buckets{};
 
 // A digest of exactly the fields same_futex_key compares.
@@ -202,8 +202,11 @@ Status cancel_futex(Kernel &kernel, memory::ObjectHandle object, std::string_vie
         resolved.value()->pending_transfer_pin_owned = false;
         resolved.value()->pending_transfer_frame = {};
     }
+    // Only the waiter's own entry names its record (another CPU may be
+    // publishing or clearing its own entry meanwhile).
     for (auto &entry : futex_waits)
-        if (entry.object == object)
+        if (entry.pid.load(std::memory_order_acquire) == wait.pid && entry.tid.load(std::memory_order_relaxed) == wait.tid &&
+            entry.object == object)
             entry = {};
     if (auto status = futex_objects.destroy(object); !status)
     { runtime_failure = status; started = false; return status; }
@@ -260,6 +263,10 @@ Result<FutexWait::Key> resolve_futex_key(const sched::ProcessControlBlock &proce
     key.address = address;
     if (domain == FutexKeyDomain::private_address_space)
         return key;
+    // The page records under the process's mm: FUTEX_WAIT and WAKE run
+    // without the kernel lock (WP6), and a sibling's mmap or munmap rewrites
+    // them under mm (a held mm, WAKE_OP's or REQUEUE's, is reused).
+    const sched::AddressSpaceGate::Hold records(const_cast<sched::ProcessResources &>(process.resources()).mm);
     if (!uaccess::user_range(process.resources().native_space, address, sizeof(u32),
                         access == FutexKeyAccess::retained_write))
         return Status::fault("ordinary futex word has invalid access");
@@ -720,16 +727,26 @@ i64 futex(Kernel &kernel, sched::ProcessId pid, const FutexRequest &request, boo
         const u32 limit = static_cast<i32>(request.value) <= 0 ? 1 : request.value;
         return wake_futex(kernel, pid, request.address, request.domain, limit);
     }
-    // Everything fallible that needs no bucket comes first: the index slot,
-    // the frame pin and the record.
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : futex_waits)
+    // Everything fallible that needs no bucket comes first: the index slot
+    // (the caller's own lease's, which no other CPU writes), the frame pin
+    // and the record.
+    FutexWaitIndex *slot = nullptr;
+    if (current->entry_stack.pool && current->entry_stack.slot < futex_waits.size())
     {
-        if (entry.pid == pid && entry.tid == current->tid)
-            return -22;
-        if (!entry.pid && !slot)
-            slot = &entry;
+        slot = &futex_waits[current->entry_stack.slot];
+        if (const auto owner = slot->pid.load(std::memory_order_acquire); owner)
+            return owner == pid && slot->tid.load(std::memory_order_relaxed) == current->tid ? -22 : -12;
     }
+    else
+        // A thread without an entry-stack lease (the hosted models' threads)
+        // takes the first free entry.
+        for (auto &entry : futex_waits)
+        {
+            if (entry.pid.load(std::memory_order_acquire) == pid && entry.tid.load(std::memory_order_relaxed) == current->tid)
+                return -22;
+            if (!entry.pid.load(std::memory_order_acquire) && !slot)
+                slot = &entry;
+        }
     if (!slot)
         return -12;
 #ifndef OK_KERNEL_FREESTANDING

@@ -1,6 +1,7 @@
 // Kernel sections: commit, decline accounting, the A5 decline digest and the
 // A8 shadow comparison (src/user/runtime/section.hpp).
 #include "section.hpp"
+#include "dispatch_policy.hpp"
 
 namespace ok::user::native
 {
@@ -168,13 +169,13 @@ void commit_section(smp::SectionRecord &record) noexcept
 void start_sections()
 {
     smp::section_commit_handler = [](smp::SectionRecord &record) noexcept { commit_section(record); };
-    if constexpr (smp_sections)
-    {
-        // A section that waits for the ext4 gate or polls a device serves its
-        // CPU's lines: a kernel-lock holder may wait for one routed here.
+    // A free syscall that waits for a filesystem gate or polls a device
+    // serves its CPU's lines: a kernel-lock holder may wait for one routed
+    // here. Section admission stays closed since WP6: the step dispatches
+    // the former section families as ordinary unlocked rows (spec 8); the
+    // machinery itself goes in WP7c.
+    if constexpr (!dispatch_policy::bkl_dispatch_forced)
         smp::spin_service = interrupt::serve_local_interrupts;
-        smp::open_section_admission();
-    }
 }
 
 void drain_if_pinned(sched::ProcessId pid)

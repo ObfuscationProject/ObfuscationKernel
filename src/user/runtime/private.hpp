@@ -193,11 +193,12 @@ void publish_quarantine(QuarantinedSpace &saved, const hw::AddressSpace &space, 
 void unclaim_quarantine(QuarantinedSpace &saved);
 void set_quarantine_state(QuarantinedSpace &saved, bool table_retired, bool pin_complete);
 [[nodiscard]] bool space_quarantined(const hw::AddressSpace &space);
-// The runtime's failure and started state: written only by the kernel lock's
-// holder (a kernel section reads them at admission, under the lock). The
-// wrappers keep the Status and bool interfaces; every write is a
-// require_exclusive site. A failure is stored under runtime_status_lock
-// (rank runtime_status, a leaf); `started` is an atomic flag. The one
+// The runtime's failure and started state, written by any CPU (the step and
+// the free syscalls run without the kernel lock since WP6). The wrappers
+// keep the Status and bool interfaces. A failure is stored under
+// runtime_status_lock (rank runtime_status, a leaf) and read without it: a
+// failure is a word that only ever leaves `ok`, and every CPU stops at its
+// next check; `started` is an atomic flag. The one
 // exception is bkl_sink(): a plain Status reference for the UDP and TCP
 // operation bodies (their original-description guards record release
 // failures into it), whose writes bypass runtime_status_lock and are safe
@@ -230,12 +231,14 @@ class RuntimeFailure final
     // The caller holds runtime_status_lock.
     void store_locked(const Status &value)
     {
-        checked() = value;
+        value_ = value;
     }
-    // Writes through this reference skip runtime_status_lock (see above).
+    // Writes through this reference skip runtime_status_lock (see above):
+    // only a kernel-lock holder may take it.
     [[nodiscard]] Status &bkl_sink()
     {
-        return checked();
+        static_cast<void>(smp::require_bkl("runtime_failure bkl_sink"));
+        return value_;
     }
     operator const Status &() const
     {
@@ -264,11 +267,6 @@ class RuntimeFailure final
     }
 
   private:
-    Status &checked()
-    {
-        static_cast<void>(smp::require_exclusive("runtime_failure"));
-        return value_;
-    }
     Status value_{};
 };
 class RuntimeFlag final
@@ -282,7 +280,6 @@ class RuntimeFlag final
     }
     RuntimeFlag &operator=(bool value)
     {
-        static_cast<void>(smp::require_exclusive("runtime started"));
         value_.store(value, std::memory_order_release);
         return *this;
     }
@@ -314,10 +311,8 @@ extern ShutdownOwner original_shutdown_owner;
 extern bool shutdown_admission_closed, shutdown_retirement_started, shutdown_retirement_completed;
 // Per CPU: inside step(). Whether its last step found nothing to run is the
 // scheduler's idle flag (SchedulerState::enter_idle).
-extern std::array<bool, smp::max_cpus> runtime_step_active;
+extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 bool any_step_active();
-// A CPU leaving (hotplug): the legacy scan's cursor starts fresh on return.
-void forget_cpu_cursor(smp::CpuId cpu);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -346,6 +341,10 @@ bool quiesce_for_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest &
 // releasing it between checks, until the group another CPU exits completed.
 // False on one CPU or without the kernel lock (nothing would end the wait).
 bool wait_group_completed(Kernel &kernel, sched::ProcessId pid);
+// The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
+// kernel lock released and serving interrupts, until no other CPU runs a
+// step and every other CPU's slot is empty.
+void wait_other_steps(Kernel &kernel);
 // The status a recorded kill or fatal decision owes: the signal state names
 // its signal (SIGKILL wins) and is consumed.
 sched::ExitRequest owed_exit(sched::ProcessId pid, sched::ExitRequest request);
@@ -551,7 +550,38 @@ constexpr usize futex_object_pages =
     (sched::max_processes + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
 using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages>;
 extern FutexObjects futex_objects;
-extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits;
+// The futex wait index (spec 3.8): one entry per entry-stack lease slot, so
+// a waiting thread (FUTEX_WAIT runs without the kernel lock since WP6)
+// writes only its own lease's entry; its quiescer clears it at teardown.
+// Other CPUs scan the identity words without a lock: the object is stored
+// before the pid is published and the pid cleared before the object.
+struct FutexWaitIndex
+{
+    std::atomic<u32> pid{};
+    std::atomic<u32> tid{};
+    memory::ObjectHandle object{};
+
+    constexpr FutexWaitIndex() = default;
+    FutexWaitIndex(sched::ProcessId owner, sched::ThreadId thread, memory::ObjectHandle wait)
+        : pid(static_cast<u32>(owner)), tid(static_cast<u32>(thread)), object(wait)
+    {
+    }
+    FutexWaitIndex(const FutexWaitIndex &other)
+        : pid(other.pid.load(std::memory_order_acquire)), tid(other.tid.load(std::memory_order_relaxed)),
+          object(other.object)
+    {
+    }
+    FutexWaitIndex &operator=(const FutexWaitIndex &other)
+    {
+        const auto owner = other.pid.load(std::memory_order_acquire);
+        pid.store(0, std::memory_order_release);
+        tid.store(other.tid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        object = other.object;
+        pid.store(owner, std::memory_order_release);
+        return *this;
+    }
+};
+extern std::array<FutexWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
@@ -869,6 +899,13 @@ void report_network_waits();
 // goes on.
 std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock &process,
                                      sched::ThreadControlBlock &thread, bool &complete);
+// The waits a syscall dispatched without the kernel lock arms (WP6): a futex
+// WAIT or a sleep. free_owned_wait: the running thread's finished wait is
+// one of them (only its own records are read); resume_free_wait settles it
+// as resume_owned_wait does, without the kernel lock.
+bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread);
+std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                    sched::ThreadControlBlock &thread);
 // A completed futex WAIT's result (spec 4.4): ready 0, timeout -110, any
 // other completion -4. The wait leaves its queue if it is still listed (a
 // timeout or a cancel left it there) and its record is retired. Empty when
@@ -1002,6 +1039,17 @@ i64 private_signal_wait_enqueue(Kernel &kernel, sched::ProcessControlBlock &reci
                                 sched::PendingSignalInfo info);
 bool private_signal_admit_blocked(Kernel &kernel, const sched::ProcessControlBlock &recipient,
                                   const sched::ThreadControlBlock &target);
+// The step's lock-free signal hint (WP6): whether the running `thread` or its
+// process may have a signal queued. Signal state changes under the kernel
+// lock until WP7b; a stale "no" only delays a signal queued meanwhile to the
+// thread's next kernel entry (at most a tick), a stale "yes" takes the lock.
+bool private_signal_maybe_pending(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                  const sched::ThreadControlBlock &thread);
+// private_signal_admit_blocked for the running thread's own futex or sleep
+// wait, the only waits a syscall dispatched without the kernel lock arms:
+// it reads only that thread's records. nullopt for any other wait.
+std::optional<bool> private_free_wait_admitted(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                               const sched::ThreadControlBlock &thread);
 // Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
 // interruptible class its owner recorded at park; for a parked thread the
 // old predicate (private_signal_admit_blocked) runs as its shadow and a

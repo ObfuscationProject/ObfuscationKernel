@@ -1,13 +1,15 @@
-// Several CPUs serve native threads. Each CPU's loop holds the kernel lock
-// except while it runs user code. A group transition (exec, exit_group)
-// freezes the other threads of its process and waits, with the kernel lock
-// released, until each left its CPU through its own put_prev (spec 4.8).
+// Several CPUs serve native threads. Each CPU's step runs without the kernel
+// lock and takes it only where its StepLock does (step_lock.hpp, entry.cpp).
+// A group transition (exec, exit_group) freezes the other threads of its
+// process and waits, with the kernel lock released, until each left its CPU
+// through its own put_prev (spec 4.8).
 #include "private.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_section.hpp"
+#include "dispatch_policy.hpp"
 
 namespace ok::user::native
 {
@@ -52,7 +54,7 @@ void kick(u32 cpus)
 // Set once the runtime serves threads; secondary CPUs only then contend for
 // the kernel lock, and never while bring-up still pings them.
 constinit std::atomic<bool> secondary_admission{};
-constinit std::array<bool, smp::max_cpus> runtime_step_active{};
+constinit std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active{};
 
 Status require_cpu_service_stack()
 {
@@ -69,24 +71,30 @@ Status require_cpu_service_stack()
 
 bool any_step_active()
 {
-    for (const bool active : runtime_step_active)
-        if (active) return true;
+    for (const auto &active : runtime_step_active)
+        if (active.load(std::memory_order_acquire)) return true;
     return false;
 }
 
 Result<hw::Trap> enter_unlocked(hw::AddressSpace &space, hw::UserFrame &frame, const hw::KernelEntryStackView &view,
                                 memory::KernelEntryStackHandle, u64, u64)
 {
+    // Since WP6 the step enters user mode without the kernel lock. A step
+    // that runs under it (the smp_unlocked=n arm, hosted step models)
+    // releases it for user mode and takes it again after, as before: the
+    // holder may wait for a device line routed to this CPU, and the step
+    // asks the frozen check after its capture (smp::bkl_thread_frozen).
+    const bool held = smp::kernel_lock.owned_by_current_cpu();
     smp::begin_user(space.root);
-    smp::bkl_unlock();
+    if (held) smp::bkl_unlock();
     auto trap = hw::enter_owned(space, frame, view);
     smp::end_user();
-    // The holder may wait for a device line routed to this CPU. A group
-    // transition of this thread's process may hold its group frozen: the
-    // step asks after its capture (smp::bkl_thread_frozen).
-    interrupt::lock_kernel_serving_interrupts();
-    // This stretch serves the trap.
-    smp::bkl_mark_work();
+    if (held)
+    {
+        interrupt::lock_kernel_serving_interrupts();
+        // This stretch serves the trap.
+        smp::bkl_mark_work();
+    }
     return trap;
 }
 
@@ -138,9 +146,9 @@ bool quiesce_for_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest &
         }
     }
     // A thread of the group claims for itself; a CPU that runs no user
-    // thread (its kernel loop, boot, a legacy scan's delivery) claims for no
-    // thread: nothing waits for it. Its identity is its CPU's, so a second
-    // such claim of the group is another's (exit_held), never its own.
+    // thread (its kernel loop, boot) claims for no thread: nothing waits for
+    // it. Its identity is its CPU's, so a second such claim of the group is
+    // another's (exit_held), never its own.
     const sched::ThreadId claimer = own ? slot.tid : sched::SchedulerState::kernel_claimer(cpu);
     const auto result = quiesce_group(kernel, pid, claimer, sched::GroupTransition::exit, request, &owed);
     if (owed) request = owed_exit(pid, *owed);
@@ -186,6 +194,49 @@ bool wait_group_completed(Kernel &kernel, sched::ProcessId pid)
     return true;
 }
 
+void wait_other_steps(Kernel &kernel)
+{
+    // Since WP6 a step runs without the kernel lock, so the lock no longer
+    // keeps other CPUs out of their steps. Once shutdown is pending no step
+    // starts (step() returns at its top); one that runs ends in bounded time
+    // (user mode traps at its next tick, sooner on the kick) and may need the
+    // lock meanwhile, so it is released for the wait (rule W0).
+    const auto self = smp::current_cpu();
+    auto busy = [&] {
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+            if (cpu != self && (runtime_step_active[cpu].load(std::memory_order_acquire) ||
+                                (cpu < kernel.scheduler().cpu_count() && kernel.scheduler().cpu_slot(cpu).occupied())))
+                return true;
+        return false;
+    };
+    if (!busy()) return;
+    static_cast<void>(smp::check_class_wait("shutdown CPU-slot wait under a spin lock"));
+    RuntimeQuiesceHost host;
+    const bool held = host.kernel_lock_held();
+    if (held) host.release_kernel_lock();
+    auto mark = host.now_ns();
+    u32 kicked = 0;
+    while (busy())
+    {
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+            if (cpu != self && runtime_step_active[cpu].load(std::memory_order_acquire)) kicked |= 1u << cpu;
+        kick(kicked);
+        kicked = 0;
+        const smp::SpinningScope spinning;
+        for (usize spin = 0; spin < 64; ++spin)
+        {
+            host.serve();
+            arch::ArchOperations{}.spin_pause();
+        }
+        if (const auto now = host.now_ns(); now - mark >= sched::quiesce_report_ns)
+        {
+            smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown waited 2 s for a CPU's step");
+            mark = now;
+        }
+    }
+    if (held) host.retake_kernel_lock();
+}
+
 Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threads)
 {
     // Every lease of a quiesced group is inactive: each sibling left its CPU
@@ -209,7 +260,6 @@ extern "C" bool ok_smp_cpu_leaving(ok::smp::CpuId cpu)
     if (cpu == 0 || cpu >= ok::smp::max_cpus) return false;
     const bool clean = !runtime_step_active[cpu] && !entry_stacks.active_on(cpu);
     runtime_step_active[cpu] = false;
-    forget_cpu_cursor(cpu);
     if (runtime_kernel != nullptr)
     {
         runtime_kernel->scheduler().leave_idle(cpu);
@@ -218,10 +268,11 @@ extern "C" bool ok_smp_cpu_leaving(ok::smp::CpuId cpu)
     return clean;
 }
 
-// A secondary CPU's share of the native runtime: one step under the kernel
-// lock, after the device bottom halves pending on any CPU. False when it found
-// nothing to run, so the CPU idles until its local timer, an IPI or a device
-// line routed to it.
+// A secondary CPU's share of the native runtime: the device bottom halves
+// pending on any CPU (under the kernel lock, which their handlers still need),
+// then one step, which runs without the lock since WP6 (the smp_unlocked=n
+// arm runs it under the lock). False when it found nothing to run, so the CPU
+// idles until its local timer, an IPI or a device line routed to it.
 extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
 {
     using namespace ok::user::native;
@@ -237,13 +288,36 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
         }
         return false;
     }
-    ok::interrupt::lock_kernel_serving_interrupts();
-    struct Unlock
+    if (ok::interrupt::platform_irq_pending())
     {
-        ~Unlock() { ok::smp::bkl_unlock(); }
-    } unlock;
-    static_cast<void>(ok::interrupt::drain_platform_irqs());
+        ok::interrupt::lock_kernel_serving_interrupts();
+        static_cast<void>(ok::interrupt::drain_platform_irqs());
+        ok::smp::bkl_unlock();
+    }
     if (!started || runtime_kernel == nullptr) return false;
+    if constexpr (dispatch_policy::bkl_dispatch_forced)
+        ok::interrupt::lock_kernel_serving_interrupts();
     const bool stepped = step(*runtime_kernel);
+    if constexpr (dispatch_policy::bkl_dispatch_forced)
+        ok::smp::bkl_unlock();
     return stepped && !runtime_kernel->scheduler().cpu_idle(cpu);
 }
+
+namespace ok::user::native
+{
+// CPU 0's userland step (spec 1): its kernel loop holds the kernel lock; the
+// step runs without it unless the build forces it (smp_unlocked=n).
+bool step_from_kernel_loop(Kernel &kernel)
+{
+    if constexpr (dispatch_policy::bkl_dispatch_forced) return step(kernel);
+    const bool held = smp::kernel_lock.owned_by_current_cpu();
+    if (held) smp::bkl_unlock();
+    const bool stepped = step(kernel);
+    if (held)
+    {
+        interrupt::lock_kernel_serving_interrupts();
+        smp::bkl_mark_work();
+    }
+    return stepped;
+}
+} // namespace ok::user::native

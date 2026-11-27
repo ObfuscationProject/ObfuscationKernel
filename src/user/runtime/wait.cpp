@@ -861,6 +861,22 @@ std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock 
     return std::nullopt;
 }
 
+bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
+{
+    return !thread.wait_registration.active() &&
+           (futex_object(process.pid(), thread.tid).pool || thread.native_deadline.armed());
+}
+
+std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                    sched::ThreadControlBlock &thread)
+{
+    if (thread.wait_registration.active()) return std::nullopt;
+    if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
+        return resume_futex(kernel, process, thread, object);
+    if (thread.native_deadline.armed()) return resume_sleep(thread);
+    return std::nullopt;
+}
+
 void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen)
 {
     auto *thread = kernel.scheduler().current_thread();

@@ -474,6 +474,9 @@ Status shutdown_outer_boundary(Kernel &kernel)
 #ifdef OK_KERNEL_FREESTANDING
     if (auto status = require_cpu_service_stack(); !status) return status;
 #endif
+    // Steps run without the kernel lock: other CPUs leave theirs, and their
+    // CPU slots, before anything is retired (spec 1.4).
+    if (native_shutdown_pending() || shutdown_admission_closed) wait_other_steps(kernel);
     if (any_step_active() || entry_stacks.accounting().active_slots)
         return Status::busy("native shutdown requires return from the complete runtime step");
     const auto backend = hw::ownership_report();

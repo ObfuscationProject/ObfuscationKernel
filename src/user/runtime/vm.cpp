@@ -138,8 +138,8 @@ void emit_pool_stats()
     emit(" retiring_files="); emit_number(files.retiring_files);
     emit(" retained_frames="); emit_number(files.retained_frames);
     emit(" reserved_cells="); emit_number(files.reserved_cells); emit("\n");
-    if (copy_on_write_fork) { emit("OK_NATIVE_COW version=1 shared="); emit_number(copy_on_write_stats.shared);
-        emit(" copied="); emit_number(copy_on_write_stats.copied); emit(" reused="); emit_number(copy_on_write_stats.reused); emit("\n"); }
+    if (copy_on_write_fork) { emit("OK_NATIVE_COW version=1 shared="); emit_number(copy_on_write_stats.shared.load(std::memory_order_relaxed));
+        emit(" copied="); emit_number(copy_on_write_stats.copied.load(std::memory_order_relaxed)); emit(" reused="); emit_number(copy_on_write_stats.reused.load(std::memory_order_relaxed)); emit("\n"); }
 }
 Status activate_pool([[maybe_unused]] Kernel *kernel)
 {
