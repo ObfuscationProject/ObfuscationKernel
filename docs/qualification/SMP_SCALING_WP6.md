@@ -272,6 +272,29 @@ and `set_thread_affinity` (now under `task`).
 
 ## Validation
 
-Recorded in the package report and the logs under
-`~/.cache/smp-scaling/waveC/WP6/logs` (see the report for the exact runs and
-their results).
+Kernel sources at `cb0de78`/`96e3f4f` (later commits change tests and docs
+only); the OS side is the paired `test_smp_stress.py`/`smp_stress.c` change.
+Logs stay outside the tree (`~/.cache/smp-scaling/waveC/WP6/logs`).
+
+- Stress gates on x86_64, aarch64 and rv64 (`g2`): debug `--user-hotplug`
+  at 2 and 4 vCPUs, release at 2 and 4, `futex_smp_atomic` at 2,
+  `smp_hotplug_test` with `--require-hotplug` at 2, `smp_sections=n` at 2
+  (x86_64 also at 4), `cpu_sysfs_probe` at 4 on x86_64 and at 1 on arm32:
+  24/24 pass, every check counter 0, `OK_SMP_WAKE unqueued=0`, the free
+  evidence meets the floors (for example x86_64 at 4 vCPUs:
+  `free_syscalls=18533 free_concurrent=11838 max_free_parallel=4`, converted
+  families 0 under the BKL) and the `smp_sections=n` runs report
+  `free_syscalls=0`. The first round (`g1`, before the exec fix) failed
+  aarch64 at 4 vCPUs and the x86_64 CPU sysfs probe with the exec race
+  described above; five repeats of the failing gate after the fix were
+  clean.
+- Distro boots of the ten profiles at `-smp 1` against the exported SDK:
+  10/10 pass.
+- `xmake test` at `-smp 1` on the ten profiles and at 2 and 4 on x86_64,
+  aarch64 and rv64: all pass.
+- Hosted suite: 174 pass; the four failures were the two exec tests and the
+  housekeeping model fixed above (pass on rerun) and the unchanged
+  `test_wait_park_race.py` coverage floor (one interleaving of
+  `park_versus_complete` not seen on one profile under host load average
+  20+; failed on x86_64 and then aarch64, passed three later runs).
+- `test_net_runtime.py --sanitize`: 18/18 pass.
