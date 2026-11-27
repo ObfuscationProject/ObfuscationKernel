@@ -272,24 +272,55 @@ void test_dispatch_policy_rows()
     check(!policy::row_requires_bkl(flipped, 3, policy::bkl_dispatch_forced));
 }
 
+// The WP6 rows (spec 7): exactly the converted families' rows are unlocked,
+// the same on every profile; every other row, and every unknown number,
+// stays under the lock.
 template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
 {
     namespace policy = user::native::dispatch_policy;
-    constexpr auto all_bkl = [](const auto &table) {
-        for (const auto mode : table)
-            if (mode != policy::LockMode::bkl)
-                return false;
-        return true;
-    };
-    static_assert((all_bkl(policy::linux_lock_modes<static_cast<abi::linux_user::Profile>(Profiles)>) && ...));
-    static_assert(all_bkl(policy::native_lock_modes));
+    using O = abi::linux_user::Operation;
+    using N = syscall::Number;
     static_assert(sizeof...(Profiles) == policy::profile_count);
     for (usize operation = 0; operation < policy::linux_operation_count; ++operation)
-        check((policy::bkl_required<static_cast<abi::linux_user::Profile>(Profiles)>(
-                   static_cast<abi::linux_user::Operation>(operation)) && ...));
+    {
+        const auto op = static_cast<O>(operation);
+        check(((policy::bkl_required<static_cast<abi::linux_user::Profile>(Profiles)>(op) ==
+                !policy::linux_unlocked(op)) && ...));
+    }
+    // The converted families and a sample of the ones that stay locked.
+    for (const auto op : {O::getpid, O::gettid, O::clock_gettime, O::clock_getres_time64, O::read, O::write,
+                          O::pread64, O::pwrite64, O::lseek, O::_llseek, O::fsync, O::fdatasync, O::futex,
+                          O::futex_time64, O::set_tid_address, O::set_robust_list, O::get_robust_list, O::nanosleep,
+                          O::clock_nanosleep_time64, O::mmap, O::mmap2, O::munmap, O::mprotect, O::brk,
+                          O::sched_getaffinity, O::sched_setaffinity, O::getcpu})
+        check(policy::linux_unlocked(op));
+    for (const auto op : {O::openat, O::close, O::readv, O::writev, O::pipe2, O::poll, O::ioctl, O::clone, O::fork,
+                          O::execve, O::exit_group, O::wait4, O::kill, O::tgkill, O::rt_sigaction,
+                          O::rt_sigprocmask, O::rt_sigreturn, O::timer_settime, O::setitimer, O::clock_settime,
+                          O::getppid, O::setsid, O::getuid})
+        check(!policy::linux_unlocked(op));
+    check(policy::linux_family(O::read) == smp::KernelFamily::file_io &&
+          policy::linux_family(O::futex) == smp::KernelFamily::futex &&
+          policy::linux_family(O::set_robust_list) == smp::KernelFamily::futex &&
+          policy::linux_family(O::mmap2) == smp::KernelFamily::mm &&
+          policy::linux_family(O::getcpu) == smp::KernelFamily::affinity &&
+          policy::linux_family(O::kill) == smp::KernelFamily::signal);
     for (u64 number = 0; number < policy::native_syscall_limit + 8; ++number)
-        check(policy::native_bkl_required(number));
+        check(policy::native_bkl_required(number) == !policy::native_unlocked(number));
+    for (const auto number : {N::getpid, N::read, N::write, N::lseek, N::pread64, N::fsync, N::mmap, N::brk,
+                              N::nanosleep, N::sched_yield, N::getcpu})
+        check(!policy::native_bkl_required(static_cast<u64>(number)));
+    for (const auto number : {N::open, N::close, N::fork, N::execve, N::kill, N::wait4, N::poll, N::rt_sigaction})
+        check(policy::native_bkl_required(static_cast<u64>(number)));
     check(policy::native_bkl_required(u64{1} << 40));
+    // A Linux number names its unlocked operation, or nothing.
+    constexpr auto profile = static_cast<abi::linux_user::Profile>(0);
+    using Codec = abi::linux_user::Codec<profile>;
+    if (const auto number = Codec::syscall_number(O::read))
+        check(policy::unlocked_operation<profile>(*number) == O::read);
+    if (const auto number = Codec::syscall_number(O::openat))
+        check(!policy::unlocked_operation<profile>(*number) &&
+              policy::linux_number_family<profile>(*number) == smp::KernelFamily::vfs);
 }
 
 int main()

@@ -1,19 +1,32 @@
 #pragma once
 
-// Which syscalls the step dispatches under the big kernel lock. One table per
-// Linux profile, indexed by operation, and one for the native personality,
-// indexed by syscall number; a family's rows change to `unlocked` only in the
-// package that takes its handlers off the lock. Every row requires the lock
-// until then, and nothing consults the tables yet.
+// Which syscalls the step dispatches under the big kernel lock (spec 1 and 7).
+// One table per Linux profile, indexed by operation, and one for the native
+// personality, indexed by syscall number. A family's rows change to
+// `unlocked` in the package that takes its handlers off the lock; every other
+// row requires the lock. Each row also names the call's family for the
+// OK_SMP_KERNEL_*_FAMILIES evidence.
+//
+// Unlocked since WP6: identity (getpid, gettid) and clock reads; file I/O on
+// a regular file whose provider serves concurrent I/O (read, write, pread64,
+// pwrite64, lseek, fsync, fdatasync: the runtime checks the descriptor and
+// sends any other one to the lock); futex, set_tid_address and the robust
+// list; nanosleep and clock_nanosleep; mmap, mprotect, munmap and brk (a
+// caller with sibling threads goes to the lock: see SMP_SCALING_WP6.md);
+// sched_yield, getcpu and sched_{get,set}affinity of the caller's own thread.
 #include "ok/abi/linux_profile_data.hpp"
+#include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
+#include "ok/smp/kernel_section.hpp"
 #include "ok/syscall/syscall.hpp"
 
 #include <array>
+#include <optional>
 
 namespace ok::user::native::dispatch_policy
 {
 namespace lu = abi::linux_user;
+using Family = smp::KernelFamily;
 
 enum class LockMode : u8
 {
@@ -37,13 +50,179 @@ template <typename Table> [[nodiscard]] consteval Table all_bkl()
     return table;
 }
 
-template <lu::Profile P> inline constexpr LinuxLockTable linux_lock_modes = all_bkl<LinuxLockTable>();
-inline constexpr NativeLockTable native_lock_modes = all_bkl<NativeLockTable>();
+// The family of a Linux operation. Descriptor calls (read, write and the
+// rest) are file_io here; the runtime names their real family (pipe, tty,
+// net...) from the descriptor.
+[[nodiscard]] constexpr Family linux_family(lu::Operation operation) noexcept
+{
+    using O = lu::Operation;
+    switch (operation)
+    {
+    case O::getpid: case O::gettid:
+        return Family::identity;
+    case O::clock_gettime: case O::clock_gettime32: case O::clock_gettime64:
+    case O::clock_getres: case O::clock_getres_time32: case O::clock_getres_time64:
+    case O::clock_settime: case O::clock_settime32: case O::clock_settime64:
+        return Family::clock;
+    case O::read: case O::write: case O::pread64: case O::pwrite64: case O::lseek: case O::_llseek:
+    case O::fsync: case O::fdatasync:
+        return Family::file_io;
+    case O::readv: case O::writev: case O::close: case O::dup: case O::dup2: case O::dup3: case O::fcntl:
+    case O::fcntl64: case O::ioctl: case O::fstat: case O::fstat64: case O::getdents64: case O::umask:
+    case O::ftruncate: case O::ftruncate64: case O::fchdir: case O::fchmod: case O::fchown: case O::fchown32:
+    case O::fstatfs: case O::fstatfs64:
+        return Family::fd;
+    case O::openat: case O::open: case O::creat: case O::newfstatat: case O::fstatat64: case O::statx:
+    case O::stat: case O::lstat: case O::getcwd: case O::chdir: case O::readlink: case O::readlinkat:
+    case O::mkdir: case O::mkdirat: case O::chmod: case O::fchmodat: case O::fchmodat2: case O::unlink:
+    case O::unlinkat: case O::rmdir: case O::rename: case O::renameat: case O::renameat2: case O::truncate:
+    case O::truncate64: case O::access: case O::faccessat: case O::faccessat2: case O::link: case O::linkat:
+    case O::symlink: case O::symlinkat: case O::chown: case O::lchown: case O::fchownat: case O::chown32:
+    case O::lchown32: case O::statfs: case O::statfs64: case O::utimensat: case O::utimensat_time64:
+    case O::mknod: case O::mknodat:
+        return Family::vfs;
+    case O::pipe: case O::pipe2:
+        return Family::pipe;
+    case O::poll: case O::ppoll: case O::ppoll_time64: case O::select: case O::_newselect: case O::pselect6:
+    case O::pselect6_time64:
+        return Family::poll;
+    case O::futex: case O::futex_time64: case O::set_tid_address: case O::set_robust_list: case O::get_robust_list:
+        return Family::futex;
+    case O::nanosleep: case O::nanosleep_time32: case O::clock_nanosleep: case O::clock_nanosleep_time32:
+    case O::clock_nanosleep_time64:
+        return Family::sleep;
+    case O::rt_sigaction: case O::rt_sigprocmask: case O::rt_sigreturn: case O::sigreturn: case O::kill:
+    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::rt_sigtimedwait:
+    case O::rt_sigtimedwait_time64: case O::sigaltstack: case O::rt_sigqueueinfo: case O::rt_tgsigqueueinfo:
+        return Family::signal;
+    case O::getitimer: case O::setitimer: case O::alarm: case O::timer_create: case O::timer_settime:
+    case O::timer_settime32: case O::timer_settime64: case O::timer_gettime: case O::timer_gettime32:
+    case O::timer_gettime64: case O::timer_getoverrun: case O::timer_delete:
+        return Family::timer;
+    case O::mmap: case O::mmap2: case O::munmap: case O::mprotect: case O::brk:
+        return Family::mm;
+    case O::exit: case O::exit_group: case O::fork: case O::vfork: case O::clone: case O::execve:
+    case O::getppid: case O::setpgid: case O::getpgid: case O::getpgrp: case O::setsid: case O::getsid:
+    case O::getuid: case O::geteuid: case O::getgid: case O::getegid: case O::getuid32: case O::geteuid32:
+    case O::getgid32: case O::getegid32: case O::setuid: case O::setgid: case O::setreuid: case O::setregid:
+    case O::setresuid: case O::setresgid: case O::getresuid: case O::getresgid: case O::setuid32:
+    case O::setgid32: case O::setreuid32: case O::setregid32: case O::setresuid32: case O::setresgid32:
+    case O::getresuid32: case O::getresgid32: case O::set_thread_area: case O::arch_prctl: case O::arm_set_tls:
+        return Family::process;
+    case O::wait4: case O::waitid:
+        return Family::wait;
+    case O::sched_getaffinity: case O::sched_setaffinity: case O::getcpu:
+        return Family::affinity;
+    default:
+        return Family::other;
+    }
+}
+
+// The rows WP6 takes off the lock (the same on every Linux profile; a profile
+// without an operation never dispatches it).
+[[nodiscard]] constexpr bool linux_unlocked(lu::Operation operation) noexcept
+{
+    using O = lu::Operation;
+    switch (operation)
+    {
+    case O::getpid: case O::gettid:
+    case O::clock_gettime: case O::clock_gettime32: case O::clock_gettime64:
+    case O::clock_getres: case O::clock_getres_time32: case O::clock_getres_time64:
+    case O::read: case O::write: case O::pread64: case O::pwrite64: case O::lseek: case O::_llseek:
+    case O::fsync: case O::fdatasync:
+    case O::futex: case O::futex_time64: case O::set_tid_address: case O::set_robust_list: case O::get_robust_list:
+    case O::nanosleep: case O::nanosleep_time32: case O::clock_nanosleep: case O::clock_nanosleep_time32:
+    case O::clock_nanosleep_time64:
+    case O::mmap: case O::mmap2: case O::munmap: case O::mprotect: case O::brk:
+    case O::sched_getaffinity: case O::sched_setaffinity: case O::getcpu:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] consteval LinuxLockTable wp6_linux_table()
+{
+    auto table = all_bkl<LinuxLockTable>();
+    for (usize operation = 0; operation < table.size(); ++operation)
+        if (linux_unlocked(static_cast<lu::Operation>(operation)))
+            table[operation] = LockMode::unlocked;
+    return table;
+}
+
+// The native personality's families and unlocked rows (the same families;
+// native read, write, lseek, pread64 and pwrite64 run free on the files the
+// runtime admits, as their Linux forms do).
+[[nodiscard]] constexpr Family native_family(u64 number) noexcept
+{
+    using N = syscall::Number;
+    if (number >= native_syscall_limit) return Family::other;
+    switch (static_cast<N>(number))
+    {
+    case N::getpid: case N::gettid:
+        return Family::identity;
+    case N::clock_gettime: case N::clock_getres: case N::time: case N::gettimeofday: case N::clock_settime:
+        return Family::clock;
+    case N::read: case N::write: case N::pread64: case N::pwrite64: case N::lseek: case N::fsync:
+    case N::fdatasync:
+        return Family::file_io;
+    case N::nanosleep: case N::clock_nanosleep:
+        return Family::sleep;
+    case N::mmap: case N::munmap: case N::mprotect: case N::brk:
+        return Family::mm;
+    case N::sched_yield: case N::sched_getaffinity: case N::sched_setaffinity: case N::getcpu:
+        return Family::affinity;
+    case N::pipe: case N::pipe2:
+        return Family::pipe;
+    case N::poll:
+        return Family::poll;
+    case N::wait4:
+        return Family::wait;
+    case N::exit: case N::exit_group: case N::fork: case N::execve: case N::getppid: case N::setpgid:
+    case N::getpgid: case N::getpgrp: case N::getsid: case N::setsid: case N::getuid: case N::getgid:
+    case N::geteuid: case N::getegid:
+        return Family::process;
+    case N::kill: case N::rt_sigaction: case N::rt_sigprocmask:
+        return Family::signal;
+    default:
+        return Family::other;
+    }
+}
+
+[[nodiscard]] constexpr bool native_unlocked(u64 number) noexcept
+{
+    using N = syscall::Number;
+    if (number >= native_syscall_limit) return false;
+    switch (static_cast<N>(number))
+    {
+    case N::getpid: case N::gettid:
+    case N::clock_gettime: case N::clock_getres: case N::time: case N::gettimeofday:
+    case N::read: case N::write: case N::pread64: case N::pwrite64: case N::lseek: case N::fsync: case N::fdatasync:
+    case N::nanosleep: case N::clock_nanosleep:
+    case N::mmap: case N::munmap: case N::mprotect: case N::brk:
+    case N::sched_yield: case N::sched_getaffinity: case N::sched_setaffinity: case N::getcpu:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] consteval NativeLockTable wp6_native_table()
+{
+    auto table = all_bkl<NativeLockTable>();
+    for (usize number = 0; number < table.size(); ++number)
+        if (native_unlocked(number))
+            table[number] = LockMode::unlocked;
+    return table;
+}
+
+template <lu::Profile P> inline constexpr LinuxLockTable linux_lock_modes = wp6_linux_table();
+inline constexpr NativeLockTable native_lock_modes = wp6_native_table();
 
 // The smp_sections=n arm (later smp_unlocked=n) and the private futex peer
 // fixture force the lock on every row, on every profile (xmake/arch.lua
-// add_ok_smp_sections defines OK_BKL_DISPATCH_FORCED). Every other build,
-// UP profiles included, follows the tables.
+// add_ok_smp_sections defines OK_BKL_DISPATCH_FORCED), and run the whole
+// step under it. Every other build, UP profiles included, follows the tables.
 #if defined(OK_BKL_DISPATCH_FORCED)
 inline constexpr bool bkl_dispatch_forced = true;
 #else
@@ -67,6 +246,56 @@ template <lu::Profile P> [[nodiscard]] constexpr bool bkl_required(lu::Operation
 {
     return number >= native_syscall_limit ||
            row_requires_bkl(native_lock_modes, static_cast<usize>(number), bkl_dispatch_forced);
+}
+
+// A Linux number's operation, among the operations the profile numbers.
+// The unlocked rows are few: a linear scan over them alone decides a call.
+template <lu::Profile P> struct LinuxRow
+{
+    u64 number{};
+    lu::Operation operation{};
+};
+template <lu::Profile P> [[nodiscard]] consteval usize unlocked_row_count()
+{
+    usize count = 0;
+    for (usize operation = 0; operation < linux_operation_count; ++operation)
+        if (linux_unlocked(static_cast<lu::Operation>(operation)) &&
+            lu::Codec<P>::syscall_number(static_cast<lu::Operation>(operation)))
+            ++count;
+    return count;
+}
+template <lu::Profile P> [[nodiscard]] consteval auto unlocked_rows()
+{
+    std::array<LinuxRow<P>, unlocked_row_count<P>()> rows{};
+    usize next = 0;
+    for (usize operation = 0; operation < linux_operation_count; ++operation)
+    {
+        const auto op = static_cast<lu::Operation>(operation);
+        if (const auto number = lu::Codec<P>::syscall_number(op); linux_unlocked(op) && number)
+            rows[next++] = {static_cast<u64>(*number), op};
+    }
+    return rows;
+}
+template <lu::Profile P> inline constexpr auto linux_unlocked_rows = unlocked_rows<P>();
+
+// The operation of an unlocked row that `number` names, if any.
+template <lu::Profile P> [[nodiscard]] constexpr std::optional<lu::Operation> unlocked_operation(u64 number) noexcept
+{
+    for (const auto &row : linux_unlocked_rows<P>)
+        if (row.number == number) return row.operation;
+    return std::nullopt;
+}
+
+// The family of any Linux number (for the held-call evidence).
+template <lu::Profile P> [[nodiscard]] constexpr Family linux_number_family(u64 number) noexcept
+{
+    for (usize operation = 0; operation < linux_operation_count; ++operation)
+    {
+        const auto op = static_cast<lu::Operation>(operation);
+        if (const auto expected = lu::Codec<P>::syscall_number(op); expected && static_cast<u64>(*expected) == number)
+            return linux_family(op);
+    }
+    return Family::other;
 }
 
 } // namespace ok::user::native::dispatch_policy
