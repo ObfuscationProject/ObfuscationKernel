@@ -24,7 +24,10 @@ class SharedNativeCapture final : private NonCopyable
         if (!restart_stage) return restart_stage.status();
         auto vfs_stage = vfs.stage_capture(*process, *thread, view, scheduler);
         if (!vfs_stage) return vfs_stage.status();
-        auto observation = backend_.enter(scheduler, process, thread, view);
+        // Held from the return from user mode until both observers ran
+        // (BackendCapture::SpaceHold).
+        BackendCapture::SpaceHold space_hold;
+        auto observation = backend_.enter(scheduler, process, thread, view, &space_hold);
         if (!observation) return observation.status();
         auto status = origins.observe(restart_stage.value(), observation.value(), *process, *thread, view, scheduler);
         if (status) status = vfs.observe(vfs_stage.value(), observation.value(), *process, *thread, view, scheduler);
