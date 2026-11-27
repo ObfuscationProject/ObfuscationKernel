@@ -81,10 +81,14 @@ u32 decode_mask(const std::array<u8, word_bytes> &bytes)
     return mask;
 }
 
-// sched_*affinity name a thread by tid; 0 is the caller.
+// sched_*affinity name a thread by tid; 0 is the caller. The caller's own
+// tid (pthread_{get,set}affinity_np(pthread_self()) passes it) is answered
+// from its CPU slot like 0, without the kernel lock (the step runs these
+// calls free); another tid is looked up among every process, under the lock.
 sched::ThreadControlBlock *target_thread(Kernel &kernel, sched::ProcessId pid, u64 target)
 {
-    if (target == 0) return kernel.scheduler().find_thread(pid, kernel.scheduler().current_tid(smp::current_cpu()));
+    const auto own = kernel.scheduler().current_tid(smp::current_cpu());
+    if (target == 0 || target == own) return kernel.scheduler().find_thread(pid, own);
     if (target > sched::max_task_id) return nullptr;
     return kernel.scheduler().find_thread_by_tid(static_cast<sched::ThreadId>(target));
 }
