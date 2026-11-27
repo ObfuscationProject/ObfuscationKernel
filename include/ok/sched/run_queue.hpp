@@ -33,9 +33,15 @@ struct ThreadHandle
 {
     u16 index{invalid_thread_index};
     u32 tid{};
+    // A run-queue entry's enqueue number (ThreadControlBlock::queue_sequence
+    // when it was pushed); not part of the thread's identity.
+    u16 sequence{};
 
     [[nodiscard]] constexpr bool valid() const { return index != invalid_thread_index && tid != 0; }
-    [[nodiscard]] constexpr bool operator==(const ThreadHandle &) const = default;
+    [[nodiscard]] constexpr bool operator==(const ThreadHandle &other) const
+    {
+        return index == other.index && tid == other.tid;
+    }
 };
 
 template <typename T>

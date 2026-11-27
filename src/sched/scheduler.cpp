@@ -539,7 +539,8 @@ void SchedulerState::drain_queue(smp::CpuId cpu)
         smp::CpuId placed = no_cpu;
         {
             TaskHold hold{slot};
-            if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu)
+            if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu ||
+                thread.queue_sequence != handle->sequence)
                 continue;
             set_queued_locked(slot, thread, no_cpu);
             if (thread.on_cpu == no_cpu) placed = enqueue_locked(slot, thread, true);
@@ -626,7 +627,8 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot &slot, ThreadControlBlock 
         return no_cpu;
     static_cast<void>(repair_affinity(process, thread));
     u32 allowed = effective_affinity(process, thread) & online_cpus_;
-    const auto handle = handle_of(process, thread);
+    auto handle = handle_of(process, thread);
+    handle.sequence = ++thread.queue_sequence;
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
@@ -813,7 +815,8 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
         std::optional<ThreadRef> taken{};
         {
             TaskHold hold{slot};
-            if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu)
+            if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu ||
+                thread.queue_sequence != handle->sequence)
                 continue;
             set_queued_locked(slot, thread, no_cpu);
             if (thread.state != ProcessState::runnable || thread.on_cpu != no_cpu ||
@@ -924,8 +927,9 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             // A reused slot holds another tid: the entry is stale.
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid) continue;
             // An entry the thread no longer names is superseded; its field
-            // belongs to the newer entry.
-            if (thread.queued_cpu != source) continue;
+            // belongs to the newer entry (one queued again on the same queue
+            // after a forget carries a newer number).
+            if (thread.queued_cpu != source || thread.queue_sequence != handle->sequence) continue;
             set_queued_locked(slot, thread, no_cpu);
             if (thread.on_cpu != no_cpu)
             {

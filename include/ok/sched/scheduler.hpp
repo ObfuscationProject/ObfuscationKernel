@@ -141,6 +141,12 @@ struct ThreadControlBlock
     // The run queue holding this thread's single entry. Dispatch and exit drop
     // the entry; one whose thread blocked meanwhile is discarded when popped.
     smp::CpuId queued_cpu{no_cpu};
+    // The number of this thread's current run-queue entry (its handle's
+    // `sequence`). An entry a CPU popped before a forget, validated only
+    // after the thread was queued again on the same queue, carries an older
+    // number and is discarded, so the newer entry stays the only one.
+    // Written under the task lock.
+    u16 queue_sequence{};
     // Whether this fixed slot holds a thread (task_table.hpp). A live slot's
     // state is never exited; an exited record keeps the slot until reused.
     // The per-thread affinity mask is a slot word: ProcessSlot::thread_affinity.
