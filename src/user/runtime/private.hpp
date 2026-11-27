@@ -345,10 +345,6 @@ void request_group_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest
 // the group exits at its next pick).
 // A kill accepted before the exit claim replaces `request` with its status.
 bool quiesce_for_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest &request);
-// On a CPU that runs no thread of `pid` and holds the kernel lock: waits,
-// releasing it between checks, until the group another CPU exits completed.
-// False on one CPU or without the kernel lock (nothing would end the wait).
-bool wait_group_completed(Kernel &kernel, sched::ProcessId pid);
 // The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
 // kernel lock released and serving interrupts, until no other CPU runs a
 // step and every other CPU's slot is empty.
@@ -1111,15 +1107,15 @@ bool private_signal_admit_blocked(Kernel &kernel, const sched::ProcessControlBlo
 // thread's next kernel entry (at most a tick), a stale "yes" takes the lock.
 bool private_signal_maybe_pending(Kernel &kernel, const sched::ProcessControlBlock &process,
                                   const sched::ThreadControlBlock &thread);
-// private_signal_admit_blocked for the running thread's own futex or sleep
-// wait, the only waits a syscall dispatched without the kernel lock arms:
-// it reads only that thread's records. nullopt for any other wait.
+// private_signal_admit_blocked for the running thread's own futex, sleep or
+// cpuN/online wait, the waits a syscall dispatched without the kernel lock
+// arms: it reads only that thread's records. nullopt for any other wait.
 std::optional<bool> private_free_wait_admitted(Kernel &kernel, const sched::ProcessControlBlock &process,
                                                const sched::ThreadControlBlock &thread);
 // Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
-// interruptible class its owner recorded at park; for a parked thread the
-// old predicate (private_signal_admit_blocked) runs as its shadow and a
-// disagreement counts admit_shadow_mismatch. False for a thread not waiting.
+// interruptible class its owner recorded at park (the predicate decides an
+// armed wait not parked yet; a parked wait without a class counts
+// admit_shadow_mismatch, WP7b). False for a thread not waiting.
 bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock &process,
                                 const sched::ThreadControlBlock &thread);
 // Generation's probe (spec 4.7): after a signal was queued for `process`,

@@ -730,12 +730,25 @@ Status terminate_native_process(Kernel &kernel, u64 pid, u8 signal)
             ++live;
         }
     if (!live) return Status::invalid_argument("native termination has no live native thread");
+    // The rescue kill never waits (spec 4.8, WP7b): a group none of whose
+    // threads is on a CPU ends here, under this CPU's exit claim; any other
+    // group gets a pending exit that one of its own threads applies at its
+    // next pick (an exec in flight sees it at its commit check, an exit in
+    // flight is the group's already). The caller then leaves the reap to the
+    // group's parent or the orphan sweep.
+    sched::ExitRequest request{0, signal};
+    const auto cpu = smp::current_cpu();
+    const auto claim = kernel.scheduler().claim_transition(
+        pid, sched::SchedulerState::kernel_claimer(cpu < smp::max_cpus ? cpu : 0), sched::GroupTransition::exit,
+        request, true);
+    using Outcome = sched::SchedulerState::ClaimOutcome;
+    if (claim.outcome != Outcome::claimed && claim.outcome != Outcome::held)
+    {
+        // A pending exit is recorded by the claim itself when an exec runs.
+        if (claim.outcome == Outcome::busy) request_group_exit(kernel, pid, request);
+        return Status::interrupted("native termination left to the group");
+    }
     finish(kernel, pid, 0, signal);
-    if (!runtime_failure) return runtime_failure;
-    // Another CPU's transition held the group: its exit, or an exec that this
-    // kill now ends at its commit check. That CPU completes the exit; this one
-    // runs no thread of the group and waits with the kernel lock released.
-    if (!wait_group_completed(kernel, pid)) return Status::busy("native termination left to the group");
     return runtime_failure;
 }
 void release_process(Kernel &kernel, u64 pid)

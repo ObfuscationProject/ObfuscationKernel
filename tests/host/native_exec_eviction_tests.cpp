@@ -586,12 +586,14 @@ void exec_drops_leader_hotplug_request(Kernel &kernel)
     smp::cpu_record(1).state.store(static_cast<u8>(smp::CpuState::offline));
 }
 
-// Kernel::kill_process's termination on CPU 0 (no thread of the group current)
-// while CPU 1 exits the group under its own claim (a legacy scan's delivery):
-// the second exit claim is CPU 1's (exit_held), so CPU 0 waits, releasing the
-// kernel lock, until CPU 1's exit completed; then the kill reports success
-// and the process can be reaped.
-void kill_waits_for_exit_in_flight(Kernel &kernel)
+// The rescue kill (Kernel::kill_process on CPU 0's kernel loop) never waits
+// (spec 4.8, WP7b). While CPU 1 exits the group under its own claim (a
+// legacy scan's delivery), the kill returns at once, interrupted: the group's
+// exit is CPU 1's, and the process is reaped after it completed. With a
+// thread of the group on CPU 1 the kill sets the pending exit that thread
+// applies at its next pick, and returns at once too; a group none of whose
+// threads is on a CPU ends at once, under CPU 0's claim.
+void kill_never_waits(Kernel &kernel)
 {
     smp::detail::online.store(0x3);
     const auto g = create(kernel);
@@ -599,40 +601,51 @@ void kill_waits_for_exit_in_flight(Kernel &kernel)
     const auto cpu1 = sched::SchedulerState::kernel_claimer(other_cpu);
     EXPECT(kernel.scheduler().claim_transition(g.pid, cpu1, sched::GroupTransition::exit).outcome == Outcome::claimed);
     EXPECT(kernel.posix().activate(0));
-    std::atomic<bool> waiting{false};
-    std::thread cpu([&] {
+    smp::bkl_lock();
+    const auto before = smp::check_total(smp::KernelCheck::quiesce_timeouts);
+    EXPECT(native::terminate_native_process(kernel, g.pid, 9).code() == StatusCode::interrupted);
+    EXPECT(smp::kernel_lock.owned_by_current_cpu() && native::runtime_status().ok());
+    smp::bkl_unlock();
+    EXPECT(process(kernel, g.pid).state() != sched::ProcessState::zombie);
+    {
         const smp::ScopedHostedCpu hosted{other_cpu};
-        // CPU 0's termination released the kernel lock to wait.
-        while (!waiting.load(std::memory_order_acquire)) std::this_thread::yield();
         smp::bkl_lock();
         native::finish(kernel, g.pid, 0, 9);
         smp::bkl_unlock();
-    });
-    smp::bkl_lock();
-    const auto before = smp::check_total(smp::KernelCheck::quiesce_timeouts);
-    waiting.store(true, std::memory_order_release);
-    const auto killed = native::terminate_native_process(kernel, g.pid, 9);
-    EXPECT(smp::kernel_lock.owned_by_current_cpu());
-    smp::bkl_unlock();
-    cpu.join();
-    EXPECT(killed.ok() && native::runtime_status().ok());
+    }
     EXPECT(smp::check_total(smp::KernelCheck::quiesce_timeouts) == before);
     EXPECT(process(kernel, g.pid).state() == sched::ProcessState::zombie && process(kernel, g.pid).wait_status() == 9);
     EXPECT(kernel.scheduler().reap_process(g.pid));
-    // On one CPU nothing else could end that wait: the kill reports busy.
-    smp::detail::online.store(0x1);
+    // A thread of the group runs on CPU 1: a pending exit, no wait.
     const auto h = create(kernel);
-    EXPECT(kernel.scheduler().claim_transition(h.pid, cpu1, sched::GroupTransition::exit).outcome == Outcome::claimed);
     EXPECT(kernel.posix().activate(0));
-    smp::bkl_lock();
-    EXPECT(native::terminate_native_process(kernel, h.pid, 9).code() == StatusCode::busy);
-    smp::bkl_unlock();
-    EXPECT(process(kernel, h.pid).state() != sched::ProcessState::zombie);
     {
         const smp::ScopedHostedCpu hosted{other_cpu};
-        native::finish(kernel, h.pid, 0, 9);
+        EXPECT(kernel.scheduler().pick(other_cpu) && kernel.scheduler().current_tid(other_cpu) == h.pid);
     }
-    EXPECT(process(kernel, h.pid).state() == sched::ProcessState::zombie && kernel.scheduler().reap_process(h.pid));
+    smp::bkl_lock();
+    EXPECT(native::terminate_native_process(kernel, h.pid, 9).code() == StatusCode::interrupted);
+    smp::bkl_unlock();
+    const auto owed = kernel.scheduler().pending_exit(h.pid);
+    EXPECT(owed && owed->signal == 9 && process(kernel, h.pid).state() != sched::ProcessState::zombie);
+    {
+        // The thread leaves its CPU and its next pick applies the exit.
+        const smp::ScopedHostedCpu hosted{other_cpu};
+        kernel.scheduler().put_prev(other_cpu);
+        smp::bkl_lock();
+        EXPECT(native::deliver_pending_exit(kernel, h.pid));
+        smp::bkl_unlock();
+    }
+    EXPECT(process(kernel, h.pid).state() == sched::ProcessState::zombie && process(kernel, h.pid).wait_status() == 9);
+    EXPECT(kernel.scheduler().reap_process(h.pid));
+    // Nothing of the group on a CPU and no transition: it ends at once.
+    smp::detail::online.store(0x1);
+    const auto k = create(kernel);
+    EXPECT(kernel.posix().activate(0));
+    smp::bkl_lock();
+    EXPECT(native::terminate_native_process(kernel, k.pid, 9));
+    smp::bkl_unlock();
+    EXPECT(process(kernel, k.pid).state() == sched::ProcessState::zombie && kernel.scheduler().reap_process(k.pid));
 }
 
 // The sibling's actual step on CPU 1 (spec 4.8). It picks the sibling,
@@ -856,7 +869,7 @@ int main()
     exec_drops_leader_hotplug_request(kernel);
     exit_group_after_kill_reports_kill(kernel);
     kernel_claimers_are_distinct(kernel);
-    kill_waits_for_exit_in_flight(kernel);
+    kill_never_waits(kernel);
     // The sibling's own step from here on (the runtime's user entry).
     native::shared_capture.set_entry(native::enter_unlocked);
     for (const auto kind : {hw::TrapKind::syscall, hw::TrapKind::timer, hw::TrapKind::page_fault})

@@ -156,45 +156,6 @@ bool quiesce_for_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest &
     return result != sched::QuiesceResult::lost;
 }
 
-bool wait_group_completed(Kernel &kernel, sched::ProcessId pid)
-{
-    auto done = [&] {
-        const auto *process = kernel.scheduler().find(pid);
-        return !process || process->state() == sched::ProcessState::zombie ||
-               process->state() == sched::ProcessState::exited;
-    };
-    if (done()) return true;
-    // Only another CPU can hold the group's claim; on one CPU nothing would
-    // end this wait.
-    if (smp::online_cpus() < 2) return false;
-    static_cast<void>(smp::check_class_wait("group completion wait under a spin lock"));
-    RuntimeQuiesceHost host;
-    const bool held = host.kernel_lock_held();
-    auto mark = host.now_ns();
-    // The state is read under the kernel lock, which the claimer needs to
-    // finish: release it between reads.
-    while (!done())
-    {
-        if (!held) return false;
-        host.release_kernel_lock();
-        {
-            const smp::SpinningScope spinning;
-            for (usize spin = 0; spin < 64; ++spin)
-            {
-                host.serve();
-                arch::ArchOperations{}.spin_pause();
-            }
-        }
-        host.retake_kernel_lock();
-        if (const auto now = host.now_ns(); now - mark >= sched::quiesce_report_ns)
-        {
-            smp::count_check(smp::KernelCheck::quiesce_timeouts, "group completion waited 2 s");
-            mark = now;
-        }
-    }
-    return true;
-}
-
 void wait_other_steps(Kernel &kernel)
 {
     // Since WP6 a step runs without the kernel lock, so the lock no longer

@@ -1894,10 +1894,13 @@ Status Kernel::kill_process(sched::ProcessId pid)
     const auto task_manager_process = find_task_manager_by_process(pid);
     if (native_linux || native_owner)
     {
-        if (auto status = user::native::terminate_native_process(*this, pid, 9); !status) return status;
+        // A group with a thread on a CPU, or a transition in flight, exits by
+        // itself (the kill never waits): its parent or the orphan sweep reaps it.
+        const auto terminated = user::native::terminate_native_process(*this, pid, 9);
+        if (!terminated && terminated.code() != StatusCode::interrupted) return terminated;
         // Native administrative cleanup retains its immediate-erase policy,
         // after the checked completion has rebound adopted child lineage.
-        if (!native_linux)
+        if (terminated && !native_linux)
             if (auto status = scheduler_.reap_process(pid); !status) return status;
     }
     else
