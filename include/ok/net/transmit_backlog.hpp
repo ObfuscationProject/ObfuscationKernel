@@ -60,6 +60,21 @@ template <usize Frames = 4, usize Bytes = 1514> class TransmitBacklog final
         return true;
     }
 
+    // One send's try-transmit (spec 4.13; Kernel::transmit_datagram, under
+    // net_stack): the backlog goes first, in order; then the frame itself,
+    // which waits in the backlog when the NIC would block. A full backlog
+    // refuses it (no_space: the send's ENOBUFS).
+    template <typename Transmit> Status offer(std::span<const std::byte> frame, Transmit &&transmit)
+    {
+        if (flush(transmit))
+        {
+            const auto sent = transmit(frame);
+            if (sent) count_direct();
+            if (sent || sent.code() != StatusCode::would_block) return sent;
+        }
+        return push(frame);
+    }
+
   private:
     struct Frame
     {

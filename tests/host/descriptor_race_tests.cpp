@@ -5,8 +5,12 @@
 // reader arming against a writer (no lost wake), and the AF_UNIX rights
 // collection racing a send.
 // Host threads stand in for CPUs; no AP starts, no IPI is sent and no guest
-// runs (scope=model). The kernel still runs these paths under the big kernel
-// lock; the model checks that the fine locks alone keep them correct.
+// runs (scope=model). Since WP7a the kernel runs these paths in free calls,
+// without the big kernel lock: the racing sections run with the kernel's
+// lock check armed (FreePaths), so a site that still needed the lock would
+// count bkl_asserts, and the fine locks alone must keep them correct. WP7a
+// adds a poll arm (watch_channel) against a wake and the last PTY read
+// attempt keeping its input on a bad destination.
 #include "ok/fs/vfs.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "race_coverage.hpp"
@@ -42,8 +46,31 @@ std::atomic<usize> checks{};
 
 constexpr usize cpus = 4;
 
+// The kernel lock check the runtime arms at start (require_exclusive), for
+// the racing sections of a model: they run as free calls do (WP7a).
+class FreePaths
+{
+  public:
+    FreePaths() { smp::arm_exclusive(); }
+    ~FreePaths() { smp::exclusive_armed.store(false, std::memory_order_release); }
+    FreePaths(const FreePaths &) = delete;
+    FreePaths &operator=(const FreePaths &) = delete;
+};
+u64 bkl_asserts()
+{
+    u64 total = 0;
+    for (const auto &cpu : smp::section_cpus) total += cpu.exclusive_asserts.load(std::memory_order_relaxed);
+    return total;
+}
+
 void expect_clean_checks()
 {
+    if (const auto asserts = bkl_asserts())
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+            if (const char *site = smp::section_cpus[cpu].first_site.load(std::memory_order_relaxed))
+                std::fprintf(stderr, "bkl_asserts=%llu cpu %u first site %s\n",
+                             static_cast<unsigned long long>(asserts), static_cast<unsigned>(cpu), site);
+    CHECK(bkl_asserts() == 0);
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) CHECK(smp::lock_violation_count(cpu) == 0);
     CHECK(smp::check_total(smp::KernelCheck::held) == 0);
     CHECK(smp::check_total(smp::KernelCheck::class_rule) == 0);
@@ -135,6 +162,9 @@ struct Fixture
         CHECK(picked && picked->ref.pid == pid);
     }
     u16 description(ProcessId pid, i32 fd) { return resources(pid).files.entry(fd)->description; }
+    // Without a process lookup (a lookup of a process that is on no CPU is
+    // kernel-lock work, which FreePaths counts).
+    u16 description(ProcessResources &owned, i32 fd) { return owned.files.entry(fd)->description; }
 };
 
 // close vs pinned read (spec 3.6): one CPU pins the read end of a pipe (as a
@@ -146,6 +176,7 @@ void close_versus_pinned_read()
     Fixture f;
     const auto pid = f.process();
     auto &resources = f.resources(pid);
+    const FreePaths free_paths;
     constexpr usize rounds = 20000;
     Barrier barrier{2};
     std::atomic<usize> pinned_rounds{0}, read_bytes{0}, late_pins{0};
@@ -171,7 +202,7 @@ void close_versus_pinned_read()
             auto created = f.scheduler.create_pipe(resources);
             CHECK(created);
             fds = created.value();
-            reader = f.description(pid, fds[0]);
+            reader = f.description(resources, fds[0]);
             pipe = f.scheduler.open_description(reader)->pipe;
             const std::byte byte{0x5a};
             CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
@@ -384,6 +415,8 @@ void pipe_no_lost_wake()
     auto created = f.scheduler.create_pipe(resources);
     CHECK(created);
     const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
+    const auto &owner = f.thread(pid);
+    const FreePaths free_paths;
     constexpr usize rounds = 20000;
     Barrier barrier{2};
     std::atomic<usize> lost{0}, read_first{0};
@@ -426,7 +459,7 @@ void pipe_no_lost_wake()
             barrier.arrive_and_wait();
             if (ticket)
             {
-                const auto &thread = f.thread(pid);
+                const auto &thread = owner;
                 if (thread.wait_registration.pending(*ticket)) lost.fetch_add(1);
                 CHECK(!thread.wait_registration.pending(*ticket) &&
                       thread.wait_registration.completion() == WaitCompletion::ready);
@@ -462,6 +495,7 @@ void unix_gc_versus_send()
     Fixture f;
     const auto pid = f.process();
     auto &resources = f.resources(pid);
+    const FreePaths free_paths;
     constexpr usize rounds = 10000;
     // The seed: a pipe's read end in flight on a live pair.
     auto seed = f.scheduler.create_unix_socketpair(resources);
@@ -510,7 +544,7 @@ void unix_gc_versus_send()
             CHECK(pair && pipe);
             sockets = pair.value();
             pipe_fds = pipe.value();
-            const auto passed_pipe = f.scheduler.open_description(f.description(pid, pipe_fds[0]))->pipe;
+            const auto passed_pipe = f.scheduler.open_description(f.description(resources, pipe_fds[0]))->pipe;
             barrier.arrive_and_wait();
             delay(round, 0);
             order.before(round, 0);
@@ -558,6 +592,7 @@ void tty_commit_retry()
     const auto master = f.description(pid, fds[0]);
     const auto slave = f.description(pid, fds[1]);
     const auto endpoint = f.scheduler.open_description(master)->pty_endpoint;
+    const FreePaths free_paths;
     constexpr usize total = 200000;
     // Printable bytes only: output processing changes nothing else.
     const auto value = [](usize position) { return static_cast<std::byte>(32 + position % 95); };
@@ -754,6 +789,130 @@ void append_versus_append()
 }
 } // namespace
 
+// The last PTY read attempt keeps its input on a bad destination (WP7a,
+// spec 4.13): seven commits are overtaken (a slave write lands between each
+// preview and its commit), and before the eighth, which dequeues while it
+// stages, the destination check fails. The read fails EFAULT and nothing is
+// consumed: a later read gets every byte, the late ones included.
+void tty_last_attempt_keeps_input()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto &resources = f.resources(pid);
+    const smp::ScopedHostedCpu boot{0};
+    auto prepared = f.scheduler.prepare_pty_pair(pid, 0x0800u);
+    CHECK(prepared && prepared.value().validate());
+    prepared.value().publish_checked();
+    const auto fds = prepared.value().descriptors();
+    const auto master = f.description(pid, fds[0]);
+    const auto slave = f.description(pid, fds[1]);
+    const auto endpoint = f.scheduler.open_description(master)->pty_endpoint;
+    const FreePaths free_paths;
+    const std::array<std::byte, 4> head{std::byte{'w'}, std::byte{'x'}, std::byte{'y'}, std::byte{'z'}};
+    CHECK(f.scheduler.write_pty_description(slave, head));
+    usize copies = 0, checks_seen = 0;
+    auto failed = f.scheduler.read_pty_prepared(master, endpoint, 16, false, {},
+        [&](std::span<const std::byte> bytes) -> Status {
+            CHECK(!bytes.empty() && bytes[0] == std::byte{'w'});
+            // Overtake the commit: new input moves the pair's revision.
+            const std::byte late{static_cast<std::byte>('a' + copies++)};
+            CHECK(f.scheduler.write_pty_description(slave, {&late, 1}));
+            return {};
+        },
+        [&](usize count) {
+            CHECK(count == 16);
+            ++checks_seen;
+            return false;
+        });
+    CHECK(!failed && failed.status().code() == StatusCode::fault);
+    CHECK(copies == Scheduler::pty_read_attempts - 1 && checks_seen == 1);
+    std::array<std::byte, 16> out{};
+    auto read = f.scheduler.read_pty_description(master, out);
+    CHECK(read && read.value() == head.size() + copies);
+    for (usize index = 0; index < head.size(); ++index) CHECK(out[index] == head[index]);
+    for (usize index = 0; index < copies; ++index) CHECK(out[head.size() + index] == static_cast<std::byte>('a' + index));
+    for (const auto fd : fds) CHECK(f.scheduler.close_descriptor(resources, fd));
+    expect_clean_checks();
+    std::printf("tty_last_attempt_keeps_input overtaken=%zu kept=%zu\n", copies, read.value());
+}
+
+// A poll's arm against a wake (spec 4.3 A3, WP7a: a free poll links its
+// channels without the kernel lock): one CPU registers its poll wait, links
+// it on a pipe's read channel (watch_channel, from its CPU slot) and then
+// checks the pipe, completing its own wait when the pipe is ready; another
+// writes the pipe and wakes the channel. A waker that came first is seen by
+// the check, one that came after the link finds the entry: the wait always
+// completes, and no channel entry is left behind.
+void poll_watch_versus_wake()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto &resources = f.resources(pid);
+    auto created = f.scheduler.create_pipe(resources);
+    CHECK(created);
+    const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
+    const auto &owner = f.thread(pid);
+    const FreePaths free_paths;
+    constexpr usize rounds = 20000;
+    Barrier barrier{2};
+    std::atomic<usize> lost{0}, self_completed{0}, woken{0};
+    Order order;
+    std::thread writer([&] {
+        const smp::ScopedHostedCpu cpu{1};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            barrier.arrive_and_wait();
+            delay(round, 1);
+            order.before(round, 1);
+            const std::byte byte{0x37};
+            CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
+            order.after(round, 1);
+            barrier.arrive_and_wait();
+        }
+    });
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            f.run(pid);
+            barrier.arrive_and_wait();
+            delay(round, 0);
+            order.before(round, 0);
+            // Insert, then check (A3).
+            auto registration = f.scheduler.register_current_wait(ThreadWaitReason::poll, 0);
+            CHECK(registration);
+            const auto ticket = registration.value();
+            CHECK(f.scheduler.watch_channel(ticket, ThreadWaitReason::pipe_read, pipe));
+            auto ready = f.scheduler.pipe_readiness(pipe);
+            CHECK(ready);
+            if (ready.value().buffered &&
+                f.scheduler.complete_wait(ticket, WaitCompletion::ready, WakeSource::thread))
+                self_completed.fetch_add(1, std::memory_order_relaxed);
+            order.after(round, 0);
+            f.scheduler.put_prev(0);
+            barrier.arrive_and_wait();
+            const auto &thread = owner;
+            if (thread.wait_registration.pending(ticket)) lost.fetch_add(1);
+            CHECK(!thread.wait_registration.pending(ticket) &&
+                  thread.wait_registration.completion() == WaitCompletion::ready);
+            // The owner resumes: unlinks what is left and takes the byte.
+            f.run(pid);
+            f.scheduler.settle_wait_links(0);
+            std::array<std::byte, 1> out{};
+            CHECK(f.scheduler.read_pipe(pipe, out, true));
+            f.scheduler.put_prev(0);
+        }
+    }
+    writer.join();
+    woken = rounds - self_completed.load();
+    CHECK(lost.load() == 0 && self_completed.load() > 0 && woken.load() > 0);
+    CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), pipe) == 0);
+    for (const auto fd : created.value()) CHECK(f.scheduler.close_descriptor(resources, fd));
+    expect_clean_checks();
+    std::printf("poll_watch_vs_wake rounds=%zu self=%zu woken=%zu lost=0\n", rounds, self_completed.load(),
+                woken.load());
+}
+
 int main()
 {
     close_versus_pinned_read();
@@ -764,6 +923,8 @@ int main()
     tty_commit_retry();
     ram_rename_versus_lookup();
     append_versus_append();
+    tty_last_attempt_keeps_input();
+    poll_watch_versus_wake();
     std::printf("OK_DESCRIPTOR_RACES scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n", checks.load(),
                 cpus);
 }

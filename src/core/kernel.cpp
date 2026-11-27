@@ -703,13 +703,11 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        if (flush_transmit_backlog_locked())
-        {
-            const auto sent = owner->network_try_transmit(*this, frame);
-            if (sent) transmit_backlog_.count_direct();
-            if (sent || sent.code() != StatusCode::would_block) return sent;
-        }
-        if (auto queued = transmit_backlog_.push(frame); !queued) return queued;
+        const auto offered = transmit_backlog_.offer(frame, [&](std::span<const std::byte> bytes) {
+            return owner->network_try_transmit(*this, bytes);
+        });
+        // Sent, refused by the NIC for good, or the backlog full: nothing waits.
+        if (!offered || !transmit_backlog_.size()) return offered;
     }
     // The poller offers the backlog again on its next pass.
     interrupt::post_event(interrupt::EventSource::network);

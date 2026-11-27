@@ -8,7 +8,11 @@ publishing descriptor slots (openat), a pipe reader arming against a writer
 (no lost wake), the AF_UNIX rights collection against a send and PTY reads
 retrying a commit another reader overtook (tty prepare/copy/commit), and a RAM
 directory renamed between two parents against lookups (ram_topology) and two
-CPUs appending to one RAM file (atomic O_APPEND, Node::append).
+CPUs appending to one RAM file (atomic O_APPEND, Node::append). Since WP7a
+the racing sections run with the kernel-lock check armed (these paths run in
+free calls without the big kernel lock: any site still needing it counts
+bkl_asserts and fails), plus a poll arm (watch_channel) against a wake and
+the last PTY read attempt keeping its input on a bad destination.
 Model coverage only: host threads stand in for CPUs; no AP starts, no IPI is
 sent and no guest or hardware SMP executes.
 """
