@@ -383,15 +383,15 @@ void exec_quiesces_free_siblings()
 }
 
 // The housekeeping turn (spec 4.10, step_lock.hpp): CPU 0 waits for the
-// kernel lock, the others only try it, and the try-only token comes second,
-// so its holder always holds the lock and one CPU at a time sweeps. Locked
-// dispatches on every CPU contend for the lock meanwhile. CPU 0 never misses
-// its turn: a secondary that held the token gave it back before the lock.
+// kernel lock, the others only try it, and the try-only token comes second.
+// A sweep may release the kernel lock in the middle of its turn (a fatal
+// signal's finish quiesces the group with it released, rule W0); the token
+// alone then keeps a second CPU that takes the lock meanwhile out of the
+// sweeps. Locked dispatches on every CPU contend for the lock meanwhile.
 void housekeeping_token_exclusion()
 {
     // A secondary skips while CPU 0 holds its turn, and leaves the lock and
-    // the token as it found them. Forced here: the contended run below need
-    // not overlap on a host that serializes its threads.
+    // the token as it found them (the try at the lock refuses).
     {
         const smp::ScopedHostedCpu hosted{0};
         ModelStepLock lock;
@@ -408,8 +408,46 @@ void housekeeping_token_exclusion()
         CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
     }
     CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
+    // The token refuses: a secondary's sweep released the kernel lock in the
+    // middle of its turn. CPU 0 (waiting) and another secondary (trying) both
+    // get the lock, and the token alone refuses their turns.
+    {
+        std::atomic<int> phase{0};
+        std::thread sweeper{[&] {
+            const smp::ScopedHostedCpu hosted{1};
+            ModelStepLock lock;
+            const user::native::HousekeepingTurn turn{lock, false};
+            CHECK(turn && smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
+            smp::bkl_unlock(); // The quiescer's W0 release, inside the turn.
+            phase.store(1, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+            smp::bkl_lock();
+            CHECK(smp::housekeeping.owned_by_current_cpu());
+        }};
+        while (phase.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+        {
+            const smp::ScopedHostedCpu hosted{0};
+            ModelStepLock lock;
+            const user::native::HousekeepingTurn refused{lock, true};
+            CHECK(!refused && lock.held() && smp::kernel_lock.owned_by_current_cpu());
+            CHECK(smp::housekeeping.held() && !smp::housekeeping.owned_by_current_cpu());
+        }
+        std::thread other{[] {
+            const smp::ScopedHostedCpu hosted{2};
+            ModelStepLock lock;
+            const user::native::HousekeepingTurn refused{lock, false};
+            CHECK(!refused && lock.held() && smp::kernel_lock.owned_by_current_cpu());
+            CHECK(smp::housekeeping.held() && !smp::housekeeping.owned_by_current_cpu());
+        }};
+        other.join();
+        phase.store(2, std::memory_order_release);
+        sweeper.join();
+    }
+    CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
     constexpr usize passes = 20000;
-    std::atomic<usize> inside{0};
+    std::atomic<usize> inside{0}, released_turns{0}, token_refusals{0};
+    // Set while a turn's holder has the kernel lock released.
+    std::atomic<bool> window{false};
     std::array<std::atomic<usize>, cpus> turns{}, skips{};
     std::vector<std::thread> threads;
     for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
@@ -418,6 +456,7 @@ void housekeeping_token_exclusion()
             usize spin = cpu * 31;
             for (usize pass = 0; pass < passes; ++pass)
             {
+                spin = (spin * 1103515245u + 12345u) % 256;
                 {
                     ModelStepLock lock;
                     const user::native::HousekeepingTurn turn{lock, cpu == 0};
@@ -426,20 +465,40 @@ void housekeeping_token_exclusion()
                         CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
                         CHECK(inside.fetch_add(1, std::memory_order_acq_rel) == 0);
                         for (usize i = 0; i < 32; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                        if (spin % 5 == 0)
+                        {
+                            // A sweep that quiesces: the lock goes, the turn stays.
+                            window.store(true, std::memory_order_seq_cst);
+                            smp::bkl_unlock();
+                            for (usize i = 0; i < 64 + spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                            std::this_thread::yield();
+                            smp::bkl_lock();
+                            window.store(false, std::memory_order_seq_cst);
+                            released_turns.fetch_add(1, std::memory_order_relaxed);
+                            CHECK(smp::housekeeping.owned_by_current_cpu());
+                        }
                         CHECK(inside.fetch_sub(1, std::memory_order_acq_rel) == 1);
                         turns[cpu].fetch_add(1, std::memory_order_relaxed);
                     }
                     else
                     {
-                        // A skipped turn holds no token, and the lock only
-                        // when the try took it before the token refused.
+                        // A skipped turn holds no token. Holding the lock, it
+                        // was refused by the token alone: another CPU's turn
+                        // is in its released window (it cannot take the lock
+                        // back while this CPU holds it).
                         CHECK(!smp::housekeeping.owned_by_current_cpu());
+                        if (lock.held())
+                        {
+                            CHECK(window.load(std::memory_order_seq_cst) && smp::housekeeping.held());
+                            token_refusals.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        else
+                            CHECK(cpu != 0); // CPU 0 waits for the lock.
                         skips[cpu].fetch_add(1, std::memory_order_relaxed);
                     }
                 }
                 CHECK(!smp::kernel_lock.owned_by_current_cpu());
                 // A locked dispatch between turns.
-                spin = (spin * 1103515245u + 12345u) % 256;
                 if (spin % 3 == 0)
                 {
                     ModelStepLock lock;
@@ -450,19 +509,20 @@ void housekeeping_token_exclusion()
         });
     for (auto &thread : threads) thread.join();
     CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
-    CHECK(turns[0].load() == passes && skips[0].load() == 0);
-    usize secondary_turns = 0, secondary_skips = 0;
-    for (smp::CpuId cpu = 1; cpu < cpus; ++cpu)
+    usize all_turns = 0, all_skips = 0;
+    for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
     {
-        secondary_turns += turns[cpu].load();
-        secondary_skips += skips[cpu].load();
+        CHECK(turns[cpu].load() + skips[cpu].load() == passes);
+        all_turns += turns[cpu].load();
+        all_skips += skips[cpu].load();
     }
-    // Every secondary pass either swept or skipped; how many collided
-    // depends on how the host interleaves the threads.
-    CHECK(secondary_turns > 0 && secondary_turns + secondary_skips == passes * (cpus - 1));
+    // CPU 0 is refused only by a turn that released the lock; how often the
+    // passes collide depends on how the host interleaves the threads.
+    CHECK(turns[0].load() > 0 && all_turns > turns[0].load() && released_turns.load() > 0);
     expect_clean_checks();
-    std::printf("housekeeping_turn passes=%zu cpu0=%zu secondary_turns=%zu secondary_skips=%zu\n", passes,
-                turns[0].load(), secondary_turns, secondary_skips);
+    std::printf("housekeeping_turn passes=%zu cpu0=%zu/%zu turns=%zu skips=%zu released=%zu token_refusals=%zu\n",
+                passes, turns[0].load(), skips[0].load(), all_turns, all_skips, released_turns.load(),
+                token_refusals.load());
 }
 
 // A sibling held in user mode by CPU 1 until the test lets it return.
