@@ -250,6 +250,20 @@ class PendingSignals
     }
     [[nodiscard]] constexpr usize realtime_size() const { return realtime_count_; }
     [[nodiscard]] constexpr Identity identity() const { return owner_; }
+    // Whether a signal may be queued, read without the queue's serialization
+    // (the native step's hint, which takes the kernel lock to deliver): one
+    // relaxed load per word on the 64-bit profiles that run several CPUs. A
+    // stale answer only delays a signal queued meanwhile to the owner's next
+    // kernel entry, or takes the lock for nothing.
+    [[nodiscard]] bool maybe_pending() const noexcept
+    {
+        return relaxed(normal_mask_.words[0]) != 0 || relaxed(realtime_count_) != 0;
+    }
+    template <typename T> [[nodiscard]] static T relaxed(const T &value) noexcept
+    {
+        if constexpr (sizeof(T) <= sizeof(void *)) return __atomic_load_n(&value, __ATOMIC_RELAXED);
+        else return value;
+    }
 
   private:
     // Queue identity belongs to an external ticket, not every stored signal.
