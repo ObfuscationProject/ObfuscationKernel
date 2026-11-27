@@ -1258,6 +1258,12 @@ void SchedulerState::install_thread(ProcessControlBlock &process, ThreadControlB
     auto &slot = task_slot(process);
     // A reused exited record's channel entries and deadline go first.
     release_wait_links(process, slot_thread);
+    // A thread created by a thread of its process (clone) starts with its
+    // creator's mask, set before it is queued: it may be picked at once.
+    u16 mask = cpu_affinity_any;
+    if (const auto cpu = smp::current_cpu(); cpu < cpu_count_)
+        if (const auto &creator = cpu_slots_[cpu]; creator.occupied() && creator.process == &process && creator.thread)
+            mask = thread_affinity(process, *creator.thread);
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
@@ -1269,8 +1275,7 @@ void SchedulerState::install_thread(ProcessControlBlock &process, ThreadControlB
         slot_thread.queued_cpu = no_cpu;
         set_on_cpu_locked(slot, slot_thread, no_cpu);
         set_queued_locked(slot, slot_thread, no_cpu);
-        // A new thread starts with every CPU; clone then copies its caller's mask.
-        store_thread_affinity(process, slot_thread, cpu_affinity_any);
+        store_thread_affinity(process, slot_thread, mask);
         if (process.state_ == ProcessState::created) process.set_state(ProcessState::runnable);
         placed = enqueue_locked(slot, slot_thread);
     }
