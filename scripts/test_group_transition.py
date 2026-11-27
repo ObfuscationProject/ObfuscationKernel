@@ -4,7 +4,10 @@
 quiesce_group with siblings in user mode while the claimer holds the big
 kernel lock, the exec-failure thaw, exit beats exec, a second exec, a kill of
 an all-parked process, SIGCONT with a pending probe, fork against a group kill
-and stop/continue against wakes, on the real task, task table, run queue and
+and stop/continue against wakes, the WP6 step (the frozen check at the
+dispatch acquire of siblings stepping without the kernel lock, and the
+housekeeping turn's exclusion: src/user/runtime/step_lock.hpp), on the real
+task, task table, run queue and
 kernel spin locks (OK_HOSTED_LOCK_MODEL) with the lock-order checks on
 (OK_LOCK_DEBUG). Model coverage only: host threads
 stand in for CPUs; no AP starts, no IPI is sent and no guest or hardware SMP

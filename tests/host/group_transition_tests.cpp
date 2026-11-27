@@ -3,12 +3,16 @@
 // quiesce_group with siblings in user mode while the claimer holds the big
 // kernel lock, the exec-failure thaw, exit beats exec, a second exec, a kill
 // of an all-parked process, SIGCONT with a pending probe, fork against a
-// group kill and stop/continue against wakes. Host threads stand in for
+// group kill and stop/continue against wakes; and the WP6 step: the frozen
+// check at the dispatch acquire of siblings whose step runs without the
+// kernel lock, and the housekeeping turn's exclusion. Host threads stand in for
 // CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "race_coverage.hpp"
+#include "../../src/user/runtime/step_lock.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -254,6 +258,190 @@ void exec_quiesces_user_siblings()
     // The kernel lock was released for siblings in user mode, and some of
     // them came back to find their group frozen.
     CHECK(waited.load() > 0 && released.load() > 0 && frozen_skips.load() > 0 && dispatches.load() > 0);
+}
+
+// The step's own kernel-lock hold (src/user/runtime/step_lock.hpp) with the
+// model's plain acquire.
+struct ModelAcquire
+{
+    static void take() { smp::bkl_lock(); }
+};
+using ModelStepLock = user::native::BasicStepLock<ModelAcquire>;
+
+// The frozen check at the dispatch acquire (smp-scaling WP6, spec 4.8). The
+// siblings run the WP6 step: pick, user mode, the post-capture frozen check
+// (a lock-free load) and their free syscalls without the kernel lock; only a
+// locked syscall takes it, through the step's own lock hold, whose
+// acquisition asks the frozen check: a frozen group's call is kept and the
+// thread leaves through put_prev. CPU 0 claims exec holding the lock, as an
+// exec syscall does, and quiesces with it released. A locked dispatch never
+// runs while its group is frozen, and no sibling is on a CPU while the claim
+// holds; some locked calls are refused at the acquire.
+void exec_quiesces_free_siblings()
+{
+    Fixture f;
+    const auto pid = f.process();
+    const ThreadId tids[] = {pid, f.add_thread(pid), f.add_thread(pid), f.add_thread(pid)};
+    frozen_scheduler = &f.scheduler;
+    smp::bkl_frozen_check = model_frozen;
+    constexpr usize rounds = 3000;
+    std::atomic<bool> stop{false}, claimed{false};
+    std::atomic<usize> user_skips{0}, acquire_skips{0}, locked{0}, free_calls{0}, released{0};
+    std::vector<std::thread> siblings;
+    for (smp::CpuId cpu = 1; cpu < cpus; ++cpu)
+        siblings.emplace_back([&, cpu] {
+            const smp::ScopedHostedCpu hosted{cpu};
+            usize spin = cpu * 97, turn = 0;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                // Selection takes no kernel lock (spec 4.2).
+                const auto picked = f.scheduler.pick(cpu);
+                if (!picked)
+                {
+                    std::this_thread::yield();
+                    continue;
+                }
+                CHECK(!claimed.load(std::memory_order_acquire));
+                spin = (spin * 1103515245u + 12345u) % 4096;
+                for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                // The post-capture frozen check, without the lock.
+                if (smp::bkl_thread_frozen(pid))
+                {
+                    user_skips.fetch_add(1, std::memory_order_relaxed);
+                    f.scheduler.put_prev(cpu);
+                    continue;
+                }
+                if (++turn % 2 == 0)
+                {
+                    // A free syscall: the claimer waits for its put_prev.
+                    free_calls.fetch_add(1, std::memory_order_relaxed);
+                    CHECK(!claimed.load(std::memory_order_acquire));
+                    f.scheduler.put_prev(cpu);
+                    continue;
+                }
+                {
+                    ModelStepLock lock;
+                    if (lock.take_for(pid))
+                        acquire_skips.fetch_add(1, std::memory_order_relaxed);
+                    else
+                    {
+                        // Holding the lock no claim can start: the group stays unfrozen.
+                        CHECK(!f.scheduler.frozen(pid) && !claimed.load(std::memory_order_acquire));
+                        locked.fetch_add(1, std::memory_order_relaxed);
+                        for (usize i = 0; i < 64; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                        CHECK(!f.scheduler.frozen(pid));
+                    }
+                }
+                f.scheduler.put_prev(cpu);
+            }
+        });
+    {
+        const smp::ScopedHostedCpu hosted{0};
+        ModelHost host{&released};
+        usize round = 0;
+        while (round < rounds)
+        {
+            const auto picked = f.scheduler.pick(0);
+            if (!picked)
+            {
+                std::this_thread::yield();
+                continue;
+            }
+            ++round;
+            const auto claimer = picked->ref.tid;
+            {
+                // The exec syscall's dispatch: the lock, its frozen check (no
+                // other claimer exists), then the claim with the lock held.
+                ModelStepLock lock;
+                CHECK(!lock.take_for(pid));
+                CHECK(quiesce_group(f.scheduler, pid, claimer, GroupTransition::exec, host) == QuiesceResult::quiesced);
+                CHECK(smp::kernel_lock.owned_by_current_cpu() && f.scheduler.frozen(pid));
+                claimed.store(true, std::memory_order_release);
+                for (const auto tid : tids)
+                    if (tid != claimer)
+                        CHECK(f.thread(pid, tid).on_cpu == no_cpu && f.thread(pid, tid).queued_cpu == no_cpu);
+                claimed.store(false, std::memory_order_release);
+                f.scheduler.unfreeze(pid, claimer);
+            }
+            f.scheduler.put_prev(0);
+            for (usize i = 0; i < (round % 5) * 500; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+            std::this_thread::yield();
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto &sibling : siblings) sibling.join();
+    for (const auto tid : tids)
+        CHECK(f.thread(pid, tid).on_cpu == no_cpu && f.entries(pid, tid) == 1 &&
+              f.thread(pid, tid).state == ProcessState::runnable);
+    CHECK(f.scheduler.audit_queues() == 0);
+    smp::bkl_frozen_check = nullptr;
+    frozen_scheduler = nullptr;
+    expect_clean_checks();
+    CHECK(released.load() > 0 && acquire_skips.load() > 0 && locked.load() > 0 && free_calls.load() > 0);
+    std::printf("dispatch_acquire rounds=%zu released=%zu acquire_skips=%zu user_skips=%zu locked=%zu free=%zu\n",
+                rounds, released.load(), acquire_skips.load(), user_skips.load(), locked.load(), free_calls.load());
+}
+
+// The housekeeping turn (spec 4.10, step_lock.hpp): CPU 0 waits for the
+// kernel lock, the others only try it, and the try-only token comes second,
+// so its holder always holds the lock and one CPU at a time sweeps. Locked
+// dispatches on every CPU contend for the lock meanwhile. CPU 0 never misses
+// its turn: a secondary that held the token gave it back before the lock.
+void housekeeping_token_exclusion()
+{
+    constexpr usize passes = 20000;
+    std::atomic<usize> inside{0};
+    std::array<std::atomic<usize>, cpus> turns{}, skips{};
+    std::vector<std::thread> threads;
+    for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
+        threads.emplace_back([&, cpu] {
+            const smp::ScopedHostedCpu hosted{cpu};
+            usize spin = cpu * 31;
+            for (usize pass = 0; pass < passes; ++pass)
+            {
+                {
+                    ModelStepLock lock;
+                    const user::native::HousekeepingTurn turn{lock, cpu == 0};
+                    if (turn)
+                    {
+                        CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
+                        CHECK(inside.fetch_add(1, std::memory_order_acq_rel) == 0);
+                        for (usize i = 0; i < 32; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                        CHECK(inside.fetch_sub(1, std::memory_order_acq_rel) == 1);
+                        turns[cpu].fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        // A skipped turn holds no token, and the lock only
+                        // when the try took it before the token refused.
+                        CHECK(!smp::housekeeping.owned_by_current_cpu());
+                        skips[cpu].fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                CHECK(!smp::kernel_lock.owned_by_current_cpu());
+                // A locked dispatch between turns.
+                spin = (spin * 1103515245u + 12345u) % 256;
+                if (spin % 3 == 0)
+                {
+                    ModelStepLock lock;
+                    lock.take();
+                    for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                }
+            }
+        });
+    for (auto &thread : threads) thread.join();
+    CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
+    CHECK(turns[0].load() == passes && skips[0].load() == 0);
+    usize secondary_turns = 0, secondary_skips = 0;
+    for (smp::CpuId cpu = 1; cpu < cpus; ++cpu)
+    {
+        secondary_turns += turns[cpu].load();
+        secondary_skips += skips[cpu].load();
+    }
+    CHECK(secondary_turns > 0 && secondary_skips > 0);
+    expect_clean_checks();
+    std::printf("housekeeping_turn passes=%zu cpu0=%zu secondary_turns=%zu secondary_skips=%zu\n", passes,
+                turns[0].load(), secondary_turns, secondary_skips);
 }
 
 // A sibling held in user mode by CPU 1 until the test lets it return.
@@ -613,6 +801,8 @@ void stop_continue_versus_wake()
 int main()
 {
     exec_quiesces_user_siblings();
+    exec_quiesces_free_siblings();
+    housekeeping_token_exclusion();
     exit_beats_exec();
     kill_all_parked();
     sigcont_with_probe();
