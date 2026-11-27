@@ -369,7 +369,10 @@ filling another CPU's slot. Release builds compile the annotations out.
 
 ### Kernel sections
 
-A kernel section runs one admitted Linux syscall body with the kernel lock
+Section admission is off since smp-scaling WP6 (the step no longer calls
+`admit_section`; the converted calls are free syscalls, see "Evidence
+lines"), and the code below is deleted in WP7c. As it worked before:
+a kernel section runs one admitted Linux syscall body with the kernel lock
 released (x86_64, aarch64, rv64; build option `smp_sections`, default on,
 defines `OK_SMP_SECTIONS`; it is off with the debug private futex peer
 fixture). Each CPU has one `SectionRecord`:
@@ -440,26 +443,40 @@ which closes admission first.
 
 ### Evidence lines
 
-Once the runtime armed its checks, the interrupt report ends with three lines
-on every profile that compiles sections in, with one CPU too, after draining
-every section:
+Since smp-scaling WP6 the step runs without the kernel lock and section
+admission is off (the section code above stays until WP7c): the unlocked
+rows of `src/user/runtime/dispatch_policy.hpp` run as ordinary free syscalls
+(mode `KERNEL_FREE`), and every other call takes the lock at dispatch. Once
+the runtime armed its checks, the interrupt report prints on every profile,
+with one CPU too:
 
 ```
-OK_SMP_KERNEL scope=hardware debug=<0|1> online=<started CPUs> sections= completed= declined= handoffs= concurrent= witnessed= max_parallel= spun= drains= drain_waits= bkl_acquired= bkl_contended= lock_violations= exclusive_asserts= drain_asserts= depth_asserts= section_asserts= cow_refused= purity_faults= shadow=<checked>/<mismatched> cpuK=<sections>:<concurrent>:<witnessed>:<bkl acquired>:<bkl contended> ...
-OK_SMP_KERNEL_FAMILIES scope=hardware getpid= gettid= clock_gettime= clock_getres= read= write= pread64= pwrite64= lseek= fsync= fdatasync=
-OK_SMP_KERNEL_DECLINES scope=hardware runtime= personality= number= pending= console= descriptor= kind= append= size= fault= shadow= shutdown=
+OK_SMP_KERNEL scope=hardware debug=<0|1> online=<started CPUs> free_syscalls= bkl_syscalls= free_steps= free_concurrent= free_witnessed= max_free_parallel= bail_outs= bkl_acquired= bkl_contended= lock_violations= max_lock_depth= cpuK=<free>:<concurrent>:<witnessed>:<bkl acquired>:<bkl contended>:<bkl syscalls> ...
+OK_SMP_KERNEL_FREE_SYSCALLS scope=hardware getpid= gettid= clock_gettime= clock_getres= read= write= pread64= pwrite64= lseek= fsync= fdatasync=
+OK_SMP_KERNEL_FREE_FAMILIES scope=hardware identity= clock= file_io= fd= vfs= pipe= unix= tty= net= poll= futex= sleep= signal= timer= mm= cow_fault= process= wait= affinity= hotplug= other=
+OK_SMP_KERNEL_BKL_FAMILIES scope=hardware <the same names>
+OK_SMP_KERNEL_BAIL_FAMILIES scope=hardware <the same names>
+OK_SMP_KERNEL_CHECKS scope=hardware debug=<0|1> lock_violations= bkl_asserts= ... max_lock_depth=
 ```
 
-A CPU is productive when it is in a section, or holds the kernel lock in a
-stretch marked as work, and is not SPINNING; a section's own device polling
-counts as section work. Overlap is counted only for sections that never
-waited (otherwise `spun`): `concurrent` when another CPU was productive at
-the section's end, `max_parallel` as 1 plus the productive others at that
-sample, and `witnessed` when another CPU's `done` moved during the section.
-`lock_violations` counts violations since arming; the assertion counters and
-the shadow mismatches must be 0 in a debug gate. A non-zero count adds
-`OK_SMP_KERNEL_VIOLATION` and `OK_SMP_KERNEL_ASSERT` lines naming the first
-violation and site per CPU.
+A CPU is productive when it runs a free syscall, or holds the kernel lock in
+a stretch marked as work, and is not SPINNING. A free syscall counts
+`free_concurrent` when another CPU was productive at its start or end (and
+neither spun), `free_witnessed` when another CPU finished a lock stretch or a
+free syscall meanwhile, and `max_free_parallel` is 1 plus the productive
+others at the highest sample. `free_steps` counts steps that served a thread
+and never took the lock. The family lines count every dispatched syscall,
+and every copy-on-write fault, as free, held or a bail-out (a call of an
+unlocked row that a runtime check sent to the lock: a descriptor that is not
+an ext4 file, a caller with sibling threads for an address-space change,
+another thread's affinity); `bail_outs` is their total. The
+`smp_sections=n` build (later `smp_unlocked=n`) prints the same lines with
+nothing free. `OK_SMP_KERNEL_CHECKS` lists the assertion counters of
+`docs/qualification/SMP_SCALING_WP0A.md`; the OS gate
+(`scripts/test_smp_stress.py`) requires every one of them, and
+`lock_violations`, to be 0. A non-zero count adds `OK_SMP_KERNEL_VIOLATION`
+and `OK_SMP_KERNEL_ASSERT` lines naming the first violation and site per
+CPU.
 
 `scripts/test_kernel_section_protocol.py`, `scripts/test_ext4_gate_concurrency.py`
 and `scripts/test_linux_file_io_equivalence.py` are hosted model tests of the
@@ -468,11 +485,13 @@ protocol, the gate and the bodies with admission; none runs a guest.
 ## Native threads on several CPUs
 
 `src/user/runtime/smp.cpp` installs the shared capture's entry: it records
-the CPU's entry, opens the user window, releases the kernel lock, runs the
-thread on a copy of its frame and takes the lock again, serving its
-interrupts while it waits; the capture then looks the process and thread up
-again by id. Secondaries contend for the lock only once the runtime admitted
-them, and each runs `ok_smp_secondary_step` from `ok_smp_secondary_main`.
+the CPU's entry, opens the user window and runs the thread on a copy of its
+frame. The step reaches it without the kernel lock (WP6); only a caller that
+holds the lock (the `smp_sections=n` arm, the hosted step models) has it
+released for user mode and taken again, serving its interrupts while it
+waits. Secondaries step only once the runtime admitted them, each through
+`ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
+releases the lock around its userland step (`step_from_kernel_loop`).
 
 A CPU that retires a thread running elsewhere first takes that CPU's entry
 over: `prepare_eviction` plans the CPUs and validates their active leases, and
@@ -488,11 +507,12 @@ entries prints `OK_NATIVE_EXEC_EVICT pid= tid= evicted=N`.
 `scripts/test_native_exec_eviction.py` runs exec with a sibling on a modelled
 second CPU through the actual runtime on all ten profiles (scope=model).
 
-With one CPU online `step()` keeps the `(pid, tid)` round robin. With
-secondaries online it places every runnable thread that is off-CPU on the run
-queue of its CPU (`enqueue_thread`), takes the next entry from this CPU's queue
-or steals one (`dequeue_thread`), dispatches it with `mark_on_cpu` and sends an
-idle CPU it handed work a reschedule IPI. A process stopped by job control is
+`step()` takes the next thread from its CPU's run queue or steals one
+(`SchedulerState::pick`), on every profile and with one CPU too (the `(pid,
+tid)` scan and its `legacy_select` option are deleted since WP6); threads are
+queued by the transitions that make them runnable, and `put_prev` queues the
+one leaving the CPU. A push to an idle CPU's queue wakes it with a
+reschedule IPI. A process stopped by job control is
 never queued, stolen or marked, and an entry queued before the stop is
 discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
 The entry stack pool keeps one active
