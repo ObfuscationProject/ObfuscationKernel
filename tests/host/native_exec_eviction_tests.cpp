@@ -409,6 +409,52 @@ void exit_group_quiesces_sibling(Kernel &kernel)
     EXPECT(kernel.scheduler().reap_orphans());
 }
 
+// exit_group under the kernel lock and the signal gate (WP7b: the step takes
+// the gate for a locked process call) while the sibling on CPU 1 makes a
+// signal call without the kernel lock, which needs the gate: the quiesce
+// releases the gate with the kernel lock while it waits (rule W0), so the
+// sibling's call finishes, its step's put_prev takes it off CPU 1 and the
+// exit completes. Holding the gate across the wait would leave CPU 1
+// spinning for it and the quiesce waiting for CPU 1.
+void exit_group_releases_signal_gate(Kernel &kernel)
+{
+    const auto g = create(kernel);
+    run_elsewhere(kernel, g.pid, g.sibling);
+    std::atomic<bool> gated{false};
+    std::thread cpu([&] {
+        const smp::ScopedHostedCpu hosted{other_cpu};
+        while (!kernel.scheduler().frozen(g.pid)) std::this_thread::yield();
+        {
+            // The free signal call, as the step dispatches it: no kernel lock.
+            const native::SignalHold signals;
+            EXPECT(native::signal_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
+            gated.store(true, std::memory_order_release);
+        }
+        auto &running = thread(kernel, g.pid, g.sibling);
+        CHECK(native::entry_stacks.deactivate_entry(running.entry_stack, {g.pid, g.sibling}, other_cpu));
+        kernel.scheduler().put_prev(other_cpu);
+    });
+    EXPECT(kernel.scheduler().activate_thread(g.pid, g.pid)); EXPECT(kernel.posix().activate(g.pid));
+    bool complete = true;
+    smp::bkl_lock();
+    i64 result{};
+    {
+        const native::SignalHold signals;
+        result = native::dispatch(kernel, g.pid, {OK_SYS_EXIT_GROUP, {6, 0, 0, 0, 0, 0}}, complete);
+        // Taken again, in rank order, after the wait.
+        EXPECT(native::signal_gate.owned_by_current_cpu());
+    }
+    EXPECT(smp::kernel_lock.owned_by_current_cpu());
+    smp::bkl_unlock();
+    cpu.join();
+    EXPECT(result == 0 && !complete && gated.load());
+    EXPECT(native::runtime_status().ok() && native::started);
+    auto &p = process(kernel, g.pid);
+    EXPECT(p.state() == sched::ProcessState::zombie && p.exit_code() == 6);
+    EXPECT(native::entry_stacks.accounting().active_slots == 0 && kernel.scheduler().current_tid(other_cpu) == 0);
+    EXPECT(kernel.scheduler().reap_orphans());
+}
+
 // The checks that predict a retirement or install step fail only on an
 // invariant breach. They stop the runtime as that step's failure did after the
 // scheduler commit: exec returns without writing the caller's frame. Nothing
@@ -870,6 +916,7 @@ int main()
     exit_group_after_kill_reports_kill(kernel);
     kernel_claimers_are_distinct(kernel);
     kill_never_waits(kernel);
+    exit_group_releases_signal_gate(kernel);
     // The sibling's own step from here on (the runtime's user entry).
     native::shared_capture.set_entry(native::enter_unlocked);
     for (const auto kind : {hw::TrapKind::syscall, hw::TrapKind::timer, hw::TrapKind::page_fault})
