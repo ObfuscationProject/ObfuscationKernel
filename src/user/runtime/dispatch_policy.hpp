@@ -14,6 +14,12 @@
 // list; nanosleep and clock_nanosleep; mmap, mprotect, munmap and brk (a
 // caller with sibling threads goes to the lock: see SMP_SCALING_WP6.md);
 // sched_yield, getcpu and sched_{get,set}affinity of the caller's own thread.
+//
+// Unlocked since WP7a: every row of the I/O families (fd, vfs, pipe, unix,
+// tty, net, poll) and getrandom. The runtime's route still sends a call to
+// the lock (a bail-out) where its handler is not lock-safe yet: a caller
+// with sibling threads, a call in progress, a signal mask for a wait (see
+// SMP_SCALING_WP7a.md).
 #include "ok/abi/linux_profile_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
@@ -54,9 +60,18 @@ template <typename Table> [[nodiscard]] consteval Table all_bkl()
 // none of their calls was dispatched under the lock but a bail-out. A row
 // that stays locked belongs to another family (clock_settime, which also
 // re-arms realtime timers, counts as `other`, spec 1).
-inline constexpr std::array converted_families{Family::identity, Family::clock,    Family::file_io,
-                                               Family::futex,    Family::sleep,    Family::mm,
-                                               Family::cow_fault, Family::affinity};
+inline constexpr std::array converted_families{Family::identity, Family::clock,     Family::file_io,
+                                               Family::futex,    Family::sleep,     Family::mm,
+                                               Family::cow_fault, Family::affinity, Family::fd,
+                                               Family::vfs,      Family::pipe,      Family::unix_socket,
+                                               Family::tty,      Family::net,       Family::poll};
+// The I/O families WP7a converts (the OS gate requires them free on two or
+// more CPUs of an SMP stress boot where the probe exercises them).
+[[nodiscard]] constexpr bool wp7a_family(Family family) noexcept
+{
+    return family == Family::fd || family == Family::vfs || family == Family::pipe ||
+           family == Family::unix_socket || family == Family::tty || family == Family::net || family == Family::poll;
+}
 [[nodiscard]] constexpr bool converted(Family family) noexcept
 {
     for (const auto each : converted_families)
@@ -148,9 +163,10 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case O::clock_nanosleep_time64:
     case O::mmap: case O::mmap2: case O::munmap: case O::mprotect: case O::brk:
     case O::sched_getaffinity: case O::sched_setaffinity: case O::getcpu:
+    case O::getrandom:
         return true;
     default:
-        return false;
+        return wp7a_family(linux_family(operation));
     }
 }
 
@@ -187,8 +203,25 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
         return Family::affinity;
     case N::pipe: case N::pipe2:
         return Family::pipe;
-    case N::poll:
+    case N::poll: case N::select:
         return Family::poll;
+    case N::close: case N::close_range: case N::dup: case N::dup2: case N::dup3: case N::fcntl: case N::fstat:
+    case N::fstat_v2: case N::ioctl: case N::getdents: case N::getdents64: case N::readv: case N::writev:
+    case N::ftruncate: case N::fchdir: case N::umask: case N::fchmod: case N::fchown: case N::memfd_create:
+        return Family::fd;
+    case N::open: case N::openat: case N::creat: case N::stat: case N::lstat: case N::newfstatat:
+    case N::newfstatat_v2: case N::rename: case N::renameat: case N::link: case N::linkat: case N::symlink:
+    case N::symlinkat: case N::readlink: case N::readlinkat: case N::mkdir: case N::mkdirat: case N::unlink:
+    case N::unlinkat: case N::rmdir: case N::chdir: case N::getcwd: case N::access: case N::faccessat:
+    case N::faccessat2: case N::truncate: case N::chmod: case N::chown: case N::fchmodat: case N::fchownat:
+        return Family::vfs;
+    case N::socketpair: case N::sendmsg: case N::recvmsg:
+        return Family::unix_socket;
+    case N::socket: case N::connect: case N::accept: case N::accept4: case N::sendto: case N::recvfrom:
+    case N::shutdown: case N::bind: case N::listen: case N::getsockname: case N::getpeername: case N::getsockopt:
+        return Family::net;
+    case N::pty_pair:
+        return Family::tty;
     case N::wait4:
         return Family::wait;
     case N::exit: case N::exit_group: case N::fork: case N::execve: case N::getppid: case N::setpgid:
@@ -214,9 +247,10 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case N::nanosleep: case N::clock_nanosleep:
     case N::mmap: case N::munmap: case N::mprotect: case N::brk:
     case N::sched_yield: case N::sched_getaffinity: case N::sched_setaffinity: case N::getcpu:
+    case N::getrandom:
         return true;
     default:
-        return false;
+        return wp7a_family(native_family(number));
     }
 }
 

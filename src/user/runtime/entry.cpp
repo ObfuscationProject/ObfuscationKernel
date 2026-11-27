@@ -59,40 +59,12 @@ Status drain_console_ingress()
 } // namespace
 namespace
 {
-// The builtin syscall table's handlers of the native positioned and seek
-// calls (src/core/kernel_syscalls.cpp), for a free call: the table's dispatch
-// is a kernel-lock path (handlers register at runtime).
-syscall::Response free_table_call(posix::PosixService &posix, const syscall::Request &request)
-{
-    using N = syscall::Number;
-    const auto respond = [](Result<usize> result) {
-        return syscall::Response{.value = result ? static_cast<i64>(result.value()) : -1,
-                                 .status = result ? Status::success() : result.status()};
-    };
-    const auto fd = static_cast<posix::Fd>(request.args[0]);
-    switch (request.number)
-    {
-    case N::lseek:
-    {
-        const auto whence = request.args[2] == 1 ? posix::SeekWhence::current
-                          : request.args[2] == 2 ? posix::SeekWhence::end : posix::SeekWhence::set;
-        return respond(posix.seek(fd, static_cast<i64>(request.args[1]), whence));
-    }
-    case N::pread64:
-        return respond(posix.pread(fd, {reinterpret_cast<std::byte *>(request.args[1]), static_cast<usize>(request.args[2])},
-                                   static_cast<usize>(request.args[3])));
-    case N::pwrite64:
-        return respond(posix.pwrite(fd, {reinterpret_cast<const std::byte *>(request.args[1]),
-                                         static_cast<usize>(request.args[2])}, static_cast<usize>(request.args[3])));
-    default:
-        return syscall::Response{.value = -1, .status = Status::unsupported("no free table handler")};
-    }
-}
 // Only this boundary accepts untrusted user pointers. The existing syscall
 // table receives kernel-owned buffers; calls without a complete marshaller are
 // deliberately unavailable to native programs. `free`: a newly trapped call
-// of an unlocked row (WP6), dispatched without the kernel lock: it owns no
-// continuation, so the wait tables (kernel-lock state) are not consulted.
+// of an unlocked row (WP6, WP7a), dispatched without the kernel lock: it owns
+// no continuation (its route checked), so the wait tables' resumes are not
+// consulted, and the builtin table serves it through its direct handlers.
 i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &complete, bool free = false)
 {
     auto *process = kernel.scheduler().find(pid);
@@ -887,7 +859,20 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         }
         return static_cast<i64>(read.value());
     }
-    auto result = free ? free_table_call(kernel.posix(), request) : kernel.syscalls().dispatch(request);
+    // A free call takes only a builtin direct handler; any other number runs
+    // again under the kernel lock (nothing above changed state for it).
+    syscall::Response result{};
+    if (free)
+    {
+        const auto handled = kernel.syscalls().dispatch_free(request);
+        if (!handled)
+        {
+            if (smp::request_locked_retry()) return 0;
+            result = kernel.syscalls().dispatch(request);
+        }
+        else result = *handled;
+    }
+    else result = kernel.syscalls().dispatch(request);
     if (!result.status.ok())
     {
         if (result.status.code() == StatusCode::would_block &&
@@ -913,7 +898,8 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
             const usize wanted = a[2] - total < sched::pipe_capacity ? a[2] - total : sched::pipe_capacity;
             request.args[1] = reinterpret_cast<uptr>(buffer.data());
             request.args[2] = wanted;
-            const auto more = kernel.syscalls().dispatch(request);
+            const auto more = free ? kernel.syscalls().dispatch_free(request).value_or(syscall::Response{.value = -1})
+                                   : kernel.syscalls().dispatch(request);
             if (!more.status.ok() || more.value <= 0) break;
             const auto chunk = static_cast<usize>(more.value);
             if (chunk > wanted || !uaccess::copy_to_user(space, a[1] + total, buffer.data(), chunk)) break;
@@ -1159,7 +1145,8 @@ bool housekeeping(Kernel &kernel, StepLock &lock, smp::CpuId cpu, u64 now)
 #endif
     // The token's holder publishes the clock, a monotonic maximum.
     kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
-    if (auto status = prune_departed_linux_udp_receives(kernel); !status)
+    if (auto status = [&] { const net::ServiceScope net; return prune_departed_linux_udp_receives(kernel); }();
+        !status)
     { fail_runtime(status); return false; }
 #ifdef OK_PRIVATE_POLL_MASK
     if (!private_child_reap(kernel)) return false;
@@ -1167,10 +1154,14 @@ bool housekeeping(Kernel &kernel, StepLock &lock, smp::CpuId cpu, u64 now)
     static_cast<void>(kernel.scheduler().reap_orphans());
 #endif
     if (!runtime_failure) { started = false; return false; }
-    if (auto status = scan_native_udp_receives(kernel); !status)
-    { fail_runtime(status); return false; }
-    if (auto status = scan_linux_udp_receives(kernel); !status)
-    { fail_runtime(status); return false; }
+    {
+        // The socket waits are network service state (net/service_gate.hpp).
+        const net::ServiceScope net;
+        if (auto status = scan_native_udp_receives(kernel); !status)
+        { fail_runtime(status); return false; }
+        if (auto status = scan_linux_udp_receives(kernel); !status)
+        { fail_runtime(status); return false; }
+    }
     prune_pipe_reads(kernel);
     prune_pipe_writes(kernel);
     prune_pty_waits(kernel);
@@ -1262,6 +1253,8 @@ struct SyscallRoute
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
+    // The descriptor names the console (route_io keeps it under the lock).
+    bool console{};
 };
 
 // What a descriptor names, for a call of the file_io rows: free on a regular
@@ -1292,7 +1285,11 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     if (description->pipe != sched::invalid_description || description->unix_write_pipe != sched::invalid_description)
     { route.family = F::pipe; return; }
     if (description->pty_endpoint || description->console || description->input_console)
-    { route.family = F::tty; return; }
+    {
+        route.family = F::tty;
+        route.console = description->console || description->input_console;
+        return;
+    }
     if (description->native_udp_handle || description->native_tcp_handle) { route.family = F::net; return; }
     if (description->native_shared_file || !description->node) { route.family = F::fd; return; }
     if (!description->node->concurrent_io()) { route.bail_out = true; return; }
@@ -1323,6 +1320,105 @@ void route_space(const sched::ProcessControlBlock &process, SyscallRoute &route)
     route.bail_out = !route.free;
 }
 
+// The I/O families WP7a takes off the kernel lock (spec 7).
+[[nodiscard]] constexpr bool io_family(smp::KernelFamily family) noexcept
+{
+    using F = smp::KernelFamily;
+    return family == F::fd || family == F::vfs || family == F::pipe || family == F::unix_socket ||
+           family == F::tty || family == F::net || family == F::poll;
+}
+
+// Whether the thread owns the state of a call in progress (a wait object, a
+// console wait epoch): such a call resumes under the kernel lock, and a new
+// trap beside it (never expected) takes the lock too.
+bool owns_call_state(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
+{
+    const auto pid = process.pid();
+    const auto tid = thread.tid;
+    return thread.console_wait_epoch || pipe_read_object(pid, tid).pool || pipe_write_object(pid, tid).pool ||
+           pty_wait_object(pid, tid).pool || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool ||
+           native_udp_receive_object(pid, tid).pool || linux_udp_receive_object(pid, tid).pool ||
+           syscall_origins.has_tcp_immediate(thread) ||
+           vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
+}
+
+// Whether the thread owns a socket call's state (a UDP receive owner, a TCP
+// immediate call): its resume is network service work.
+bool owns_net_state(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
+{
+    return native_udp_receive_object(process.pid(), thread.tid).pool ||
+           linux_udp_receive_object(process.pid(), thread.tid).pool || syscall_origins.has_tcp_immediate(thread);
+}
+
+// The family of a socket call, which the generated Linux operation table
+// does not number: AF_UNIX pathname, pair and message calls are unix, UDP
+// and TCP calls are net.
+template <lu::Profile Profile>
+std::optional<smp::KernelFamily> linux_socket_family(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                                     const sched::ThreadControlBlock &thread, u64 number)
+{
+    using F = smp::KernelFamily;
+    using Sockets = lu::SocketPairCodec<Profile>;
+    using Messages = lu::UnixMessageCodec<Profile>;
+    if (linux_unix_path_call<Profile>(thread.native_frame, kernel.scheduler(), process) != lu::UnixPathCall::none)
+        return F::unix_socket;
+    if (linux_udp_frame(thread.native_frame) || tcp_immediate_frame(kernel, process, thread)) return F::net;
+    if (number == Sockets::numbers.direct || number == Messages::numbers.sendmsg ||
+        number == Messages::numbers.recvmsg)
+        return F::unix_socket;
+    if (Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall) return F::net;
+    return std::nullopt;
+}
+
+std::optional<smp::KernelFamily> native_socket_family(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                                      const sched::ThreadControlBlock &thread)
+{
+    using F = smp::KernelFamily;
+    using N = syscall::Number;
+    const auto call = hw::syscall(thread.native_frame);
+    if (native_unix_path_call(call, kernel.scheduler(), process) != lu::UnixPathCall::none) return F::unix_socket;
+    if (tcp_immediate_frame(kernel, process, thread)) return F::net;
+    switch (static_cast<N>(call.number))
+    {
+    case N::socket: case N::bind: case N::sendto: case N::recvfrom: return F::net;
+    case N::socketpair: case N::sendmsg: case N::recvmsg: return F::unix_socket;
+    default: return std::nullopt;
+    }
+}
+
+// Whether a ppoll or pselect6 call names a signal mask for its wait
+// (pselect6: the pointer to its {mask, size} pair). An argument the frame
+// does not carry counts as a mask.
+template <lu::Profile Profile> bool linux_wait_mask(const hw::UserFrame &frame, lu::Operation operation)
+{
+    const bool select = operation == lu::Operation::pselect6 || operation == lu::Operation::pselect6_time64;
+    const auto call = lu::NativeBridge<Profile>::decode_call(frame, select ? 6 : 4);
+    return !call || call.value().arguments[select ? 5 : 3] != 0;
+}
+
+// A newly trapped call of an I/O family (WP7a): free when its caller has no
+// sibling thread (the runtime's descriptor paths read the caller's slots
+// without a pin; only its own thread changes them) and no call state in
+// progress; every other call is a bail-out. Network calls bail out until
+// their services run under the network gate.
+//
+// The console stays under the lock (a bail-out): its lease checks read the
+// lease leader's process record. `fd`: a descriptor argument to check for it
+// (fd-family calls name their descriptor first).
+bool console_descriptor(Kernel &kernel, const sched::ProcessControlBlock &process, i64 fd)
+{
+    if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds)) return false;
+    const auto *slot = process.fd_table().entry(static_cast<i32>(fd));
+    const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    return open && (open->console || open->input_console);
+}
+void route_io(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread,
+              SyscallRoute &route)
+{
+    route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
+    route.bail_out = !route.free;
+}
+
 template <lu::Profile Profile>
 SyscallRoute route_linux(Kernel &kernel, sched::ProcessControlBlock &process,
                          const sched::ThreadControlBlock &thread)
@@ -1337,6 +1433,13 @@ SyscallRoute route_linux(Kernel &kernel, sched::ProcessControlBlock &process,
     if (!operation || dispatch_policy::bkl_required<Profile>(*operation))
     {
         route.family = dispatch_policy::linux_number_family<Profile>(number);
+        // Socket calls have no generated row: their family's rule decides.
+        if (const auto socket = linux_socket_family<Profile>(kernel, process, thread, number);
+            socket && !dispatch_policy::bkl_dispatch_forced)
+        {
+            route.family = *socket;
+            route_io(process, thread, route);
+        }
         return route;
     }
     route.family = dispatch_policy::linux_family(*operation);
@@ -1378,8 +1481,24 @@ SyscallRoute route_linux(Kernel &kernel, sched::ProcessControlBlock &process,
         route.free = static_cast<i32>(a[0]) == 0;
         route.bail_out = !route.free;
         break;
-    default: route.free = true; break;
+    case O::ppoll: case O::ppoll_time64: case O::pselect6: case O::pselect6_time64:
+        // A signal mask for the wait is signal state, still under the lock.
+        route_io(process, thread, route);
+        if (route.free && linux_wait_mask<Profile>(thread.native_frame, *operation))
+        { route.free = false; route.bail_out = true; }
+        break;
+    default:
+        if (route.family == smp::KernelFamily::fd)
+            route.console = console_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(a[0])));
+        if (io_family(route.family) || *operation == O::getrandom) route_io(process, thread, route);
+        else route.free = true;
+        break;
     }
+    // A descriptor call on a pipe, terminal, socket or other description
+    // (route_descriptor named it) follows its family's rule.
+    if (route.family != smp::KernelFamily::file_io && io_family(route.family) && route.fd >= 0 && !route.free &&
+        !route.bail_out)
+        route_io(process, thread, route);
     return route;
 }
 
@@ -1391,6 +1510,12 @@ SyscallRoute route_native(Kernel &kernel, sched::ProcessControlBlock &process,
     SyscallRoute route;
     const auto call = hw::syscall(thread.native_frame);
     route.family = dispatch_policy::native_family(call.number);
+    if (const auto socket = native_socket_family(kernel, process, thread))
+    {
+        route.family = *socket;
+        if (!dispatch_policy::bkl_dispatch_forced) route_io(process, thread, route);
+        return route;
+    }
     if (dispatch_policy::native_bkl_required(call.number)) return route;
     const auto &a = call.arguments;
     const auto fd = static_cast<i32>(a[0]);
@@ -1416,8 +1541,15 @@ SyscallRoute route_native(Kernel &kernel, sched::ProcessControlBlock &process,
         route.free = a[0] == 0 || a[0] == thread.tid;
         route.bail_out = !route.free;
         break;
-    default: route.free = true; break;
+    default:
+        if (route.family == smp::KernelFamily::fd) route.console = console_descriptor(kernel, process, static_cast<i32>(a[0]));
+        if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom) route_io(process, thread, route);
+        else route.free = true;
+        break;
     }
+    if (route.family != smp::KernelFamily::file_io && io_family(route.family) && route.fd >= 0 && !route.free &&
+        !route.bail_out)
+        route_io(process, thread, route);
     return route;
 }
 
@@ -1454,8 +1586,12 @@ void refine_held_route(Kernel &kernel, sched::ProcessControlBlock &process, sche
         route_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(first)), named);
         route.family = named.family;
     }
-    route.bail_out = bail_outs && route.family == (linux ? dispatch_policy::linux_family(*dispatch_policy::unlocked_operation<profile>(number))
-                                            : dispatch_policy::native_family(number));
+    // The descriptor's own family counts as a bail-out when it is converted
+    // too (WP7a: a pipe or terminal call's continuation resumes its wait
+    // objects under the lock).
+    route.bail_out = bail_outs && (dispatch_policy::converted(route.family) ||
+                                   route.family == (linux ? dispatch_policy::linux_family(*dispatch_policy::unlocked_operation<profile>(number))
+                                                          : dispatch_policy::native_family(number)));
 }
 
 // A free descriptor call's access: the pinned description is the only one
@@ -1552,6 +1688,25 @@ i64 free_call(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thread
     const bool linux = process.resources().personality == Personality::linux;
     if (route.family == smp::KernelFamily::file_io)
         return free_file_call<profile>(kernel, process, thread, route, linux, complete);
+    // A socket call holds the network service gate throughout (WP7a), as the
+    // locked path does; the TCP and captured Linux UDP calls go to their own
+    // runtimes, which publish the result themselves.
+    std::optional<net::ServiceScope> net_service;
+    if (route.family == smp::KernelFamily::net) net_service.emplace();
+    if (route.family == smp::KernelFamily::net && tcp_immediate_frame(kernel, process, thread))
+    {
+        complete = false;
+        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        { runtime_failure = status; started = false; }
+        return 0;
+    }
+    if (route.family == smp::KernelFamily::net && linux && linux_udp_frame(thread.native_frame))
+    {
+        complete = false;
+        if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
+            static_cast<void>(linux_udp_receive_invariant(status));
+        return 0;
+    }
     const auto native = [&](hw::Syscall call, bool &done) { return dispatch(kernel, pid, call, done, true); };
     if (linux) return linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
     return dispatch(kernel, pid, hw::syscall(thread.native_frame), complete, true);
@@ -1974,7 +2129,6 @@ bool step(Kernel &kernel)
         if (!fresh)
             refine_held_route(kernel, *process, *running, route,
                               !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced);
-        smp::count_syscall_family(route.family, route.free, route.bail_out);
         bool complete = true;
         i64 result{};
 #ifdef OK_PRIVATE_PPC32_SIGNAL
@@ -1985,11 +2139,41 @@ bool step(Kernel &kernel)
 #endif
         if (route.free)
         {
-            if (route.named) smp::count_free_syscall(*route.named);
-            const smp::FreeSyscallScope free_scope;
+            smp::FreeSyscallScope free_scope;
             result = free_call(kernel, *process, *running, route, complete);
+            // The handler reached work still under the kernel lock before any
+            // side effect (WP7a): the call runs again under the lock, counted
+            // as a bail-out.
+            if (smp::take_locked_retry())
+            {
+                free_scope.retried();
+                route.free = false;
+                route.bail_out = true;
+                complete = true;
+                result = 0;
+            }
         }
-        else
+        if (!route.free && route.bail_out && trapped_this_step && !lock.held() && lock.take_for(chosen.pid))
+        {
+            // A retried call whose group froze while it waited for the lock:
+            // the trap stays as it was.
+            smp::count_syscall_family(route.family, false, true);
+            smp::detail::owner_add(smp::evidence_cpus[cpu].frozen_skips);
+            running->syscall_deferred = true;
+            running->syscall_delay_slot = linux_udp_delay_slot;
+            drop_route_pin(lock, route);
+            put_prev();
+            return runtime_failure.ok();
+        }
+        smp::count_syscall_family(route.family, route.free, route.bail_out);
+        if (route.free && route.named) smp::count_free_syscall(*route.named);
+        // A locked socket call or a socket wait's resume holds the network
+        // service gate (after the kernel lock: rank order) until its dispatch
+        // returned (WP7a).
+        std::optional<net::ServiceScope> net_service;
+        if (!route.free && (route.family == smp::KernelFamily::net || owns_net_state(*process, *running)))
+            net_service.emplace();
+        if (!route.free)
         // Captured Linux ownership precedes signal-call/frame decoding and all
         // synchronous continuations. Resume never rereads syscall arguments.
         if (const auto object = linux_udp_receive_object(chosen.pid, chosen.tid); object.pool)
