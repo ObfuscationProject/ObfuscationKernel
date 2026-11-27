@@ -79,7 +79,7 @@ class VfsStatContinuation final : private NonCopyable
     Result<CaptureStage> stage_capture(sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
                                       const arch::execution::KernelEntryStackView &view, sched::SchedulerState &scheduler)
     {
-        smp::check_exclusive("VfsStatContinuation::stage_capture");
+        smp::check_owner_or_bkl(thread.owner, thread.tid, "VfsStatContinuation::stage_capture");
         auto *record = owned(thread);
         if (!record || !record->image || record->pending || thread.syscall_pending || !thread.native_active ||
             thread.state != sched::ProcessState::running || scheduler.find(process.pid()) != &process ||
@@ -94,7 +94,7 @@ class VfsStatContinuation final : private NonCopyable
                    sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
                    const arch::execution::KernelEntryStackView &view, sched::SchedulerState &scheduler)
     {
-        smp::check_exclusive("VfsStatContinuation::observe");
+        smp::check_owner_or_bkl(thread.owner, thread.tid, "VfsStatContinuation::observe");
         auto *record = owned(thread);
         if (stage.owner_ != this || !stage.image_ || !record || record->image != stage.image_ ||
             stage.lease_ != thread.entry_stack || stage.lease_ != observation.lease() || stage.epoch_ != observation.epoch() ||
@@ -135,7 +135,7 @@ class VfsStatContinuation final : private NonCopyable
     }
     void revoke(const sched::ThreadControlBlock &thread)
     {
-        smp::check_exclusive("VfsStatContinuation::revoke");
+        smp::check_owner_or_bkl(thread.owner, thread.tid, "VfsStatContinuation::revoke");
         if (auto *record = owned(thread)) record->captured = false;
     }
     // Compatibility path for callers owning only the ordinary VFS observer.

@@ -445,6 +445,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void revoke_process(sched::ProcessId pid)
     {
+        smp::check_exclusive("SyscallOriginTable::revoke_process");
         for (auto &record : records_)
             if (record.identity.pid == pid) revoke_record(record);
     }
@@ -1144,7 +1145,15 @@ class SyscallOriginTable final : private NonCopyable
     bool commit_space(const SpaceUpdate &update, sched::SchedulerState *scheduler,
                        const sched::ProcessResources &resources)
     {
-        smp::check_exclusive("SyscallOriginTable::commit_space");
+        // The caller's own single-threaded process (a free mmap, munmap,
+        // mprotect or brk: only its own records follow the space), or the
+        // kernel lock's holder.
+        if constexpr (smp::lock_debug_enabled)
+        {
+            const auto *own = scheduler ? scheduler->own_slot(scheduler->current_pid()) : nullptr;
+            if (!own || &own->process->resources() != &resources || own->process->live_count() != 1)
+                smp::check_exclusive("SyscallOriginTable::commit_space");
+        }
         if (update.owner_ != this || !same_space(resources.native_space, update.next_)) return false;
         // Validate every participant before changing any record.
         for (usize slot = 0; slot < records_.size(); ++slot)
@@ -1206,7 +1215,7 @@ class SyscallOriginTable final : private NonCopyable
     };
     static void revoke_record(Record &record)
     {
-        smp::check_exclusive("SyscallOriginTable::revoke_record");
+        // revoke() for the owner (its CPU, or the kernel lock), revoke_process under the lock.
         if (record.linux_udp_borrows) record.linux_udp_revoke_pending = true;
         else { record.live = false; record.bound = false; }
     }
@@ -1262,7 +1271,7 @@ class SyscallOriginTable final : private NonCopyable
     template <typename Binding> requires supported_binding<Binding>
     void retire_binding(sched::ProcessId pid, sched::ThreadId tid, const Binding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_binding");
+        smp::check_owner_or_bkl(pid, tid, "SyscallOriginTable::retire_binding");
         for (auto &record : records_)
             if (record.kind == Kind::linux_restart && record.live && record.bound && record.identity.pid == pid && record.identity.tid == tid &&
                 family_admits<Binding>(record.family) && record.terminal == terminal_tag<Binding>() &&
@@ -1297,7 +1306,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *owned(const sched::ThreadControlBlock &thread) const
     {
-        smp::check_exclusive("SyscallOriginTable::owned");
+        smp::check_owner_or_bkl(thread.owner, thread.tid, "SyscallOriginTable::owned");
         if (thread.entry_stack.pool != pool_ || thread.entry_stack.slot >= capacity) return nullptr;
         const auto &record = records_[thread.entry_stack.slot];
         return record.identity.lease == thread.entry_stack && record.identity.pid == thread.owner &&
@@ -1307,7 +1316,7 @@ class SyscallOriginTable final : private NonCopyable
     { return const_cast<Record *>(static_cast<const SyscallOriginTable *>(this)->owned(thread)); }
     [[nodiscard]] const Record *resolve(const Identity &identity, bool check_wait = true) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve");
+        smp::check_owner_or_bkl(identity.pid, identity.tid, "SyscallOriginTable::resolve");
         if (identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.capture ||
             !identity.epoch || !identity.image || !identity.pid || !identity.tid) return nullptr;
         const auto &record = records_[identity.lease.slot];
