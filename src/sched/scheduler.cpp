@@ -723,6 +723,13 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock &process, ThreadC
 {
     if ((process.cpu_affinity_mask() & mask & online_cpus_) == 0)
         return Status::invalid_argument("affinity names no online CPU the process allows");
+    // Under the task lock, where enqueue_locked reads and repairs it (spec 3.4).
+    if (!in_table(process))
+    {
+        store_thread_affinity(process, thread, mask);
+        return {};
+    }
+    TaskHold hold{task_slot(process)};
     store_thread_affinity(process, thread, mask);
     return {};
 }
@@ -1430,8 +1437,20 @@ ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
     return cpu_slots_[cpu].tid;
 }
 
+// The caller's own process and thread: the ones this CPU's slot names, valid
+// without the kernel lock while they run here (spec 3.2 (b), the CPU-slot pin).
+const CpuSlot *SchedulerState::own_slot(ProcessId pid) const
+{
+    const auto cpu = smp::current_cpu();
+    if (!pid || cpu >= cpu_count_) return nullptr;
+    const auto &slot = cpu_slots_[cpu];
+    return slot.occupied() && slot.pid == pid && slot.process && slot.thread && slot.process->pid() == pid
+        ? &slot : nullptr;
+}
+
 ProcessControlBlock *SchedulerState::find(ProcessId pid)
 {
+    if (const auto *own = own_slot(pid)) return own->process;
     smp::check_exclusive("SchedulerState::find");
     auto *slot = visible_slot(pid);
     return slot ? &slot->pcb : nullptr;
@@ -1439,6 +1458,7 @@ ProcessControlBlock *SchedulerState::find(ProcessId pid)
 
 const ProcessControlBlock *SchedulerState::find(ProcessId pid) const
 {
+    if (const auto *own = own_slot(pid)) return own->process;
     smp::check_exclusive("SchedulerState::find");
     const auto *slot = visible_slot(pid);
     return slot ? &slot->pcb : nullptr;
@@ -2333,6 +2353,8 @@ Status SchedulerState::block_current(ThreadWaitReason reason, u64 key)
 }
 ThreadControlBlock *SchedulerState::find_thread(ProcessId pid, ThreadId tid)
 {
+    // The caller's own thread; its siblings are looked up under the kernel lock.
+    if (const auto *own = own_slot(pid); own && own->tid == tid && own->thread->tid == tid) return own->thread;
     smp::check_exclusive("SchedulerState::find_thread");
     if (auto *process = find(pid))
         for (auto &thread : process->thread_records())
@@ -2342,13 +2364,12 @@ ThreadControlBlock *SchedulerState::find_thread(ProcessId pid, ThreadId tid)
 }
 ThreadControlBlock *SchedulerState::current_thread()
 {
-    smp::check_exclusive("SchedulerState::current_thread");
     const auto cpu = smp::current_cpu();
     return find_thread(current_pid(cpu), current_tid(cpu));
 }
 Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason, u64 key)
 {
-    smp::check_exclusive("SchedulerState::register_current_wait");
+    // The CPU's own thread arms under its task lock; no kernel lock is needed.
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     if (reason == ThreadWaitReason::none)
         return Status::invalid_argument("wait requires a reason");
@@ -2661,9 +2682,10 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
 }
 bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion, WakeSource source, u32 &kicks)
 {
-    smp::check_exclusive("SchedulerState::complete_wait");
     // O(1): the ticket names the waiter's slot; a reused slot holds another
-    // tid. A registration armed outside register_current_wait has no slot.
+    // tid, and the task lock alone decides (spec 4.2). A registration armed
+    // outside register_current_wait has no slot: it is found under the
+    // kernel lock.
     ProcessSlot *slot = nullptr;
     ThreadControlBlock *thread = nullptr;
     if (ticket.index != invalid_thread_index)
@@ -2674,6 +2696,7 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
     }
     else if (auto *process = find(ticket.owner); process && in_table(*process))
     {
+        smp::check_exclusive("SchedulerState::complete_wait");
         slot = &task_slot(*process);
         thread = find_thread(ticket.owner, ticket.thread);
     }
@@ -2717,7 +2740,7 @@ u64 SchedulerState::wakes(WakeSource source) const
 }
 void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source)
 {
-    smp::check_exclusive("SchedulerState::wake_waiters");
+    // Channel buckets and task locks only (spec 4.3 A2).
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
     for (;;)
     {

@@ -223,7 +223,9 @@ Status SchedulerState::retain_description(u16 id)
 }
 Status SchedulerState::release_description(u16 id)
 {
-    smp::check_exclusive("SchedulerState::release_description");
+    // A reference that is not the last one (a pin a free syscall drops) needs
+    // only ofd_table; a last release runs its unlocked phase under the kernel
+    // lock until WP7a converts the descriptor families.
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
     bool last{};
@@ -254,6 +256,7 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
+        smp::check_exclusive("SchedulerState::release_description");
         const auto node = retired.node;
         const auto endpoint = retired.native_udp_handle;
         const auto stream = retired.native_tcp_handle;

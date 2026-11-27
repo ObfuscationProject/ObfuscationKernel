@@ -1256,9 +1256,8 @@ class SchedulerState
         std::optional<ExitRequest> owed{};
     };
     // The claimer identity of a CPU that claims for no thread of the group
-    // (its kernel loop, a legacy scan's delivery): above every task id and
-    // distinct per CPU, so two such claims never take each other's for their
-    // own.
+    // (its kernel loop, boot): above every task id and distinct per CPU, so
+    // two such claims never take each other's for their own.
     [[nodiscard]] static constexpr ThreadId kernel_claimer(smp::CpuId cpu)
     {
         return max_task_id + 1 + (cpu < smp::max_cpus ? cpu : smp::max_cpus);
@@ -1310,8 +1309,6 @@ class SchedulerState
     };
     IdleCheck enter_idle(smp::CpuId cpu);
     void leave_idle(smp::CpuId cpu) { idle_[cpu].store(false, std::memory_order_relaxed); }
-    // Publishes `cpu` idle without the check (the legacy_select=y scan).
-    void mark_idle(smp::CpuId cpu) { idle_[cpu].store(true, std::memory_order_relaxed); }
     [[nodiscard]] bool cpu_idle(smp::CpuId cpu) const { return idle_[cpu].load(std::memory_order_relaxed); }
     // A waker found `cpu` idle after its push (the IPI it sent, kept for
     // hosted models that have no interrupt controller). Taking clears it.
@@ -1364,9 +1361,13 @@ class SchedulerState
     [[nodiscard]] usize background_process_count() const;
     // The [live, zombie] process `pid`: a scan of the 64 slot pid words.
     // Kernel lock held; the PCB is unpinned, so a caller without the kernel
-    // lock uses pin() instead.
+    // lock uses pin() instead. The caller's own process (the one this CPU's
+    // slot names) needs no lock: its CPU-slot pin keeps it (spec 3.2 (b)), so
+    // find and find_thread answer it, and its thread, without one.
     [[nodiscard]] ProcessControlBlock *find(ProcessId pid);
     [[nodiscard]] const ProcessControlBlock *find(ProcessId pid) const;
+    // This CPU's slot when it names `pid`, else null.
+    [[nodiscard]] const CpuSlot *own_slot(ProcessId pid) const;
     // The [live, zombie] processes in slot order. The PCBs never move; the
     // caller holds the kernel lock (the task table once it exists).
     [[nodiscard]] ProcessRange processes()
