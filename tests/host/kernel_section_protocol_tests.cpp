@@ -396,6 +396,53 @@ void check_family_counters()
     });
 }
 
+// The WP6 free-work evidence (OK_SMP_KERNEL, its FREE_SYSCALLS and family
+// lines): a free syscall is productive while it runs, counts once, and
+// counts its overlap only when another CPU was productive or finished work;
+// held calls count by family, bail-outs apart, and a copy-on-write fault
+// counts its family but no syscall.
+void check_free_evidence()
+{
+    on_cpu(13, [] {
+        auto &self = smp::free_cpus[13];
+        {
+            const smp::FreeSyscallScope scope;
+            expect(smp::in_kernel_free() && smp::productive(13), "a free syscall was not productive");
+        }
+        expect(!smp::in_kernel_free() && self.free_syscalls.load() == 1 && self.free_concurrent.load() == 0 &&
+                   self.free_witnessed.load() == 0 && self.max_free_parallel.load() == 1,
+               "a lone free syscall counted overlap");
+        // Another CPU productive meanwhile (a free syscall of its own) and a
+        // kernel-lock stretch it finished: concurrent and witnessed.
+        smp::set_cpu_mode(14, smp::mode_kernel_free);
+        {
+            const smp::FreeSyscallScope scope;
+            smp::bkl_count_done(15);
+        }
+        smp::clear_cpu_mode(14, smp::mode_kernel_free);
+        expect(self.free_syscalls.load() == 2 && self.free_concurrent.load() == 1 && self.free_witnessed.load() == 1 &&
+                   self.max_free_parallel.load() == 2,
+               "an overlapped free syscall did not count its overlap");
+        smp::count_syscall_family(smp::KernelFamily::futex, true, false);
+        smp::count_syscall_family(smp::KernelFamily::pipe, false, false);
+        smp::count_syscall_family(smp::KernelFamily::mm, false, true);
+        smp::count_syscall_family(smp::KernelFamily::cow_fault, true, false, false);
+        smp::count_free_syscall(smp::FreeSyscall::lseek);
+        expect(self.free_families[static_cast<usize>(smp::KernelFamily::futex)].load() == 1 &&
+                   self.bkl_families[static_cast<usize>(smp::KernelFamily::pipe)].load() == 1 &&
+                   self.bkl_families[static_cast<usize>(smp::KernelFamily::mm)].load() == 0 &&
+                   self.bail_outs.load() == 1 && self.bkl_syscalls.load() == 2 &&
+                   self.free_families[static_cast<usize>(smp::KernelFamily::cow_fault)].load() == 1 &&
+                   self.named[static_cast<usize>(smp::FreeSyscall::lseek)].load() == 1,
+               "free and held family counters");
+        expect(smp::free_syscall_names.size() == 11 && smp::free_syscall_names[0] == "getpid" &&
+                   smp::free_syscall_names[10] == "fdatasync" && smp::kernel_family_names.size() == 21 &&
+                   smp::kernel_family_names[static_cast<usize>(smp::KernelFamily::unix_socket)] == "unix" &&
+                   smp::kernel_family_names[static_cast<usize>(smp::KernelFamily::other)] == "other",
+               "free-work report names out of order");
+    });
+}
+
 } // namespace
 
 int main()
@@ -408,6 +455,7 @@ int main()
     check_assertions();
     check_bkl_and_free_mode();
     check_family_counters();
+    check_free_evidence();
     expect(total(&smp::SectionCpu::section_asserts) == 0 && total(&smp::SectionCpu::drain_asserts) == 1,
            "protocol counted a section assertion or an unexpected drain assertion");
     if constexpr (smp::lock_debug_enabled)

@@ -66,7 +66,8 @@ inline constexpr u32 mode_top_half = cpu_mode_top_half;
 // nothing.
 inline void serve_while_polling() noexcept
 {
-    if (in_section())
+    // A free syscall (KERNEL_FREE, WP6) polls the same way.
+    if ((cpu_mode(current_cpu()) & (mode_section | mode_kernel_free)) != 0)
         serve_while_spinning();
 }
 
@@ -218,6 +219,184 @@ inline constinit std::array<EvidenceCpu, max_cpus> evidence_cpus{};
         if (const u64 value = (cpu.*counter).load(std::memory_order_relaxed); value > highest)
             highest = value;
     return highest;
+}
+
+// Kernel work without the big kernel lock (spec 1 and 5): the step skeleton
+// and every syscall whose bkl_required row is false. Syscall families, in
+// report order (OK_SMP_KERNEL_FREE_FAMILIES, OK_SMP_KERNEL_BKL_FAMILIES).
+enum class KernelFamily : u8
+{
+    identity,
+    clock,
+    file_io,
+    fd,
+    vfs,
+    pipe,
+    unix_socket,
+    tty,
+    net,
+    poll,
+    futex,
+    sleep,
+    signal,
+    timer,
+    mm,
+    cow_fault,
+    process,
+    wait,
+    affinity,
+    hotplug,
+    other,
+    count,
+};
+inline constexpr usize kernel_family_count = static_cast<usize>(KernelFamily::count);
+inline constexpr std::array<std::string_view, kernel_family_count> kernel_family_names{
+    "identity", "clock", "file_io", "fd", "vfs", "pipe", "unix", "tty", "net", "poll", "futex",
+    "sleep", "signal", "timer", "mm", "cow_fault", "process", "wait", "affinity", "hotplug", "other"};
+
+// The syscalls OK_SMP_KERNEL_FREE_SYSCALLS names (the former section
+// families, so the OS gate's floors carry over).
+enum class FreeSyscall : u8
+{
+    getpid,
+    gettid,
+    clock_gettime,
+    clock_getres,
+    read,
+    write,
+    pread64,
+    pwrite64,
+    lseek,
+    fsync,
+    fdatasync,
+    count,
+};
+inline constexpr usize free_syscall_count = static_cast<usize>(FreeSyscall::count);
+inline constexpr std::array<std::string_view, free_syscall_count> free_syscall_names{
+    "getpid", "gettid", "clock_gettime", "clock_getres", "read", "write",
+    "pread64", "pwrite64", "lseek", "fsync", "fdatasync"};
+
+// One CPU's free-work counters, owner-written (detail::owner_add).
+struct alignas(64) FreeCpu
+{
+    std::atomic<uptr> free_syscalls{};     // Dispatched without the kernel lock.
+    std::atomic<uptr> bkl_syscalls{};      // Dispatched holding it.
+    std::atomic<uptr> free_steps{};        // Steps that served a thread and never took it.
+    std::atomic<uptr> free_concurrent{};   // Free syscalls that saw another CPU productive.
+    std::atomic<uptr> free_witnessed{};    // Free syscalls during which another CPU finished kernel work.
+    std::atomic<uptr> max_free_parallel{}; // Highest 1 + productive others at a sample.
+    std::atomic<uptr> bail_outs{};         // Calls of an unlocked row that a runtime check sent to the lock.
+    std::array<std::atomic<uptr>, kernel_family_count> free_families{};
+    std::array<std::atomic<uptr>, kernel_family_count> bkl_families{};
+    std::array<std::atomic<uptr>, free_syscall_count> named{};
+};
+inline constinit std::array<FreeCpu, max_cpus> free_cpus{};
+
+[[nodiscard]] inline u64 free_total(std::atomic<uptr> FreeCpu::*counter) noexcept
+{
+    u64 total = 0;
+    for (const auto &cpu : free_cpus)
+        total += (cpu.*counter).load(std::memory_order_relaxed);
+    return total;
+}
+
+// Overlap evidence of one free syscall: KERNEL_FREE is set while it runs, so
+// other CPUs count it productive; at its end it counts concurrent when another
+// CPU was productive at either sample (and neither spun), witnessed when
+// another CPU finished kernel work meanwhile (a kernel-lock stretch or a
+// free syscall).
+class FreeSyscallScope final
+{
+  public:
+    FreeSyscallScope() noexcept : cpu_(current_cpu())
+    {
+        if (cpu_ >= max_cpus)
+            return;
+        spins_ = cpu_modes[cpu_].spins.load(std::memory_order_relaxed);
+        for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
+        {
+            done_[cpu] = bkl_cpus[cpu].done.load(std::memory_order_relaxed) +
+                         free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed);
+            if (cpu != cpu_ && productive(cpu))
+                ++others_;
+        }
+        set_cpu_mode(cpu_, cpu_mode_kernel_free);
+    }
+    ~FreeSyscallScope()
+    {
+        if (cpu_ >= max_cpus)
+            return;
+        auto &stats = free_cpus[cpu_];
+        if (cpu_modes[cpu_].spins.load(std::memory_order_relaxed) == spins_)
+        {
+            uptr others = 0;
+            bool moved = false;
+            for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
+            {
+                if (cpu == cpu_)
+                    continue;
+                others += productive(cpu) ? 1 : 0;
+                moved = moved || bkl_cpus[cpu].done.load(std::memory_order_relaxed) +
+                                         free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed) !=
+                                     done_[cpu];
+            }
+            if (others_ > others)
+                others = others_;
+            if (others != 0)
+                detail::owner_add(stats.free_concurrent);
+            if (moved)
+                detail::owner_add(stats.free_witnessed);
+            if (others + 1 > stats.max_free_parallel.load(std::memory_order_relaxed))
+                stats.max_free_parallel.store(others + 1, std::memory_order_relaxed);
+        }
+        clear_cpu_mode(cpu_, cpu_mode_kernel_free);
+        detail::owner_add(stats.free_syscalls);
+    }
+    FreeSyscallScope(const FreeSyscallScope &) = delete;
+    FreeSyscallScope &operator=(const FreeSyscallScope &) = delete;
+
+  private:
+    CpuId cpu_;
+    uptr spins_{};
+    uptr others_{};
+    std::array<uptr, max_cpus> done_{};
+};
+
+namespace detail
+{
+inline void free_count(std::atomic<uptr> FreeCpu::*counter) noexcept
+{
+    if (const auto cpu = current_cpu(); cpu < max_cpus)
+        owner_add(free_cpus[cpu].*counter);
+}
+} // namespace detail
+
+// One dispatched syscall's family: free (without the lock) or held. A
+// bail-out is a call of an unlocked row that a runtime check (its descriptor,
+// its target) sent to the lock; it counts apart from the held families.
+// `syscall`: false for kernel work that is no syscall (a copy-on-write
+// fault): its family counts, the syscall totals do not.
+inline void count_syscall_family(KernelFamily family, bool free, bool bail_out, bool syscall = true) noexcept
+{
+    const auto cpu = current_cpu();
+    if (cpu >= max_cpus || family >= KernelFamily::count)
+        return;
+    auto &stats = free_cpus[cpu];
+    const auto index = static_cast<usize>(family);
+    if (free)
+        detail::owner_add(stats.free_families[index]);
+    else if (bail_out)
+        detail::owner_add(stats.bail_outs);
+    else
+        detail::owner_add(stats.bkl_families[index]);
+    if (!free && syscall)
+        detail::owner_add(stats.bkl_syscalls);
+}
+
+inline void count_free_syscall(FreeSyscall name) noexcept
+{
+    if (const auto cpu = current_cpu(); cpu < max_cpus && name < FreeSyscall::count)
+        detail::owner_add(free_cpus[cpu].named[static_cast<usize>(name)]);
 }
 
 // The runtime closes admission before power-off; WP3's admission reads it.
@@ -372,6 +551,35 @@ inline void check_drained([[maybe_unused]] u64 pid, [[maybe_unused]] const char 
 {
     if constexpr (lock_debug_enabled)
         static_cast<void>(require_drained(pid, site));
+}
+
+// Whether this CPU runs the thread (pid, tid) now (its CPU slot names it);
+// installed by the native runtime at start. Unset, no thread is anyone's.
+using RunsThread = bool (*)(u64 pid, u64 tid) noexcept;
+inline constinit RunsThread runs_thread{};
+
+[[nodiscard]] inline bool running_here(u64 pid, u64 tid) noexcept
+{
+    const auto check = runs_thread;
+    return check != nullptr && check(pid, tid);
+}
+
+// Per-thread runtime records (indexed by the thread's entry-stack lease,
+// spec 4.14): the CPU that runs the thread stages, observes and revokes them
+// without the kernel lock (the step runs without it since WP6); any other
+// CPU holds the lock. Checked and counted (bkl_asserts) with OK_LOCK_DEBUG.
+inline void check_owner_or_bkl([[maybe_unused]] u64 pid, [[maybe_unused]] u64 tid,
+                               [[maybe_unused]] const char *site) noexcept
+{
+    if constexpr (lock_debug_enabled)
+        if (!running_here(pid, tid))
+            static_cast<void>(require_exclusive(site));
+}
+
+// Whether this CPU runs free kernel work now (a free syscall, WP6).
+[[nodiscard]] inline bool in_kernel_free() noexcept
+{
+    return (cpu_mode(current_cpu()) & mode_kernel_free) != 0;
 }
 
 // An exclusive-state violation found by its own rule (A9, A10).
