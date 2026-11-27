@@ -1,6 +1,7 @@
 
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/net/native_tcp_stream.hpp"
 #include "ok/user/native_shared_files.hpp"
@@ -2022,7 +2023,11 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     for (const auto &thread : process->thread_records())
         if (thread.entry_stack.pool || thread.kernel_stack_top)
             return Status::busy("entry stack references must be escrowed before exec");
-    if (native_tcp_service_) native_tcp_service_->cancel_process(pid);
+    if (native_tcp_service_)
+    {
+        const net::ServiceScope net;
+        native_tcp_service_->cancel_process(pid);
+    }
     // Cleared under the files lock a batch at a time, released after it (spec 4.12).
     static_cast<void>(close_on_exec_descriptors(process->resources()));
     process->memory_map() = memory;
@@ -2127,7 +2132,11 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     // drained before the orphan pass of the exit commit, as in Linux do_exit).
     hangup_exiting_leader(*process);
     retire_console_process(pid);
-    if (native_tcp_service_) native_tcp_service_->cancel_process(pid);
+    if (native_tcp_service_)
+    {
+        const net::ServiceScope net;
+        native_tcp_service_->cancel_process(pid);
+    }
     process->set_exit_code(code);
     process->set_termination_signal(signal);
     if (auto *slot = visible_slot(pid))
@@ -2480,7 +2489,8 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
 
 bool SchedulerState::watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key)
 {
-    smp::check_exclusive("SchedulerState::watch_channel");
+    // The caller's own wait (its CPU slot, below), linked under wait_hash and
+    // task like an arm's (WP7a: a free poll watches without the kernel lock).
     if (ticket.index >= max_thread_slots) return false;
     const auto cpu = smp::current_cpu();
     if (cpu >= smp::max_cpus || cpu_slots_[cpu].thread == nullptr || cpu_slots_[cpu].tid != ticket.thread)

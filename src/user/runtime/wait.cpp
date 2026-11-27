@@ -166,6 +166,7 @@ usize poll_channels(Kernel &kernel, const PollWait &wait, PollChannels &channels
         const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
         if (description->native_tcp_handle)
         {
+            const net::ServiceScope net;
             if (const auto key = kernel.native_tcp_waits().poll_channel(description->native_tcp_handle))
                 add_channel(channels, count, unwatched, Reason::tcp_stream, *key);
             else unwatched = true;
@@ -250,10 +251,12 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     const auto *description = kernel.scheduler().open_description(id);
     if (!description || !description->references)
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    if (!description->native_tcp_handle && !description->native_udp_handle)
+        return kernel.posix().poll_description<Policy>(id, requested);
+    // Socket state belongs to the network services (net/service_gate.hpp).
+    const net::ServiceScope net;
     if (description->native_tcp_handle)
         return net::native_tcp_descriptor_readiness(kernel.native_tcp(), description->native_tcp_handle, requested);
-    if (!description->native_udp_handle)
-        return kernel.posix().poll_description<Policy>(id, requested);
     const auto joined = kernel.native_udp_executor().readiness(
         kernel.native_udp(), description->native_udp_handle);
     return net::native_udp_descriptor_readiness(joined, description->readable,
@@ -574,8 +577,7 @@ i64 start_child_wait(Kernel &kernel, sched::ProcessId pid, const ChildWaitReques
     ChildWaitReport report{};
     const auto ready = child_wait_probe(kernel, pid, request, &report);
     if (ready != -11) return complete_child_wait(kernel, pid, request, ready, report);
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : child_waits) if (!entry.pid) { slot = &entry; break; }
+    PollWaitIndex *slot = lease_wait_slot(child_waits, *thread);
     if (!slot) return -12;
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return error(status);
@@ -665,9 +667,16 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
         return finish(-22);
     for (const auto &candidate : poll_waits)
         if (candidate.pid == pid && candidate.tid == current->tid) return finish(-22);
-    PollWaitIndex *entry = nullptr;
-    for (auto &candidate : poll_waits)
-        if (candidate.pid == 0) { entry = &candidate; break; }
+    // The console's readiness reads the console lease leader's process
+    // record (another process): a free poll of a console runs again under
+    // the kernel lock, before anything changed (WP7a).
+    if (smp::in_kernel_free())
+        for (const auto &descriptor : request.descriptors)
+            if (const auto *slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
+                if (const auto *open = kernel.scheduler().open_description(slot->description);
+                    open && (open->console || open->input_console) && smp::request_locked_retry())
+                    return 0;
+    PollWaitIndex *entry = lease_wait_slot(poll_waits, *current);
     if (!entry) return finish(-12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return finish(error(status));

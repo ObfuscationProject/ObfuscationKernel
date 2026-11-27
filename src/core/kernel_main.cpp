@@ -104,9 +104,21 @@ namespace ok::detail
     for (;;)
     {
         shutdown_boundary();
+        // Bottom halves and the link poller need no kernel lock once native
+        // userland runs (WP7a): a line's handlers run on one CPU at a time
+        // and the poller holds the network service gate. Boot and the
+        // smp_unlocked=n arm keep them under it.
+#if defined(OK_BKL_DISPATCH_FORCED)
+        constexpr bool forced = true;
+#else
+        constexpr bool forced = false;
+#endif
+        const bool unlocked = native_userland_started && !forced;
+        if (unlocked) ok::smp::bkl_unlock();
         static_cast<void>(ok::interrupt::drain_platform_irqs());
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
+        if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
         static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
         // User CPU hotplug: one request from /sys/devices/system/cpu per pass.

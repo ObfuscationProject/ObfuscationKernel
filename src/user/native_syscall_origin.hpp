@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ok/net/service_gate.hpp"
+
 #include "ok/user/native_syscall_restart.hpp"
 #include "ok/user/uaccess.hpp"
 #include "ok/user/native_backend_capture.hpp"
@@ -1007,7 +1009,7 @@ class SyscallOriginTable final : private NonCopyable
     [[nodiscard]] Status retire_linux_udp_receive(const LinuxUdpReceiveCapture &capture,
         const LinuxUdpReceiveBinding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_linux_udp_receive");
+        net::check_service_gate("SyscallOriginTable::retire_linux_udp_receive");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity)
             return Status::denied("foreign Linux UDP receive capture");
@@ -1116,7 +1118,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_native_udp(const NativeUdpCapture &capture, const NativeUdpReceiveBinding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_native_udp");
+        net::check_service_gate("SyscallOriginTable::retire_native_udp");
         if (capture.owner_ != this || capture.identity_.lease.pool != pool_ ||
             capture.identity_.lease.slot >= capacity) return;
         auto &record = records_[capture.identity_.lease.slot];
@@ -1316,9 +1318,10 @@ class SyscallOriginTable final : private NonCopyable
     { return const_cast<Record *>(static_cast<const SyscallOriginTable *>(this)->owned(thread)); }
     [[nodiscard]] const Record *resolve(const Identity &identity, bool check_wait = true) const
     {
-        smp::check_owner_or_bkl(identity.pid, identity.tid, "SyscallOriginTable::resolve");
+        // An empty identity (a call with no capture) names no record.
         if (identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.capture ||
             !identity.epoch || !identity.image || !identity.pid || !identity.tid) return nullptr;
+        smp::check_owner_or_bkl(identity.pid, identity.tid, "SyscallOriginTable::resolve");
         const auto &record = records_[identity.lease.slot];
         const auto retained = pool_->inactive_epoch(identity.lease, {identity.pid, identity.tid});
         if (record.kind != Kind::linux_restart || !record.live || record.identity != identity || !retained || retained.value() != identity.epoch)
@@ -1342,7 +1345,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_linux_udp_immediate(const LinuxUdpImmediateCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_linux_udp_immediate");
+        net::check_service_gate("SyscallOriginTable::resolve_linux_udp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -1368,7 +1371,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_tcp_immediate(const TcpImmediateCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_tcp_immediate");
+        net::check_service_gate("SyscallOriginTable::resolve_tcp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -1394,7 +1397,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_tcp_immediate(const TcpImmediateCapture &capture)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_tcp_immediate");
+        net::check_service_gate("SyscallOriginTable::retire_tcp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity) return;
         auto &record = records_[identity.lease.slot];
@@ -1405,7 +1408,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_linux_udp_immediate(const LinuxUdpImmediateCapture &capture)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_linux_udp_immediate");
+        net::check_service_gate("SyscallOriginTable::retire_linux_udp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity) return;
         auto &record = records_[identity.lease.slot];
@@ -1424,7 +1427,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_linux_udp_receive_identity(const Identity &identity) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_linux_udp_receive_identity");
+        net::check_service_gate("SyscallOriginTable::resolve_linux_udp_receive_identity");
         if (identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid || !identity.tid ||
             !identity.image || !identity.capture || !identity.epoch) return nullptr;
         const auto &record = records_[identity.lease.slot];
@@ -1490,7 +1493,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void drop_linux_udp_borrow(const Identity &identity)
     {
-        smp::check_exclusive("SyscallOriginTable::drop_linux_udp_borrow");
+        net::check_service_gate("SyscallOriginTable::drop_linux_udp_borrow");
         // Exact revocation/retirement refuses a nonzero count. This cannot access
         // a revoked record or an object/description on a normal or failed exit.
         auto &record = records_[identity.lease.slot];
@@ -1506,7 +1509,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_native_udp(const NativeUdpCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_native_udp");
+        net::check_service_gate("SyscallOriginTable::resolve_native_udp");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)

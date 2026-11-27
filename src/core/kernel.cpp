@@ -1,4 +1,5 @@
 #include "ok/core/kernel.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
@@ -717,6 +718,9 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 
 Status Kernel::poll_network()
 {
+    // The link poller is network service work (net/service_gate.hpp): it runs
+    // without the kernel lock once native userland started (WP7a).
+    const net::ServiceScope net_service;
     if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
     if (network_poll_active_) return Status::busy("Ethernet poll is not reentrant");
     {

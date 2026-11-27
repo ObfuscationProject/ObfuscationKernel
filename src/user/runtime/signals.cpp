@@ -2551,6 +2551,8 @@ namespace
 bool private_linux_udp_signal_owned(Kernel &kernel, const sched::ProcessControlBlock &process,
                                     const sched::ThreadControlBlock &thread, PrivateLinuxUdpSignal &out)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     if (!runtime_failure || kernel.scheduler().find(process.pid()) != &process ||
         kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread ||
         process.resources().personality != Personality::linux || thread.owner != process.pid() ||
@@ -2586,6 +2588,8 @@ bool private_linux_udp_signal_owned(Kernel &kernel, const sched::ProcessControlB
 bool private_linux_udp_signal_select(Kernel &kernel, const sched::ProcessControlBlock &process,
                                      const sched::ThreadControlBlock &thread, PrivateLinuxUdpSignal &out)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     if (!private_linux_udp_signal_owned(kernel, process, thread, out)) return false;
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), out.binding.endpoint);
     const auto *description = kernel.scheduler().open_description(out.binding.description);
@@ -2614,6 +2618,8 @@ bool private_linux_udp_signal_select(Kernel &kernel, const sched::ProcessControl
 bool private_linux_udp_signal_ready(Kernel &kernel, const sched::ProcessControlBlock &process,
                                     const sched::ThreadControlBlock &thread)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     PrivateLinuxUdpSignal selected;
     return private_linux_udp_signal_select(kernel, process, thread, selected);
 }
@@ -2621,6 +2627,8 @@ bool private_linux_udp_signal_ready(Kernel &kernel, const sched::ProcessControlB
 bool private_linux_udp_signal_complete(Kernel &kernel, sched::ProcessControlBlock &process,
                                        sched::ThreadControlBlock &thread)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     PrivateLinuxUdpSignal selected;
     if (!private_linux_udp_signal_select(kernel, process, thread, selected)) return false;
     if (selected.action.handler == sched::SignalAction::default_handler)

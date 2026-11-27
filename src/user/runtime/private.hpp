@@ -20,6 +20,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_section.hpp"
 #include "ok/user/uaccess.hpp"
+#include "ok/net/service_gate.hpp"
 #include "futex_buckets.hpp"
 #include "ok/user/native_sleep.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
@@ -199,12 +200,11 @@ void set_quarantine_state(QuarantinedSpace &saved, bool table_retired, bool pin_
 // runtime_status_lock (rank runtime_status, a leaf) and read without it: a
 // failure is a word that only ever leaves `ok`, and every CPU stops at its
 // next check; `started` is an atomic flag. The one
-// exception is bkl_sink(): a plain Status reference for the UDP and TCP
+// exception is net_sink(): a plain Status reference for the UDP and TCP
 // operation bodies (their original-description guards record release
-// failures into it), whose writes bypass runtime_status_lock and are safe
-// only while those families dispatch under the kernel lock. It is named, not
-// an implicit conversion, so no other write can bypass the lock unnoticed;
-// the package that takes UDP or TCP off the lock must replace it.
+// failures into it), whose writes bypass runtime_status_lock; those bodies
+// run under the network service gate (WP7a), one at a time. It is named, not
+// an implicit conversion, so no other write can bypass the lock unnoticed.
 extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 class RuntimeFailure final
 {
@@ -234,10 +234,13 @@ class RuntimeFailure final
         value_ = value;
     }
     // Writes through this reference skip runtime_status_lock (see above):
-    // only a kernel-lock holder may take it.
-    [[nodiscard]] Status &bkl_sink()
+    // only the network service gate's holder takes it (its socket operation
+    // bodies record their first failure through it, WP7a); a concurrent
+    // store() of another failure may interleave with it, and either way the
+    // runtime has failed.
+    [[nodiscard]] Status &net_sink()
     {
-        static_cast<void>(smp::require_bkl("runtime_failure bkl_sink"));
+        net::check_service_gate("runtime_failure net_sink");
         return value_;
     }
     operator const Status &() const
@@ -507,12 +510,53 @@ constexpr usize poll_object_pages = (sched::max_processes + PollObjectsLayout::s
                                    PollObjectsLayout::slots_per_page;
 using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages>;
 extern PollObjects poll_objects;
+// One wait index entry (poll, pipe, PTY, child and UDP waits): identities
+// only, the records live in owned pages. Since WP7a a free call arms its wait
+// without the kernel lock, so the entry is its thread's entry-stack lease
+// slot (lease_wait_slot), written only by its owner or its quiescer; other
+// CPUs scan the identity words without a lock: the object is stored before
+// the pid is published and the pid cleared before the object.
 struct PollWaitIndex
 {
-    sched::ProcessId pid{};
-    sched::ThreadId tid{};
+    std::atomic<u32> pid{};
+    std::atomic<u32> tid{};
     memory::ObjectHandle object{};
+
+    constexpr PollWaitIndex() = default;
+    PollWaitIndex(sched::ProcessId owner, sched::ThreadId thread, memory::ObjectHandle wait)
+        : pid(static_cast<u32>(owner)), tid(static_cast<u32>(thread)), object(wait)
+    {
+    }
+    PollWaitIndex(const PollWaitIndex &other)
+        : pid(other.pid.load(std::memory_order_acquire)), tid(other.tid.load(std::memory_order_relaxed)),
+          object(other.object)
+    {
+    }
+    PollWaitIndex &operator=(const PollWaitIndex &other)
+    {
+        const auto owner = other.pid.load(std::memory_order_acquire);
+        pid.store(0, std::memory_order_release);
+        tid.store(other.tid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        object = other.object;
+        pid.store(owner, std::memory_order_release);
+        return *this;
+    }
 };
+// The entry `thread` arms in (spec 3.8): its entry-stack lease's slot, or
+// nullptr while that one is in use; a thread without a lease (the hosted
+// models' threads, under the kernel lock) takes the first free entry.
+template <usize N>
+PollWaitIndex *lease_wait_slot(std::array<PollWaitIndex, N> &table, const sched::ThreadControlBlock &thread)
+{
+    if (thread.entry_stack.pool && thread.entry_stack.slot < N)
+    {
+        auto &entry = table[thread.entry_stack.slot];
+        return entry.pid.load(std::memory_order_acquire) ? nullptr : &entry;
+    }
+    for (auto &entry : table)
+        if (!entry.pid.load(std::memory_order_acquire)) return &entry;
+    return nullptr;
+}
 // This bounded index contains identities only; the records live in owned pages.
 extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
 Status activate_pool(Kernel *kernel = nullptr);
@@ -1233,6 +1277,8 @@ class TcpImmediateRuntime final
   public:
     Status dispatch(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread)
     {
+        // One instance for every CPU: the network service gate serializes it.
+        const net::ServiceScope net_service;
         if (busy_) return Status::busy("TCP immediate runtime is not reentrant");
         struct Scope { bool &busy; explicit Scope(bool &value) : busy(value) { busy = true; } ~Scope() { busy = false; } } scope{busy_};
         auto admitted = Access::acquire(syscall_origins, process, thread);
@@ -1250,7 +1296,7 @@ class TcpImmediateRuntime final
                 return {socketcall.call, true, socketcall.array, socketcall.bytes()};
             return AcceptCall::route(snapshot);
         }();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.bkl_sink()};
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
         const auto operation = [&]() -> Status
         {
             if (!access.live()) return Status::denied("TCP dispatch lost captured image");
