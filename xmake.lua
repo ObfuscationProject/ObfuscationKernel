@@ -279,7 +279,8 @@ local function build_kernel_image(target)
         os.cp(boot_sector, path.join(target:targetdir(), "boot16.bin"))
 
         local payload_size = os.filesize(payload_bin)
-        local payload_capacity = 512 * 32 * 512
+        -- The loader's fixed extent (boot16.S BIOS_CHUNKS * 32 sectors): 16 MiB.
+        local payload_capacity = 1024 * 32 * 512
         if payload_size > payload_capacity then
             raise("kernel payload is too large: %d bytes > %d bytes", payload_size, payload_capacity)
         end

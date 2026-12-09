@@ -571,7 +571,7 @@ class NativeSignalProfile(unittest.TestCase):
                 path.write_bytes(saved)
 
     def test_bios_extent_requires_versioned_loader_and_exact_image_size(self):
-        capacity = 512 * 32 * 512
+        capacity = 1024 * 32 * 512
         boot = bytearray(512)
         boot[0x1f0:0x1f8] = b'OKB2' + capacity.to_bytes(4, 'little')
         boot[-2:] = b'\x55\xaa'
@@ -579,11 +579,19 @@ class NativeSignalProfile(unittest.TestCase):
         for size in (512 + capacity - 1, 512 + capacity + 512):
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'BIOS image'):
                 export_sdk.validate_bios_extent(boot, size)
-        for offset, value in ((0x1f0, ord('X')), (0x1f6, 0), (510, 0)):
+        # The extent's top byte (16 MiB = 0x01000000), the marker and the signature.
+        for offset, value in ((0x1f0, ord('X')), (0x1f7, 0), (510, 0)):
             corrupted = bytearray(boot)
             corrupted[offset] = value
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'BIOS boot sector'):
                 export_sdk.validate_bios_extent(corrupted, 512 + capacity)
+        # The earlier 8 MiB loader record is not this loader's extent.
+        earlier = 512 * 32 * 512
+        old = bytearray(boot)
+        old[0x1f0:0x1f8] = b'OKB2' + earlier.to_bytes(4, 'little')
+        for size in (512 + earlier, 512 + capacity):
+            with self.subTest(earlier=size), self.assertRaisesRegex(ValueError, 'BIOS'):
+                export_sdk.validate_bios_extent(old, size)
 
     def test_all_architecture_modes(self):
         for arch in ARCHES:

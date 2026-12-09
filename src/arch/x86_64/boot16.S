@@ -1,10 +1,13 @@
-// Read a fixed 8 MiB payload in 16 KiB BIOS transfers. Each transfer uses a
-// low-memory bounce buffer, followed by a protected-mode copy above 1 MiB.
-// This avoids overwriting the EBDA, VGA aperture, BIOS ROM or this boot sector.
+// Read a fixed 16 MiB payload in 16 KiB BIOS transfers. Each transfer uses a
+// low-memory bounce buffer (0x8000-0xbfff), followed by a protected-mode copy
+// to 1 MiB and up, so the payload fills [0x100000, 0x1100000). This avoids
+// overwriting the EBDA, VGA aperture, BIOS ROM, this boot sector, the e820
+// table at 0x5000 and the stack below 0x7000. The extent was 8 MiB until the
+// x86_64 debug kernel with smp_hotplug_test outgrew it (smp-scaling WP7b).
 .code16
 .section .text
 .global _start
-.equ BIOS_CHUNKS, 512
+.equ BIOS_CHUNKS, 1024
 _start:
     cli
     xor %ax, %ax
@@ -185,7 +188,8 @@ kernel_entry:
     ljmp $0x08, $0x00101000
 
 // Versioned extent record consumed by the SDK exporter and OS image builder.
-// A BIOS image without this record is the earlier fixed 4 MiB format.
+// A BIOS image without this record is the earlier fixed 4 MiB format; the
+// record declares 8 MiB (earlier SDKs) or 16 MiB (this loader).
 .org 0x1f0
     .ascii "OKB2"
     .long BIOS_CHUNKS * 32 * 512
