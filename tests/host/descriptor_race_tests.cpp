@@ -223,23 +223,35 @@ void close_versus_pinned_read()
 // (release_unless_last); a last one stays with the pin until reset() (the
 // kernel takes its lock for it), so the provider, socket and terminal
 // release never runs from the unlocked drop. Either order retires the
-// description exactly once.
+// description exactly once. Rounds continue past the usual budget until both
+// orders occurred (race_coverage.hpp).
 void close_versus_pin_drop()
 {
     Fixture f;
     const auto pid = f.process();
     auto &resources = f.resources(pid);
-    constexpr usize rounds = 20000;
+    test::CoverageRounds rounds{20000, 200000};
+    // A round's plan, published by CPU 0 before the round's first gate.
+    enum : u8
+    {
+        run = 1,
+        dropper_late = 2, // CPU 0 is nudged before it drops the pin.
+        closer_late = 4,  // CPU 1 is nudged before it closes.
+    };
+    std::atomic<u8> plan{0};
     Barrier barrier{2};
     std::atomic<usize> dropped{0}, kept{0};
     Order order;
     std::array<i32, 2> fds{};
     std::thread closer([&] {
         const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0; round < rounds; ++round)
+        for (usize round = 0;; ++round)
         {
             barrier.arrive_and_wait();
+            const auto step = plan.load(std::memory_order_acquire);
+            if (!(step & run)) break;
             delay(round, 1);
+            if (step & closer_late) test::nudge();
             order.before(round, 1);
             CHECK(f.scheduler.close_descriptor(resources, fds[0]));
             order.after(round, 1);
@@ -248,8 +260,19 @@ void close_versus_pin_drop()
     });
     {
         const smp::ScopedHostedCpu cpu{0};
-        for (usize round = 0; round < rounds; ++round)
+        for (usize round = 0;; ++round)
         {
+            const bool more = rounds.next(dropped.load() > 0 && kept.load() > 0);
+            // A nudged extension round delays the drop while the close never
+            // came first, else the close.
+            u8 step = more ? run : 0;
+            if (rounds.nudged()) step |= kept.load() == 0 ? dropper_late : closer_late;
+            plan.store(step, std::memory_order_release);
+            if (!more)
+            {
+                barrier.arrive_and_wait();
+                break;
+            }
             auto created = f.scheduler.create_pipe(resources);
             CHECK(created);
             fds = created.value();
@@ -258,6 +281,7 @@ void close_versus_pin_drop()
             CHECK(pinned && pinned.referenced() && pinned.id() == reader);
             barrier.arrive_and_wait();
             delay(round, 0);
+            if (step & dropper_late) test::nudge();
             order.before(round, 0);
             const bool gone = pinned.release_unless_last();
             order.after(round, 0);
@@ -281,9 +305,11 @@ void close_versus_pin_drop()
         }
     }
     closer.join();
+    std::printf("close_vs_pin_drop rounds=%zu min_rounds=%zu dropped=%zu kept=%zu\n", rounds.rounds(),
+                rounds.minimum(), dropped.load(), kept.load());
+    std::fflush(stdout);
     CHECK(dropped.load() > 0 && kept.load() > 0);
     expect_clean_checks();
-    std::printf("close_vs_pin_drop rounds=%zu dropped=%zu kept=%zu\n", rounds, dropped.load(), kept.load());
 }
 
 // Two threads opening at once (spec 4.13): each reserves the lowest free
