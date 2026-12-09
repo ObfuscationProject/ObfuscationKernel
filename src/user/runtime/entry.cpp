@@ -2179,7 +2179,11 @@ bool step(Kernel &kernel)
         std::optional<net::ServiceScope> net_service;
         if (!route.free && (route.family == smp::KernelFamily::net || owns_net_state(*process, *running)))
             net_service.emplace();
-        if (!route.free)
+        // A free call ran already (free_call); the chain below is the locked
+        // dispatch. (Written as an empty branch so the chain's own else
+        // clauses bind unambiguously.)
+        if (route.free) {}
+        else
         // Captured Linux ownership precedes signal-call/frame decoding and all
         // synchronous continuations. Resume never rereads syscall arguments.
         if (const auto object = linux_udp_receive_object(chosen.pid, chosen.tid); object.pool)
