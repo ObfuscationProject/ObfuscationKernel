@@ -86,6 +86,9 @@ struct TtyEmitSink
     usize put(std::span<const std::byte> bytes)
     {
         emit({reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+        // User output is not diagnostic text: it reaches the console now,
+        // even without a newline (a prompt), not at the step's end.
+        flush_emit();
         return bytes.size();
     }
 };
@@ -287,6 +290,8 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
                 emit({reinterpret_cast<const char *>(output.data()), moved.produced});
                 pending = pending.subspan(moved.consumed);
             }
+            // User output reaches the console now (TtyEmitSink::put).
+            flush_emit();
             position += count;
             written += count;
         }
