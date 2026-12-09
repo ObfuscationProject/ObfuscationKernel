@@ -19,7 +19,7 @@
 // tty, net, poll) and getrandom. The runtime's route still sends a call to
 // the lock (a bail-out) where its handler is not lock-safe yet: a caller
 // with sibling threads, a call in progress, a signal mask for a wait (see
-// SMP_SCALING_WP7a.md).
+// SMP_SCALING_WP7A.md).
 #include "ok/abi/linux_profile_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
