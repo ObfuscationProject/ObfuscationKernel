@@ -2270,9 +2270,15 @@ bool step(Kernel &kernel)
         // A locked socket call or a socket wait's resume holds the network
         // service gate (after the kernel lock: rank order) until its dispatch
         // returned (WP7a).
+        // The dispatch chain below asks the signal calls first
+        // (private_signal_call) and a socket call may raise a signal: the
+        // signal gate (12) is held before the network gate (13).
         std::optional<net::ServiceScope> net_service;
         if (!route.free && (route.family == smp::KernelFamily::net || owns_net_state(*process, *running)))
+        {
+            if (!signals) signals.emplace();
             net_service.emplace();
+        }
         // A free call ran already (free_call); the chain below is the locked
         // dispatch. (Written as an empty branch so the chain's own else
         // clauses bind unambiguously.)
