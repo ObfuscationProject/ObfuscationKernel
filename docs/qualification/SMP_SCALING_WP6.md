@@ -1,19 +1,42 @@
 # SMP scaling WP6: the step skeleton off the big kernel lock
 
-Skeleton package of the smp-scaling work (spec sections 1, 4.8, 4.10, 5, 7
-WP6 and 8 "Subsumed in WP6"). The native step no longer runs under the big
-kernel lock (BKL) on any CPU: selection, the resume of a thread whose wait
-finished without a lock-protected record, user entry, capture, the
-copy-on-write fault, the syscalls of the converted families, the write-back
-and `put_prev` run without it, and the step takes it only for the work that
-still needs it. Kernel sections are off (their code stays until WP7c), and
-`OK_SMP_KERNEL` changes format once, with the paired OS parser. Baseline:
-554470d (waves A and B integrated with kernel main e87567e). The module ABI
-and UAPI numbers are not changed; exported layouts change (`PosixService`,
+## Scope
+
+WP6 is the skeleton package of the smp-scaling work: the spec's section 7
+row "WP6 Skeleton off the BKL" with sections 1 (the shutdown wait on the
+CPU slots), 4.8 (the frozen check at the dispatch acquire), 4.10 (the
+housekeeping turn), 5 (the one `OK_SMP_KERNEL` format change with the
+paired OS parser) and 8 ("Subsumed in WP6": section admission off, the
+section code kept until WP7c). The row asks for: the native step on every
+CPU without the BKL (`ok_smp_secondary_step`, CPU 0's userland step,
+`enter_unlocked` no longer unlocking and relocking); dispatch by
+`bkl_required` with the serving acquire and the frozen check; housekeeping
+under the conditional BKL; the flip of identity and clock, ext4 file I/O,
+futex, the sleeps, the signal syscalls, timers, the affinity calls,
+set_tid_address and the robust list, the map changes and copy-on-write
+faults; the per-process drain and the (pid, tid) scan with `legacy_select`
+deleted; and the stress probe's `OK_SMP_MM` races. The earlier packages
+point here for the same items (WP0B and WP4C "until WP6", entry.cpp's
+`OK_LEGACY_SELECT` scan and `dispatch_policy.hpp`, which no caller consulted
+before). What this package leaves to WP7a/b/c is listed under the
+deviations.
+
+The native step no longer runs under the big kernel lock (BKL) on any CPU:
+selection, the resume of a thread whose wait finished without a
+lock-protected record, user entry, capture, the copy-on-write fault, the
+syscalls of the converted families, the write-back and `put_prev` run
+without it, and the step takes it only for the work that still needs it.
+Kernel sections are off (their code stays until WP7c), and `OK_SMP_KERNEL`
+changes format once, with the paired OS parser. Baseline: 554470d (waves A
+and B integrated with kernel main e87567e); rebased onto 0a9aa30 (the race
+coverage rounds and the hotplug failure report) for integration, see
+"Rebase onto 0a9aa30" below. The module ABI and UAPI numbers are not
+changed (ABI 83 was taken on main meanwhile; smp-scaling takes 84 when it
+merges main); exported layouts change (`PosixService`,
 `CopyOnWriteStats`, `PendingSignals`, the new evidence arrays in
 `kernel_section.hpp`), so every OS object is rebuilt against this SDK.
 
-## What changed
+## What it adds
 
 - **The step's lock hold** (`src/user/runtime/step_lock.hpp`,
   `BasicStepLock`). A step starts without the BKL and takes it, with the
@@ -259,7 +282,9 @@ window, and the positioned O_APPEND write's size-then-write.
   single-threaded caller has no sibling records; its free mmap, munmap,
   mprotect and brk only compare other processes' records. Copy-on-write
   faults are free for every process. A file mapping is a bail-out (it reads
-  its description outside the pin).
+  its description outside the pin). No WP7 row names this; it stays open
+  until the origin records get their own lock (a candidate for WP7b, which
+  owns fork and exec's space replacement).
 - **Housekeeping on CPU 0 runs on every pass**, not only when an event word
   is set (spec 4.10): the sweeps have no per-kind event words yet. CPU 0
   waits for the BKL for them; secondaries run them only when a deadline is
@@ -282,6 +307,14 @@ window, and the positioned O_APPEND write's size-then-write.
 - **`smp_hotplug_test`/user hotplug offline** still run under the BKL and may
   now overlap a leaving CPU's lock-free step; the closed queue and
   `put_prev` cover it (WP7b moves them under the hotplug turn).
+
+Left for the next packages, in short: WP7a flips the I/O families (fd, VFS,
+pipe, AF_UNIX, tty, poll, UDP/TCP), moves bottom halves and the pin's last
+release off the BKL, and with them the device-wait polling; WP7b flips the
+lifetime calls, the signal and timer syscalls (after the signal state moves
+under its own lock), hotplug under the hotplug turn, and removes the shadow
+predicate; WP7c deletes the section machinery and renames `smp_sections` to
+`smp_unlocked`.
 
 ## Tests
 
@@ -397,3 +430,61 @@ and `.../r2`.
   the suite keeps the runner quarantined for its shared mode, which still
   fails for its recorded reason).
 - OS `tests/tools/test_smp_stress_runner.py`: 6 tests OK.
+
+### Rebase onto 0a9aa30 (integration round)
+
+The package was first built on 554470d and is integrated on top of
+0a9aa30 (`53b8f21`, the hosted race models repeat their rounds until every
+interleaving occurred, `tests/host/race_coverage.hpp`; `873a64b`, a user
+hotplug request reports why it failed). The commits replay without source
+conflicts; the one test conflict (`group_transition_tests.cpp` includes
+both `race_coverage.hpp` and `step_lock.hpp`) is resolved by keeping both.
+The WP6 race models follow the new round style:
+
+- `exec_quiesces_free_siblings` runs 3000 claims and then up to 30000 until
+  the lock was released, a locked call was refused at the acquire, one ran
+  locked and one ran free; nudged extension rounds leave the siblings time
+  to reach their locked calls before the next claim.
+- `housekeeping_token_exclusion`'s contended part gives each host CPU 20000
+  passes and then up to 200000 until a secondary won a turn and a turn
+  released the BKL; CPU 0's nudged passes leave the lock to the
+  secondaries. On a host that runs all four threads on one CPU the
+  secondaries' passes can still all fall inside CPU 0's released windows
+  (the token refuses them), so that run ends at the bound and fails its
+  coverage check, as the fixed budget did before; the forced cases above
+  it cover the skip and the token refusal deterministically.
+- `close_versus_pin_drop` runs 20000 rounds and then up to 200000 until
+  both orders occurred, nudging the dropper while the close never came
+  first and the closer otherwise.
+
+Each model prints its rounds (and minimum) before its checks. The OS side
+(`test_smp_stress.py`, `smp_stress.c`) is the same change as above,
+replayed onto the OS branch's `129508c` without conflicts.
+
+Validation of the rebased sources (kernel `f00522e` plus the model
+conversion; OS `79363c7`). Logs under
+`~/.cache/smp-scaling/waveC/WP6/logs/r3`, receipts in ObfuscationEvidence.
+
+- Stress gates (`r3`), the review round's matrix: on x86_64, aarch64 and
+  rv64 debug `--user-hotplug` at 2 and 4 vCPUs, release `--user-hotplug`
+  at 2 and 4, `futex_smp_atomic` at 2, `smp_hotplug_test` with
+  `--require-hotplug` at 2, `smp_sections=n` at 2 (x86_64 also at 4);
+  x86_64 also the stress probe at `-smp 1` and the CPU sysfs probe at 4;
+  arm32 (UP) the stress probe and the CPU sysfs probe at 1: 26/26 pass,
+  `scale/checks.py` ALL-OK (every check counter 0, `max_lock_depth` 5 in
+  debug kernels, `unqueued=0`, every converted family free and never under
+  the BKL, the bail families adding up to `bail_outs`, the `smp_sections=n`
+  runs with nothing free). x86_64 at 4 vCPUs: `free_syscalls=19738
+  free_concurrent=11509 max_free_parallel=4 bail_outs=6126` (bail-outs
+  `file_io` 1530, `mm` 4356, `affinity` 240). User hotplug: no failures,
+  no wedged or orphaned CPUs in any run.
+- `xmake test` at `-smp 1` on the ten profiles and at 2 and 4 on x86_64,
+  aarch64 and rv64: 16/16 `OK_TEST_PASS`.
+- Distro boots of the ten profiles at `-smp 1` (`distro10.sh`): 10/10.
+- Hosted suite: 178 pass, 0 fail, 59 not run (inputs, quarantine, ext4
+  fixture). `test_group_transition.py` and `test_descriptor_races.py` rerun
+  on the final model sources: ten profiles each, pass.
+- `test_static_dispatch.py` (ten profiles) and
+  `test_kernel_section_protocol.py` (debug and release): pass.
+- `test_net_runtime.py --sanitize`: 18/18.
+- OS `tests/tools/test_smp_stress_runner.py`: 7 tests OK.
