@@ -1272,7 +1272,7 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     // sibling thread could close the slot meanwhile.
     // The route keeps the pin whatever it decides: the step drops it, and
     // its reference may be the description's last (a sibling closed the
-    // slot), which runs under the kernel lock (drop_route_pin).
+    // slot); that release needs no kernel lock (drop_route_pin).
     auto &pinned = route.pinned.emplace(
         kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() > 1));
     const auto *description = pinned.get();
@@ -1300,19 +1300,13 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     route.free = true;
 }
 
-// Drops a route's pin (spec 3.6): a reference that is not the description's
-// last goes without the kernel lock; a last one (a sibling closed the slot
-// during the call) releases the description's node, socket or terminal and
-// runs under the lock until WP7a converts the descriptor families.
-template <typename Lock> void drop_route_pin(Lock &lock, SyscallRoute &route)
+// Drops a route's pin (spec 3.6) with or without the kernel lock. A last
+// reference (a sibling closed the slot during the call) releases the
+// description's node, terminal, socket path or socket here: since WP7a each
+// of those releases runs under its own lock (provider gates, tty,
+// ofd_table, the network service gate), as a free close's does.
+void drop_route_pin(SyscallRoute &route)
 {
-    if (!route.pinned) return;
-    if (!lock.held() && route.pinned->release_unless_last())
-    {
-        route.pinned.reset();
-        return;
-    }
-    lock.take();
     route.pinned.reset();
 }
 
@@ -2173,7 +2167,7 @@ bool step(Kernel &kernel)
             smp::detail::owner_add(smp::evidence_cpus[cpu].frozen_skips);
             running->syscall_deferred = true;
             running->syscall_delay_slot = linux_udp_delay_slot;
-            drop_route_pin(lock, route);
+            drop_route_pin(route);
             put_prev();
             return runtime_failure.ok();
         }
@@ -2359,7 +2353,7 @@ bool step(Kernel &kernel)
                 finish(kernel, chosen.pid, 127);
             }
         }
-        drop_route_pin(lock, route);
+        drop_route_pin(route);
     }
     settle_park(kernel, lock, cpu);
     put_prev();

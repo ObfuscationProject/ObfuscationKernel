@@ -249,11 +249,11 @@ void close_versus_pinned_read()
 }
 
 // A free syscall's pin dropped against a sibling's close (smp-scaling WP6,
-// entry.cpp drop_route_pin): a CPU without the kernel lock drops its
-// reference only when it is not the description's last
-// (release_unless_last); a last one stays with the pin until reset() (the
-// kernel takes its lock for it), so the provider, socket and terminal
-// release never runs from the unlocked drop. Either order retires the
+// entry.cpp drop_route_pin): release_unless_last drops a reference that is
+// not the description's last; a last one stays with the pin until reset(),
+// which since WP7a runs that release without the kernel lock too: the model
+// runs with the kernel-lock check armed (FreePaths), so a release site that
+// still needed the lock would count bkl_asserts. Either order retires the
 // description exactly once. Rounds continue past the usual budget until both
 // orders occurred (race_coverage.hpp).
 void close_versus_pin_drop()
@@ -261,6 +261,7 @@ void close_versus_pin_drop()
     Fixture f;
     const auto pid = f.process();
     auto &resources = f.resources(pid);
+    const FreePaths free_paths;
     test::CoverageRounds rounds{20000, 200000};
     // A round's plan, published by CPU 0 before the round's first gate.
     enum : u8
@@ -307,7 +308,7 @@ void close_versus_pin_drop()
             auto created = f.scheduler.create_pipe(resources);
             CHECK(created);
             fds = created.value();
-            const auto reader = f.description(pid, fds[0]);
+            const auto reader = f.description(resources, fds[0]);
             auto pinned = f.scheduler.pin_descriptor(resources, fds[0], true);
             CHECK(pinned && pinned.referenced() && pinned.id() == reader);
             barrier.arrive_and_wait();
@@ -324,7 +325,8 @@ void close_versus_pin_drop()
             else
             {
                 // The close came first: the pin holds the last reference and
-                // the description is still live until the locked reset.
+                // the description is still live until the reset, which
+                // releases it without the kernel lock.
                 CHECK(pinned && pinned.referenced() && pinned->used && pinned->references == 1);
                 CHECK(f.scheduler.open_description(reader) == pinned.get());
                 CHECK(pinned.reset());

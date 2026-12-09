@@ -643,7 +643,8 @@ class PinnedDescription final
     Status reset();
     // Drops the pin unless its reference is the description's last (a sibling
     // closed the slot meanwhile): true when the pin is gone, false when it
-    // still holds that reference, for a reset() under the kernel lock.
+    // still holds that reference, for a reset(). (Since WP7a a reset() may
+    // run the last release without the kernel lock.)
     [[nodiscard]] bool release_unless_last();
 
   private:
@@ -903,8 +904,9 @@ class SchedulerState
     Status release_description(u16 id);
     // Drops one reference of `id` only when it is not the last one (the
     // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would be the last. A CPU without the kernel lock drops
-    // a pin this way and leaves a last release to the lock (WP7a).
+    // when a release would be the last, which the caller then runs through
+    // the pin's reset() (WP6 left that release to the kernel lock; since WP7a
+    // it needs none).
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources &resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources &resources, i32 fd);
