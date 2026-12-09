@@ -424,9 +424,14 @@ void offline_versus_affinity()
                 picks.fetch_add(1, std::memory_order_relaxed);
             }
         });
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    // Until every side made progress (race_coverage.hpp).
+    const auto ran = test::run_until_covered(std::chrono::milliseconds(1500), std::chrono::seconds(30), [&] {
+        return offlines.load() > 100 && changes.load() > 100 && picks.load() > 1000;
+    });
     stop.store(true, std::memory_order_release);
     for (auto &worker : workers) worker.join();
+    std::printf("offline_vs_affinity ms=%zu\n", ran);
+    std::fflush(stdout);
     CHECK(f.scheduler.online_cpus() == (1u << cpus) - 1);
     for (const auto &ref : threads)
     {
