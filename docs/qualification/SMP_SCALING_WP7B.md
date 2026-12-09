@@ -472,8 +472,10 @@ fail; each such step was rerun and the reruns are what is reported.
   over the 8 MiB BIOS payload extent (`kernel payload too large: 8391576 >
   8388608` in the OS `kernel_sdk.py assemble`); the same configuration at
   WP7a was 8,371,096. Every other x86_64 configuration fits, and the knob
-  gates pass on aarch64 and rv64. Either the payload extent or the debug
-  kernel's size has to change; see the report.
+  gates pass on aarch64 and rv64. Resolved after this package by raising the
+  BIOS loader extent to 16 MiB (`376a6b7`, OS `cc9ec30`): the x86_64 gate
+  set, `smp_hotplug_test` with `--require-hotplug` included, then passed
+  (11/11 with arm32, ALL-OK; logs in `~/.cache/smp-scaling/waveC/BIOS16`).
 - **4-vCPU repeats (`s3`)**: debug `--user-hotplug` at 4 vCPUs, four runs
   each on aarch64 and rv64 (on top of `s2`'s): 8/8 pass, ALL-OK.
 - `xmake test` at `-smp 1` on the ten profiles and at 2 and 4 on x86_64,
