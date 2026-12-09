@@ -487,7 +487,11 @@ fail; each such step was rerun and the reruns are what is reported.
   maintenance console): 6/6 pass. The getty/login lane
   (`test_getty_login.py`) was not run: it needs the pinned Linux journal
   activation image (`--linux_journal_image`), which is not on this host.
-- Hosted suite: HOSTED
+- Hosted suite on `ad0a5b6`: 179 pass, 0 fail, 59 not run (inputs,
+  quarantine, ext4 fixture). An earlier pass on `4cb1f86` had one failure,
+  a gcc internal compiler error while building `test_native_futex_bucket.py`
+  (`native_udp.cpp:302:1: internal compiler error: Segmentation fault`),
+  which passed on rerun.
 - `test_net_runtime.py --sanitize`: 18/18. `test_native_futex_bucket.py`,
   `test_native_exec_eviction.py`, `test_wait_park_race.py`,
   `test_static_dispatch.py` and `test_kernel_section_protocol.py` pass.
