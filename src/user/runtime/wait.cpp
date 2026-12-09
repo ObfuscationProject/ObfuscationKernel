@@ -731,7 +731,6 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
         if (wait->timeout.complete(now.value(), armed.value()))
             return done(poll_output(space, *wait) ? 0 : -14);
     }
-    *entry = {pid, current->tid, object};
     auto armed = arm_poll(kernel, *current, object, *wait, false);
     if (!armed) return done(armed.status().code() == StatusCode::invalid_argument ? -22 : error(armed.status()));
     // Ready between the first check and the links: complete now.
@@ -741,6 +740,13 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
         wait->syscall = poll_syscall_number(current->native_frame, wait->select_sets);
         wait->resume = current->native_frame.pc;
     }
+    // Published only once armed, as the pipe, PTY and child waits are: since
+    // WP7a a free poll arms without the kernel lock while housekeeping's
+    // prune_poll_waits runs under it on another CPU, and a published entry
+    // whose ticket is not yet the thread's looks replaced to the prune, which
+    // would cancel the poll under its arm (freeing the object and dropping the
+    // channel link the arm just made: a lost wake).
+    *entry = {pid, current->tid, object};
     emit_poll_arm(*wait);
     complete = false;
     return 0;
