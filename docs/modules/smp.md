@@ -456,6 +456,7 @@ OK_SMP_KERNEL_FREE_SYSCALLS scope=hardware getpid= gettid= clock_gettime= clock_
 OK_SMP_KERNEL_FREE_FAMILIES scope=hardware identity= clock= file_io= fd= vfs= pipe= unix= tty= net= poll= futex= sleep= signal= timer= mm= cow_fault= process= wait= affinity= hotplug= other=
 OK_SMP_KERNEL_BKL_FAMILIES scope=hardware <the same names>
 OK_SMP_KERNEL_BAIL_FAMILIES scope=hardware <the same names>
+OK_SMP_KERNEL_FREE_FAMILY_CPUS scope=hardware <the same names: on how many CPUs each ran free>
 OK_SMP_KERNEL_CHECKS scope=hardware debug=<0|1> lock_violations= bkl_asserts= ... max_lock_depth=
 ```
 
@@ -469,7 +470,22 @@ and never took the lock. The family lines count every dispatched syscall,
 and every copy-on-write fault, as free, held or a bail-out (a call of an
 unlocked row that a runtime check sent to the lock: a descriptor that is not
 an ext4 file, a caller with sibling threads for an address-space change,
-another thread's affinity); `bail_outs` is their total. The
+another thread's affinity); `bail_outs` is their total. Since WP7a the I/O
+families (`fd vfs pipe unix tty net poll`) and getrandom are unlocked rows
+too: a newly trapped call of them runs free when its caller has no sibling
+thread, no call in progress and no console descriptor (otherwise a
+bail-out), and a free handler that reaches work still under the lock before
+any side effect (signal generation of a background terminal call, another
+process's terminal association, a module's syscall handler, a namespace
+held by a mount) asks for the whole call to run again under it
+(`smp::request_locked_retry`, a bail-out). A continuation of such a call (a
+pipe or PTY wait's resume) runs under the lock and counts as a bail-out of
+its family. Socket calls, their waits, the UDP and TCP services and the link
+poller hold the network service gate (`include/ok/net/service_gate.hpp`,
+class B rank `net_service` 12) instead of the lock; bottom halves run
+without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
+Kernel diagnostic text is staged per CPU and written a whole line at a
+time, so lines of free CPUs never interleave on the console. The
 `smp_sections=n` build (later `smp_unlocked=n`) prints the same lines with
 nothing free. `OK_SMP_KERNEL_CHECKS` lists the assertion counters of
 `docs/qualification/SMP_SCALING_WP0A.md`; the OS gate
