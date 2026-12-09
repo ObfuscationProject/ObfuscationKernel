@@ -2242,9 +2242,16 @@ bool step(Kernel &kernel)
         // before the result is published (signal state, WP7b).
         if (const auto owed = route.free ? take_free_sigpipe() : 0)
         {
+            // Only pipe and socket calls owe one; neither holds the signal gate
+            // here, which ranks above the kernel lock.
             lock.take();
             queue_pipe_sigpipe(kernel, *process, owed);
         }
+        // The kernel lock ranks below the signal gate: a retried call gives the
+        // gate back before it takes the lock and holds it again after.
+        const bool retry_signals = !route.free && route.bail_out && trapped_this_step && !lock.held() &&
+                                   signals.has_value();
+        if (retry_signals) signals.reset();
         if (!route.free && route.bail_out && trapped_this_step && !lock.held() && lock.take_for(chosen.pid))
         {
             // A retried call whose group froze while it waited for the lock:
@@ -2257,6 +2264,7 @@ bool step(Kernel &kernel)
             put_prev();
             return runtime_failure.ok();
         }
+        if (retry_signals) signals.emplace();
         smp::count_syscall_family(route.family, route.free, route.bail_out);
         if (route.free && route.named) smp::count_free_syscall(*route.named);
         // A locked socket call or a socket wait's resume holds the network
@@ -2399,6 +2407,9 @@ bool step(Kernel &kernel)
                 })
             : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
         }
+        // Released in reverse rank order: the network gate (13), then the
+        // signal gate (12).
+        net_service.reset();
         signals.reset();
         // A free call leaves its process and thread in place; a locked one
         // (exit, exec) may have ended them: look again under the lock.
