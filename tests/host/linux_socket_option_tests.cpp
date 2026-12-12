@@ -1,5 +1,6 @@
 // Socket option names and errno values of the Linux personality on all ten
-// profiles (ok/abi/linux_tcp_data.hpp) against the musl 1.2.5 values:
+// profiles (ok/abi/linux_tcp_data.hpp) against the musl 1.2.5 values
+// (SO_BROADCAST and SO_BINDTODEVICE included, SOL_UDP from netinet/udp.h):
 // include/sys/socket.h and arch/{mips,mips64}/bits/socket.h (PowerPC keeps
 // the generic numbers of these options), netinet/tcp.h, and each profile's
 // bits/errno.h. Value model only; no guest executes here.
@@ -42,6 +43,9 @@ template <lu::Profile P> void profile(usize &mips_profiles)
         for (usize j = i + 1; j < options.size(); ++j) CHECK(options[i] != options[j]);
     // SOL_SOCKET never collides with SOL_IP (0), SOL_TCP (6), SOL_UDP (17) or SOL_IPV6 (41).
     for (u32 level : {0u, lu::tcp_sol_tcp, 17u, 41u}) CHECK(got.sol_socket != level);
+    // UDP: SO_BROADCAST (MIPS 0x20), SO_BINDTODEVICE (25 everywhere), distinct from the rest.
+    CHECK(lu::tcp_so_broadcast[at] == (renumbered ? 0x20u : 6u) && lu::tcp_so_bindtodevice[at] == 25u);
+    for (u32 option : options) CHECK(option != lu::tcp_so_broadcast[at] && option != lu::tcp_so_bindtodevice[at]);
     CHECK(lu::tcp_errno_enoprotoopt[at] == (renumbered ? 99u : 92u));
     CHECK(lu::tcp_errno_econnaborted[at] == (renumbered ? 130u : 103u));
     CHECK(lu::tcp_errno_eisconn[at] == (renumbered ? 133u : 106u));
@@ -50,7 +54,7 @@ template <lu::Profile P> void profile(usize &mips_profiles)
 
 int main()
 {
-    CHECK(lu::tcp_sol_tcp == 6 && lu::tcp_nodelay == 1);
+    CHECK(lu::tcp_sol_tcp == 6 && lu::tcp_nodelay == 1 && lu::tcp_sol_udp == 17);
     // The native personality uses the generic numbers.
     CHECK(OK_SOL_SOCKET == generic.sol_socket && OK_SO_TYPE == generic.type && OK_SO_ERROR == generic.error);
     CHECK(OK_SO_REUSEADDR == generic.reuse_address && OK_SO_KEEPALIVE == generic.keep_alive);

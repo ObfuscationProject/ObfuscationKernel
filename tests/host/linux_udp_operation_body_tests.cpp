@@ -232,7 +232,11 @@ template<lu::Profile P> void binds()
     run(2,40000,{},15,lu::UdpErrno::e_inval);run(2,40000,{},128,lu::UdpErrno::e_fault,true);
     run(10,40000,{},16,lu::UdpErrno::e_afnosupport);run(0,40000,udp_link.local_ip,16,lu::UdpErrno::e_afnosupport);
     run(2,40000,udp_link.peer_ip,16,lu::UdpErrno::e_addrnotavail);
-    run(2,100,{},16,lu::UdpErrno::e_acces);
+    // Ports below 1024 need euid 0 (CAP_NET_BIND_SERVICE).
+    const auto root=f.process().credentials();
+    f.process().set_credentials({.uid=1000,.gid=1000,.euid=1000,.egid=1000});
+    run(2,100,{},16,lu::UdpErrno::e_acces);run(2,1023,{},16,lu::UdpErrno::e_acces);
+    f.process().set_credentials(root);
     Memory good;good.address<P>(0,40000,{},128);CHECK(f.run<P>(good,{.call=lu::UdpCall::bind,.fd=3,.address=address_at,.address_length=128}));
     CHECK(f.value==0);CHECK(good.events[0].size==128);
     Memory repeat;repeat.address<P>(2,40001,{});CHECK(f.run<P>(repeat,{.call=lu::UdpCall::bind,.fd=3,.address=address_at,.address_length=16}));
@@ -241,6 +245,13 @@ template<lu::Profile P> void binds()
     CHECK(f.value==error<P>(lu::UdpErrno::e_addrinuse));
     Memory zero;CHECK(f.run<P>(zero,{.call=lu::UdpCall::bind,.fd=4,.address=lu::Codec<P>::word_mask,.address_length=0}));
     CHECK(f.value==error<P>(lu::UdpErrno::e_inval)&&zero.calls==0);
+    // As euid 0 a privileged port binds (a DHCP client's 68).
+    Fixture privileged;privileged.socket<P>();CHECK(privileged.process().credentials().euid==0);
+    Memory dhcp;dhcp.address<P>(2,68,{});
+    CHECK(privileged.run<P>(dhcp,{.call=lu::UdpCall::bind,.fd=3,.address=address_at,.address_length=16}));
+    CHECK(privileged.value==0);
+    const auto bound=privileged.network.binding(privileged.endpoint()).value();
+    CHECK(bound.bound&&bound.port==68&&bound.address.unspecified());
     // The accepted autobind successor supports port zero; preserve this model
     // as a current positive ephemeral-bind check rather than a stale rejection.
     Fixture ephemeral;ephemeral.socket<P>();Memory dynamic;dynamic.address<P>(2,0,{});
@@ -370,6 +381,20 @@ template<lu::Profile P> void bounded_description_and_nonblock()
     CHECK(f.value==error<P>(lu::UdpErrno::e_opnotsupp)&&f.queued()==1&&blocking.calls==0);
     Memory dontwait;CHECK(f.run<P>(dontwait,{.call=lu::UdpCall::recvfrom,.fd=3,.payload=payload_at,.count=1,
             .flags=*lu::UdpConstants<P>::message(lu::UdpMessage::dontwait)}));CHECK(f.value==1&&f.queued()==0);
+    // A blocking send never waits: it is sent at once, and a full device
+    // ring is ENOBUFS (EAGAIN stays the nonblocking answer).
+    const auto submitted=f.submits;
+    Memory send;send.address<P>(2,42000,udp_link.peer_ip);
+    CHECK(f.run<P>(send,{.call=lu::UdpCall::sendto,.fd=3,.payload=payload_at,.count=1,.address=address_at,.address_length=16}));
+    CHECK(f.value==1&&f.submits==submitted+1);
+    f.submission=Status::would_block("synthetic full ring");
+    Memory full;full.address<P>(2,42000,udp_link.peer_ip);
+    CHECK(f.run<P>(full,{.call=lu::UdpCall::sendto,.fd=3,.payload=payload_at,.count=1,.address=address_at,.address_length=16}));
+    CHECK(f.value==error<P>(lu::UdpErrno::e_nobufs));
+    Memory again;again.address<P>(2,42000,udp_link.peer_ip);
+    CHECK(f.run<P>(again,{.call=lu::UdpCall::sendto,.fd=3,.payload=payload_at,.count=1,
+        .flags=*lu::UdpConstants<P>::message(lu::UdpMessage::dontwait),.address=address_at,.address_length=16}));
+    CHECK(f.value==error<P>(lu::UdpErrno::e_again));f.submission={};
 }
 
 template<lu::Profile P> void copy_endpoint_stability()
@@ -448,7 +473,14 @@ template<lu::Profile P> void ipv6_operations()
     bind(10,40000,{},16,lu::UdpErrno::e_inval);bind(10,40000,{},23,lu::UdpErrno::e_inval);
     bind(10,40000,{},129,lu::UdpErrno::e_inval);
     bind(2,40000,{},28,lu::UdpErrno::e_afnosupport);bind(0,40000,{},28,lu::UdpErrno::e_afnosupport);
-    bind(10,100,{},28,lu::UdpErrno::e_acces);bind(10,40000,mapped,28,lu::UdpErrno::e_inval);
+    {
+        // __inet6_bind: a port below 1024 needs euid 0.
+        const auto root=f.process().credentials();
+        f.process().set_credentials({.uid=1000,.gid=1000,.euid=1000,.egid=1000});
+        bind(10,100,{},28,lu::UdpErrno::e_acces);
+        f.process().set_credentials(root);
+    }
+    bind(10,40000,mapped,28,lu::UdpErrno::e_inval);
     bind(10,40000,remote,28,lu::UdpErrno::e_addrnotavail);bind(10,40000,router,28,lu::UdpErrno::e_addrnotavail);
     {
         Memory memory;memory.address<P>(2,40000,{});
