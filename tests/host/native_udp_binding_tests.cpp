@@ -71,7 +71,9 @@ void generation_and_failed_bind()
     CHECK(!service.bind(before_config.value(), {}, 40000));
     pure_query(service, before_config.value(), {});
     CHECK(service.configure(udp_link));
-    CHECK(!service.bind(before_config.value(), {}, 80));
+    // Port 0 is no binding; ports below 1024 are the system call layers'
+    // privilege policy (euid 0), so the service itself admits them.
+    CHECK(!service.bind(before_config.value(), {}, 0));
     CHECK(!service.bind(before_config.value(), udp_link.peer_ip, 40000));
     pure_query(service, before_config.value(), {});
     CHECK(service.bind(before_config.value(), udp_link.local_ip, 40000));
