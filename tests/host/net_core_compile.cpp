@@ -76,3 +76,46 @@ void compile_net_core_probe(ok::net::LinkProbe &probe, ok::net::EthernetInterfac
     struct Iss { ok::Result<ok::u32> operator()(ok::net::tcp::Endpoint, ok::net::tcp::Endpoint) { return ok::u32{1}; } } iss;
     probe.step(nic, service, now, iss, [](std::string_view) {});
 }
+
+#include <ok/user/linux_interface_ioctl.hpp>
+
+// The interface ioctls over the profile's own layout (not executed).
+ok::i64 compile_net_core_interface_ioctl(ok::net::EthernetInterface &nic, ok::u64 request, ok::u64 argument,
+                                         std::span<ok::u8> memory)
+{
+    namespace lu = ok::abi::linux_user;
+#if defined(OK_ARCH_TARGET_I386)
+    constexpr auto profile = lu::Profile::i386;
+#elif defined(OK_ARCH_TARGET_AARCH64)
+    constexpr auto profile = lu::Profile::aarch64;
+#elif defined(OK_ARCH_TARGET_ARM32)
+    constexpr auto profile = lu::Profile::arm32;
+#elif defined(OK_ARCH_TARGET_RV64)
+    constexpr auto profile = lu::Profile::rv64;
+#elif defined(OK_ARCH_TARGET_RV32)
+    constexpr auto profile = lu::Profile::rv32;
+#elif defined(OK_ARCH_TARGET_LOONGARCH64)
+    constexpr auto profile = lu::Profile::loongarch64;
+#elif defined(OK_ARCH_TARGET_MIPS)
+    constexpr auto profile = lu::Profile::mips;
+#elif defined(OK_ARCH_TARGET_MIPS64)
+    constexpr auto profile = lu::Profile::mips64;
+#elif defined(OK_ARCH_TARGET_PPC)
+    constexpr auto profile = lu::Profile::ppc;
+#else
+    constexpr auto profile = lu::Profile::x86_64;
+#endif
+    const auto operation = lu::interface_ioctl(request);
+    if (!operation) return -25;
+    const auto in = [&](ok::u64 address, std::span<ok::u8> out) -> ok::Status {
+        if (address > memory.size() || out.size() > memory.size() - address) return ok::Status::fault();
+        for (ok::usize i = 0; i < out.size(); ++i) out[i] = memory[address + i];
+        return {};
+    };
+    const auto out = [&](ok::u64 address, std::span<const ok::u8> bytes) -> ok::Status {
+        if (address > memory.size() || bytes.size() > memory.size() - address) return ok::Status::fault();
+        for (ok::usize i = 0; i < bytes.size(); ++i) memory[address + i] = bytes[i];
+        return {};
+    };
+    return ok::user::native::linux_interface_ioctl<profile>(nic, true, *operation, argument, in, out);
+}

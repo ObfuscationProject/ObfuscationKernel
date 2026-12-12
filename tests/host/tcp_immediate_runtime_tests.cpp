@@ -707,6 +707,141 @@ void socket_options(Kernel &kernel, bool linux, u16 port)
     expect(invoke(kernel, group, 3, {static_cast<uptr>(fd)}) == 0);
     retire(kernel, group);
 }
+// The UDP paths a DHCP client takes through the configured runtime: UDP
+// setsockopt (SO_BROADCAST, SO_REUSEADDR, SO_BINDTODEVICE), privileged ports
+// for euid 0 only, broadcast with SO_BROADCAST (EACCES without), a blocking
+// send, and the interface ioctls that apply a lease. The interface is the
+// static link's 192.0.2.2/24 via 192.0.2.1 and is restored at the end.
+constexpr uptr ifreq_pointer = hw::user_begin + 1200, value_pointer = hw::user_begin + 1300;
+i64 interface_ioctl(Kernel &kernel, Group group, i32 fd, u32 request, net::wire::Ipv4 address = {}, u16 flags = 0)
+{
+    std::array<u8, 40> ifreq{}; std::memcpy(ifreq.data(), "eth0", 4);
+    if (request == 0x8914) std::memcpy(ifreq.data() + 16, &flags, 2);
+    else { const u16 family = 2; std::memcpy(ifreq.data() + 16, &family, 2); std::copy(address.begin(), address.end(), ifreq.begin() + 20); }
+    std::memcpy(mock::memory.data() + 1200, ifreq.data(), ifreq.size());
+    return invoke(kernel, group, 16, {static_cast<uptr>(fd), request, ifreq_pointer});
+}
+net::wire::Ipv4 ifreq_address()
+{
+    net::wire::Ipv4 out{}; std::memcpy(out.data(), mock::memory.data() + 1200 + 20, 4); return out;
+}
+i64 default_route(Kernel &kernel, Group group, i32 fd, bool add, net::wire::Ipv4 gateway)
+{
+    std::array<u8, 120> rt{}; // x86_64 struct rtentry
+    const u16 family = 2, flags = 3; // RTF_UP | RTF_GATEWAY
+    std::memcpy(rt.data() + 8, &family, 2); std::memcpy(rt.data() + 24, &family, 2); std::memcpy(rt.data() + 40, &family, 2);
+    std::copy(gateway.begin(), gateway.end(), rt.begin() + 28); std::memcpy(rt.data() + 56, &flags, 2);
+    std::memcpy(mock::memory.data() + 1200, rt.data(), rt.size());
+    return invoke(kernel, group, 16, {static_cast<uptr>(fd), add ? 0x890bU : 0x890cU, ifreq_pointer});
+}
+struct Frame { net::wire::Mac destination{}; net::wire::Ipv4 source{}, target{}; u16 port{}; };
+Frame last_frame()
+{
+    expect(extension.count != 0);
+    const usize slot = (extension.head + extension.count - 1) % extension.outgoing.size();
+    auto eth = net::wire::ethernet({extension.outgoing[slot].data(), extension.lengths[slot]}); CHECK(eth);
+    auto ip = net::wire::ipv4(eth.value().payload); CHECK(ip);
+    auto udp = net::wire::udp(ip.value()); CHECK(udp);
+    extension.head = extension.count = 0;
+    return {eth.value().destination, ip.value().source, ip.value().destination, udp.value().destination_port};
+}
+void udp_configuration(Kernel &kernel)
+{
+    const auto group = create(kernel, true);
+    const auto fd = invoke(kernel, group, 41, {2, OK_SOCK_DGRAM | OK_SOCK_NONBLOCK, 0}); expect(fd >= 3);
+    const auto f = static_cast<i32>(fd);
+    auto *process = kernel.scheduler().find(group.pid); CHECK(process);
+    const auto root = process->credentials();
+    const auto setopt = [&](u32 level, u32 option, i32 value, i32 length = 4) { return set_option(kernel, group, f, level, option, value, length); };
+    const auto getopt = [&](u32 level, u32 option) { const auto got = option_call(kernel, group, f, level, option); expect(got.result == 0); return got.value; };
+    // UDP setsockopt: the length first, then the level, then the int.
+    expect(setopt(OK_SOL_SOCKET, 6, 1, -1) == -22 && setopt(OK_SOL_SOCKET, 6, 1, 3) == -22);
+    expect(invoke(kernel, group, 54, {static_cast<uptr>(fd), OK_SOL_SOCKET, 6, 0, 4}) == -14);
+    expect(invoke(kernel, group, 54, {static_cast<uptr>(fd), 0, 1, 0, 0}) == -92); // SOL_IP: no read
+    expect(setopt(17, 1, 1, 3) == -22 && setopt(17, 1, 1) == -92);                  // SOL_UDP reads the int
+    for (u32 option : {OK_SO_TYPE, OK_SO_ERROR, OK_SO_PROTOCOL, OK_SO_DOMAIN, OK_SO_ACCEPTCONN, 1234u}) expect(setopt(OK_SOL_SOCKET, option, 1) == -92);
+    expect(getopt(OK_SOL_SOCKET, 6) == 0);
+    expect(setopt(OK_SOL_SOCKET, OK_SO_REUSEADDR, 1) == 0 && getopt(OK_SOL_SOCKET, OK_SO_REUSEADDR) == 1);
+    expect(setopt(OK_SOL_SOCKET, OK_SO_KEEPALIVE, 9) == 0 && getopt(OK_SOL_SOCKET, OK_SO_KEEPALIVE) == 1);
+    expect(setopt(OK_SOL_SOCKET, OK_SO_SNDBUF, 65536) == 0 && getopt(OK_SOL_SOCKET, OK_SO_SNDBUF) == 1472);
+    // SO_BINDTODEVICE: the interface's name binds, "" unbinds, another is ENODEV.
+    const auto device = [&](const char *name, i32 length) {
+        std::memset(mock::memory.data() + 768, 0, 16); std::memcpy(mock::memory.data() + 768, name, std::strlen(name));
+        return invoke(kernel, group, 54, {static_cast<uptr>(fd), OK_SOL_SOCKET, 25, address_pointer, static_cast<uptr>(static_cast<u32>(length))});
+    };
+    expect(device("wlan0", 6) == -19 && device("eth0", 5) == 0);
+    {
+        const auto got = option_call(kernel, group, f, OK_SOL_SOCKET, 25, 15); expect(got.result == -22);
+        const auto named = option_call(kernel, group, f, OK_SOL_SOCKET, 25, 16);
+        expect(named.result == 0 && named.length == 5 && std::memcmp(mock::memory.data() + 768, "eth0", 5) == 0);
+    }
+    process->set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
+    expect(device("eth0", 5) == -1); // rebinding needs privilege
+    process->set_credentials(root);
+    expect(device("", 0) == 0 && option_call(kernel, group, f, OK_SOL_SOCKET, 25, 0).length == 0);
+    // Port 68: EACCES for an unprivileged caller, bound for euid 0.
+    process->set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
+    address({}, 68); expect(invoke(kernel, group, 49, {static_cast<uptr>(fd), address_pointer, 16}) == -13);
+    process->set_credentials(root);
+    address({}, 68); expect(invoke(kernel, group, 49, {static_cast<uptr>(fd), address_pointer, 16}) == 0);
+    // Broadcast needs SO_BROADCAST; it leaves on the Ethernet broadcast address.
+    const std::array<std::byte, 4> bytes{std::byte{'d'}, std::byte{'h'}, std::byte{'c'}, std::byte{'p'}};
+    std::copy(bytes.begin(), bytes.end(), mock::memory.begin() + 128);
+    const auto send = [&](net::wire::Ipv4 to) {
+        address(to, 67); return invoke(kernel, group, 44, {static_cast<uptr>(fd), payload_pointer, bytes.size(), 0, address_pointer, 16});
+    };
+    extension.head = extension.count = 0;
+    expect(send({255, 255, 255, 255}) == -13 && send({192, 0, 2, 255}) == -13 && !extension.count);
+    expect(setopt(OK_SOL_SOCKET, 6, 1) == 0 && getopt(OK_SOL_SOCKET, 6) == 1);
+    expect(send({255, 255, 255, 255}) == 4);
+    auto frame = last_frame();
+    expect(frame.destination == net::wire::broadcast_mac && frame.source == link.local_ip && frame.port == 67);
+    expect(send({192, 0, 2, 255}) == 4 && last_frame().destination == net::wire::broadcast_mac);
+    // The interface ioctls (Linux personality only).
+    expect(interface_ioctl(kernel, group, f, 0x8915) == 0 && ifreq_address() == link.local_ip);
+    expect(interface_ioctl(kernel, group, 0, 0x8915) == -25); // not a socket: the terminal path
+    process->set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
+    expect(interface_ioctl(kernel, group, f, 0x8916, {192, 0, 2, 50}) == -1);
+    process->set_credentials(root);
+    // Release: without an address a broadcast leaves from 0.0.0.0, and a
+    // broadcast datagram to port 68 reaches the wildcard socket.
+    expect(interface_ioctl(kernel, group, f, 0x8916, {}) == 0 && interface_ioctl(kernel, group, f, 0x8915) == -99);
+    expect(send({255, 255, 255, 255}) == 4);
+    frame = last_frame(); expect(frame.source == net::wire::Ipv4{} && frame.target == net::wire::Ipv4{255, 255, 255, 255});
+    address(link.peer_ip, 67); expect(invoke(kernel, group, 44, {static_cast<uptr>(fd), payload_pointer, 4, 0, address_pointer, 16}) == -101);
+    {
+        auto &incoming = extension.incoming[(extension.incoming_head + extension.incoming_count) % extension.incoming.size()];
+        auto built = net::wire::build_udp(std::span{incoming}.subspan(14), link.peer_ip, net::wire::Ipv4{255, 255, 255, 255}, 67, 68, 1, 64, bytes);
+        CHECK(built && net::wire::build_ethernet(incoming, net::wire::broadcast_mac, link.peer_mac, net::wire::ethertype_ipv4, built.value()));
+        extension.incoming_lengths[(extension.incoming_head + extension.incoming_count) % extension.incoming.size()] = 60;
+        ++extension.incoming_count;
+        CHECK(kernel.poll_network()); extension.head = extension.count = 0;
+        std::memset(mock::memory.data() + 256, 0, 8);
+        expect(invoke(kernel, group, 45, {static_cast<uptr>(fd), hw::user_begin + 256, 8, 0, 0, 0}) == 4);
+        expect(std::memcmp(mock::memory.data() + 256, "dhcp", 4) == 0);
+    }
+    // The lease: address (classful /24 here), netmask, default route.
+    expect(interface_ioctl(kernel, group, f, 0x8916, {192, 0, 2, 50}) == 0);
+    expect(interface_ioctl(kernel, group, f, 0x891c, {255, 255, 255, 0}) == 0);
+    expect(default_route(kernel, group, f, true, link.peer_ip) == 0 && default_route(kernel, group, f, true, link.peer_ip) == -17);
+    expect(interface_ioctl(kernel, group, f, 0x8915) == 0 && ifreq_address() == net::wire::Ipv4{192, 0, 2, 50});
+    // A blocking send leaves at once from the lease.
+    expect(interface_ioctl(kernel, group, f, 0x8913) == 0);
+    const auto *slot = process->fd_table().entry(f); auto *open = kernel.scheduler().open_description(slot->description); CHECK(open);
+    open->flags &= ~posix::o_NONBLOCK;
+    address({198, 51, 100, 7}, 9);
+    expect(invoke(kernel, group, 44, {static_cast<uptr>(fd), payload_pointer, 4, 0, address_pointer, 16}) == 4);
+    frame = last_frame(); expect(frame.source == net::wire::Ipv4{192, 0, 2, 50} && frame.destination == link.peer_mac);
+    // Down and up, then the static configuration again for the later checks.
+    expect(interface_ioctl(kernel, group, f, 0x8914, {}, 0) == 0 && !kernel.network_interface().up());
+    expect(send({255, 255, 255, 255}) == -101);
+    expect(interface_ioctl(kernel, group, f, 0x8914, {}, 1) == 0 && kernel.network_interface().up());
+    expect(default_route(kernel, group, f, false, link.peer_ip) == -3);
+    expect(interface_ioctl(kernel, group, f, 0x8916, link.local_ip) == 0 && default_route(kernel, group, f, true, link.peer_ip) == 0);
+    expect(kernel.network_interface().routes4().size() == 2 && kernel.network_interface().routable(net::wire::Ipv4{198, 51, 100, 7}));
+    expect(invoke(kernel, group, 3, {static_cast<uptr>(fd)}) == 0);
+    retire(kernel, group);
+}
 void original_guard_closes(Kernel &kernel)
 {
     const auto group = create(kernel, false);
@@ -756,6 +891,7 @@ int main()
     socket_options(kernel, false, 52001); socket_options(kernel, true, 52002);
     udp_refusal(kernel, false); udp_refusal(kernel, true);
     autobind_connect(kernel, false); autobind_connect(kernel, true);
+    udp_configuration(kernel);
     const auto before = kernel.native_udp_executor().state(); expect(before.active && !before.failed);
     extension.failed = true; expect(!kernel.poll_network());
     const auto after = kernel.native_udp_executor().state(); expect(after.failed && after.readiness_sequence > before.readiness_sequence);
