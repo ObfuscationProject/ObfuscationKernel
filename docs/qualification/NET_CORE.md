@@ -514,3 +514,42 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   suites. Receipts: ObfuscationEvidence
   `receipts/ObfuscationKernel@43ba0bb/feat/net-socket-gaps/` (`device-matrix`,
   `hosted`).
+- net-config at ABI 84 (kernel 0940a47 for the code and the SDKs, later
+  commits docs and one hosted test; OS `feat/net-config` 411bd82):
+  - Hosted models (`test_net_core.py --sanitize --toolchain-root`, ASan and
+    UBSan, plus the ten freestanding objects, which now instantiate the
+    interface ioctls): `net_interface_config_tests` (a DHCP exchange on an
+    unconfigured link, lease application and replacement, route and state
+    changes, the static boot configuration) and
+    `linux_interface_ioctl_tests` (numbers, flags, layouts and every request
+    with its error order on all ten profiles) pass, and
+    `linux_socket_option_tests` checks `SO_BROADCAST` and
+    `SO_BINDTODEVICE`. The 18 socket runtime suites
+    (`test_net_runtime.py --sanitize`) pass; `tcp_immediate_runtime_tests`
+    drives UDP setsockopt, privileged bind for root and not for others,
+    broadcast with and without `SO_BROADCAST`, the 0.0.0.0 source,
+    broadcast receive on an unconfigured link, a blocking send and the
+    interface ioctls through the configured runtime, and
+    `linux_udp_operation_body_tests` the ten profiles' privileged binds and
+    blocking sends.
+  - The ioctl, flag, layout and option values match musl 1.2.5's headers on
+    all ten profiles (a static-assert probe compiled against each profile's
+    musl sysroot; receipts).
+  - On all ten profiles: kernel `xmake test` and the SDK export pass; the
+    paired OS gate with `--require-dhcp` (the DHCP fixture boots without
+    IPv4, netd binds port 68, broadcasts from 0.0.0.0, applies
+    192.0.2.50/24 and the default route through the ioctls) passes 8/8
+    clean and with 10 % loss and 10 % reordering, `--renew` renews by a
+    unicast REQUEST from the lease (9/9), the static gate passes clean and
+    lossy, and `qemu-distro --require-native` reports
+    `OK_USERLAND scope=hardware acceptance=pass shell_pipeline=pass`; on
+    x86_64, arm32 and ppc the `net_probe` link probe passes clean and with
+    10 % TCP loss and `--no-dhcp-server` applies the static fallback
+    through the ioctls. Two ppc lanes stopped once in the first matrix and
+    passed on every rerun (OS NET_SERVICES).
+  - The kernel SDK contract tests pass against the OS tree, and the hosted
+    suite (`scripts/hosted_suite.py`, 149 self runners) passes after
+    `native_udp_binding_tests` stopped expecting the service to refuse
+    port 80. Receipts: ObfuscationEvidence
+    `receipts/ObfuscationKernel@0940a47/feat/net-config/` (`device-matrix`,
+    `hosted`).
