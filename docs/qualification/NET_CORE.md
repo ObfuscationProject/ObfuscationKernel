@@ -7,8 +7,10 @@ endpoints and `AF_INET6` sockets. Slice 6: readiness through wait queues.
 Slice 7: the link probe and its QEMU evidence. Follow-up
 `net-socket-gaps`: ICMP errors to sockets, socket poll and select on wait
 queues, TCP socket names. Follow-up `net-socketcall`: TCP through legacy
-socketcall, TCP sendto/recvfrom, connect without bind. This note grows with
-each slice.
+socketcall, TCP sendto/recvfrom, connect without bind. Follow-up
+`net-socket-options`: Linux connect states and socket options. Follow-up
+`net-config`: run-time interface configuration and the DHCP transport. This
+note grows with each slice.
 
 ## Design
 
@@ -257,6 +259,118 @@ each slice.
   - The stored flags change nothing on the wire yet: there is no Nagle delay
     to disable, no keepalive timer and no TIME_WAIT reuse in bind.
 
+## Interface configuration and the DHCP transport
+
+Follow-up `net-config` (module ABI 84, UAPI unchanged), paired with OS
+`feat/net-config`, lifts the five limits that kept a DHCP-acquired address
+off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
+`bind-port-68=EACCES so-broadcast=ENOTSOCK broadcast-send=ENETUNREACH`, no
+0.0.0.0 source, no user-space configuration, blocking UDP sends EOPNOTSUPP).
+
+- **Run-time IPv4 configuration** (`EthernetInterface`). `configure()` stays
+  the one-time link activation (hardware address, MTU, IPv6, an optional IPv4
+  address); `set_ipv4`, `clear_ipv4`, `add_route4`, `remove_route4` and
+  `set_up` change the rest with Linux's devinet and FIB semantics reduced to
+  one address per interface:
+  - Replacing or removing the address, or changing its prefix, flushes every
+    IPv4 route, as Linux does when a device loses its last address
+    (`fib_disable_ip`); the new address gets its connected route and the
+    caller adds the gateway again (netd: address, netmask, default route).
+    Any prefix 0-32 is accepted; /31 and /32 have no directed broadcast.
+  - A gateway must be on link (a connected route covers it) and not the
+    interface's own address; an identical prefix and gateway is
+    `already_exists` whatever the metric (Linux would add a second route of
+    another priority). Deletion matches the gateway and metric when given.
+  - Down (IFF_UP clear) filters receive, refuses egress and the routing
+    checks, and flushes the IPv4 routes; up restores the connected route but
+    not the gateway, as on Linux. IPv6 addresses and routes are kept across
+    both (Linux would restart autoconfiguration), and so is the neighbour
+    cache.
+  - Without an IPv4 address only limited broadcasts are delivered; unicast
+    to an address the interface does not hold is filtered as on Linux, so a
+    client without an address asks for broadcast replies (the RFC 2131
+    BROADCAST flag; netd's client sets it and the OS peer honours it).
+  - Egress refuses an IPv4 source the interface no longer holds (an address
+    replaced under an open connection), so no stale-address packet leaves;
+    0.0.0.0 leaves. A directed broadcast is no longer a unicast route, and
+    port unreachable is never sent for a non-local destination.
+- **What reconfiguration does to open sockets.** A UDP socket bound to the
+  wildcard sends from the interface's current address (0.0.0.0 while there
+  is none) and keeps receiving; implicit binding now keeps the wildcard
+  address in interface mode (Linux autobind), so broadcast replies and a
+  later address reach it. A UDP socket bound or connected to a removed
+  address stops receiving and its sends are EINVAL (Linux: the source is not
+  local). A TCP connection on a removed address keeps its state as on Linux,
+  which neither moves nor resets it: its segments to the old address are
+  filtered and its own segments are dropped at egress, so it times out by
+  retransmission or the application closes it.
+- **UDP options and broadcast** (`NativeUdpService`, the Linux UDP body).
+  setsockopt on a Linux UDP socket was ENOTSOCK. It follows
+  `__sys_setsockopt`, `sk_setsockopt` and `udp_lib_setsockopt`: a negative
+  length is EINVAL first; at `SOL_SOCKET` an int is required (EINVAL, then
+  EFAULT) and `SO_BROADCAST`, `SO_REUSEADDR` and `SO_KEEPALIVE` are stored,
+  `SO_SNDBUF` and `SO_RCVBUF` accepted, read-only and unknown names
+  ENOPROTOOPT; `SO_BINDTODEVICE` takes at most IFNAMSIZ - 1 name bytes, binds
+  to "eth0", unbinds on "" or a zero length, is ENODEV for another name and
+  EPERM when an unprivileged caller rebinds; `SOL_UDP` reads the int and
+  names nothing; other levels are ENOPROTOOPT without reading. getsockopt
+  reports the stored flags and `SO_BINDTODEVICE` (length 0 unbound, IFNAMSIZ
+  required bound). `SO_BROADCAST` is 0x20 on MIPS, `SO_BINDTODEVICE` 25
+  everywhere (`ok/abi/linux_tcp_data.hpp`). Sending to, or connecting to,
+  255.255.255.255 or the subnet broadcast needs `SO_BROADCAST` (EACCES
+  otherwise, as `udp_sendmsg` and `ip4_datagram_connect`); the datagram
+  leaves on the Ethernet broadcast address. With one interface a limited
+  broadcast always leaves through it (Linux needs a route or
+  `SO_BINDTODEVICE` when the device has no address). Ports are never shared,
+  so `SO_REUSEADDR` is reported only. The native UAPI gains no option names:
+  native UDP has no `SO_BROADCAST` (the native ABI has no setsockopt call)
+  and its broadcasts stay EACCES.
+- **Source address.** An IPv4 datagram's source is the socket's address,
+  else the interface's current address, else 0.0.0.0 (a DHCP DISCOVER and
+  REQUEST before configuration).
+- **Privileged ports.** `inet_bind`/`__inet6_bind` with CAP_NET_BIND_SERVICE
+  reduced to euid 0 (no capability sets): root binds ports 1-1023, other
+  callers get EACCES, IPv4 and IPv6, Linux and native personalities (native
+  was EINVAL for everyone). `NativeUdpService::bind` leaves the policy to the
+  system call layers.
+- **Blocking sends.** A send on a blocking UDP socket was EOPNOTSUPP. It never
+  waits (the frame is queued, held for neighbour resolution or refused), so
+  it now runs immediately; a full device ring is ENOBUFS for a blocking
+  socket and EAGAIN for a nonblocking one (Linux UDP does not wait for the
+  device queue either). Blocking receives keep the captured receive path.
+- **Interface ioctls** (`ok/user/linux_interface_ioctl.hpp`, numbers and the
+  per-profile ifreq, ifconf and rtentry layouts in
+  `ok/abi/linux_interface_ioctl.hpp`). An ioctl on a Linux UDP or TCP socket
+  with an interface request follows `sock_do_ioctl` -> `dev_ioctl`,
+  `devinet_ioctl` and `ip_rt_ioctl` for the one interface "eth0" (index 1;
+  the IPv6 scope identifiers already used 1):
+
+  | Request | Behaviour |
+  | --- | --- |
+  | `SIOCGIFCONF` | the interface while it has an IPv4 address (size query with a null buffer) |
+  | `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFMTU`, `SIOCGIFHWADDR` | index 1, MTU, `ARPHRD_ETHER` and the MAC |
+  | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes |
+  | `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR` | EADDRNOTAVAIL without an address; the broadcast is 0 for /31 and /32 |
+  | `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
+  | `SIOCSIFNETMASK` | contiguous masks only (EINVAL); EADDRNOTAVAIL without an address |
+  | `SIOCADDRT` / `SIOCDELRT` | EEXIST, ENETUNREACH (off-link gateway), ENETDOWN (down), ENODEV (on-link route without `rt_dev`, or another device), ESRCH; `rt_metric` - 1 is the metric; `RTF_REJECT` EOPNOTSUPP |
+
+  The request is copied first (EFAULT), then changes need euid 0 (EPERM,
+  Linux CAP_NET_ADMIN), then `SIOCSIFADDR`/`SIOCSIFNETMASK` need `AF_INET`
+  (EINVAL), then the name must be "eth0" (ENODEV; alias labels such as
+  "eth0:1" included). `SIOCSIFMTU`, `SIOCSIFHWADDR`, `SIOCSIFBRDADDR` and the
+  destination and metric requests are EOPNOTSUPP; other requests and other
+  descriptors keep the terminal path (ENOTTY). The native personality has no
+  interface ioctls. There is no route listing (Linux has rtnetlink and
+  `/proc/net/route`), and rtnetlink stays out of scope.
+- **Boot without IPv4.** A distribution's `network_interface` may return a
+  configuration without IPv4; the link activates with IPv6 only and the
+  address comes later from user space. The OS DHCP fixture does this; the
+  default and `net_probe` images keep their static configuration.
+- **Concurrency.** Every interface change runs in a system call under the
+  big kernel lock, as the network executor does; the changes touch only the
+  interface and UDP service objects.
+
 ## Not yet
 
 - TCP: no window scaling, timestamps, SACK or delayed ACKs. Path MTU
@@ -265,17 +379,21 @@ each slice.
 
 - An ICMP error is not checked against the packet's original destination
   beyond the quoted endpoints. There is no `IP_RECVERR` error queue.
-- Socket options: no IP-level options, no `SO_LINGER`, timeouts or
-  `SO_BROADCAST`; `SO_KEEPALIVE` sends no probes and `SO_REUSEADDR` does not
-  relax bind. setsockopt on a UDP socket is still ENOTSOCK, and shutdown of
-  a listener is ENOTCONN where Linux returns 0.
+- Socket options: no IP-level options, no `SO_LINGER` or timeouts;
+  `SO_KEEPALIVE` sends no probes and `SO_REUSEADDR` does not relax bind or
+  share a UDP port. Native UDP has no `SO_BROADCAST`. Shutdown of a listener
+  is ENOTCONN where Linux returns 0.
+- Interface configuration: one IPv4 address per interface (no secondary
+  addresses or alias labels), no route listing, no MTU or hardware address
+  changes, no rtnetlink; taking the interface down keeps IPv6 state.
 - Linux TCP calls are immediate. A blocking socket's read, write or connect
   that would wait returns EAGAIN or EOPNOTSUPP instead of sleeping. Bind needs
   a specified unicast address, so there is no wildcard listener. The mmsg
   calls and socketcall recvmmsg/sendmmsg (19, 20) are not served.
 - The OS's default image keeps the static link (gateway as a permanent
-  neighbour); only its `net_probe` image uses the routed interface. DHCP and
-  a configurable address belong to OS services.
+  neighbour); only its `net_probe` and net-services images use the routed
+  interface, and only the DHCP fixture boots without IPv4. DHCP itself is
+  OS netd's.
 - QEMU user networking is unavailable with the pinned QEMU (no slirp), so the
   device evidence uses a scripted peer, not a third-party stack.
 

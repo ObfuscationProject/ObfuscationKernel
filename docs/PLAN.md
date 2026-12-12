@@ -449,6 +449,15 @@ ABI 83) follows Linux `__inet_stream_connect`, so a failed
 connect can be retried, and adds the common `SOL_SOCKET` options,
 `TCP_NODELAY`, setsockopt and ENOPROTOOPT.
 
+Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling` also
+planned 84, so whichever merges second restacks) makes a DHCP-acquired
+address work: run-time IPv4 configuration of the interface with Linux's
+devinet/FIB semantics, the Linux interface and routing ioctls on sockets,
+UDP setsockopt with `SO_BROADCAST` and `SO_BINDTODEVICE`, broadcast egress,
+a 0.0.0.0 source, privileged ports for euid 0, blocking UDP sends and a link
+that may activate without IPv4. Its paired OS worktree `feat/net-config`
+applies leases with netd and gates DHCP on ten profiles.
+
 ### WT2.4 `feat/storage-durable` (XL)
 
 Default journalled writer (JBD2 ordered mode), write-back through the page

@@ -16,6 +16,12 @@ Layers:
 - `EthernetInterface` (`interface.hpp`): link filtering, ARP and neighbour
   discovery replies, ICMP echo and port unreachable, IPv6 duplicate address
   detection, router solicitation and SLAAC, routed egress with held packets.
+  Its IPv4 address, prefix, routes and administrative state change at run
+  time (Linux devinet/FIB semantics, one address); the Linux interface and
+  routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:
+  `SIOCGIFCONF`, `SIOCG/SIFFLAGS`, `SIOCG/SIFADDR`, `SIOCG/SIFNETMASK`,
+  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCADDRT`/`SIOCDELRT`) reach it, changes
+  for euid 0 only. A link may activate without IPv4 (DHCP).
 - Transports: `NativeUdpService` (datagram sockets of either family) and the
   TCP endpoint table (`tcp_transport.hpp`, `tcp_endpoints.hpp`);
   `NativeTcpEthernetExecutor` runs both over the interface from the kernel loop.
@@ -25,6 +31,10 @@ Layers:
   (`sockaddr_in`, `sockaddr_in6` per profile); the native UAPI has
   `ok_sockaddr_in` and `ok_sockaddr_in6`. ICMP errors reach the TCP
   connection or connected UDP socket they quote (Linux hard/soft rules).
+  Ports below 1024 are euid 0's. UDP sockets take `SO_BROADCAST` (required
+  for limited and directed broadcasts), `SO_REUSEADDR`, `SO_KEEPALIVE` and
+  `SO_BINDTODEVICE`, and send from 0.0.0.0 while the interface has no
+  address.
   Poll and select over TCP streams follow `tcp_poll`, and a poll over
   sockets only sleeps on their wait queues.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
