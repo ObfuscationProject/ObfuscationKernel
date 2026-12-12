@@ -51,6 +51,11 @@ bool NativeUdpService::reachable(const IpAddress &destination) const
     if (!interface_) return destination == link_.peer_ip;
     return destination.v4() ? interface_->routable(destination.ipv4()) : interface_->routable(destination.ipv6());
 }
+NativeUdpRoute NativeUdpService::route(const IpAddress &destination) const
+{
+    if (interface_ && destination.v4() && interface_->broadcast(destination.ipv4())) return NativeUdpRoute::broadcast;
+    return reachable(destination) ? NativeUdpRoute::unicast : NativeUdpRoute::unreachable;
+}
 bool NativeUdpService::local_address(const IpAddress &address) const
 {
     if (!interface_) return address == link_.local_ip;
@@ -79,11 +84,11 @@ Status NativeUdpService::configure(const InterfaceConfig &config)
     if (auto state = status(); !state) return state;
     if (configured_) return Status::already_exists("UDP link is already configured");
     if (!interface_) return Status::not_initialized("UDP interface configuration needs an attached interface");
-    if (!config.ipv4) return Status::invalid_argument("UDP interface configuration needs an IPv4 address");
     if (!interface_->configured())
         if (auto status = interface_->configure(config); !status) return status;
     link_ = {};
-    link_.local_mac = config.mac; link_.local_ip = config.ipv4->address;
+    link_.local_mac = config.mac;
+    if (config.ipv4) link_.local_ip = config.ipv4->address;
     configured_ = true;
     return Status::success();
 }
@@ -164,7 +169,7 @@ Status NativeUdpService::bind(u32 handle, IpAddress address, u16 port)
     if (address.family != socket->family) return Status::invalid_argument("UDP address family differs from the socket");
     if (auto state = status(); !state) return state;
     if (!configured_) return Status::not_initialized("UDP link is not configured");
-    if (port < 1024 || (!local_address(address) && !address.unspecified()))
+    if (!port || (!local_address(address) && !address.unspecified()))
         return Status::invalid_argument("unsupported local UDP address or port");
     if (socket->bound || port_used(port)) return Status::already_exists("UDP port is already bound");
     socket->address = address;
@@ -212,8 +217,10 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     if (address.family != socket->family) return Status::invalid_argument("UDP address family differs from the socket");
     if (auto state = status(); !state) return state;
     if (!configured_) return Status::not_initialized("UDP link is not configured");
-    if (!reachable(address))
-        return Status::invalid_argument("UDP peer has no route");
+    const auto path = route(address);
+    if (path == NativeUdpRoute::unreachable) return Status::invalid_argument("UDP peer has no route");
+    if (path == NativeUdpRoute::broadcast && !socket->options.broadcast)
+        return Status::denied("UDP broadcast peer needs the broadcast option");
     if (auto state = autobind(handle); !state) return state;
     if (socket->address.unspecified())
     {
@@ -245,7 +252,18 @@ Status NativeUdpService::disconnect(u32 handle)
 }
 Result<IpAddress> NativeUdpService::local_source(const Socket &socket, const IpAddress &destination) const
 {
-    if (socket.family == Family::ipv4 || !interface_) return IpAddress{link_.local_ip};
+    if (!interface_) return IpAddress{link_.local_ip};
+    if (socket.family == Family::ipv4)
+    {
+        if (!socket.address.unspecified())
+        {
+            if (!interface_->local(socket.address.ipv4()))
+                return Status::invalid_argument("UDP socket address is no longer an interface address");
+            return socket.address;
+        }
+        const auto current = interface_->ipv4_address();
+        return IpAddress{current ? *current : wire::Ipv4{}};
+    }
     if (!socket.address.unspecified()) return socket.address;
     auto source = interface_->source(destination.ipv6());
     if (!source) return source.status();
@@ -259,8 +277,10 @@ Result<usize> NativeUdpService::build_datagram(u32 handle, IpAddress destination
     if (auto state = status(); !state) return state;
     if (!configured_) return Status::not_initialized("UDP link is not configured");
     if (destination.family != socket->family) return Status::invalid_argument("UDP address family differs from the socket");
-    if (!reachable(destination))
-        return Status::invalid_argument("UDP destination has no route");
+    const auto path = route(destination);
+    if (path == NativeUdpRoute::unreachable) return Status::invalid_argument("UDP destination has no route");
+    if (path == NativeUdpRoute::broadcast && !socket->options.broadcast)
+        return Status::denied("UDP broadcast needs the broadcast option");
     // sock_alloc_send_pskb reports a pending error before sending.
     if (auto pending = take_error(handle); !pending) return pending;
     const bool v6 = socket->family == Family::ipv6;
@@ -283,12 +303,15 @@ Result<usize> NativeUdpService::build_datagram(u32 handle, IpAddress destination
     const auto built = v6
         ? wire::build_udp<wire::Ipv6Family>(frame.subspan(14, packet_size), source.value().ipv6(), destination.ipv6(),
                                             source_port, port, 0, 64, payload)
-        : wire::build_udp(frame.subspan(14, packet_size), link_.local_ip, destination.ipv4(), source_port, port,
+        : wire::build_udp(frame.subspan(14, packet_size), source.value().ipv4(), destination.ipv4(), source_port, port,
                           next_identifier_, 64, payload);
     if (!built) return built.status();
+    // An implicit binding keeps the wildcard address (Linux autobind), so
+    // broadcast replies and a later address still reach the socket. The
+    // static peer profile keeps its exact local address.
     if (!socket->bound)
     {
-        if (!v6) socket->address = link_.local_ip;
+        if (!v6 && !interface_) socket->address = link_.local_ip;
         socket->port = source_port;
         socket->bound = true;
     }
@@ -440,6 +463,19 @@ Result<NativeUdpPeerSnapshot> NativeUdpService::peer(u32 handle) const
     const auto *socket = find(handle);
     if (!socket) return Status::bad_descriptor("stale UDP socket handle");
     return NativeUdpPeerSnapshot{socket->associated, socket->peer_address, socket->peer_port};
+}
+Result<NativeUdpOptions> NativeUdpService::options(u32 handle) const
+{
+    const auto *socket = find(handle);
+    if (!socket) return Status::bad_descriptor("stale UDP socket handle");
+    return socket->options;
+}
+Status NativeUdpService::set_options(u32 handle, NativeUdpOptions options)
+{
+    auto *socket = find(handle);
+    if (!socket) return Status::bad_descriptor("stale UDP socket handle");
+    socket->options = options;
+    return Status::success();
 }
 Result<NativeUdpDatagram> NativeUdpService::peek(u32 handle) const
 {
