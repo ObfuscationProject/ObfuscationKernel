@@ -17,10 +17,12 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 3. Own journal, independent recovery: images cut right after commit FLUSHes
    (before checkpoint) are recovered by this writer and by e2fsck; both trees
    must agree and both images must be clean.
-4. Power-cut matrix: every device operation of a 73/180-step workload is a cut
+4. Power-cut matrix: every device operation of a 76/209-step workload is a cut
    point with four survival policies (flushed only, all issued, a reordered
-   subset, a torn newest write); each recovery must match a step boundary and
-   pass e2fsck -fn.
+   subset, a torn newest write); each recovery must match a step boundary no
+   older than the last batch committed before the cut, and pass e2fsck -fn.
+   Policies (OK_EXT4_MODE): batched with page-cache write-back (the default),
+   batched write-through, and one transaction per operation.
 5. Refusals: 64bit/orphan_file default ext4 and a bad superblock checksum are
    rejected without a single write.
 """
@@ -36,7 +38,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ['tests/host/ext4_durable_tests.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp',
-           'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'tests/host/ext4_realtime_model.cpp']
+           'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp',
+           'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp',
+           'tests/host/ext4_realtime_model.cpp']
 BASE = 'none,has_journal,extent,filetype,sparse_super,large_file'
 PROFILES = {
     'csum-htree': BASE + ',metadata_csum,dir_index',
@@ -45,8 +49,11 @@ PROFILES = {
 }
 
 
-def run(argv, check=True, **kw):
-    result = subprocess.run([str(a) for a in argv], text=True, capture_output=True, **kw)
+def run(argv, check=True, mode=None, **kw):
+    env = dict(os.environ)
+    if mode:
+        env['OK_EXT4_MODE'] = mode
+    result = subprocess.run([str(a) for a in argv], text=True, capture_output=True, env=env, **kw)
     if check and result.returncode:
         sys.stderr.write(f'$ {" ".join(map(str, argv))}\n{result.stdout}{result.stderr}')
         raise SystemExit(f'FAIL: {argv[0]} exited {result.returncode}')
@@ -78,11 +85,11 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def round_trip(app, tmp, block_size, profile, features):
-    label = f'{profile}/{block_size}'
-    image = tmp / f'rt-{profile}-{block_size}.img'
+def round_trip(app, tmp, block_size, profile, features, mode='batched'):
+    label = f'{profile}/{block_size}/{mode}'
+    image = tmp / f'rt-{profile}-{block_size}-{mode}.img'
     mkfs(image, block_size, features, '64M', 16384)
-    out = run([app, image, 'write']).stdout.strip()
+    out = run([app, image, 'write'], mode=mode).stdout.strip()
     fsck_clean(image, label + ' after write')
     header = run(['dumpe2fs', '-h', image]).stdout
     assert 'needs_recovery' not in header and re.search(r'Filesystem state:\s+clean', header), header
@@ -140,13 +147,13 @@ def foreign_replay(app, tmp, checksum):
           'blocks equal to e2fsck replay', flush=True)
 
 
-def own_recovery(app, tmp, block_size, features, stride):
-    label = f'own-recovery/{block_size}'
-    image = tmp / f'own-{block_size}.img'
+def own_recovery(app, tmp, block_size, features, stride, mode):
+    label = f'own-recovery/{block_size}/{mode}'
+    image = tmp / f'own-{block_size}-{mode}.img'
     mkfs(image, block_size, features, '8M')
-    cuts = tmp / f'cuts-{block_size}'
+    cuts = tmp / f'cuts-{block_size}-{mode}'
     cuts.mkdir()
-    print(run([app, image, 'commit-cuts', cuts, stride]).stdout.strip(), flush=True)
+    print(run([app, image, 'commit-cuts', cuts, stride], mode=mode).stdout.strip(), flush=True)
     count = 0
     for cut in sorted(cuts.glob('commit-*.img')):
         assert 'needs_recovery' in run(['dumpe2fs', '-h', cut]).stdout
@@ -167,13 +174,34 @@ def own_recovery(app, tmp, block_size, features, stride):
           flush=True)
 
 
-def crash(app, tmp, block_size, features, size):
-    image = tmp / f'crash-{block_size}.img'
+def crash(app, tmp, block_size, features, size, mode):
+    image = tmp / f'crash-{block_size}-{mode}.img'
     mkfs(image, block_size, features, size)
-    work = tmp / f'crash-{block_size}'
+    work = tmp / f'crash-{block_size}-{mode}'
     work.mkdir()
-    out = run([app, image, 'crash', work]).stdout.strip().splitlines()
-    print(f'{out[-1]} [{block_size}-byte blocks; {out[0]}]', flush=True)
+    out = run([app, image, 'crash', work], mode=mode).stdout.strip().splitlines()
+    print(f'{out[-1]} [{block_size}-byte blocks; {out[0]}; {out[1]}]', flush=True)
+
+
+def enospc(app, tmp, block_size, mode):
+    image = tmp / f'enospc-{block_size}-{mode}.img'
+    mkfs(image, block_size, PROFILES['csum-htree'], '8M')
+    out = run([app, image, 'enospc'], mode=mode).stdout.strip()
+    fsck_clean(image, f'enospc {block_size} {mode}')
+    check = run([app, image, 'enospc-verify'], mode=mode).stdout.strip()
+    print(f'{out} [{block_size}/{mode}]; {check}; e2fsck -fn clean', flush=True)
+
+
+def freeze(app, tmp, mode):
+    image = tmp / f'freeze-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'freeze'], mode=mode).stdout.strip()
+    header = run(['dumpe2fs', '-h', image]).stdout
+    assert 'needs_recovery' not in header and re.search(r'Journal start:\s+0\b', header), header
+    fsck_clean(image, f'freeze {mode}')
+    dumped = run(['debugfs', '-R', 'stat /sealed.txt', image]).stdout
+    assert re.search(r'Size: 12299\b', dumped), dumped
+    print(f'{out} [{mode}]; e2fsck -fn clean, journal empty', flush=True)
 
 
 def refusals(app, tmp):
@@ -215,13 +243,23 @@ def main():
             if args.quick and profile == 'plain-journal' and block_size != '1024':
                 continue
             round_trip(app, tmp, block_size, profile, features)
+    # The write-through and per-operation policies keep their own round trip.
+    for mode in ('nocache', 'per-op'):
+        round_trip(app, tmp, '4096', 'csum-htree', PROFILES['csum-htree'], mode)
     for checksum in (True, False):
         foreign_replay(app, tmp, checksum)
-    own_recovery(app, tmp, '1024', PROFILES['csum-htree'], 3)
-    own_recovery(app, tmp, '4096', PROFILES['plain-journal'], 9)
-    crash(app, tmp, '1024', PROFILES['csum-htree'], '4M')
+    own_recovery(app, tmp, '1024', PROFILES['csum-htree'], 3, 'per-op')
+    own_recovery(app, tmp, '1024', PROFILES['csum-htree'], 1, 'batched')
+    own_recovery(app, tmp, '4096', PROFILES['plain-journal'], 9, 'per-op')
+    for mode in ('batched', 'nocache', 'per-op'):
+        crash(app, tmp, '1024', PROFILES['csum-htree'], '4M', mode)
     if not args.quick:
-        crash(app, tmp, '4096', PROFILES['linux-like'], '8M')
+        for mode in ('batched', 'per-op'):
+            crash(app, tmp, '4096', PROFILES['linux-like'], '8M', mode)
+    for mode in ('batched', 'nocache', 'per-op'):
+        enospc(app, tmp, '1024', mode)
+    for mode in ('batched', 'per-op'):
+        freeze(app, tmp, mode)
     refusals(app, tmp)
     print('PASS hosted durable ext4 lanes (scope=model; no guest or hardware)', flush=True)
 

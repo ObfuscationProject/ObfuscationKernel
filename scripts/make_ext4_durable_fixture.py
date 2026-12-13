@@ -103,7 +103,9 @@ def main():
         binary = tmp / 'reference'
         run([args.cxx, '-std=c++23', '-O2', '-Wall', '-Wextra', '-Werror', '-DOK_ARCH_TARGET_X86_64',
              '-I' + str(ROOT / 'include'), hosts / 'ext4_durable_reference.cpp', hosts / 'ext4_realtime_model.cpp',
-             *(ROOT / 'src/fs' / n for n in ('ext4_fs.cpp', 'ext4_journal.cpp', 'ext4_extent_tree.cpp', 'ext4_htree.cpp')),
+             *(ROOT / 'src/fs' / n for n in ('ext4_fs.cpp', 'ext4_journal.cpp', 'ext4_extent_tree.cpp', 'ext4_htree.cpp',
+                                             'ext4_page_cache.cpp', 'page_cache.cpp')),
+             *(ROOT / 'src/memory' / n for n in ('memory.cpp', 'slab.cpp', 'physical_map.cpp')),
              '-o', binary])
         final = tmp / 'final.img'
         report = run([binary, final])

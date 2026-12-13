@@ -12,6 +12,9 @@
 #include "ext4_durable_fixture.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include <new>
+#ifdef OK_DURABLE_TRACE
+#include <cstdio>
+#endif
 #include <span>
 
 namespace ok::testing::ext4_durable
@@ -397,7 +400,19 @@ struct Buffers
     std::span<u32> overlay_sectors;
     std::span<std::byte> overlay_data; // overlay_sectors.size() * sector
     std::span<std::byte> filesystem;   // sizeof(fs::Ext4FileSystem), aligned
+    memory::MemoryManager *memory{};   // Page-cache write-back; null: written through.
 };
+
+// Batches of eight operations, no age trigger (deterministic everywhere).
+inline fs::Ext4MountOptions mount_options(const Buffers &buffers)
+{
+    fs::Ext4MountOptions options{true, fs::Ext4TimestampPolicy::unqualified};
+    options.page_memory = buffers.memory;
+    options.cache_pages = 64;
+    options.batch_operations = 8;
+    options.batch_seconds = 0;
+    return options;
+}
 
 struct Report
 {
@@ -406,6 +421,9 @@ struct Report
     // Where a failure happened: the cut, its policy (0 flushed, 1 issued)
     // and the step range the recovered tree had to match.
     usize cut{}, policy{}, lo{}, hi{};
+    u64 commits{}, written_back{};
+    bool write_back{};
+    usize matched{}; // On a mismatch: the step whose state the recovery equals, else steps + 1.
 };
 
 // Placement-constructs the (large) filesystem object in caller storage.
@@ -437,10 +455,11 @@ inline Status run_matrix(const Buffers &buffers, Report &report, usize issued_st
     report = {};
     std::array<u64, step_count + 1> states{};
     std::array<usize, step_count + 1> completed{};
+    std::array<bool, step_count + 1> settled{}; // Nothing staged or dirty after the step.
     LogDevice log(buffers.working, buffers.entries, buffers.arena);
     {
         Scoped filesystem(buffers.filesystem);
-        if (auto status = filesystem->mount(log, true); !status)
+        if (auto status = filesystem->mount(log, mount_options(buffers)); !status)
             return status;
         if (filesystem->durable_report().profile != fs::Ext4WriterProfile::durable)
             return Status::fault("durable fixture did not select the journalled writer");
@@ -455,8 +474,19 @@ inline Status run_matrix(const Buffers &buffers, Report &report, usize issued_st
                 return hash.status();
             states[step] = hash.value();
             completed[step] = log.count();
+            const auto durable = filesystem->durable_report();
+            settled[step] = !durable.staged_blocks && !durable.dirty_pages;
+#ifdef OK_DURABLE_TRACE
+            std::printf("step %zu staged=%u dirty=%u commits=%llu log=%zu hash=%016llx\n", step, durable.staged_blocks,
+                        durable.dirty_pages, static_cast<unsigned long long>(durable.commits), log.count(),
+                        static_cast<unsigned long long>(states[step]));
+#endif
         }
         report.final_tree = states[step_count];
+        const auto durable = filesystem->durable_report();
+        report.commits = durable.commits;
+        report.written_back = durable.written_back_pages;
+        report.write_back = durable.write_back;
     }
     report.operations = log.count();
     report.steps = step_count;
@@ -493,7 +523,7 @@ inline Status run_matrix(const Buffers &buffers, Report &report, usize issued_st
             usize lo = 0, hi = 0;
             for (usize s = 0; s <= step_count; ++s)
             {
-                if (completed[s] <= last_flush)
+                if (completed[s] <= last_flush && settled[s])
                     lo = s;
                 if (s == 0 || completed[s - 1] < cut)
                     hi = s;
@@ -503,7 +533,7 @@ inline Status run_matrix(const Buffers &buffers, Report &report, usize issued_st
             report.lo = lo;
             report.hi = hi;
             Scoped filesystem(buffers.filesystem);
-            if (auto status = filesystem->mount(view, true); !status)
+            if (auto status = filesystem->mount(view, mount_options(buffers)); !status)
                 return status;
             report.replayed += filesystem->durable_report().replayed_transactions;
             auto hash = tree_hash(*filesystem);
@@ -513,7 +543,13 @@ inline Status run_matrix(const Buffers &buffers, Report &report, usize issued_st
             for (usize s = lo; s <= hi && !matched; ++s)
                 matched = states[s] == hash.value();
             if (!matched)
+            {
+                report.matched = step_count + 1;
+                for (usize s = 0; s <= step_count; ++s)
+                    if (states[s] == hash.value())
+                        report.matched = s;
                 return Status::fault("durable recovery matched no step boundary");
+            }
             ++report.recoveries;
         }
     }

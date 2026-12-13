@@ -6,8 +6,10 @@
 namespace ok::tests
 {
 // The durable ext4 writer on this profile's CPU: a journalled workload on a
-// RAM disk, then every flushed cut and every fourth all-issued cut is
-// recovered (journal replay, orphan reclaim) and must match a step boundary.
+// RAM disk (batches of eight operations, file pages written back through the
+// kernel allocator), then every flushed cut and every fourth all-issued cut is
+// recovered (journal replay, orphan reclaim) and must match a step boundary no
+// older than the last committed batch.
 // The final image must equal the hosted reference that e2fsck checked. This
 // is guest execution of the filesystem code on a modelled disk, not a device
 // or power-loss qualification.
@@ -50,7 +52,7 @@ inline Status check_ext4_durable_power_cut(Kernel &kernel)
         {bytes[0], sizes[0]}, {bytes[1], sizes[1]}, {bytes[2], sizes[2]},
         {reinterpret_cast<durable::LogDevice::Entry *>(bytes[3]), entry_capacity},
         {bytes[4], sizes[4]}, {reinterpret_cast<u32 *>(bytes[5]), overlay_sectors},
-        {bytes[6], sizes[6]}, {bytes[7], pages(sizes[7]) * page}};
+        {bytes[6], sizes[6]}, {bytes[7], pages(sizes[7]) * page}, &kernel.memory()};
     durable::Report report{};
     auto status = durable::run_matrix(buffers, report, 4);
     release();
@@ -60,6 +62,9 @@ inline Status check_ext4_durable_power_cut(Kernel &kernel)
         return Status::fault("durable ext4 final image differs from the hosted e2fsck-checked reference");
     if (report.recoveries < report.steps || !report.replayed)
         return Status::fault("durable ext4 matrix recovered too few cuts");
+    // 4 KiB frames bind the page cache: then write-back must have run.
+    if (page == 4096 && (!report.write_back || !report.written_back))
+        return Status::fault("durable ext4 write-back was not exercised");
     return Status::success();
 }
 } // namespace ok::tests

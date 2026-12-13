@@ -13,6 +13,7 @@
 
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "ok/memory/physical_map.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,48 @@ using namespace ok;
 
 namespace
 {
+
+// OK_EXT4_MODE selects the durable writer's commit and data policy:
+//   batched   (default) batches of 32 operations, file data through the page cache
+//   nocache   batches of 32 operations, file data written through
+//   per-op    one transaction per operation, written through (the WT2.4 baseline)
+std::string mode_name()
+{
+    const char *value = std::getenv("OK_EXT4_MODE");
+    return value ? value : "batched";
+}
+
+// Host-backed RAM in the boot form, so cached frames are writable bytes.
+memory::MemoryManager &host_memory()
+{
+    alignas(4096) static std::array<std::byte, 3072 * 4096> ram{};
+    static memory::MemoryManager manager;
+    static bool ready = false;
+    if (!ready)
+    {
+        memory::PhysicalMemoryMap map;
+        CHECK(map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable},
+                      memory::MapSource::fdt).ok());
+        CHECK(map.normalize(4096).ok());
+        CHECK(manager.initialize(map, 4096) && manager.initialize_objects());
+        ready = true;
+    }
+    return manager;
+}
+
+fs::Ext4MountOptions options(bool writable)
+{
+    fs::Ext4MountOptions result{writable, fs::Ext4TimestampPolicy::unqualified};
+    const auto mode = mode_name();
+    CHECK(mode == "batched" || mode == "nocache" || mode == "per-op");
+    result.batch_operations = mode == "per-op" ? 1 : 32;
+    if (mode == "batched")
+    {
+        result.page_memory = &host_memory();
+        result.cache_pages = 256;
+    }
+    return result;
+}
 
 std::vector<std::byte> load(const char *path)
 {
@@ -457,6 +500,8 @@ std::vector<std::function<void(fs::Ext4FileSystem &)>> crash_steps(u32 b)
             auto d = find(*f.root(), "d");
             auto x = make(*d.node, entry_name(i));
         });
+    // An explicit sync settles the batch (and writes cached pages home).
+    steps.push_back([](fs::Ext4FileSystem &f) { CHECK_OK(f.sync()); });
     steps.push_back([](fs::Ext4FileSystem &f) {
         auto a = find(*f.root(), "a");
         auto d = find(*f.root(), "d");
@@ -476,13 +521,31 @@ std::vector<std::function<void(fs::Ext4FileSystem &)>> crash_steps(u32 b)
             auto a = find(*d.node, "a-moved");
             CHECK_OK(a->write((2 + i * 2) * b, bytes(pattern(11, u32(i)))));
         });
+    // An overwrite inside an allocated block stages no metadata: with
+    // write-back it stays a dirty page until the next sync or commit.
+    steps.push_back([](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        auto a = find(*d.node, "a-moved");
+        CHECK_OK(a->write(5, bytes("OVERWRITTEN")));
+    });
+    steps.push_back([](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        auto a = find(*d.node, "a-moved");
+        CHECK_OK(a->sync());
+    });
     steps.push_back([](fs::Ext4FileSystem &f) { crash_keep = make(*f.root(), "o"); });
     steps.push_back([b](fs::Ext4FileSystem &) { CHECK_OK(crash_keep->write(0, bytes(pattern(b, 5)))); });
     steps.push_back([](fs::Ext4FileSystem &f) { CHECK_OK(f.root()->remove("o", false)); });
     steps.push_back([b](fs::Ext4FileSystem &f) {
         auto d = find(*f.root(), "d");
         auto a = find(*d.node, "a-moved");
-        CHECK_OK(a->truncate(b * 5 + 3));
+        CHECK_OK(a->truncate(b * 2 + 5));
+    });
+    // Extending past a partial last block exposes its zeroed tail.
+    steps.push_back([b](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        auto a = find(*d.node, "a-moved");
+        CHECK_OK(a->write(20 * b, bytes("far")));
     });
     for (usize i = 0; i < count; i += 3)
         steps.push_back([i](fs::Ext4FileSystem &f) {
@@ -502,20 +565,33 @@ int crash_matrix(const char *image_path, const char *outdir)
     u32 block_size = 0;
     std::vector<std::vector<std::string>> states;
     std::vector<usize> completed; // Device-log length when step i returned.
+    std::vector<bool> settled;    // Step i's state was fully committed when it returned.
     RecordingDevice recorder(base, true);
     {
         fs::Ext4FileSystem filesystem;
-        CHECK_OK(filesystem.mount(recorder, true));
+        CHECK_OK(filesystem.mount(recorder, options(true)));
         CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
         block_size = filesystem.root()->metadata().block_size;
         states.push_back(tree(filesystem));
         completed.push_back(recorder.log().size());
+        settled.push_back(true);
         for (const auto &step : crash_steps(block_size))
         {
             step(filesystem);
             states.push_back(tree(filesystem));
             completed.push_back(recorder.log().size());
+            const auto report = filesystem.durable_report();
+            settled.push_back(!report.staged_blocks && !report.dirty_pages);
+            if (std::getenv("OK_EXT4_TRACE"))
+                std::fprintf(stderr, "step %zu staged=%u dirty=%u commits=%llu log=%zu\n", settled.size() - 1,
+                             report.staged_blocks, report.dirty_pages,
+                             static_cast<unsigned long long>(report.commits), recorder.log().size());
         }
+        const auto report = filesystem.durable_report();
+        std::printf("crash matrix mode=%s: %llu commits, %llu batched operations, %llu pages written back\n",
+                    mode_name().c_str(), static_cast<unsigned long long>(report.commits),
+                    static_cast<unsigned long long>(report.batched_operations),
+                    static_cast<unsigned long long>(report.written_back_pages));
     }
     const auto &log = recorder.log();
     std::printf("crash matrix: %zu device operations, %zu steps\n", log.size(), completed.size() - 1);
@@ -564,10 +640,12 @@ int crash_matrix(const char *image_path, const char *outdir)
             }
             // Steps that returned before the last surviving flush are durable;
             // the step in flight at the cut may or may not have committed.
+            // A step is durable once a commit that left nothing staged after
+            // it is on disk; batched steps in between may be lost together.
             usize lo = 0, hi = 0;
             for (usize s = 0; s < completed.size(); ++s)
             {
-                if (completed[s] <= last_flush)
+                if (completed[s] <= last_flush && settled[s])
                     lo = s;
                 if (s == 0 || completed[s - 1] < cut)
                     hi = s;
@@ -576,7 +654,7 @@ int crash_matrix(const char *image_path, const char *outdir)
             std::vector<std::string> recovered;
             {
                 fs::Ext4FileSystem filesystem;
-                auto mounted = filesystem.mount(disk, true);
+                auto mounted = filesystem.mount(disk, options(true));
                 if (!mounted)
                 {
                     auto message = mounted.message();
@@ -594,6 +672,18 @@ int crash_matrix(const char *image_path, const char *outdir)
             {
                 std::fprintf(stderr, "cut %zu %s: recovered tree matches no state in [%zu, %zu]\n", cut,
                              policy_names[policy], lo, hi);
+                for (const auto &line : recovered)
+                    if (std::find(states[hi].begin(), states[hi].end(), line) == states[hi].end())
+                        std::fprintf(stderr, "  recovered only: %s\n", line.c_str());
+                for (const auto &line : states[hi])
+                    if (std::find(recovered.begin(), recovered.end(), line) == recovered.end())
+                        std::fprintf(stderr, "  expected only: %s\n", line.c_str());
+                for (usize s = 0; s < states.size(); ++s)
+                    if (recovered == states[s])
+                        std::fprintf(stderr, "  (it equals the state after step %zu)\n", s);
+                for (usize i = (cut > 12 ? cut - 12 : 0); i < cut; ++i)
+                    std::fprintf(stderr, "  op %zu: %s sector %llu bytes %zu\n", i, log[i].flush ? "flush" : "write",
+                                 static_cast<unsigned long long>(log[i].sector), log[i].data.size());
                 for (const auto &line : recovered)
                     std::fprintf(stderr, "  %s\n", line.c_str());
                 save(scratch.c_str(), disk.image());
@@ -630,7 +720,7 @@ int commit_cuts(const char *image_path, const char *outdir, usize stride)
     RecordingDevice recorder(base, true);
     {
         fs::Ext4FileSystem filesystem;
-        CHECK_OK(filesystem.mount(recorder, true));
+        CHECK_OK(filesystem.mount(recorder, options(true)));
         const u32 block_size = filesystem.root()->metadata().block_size;
         for (const auto &step : crash_steps(block_size))
             step(filesystem);
@@ -708,7 +798,7 @@ int main(int argc, char **argv)
     {
         const auto before = disk.image();
         fs::Ext4FileSystem filesystem;
-        auto mounted = filesystem.mount(disk, false);
+        auto mounted = filesystem.mount(disk, options(false));
         CHECK(!mounted && disk.image() == before && !disk.writes());
         auto message = mounted.message();
         std::printf("PASS read-only mount refused without writes: %.*s\n", int(message.size()), message.data());
@@ -718,14 +808,14 @@ int main(int argc, char **argv)
     {
         const auto before = disk.image();
         fs::Ext4FileSystem filesystem;
-        auto mounted = filesystem.mount(disk, true);
+        auto mounted = filesystem.mount(disk, options(true));
         CHECK(!mounted && disk.image() == before && !disk.writes());
         auto message = mounted.message();
         std::printf("PASS rejected without writes: %.*s\n", int(message.size()), message.data());
         return 0;
     }
     fs::Ext4FileSystem filesystem;
-    auto mounted = filesystem.mount(disk, mode != "readonly");
+    auto mounted = filesystem.mount(disk, options(mode != "readonly"));
     if (!mounted)
     {
         auto message = mounted.message();
@@ -755,6 +845,79 @@ int main(int argc, char **argv)
             std::printf("%s\n", line.c_str());
         CHECK_OK(filesystem.sync());
         save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "freeze")
+    {
+        // The shutdown seal: refused while a root reference is held, then a
+        // clean volume (journal empty, needs_recovery clear) with every page
+        // home, and writes refused.
+        auto reference = filesystem.retain_root();
+        CHECK(reference && reference.value().valid());
+        auto *root = filesystem.root();
+        {
+            auto file = make(*root, "sealed.txt");
+            write_all(*file.node, 0, pattern(block_size * 3 + 11, 21));
+        }
+        CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
+        CHECK_OK(reference.value().release());
+        CHECK_OK(filesystem.freeze_clean());
+        const auto report = filesystem.durable_report();
+        CHECK(report.frozen && !report.staged_blocks && !report.dirty_pages);
+        CHECK(!root->create("refused", fs::NodeType::regular));
+        auto file = find(*root, "sealed.txt");
+        CHECK(file && read_all(*file.node) == pattern(block_size * 3 + 11, 21));
+        CHECK(!filesystem.retain_root());
+        std::printf("PASS durable freeze: refused while referenced, sealed clean, writes refused afterwards\n");
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "enospc")
+    {
+        // Operations fail inside a batch: the failed parts are undone, the
+        // batch's successful operations and completed pages stay.
+        auto *root = filesystem.root();
+        { auto before = make(*root, "before"); write_all(*before.node, 0, "kept"); }
+        auto big = make(*root, "big");
+        usize written = 0;
+        const auto chunk = pattern(block_size, 3);
+        Status failure{};
+        for (;;)
+        {
+            auto status = big->write(written, bytes(chunk));
+            if (!status)
+            {
+                failure = status;
+                break;
+            }
+            written += chunk.size();
+        }
+        CHECK(failure.code() == StatusCode::no_space);
+        CHECK(big->metadata().size == written);
+        CHECK(!root->create_symlink("name-too-big", std::string(block_size - 1, 'x'), 0, 0));
+        CHECK(!root->create_child("before", {fs::NodeType::regular, 0644, 0, 0}));
+        CHECK_OK(big->truncate(written / 2));
+        { auto after = make(*root, "after"); write_all(*after.node, 0, "also kept"); }
+        CHECK_OK(filesystem.sync());
+        const auto report = filesystem.durable_report();
+        std::printf("PASS durable enospc: %zu bytes before ENOSPC, %llu operations undone inside batches\n", written,
+                    static_cast<unsigned long long>(report.aborted_operations));
+        CHECK(report.aborted_operations >= 1);
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "enospc-verify")
+    {
+        auto *root = filesystem.root();
+        auto before = find(*root, "before");
+        auto after = find(*root, "after");
+        auto big = find(*root, "big");
+        CHECK(before && read_all(*before.node) == "kept" && after && read_all(*after.node) == "also kept" && big);
+        const auto contents = read_all(*big.node);
+        const auto chunk = pattern(block_size, 3);
+        for (usize at = 0; at + block_size <= contents.size(); at += block_size)
+            CHECK(contents.substr(at, block_size) == chunk);
+        std::printf("PASS durable enospc-verify: %zu bytes of big read back\n", contents.size());
         return 0;
     }
     if (mode == "extend")
