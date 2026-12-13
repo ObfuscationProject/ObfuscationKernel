@@ -306,7 +306,7 @@ local function build_module_fixtures(target)
     for _, define in ipairs(table.wrap(target:get("defines"))) do table.insert(flags, "-D" .. define) end
     table.insert(flags, "-I" .. path.join(os.projectdir(), "include"))
     os.mkdir(module_fixture_dir)
-    local changed = false
+    local include = {}
     for _, name in ipairs({"provider", "consumer"}) do
         local object = path.join(module_fixture_dir, name .. ".o")
         local staged = path.join(module_fixture_dir, name .. ".okmod.new")
@@ -314,16 +314,17 @@ local function build_module_fixtures(target)
         local argv = table.join(flags, {"-c", path.join(os.projectdir(), "tests/kernel/modules", name .. ".cpp"), "-o", object})
         os.vrunv(cxx, argv)
         os.vrunv(ld, table.join({"-r"}, module_fixture_ldflags, {"-o", staged, object}))
-        if not os.isfile(final) or io.readfile(final, {encoding = "binary"}) ~= io.readfile(staged, {encoding = "binary"}) then
-            os.mv(staged, final)
-            changed = true
-        else
-            os.rm(staged)
-        end
+        os.mv(staged, final)
+        table.insert(include, string.format(
+            "// %s sha256=%s\n    .balign 16\n    .globl ok_module_fixture_%s_begin\nok_module_fixture_%s_begin:\n" ..
+            "    .incbin \"%s\"\n    .globl ok_module_fixture_%s_end\nok_module_fixture_%s_end:\n",
+            name, hash.sha256(final), name, name, final, name, name))
     end
-    -- .incbin inputs are not in the assembler's dependency list.
-    if changed then
-        os.touch(path.join(os.projectdir(), "tests/kernel/modules/fixtures.S"))
+    -- The image hashes make a changed image a changed preprocessed source.
+    local text = table.concat(include)
+    local generated = path.join(module_fixture_dir, "fixtures.inc")
+    if not os.isfile(generated) or io.readfile(generated) ~= text then
+        io.writefile(generated, text)
     end
 end
 
@@ -379,8 +380,7 @@ target("okernel")
     add_ok_kernel_gui_option()
     if is_mode("debug") then
         add_files("tests/kernel/modules/fixtures.S")
-        add_asflags('-DOK_MODULE_FIXTURE_PROVIDER="' .. path.join(module_fixture_dir, "provider.okmod") .. '"',
-                    '-DOK_MODULE_FIXTURE_CONSUMER="' .. path.join(module_fixture_dir, "consumer.okmod") .. '"',
+        add_asflags('-DOK_MODULE_FIXTURE_INCLUDE="' .. path.join(module_fixture_dir, "fixtures.inc") .. '"',
                     {force = true})
         before_build(build_module_fixtures)
     end

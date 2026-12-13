@@ -1,15 +1,6 @@
 /* The fixture module images for the in-guest loader check (debug builds).
- * xmake builds them before this file is assembled (OK_MODULE_FIXTURE_*). */
+ * xmake builds them and writes OK_MODULE_FIXTURE_INCLUDE before this file is
+ * assembled; that file names each image's SHA-256, so a changed image changes
+ * the preprocessed source (compiler caches do not see .incbin inputs). */
     .section .rodata.ok_module_fixtures,"a"
-    .balign 16
-    .globl ok_module_fixture_provider_begin
-ok_module_fixture_provider_begin:
-    .incbin OK_MODULE_FIXTURE_PROVIDER
-    .globl ok_module_fixture_provider_end
-ok_module_fixture_provider_end:
-    .balign 16
-    .globl ok_module_fixture_consumer_begin
-ok_module_fixture_consumer_begin:
-    .incbin OK_MODULE_FIXTURE_CONSUMER
-    .globl ok_module_fixture_consumer_end
-ok_module_fixture_consumer_end:
+#include OK_MODULE_FIXTURE_INCLUDE
