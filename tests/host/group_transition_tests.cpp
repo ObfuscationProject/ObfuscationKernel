@@ -461,6 +461,8 @@ void housekeeping_token_exclusion()
     std::array<usize, cpus> passes{};
     // Set while a turn's holder has the kernel lock released.
     std::atomic<bool> window{false};
+    // Set once CPU 0's passes ended.
+    std::atomic<bool> cpu0_done{false};
     std::array<std::atomic<usize>, cpus> turns{}, skips{};
     std::vector<std::thread> threads;
     for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
@@ -468,12 +470,20 @@ void housekeeping_token_exclusion()
             const smp::ScopedHostedCpu hosted{cpu};
             usize spin = cpu * 31;
             // Each CPU's own budget; the extension ends once both outcomes
-            // occurred. (A host that runs every thread on one CPU may still
-            // spend the secondaries' passes inside CPU 0's released windows,
-            // where the token refuses them: the bound ends that run.)
+            // occurred. A host with fewer CPUs than these threads runs the
+            // secondaries mostly while CPU 0 yields, inside its released
+            // windows, where the token refuses them: they can spend their
+            // whole budget before CPU 0 reaches its nudged passes, the only
+            // ones that leave the turn free. So a secondary whose budget is
+            // spent stays, yielding each pass, while no secondary has won a
+            // turn and CPU 0 still runs (CPU 0's own bound ends that).
             test::CoverageRounds budget{min_passes, max_passes};
-            while (budget.next(released_turns.load() > 0 && secondary_turns.load() > 0))
+            const auto covered = [&] { return released_turns.load() > 0 && secondary_turns.load() > 0; };
+            for (;;)
             {
+                const bool budgeted = budget.next(covered());
+                if (!budgeted && (cpu == 0 || covered() || cpu0_done.load(std::memory_order_acquire))) break;
+                if (!budgeted) std::this_thread::yield();
                 ++passes[cpu];
                 // A nudged extension pass of CPU 0 leaves the lock to the
                 // secondaries' tries while none of them won a turn.
@@ -529,6 +539,7 @@ void housekeeping_token_exclusion()
                     for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
                 }
             }
+            if (cpu == 0) cpu0_done.store(true, std::memory_order_release);
         });
     for (auto &thread : threads) thread.join();
     CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());

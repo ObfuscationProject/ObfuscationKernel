@@ -71,6 +71,9 @@ def run_suite(args):
         record['commands'].append(dict(argv=list(map(str, argv)), returncode=completed.returncode, log=log.name, log_sha256=sha(log)))
         save()
         if completed.returncode:
+            # The retained log stays under --output; CI keeps only this runner's own output.
+            sys.stdout.write(completed.stdout.decode(errors='replace')[-4000:])
+            sys.stdout.flush()
             raise RuntimeError(label + ' failed; see retained log')
         return completed.stdout.decode()
 
