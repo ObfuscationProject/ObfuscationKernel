@@ -210,6 +210,11 @@ void set_return_value(UserFrame &frame, i64 value);
 [[nodiscard]] bool user_range(const AddressSpace &space, uptr address, usize size, bool write = false);
 Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size);
 Status copy_to_user(const AddressSpace &space, uptr destination, const void *source, usize size);
+#if defined(OK_NATIVE_PROBE_HOOKS)
+// Native probes only: called between a copy's range check and its own lookup
+// of the space (the rv64 retired-space regression test).
+extern void (*copy_after_range_hook)(const AddressSpace &space);
+#endif
 // The kernel pointer to the aligned 32-bit user word at `address` in its
 // backing frame, for single atomic accesses (futex words). Validates like
 // copy_from_user, or for `write` like copy_to_user: invalid_argument if

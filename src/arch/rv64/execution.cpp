@@ -543,11 +543,23 @@ bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
     }
     return true;
 }
+#if defined(OK_NATIVE_PROBE_HOOKS)
+// The native probe's hook between a copy's range check and its own lookup:
+// a regression test retires the space there, as a reap on another hart may.
+void (*copy_after_range_hook)(const AddressSpace &space) = nullptr;
+inline void after_range(const AddressSpace &space)
+{
+    if (const auto hook = copy_after_range_hook) hook(space);
+}
+#else
+inline void after_range(const AddressSpace &) {}
+#endif
 Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);
     if ((destination == nullptr && size != 0) || !user_range(space, source, size))
         return Status::fault("invalid user read range");
+    after_range(space);
     // The second lookup can miss: a writer that marked the space retiring
     // after user_range's lookup (its process exited and was reaped) waits for
     // this window before it frees the tables, but find() no longer names it.
@@ -573,6 +585,7 @@ Status copy_to_user(const AddressSpace &space, uptr destination, const void *sou
     const smp::KernelWindow window(space.root);
     if ((source == nullptr && size != 0) || !user_range(space, destination, size, true))
         return Status::fault("invalid user write range");
+    after_range(space);
     // As in copy_from_user: the space may have been retired since user_range.
     const auto *stored = lookup(space);
     if (stored == nullptr)

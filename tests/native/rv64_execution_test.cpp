@@ -322,6 +322,13 @@ extern "C" void *memchr(const void *from, int value, usize size)
 extern "C" [[noreturn]] void kernel_main()
 {
     emit("RV64_NATIVE_BEGIN\n");
+#if defined(OK_RV64_PROBE_KERNEL_FAULT)
+    // The fault-report variant: a breakpoint in M-mode must reach the
+    // kernel's fault vector and print its report, not spin at mtvec 0.
+    asm volatile("ebreak" ::: "memory");
+    emit("RV64_NATIVE_FAIL kernel fault returned\n");
+    for (;;) asm volatile("wfi");
+#endif
     check(hw::initialize().ok(), "initialize");
     for (usize i = 0; i < static_cast<usize>(ok_rv64_probe_end - ok_rv64_probe_begin); ++i)
         code[i] = ok_rv64_probe_begin[i];
@@ -395,6 +402,28 @@ extern "C" [[noreturn]] void kernel_main()
     check(hw::copy_from_user(second.value(), &copied, hw::user_begin + 0x1000, sizeof(copied)).ok() && copied == 1,
           "second space survived other user writes");
     emit("RV64_NATIVE address_spaces=pass\n");
+    {
+        // A space retired between a copy's range check and its leaf walk, as
+        // a reap on another hart may (the copy's window keeps the tables, but
+        // the second lookup no longer finds the space): the copy fails with a
+        // fault instead of walking a null space and halting the hart.
+        hw::copy_after_range_hook = [](const hw::AddressSpace &retired) {
+            auto handle = retired;
+            check(hw::destroy_space(handle).ok(), "retire a space inside a copy");
+        };
+        for (const bool to_user : {true, false})
+        {
+            auto doomed = hw::create_space(other_pages);
+            check(doomed.ok(), "space for the retired copy");
+            u64 word = 7;
+            const auto copied_retired = to_user
+                ? hw::copy_to_user(doomed.value(), hw::user_begin + 0x1000, &word, sizeof(word))
+                : hw::copy_from_user(doomed.value(), &word, hw::user_begin + 0x1000, sizeof(word));
+            check(copied_retired.code() == StatusCode::fault && word == 7, "a copy into a retired space must fault");
+        }
+        hw::copy_after_range_hook = nullptr;
+        emit("RV64_NATIVE copy_retired=pass\n");
+    }
     check_tag_churn();
     // Hart 1 from the DTB, released through its start mailbox and MSIP, runs
     // user code in the second space while this hart runs its own; remapping
