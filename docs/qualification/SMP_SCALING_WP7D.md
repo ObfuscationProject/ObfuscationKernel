@@ -1,4 +1,4 @@
-# SMP scaling WP7d: process lifetime off the big kernel lock (design; WP7d-0 landed)
+# SMP scaling WP7d: process lifetime off the big kernel lock (design; WP7d-0 and pre-PR follow-ups landed)
 
 ## Status
 
@@ -72,7 +72,8 @@ one is listed in the receipt.
     A2). So the counter can fire without a lost wake. The audit then
     completes the wait itself, and the waker's completion is stale by
     ticket.
-  - WP7d-0 does not touch that path.
+  - WP7d-0 does not touch that path. The pre-PR follow-up below makes the
+    audit exact.
   - Every other check counter was 0 in every run.
 - **4-vCPU debug `--user-hotplug` repeats**: 12/12, four each on x86_64,
   aarch64 and rv64.
@@ -86,6 +87,116 @@ one is listed in the receipt.
 - **Ten-profile OS distro boots** (`--require-native`): 10/10.
   aarch64, rv64, loongarch64 and mips were rerun after python3 crashes in
   `kernel_sdk.py validate`.
+
+## Pre-PR follow-ups
+
+### Exact poll audit
+
+The audit no longer tolerates the A2 window, and it does not ignore it
+either: it tells the window apart from a lost wake.
+
+- **Marks.** A producer that commits a channel's condition under the
+  condition's lock and wakes the channel after the unlock now marks the
+  channel `(reason, key)` in `OwedWakes` (include/ok/sched/owed_wakes.hpp).
+  - The mark is set before the commit's stores, under the same lock, and
+    fenced. `OwedWakeBatch` settles it after the producer's `wake_waiters`
+    returned. Each CPU has eight one-word slots, and an overflow word makes
+    every channel read as owed.
+  - Marking sites: pipe and UNIX stream transfers, the last close of a pipe
+    end or PTY endpoint, a UNIX connect onto a listener, the PTY transfers,
+    a slave open, the outbox drain and a lost console authority.
+  - UDP and TCP sockets use their `changed` flags. The network pass clears
+    a flag and wakes its channel in one network service gate hold, and the
+    audit reads the flag under the same gate.
+  - Console input, termios changes and flushes wake while still holding the
+    tty lock, so they have no window.
+- **Verdict.** `audit_probed_poll` reads readiness, then the marks of the
+  poll's channels.
+  - If a wake is owed, the audit defers: the poll stays parked like an
+    unready one. Either that wake completes it, or a later probe finds it
+    still pending after the mark settled, and counts it.
+  - If no wake is owed, the readiness came from a producer whose wake has
+    already returned without completing this wait. That is a lost wake.
+    The audit completes the poll and counts `poll_audit_ready` if its own
+    completion ended the wait.
+- **Tests.**
+  - `scripts/test_owed_wakes.py` is a hosted model with host threads in
+    debug and release. A producer that commits under a lock and wakes after
+    it races an auditor for 20000 rounds.
+    - With marks, the auditor lands in the window hundreds of thousands of
+      times and never counts.
+    - The same race without marks counts nearly every round.
+    - A producer that never wakes is counted every time. So is one whose
+      mark was held during an earlier audit and then settled with no wake.
+  - `scripts/test_native_console_control.py` runs the real kernel path
+    (probe, probed pick, audit) in rounds 3 and 4.
+    - A wake is owed across two probed picks: both defer, and nothing is
+      counted.
+    - In round 3 the mark then settles with no wake, and the next audit
+      counts exactly once.
+    - In round 4 the wake completes the poll, and nothing is counted.
+    - With the owed check disabled, round 3 fails at its deferral check.
+
+### rv64: retired-space copy regression probe and kernel fault report
+
+- **Copy regression probe.** `copy_from_user` and `copy_to_user` look the
+  space up twice. `1850cc3` made a miss on the second lookup a fault.
+  - The native probe (`scripts/test_native_rv64.py`) builds with
+    `OK_NATIVE_PROBE_HOOKS`. It retires the space between the range check
+    and the second lookup through `copy_after_range_hook`, in both
+    directions, and requires `copy_retired=pass`.
+  - With the fix reverted, the probe halts with
+    `OK_RV64_KERNEL_FAULT ... cause=0x5 ... tval=0x8`: a load through the
+    null space.
+- **Kernel fault report.** Each hart's `mtvec` is now
+  `ok_rv64_kernel_fault` outside user entries; it used to be 0.
+  - The vector switches to a per-hart report stack. It writes cause, epc,
+    tval, ra and sp to the virt UART without the console lock, then parks
+    the hart.
+  - A second probe image takes an `ebreak` in M-mode and requires the
+    report with cause 3.
+
+### Follow-up validation
+
+The follow-ups were validated on kernel `d66f8d9`. `59a0d99` then changed
+only rv64 `boot.S`, `execution.S` and `execution.cpp`, so the rv64 parts
+were rerun there. The OS was `a439ac4`, under QEMU 10.2.0 TCG. Logs are in
+`~/.cache/smp-scaling/wp7c/logs/{g4,g4b,owed,hosted-*-g4*,xtest-g4.out}`;
+the receipts are in ObfuscationEvidence.
+
+- **Ten-profile kernel builds**, debug and release: 20/20 at `d66f8d9`.
+  rv64 debug and release were rebuilt at `59a0d99`: 2/2.
+- **`xmake test`**: 16/16. The rv64 2- and 4-vCPU lanes ran after the
+  `59a0d99` change. The rv64 `-smp 1` lane was rerun at `59a0d99` and
+  passed.
+- **SMP stress matrix**, the WP7b/WP7c gates: 24/24. That is x86_64 9,
+  arm32 1, aarch64 7 and rv64 7, including the aarch64 `hot2` gate that hit
+  the false positive at `cb8c8d9`.
+- **4-vCPU debug `--user-hotplug` repeats**: 12/12, four each on x86_64,
+  aarch64 and rv64.
+- **Check counters**: every one was 0 in all 36 runs, including
+  `poll_audit_ready`. Polls were probed: the evidence lines show non-zero
+  `probes`, so the audit ran.
+- **rv64 at `59a0d99`**: 6/6. The runs were `uh2`, `uh4`, three more
+  4-vCPU repeats and `hot2`, all with zero counters.
+- **Hosted suite**:
+  - Self runners: 162 pass and 2 fail. Both failures were gcc ICEs and
+    passed on rerun:
+    - `test_native_futex_operations.py`:
+      `src/rescue/shell/status.cpp:268:1: internal compiler error:
+      Segmentation fault`;
+    - `test_native_pipe_vector_origin.py`:
+      `src/core/module.cpp:481:1: internal compiler error: Segmentation
+      fault`.
+  - `test_linux_native_bridge.py`, which reads the rv64 bridge, was rerun at
+    `59a0d99` and passed.
+  - Toolchain runners: 15/16 at `d66f8d9`. The failure was real:
+    `test_service_stack.py` links rv64 `boot.S` without `execution.S` and
+    failed with `undefined reference to 'ok_rv64_install_fault_vector'`.
+    `59a0d99` fixes it, and `test_native_rv64.py` and
+    `test_service_stack.py` then passed 2/2.
+- **Host crashes**: one python3 segfault in `kernel_sdk.py assemble` (gate
+  x86_64 `off2`, rerun by the harness and passed) and the two ICEs above.
 
 ## Design of WP7d proper
 
