@@ -12,7 +12,7 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 81`;
+- `abi_version`, currently `kernel_module_abi_version == 84`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
@@ -108,10 +108,11 @@ Roadmap tests cover:
 
 ## ABI history
 
-ABI84 (`smp-scaling`, the P2 follow-up to WT2.1) changes exported
-declarations against ABI83 (`git diff 770b264.. -- include/`); UAPI stays
-0.17.0 and no UAPI header changes. `feat/net-config` also targets 84: the
-branch that merges second takes the next number and restacks its markers.
+ABI85 (`smp-scaling`, the P2 follow-up to WT2.1) changes exported
+declarations against ABI84 (`git diff 788ada8.. -- include/`); UAPI stays
+0.17.0 and no UAPI header changes. It was planned as 84 alongside
+`feat/net-config`, which merged first and holds 84; this branch restacked
+onto 85.
 
 - Locks. `ok/smp/lock.hpp` renumbers `LockRank` into one global order with
   class B (serving) ranks below 30 and class A (spin) ranks from 30 up, adds
@@ -149,8 +150,38 @@ branch that merges second takes the next number and restacks its markers.
   atomic flag.
 
 Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 85, refuse 84 and
+86, and keep refusing the older values they listed. The OS requires 85.
+
+ABI84 (`net-config`, a WT2.3 follow-up) changes exported declarations against
+ABI83 (`git diff 770b264.. -- include/`); UAPI stays 0.17.0 (no define,
+record or number changes):
+
+- Interface. `ok/net/interface.hpp`: `EthernetInterface` gains `name`
+  ("eth0") and `index` (1), `up`, `ipv4_address`, `set_ipv4`, `clear_ipv4`,
+  `add_route4`, `remove_route4`, `set_up` and `broadcast`; a private
+  administrative-state flag changes its layout. `receive` delivers limited
+  broadcasts without an IPv4 address, `routable` excludes a directed
+  broadcast, `output` refuses a non-local IPv4 source and the interface
+  being down.
+- UDP. `ok/net/native_udp.hpp` adds `NativeUdpOptions`, `NativeUdpRoute`,
+  `route`, `options` and `set_options`; the private socket record gains the
+  options (layout change). `bind` no longer refuses ports below 1024,
+  `configure(InterfaceConfig)` accepts a configuration without IPv4, and the
+  IPv4 source follows the interface's current address.
+- Linux tables. `ok/abi/linux_tcp_data.hpp` gains `tcp_so_broadcast`,
+  `tcp_so_bindtodevice` and `tcp_sol_udp`.
+- Interface ioctls. New `ok/abi/linux_interface_ioctl.hpp` (request
+  numbers, flags, per-profile ifreq, ifconf and rtentry layouts) and
+  `ok/user/linux_interface_ioctl.hpp` (the request handler);
+  `ok/user/linux_bootstrap.hpp` routes socket interface ioctls to it and
+  translates EADDRNOTAVAIL, ENETDOWN and ENETUNREACH for MIPS.
+
+Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 84, refuse 83 and
-85, and keep refusing the older values they listed.
+85, and keep refusing the older values they listed. Kernel
+`feat/smp-scaling` (WP6-WP7b, unmerged) also planned ABI 84; whichever of the
+two merges second restacks onto 85; smp-scaling did (ABI85 above).
 
 ABI83 (`net-socket-options`, a WT2.3 follow-up) changes exported declarations
 against ABI82 (`git diff fd8abee.. -- include/`); UAPI stays 0.17.0 and only

@@ -53,7 +53,7 @@ has them all.
 | --- | --- | --- | --- | --- |
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
-| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits and the link poller (WP7a) |
+| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
 | 16 | `ofd_position` | B | per description | Offset and flags across one offset-dependent I/O with its provider call |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -101,6 +101,18 @@ gate (`net_service`, 13) instead of `net_stack` alone (`SMP_SCALING_WP7A.md`).
 A signal gate holder may tear down socket state, and no network gate holder
 takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
 raised after the call released its gates.
+
+Interface configuration (net-config's `EthernetInterface::set_ipv4`,
+`clear_ipv4`, `add_route4`, `remove_route4` and `set_up`, reached through
+the Linux interface and routing ioctls on a socket) is network service state.
+The executor, the UDP source selection and the TCP runtime read it under
+`net_service`, so it is written there too. A Linux ioctl is an `fd`-family
+call that runs free, so `linux_bootstrap.hpp` enters the gate around the
+request (`ServiceScope` nests on the locked path, which already holds it).
+The request copies `ifreq`, `ifconf` and `rtentry` records from and to user
+memory under the gate, which a class B gate allows. It takes no other lock:
+the interface's address, routes and neighbour table have no lock of their
+own, and the transmit backlog (`net_stack`, 38) is not touched.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
