@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 86`;
+- `abi_version`, currently `kernel_module_abi_version == 87`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 87 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,40 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI87 (`display-input-uapi`, WT2.6) changes exported declarations against
+ABI86 (`git diff 256f52b.. -- include/`). ABI86 itself is the unmerged
+`feat/module-loader` this worktree starts from; the numbers are restacked at
+merge:
+
+- Display and input mechanism. New `ok/display/device.hpp`
+  (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
+  `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
+  and `ok.input.device.v1`, `lend_rescue_input`, `rescue_input_lent`) and
+  `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
+  `PresentResult`, `seat()`, `attach_module_scanout`,
+  `attach_module_input`, `reclaim_rescue_console`).
+- Filesystem nodes. New `ok/fs/display_node.hpp`; `fs::Node` gains the
+  virtual `display_node()` (every node class's vtable changes);
+  `DeviceFileSystem` gains the display, seat and input nodes and the input
+  directory (its layout changes) and `max_root_entry_count`.
+- Kernel exports. `display::lend_rescue_input` joins the module export
+  table.
+- UAPI. `ok/uapi/display.h` and `ok/uapi/input.h` move from draft version 0
+  to version 1 (`OK_DISPLAY_UAPI_VERSION`, `OK_INPUT_UAPI_VERSION`,
+  `OK_SEAT_UAPI_VERSION`): `ok_display_info` grows (name, buffer count),
+  `ok_display_vblank`, `OK_DISPLAY_IOC_WAIT_VBLANK`,
+  `OK_DISPLAY_PRESENT_EVENT`, `OK_DISPLAY_MODE_SOFTWARE_VBLANK`, the device
+  counts and input codes, and `ok_input_device_info.queued`. `syscall.h`
+  gains `OK_EBUSY` and `OK_ENODEV`. The public UAPI stays 0.17.0: the two
+  headers were already part of it as drafts with their own versions, which
+  now carry the change (every record is size-prefixed and the kernel refuses
+  a mismatched size), and the rest are compatible defines, as with ABI79 and
+  ABI83.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 87, refuse 86 and
+88, and keep refusing the older values they listed.
 
 ABI86 (`module-loader`, WT2.5) changes exported declarations against ABI83
 (`git diff 770b264.. -- include/`); UAPI stays 0.17.0 (no define, record or
