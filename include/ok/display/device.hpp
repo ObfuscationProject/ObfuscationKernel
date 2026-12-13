@@ -67,9 +67,19 @@ class InputDevice
     // Moves the events the hardware has delivered since the last call into
     // `events` (never more than its size) and returns how many it wrote.
     virtual usize poll(std::span<InputRecord> events) = 0;
+    // A lease starts or ends. A device that shares hardware with the kernel
+    // rescue console takes it here and gives it back (lend_rescue_input).
+    virtual Status activate() { return Status::success(); }
+    virtual Status deactivate() { return Status::success(); }
 
   protected:
     ~InputDevice() = default;
 };
+
+// The platform's rescue keyboard controller (the PC's i8042) is lent to a
+// driver module while a lease holder reads it: the kernel rescue console then
+// leaves the controller alone. Exported to modules.
+void lend_rescue_input(bool lent);
+[[nodiscard]] bool rescue_input_lent();
 
 } // namespace ok::display

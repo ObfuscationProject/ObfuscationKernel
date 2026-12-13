@@ -61,8 +61,10 @@ class FakeInput final : public display::InputDevice
         pending.push_back({OK_INPUT_TYPE_KEY, code, value});
         pending.push_back({OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0});
     }
+    Status activate() override { ++activations; return {}; }
+    Status deactivate() override { ++deactivations; return {}; }
     std::vector<display::InputRecord> pending;
-    usize next{}, polls{};
+    usize next{}, polls{}, activations{}, deactivations{};
 };
 
 // Buffer storage: one heap page vector per buffer, named by words[0].
@@ -219,7 +221,8 @@ void input_queues(display::Seat &seat, FakeInput &input)
     // Events from before the lease belong to nobody.
     input.key(OK_INPUT_KEY_ESC, 1);
     CHECK(seat.read_input(20, 0, 5, events).status().code() == StatusCode::denied);
-    CHECK(seat.acquire(20, alive_set({20})));
+    const auto activations = input.activations, deactivations = input.deactivations;
+    CHECK(seat.acquire(20, alive_set({20})) && input.activations == activations + 1);
     CHECK(seat.read_input(20, 0, 5, events).status().code() == StatusCode::would_block);
     input.key(OK_INPUT_KEY_A, OK_INPUT_KEY_PRESSED);
     input.key(OK_INPUT_KEY_A, OK_INPUT_KEY_RELEASED);
@@ -243,6 +246,7 @@ void input_queues(display::Seat &seat, FakeInput &input)
     auto other = seat.reserve_buffer(20, 0, 2, 2, OK_DISPLAY_FORMAT_XRGB8888, 0);
     CHECK(other && seat.commit_buffer(*other.value(), allocate(other.value()->length).value()));
     CHECK(seat.retire(20, release) && !seat.holds(20) && released == before + 1);
+    CHECK(input.deactivations == deactivations + 1);
     CHECK(seat.owned_buffer(10, 0, 1)); // Process 10's buffer survives.
     CHECK(seat.retire(10, release) && seat.buffer_count() == 0);
 }
@@ -279,6 +283,10 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
+    CHECK(!display::rescue_input_lent());
+    display::lend_rescue_input(true);
+    CHECK(display::rescue_input_lent());
+    display::lend_rescue_input(false);
     display::Seat seat;
     FakeScanout scanout(100, 40, 448); // Pitch wider than the row: rows are placed by pitch.
     FakeInput input;

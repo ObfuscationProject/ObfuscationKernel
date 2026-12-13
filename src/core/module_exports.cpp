@@ -11,6 +11,7 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
+#include "ok/display/device.hpp"
 #include "ok/interrupt/platform.hpp"
 
 extern "C"
@@ -142,6 +143,9 @@ namespace
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);
     OK_MODULE_EXPORT(interrupt::post_event);
     OK_MODULE_EXPORT(interrupt::drive_events);
+
+    // Display and input drivers: borrowing the rescue console's keyboard controller.
+    OK_MODULE_EXPORT(display::lend_rescue_input);
 
 #if defined(OK_ENABLE_TEST_POINTS)
     OK_MODULE_EXPORT(test::module_fixture_kernel_mix);

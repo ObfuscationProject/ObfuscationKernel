@@ -13,7 +13,18 @@ namespace ok::display
 namespace
 {
 constinit Seat seat_instance{};
+constinit bool rescue_input_lent_{false};
 } // namespace
+
+void lend_rescue_input(bool lent)
+{
+    rescue_input_lent_ = lent;
+}
+
+bool rescue_input_lent()
+{
+    return rescue_input_lent_;
+}
 
 Seat &seat()
 {

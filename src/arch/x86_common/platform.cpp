@@ -1,6 +1,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/core/types.hpp"
 #include "ok/core/entry.hpp"
+#include "ok/display/device.hpp"
 #include "ok/driver/qemu_virt/ramfb.hpp"
 #include "../../interrupt/console_ring.hpp"
 #include "../../interrupt/isa_irq.hpp"
@@ -594,6 +595,9 @@ extern "C" int ok_platform_console_poll()
 // pending sequence and the 8042 output buffer are empty.
 extern "C" int ok_platform_input_poll()
 {
+    // A seat lease holder reads the 8042 through a driver module meanwhile.
+    if (ok::display::rescue_input_lent())
+        return -1;
     if (const int pending = pop_pending_input(); pending >= 0)
     {
         ok::interrupt::post_event(ok::interrupt::EventSource::input);

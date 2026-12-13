@@ -148,6 +148,7 @@ class Seat final
         for (auto &slot : inputs_)
             if (slot.device)
             {
+                static_cast<void>(slot.device->activate());
                 std::array<InputRecord, 16> scratch{};
                 for (usize round = 0; round < 64 && slot.device->poll(scratch) == scratch.size(); ++round) {}
                 slot.head = slot.count = 0;
@@ -517,6 +518,9 @@ class Seat final
                 slot.active = false;
                 reclaim_ = true;
             }
+        for (auto &slot : inputs_)
+            if (slot.device)
+                if (auto status = slot.device->deactivate(); !status && result) result = status;
         for (auto &slot : scanouts_)
         {
             slot.pending_count = 0;
