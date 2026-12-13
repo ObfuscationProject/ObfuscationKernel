@@ -272,14 +272,13 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
         auto *process = kernel.scheduler().find(pid);
         if (!process) return Status::fault("native completion lost process");
         if (auto status = retire_group_stacks(*process); !status) return status;
-        if (auto status = retire_display_owner(pid); !status) return status;
         if (!runtime_failure) return runtime_failure;
 #ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
 #endif
         clear_group_tids(kernel, *process);
         if (!runtime_failure) return runtime_failure;
-        release(process->resources().native_space, process->resources().native_pages);
+        release_process_memory(*process);
         if (!runtime_failure) return runtime_failure;
         emit_pool_stats();
         emit_entry_stack_stats();
@@ -649,12 +648,11 @@ void release_process(Kernel &kernel, u64 pid)
     {
         if (auto status = retire_group_stacks(*process); !status)
         { runtime_failure = status; return; }
-        if (auto status = retire_display_owner(pid); !status) { runtime_failure = status; return; }
 #ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
 #endif
         clear_group_tids(kernel, *process);
-        release(process->resources().native_space, process->resources().native_pages);
+        release_process_memory(*process);
         emit_entry_stack_stats();
         for (auto &thread : process->threads())
         {

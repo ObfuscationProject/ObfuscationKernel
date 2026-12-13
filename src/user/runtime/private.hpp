@@ -636,6 +636,8 @@ Status discharge_quarantine(QuarantinedSpace &saved, bool all = false, uptr begi
 Status finish_quarantine(QuarantinedSpace &saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
 void release(hw::AddressSpace &space, Pages &pages);
+// Teardown of an exiting process's memory: release() plus its seat0 retirement.
+void release_process_memory(sched::ProcessControlBlock &process);
 Status allocate(Pages &pages, uptr address, u8 flags, bool shared = false);
 // Native VM retains allocation handles in the canonical registry. Backends only
 // receive accessible mappings; PROT_NONE retains backing without a user PTE.
