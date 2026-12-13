@@ -89,7 +89,7 @@ def main():
     try:
         snapshot = output/'sources'
         shutil.copytree(root/'include', snapshot/'include')
-        for name in ['src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4/checksum.hpp',
+        for name in ['src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'src/fs/ext4/checksum.hpp',
                      'src/fs/ext4/dirent.hpp', 'src/fs/ext4/htree_hash.hpp', 'tests/host/ext4_initial_attributes.cpp',
                      'tests/host/ext4_realtime_model.cpp', 'tests/host/ext4_realtime_model.hpp',
                      'scripts/test_ext4_initial_attributes.py']:
@@ -103,7 +103,7 @@ def main():
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         binary = output/'ext4-initial-attributes'
         run([args.cxx, *flags, snapshot/'tests/host/ext4_initial_attributes.cpp',
-             snapshot/'src/fs/ext4_fs.cpp', snapshot/'src/fs/ext4_journal.cpp', snapshot/'src/fs/ext4_extent_tree.cpp', snapshot/'src/fs/ext4_htree.cpp',
+             snapshot/'src/fs/ext4_fs.cpp', snapshot/'src/fs/ext4_journal.cpp', snapshot/'src/fs/ext4_extent_tree.cpp', snapshot/'src/fs/ext4_htree.cpp', snapshot/'src/fs/ext4_page_cache.cpp', snapshot/'src/fs/page_cache.cpp', snapshot/'src/memory/memory.cpp', snapshot/'src/memory/slab.cpp', snapshot/'src/memory/physical_map.cpp',
              snapshot/'tests/host/ext4_realtime_model.cpp',
              '-o', binary], 'compile')
         environment = os.environ.copy()

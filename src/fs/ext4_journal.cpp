@@ -524,6 +524,136 @@ Status Ext4FileSystem::set_recovery_flag(bool on)
 void Ext4FileSystem::journal_abort()
 {
     transaction_count_ = 0;
+    undo_count_ = undo_base_ = 0;
+    undo_overflow_ = false;
+    batch_pending_ = 0;
+    batch_freed_ = 0;
+}
+
+void Ext4FileSystem::undo_begin()
+{
+    undo_count_ = 0;
+    undo_base_ = transaction_count_;
+    undo_overflow_ = false;
+    undo_mutated_ = false;
+    undo_active_ = true;
+}
+
+void Ext4FileSystem::undo_checkpoint()
+{
+    if (!undo_active_)
+        return;
+    undo_mutated_ = true;
+    undo_count_ = 0;
+    undo_base_ = transaction_count_;
+    undo_overflow_ = false;
+}
+
+// Saves a batch block's image before the running operation first changes it.
+Status Ext4FileSystem::undo_save(usize slot)
+{
+    if (!undo_active_ || slot >= undo_base_)
+        return Status::success();
+    for (usize i = 0; i < undo_count_; ++i)
+        if (undo_slot_[i] == slot)
+            return Status::success();
+    if (undo_count_ == undo_capacity)
+    {
+        // Past this point a failure cannot be undone; it quarantines instead.
+        undo_overflow_ = true;
+        return Status::success();
+    }
+    undo_slot_[undo_count_] = static_cast<u32>(slot);
+    undo_block_[undo_count_] = transaction_blocks_[slot];
+    for (usize i = 0; i < block_size_; ++i)
+        undo_data_[undo_count_][i] = transaction_data_[slot][i];
+    ++undo_count_;
+    return Status::success();
+}
+
+// Restores the batch to its state before the failed operation.
+void Ext4FileSystem::undo_abort()
+{
+    if (!undo_active_)
+        return;
+    if (undo_overflow_)
+    {
+        failed_ = true;
+        journal_abort();
+        return;
+    }
+    for (usize i = 0; i < undo_count_; ++i)
+    {
+        transaction_blocks_[undo_slot_[i]] = undo_block_[i];
+        for (usize j = 0; j < block_size_; ++j)
+            transaction_data_[undo_slot_[i]][j] = undo_data_[i][j];
+    }
+    if (undo_count_ || transaction_count_ > undo_base_)
+        ++report_.aborted_operations;
+    transaction_count_ = undo_base_;
+    undo_count_ = 0;
+}
+
+Status Ext4FileSystem::transaction_forget(u32 block)
+{
+    const auto slot = transaction_slot(block);
+    if (slot >= transaction_count_)
+        return Status::success();
+    if (slot < undo_base_)
+        if (auto status = undo_save(slot); !status)
+            return status;
+    transaction_blocks_[slot] = ~u32{0};
+    return Status::success();
+}
+
+bool Ext4FileSystem::batch_due() const
+{
+    if (batch_operations_ <= 1 || batch_pending_ >= batch_operations_ ||
+        transaction_count_ + operation_reserve > transaction_capacity)
+        return true;
+    if (write_back() && report_.dirty_pages * 2 > cache_account_.limit())
+        return true;
+    if (batch_seconds_ && batch_clock_)
+        if (auto sample = arch::realtime_sample(); sample)
+        {
+            const i64 now = sample.value().value.seconds;
+            if (now < batch_started_ || now - batch_started_ >= static_cast<i64>(batch_seconds_))
+                return true;
+        }
+    return false;
+}
+
+// Ends a successful operation inside the running batch.
+Status Ext4FileSystem::batch_finish()
+{
+    const bool mutated =
+        undo_active_ && (undo_mutated_ || transaction_count_ > undo_base_ || undo_count_ || undo_overflow_);
+    if (mutated)
+    {
+        if (!batch_pending_)
+        {
+            auto sample = arch::realtime_sample();
+            batch_clock_ = static_cast<bool>(sample);
+            batch_started_ = sample ? sample.value().value.seconds : 0;
+        }
+        ++batch_pending_;
+    }
+    if ((transaction_count_ || (write_back() && report_.dirty_pages)) && batch_due())
+        return data_flush();
+    return Status::success();
+}
+
+Status Ext4FileSystem::reserve_blocks(u32 count)
+{
+    if (!durable() || !batch_freed_ || !transaction_count_)
+        return Status::success();
+    Block super{};
+    if (auto status = read_block(1024 / block_size_, super); !status.ok())
+        return status;
+    const u32 free = le32(super.data() + 1024 % block_size_ + 12);
+    if (free >= batch_freed_ + count)
+        return Status::success();
+    return data_flush();
 }
 
 Status Ext4FileSystem::journal_reserve(usize blocks)
@@ -544,6 +674,36 @@ Status Ext4FileSystem::journal_commit()
     };
     if (failed_ || !writable_)
         return fail(Status::io_error("ext4 durable transaction cannot commit"));
+    // Ordered mode: the data of blocks this batch allocated reaches its home
+    // before the commit exposing it; overwrites follow the commit.
+    if (write_back())
+        if (auto status = cache_writeback_all(true); !status)
+            return fail(status);
+    // Images of blocks freed inside the batch are dropped, not logged.
+    usize live = 0;
+    for (usize index = 0; index < transaction_count_; ++index)
+    {
+        if (transaction_blocks_[index] == ~u32{0})
+            continue;
+        if (live != index)
+        {
+            transaction_blocks_[live] = transaction_blocks_[index];
+            transaction_data_[live] = transaction_data_[index];
+        }
+        ++live;
+    }
+    transaction_count_ = live;
+    if (!transaction_count_)
+    {
+        undo_count_ = undo_base_ = 0;
+        report_.batched_operations += batch_pending_;
+        batch_pending_ = 0;
+        batch_freed_ = 0;
+        if (write_back())
+            if (auto status = cache_writeback_all(); !status)
+                return fail(status);
+        return Status::success();
+    }
     const bool v3 = journal_.csum_v3 || journal_.upgrade, wide = journal_.wide;
     const usize tag_bytes = v3 ? 16 : (wide ? 12 : 8);
     const usize space = block_size_ - 12 - (v3 ? 4 : 0);
@@ -653,12 +813,16 @@ Status Ext4FileSystem::journal_commit()
         return fail(status);
     if (auto status = io_status(device_->flush()); !status)
         return fail(status);
-    // Checkpoint: the committed blocks go home before the operation returns.
+    // Checkpoint: the committed blocks go home before the operation returns,
+    // with the remaining dirty pages (overwrites of earlier blocks).
     for (usize index = 0; index < count; ++index)
         if (auto status = io_status(device_->write_blocks(
                 static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
                 {transaction_data_[index].data(), block_size_}));
             !status)
+            return fail(status);
+    if (write_back())
+        if (auto status = cache_writeback_all(); !status)
             return fail(status);
     if (auto status = io_status(device_->flush()); !status)
         return fail(status);
@@ -672,12 +836,20 @@ Status Ext4FileSystem::journal_commit()
         journal_.csum_v3 = true;
     }
     transaction_count_ = 0;
+    undo_count_ = undo_base_ = 0;
+    undo_overflow_ = false;
     ++report_.commits;
+    report_.batched_operations += batch_pending_;
+    batch_pending_ = 0;
+    batch_freed_ = 0;
     return Status::success();
 }
 
 Status Ext4FileSystem::journal_quiesce()
 {
+    if (write_back())
+        if (auto status = data_flush(); !status)
+            return status;
     if (auto status = journal_commit(); !status)
         return status;
     if (failed_)

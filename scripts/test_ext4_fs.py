@@ -68,13 +68,13 @@ def main():
         app = tmp/'ext4-test'
         subprocess.run([args.cxx, '-std=c++23', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-DOK_ARCH_TARGET_X86_64', '-I'+str(root/'include'),
-                        str(root/'tests/host/ext4_fs_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'),
+                        str(root/'tests/host/ext4_fs_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
                         str(root/'tests/host/ext4_realtime_model.cpp'),
                         '-o', str(app)], check=True)
         faults = tmp/'ext4-failure-test'
         subprocess.run([args.cxx, '-std=c++23', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-DOK_ARCH_TARGET_X86_64', '-I'+str(root/'include'),
-                        str(root/'tests/host/ext4_failure_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'),
+                        str(root/'tests/host/ext4_failure_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
                         str(root/'tests/host/ext4_realtime_model.cpp'),
                         '-o', str(faults)], check=True)
         for size in (1024, 2048, 4096):

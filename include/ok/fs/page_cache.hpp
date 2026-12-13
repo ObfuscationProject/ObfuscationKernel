@@ -80,4 +80,10 @@ class FilePageCache final : private NonCopyable
     usize capacity_{};
 };
 
+// The allocator a storage provider may use for its file pages. The kernel
+// registers its memory manager before the distribution mounts its root
+// (ok_boot_filesystem); null means no binding is offered.
+void set_storage_page_memory(memory::MemoryManager *memory);
+[[nodiscard]] memory::MemoryManager *storage_page_memory();
+
 } // namespace ok::fs

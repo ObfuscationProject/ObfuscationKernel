@@ -1,0 +1,343 @@
+// Durable ext4 profile: write-back of file data through per-node
+// FilePageCache pages (D9).
+//
+// A page holds 4 KiB of one regular file and is always uptodate while
+// cached: it is filled from disk (holes and bytes past EOF as zeros) when it
+// enters the cache. A write allocates the blocks it covers inside the running
+// transaction, then copies its bytes into the page and marks it dirty; the
+// disk is not written. Dirty pages go home:
+//   - at every commit (sync, fsync, batch size or age, journal and dirty-page
+//     pressure): blocks the batch allocated go home before the commit block
+//     (ordered mode); overwrites of blocks committed earlier go home after it,
+//     so a crash never pairs new data with metadata older than its write;
+//   - when nothing is staged (overwrites only): directly, on sync and fsync;
+//   - when the page account is exhausted (then clean pages are evicted) and
+//     before a truncation drops pages, through the same commit.
+// A page's blocks past EOF and its holes are never written. A failed
+// write-back is an I/O error: the mount is quarantined, the triggering call and
+// every later one fail, unwritten dirty data is lost, and the last committed
+// transaction stays consistent on disk.
+
+#include "ok/fs/ext4/layout.hpp"
+#include <new>
+
+namespace ok::fs
+{
+namespace
+{
+constexpr usize page_bytes = 4096;
+
+u32 le32(const std::byte *p)
+{
+    return std::to_integer<u32>(p[0]) | (std::to_integer<u32>(p[1]) << 8) | (std::to_integer<u32>(p[2]) << 16) |
+           (std::to_integer<u32>(p[3]) << 24);
+}
+
+std::byte *bytes_of(const memory::PhysicalFrame &frame)
+{
+    return reinterpret_cast<std::byte *>(frame.address);
+}
+
+bool is_dirty(const FilePageCache &cache, u64 index)
+{
+    auto next = cache.next_dirty(index);
+    return next && next.value() == index;
+}
+} // namespace
+
+Status Ext4FileSystem::cache_bind(memory::MemoryManager *memory, u32 pages)
+{
+    if (!memory || !pages)
+        return Status::invalid_argument("ext4 page cache binding");
+    if (memory->frames().page_size() != page_bytes)
+        return Status::unsupported("ext4 write-back requires 4 KiB pages");
+    cache_account_.~ChargeAccount();
+    ::new (&cache_account_) memory::ChargeAccount(pages);
+    for (auto &node : nodes_)
+        if (!node.cache_.bound())
+            if (auto status = node.cache_.bind(*memory, cache_account_); !status)
+                return status;
+    cache_memory_ = memory;
+    return Status::success();
+}
+
+Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(Ext4Node &node, u32 ino, const Inode &inode, u64 index,
+                                                         bool fill)
+{
+    if (auto found = node.cache_.lookup(index); found)
+        return found;
+    auto frame = node.cache_.obtain(index);
+    if (!frame && frame.status().code() == StatusCode::no_memory)
+    {
+        if (auto status = cache_reclaim(); !status)
+            return status;
+        frame = node.cache_.obtain(index);
+    }
+    if (!frame)
+        return frame.status();
+    if (fill)
+    {
+        const u32 per = page_bytes / block_size_;
+        const u64 size = le32(inode.data() + 4);
+        Block block{};
+        for (u32 k = 0; k < per; ++k)
+        {
+            const u64 logical = index * per + k;
+            if (logical * block_size_ >= size)
+                break;
+            auto physical = map(inode, static_cast<u32>(logical), ino);
+            if (!physical)
+                return physical.status();
+            if (!physical.value())
+                continue;
+            if (auto status = read_block(physical.value(), block); !status.ok())
+                return status;
+            for (usize i = 0; i < block_size_; ++i)
+                bytes_of(frame.value())[k * block_size_ + i] = block[i];
+        }
+    }
+    if (auto status = node.cache_.mark_uptodate(index); !status)
+        return status;
+    return frame;
+}
+
+Status Ext4FileSystem::cache_read(Ext4Node &node, u32 ino, const Inode &inode, usize offset,
+                                  std::span<std::byte> out)
+{
+    for (usize done = 0; done < out.size();)
+    {
+        const usize position = offset + done;
+        auto frame = cache_page(node, ino, inode, position / page_bytes, true);
+        if (!frame)
+            return frame.status();
+        const usize within = position % page_bytes;
+        usize length = page_bytes - within;
+        if (length > out.size() - done)
+            length = out.size() - done;
+        for (usize i = 0; i < length; ++i)
+            out[done + i] = bytes_of(frame.value())[within + i];
+        done += length;
+    }
+    return Status::success();
+}
+
+// Page by page: the page's missing blocks are allocated in the batch first,
+// then its bytes are copied in. A completed page stays even if a later page
+// fails (a short write); the failing page's allocations are undone.
+Status Ext4FileSystem::cache_write(Ext4Node &node, u32 ino, Inode &inode, usize offset,
+                                   std::span<const std::byte> in)
+{
+    for (usize done = 0; done < in.size();)
+    {
+        const usize position = offset + done;
+        const u64 index = position / page_bytes;
+        const usize within = position % page_bytes;
+        usize length = page_bytes - within;
+        if (length > in.size() - done)
+            length = in.size() - done;
+        // A commit here exposes nothing of this page yet: reserve room for
+        // all of its allocations before the first one.
+        if (auto status = journal_reserve(24); !status)
+            return status;
+        if (auto status = reserve_blocks(8); !status)
+            return status;
+        auto frame = cache_page(node, ino, inode, index, true);
+        if (!frame)
+            return frame.status();
+        const u32 first = static_cast<u32>((position) / block_size_);
+        const u32 last = static_cast<u32>((position + length - 1) / block_size_);
+        for (u32 logical = first; logical <= last; ++logical)
+        {
+            auto mapped = map(inode, logical, ino);
+            if (!mapped)
+                return mapped.status();
+            if (mapped.value())
+                continue;
+            auto allocation = allocate(false);
+            if (!allocation)
+                return allocation.status().code() == StatusCode::no_memory
+                    ? Status::no_space(allocation.status().message()) : allocation.status();
+            if (auto status = extent_insert(ino, inode, logical, allocation.value()); !status.ok())
+                return status;
+        }
+        const bool was_dirty = is_dirty(node.cache_, index);
+        for (usize i = 0; i < length; ++i)
+            bytes_of(frame.value())[within + i] = in[done + i];
+        if (auto status = node.cache_.mark_dirty(index); !status)
+            return status;
+        if (!was_dirty)
+            ++report_.dirty_pages;
+        node.cache_dirty_ = true;
+        done += length;
+        if (offset + done > le32(inode.data() + 4))
+        {
+            const u32 size = static_cast<u32>(offset + done);
+            inode[4] = std::byte(size);
+            inode[5] = std::byte(size >> 8);
+            inode[6] = std::byte(size >> 16);
+            inode[7] = std::byte(size >> 24);
+        }
+        if (auto status = save_inode(ino, inode); !status.ok())
+            return status;
+        // This page is part of the batch now; only later pages can be undone.
+        undo_checkpoint();
+    }
+    return Status::success();
+}
+
+Result<bool> Ext4FileSystem::allocated_in_batch(u32 block)
+{
+    const u32 index = block - first_data_;
+    const u32 group = index / blocks_per_group_, bit = index % blocks_per_group_;
+    const auto bitmap = group_layout_[group].block_bitmap;
+    if (transaction_slot(bitmap) >= transaction_count_)
+        return false;
+    Block home{};
+    if (auto status = io_status(device_->read_blocks(static_cast<u64>(first_data_ + 1) * (block_size_ / 512),
+                                                     {home.data(), block_size_}));
+        !status)
+        return status;
+    if (std::to_integer<u16>(home[group * 32 + 18]) & 2u)
+        return true;
+    if (auto status = io_status(
+            device_->read_blocks(static_cast<u64>(bitmap) * (block_size_ / 512), {home.data(), block_size_}));
+        !status)
+        return status;
+    return !(std::to_integer<u8>(home[bit / 8]) & (1u << (bit % 8)));
+}
+
+Status Ext4FileSystem::data_flush()
+{
+    if (transaction_count_)
+        return journal_commit();
+    return cache_writeback_all();
+}
+
+Status Ext4FileSystem::cache_writeback(Ext4Node &node, u32 ino, const Inode &inode, bool fresh_only)
+{
+    if (!node.cache_dirty_)
+        return Status::success();
+    const u32 per = page_bytes / block_size_;
+    const u64 size = le32(inode.data() + 4);
+    Block block{};
+    for (u64 from = 0;;)
+    {
+        auto next = node.cache_.next_dirty(from);
+        if (!next)
+            break;
+        const u64 index = next.value();
+        auto frame = node.cache_.lookup(index);
+        if (!frame)
+            return frame.status();
+        for (u32 k = 0; k < per; ++k)
+        {
+            const u64 logical = index * per + k;
+            if (logical * block_size_ >= size)
+                break;
+            auto physical = map(inode, static_cast<u32>(logical), ino);
+            if (!physical)
+                return physical.status();
+            if (!physical.value())
+                continue;
+            if (fresh_only)
+            {
+                auto fresh = allocated_in_batch(physical.value());
+                if (!fresh)
+                    return fresh.status();
+                if (!fresh.value())
+                    continue;
+            }
+            for (usize i = 0; i < block_size_; ++i)
+                block[i] = bytes_of(frame.value())[k * block_size_ + i];
+            if (auto status = write_data_block(physical.value(), block); !status.ok())
+                return status;
+        }
+        if (fresh_only)
+        {
+            from = index + 1;
+            continue;
+        }
+        if (auto status = node.cache_.mark_clean(index); !status)
+            return status;
+        if (report_.dirty_pages)
+            --report_.dirty_pages;
+        ++report_.written_back_pages;
+        from = index + 1;
+    }
+    if (!fresh_only)
+        node.cache_dirty_ = false;
+    return Status::success();
+}
+
+Status Ext4FileSystem::cache_writeback_all(bool fresh_only)
+{
+    for (auto &node : nodes_)
+    {
+        if (!node.cache_dirty_ || !node.ino_)
+            continue;
+        if (failed_)
+            return Status::io_error("ext4 I/O failed; write-back is quarantined");
+        auto record = inode(node.ino_);
+        if (!record)
+            return io_status(record.status());
+        if (auto status = cache_writeback(node, node.ino_, record.value(), fresh_only); !status)
+            return io_status(status);
+    }
+    return Status::success();
+}
+
+Status Ext4FileSystem::cache_truncate(Ext4Node &node, u32 ino, const Inode &inode, usize size)
+{
+    static_cast<void>(ino);
+    static_cast<void>(inode);
+    // Earlier operations commit before their pages can go home.
+    if (node.cache_dirty_)
+        if (auto status = data_flush(); !status)
+            return status;
+    return node.cache_.truncate(size / page_bytes);
+}
+
+Status Ext4FileSystem::cache_zero_tail(Ext4Node &node, u32 ino, const Inode &inode)
+{
+    const usize size = le32(inode.data() + 4);
+    if (!(size % block_size_))
+        return Status::success();
+    // The extension that follows exposes these bytes: the zeros go home now,
+    // before any commit (on disk they are past the old end, so this is safe
+    // at once), as the written-through writer does.
+    if (auto status = zero_tail(inode); !status.ok())
+        return status;
+    const u64 index = size / page_bytes;
+    auto frame = cache_page(node, ino, inode, index, true);
+    if (!frame)
+        return frame.status();
+    // Everything past EOF in this page reads as zeros from now on; the page
+    // and the disk agree past EOF, so its dirty state is unchanged.
+    for (usize i = size % page_bytes; i < page_bytes; ++i)
+        bytes_of(frame.value())[i] = std::byte{0};
+    return Status::success();
+}
+
+void Ext4FileSystem::cache_drop(Ext4Node &node)
+{
+    if (!node.cache_.bound())
+        return;
+    const auto dirty = node.cache_.accounting().dirty;
+    report_.dirty_pages = report_.dirty_pages > dirty ? static_cast<u32>(report_.dirty_pages - dirty) : 0;
+    static_cast<void>(node.cache_.truncate(0));
+    static_cast<void>(node.cache_.clear());
+    node.cache_dirty_ = false;
+}
+
+Status Ext4FileSystem::cache_reclaim()
+{
+    if (auto status = data_flush(); !status)
+        return status;
+    for (auto &node : nodes_)
+        if (node.cache_.bound())
+            if (auto evicted = node.cache_.evict_clean(); !evicted)
+                return evicted.status();
+    return Status::success();
+}
+
+} // namespace ok::fs

@@ -3,6 +3,21 @@
 namespace ok::fs
 {
 
+namespace
+{
+memory::MemoryManager *storage_memory{};
+} // namespace
+
+void set_storage_page_memory(memory::MemoryManager *memory)
+{
+    storage_memory = memory;
+}
+
+memory::MemoryManager *storage_page_memory()
+{
+    return storage_memory;
+}
+
 FilePageCache::~FilePageCache()
 {
     // Best effort: pinned or dirty pages stay owned rather than freed under a user.

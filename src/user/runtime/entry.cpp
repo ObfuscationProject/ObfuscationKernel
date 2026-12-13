@@ -1,6 +1,7 @@
 // Native start/step loop, user entry and syscall dispatch.
 #include "private.hpp"
 #include "section.hpp"
+#include "ok/fs/page_cache.hpp"
 
 extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem &) __attribute__((weak));
 extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService &) __attribute__((weak));
@@ -899,6 +900,8 @@ Status start(Kernel &kernel, fs::BootArchive archive)
     }
     if (auto status = fs::mount_archive(kernel.vfs(), {archive.data, archive.size}); !status.ok())
         return status;
+    // The distribution's root provider may cache file pages in kernel frames.
+    fs::set_storage_page_memory(&kernel.memory());
     if (ok_boot_filesystem != nullptr)
         if (auto status = ok_boot_filesystem(kernel.vfs()); !status.ok())
             return status;
