@@ -131,6 +131,13 @@ they merge.
   write-back. `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
   `storage_page_memory()`; `ok/fs/mount_retention.hpp` lets `Ext4FileSystem`
   issue mounted-root references.
+  Later in the same generation: `commit_due(u64 now_ns)` replaces
+  `commit_due()`; `ok/fs/page_cache.hpp` adds `StorageHousekeeping`,
+  `set_storage_housekeeping()` and `run_storage_housekeeping()`;
+  `ok/arch/execution.hpp` adds `release_idle_tables()` and
+  `ok/arch/execution_spaces.hpp` `SpaceTable::release_idle()`; the D11
+  format work changes the private layout of `Ext4FileSystem` (1024-group
+  layout table, descriptor size, orphan file, largedir). No new number.
 - Behaviour. A volume with an internal journal is now mounted by the durable
   writer (JBD2 ordered mode, recovery, orphan list, `metadata_csum`, extent tree
   growth, htree directories); volumes without one keep the legacy writer.
