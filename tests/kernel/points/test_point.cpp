@@ -31,6 +31,7 @@
 #include "mount_snapshot_checks.hpp"
 #include "n_tty_checks.hpp"
 #include "smp_lock_checks.hpp"
+#include "ext4_durable_checks.hpp"
 #include <array>
 #include <span>
 #endif
@@ -535,6 +536,8 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     if (auto status = runner.check_status("mount", "retention-refusal-model", tests::check_mount_retention_refusal_model()); !status.ok())
         return status;
     if (auto status = runner.check_status("mount", "snapshot-observation-model", tests::check_mount_snapshot_model()); !status.ok())
+        return status;
+    if (auto status = runner.check_status("ext4", "durable-power-cut-matrix", tests::check_ext4_durable_power_cut(kernel)); !status.ok())
         return status;
 
     if (auto status = runner.check_status("pipe-vector", "metadata-model", tests::check_pipe_vector_metadata()); !status.ok())
