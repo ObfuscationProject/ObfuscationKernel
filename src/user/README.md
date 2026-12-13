@@ -11,7 +11,8 @@ lock helpers.
 
 | Unit | Responsibility |
 | --- | --- |
-| `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), diagnostics output, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
+| `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), the pool and entry-stack reports, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
+| `runtime/diagnostics.cpp` | Diagnostics output: `emit`, `emit_line`, `emit_number`, `emit_hex` and `flush_emit`, each CPU's line staging and the console writes, a whole line per console hold |
 | `runtime/loader.cpp` | ELF admission, the initial stack (argv/envp/auxv), image installation, `/init` installation and `execve` |
 | `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, mmap/mprotect/munmap/brk, fork page sharing and copies |
 | `runtime/wait.cpp` | poll/select readiness waits and wait4 child waits |
@@ -20,12 +21,12 @@ lock helpers.
 | `runtime/pty.cpp` | PTY pair I/O continuations and their owners (raw and ptmx-style pairs), PTY VTIME expiry, the job-control gate of slave reads and writes |
 | `runtime/tty.cpp` | Terminals: console ingress, echo and OPOST output, prepared console reads, terminal ioctls, the job-control gate of every terminal call, the terminal signal outboxes, and the SDK marker checks (docs/modules/tty.md) |
 | `runtime/net.cpp` | Native and Linux UDP receive owners, TCP immediate operations, native UDP socket calls |
-| `runtime/signals.cpp` | Private signal delivery, frames and waits, signal interruption of blocking calls, per-architecture signal state |
+| `runtime/signals.cpp` | The signal gate and its held check, private signal delivery, frames and waits, signal interruption of blocking calls, per-architecture signal state |
 | `runtime/jobctl.cpp` | Job control: the signal generation core of every sender, kernel-originated signals and their owed retries, native SIG_DFL/SIG_IGN dispositions, parent notification, the orphaned-group pass, default stops and the settle pass, the background-terminal decision (docs/modules/tty.md section 9) |
 | `runtime/timers.cpp` | Linux interval timers: `ITIMER_REAL`, `alarm` and the `timer_create` family, their expiry service and signal records |
 | `runtime/interrupts.cpp` | The interrupt report (`OK_IRQ_PLATFORM`, `OK_IRQ_EVENTS`, `OK_IRQ_COMPLETIONS`, `OK_TIMER_LATENCY`, `OK_TIMERS`, `OK_SMP_CPUS`, `OK_SMP_IRQS`, `OK_NET_WAITS`, the `OK_SMP_KERNEL` lines, `OK_SMP_HOTPLUG` and `OK_SMP_HOTPLUG_FAILURE` with the `smp_hotplug_test` knob), the lock-violation recorder and the arming of the kernel lock checks |
 | `runtime/entry.cpp` | `start`/`step`, user entry through entry-stack leases, syscall dispatch: the free path (`free_call`, `free_file_call`) and the kernel-lock path |
-| `runtime/smp.cpp` | Secondary CPUs' share of the runtime: the unlocked user entry, group transitions (`quiesce_group` with the kernel lock released, the frozen check, `request_group_exit`, finish's `quiesce_for_exit`), the secondary step and the hotplug leave hook (`ok_smp_cpu_leaving`) |
+| `runtime/smp.cpp` | Secondary CPUs' share of the runtime: the unlocked user entry, group transitions (`quiesce_group` with the kernel lock released, the frozen check, `request_group_exit`, finish's `quiesce_for_exit`, the owed and pending exit a pick delivers, the rescue kill's exit claim), the secondary step and the hotplug leave hook (`ok_smp_cpu_leaving`) |
 | `runtime/hotplug.cpp` | User CPU hotplug and affinity: the `cpuN/online` write route, `sched_getaffinity`, `sched_setaffinity`, `getcpu` and the `OK_SMP_HOTPLUG_USER`/`OK_SMP_AFFINITY_BROKEN` reports (`docs/modules/sysfs.md`) |
 
 Self-contained helpers that hosted tests also include stay as headers beside the

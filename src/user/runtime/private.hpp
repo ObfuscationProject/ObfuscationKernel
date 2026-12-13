@@ -347,6 +347,8 @@ Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threa
 // The delivery point (spec 4.8): a picked thread of a process with a pending
 // exit exits the group with the recorded status. False when none is pending.
 bool deliver_pending_exit(Kernel &kernel, sched::ProcessId pid);
+// runtime/smp.cpp: the rescue kill's exit claim; true when the caller finishes the group.
+bool claim_rescue_exit(Kernel &kernel, sched::ProcessId pid, u8 signal);
 // User CPU hotplug and affinity (hotplug.cpp). A thread's finished hotplug
 // request: the stored result, consumed once by the step's resume chain when
 // the woken writer is dispatched again (never for a newly trapped syscall).

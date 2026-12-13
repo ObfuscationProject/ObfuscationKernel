@@ -230,6 +230,51 @@ Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threa
                 return status;
     return {};
 }
+sched::ExitRequest owed_exit([[maybe_unused]] sched::ProcessId pid, sched::ExitRequest request)
+{
+    const SignalHold signal_hold; // Signal state (WP7b).
+#ifdef OK_PRIVATE_POLL_MASK
+    // A fatal signal decision is applied: the signal state's record of it
+    // names the signal (SIGKILL wins), and goes.
+    if (auto *state = private_signal_find(pid); state && (state->group_kill || state->deferred_fatal))
+    {
+        request = {0, state->group_kill ? u8{OK_SIGKILL} : state->deferred_fatal};
+        state->group_kill = false;
+        state->deferred_fatal = 0;
+    }
+#endif
+    return request;
+}
+bool deliver_pending_exit(Kernel &kernel, sched::ProcessId pid)
+{
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto request = kernel.scheduler().pending_exit(pid);
+    if (!request) return false;
+    *request = owed_exit(pid, *request);
+    if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
+        smp::detail::owner_add(smp::evidence_cpus[cpu].exit_deliveries);
+    finish(kernel, pid, request->code, request->signal);
+    return true;
+}
+// The rescue kill (terminate_native_process) never waits (spec 4.8, WP7b): a
+// group none of whose threads is on a CPU ends at once, under this CPU's exit
+// claim (true: the caller finishes it); any other group gets a pending exit
+// that one of its own threads applies at its next pick (an exec in flight
+// sees it at its commit check, an exit in flight is the group's already).
+// The caller then leaves the reap to the group's parent or the orphan sweep.
+bool claim_rescue_exit(Kernel &kernel, sched::ProcessId pid, u8 signal)
+{
+    sched::ExitRequest request{0, signal};
+    const auto cpu = smp::current_cpu();
+    const auto claim = kernel.scheduler().claim_transition(
+        pid, sched::SchedulerState::kernel_claimer(cpu < smp::max_cpus ? cpu : 0), sched::GroupTransition::exit,
+        request, true);
+    using Outcome = sched::SchedulerState::ClaimOutcome;
+    if (claim.outcome == Outcome::claimed || claim.outcome == Outcome::held) return true;
+    // A pending exit is recorded by the claim itself when an exec runs.
+    if (claim.outcome == Outcome::busy) request_group_exit(kernel, pid, request);
+    return false;
+}
 } // namespace runtime_detail
 } // namespace ok::user::native
 
