@@ -63,6 +63,7 @@ if has_config("runtime_tests") then
         -- dispatch harness; it deliberately excludes the realtime model shim.
         for _, source in ipairs({
             "src/core/kernel.cpp", "src/core/kernel_syscalls.cpp", "src/core/module.cpp", "src/core/native_shutdown.cpp",
+            "src/core/module_exports.cpp", "src/core/module_file.cpp", "src/core/module_loader.cpp",
             "src/rescue/file_manager.cpp", "src/rescue/shell/filesystem.cpp", "src/rescue/shell/network.cpp",
             "src/rescue/shell/status.cpp", "src/rescue/shell/storage.cpp", "src/rescue/shell/task_manager.cpp",
             "src/rescue/shell.cpp", "src/rescue/task_manager.cpp", "src/driver/abi.cpp", "src/driver/block.cpp",
