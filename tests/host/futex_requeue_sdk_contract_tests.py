@@ -163,6 +163,9 @@ class FutexRequeueSdkContract(unittest.TestCase):
         name = 'include/' + PRODUCER.FUTEX_REQUEUE_PROFILE_HEADER
         path = fixture.sdk / name
         for source in (DECLARATIONS.replace('module_abi = 87', 'module_abi = 66'),
+                       DECLARATIONS.replace('module_abi = 87', 'module_abi = 84'),
+                       DECLARATIONS.replace('module_abi = 87', 'module_abi = 85'),
+                       DECLARATIONS.replace('module_abi = 87', 'module_abi = 86'),
                        DECLARATIONS.replace('module_abi = 87', 'module_abi = 88'),
                        DECLARATIONS.replace('native_futex_requeue_smp_atomic = 1', 'native_futex_requeue_smp_atomic = 0'),
                        DECLARATIONS.replace('native_futex_requeue_transfer_pin_owners_retained = 1', 'native_futex_requeue_transfer_pin_owners_retained = 0'),

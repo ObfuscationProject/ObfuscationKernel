@@ -339,6 +339,9 @@ class NativeSignalProfile(unittest.TestCase):
                        declaration.replace("module_abi = 87", "module_abi = 62"),
                        declaration.replace("module_abi = 87", "module_abi = 64"),
                        declaration.replace("module_abi = 87", "module_abi = 65"),
+                       declaration.replace("module_abi = 87", "module_abi = 84"),
+                       declaration.replace("module_abi = 87", "module_abi = 85"),
+                       declaration.replace("module_abi = 87", "module_abi = 86"),
                        declaration.replace("module_abi = 87", "module_abi = 88")]
                 for line in declaration.splitlines(keepends=True):
                     field = line.split(" = ", 1)[0].rsplit(" ", 1)[1]
@@ -365,6 +368,9 @@ class NativeSignalProfile(unittest.TestCase):
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 62"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 64"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 65"),
+                TCP_HEADER.replace("module_abi = 87", "module_abi = 84"),
+                TCP_HEADER.replace("module_abi = 87", "module_abi = 85"),
+                TCP_HEADER.replace("module_abi = 87", "module_abi = 86"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 88")]
             for line in TCP_HEADER.splitlines(keepends=True):
                 if "capacity" in line or "poll_budget" in line:
