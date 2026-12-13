@@ -202,6 +202,10 @@ class Linux:
             if ready:
                 chunk = os.read(self.process.stdout.fileno(), 65536)
                 if not chunk:
+                    try:
+                        self.process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        pass
                     break
                 self.serial += chunk
                 self.log.write_bytes(bytes(self.serial))
