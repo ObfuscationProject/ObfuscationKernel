@@ -193,11 +193,11 @@ Result<bool> Ext4FileSystem::allocated_in_batch(u32 block)
     if (transaction_slot(bitmap) >= transaction_count_)
         return false;
     Block home{};
-    if (auto status = io_status(device_->read_blocks(static_cast<u64>(first_data_ + 1) * (block_size_ / 512),
+    if (auto status = io_status(device_->read_blocks(static_cast<u64>(descriptor_block(group)) * (block_size_ / 512),
                                                      {home.data(), block_size_}));
         !status)
         return status;
-    if (std::to_integer<u16>(home[group * 32 + 18]) & 2u)
+    if (std::to_integer<u16>(home[descriptor_offset(group) + 18]) & 2u)
         return true;
     if (auto status = io_status(
             device_->read_blocks(static_cast<u64>(bitmap) * (block_size_ / 512), {home.data(), block_size_}));

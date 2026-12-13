@@ -28,11 +28,13 @@ constexpr u32 jbd2_descriptor = 1, jbd2_commit = 2, jbd2_superblock_v2 = 4, jbd2
 constexpr u32 jbd2_revoke_feature = 1, jbd2_64bit = 2, jbd2_csum_v2 = 8, jbd2_csum_v3 = 16;
 constexpr u32 tag_escape = 1, tag_same_uuid = 2, tag_last = 8;
 
-constexpr u32 compat_journal = 0x4, compat_ext_attr = 0x8, compat_resize_inode = 0x10, compat_dir_index = 0x20;
-constexpr u32 incompat_filetype = 0x2, incompat_recover = 0x4, incompat_extents = 0x40, incompat_flex_bg = 0x200,
-              incompat_csum_seed = 0x2000;
-constexpr u32 ro_sparse = 0x1, ro_large_file = 0x2, ro_huge_file = 0x8, ro_dir_nlink = 0x20, ro_extra_isize = 0x40,
-              ro_metadata_csum = 0x400;
+constexpr u32 compat_journal = 0x4, compat_ext_attr = 0x8, compat_resize_inode = 0x10, compat_dir_index = 0x20,
+              compat_orphan_file = 0x1000;
+constexpr u32 incompat_filetype = 0x2, incompat_recover = 0x4, incompat_extents = 0x40, incompat_64bit = 0x80,
+              incompat_flex_bg = 0x200, incompat_csum_seed = 0x2000, incompat_largedir = 0x4000;
+constexpr u32 ro_sparse = 0x1, ro_large_file = 0x2, ro_huge_file = 0x8, ro_gdt_csum = 0x10, ro_dir_nlink = 0x20,
+              ro_extra_isize = 0x40, ro_metadata_csum = 0x400, ro_orphan_present = 0x10000;
+constexpr u32 orphan_block_magic = 0x0b10ca04;
 constexpr u32 extents_flag = 0x80000;
 constexpr u16 extent_magic = 0xf30a;
 
@@ -66,10 +68,13 @@ Status Ext4FileSystem::admit_durable(const std::byte *s, bool writable)
 {
     static_cast<void>(writable);
     const u32 compat = le32(s + 92), incompat = le32(s + 96), ro = le32(s + 100);
-    constexpr u32 compat_allowed = compat_journal | compat_ext_attr | compat_resize_inode | compat_dir_index;
+    constexpr u32 compat_allowed =
+        compat_journal | compat_ext_attr | compat_resize_inode | compat_dir_index | compat_orphan_file;
     constexpr u32 incompat_required = incompat_filetype | incompat_extents;
-    constexpr u32 incompat_allowed = incompat_required | incompat_recover | incompat_flex_bg | incompat_csum_seed;
-    constexpr u32 ro_allowed = ro_sparse | ro_large_file | ro_huge_file | ro_dir_nlink | ro_extra_isize | ro_metadata_csum;
+    constexpr u32 incompat_allowed = incompat_required | incompat_recover | incompat_64bit | incompat_flex_bg |
+                                     incompat_csum_seed | incompat_largedir;
+    constexpr u32 ro_allowed = ro_sparse | ro_large_file | ro_huge_file | ro_gdt_csum | ro_dir_nlink |
+                               ro_extra_isize | ro_metadata_csum | ro_orphan_present;
     if ((compat & ~compat_allowed) || (incompat & incompat_required) != incompat_required ||
         (incompat & ~incompat_allowed) || (ro & ~ro_allowed))
         return Status::unsupported("unsupported ext4 durable feature set");
@@ -77,8 +82,21 @@ Status Ext4FileSystem::admit_durable(const std::byte *s, bool writable)
         return Status::unsupported("ext4 durable profile requires a dynamic Linux superblock");
     if (le32(s + 224) != 8 || le32(s + 228) || !all_zero(s + 208, 16))
         return Status::unsupported("ext4 durable profile requires an internal journal inode");
-    if (const u16 descriptor = le16(s + 254); descriptor && descriptor != 32)
-        return Status::unsupported("ext4 64-bit group descriptors are unsupported");
+    // 64bit: 64-byte descriptors, and every high half of the block counts
+    // zero (the writer's block numbers are 32-bit).
+    const u16 descriptor = le16(s + 254);
+    if (incompat & incompat_64bit)
+    {
+        if (descriptor != 64)
+            return Status::unsupported("ext4 64-bit descriptors other than 64 bytes");
+        if (le32(s + 0x150) || le32(s + 0x154) || le32(s + 0x158))
+            return Status::unsupported("ext4 beyond 2^32 blocks");
+        desc_size_ = 64;
+    }
+    else if (descriptor && descriptor != 32)
+        return Status::unsupported("ext4 descriptor size without the 64bit feature");
+    else
+        desc_size_ = 32;
     if ((incompat & incompat_csum_seed) && !(ro & ro_metadata_csum))
         return Status::io_error("ext4 checksum seed without metadata_csum");
     metadata_csum_ = (ro & ro_metadata_csum) != 0;
@@ -90,8 +108,23 @@ Status Ext4FileSystem::admit_durable(const std::byte *s, bool writable)
             return Status::io_error("ext4 superblock checksum mismatch");
         csum_seed_ = filesystem_seed(s, (incompat & incompat_csum_seed) != 0);
     }
-    // metadata_csum carries the uninit_bg group semantics.
-    uninit_groups_ = metadata_csum_;
+    if ((ro & ro_gdt_csum) && metadata_csum_)
+        return Status::io_error("ext4 uninit_bg together with metadata_csum");
+    gdt_csum_ = (ro & ro_gdt_csum) != 0;
+    // largedir: htree directories with two node levels.
+    largedir_ = (incompat & incompat_largedir) != 0;
+    // orphan_file: Linux records orphans in this file's blocks; the writer
+    // reclaims them at a writable mount and keeps its own on the classic list.
+    orphan_file_ = (compat & compat_orphan_file) ? le32(s + 0x280) : 0;
+    if ((compat & compat_orphan_file) && (orphan_file_ < 3 || orphan_file_ > le32(s)))
+        return Status::io_error("ext4 orphan file inode is invalid");
+    if ((ro & ro_orphan_present) && !orphan_file_)
+        return Status::io_error("ext4 orphans present without an orphan file");
+    for (usize i = 0; i < 16; ++i)
+        uuid_[i] = s[0x68 + i];
+    // metadata_csum and uninit_bg (crc16 descriptors) carry the uninitialised
+    // group semantics.
+    uninit_groups_ = metadata_csum_ || gdt_csum_;
     flex_bg_ = (incompat & incompat_flex_bg) != 0;
     dir_index_ = (compat & compat_dir_index) != 0;
     if (dir_index_)
@@ -889,9 +922,9 @@ Status Ext4FileSystem::update_group(u32 group, bool is_inode, const Block *bitma
     if (group >= groups_ || (delta != -1 && delta != 1))
         return io_status(Status::io_error("invalid ext4 metadata"));
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+    if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
         return status;
-    auto *d = buffer.data() + group * 32;
+    auto *d = buffer.data() + descriptor_offset(group);
     const usize field = is_inode ? 14 : 12;
     const auto value = static_cast<int>(le16(d + field)) + delta;
     const auto limit = is_inode ? inodes_per_group_ : group_layout_[group].end - group_layout_[group].begin;
@@ -912,10 +945,8 @@ Status Ext4FileSystem::update_group(u32 group, bool is_inode, const Block *bitma
             put_le16(d + 28, static_cast<u16>(inodes_per_group_ - used_index - 1));
     }
     if (metadata_csum_ && bitmap)
-        put_le16(d + (is_inode ? 26 : 24),
-                 static_cast<u16>(bitmap_checksum(csum_seed_, bitmap->data(),
-                                                  (is_inode ? inodes_per_group_ : blocks_per_group_) / 8)));
-    if (auto status = write_block(first_data_ + 1, buffer); !status.ok())
+        put_bitmap_checksum(d, is_inode, bitmap->data());
+    if (auto status = write_block(descriptor_block(group), buffer); !status.ok())
         return status;
     Block super{};
     if (auto status = read_block(1024 / block_size_, super); !status.ok())
@@ -929,16 +960,31 @@ Status Ext4FileSystem::update_group(u32 group, bool is_inode, const Block *bitma
     return write_block(1024 / block_size_, super);
 }
 
+u16 Ext4FileSystem::group_checksum(u32 group, const std::byte *d) const
+{
+    return metadata_csum_ ? descriptor_checksum(csum_seed_, group, d, desc_size_)
+                          : gdt_checksum(uuid_.data(), group, d, desc_size_);
+}
+
+void Ext4FileSystem::put_bitmap_checksum(std::byte *d, bool is_inode, const std::byte *bitmap) const
+{
+    const u32 crc = bitmap_checksum(csum_seed_, bitmap, (is_inode ? inodes_per_group_ : blocks_per_group_) / 8);
+    put_le16(d + (is_inode ? 0x1a : 0x18), static_cast<u16>(crc));
+    if (desc_size_ >= 64)
+        put_le16(d + (is_inode ? 0x3a : 0x38), static_cast<u16>(crc >> 16));
+}
+
 Status Ext4FileSystem::sync_free_counts()
 {
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
-        return status;
     u32 blocks = 0, inodes = 0;
     for (u32 group = 0; group < groups_; ++group)
     {
-        blocks += le16(buffer.data() + group * 32 + 12);
-        inodes += le16(buffer.data() + group * 32 + 14);
+        if (!descriptor_offset(group))
+            if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
+                return status;
+        blocks += le16(buffer.data() + descriptor_offset(group) + 12);
+        inodes += le16(buffer.data() + descriptor_offset(group) + 14);
     }
     Block super{};
     if (auto status = read_block(1024 / block_size_, super); !status.ok())
@@ -958,9 +1004,9 @@ Status Ext4FileSystem::sync_free_counts()
 Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)
 {
     Block descriptors{};
-    if (auto status = read_block(first_data_ + 1, descriptors); !status.ok())
+    if (auto status = read_block(descriptor_block(group), descriptors); !status.ok())
         return status;
-    auto *d = descriptors.data() + group * 32;
+    auto *d = descriptors.data() + descriptor_offset(group);
     u16 flags = le16(d + 18);
     Block bitmap{};
     const auto set = [&](u32 bit) { bitmap[bit / 8] |= std::byte(1u << (bit % 8)); };
@@ -979,7 +1025,7 @@ Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)
                     set(block + i - layout.begin);
         };
         if (layout.superblock)
-            mark(layout.begin, 2 + reserved_gdt_);
+            mark(layout.begin, 1 + desc_blocks_ + reserved_gdt_);
         for (u32 other = 0; other < groups_; ++other)
         {
             const auto &meta = group_layout_[other];
@@ -1001,10 +1047,8 @@ Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)
     if (auto status = write_block(is_inode ? layout.inode_bitmap : layout.block_bitmap, bitmap); !status.ok())
         return status;
     if (metadata_csum_)
-        put_le16(d + (is_inode ? 26 : 24),
-                 static_cast<u16>(bitmap_checksum(csum_seed_, bitmap.data(),
-                                                  (is_inode ? inodes_per_group_ : blocks_per_group_) / 8)));
-    return write_block(first_data_ + 1, descriptors);
+        put_bitmap_checksum(d, is_inode, bitmap.data());
+    return write_block(descriptor_block(group), descriptors);
 }
 
 Result<bool> Ext4FileSystem::committed_free(u32 group, u32 bit)
@@ -1013,11 +1057,11 @@ Result<bool> Ext4FileSystem::committed_free(u32 group, u32 bit)
     if (transaction_slot(bitmap) >= transaction_count_)
         return true;
     Block home{};
-    if (auto status = io_status(device_->read_blocks(static_cast<u64>(first_data_ + 1) * (block_size_ / 512),
+    if (auto status = io_status(device_->read_blocks(static_cast<u64>(descriptor_block(group)) * (block_size_ / 512),
                                                      {home.data(), block_size_}));
         !status)
         return status;
-    if (le16(home.data() + group * 32 + 18) & 2u)
+    if (le16(home.data() + descriptor_offset(group) + 18) & 2u)
         return true;
     if (auto status = io_status(
             device_->read_blocks(static_cast<u64>(bitmap) * (block_size_ / 512), {home.data(), block_size_}));
@@ -1097,10 +1141,113 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode &record)
         if (auto status = extent_truncate(ino, record, 0); !status)
             return status;
     }
+    if (const u32 attribute = le32(record.data() + 104))
+        if (auto status = attribute_release(attribute); !status)
+            return status;
     record = {};
     if (auto status = save_inode(ino, record); !status.ok())
         return status;
     return free_number(ino, true, directory);
+}
+
+// An EA block: magic 0xea020000, h_refcount at 4, h_checksum at 0x10
+// (crc32c(seed, le64 block, block with the field zeroed)) under metadata_csum.
+Status Ext4FileSystem::attribute_release(u32 block)
+{
+    Block data{};
+    if (auto status = read_block(block, data); !status.ok())
+        return status;
+    const auto checksum = [&] {
+        u32 crc = crc32c_le32(crc32c_le32(csum_seed_, block), 0);
+        crc = crc32c(crc, data.data(), 0x10);
+        crc = crc32c_zeros(crc, 4);
+        return crc32c(crc, data.data() + 0x14, block_size_ - 0x14);
+    };
+    if (le32(data.data()) != 0xea020000u || !le32(data.data() + 4) ||
+        (metadata_csum_ && checksum() != le32(data.data() + 0x10)))
+        return io_status(Status::io_error("ext4 extended-attribute block is corrupt"));
+    const u32 references = le32(data.data() + 4);
+    if (references == 1)
+        return free_number(block, false);
+    put_le32(data.data() + 4, references - 1);
+    if (metadata_csum_)
+        put_le32(data.data() + 0x10, checksum());
+    return write_block(block, data);
+}
+
+// The orphan file: per block, (block_size - 8) / 4 le32 inode numbers, then
+// ob_magic and ob_checksum = crc32c(crc32c(seed, le32 ino, le32 generation),
+// le64 physical block, the entries) under metadata_csum.
+Status Ext4FileSystem::reclaim_orphan_file()
+{
+    if (!orphan_file_)
+        return Status::success();
+    auto file = inode(orphan_file_);
+    if (!file)
+        return file.status();
+    const auto &record = file.value();
+    if ((le16(record.data()) & mode_type_mask) != mode_regular || !(le32(record.data() + 32) & extents_flag))
+        return io_status(Status::io_error("ext4 orphan file is not an extent file"));
+    const u32 seed = crc32c_le32(crc32c_le32(csum_seed_, orphan_file_), le32(record.data() + 100));
+    const u32 per = (block_size_ - 8) / 4;
+    const u32 blocks = le32(record.data() + 4) / block_size_;
+    Block data{};
+    for (u32 logical = 0; logical < blocks; ++logical)
+    {
+        auto physical = map(record, logical, orphan_file_);
+        if (!physical)
+            return physical.status();
+        if (!physical.value())
+            return io_status(Status::io_error("ext4 orphan file has a hole"));
+        if (auto status = read_block(physical.value(), data); !status.ok())
+            return status;
+        const auto checksum = [&] {
+            return crc32c(crc32c_le32(crc32c_le32(seed, physical.value()), 0), data.data(), per * 4);
+        };
+        if (le32(data.data() + block_size_ - 8) != orphan_block_magic ||
+            (metadata_csum_ && checksum() != le32(data.data() + block_size_ - 4)))
+            return io_status(Status::io_error("ext4 orphan file block is corrupt"));
+        bool changed = false;
+        for (u32 slot = 0; slot < per; ++slot)
+        {
+            const u32 ino = le32(data.data() + slot * 4);
+            if (!ino)
+                continue;
+            if (ino < first_inode_ || ino > inodes_)
+                return io_status(Status::io_error("ext4 orphan file entry leaves the inode table"));
+            auto victim = inode(ino);
+            if (!victim)
+                return victim.status();
+            // Unlinked: release it; linked (an interrupted truncate): keep it.
+            if (!le16(victim.value().data() + 26))
+                if (auto status = release_inode(ino, victim.value()); !status)
+                    return status;
+            put_le32(data.data() + slot * 4, 0);
+            changed = true;
+            ++report_.reclaimed_orphans;
+        }
+        if (!changed)
+            continue;
+        if (metadata_csum_)
+            put_le32(data.data() + block_size_ - 4, checksum());
+        if (auto status = write_block(physical.value(), data); !status.ok())
+            return status;
+        if (auto status = journal_commit(); !status)
+            return status;
+    }
+    Block super{};
+    if (auto status = read_block(1024 / block_size_, super); !status.ok())
+        return status;
+    auto *s = super.data() + 1024 % block_size_;
+    if (le32(s + 100) & ro_orphan_present)
+    {
+        put_le32(s + 100, le32(s + 100) & ~ro_orphan_present);
+        if (auto status = write_block(1024 / block_size_, super); !status.ok())
+            return status;
+        if (auto status = journal_commit(); !status)
+            return status;
+    }
+    return Status::success();
 }
 
 Status Ext4FileSystem::reclaim_orphans()

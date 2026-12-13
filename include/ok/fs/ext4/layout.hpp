@@ -474,6 +474,12 @@ class Ext4FileSystem final
     Status orphan_add(u32 ino, Inode &record);
     Status orphan_remove(u32 ino);
     Status release_inode(u32 ino, Inode &record);
+    // Reclaims the inodes Linux recorded in the orphan file (orphan_file
+    // feature) and clears orphan_present.
+    Status reclaim_orphan_file();
+    u32 orphan_file_{0};
+    // Drops one reference to an extended-attribute block; frees it at zero.
+    Status attribute_release(u32 block);
     Status htree_insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
     Status htree_create(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
     // Leaf logical block for a name. *next_hash in: 0, or a continuation key to
@@ -532,7 +538,21 @@ class Ext4FileSystem final
         u32 begin{}, end{}, block_bitmap{}, inode_bitmap{}, table{}, table_blocks{};
         bool superblock{};
     };
-    std::array<Group, 32> group_layout_{};
+    // The legacy profile keeps one descriptor block and 32 groups; the
+    // durable profile reads a descriptor table of desc_blocks_ blocks with
+    // 32- or 64-byte descriptors (64bit feature) for up to max_groups groups.
+    static constexpr u32 max_groups = 1024;
+    std::array<Group, max_groups> group_layout_{};
+    u32 desc_size_{32}, desc_blocks_{1};
+    [[nodiscard]] u32 descriptor_block(u32 group) const { return first_data_ + 1 + group * desc_size_ / block_size_; }
+    [[nodiscard]] usize descriptor_offset(u32 group) const { return group * desc_size_ % block_size_; }
+    // Writes a bitmap's checksum (lo and, with 64-byte descriptors, hi) into
+    // the group's descriptor bytes `d`.
+    void put_bitmap_checksum(std::byte *d, bool is_inode, const std::byte *bitmap) const;
+    // bg_checksum under metadata_csum (crc32c) or uninit_bg (crc16).
+    [[nodiscard]] u16 group_checksum(u32 group, const std::byte *d) const;
+    bool gdt_csum_{false}, largedir_{false};
+    std::array<std::byte, 16> uuid_{};
     // Durable profile state.
     Ext4WriterProfile profile_{Ext4WriterProfile::none};
     bool metadata_csum_{false}, dir_index_{false}, flex_bg_{false}, uninit_groups_{false};

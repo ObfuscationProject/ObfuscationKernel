@@ -3,10 +3,12 @@
 //
 // A directory becomes an htree when its single block is full, as on Linux:
 // block 0 turns into the dx root ('.', '..', dx_root_info, entries) and the
-// records move to hash-ordered leaves. Insertion hashes the name, descends at
-// most one index-node level, and splits a full leaf by hash, setting the
-// collision bit when equal hashes straddle the split. A full root gains a node
-// level; a full node splits while the root has room. Leaves stay unsorted.
+// records move to hash-ordered leaves. Insertion hashes the name, descends
+// the index levels (one node level, two with largedir), and splits a full
+// leaf by hash, setting the collision bit when equal hashes straddle the
+// split. A full root gains a node level; a full node splits into its parent
+// while the parent has room; with largedir a full root over one node level
+// gains a second node level. Leaves stay unsorted.
 
 #include "ok/fs/ext4/layout.hpp"
 #include "ext4/checksum.hpp"
@@ -124,7 +126,7 @@ Status Ext4FileSystem::verify_directory_block(u32 ino, const Inode &owner, u32 l
     if (indexed && !logical)
     {
         if (!is_dx_root(block.data(), block_size_) || std::to_integer<u8>(block[28]) > 2 ||
-            std::to_integer<u8>(block[30]) > 1)
+            std::to_integer<u8>(block[30]) > (largedir_ ? 2 : 1))
             return Status::unsupported("ext4 htree root layout");
         return check_dx(root_count_offset, (block_size_ - 32 - extra) / 8);
     }
@@ -173,7 +175,7 @@ Result<u32> Ext4FileSystem::htree_leaf(u32 ino, const Inode &directory, std::str
     auto logical = descend(root, root_count_offset);
     if (!logical)
         return logical.status();
-    if (std::to_integer<u8>(root[30]) == 1)
+    for (u8 level = 0; level < std::to_integer<u8>(root[30]); ++level)
     {
         Block node{};
         auto node_info = directory_block(ino, directory, logical.value(), node);
@@ -367,12 +369,14 @@ Status Ext4FileSystem::htree_create(u32 parent, Inode &directory, std::string_vi
 
 Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type)
 {
-    std::array<Block, 2> index{};
-    std::array<Frame, 2> frames{};
+    std::array<Block, 3> index{};
+    std::array<Frame, 3> frames{};
     auto root_info = directory_block(parent, directory, 0, index[0]);
     if (!root_info)
         return root_info.status();
-    const usize levels = std::to_integer<u8>(index[0][30]) + 1;
+    usize levels = std::to_integer<u8>(index[0][30]) + 1;
+    if (levels > index.size())
+        return io_status(corrupt_htree());
     u8 version = std::to_integer<u8>(index[0][28]);
     if (unsigned_hash_)
         version = static_cast<u8>(version + 3);
@@ -510,12 +514,12 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_vi
     // Index the new leaf in the deepest frame, adding a level or splitting a
     // node when that frame is full.
     const usize node_limit = (block_size_ - 8 - (metadata_csum_ ? 8 : 0)) / 8;
-    auto &deep = frames[levels - 1];
-    auto &deep_block = index[levels - 1];
-    if (deep.count < deep.limit)
+    auto &last = frames[levels - 1];
+    auto &last_block = index[levels - 1];
+    if (last.count < last.limit)
     {
-        frame_insert(deep_block.data(), deep, deep.index + 1, key, sibling.value().first);
-        if (auto status = write_directory_block(parent, directory, deep.physical, deep_block); !status)
+        frame_insert(last_block.data(), last, last.index + 1, key, sibling.value().first);
+        if (auto status = write_directory_block(parent, directory, last.physical, last_block); !status)
             return status;
         return finish();
     }
@@ -527,15 +531,15 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_vi
             return node.status();
         Block block{};
         put_le16(block.data() + 4, static_cast<u16>(block_size_));
-        Frame frame{node.value().first, node.value().second, node_count_offset, deep.index,
-                    deep.count, static_cast<u16>(node_limit)};
+        Frame frame{node.value().first, node.value().second, node_count_offset, last.index,
+                    last.count, static_cast<u16>(node_limit)};
         put_le16(block.data() + node_count_offset, frame.limit);
         put_le16(block.data() + node_count_offset + 2, frame.count);
-        put_le32(block.data() + node_count_offset + 4, frame_block(deep_block.data(), deep, 0));
-        for (usize i = 1; i < deep.count; ++i)
+        put_le32(block.data() + node_count_offset + 4, frame_block(last_block.data(), last, 0));
+        for (usize i = 1; i < last.count; ++i)
         {
-            put_le32(block.data() + node_count_offset + i * 8, frame_key(deep_block.data(), deep, i));
-            put_le32(block.data() + node_count_offset + i * 8 + 4, frame_block(deep_block.data(), deep, i));
+            put_le32(block.data() + node_count_offset + i * 8, frame_key(last_block.data(), last, i));
+            put_le32(block.data() + node_count_offset + i * 8 + 4, frame_block(last_block.data(), last, i));
         }
         frame_insert(block.data(), frame, frame.index + 1, key, sibling.value().first);
         if (auto status = write_directory_block(parent, directory, frame.physical, block); !status)
@@ -543,7 +547,7 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_vi
         auto &root = index[0];
         for (usize i = root_count_offset + 4; i < block_size_; ++i)
             root[i] = std::byte{0};
-        put_le16(root.data() + root_count_offset, deep.limit);
+        put_le16(root.data() + root_count_offset, last.limit);
         put_le16(root.data() + root_count_offset + 2, 1);
         put_le32(root.data() + root_count_offset + 4, frame.logical);
         root[30] = std::byte{1};
@@ -551,8 +555,91 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_vi
             return status;
         return finish();
     }
-    // A full node splits into two while the root has room.
-    auto &top = frames[0];
+    // A full node splits into two while its parent has room. With largedir a
+    // full root over one node level first gains a second node level: the
+    // root's entries move into a new node, which becomes the parent.
+    if (frames[levels - 2].count >= frames[levels - 2].limit && levels == 2 && largedir_)
+    {
+        auto moved = grow();
+        if (!moved)
+            return moved.status();
+        auto &root = index[0];
+        auto &old = frames[0];
+        Block block{};
+        put_le16(block.data() + 4, static_cast<u16>(block_size_));
+        Frame frame{moved.value().first, moved.value().second, node_count_offset, old.index, old.count,
+                    static_cast<u16>(node_limit)};
+        put_le16(block.data() + node_count_offset, frame.limit);
+        put_le16(block.data() + node_count_offset + 2, frame.count);
+        put_le32(block.data() + node_count_offset + 4, frame_block(root.data(), old, 0));
+        for (usize i = 1; i < old.count; ++i)
+        {
+            put_le32(block.data() + node_count_offset + i * 8, frame_key(root.data(), old, i));
+            put_le32(block.data() + node_count_offset + i * 8 + 4, frame_block(root.data(), old, i));
+        }
+        for (usize i = root_count_offset + 4; i < block_size_; ++i)
+            root[i] = std::byte{0};
+        put_le16(root.data() + root_count_offset, old.limit);
+        put_le16(root.data() + root_count_offset + 2, 1);
+        put_le32(root.data() + root_count_offset + 4, frame.logical);
+        root[30] = std::byte{2};
+        // Frames: root (one entry), the new node, the full deep node.
+        index[2] = index[1];
+        frames[2] = frames[1];
+        index[1] = block;
+        frames[1] = frame;
+        frames[0].count = 1;
+        frames[0].index = 0;
+        levels = 3;
+        if (auto status = write_directory_block(parent, directory, frames[1].physical, index[1]); !status)
+            return status;
+        if (auto status = write_directory_block(parent, directory, frames[0].physical, root); !status)
+            return status;
+    }
+    auto &deep = frames[levels - 1];
+    auto &deep_block = index[levels - 1];
+    auto &top = frames[levels - 2];
+    auto &top_block = index[levels - 2];
+    // Two node levels: a full middle node first splits into the root, and
+    // the half holding the deep node becomes its parent.
+    if (top.count >= top.limit && levels == 3 && frames[0].count < frames[0].limit)
+    {
+        auto moved = grow();
+        if (!moved)
+            return moved.status();
+        const usize half = top.count / 2;
+        Block upper{};
+        put_le16(upper.data() + 4, static_cast<u16>(block_size_));
+        Frame upper_frame{moved.value().first, moved.value().second, node_count_offset, 0,
+                          static_cast<u16>(top.count - half), top.limit};
+        put_le16(upper.data() + node_count_offset, upper_frame.limit);
+        put_le16(upper.data() + node_count_offset + 2, upper_frame.count);
+        const u32 separator = frame_key(top_block.data(), top, half);
+        put_le32(upper.data() + node_count_offset + 4, frame_block(top_block.data(), top, half));
+        for (usize i = half + 1; i < top.count; ++i)
+        {
+            put_le32(upper.data() + node_count_offset + (i - half) * 8, frame_key(top_block.data(), top, i));
+            put_le32(upper.data() + node_count_offset + (i - half) * 8 + 4, frame_block(top_block.data(), top, i));
+        }
+        for (usize i = half; i < top.count; ++i)
+            for (usize j = 0; j < 8; ++j)
+                top_block[top.base + i * 8 + j] = std::byte{0};
+        top.count = static_cast<u16>(half);
+        put_le16(top_block.data() + top.base + 2, top.count);
+        frame_insert(index[0].data(), frames[0], frames[0].index + 1, separator, upper_frame.logical);
+        if (auto status = write_directory_block(parent, directory, frames[0].physical, index[0]); !status)
+            return status;
+        if (top.index >= half)
+        {
+            upper_frame.index = top.index - half;
+            if (auto status = write_directory_block(parent, directory, top.physical, top_block); !status)
+                return status;
+            top = upper_frame;
+            top_block = upper;
+        }
+        else if (auto status = write_directory_block(parent, directory, upper_frame.physical, upper); !status)
+            return status;
+    }
     if (top.count >= top.limit)
         return Status::no_space("ext4 htree directory index is full");
     auto node = grow();
@@ -587,8 +674,8 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode &directory, std::string_vi
         return status;
     if (auto status = write_directory_block(parent, directory, upper_frame.physical, upper); !status)
         return status;
-    frame_insert(index[0].data(), top, top.index + 1, upper_key, upper_frame.logical);
-    if (auto status = write_directory_block(parent, directory, top.physical, index[0]); !status)
+    frame_insert(top_block.data(), top, top.index + 1, upper_key, upper_frame.logical);
+    if (auto status = write_directory_block(parent, directory, top.physical, top_block); !status)
         return status;
     return finish();
 }

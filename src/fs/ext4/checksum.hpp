@@ -127,6 +127,30 @@ inline constexpr usize descriptor_checksum_offset = 0x1e;
     return static_cast<u16>(crc & 0xffffu);
 }
 
+// ---- uninit_bg (gdt_csum without metadata_csum): bg_checksum is
+// crc16(~0, uuid, le32 group, descriptor up to the field, the rest of a
+// 64-byte descriptor), with the reflected 0x8005 polynomial of Linux crc16.
+[[nodiscard]] constexpr u16 crc16(u16 crc, const std::byte *data, usize size)
+{
+    for (usize i = 0; i < size; ++i)
+    {
+        crc ^= std::to_integer<u8>(data[i]);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = static_cast<u16>(crc & 1u ? (crc >> 1) ^ 0xa001u : crc >> 1);
+    }
+    return crc;
+}
+[[nodiscard]] constexpr u16 gdt_checksum(const std::byte *uuid, u32 group, const std::byte *descriptor, usize size)
+{
+    const std::byte number[4]{std::byte(group), std::byte(group >> 8), std::byte(group >> 16), std::byte(group >> 24)};
+    u16 crc = crc16(0xffffu, uuid, 16);
+    crc = crc16(crc, number, 4);
+    crc = crc16(crc, descriptor, descriptor_checksum_offset);
+    if (size > 0x20)
+        crc = crc16(crc, descriptor + 0x20, size - 0x20);
+    return crc;
+}
+
 // ---- bitmaps: crc32c(seed, the bitmap bytes covering one group).
 [[nodiscard]] constexpr u32 bitmap_checksum(u32 seed, const std::byte *bitmap, usize bytes)
 {

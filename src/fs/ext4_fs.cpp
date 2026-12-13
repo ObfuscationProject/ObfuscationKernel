@@ -391,7 +391,9 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         failed_ = dirty_ = writable_ = false;
         write_sequence_ = 0;
         profile_ = Ext4WriterProfile::none;
-        metadata_csum_ = dir_index_ = flex_bg_ = uninit_groups_ = false;
+        metadata_csum_ = dir_index_ = flex_bg_ = uninit_groups_ = gdt_csum_ = largedir_ = false;
+        orphan_file_ = 0;
+        desc_size_ = 32;
         reserved_gdt_ = extra_isize_ = 0;
         journal_ = {};
         transaction_count_ = 0;
@@ -441,7 +443,11 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         if (r32(s + 12) > blocks_ - first_data_ || r32(s + 16) > inodes_ || r32(s + 28) != r32(s + 24))
             return io_status(corrupt());
         groups_ = (blocks_ - first_data_ - 1) / blocks_per_group_ + 1;
-        if (groups_ > 32 || groups_ > block_size_ / 32 || (inodes_ - 1) / inodes_per_group_ + 1 != groups_)
+        if (!durable())
+            desc_size_ = 32;
+        desc_blocks_ = static_cast<u32>((static_cast<u64>(groups_) * desc_size_ + block_size_ - 1) / block_size_);
+        if ((!durable() && (groups_ > 32 || desc_blocks_ != 1)) || groups_ > max_groups ||
+            (inodes_ - 1) / inodes_per_group_ + 1 != groups_)
             return Status::unsupported("ext4 group limit exceeded");
         if (durable() && (inodes_per_group_ % 8 || reserved_gdt_ > block_size_ / 4 ||
                           static_cast<u64>(inodes_per_group_) * groups_ != inodes_))
@@ -452,8 +458,6 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         device_ = &device;
         writable_ = writable;
         Block descriptors{};
-        if (auto status = read_block(first_data_ + 1, descriptors); !status.ok())
-            return status;
         for (u32 group = 0; group < groups_; ++group)
         {
             auto &layout = group_layout_[group];
@@ -464,15 +468,24 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         }
         for (u32 group = 0; group < groups_; ++group)
         {
-            const auto *d = descriptors.data() + group * 32;
+            if (!group || !descriptor_offset(group))
+                if (auto status = read_block(descriptor_block(group), descriptors); !status.ok())
+                    return status;
+            const auto *d = descriptors.data() + descriptor_offset(group);
             auto &layout = group_layout_[group];
+            // 64-byte descriptors: every high half must be zero (below 2^32
+            // blocks and 2^16 per-group counts).
+            if (desc_size_ == 64 && (r32(d + 0x20) || r32(d + 0x24) || r32(d + 0x28) || r16(d + 0x2c) ||
+                                     r16(d + 0x2e) || r16(d + 0x30) || r16(d + 0x32)))
+                return Status::unsupported("ext4 descriptor beyond 32-bit block numbers");
             layout.block_bitmap = r32(d);
             layout.inode_bitmap = r32(d + 4);
             layout.table = r32(d + 8);
             layout.table_blocks =
                 static_cast<u32>((static_cast<u64>(inodes_per_group_) * inode_size_ + block_size_ - 1) / block_size_);
             // Group metadata lives in its own group, or anywhere with flex_bg.
-            const auto first = flex_bg_ ? first_data_ + 2 : layout.begin + (layout.superblock ? 2 : 0);
+            const auto first = flex_bg_ ? first_data_ + 1 + desc_blocks_
+                                        : layout.begin + (layout.superblock ? 1 + desc_blocks_ : 0);
             const auto end = flex_bg_ ? blocks_ : layout.end;
             const u16 flags = r16(d + 18);
             const u16 allowed = uninit_groups_ ? 7u : 4u;
@@ -486,8 +499,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
                 return io_status(corrupt());
             if (durable())
             {
-                if (metadata_csum_ &&
-                    ext4_detail::descriptor_checksum(csum_seed_, group, d, 32) != r16(d + 30))
+                if ((metadata_csum_ || gdt_csum_) && group_checksum(group, d) != r16(d + 30))
                     return Status::io_error("ext4 group descriptor checksum mismatch");
                 // Uninitialised inode tables are never allocated from.
                 if ((flags & 1u) && r16(d + 14) != inodes_per_group_)
@@ -505,7 +517,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
                 for (u32 other = 0; other < groups_; ++other)
                 {
                     const auto &meta = group_layout_[other];
-                    const u32 reserved = meta.superblock ? 2u + reserved_gdt_ : 0u;
+                    const u32 reserved = meta.superblock ? 1u + desc_blocks_ + reserved_gdt_ : 0u;
                     const auto inside = [&](u32 block, u32 count) {
                         return block < meta.begin + reserved && meta.begin < block + count;
                     };
@@ -541,6 +553,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
             if (auto status = journal_quiesce(); !status)
                 return status;
         if (auto status = reclaim_orphans(); !status)
+            return status;
+        if (auto status = reclaim_orphan_file(); !status)
             return status;
         if (auto status = sync_free_counts(); !status)
             return status;
@@ -723,9 +737,9 @@ Result<u32> Ext4FileSystem::available_number(bool is_inode, u32 after) const
     for (u32 group = 0; group < groups_; ++group)
     {
         Block buffer{};
-        if (auto status = read_block(first_data_ + 1, buffer); !status)
+        if (auto status = read_block(descriptor_block(group), buffer); !status)
             return status;
-        const auto *descriptor = buffer.data() + group * 32;
+        const auto *descriptor = buffer.data() + descriptor_offset(group);
         if (!r16(descriptor + (is_inode ? 14 : 12)))
             continue;
         const auto bitmap = r32(descriptor + (is_inode ? 4 : 0));
@@ -840,7 +854,7 @@ bool Ext4FileSystem::data_range(u32 first, u32 count) const
         for (u32 group = 0; group < groups_; ++group)
         {
             const auto &layout = group_layout_[group];
-            if ((layout.superblock && first < layout.begin + 2 + reserved_gdt_ && layout.begin < end) ||
+            if ((layout.superblock && first < layout.begin + 1 + desc_blocks_ + reserved_gdt_ && layout.begin < end) ||
                 (layout.block_bitmap >= first && layout.block_bitmap < end) ||
                 (layout.inode_bitmap >= first && layout.inode_bitmap < end) ||
                 (first < layout.table + layout.table_blocks && layout.table < end))
@@ -961,21 +975,21 @@ Status Ext4FileSystem::write_block(u32 block, const Block &data)
         auto &staged = transaction_data_[slot];
         for (usize i = 0; i < block_size_; ++i)
             staged[i] = data[i];
-        if (metadata_csum_)
+        // The superblock and descriptor checksums cover their final bytes.
+        if (metadata_csum_ && block == 1024 / block_size_)
         {
-            // The superblock and descriptor checksums cover their final bytes.
-            if (block == 1024 / block_size_)
+            auto *super = staged.data() + 1024 % block_size_;
+            ext4_detail::put_le32(super + ext4_detail::superblock_checksum_offset,
+                                  ext4_detail::superblock_checksum(super));
+        }
+        if ((metadata_csum_ || gdt_csum_) && block > first_data_ && block - first_data_ - 1 < desc_blocks_)
+        {
+            const u32 per = block_size_ / desc_size_, first = (block - first_data_ - 1) * per;
+            for (u32 group = first; group < groups_ && group < first + per; ++group)
             {
-                auto *super = staged.data() + 1024 % block_size_;
-                ext4_detail::put_le32(super + ext4_detail::superblock_checksum_offset,
-                                      ext4_detail::superblock_checksum(super));
+                auto *d = staged.data() + descriptor_offset(group);
+                ext4_detail::put_le16(d + 30, group_checksum(group, d));
             }
-            if (block == first_data_ + 1)
-                for (u32 group = 0; group < groups_; ++group)
-                {
-                    auto *d = staged.data() + group * 32;
-                    ext4_detail::put_le16(d + 30, ext4_detail::descriptor_checksum(csum_seed_, group, d, 32));
-                }
         }
         return Status::success();
     }
@@ -1020,9 +1034,7 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
         return io_status(corrupt());
     const auto group = (ino - 1) / inodes_per_group_;
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
-        return status;
-    const auto table = r32(buffer.data() + group * 32 + 8);
+    const auto table = group_layout_[group].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     if (auto status = read_block(table + offset / block_size_, buffer); !status.ok())
         return status;
@@ -1043,9 +1055,7 @@ Status Ext4FileSystem::save_inode(u32 ino, const Inode &data)
     if (!ino || ino > inodes_)
         return io_status(corrupt());
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
-        return status;
-    const auto table = r32(buffer.data() + ((ino - 1) / inodes_per_group_) * 32 + 8);
+    const auto table = group_layout_[(ino - 1) / inodes_per_group_].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     const auto block = table + offset / block_size_;
     if (auto status = read_block(block, buffer); !status.ok())
@@ -1125,12 +1135,17 @@ Result<u32> Ext4FileSystem::map(const Inode &node, u32 logical, u32 owner) const
 Result<u32> Ext4FileSystem::symlink_block(const Inode &node) const
 {
     const auto *p = node.data();
-    const auto size = file_size(p), flags = r32(p + 32), sectors = r32(p + 28);
+    const auto size = file_size(p), flags = r32(p + 32);
+    // The durable profile admits an extended-attribute block, which i_blocks
+    // also counts.
+    const u32 attribute = durable() ? r32(p + 104) : 0;
+    const auto sectors = r32(p + 28) - (attribute ? block_size_ / 512 : 0u);
     if ((r16(p) & mode_type_mask) != mode_symlink)
         return Status::invalid_argument("not a symbolic link");
     // Inline pathname bytes are never interpreted as block pointers. The
-    // supported subset has no EA blocks, encryption or inline-data inodes.
-    if ((flags != 0 && flags != extents_flag) || r32(p + 104) || r16(p + 116) || r16(p + 118))
+    // supported subset has no encryption or inline-data inodes.
+    if ((flags != 0 && flags != extents_flag) || (r32(p + 104) && !attribute) || r16(p + 116) || r16(p + 118) ||
+        (attribute && r32(p + 28) < block_size_ / 512))
         return Status::unsupported("unsupported ext4 symbolic link layout");
     if (!size || size >= block_size_)
         return io_status(corrupt());
@@ -1211,8 +1226,11 @@ Status Ext4FileSystem::writable(const Inode &node) const
         if (!(flags & extents_flag) || (flags & ~(extents_flag | (directory ? index_flag : 0u))) ||
             r16(node.data() + 40) != extent_magic || r16(node.data() + 44) != 4 || r16(node.data() + 42) > 4 ||
             r16(node.data() + 46) > 3 || (r16(node.data() + 46) && !r16(node.data() + 42)) ||
-            r32(node.data() + 104) || r16(node.data() + 116))
+            r16(node.data() + 116) || r16(node.data() + 118))
             return Status::unsupported("ext4 durable write requires a plain extent inode");
+        // An extended-attribute block is preserved (and released with the inode).
+        if (const u32 attribute = r32(node.data() + 104); attribute && !data_block(attribute))
+            return io_status(corrupt());
         return Status::success();
     }
     if (r32(node.data() + 32) != extents_flag || r16(node.data() + 40) != extent_magic || r16(node.data() + 46) != 0 ||
@@ -1304,9 +1322,9 @@ Status Ext4FileSystem::counts(u32 group, bool is_inode, int delta, bool director
     if (group >= groups_ || (delta != -1 && delta != 1))
         return io_status(corrupt());
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+    if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
         return status;
-    auto *d = buffer.data() + group * 32;
+    auto *d = buffer.data() + descriptor_offset(group);
     const usize field = is_inode ? 14 : 12;
     const auto value = static_cast<int>(r16(d + field)) + delta;
     const auto limit = is_inode ? inodes_per_group_ : group_layout_[group].end - group_layout_[group].begin;
@@ -1329,7 +1347,7 @@ Status Ext4FileSystem::counts(u32 group, bool is_inode, int delta, bool director
     if ((delta < 0 && !old) || (delta > 0 && old == ~u32{0}))
         return io_status(corrupt());
     w32(s + superfield, delta < 0 ? old - 1 : old + 1);
-    if (auto status = write_block(first_data_ + 1, buffer); !status.ok())
+    if (auto status = write_block(descriptor_block(group), buffer); !status.ok())
         return status;
     return write_block(1024 / block_size_, super);
 }
@@ -1340,9 +1358,9 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
         for (u32 group = 0; group < groups_; ++group)
         {
             Block buffer{};
-            if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+            if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
                 return status;
-            const auto *d = buffer.data() + group * 32;
+            const auto *d = buffer.data() + descriptor_offset(group);
             if (!r16(d + (is_inode ? 14 : 12)))
                 continue;
             const u16 flags = r16(d + 18);
@@ -1391,9 +1409,9 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
     for (u32 group = 0; group < groups_; ++group)
     {
         Block buffer{};
-        if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+        if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
             return status;
-        const auto *d = buffer.data() + group * 32;
+        const auto *d = buffer.data() + descriptor_offset(group);
         if (!r16(d + (is_inode ? 14 : 12)))
             continue;
         const auto bitmap = r32(d + (is_inode ? 4 : 0));
@@ -1434,9 +1452,9 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
     if (durable())
     {
         Block buffer{};
-        if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+        if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
             return status;
-        if (r16(buffer.data() + group * 32 + 18) & (is_inode ? 1u : 2u))
+        if (r16(buffer.data() + descriptor_offset(group) + 18) & (is_inode ? 1u : 2u))
             return io_status(corrupt());
         const auto bitmap = is_inode ? group_layout_[group].inode_bitmap : group_layout_[group].block_bitmap;
         if (auto status = read_block(bitmap, buffer); !status.ok())
@@ -1457,9 +1475,9 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
         return update_group(group, is_inode, &buffer, 1, directory, bit);
     }
     Block buffer{};
-    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+    if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
         return status;
-    const auto bitmap = r32(buffer.data() + group * 32 + (is_inode ? 4 : 0));
+    const auto bitmap = r32(buffer.data() + descriptor_offset(group) + (is_inode ? 4 : 0));
     if (auto status = read_block(bitmap, buffer); !status.ok())
         return status;
     const auto byte = std::to_integer<u8>(buffer[bit / 8]);
