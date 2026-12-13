@@ -31,7 +31,8 @@ constexpr u32 tag_escape = 1, tag_same_uuid = 2, tag_last = 8;
 constexpr u32 compat_journal = 0x4, compat_ext_attr = 0x8, compat_resize_inode = 0x10, compat_dir_index = 0x20,
               compat_orphan_file = 0x1000;
 constexpr u32 incompat_filetype = 0x2, incompat_recover = 0x4, incompat_extents = 0x40, incompat_64bit = 0x80,
-              incompat_flex_bg = 0x200, incompat_csum_seed = 0x2000, incompat_largedir = 0x4000;
+              incompat_flex_bg = 0x200, incompat_csum_seed = 0x2000, incompat_largedir = 0x4000,
+              incompat_inline_data = 0x8000;
 constexpr u32 ro_sparse = 0x1, ro_large_file = 0x2, ro_huge_file = 0x8, ro_gdt_csum = 0x10, ro_dir_nlink = 0x20,
               ro_extra_isize = 0x40, ro_metadata_csum = 0x400, ro_orphan_present = 0x10000;
 constexpr u32 orphan_block_magic = 0x0b10ca04;
@@ -72,7 +73,7 @@ Status Ext4FileSystem::admit_durable(const std::byte *s, bool writable)
         compat_journal | compat_ext_attr | compat_resize_inode | compat_dir_index | compat_orphan_file;
     constexpr u32 incompat_required = incompat_filetype | incompat_extents;
     constexpr u32 incompat_allowed = incompat_required | incompat_recover | incompat_64bit | incompat_flex_bg |
-                                     incompat_csum_seed | incompat_largedir;
+                                     incompat_csum_seed | incompat_largedir | incompat_inline_data;
     constexpr u32 ro_allowed = ro_sparse | ro_large_file | ro_huge_file | ro_gdt_csum | ro_dir_nlink |
                                ro_extra_isize | ro_metadata_csum | ro_orphan_present;
     if ((compat & ~compat_allowed) || (incompat & incompat_required) != incompat_required ||
@@ -113,6 +114,9 @@ Status Ext4FileSystem::admit_durable(const std::byte *s, bool writable)
     gdt_csum_ = (ro & ro_gdt_csum) != 0;
     // largedir: htree directories with two node levels.
     largedir_ = (incompat & incompat_largedir) != 0;
+    inline_data_ = (incompat & incompat_inline_data) != 0;
+    if (inline_data_ && le16(s + 88) != 256)
+        return Status::unsupported("ext4 inline data needs 256-byte inodes");
     // orphan_file: Linux records orphans in this file's blocks; the writer
     // reclaims them at a writable mount and keeps its own on the classic list.
     orphan_file_ = (compat & compat_orphan_file) ? le32(s + 0x280) : 0;
@@ -1138,8 +1142,10 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode &record)
     {
         if (auto status = writable(record); !status.ok())
             return status;
-        if (auto status = extent_truncate(ino, record, 0); !status)
-            return status;
+        // An inline inode owns no data blocks.
+        if (!is_inline(record))
+            if (auto status = extent_truncate(ino, record, 0); !status)
+                return status;
     }
     if (const u32 attribute = le32(record.data() + 104))
         if (auto status = attribute_release(attribute); !status)

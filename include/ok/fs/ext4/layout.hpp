@@ -390,6 +390,7 @@ class Ext4FileSystem final
         u32 block;
         u16 offset;
         u16 length;
+        u32 inode{0};
     };
     struct DirectoryBlock
     {
@@ -474,6 +475,16 @@ class Ext4FileSystem final
     Status orphan_add(u32 ino, Inode &record);
     Status orphan_remove(u32 ino);
     Status release_inode(u32 ino, Inode &record);
+    // Inline data (incompat inline_data): bytes in i_block plus system.data.
+    static constexpr u32 inline_flag = 0x10000000;
+    bool inline_data_{false};
+    [[nodiscard]] bool is_inline(const Inode &record) const;
+    // A directory's size for block iteration: one synthesized block if inline.
+    [[nodiscard]] usize directory_size(const Inode &directory) const;
+    Result<usize> inline_bytes(const Inode &record, std::span<std::byte> out) const;
+    Result<DirectoryBlock> inline_directory_block(u32 ino, const Inode &directory, Block &out) const;
+    // Converts an inline inode to an extent inode before its data changes.
+    Status inline_expand(u32 ino, Inode &record);
     // Reclaims the inodes Linux recorded in the orphan file (orphan_file
     // feature) and clears orphan_present.
     Status reclaim_orphan_file();
@@ -492,8 +503,8 @@ class Ext4FileSystem final
     Result<Location> find(u32 dir, const Inode &directory, std::string_view name) const;
     Result<u32> child(u32 dir, const Inode &directory, std::string_view name) const;
     Status insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
-    Status replace_entry(u32 dir, const Inode &directory, std::string_view name, u32 ino, NodeType type);
-    Status erase_entry(u32 dir, const Inode &directory, std::string_view name);
+    Status replace_entry(u32 dir, Inode &directory, std::string_view name, u32 ino, NodeType type);
+    Status erase_entry(u32 dir, Inode &directory, std::string_view name);
     Result<bool> empty_directory(u32 dir, const Inode &directory) const;
     Result<FixedString<max_path_segment>> child_name(u32 dir, const Inode &directory, u32 ino) const;
     Status validate_move(u32 source, u32 destination_parent) const;

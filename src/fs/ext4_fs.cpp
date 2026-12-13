@@ -391,7 +391,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         failed_ = dirty_ = writable_ = false;
         write_sequence_ = 0;
         profile_ = Ext4WriterProfile::none;
-        metadata_csum_ = dir_index_ = flex_bg_ = uninit_groups_ = gdt_csum_ = largedir_ = false;
+        metadata_csum_ = dir_index_ = flex_bg_ = uninit_groups_ = gdt_csum_ = largedir_ = inline_data_ = false;
         orphan_file_ = 0;
         desc_size_ = 32;
         reserved_gdt_ = extra_isize_ = 0;
@@ -764,6 +764,9 @@ Result<u32> Ext4FileSystem::available_number(bool is_inode, u32 after) const
 }
 Result<u32> Ext4FileSystem::preflight_insert(const Inode &directory, std::string_view name, u32 after)
 {
+    // An inline directory becomes one block on its first insert.
+    if (is_inline(directory))
+        return u32{0};
     const auto size = file_size(directory.data());
     if (size % block_size_)
         return io_status(corrupt());
@@ -1220,6 +1223,14 @@ Status Ext4FileSystem::writable(const Inode &node) const
         return symlink_block(node).status();
     if (durable())
     {
+        // An inline inode: metadata may change; its data converts first
+        // (inline_expand) and never reaches the extent code.
+        if (is_inline(node))
+        {
+            if (r32(node.data() + 32) & ~inline_flag & ~0x80u)
+                return Status::unsupported("ext4 durable write requires a plain inline inode");
+            return Status::success();
+        }
         // Any extent tree depth; the traversal validates each block it visits.
         const auto flags = r32(node.data() + 32);
         const bool directory = (r16(node.data()) & mode_type_mask) == mode_directory;
@@ -1492,6 +1503,12 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
 Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(u32 ino, const Inode &directory, u32 logical,
                                                                        Block &out) const
 {
+    if (is_inline(directory))
+    {
+        if (logical)
+            return io_status(corrupt());
+        return inline_directory_block(ino, directory, out);
+    }
     auto physical = map(directory, logical, ino);
     if (!physical)
         return physical.status();
@@ -1519,7 +1536,7 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode &dire
 {
     if ((r16(directory.data()) & mode_type_mask) != mode_directory)
         return Status::invalid_argument("not a directory");
-    const auto size = file_size(directory.data());
+    const auto size = directory_size(directory);
     if (size % block_size_)
         return io_status(corrupt());
     const bool indexed = durable() && (r32(directory.data() + 32) & index_flag);
@@ -1534,7 +1551,7 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode &dire
         if (!ext4_detail::walk_dirents(data.data(), info.value().end, [&](const ext4_detail::Dirent &entry) {
                 if (entry.inode && entry.name == name)
                 {
-                    found = Location{info.value().physical, static_cast<u16>(entry.offset), entry.length};
+                    found = Location{info.value().physical, static_cast<u16>(entry.offset), entry.length, entry.inode};
                     return false;
                 }
                 return true;
@@ -1575,13 +1592,12 @@ Result<u32> Ext4FileSystem::child(u32 dir, const Inode &directory, std::string_v
     auto location = find(dir, directory, name);
     if (!location)
         return location.status();
-    Block buffer{};
-    if (auto status = read_block(location.value().block, buffer); !status.ok())
-        return status;
-    return r32(buffer.data() + location.value().offset);
+    return location.value().inode;
 }
 Status Ext4FileSystem::insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type)
 {
+    if (auto status = inline_expand(parent, directory); !status)
+        return status;
     if (durable())
     {
         if (r32(directory.data() + 32) & index_flag)
@@ -2000,6 +2016,25 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
         return Status::invalid_argument("not a regular file");
     const auto size = file_size(data.value().data());
     FileBuffer out{};
+    if (fs_->is_inline(data.value()))
+    {
+        std::array<std::byte, 512> bytes{};
+        auto total = fs_->inline_bytes(data.value(), bytes);
+        if (!total)
+            return total.status();
+        if (size > total.value())
+            return fs_->io_status(corrupt());
+        const bool touched = count != 0;
+        count = offset >= size ? 0 : (count < size - offset ? count : size - offset);
+        count = count < out.data.size() ? count : out.data.size();
+        for (usize i = 0; i < count; ++i)
+            out.data[i] = bytes[offset + i];
+        out.size = count;
+        if (touched)
+            if (auto status = fs_->access_event(ino_, data.value()); !status)
+                return status;
+        return out;
+    }
     const bool accessed = count != 0;
     count = offset >= size ? 0 : (count < size - offset ? count : size - offset);
     count = count < out.data.size() ? count : out.data.size();
@@ -2046,6 +2081,9 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
         return Status::invalid_argument("not a regular file");
     if (auto status = fs_->writable(node); !status.ok())
         return status;
+    if (!input.empty())
+        if (auto status = fs_->inline_expand(ino_, node); !status)
+            return status;
     if (offset > 0xffffffffu || input.size() > 0xffffffffu - offset)
         return Status::overflow("ext4 file too large");
     if (input.empty())
@@ -2162,6 +2200,8 @@ Status Ext4Node::truncate_active(usize size)
     if ((r16(data.value().data()) & mode_type_mask) != mode_regular)
         return Status::invalid_argument("not a regular file");
     if (auto status = fs_->writable(data.value()); !status)
+        return status;
+    if (auto status = fs_->inline_expand(ino_, data.value()); !status)
         return status;
     if (size > 0xffffffffu)
         return Status::overflow("ext4 file too large");
@@ -2641,8 +2681,10 @@ Status Ext4Node::create_symlink_active(std::string_view name, std::string_view t
     mutation.committed = true;
     return Status::success();
 }
-Status Ext4FileSystem::replace_entry(u32 dir, const Inode &directory, std::string_view name, u32 ino, NodeType type)
+Status Ext4FileSystem::replace_entry(u32 dir, Inode &directory, std::string_view name, u32 ino, NodeType type)
 {
+    if (auto status = inline_expand(dir, directory); !status)
+        return status;
     if (durable() && !ino)
         return erase_entry(dir, directory, name);
     auto location = find(dir, directory, name);
@@ -2661,8 +2703,10 @@ Status Ext4FileSystem::replace_entry(u32 dir, const Inode &directory, std::strin
 }
 // Durable removal merges the record into its predecessor, as Linux does; the
 // legacy writer clears the inode number in place.
-Status Ext4FileSystem::erase_entry(u32 dir, const Inode &directory, std::string_view name)
+Status Ext4FileSystem::erase_entry(u32 dir, Inode &directory, std::string_view name)
 {
+    if (auto status = inline_expand(dir, directory); !status)
+        return status;
     auto location = find(dir, directory, name);
     if (!location)
         return location.status();
@@ -2692,7 +2736,7 @@ Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode &directory) co
 {
     if ((r16(directory.data()) & mode_type_mask) != mode_directory)
         return Status::not_directory("node is not a directory");
-    const auto size = file_size(directory.data());
+    const auto size = directory_size(directory);
     if (size % block_size_)
         return io_status(corrupt());
     for (u32 logical = 0; logical < size / block_size_; ++logical)
@@ -2716,7 +2760,7 @@ Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode &directory) co
 }
 Result<FixedString<max_path_segment>> Ext4FileSystem::child_name(u32 dir, const Inode &directory, u32 ino) const
 {
-    const auto size = file_size(directory.data());
+    const auto size = directory_size(directory);
     if ((r16(directory.data()) & mode_type_mask) != mode_directory || size % block_size_)
         return io_status(corrupt());
     for (u32 logical = 0; logical < size / block_size_; ++logical)
@@ -3210,7 +3254,7 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
     if ((r16(data.value().data()) & mode_type_mask) != mode_directory)
         return Status::invalid_argument("not a directory");
     DirectoryListing out{};
-    const auto size = file_size(data.value().data());
+    const auto size = fs_->directory_size(data.value());
     if (size % fs_->block_size_)
         return fs_->io_status(corrupt());
     for (u32 logical = 0; logical < size / fs_->block_size_; ++logical)
