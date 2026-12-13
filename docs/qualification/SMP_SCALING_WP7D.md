@@ -198,6 +198,66 @@ the receipts are in ObfuscationEvidence.
 - **Host crashes**: one python3 segfault in `kernel_sdk.py assemble` (gate
   x86_64 `off2`, rerun by the harness and passed) and the two ICEs above.
 
+### CI fixes
+
+- **`check_runtime_split.py`**: `src/user/runtime.cpp` had grown from 670
+  lines (main) to 799. The added code moved to the units that own it, and
+  the file is at 670 again (`b946979`):
+  - the console output with each CPU's line staging went to the new unit
+    `runtime/diagnostics.cpp`;
+  - `owed_exit`, `deliver_pending_exit` and the rescue kill's exit claim
+    went to `runtime/smp.cpp`;
+  - the signal gate went to `runtime/signals.cpp`.
+- **`test_group_transition.py`**: the housekeeping-turn coverage check
+  failed on small hosts because no secondary CPU ever won a turn. This was
+  a test problem, not a product bug (`3675b18`):
+  - By design, CPU 0 waits for its turn and the secondaries only try.
+  - On one host CPU, the secondaries spent their whole budget inside CPU
+    0's released windows. There the token refuses them every time:
+    600000 passes and 0 turns.
+  - Secondaries now keep racing while coverage is missing and CPU 0 still
+    runs.
+  - Pinned with `taskset` to one host CPU and to two, it passes on all ten
+    profiles. Before the fix it failed on the first profile.
+
+### Merge of net-config and module ABI 85
+
+Kernel main `788ada8` (net-config, module ABI 84) and OS main `30bed7c`
+are merged into both branches (`1dd9539`; OS `394408b`). This branch's
+module ABI is restacked onto 85 (`88a0e9c`), and the OS requires 85
+(`2ec8a9a`).
+
+- **Merge resolutions**:
+  - Both send-side ENOBUFS rules are kept: a full transmit backlog, and a
+    full device ring on a blocking send.
+  - The Linux interface and routing ioctls run under the network service
+    gate. A Linux ioctl is a free `fd`-family call, so it held no network
+    lock before (`docs/modules/locking.md`).
+- **Validation**, at kernel `88a0e9c` and OS `2ec8a9a`:
+  - ten-profile builds, debug and release: 20/20;
+  - `xmake test`: 16/16;
+  - SMP stress matrix: 24/24, and 4-vCPU repeats: 12/12, every check
+    counter 0;
+  - hosted suite as CI runs it (eight shards, `--ext4-fixture`): 169
+    runners pass;
+  - hosted-models with sanitizers: 16/16;
+  - CI `build-and-test` mirror (build, `xmake test`, `native-probe`, SDK,
+    `--native_cow_fork=n` image): 10/10;
+  - SDK contract tests on both sides, in a sibling workspace layout:
+    pass;
+  - OS `test_net_services.py --require-dhcp` and `--require-dhcp --renew`
+    on x86_64, arm32, ppc and rv64: 8/8, with one unicast renewal at T1
+    in each renew run;
+  - `qemu-distro --require-native` on all ten profiles: 10/10.
+- **Host problems**, all rerun:
+  - python3 segfaults in the gate harness, rerun by `gretry`;
+  - gcc ICEs in three hosted runners;
+  - a full root filesystem at 20:34. g++ failed with "No space left on
+    device" in four runners, and the shared scratchpad holding this
+    work's build root was emptied. One `xmake test` lane and two mirror
+    builds lost their build directories. The build root has since moved
+    out of the scratchpad.
+
 ## Design of WP7d proper
 
 Baseline: kernel `5db17e9` (module ABI 84, main merged), OS `a439ac4`. The inventory below was taken at that tree; `file:line` refer to it.
