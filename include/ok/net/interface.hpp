@@ -3,6 +3,7 @@
 #include <ok/net/icmp.hpp>
 #include <ok/net/neighbour.hpp>
 #include <ok/net/route.hpp>
+#include <string_view>
 
 namespace ok::net
 {
@@ -70,9 +71,25 @@ struct InterfaceStats
 // The owner serializes every call; received frames are borrowed for the call
 // and returned packet views borrow them. Frames this interface originates
 // (replies, solicitations, held packets) leave through control()/flush().
+//
+// configure() activates the link once (hardware address, MTU, IPv6, and an
+// optional IPv4 address). The IPv4 address, its prefix, the IPv4 routes and
+// the administrative state then change at run time (the Linux interface
+// ioctls, ok/user/linux_interface_ioctl.hpp) with Linux's devinet and FIB
+// semantics reduced to one address: replacing or removing the address, or
+// changing its prefix, flushes every IPv4 route as Linux does when a device
+// loses its last address, and the new address gets its connected route; a
+// gateway is added again by the caller. Taking the interface down filters
+// receive, refuses egress and flushes the IPv4 routes; bringing it up
+// restores the connected route. IPv6 addresses and routes are kept across
+// both (Linux would restart autoconfiguration).
 class EthernetInterface final
 {
   public:
+    // The kernel's only interface: Linux's interface name and index (IPv6
+    // scope identifiers use the same index).
+    static constexpr std::string_view name{"eth0"};
+    static constexpr u32 index = 1;
     static constexpr usize frame_capacity = 1514, minimum_frame = 60, control_capacity = 4;
     static constexpr usize max_ipv6_addresses = 3;
     static constexpr u64 dad_retransmit_ms = 1000, router_solicitation_interval_ms = 4000;
@@ -87,6 +104,10 @@ class EthernetInterface final
     EthernetInterface &operator=(const EthernetInterface &) = delete;
 
     [[nodiscard]] bool configured() const { return configured_; }
+    // Administratively up (Linux IFF_UP); a configured interface starts up.
+    [[nodiscard]] bool up() const { return configured_ && up_; }
+    [[nodiscard]] std::optional<wire::Ipv4> ipv4_address() const
+    { return config_.ipv4 ? std::optional<wire::Ipv4>{config_.ipv4->address} : std::nullopt; }
     [[nodiscard]] const InterfaceConfig &config() const { return config_; }
     [[nodiscard]] const InterfaceStats &stats() const { return stats_; }
     [[nodiscard]] const Arp &arp() const { return arp_; }
@@ -123,9 +144,80 @@ class EthernetInterface final
             if (auto s = routes6_.add({{0xfe, 0x80}, 64, {}, 0, 256, RouteOrigin::connected}); !s) return s;
             add_address(wire::link_local_from_mac(config.mac), 64, ~u64{0}, ~u64{0});
         }
-        config_ = config; mtu6_ = config.mtu < 1280 ? 0 : config.mtu; configured_ = true;
+        config_ = config; mtu6_ = config.mtu < 1280 ? 0 : config.mtu; configured_ = up_ = true;
         return Status::success();
     }
+
+    // Assigns (or replaces) the IPv4 address. Any prefix 0-32 is valid as on
+    // Linux; /31 and /32 have no directed broadcast. Flushes the IPv4 routes
+    // unless nothing changes, then adds the connected route while up.
+    Status set_ipv4(const wire::Ipv4 &address, u8 prefix)
+    {
+        if (!configured_) return Status::not_initialized("network interface is not configured");
+        if (prefix > 32 || !unicast(address)) return Status::invalid_argument("invalid IPv4 interface address");
+        if (config_.ipv4 && config_.ipv4->address == address && config_.ipv4->prefix == prefix) return Status::success();
+        flush_routes4();
+        config_.ipv4 = Ipv4Configuration{address, prefix, {}, {}};
+        return connect_ipv4();
+    }
+    // Removes the IPv4 address and with it every IPv4 route.
+    Status clear_ipv4()
+    {
+        if (!configured_) return Status::not_initialized("network interface is not configured");
+        flush_routes4(); config_.ipv4.reset();
+        return Status::success();
+    }
+    // A configured IPv4 route. A gateway must be an on-link unicast neighbour
+    // other than the interface's own address (not_found when no connected
+    // route covers it); an identical prefix and gateway is already_exists.
+    Status add_route4(const wire::Ipv4 &prefix, u8 length, std::optional<wire::Ipv4> gateway, u32 metric)
+    {
+        if (!configured_) return Status::not_initialized("network interface is not configured");
+        if (!up_) return Status::not_initialized("network interface is down");
+        if (length > 32) return Status::invalid_argument("route prefix length exceeds 32");
+        if (gateway)
+        {
+            if (!unicast(*gateway) || local(*gateway)) return Status::invalid_argument("IPv4 gateway is not a unicast neighbour");
+            auto next = routes4_.lookup(*gateway, now_);
+            if (!next || next.value().gateway) return Status::not_found("IPv4 gateway is not on link");
+        }
+        const auto masked = mask_prefix(prefix, length);
+        bool exists = false;
+        routes4_.each([&](const Route<wire::Ipv4> &r) { exists = exists || (r.length == length && r.prefix == masked && r.gateway == gateway); });
+        if (exists) return Status::already_exists("IPv4 route exists");
+        if (auto s = routes4_.add({masked, length, gateway, 0, metric, RouteOrigin::configured}); !s) return s;
+        refresh_gateway();
+        return Status::success();
+    }
+    // Removes the first IPv4 route for the prefix, matching the gateway and
+    // metric when given (Linux fib_table_delete); not_found when none does.
+    Status remove_route4(const wire::Ipv4 &prefix, u8 length, std::optional<wire::Ipv4> gateway, std::optional<u32> metric)
+    {
+        if (!configured_) return Status::not_initialized("network interface is not configured");
+        if (length > 32) return Status::invalid_argument("route prefix length exceeds 32");
+        const auto masked = mask_prefix(prefix, length);
+        std::optional<Route<wire::Ipv4>> found;
+        routes4_.each([&](const Route<wire::Ipv4> &r) {
+            if (!found && r.length == length && r.prefix == masked && (!gateway || r.gateway == gateway) && (!metric || r.metric == *metric))
+                found = r;
+        });
+        if (!found) return Status::not_found("no such IPv4 route");
+        if (auto s = routes4_.remove(found->prefix, found->length, found->gateway, found->interface); !s) return s;
+        refresh_gateway();
+        return Status::success();
+    }
+    // Administrative state (Linux IFF_UP).
+    Status set_up(bool up)
+    {
+        if (!configured_) return Status::not_initialized("network interface is not configured");
+        if (up == up_) return Status::success();
+        up_ = up;
+        if (!up) { flush_routes4(); return Status::success(); }
+        return connect_ipv4();
+    }
+    // The limited broadcast or the directed broadcast of the IPv4 subnet.
+    [[nodiscard]] bool broadcast(const wire::Ipv4 &destination) const
+    { return up() && (wire::broadcast(destination) || subnet_broadcast(destination)); }
 
     [[nodiscard]] bool local(const wire::Ipv4 &address) const { return config_.ipv4 && config_.ipv4->address == address; }
     [[nodiscard]] bool local(const wire::Ipv6 &address) const
@@ -134,10 +226,10 @@ class EthernetInterface final
         return slot && slot->state != Ipv6AddressState::tentative && slot->state != Ipv6AddressState::duplicated;
     }
     [[nodiscard]] bool routable(const wire::Ipv4 &destination) const
-    { return configured_ && unicast(destination) && !local(destination) && routes4_.lookup(destination, now_); }
+    { return up() && unicast(destination) && !local(destination) && !subnet_broadcast(destination) && routes4_.lookup(destination, now_); }
     [[nodiscard]] bool routable(const wire::Ipv6 &destination) const
     {
-        return configured_ && !wire::multicast(destination) && !wire::unspecified(destination) &&
+        return up() && !wire::multicast(destination) && !wire::unspecified(destination) &&
             !wire::loopback(destination) && !local(destination) && routes6_.lookup(destination, now_);
     }
     [[nodiscard]] Result<wire::Ipv4> source(const wire::Ipv4 &) const
@@ -167,7 +259,7 @@ class EthernetInterface final
     Received receive(wire::Bytes frame, u64 now)
     {
         advance(now); add(stats_.received);
-        if (!configured_) return filtered();
+        if (!up()) return filtered();
         auto ethernet = wire::ethernet(frame);
         if (!ethernet) return dropped();
         const auto &eth = ethernet.value();
@@ -188,7 +280,7 @@ class EthernetInterface final
         if (received.family == Delivery::ipv4)
         {
             auto ip = wire::ipv4(received.packet); if (!ip) return;
-            if (ip.value().protocol == wire::protocol_icmp || !unicast(ip.value().source)) return;
+            if (ip.value().protocol == wire::protocol_icmp || !unicast(ip.value().source) || !local(ip.value().destination)) return;
             send_error<wire::Ipv4Family>(ip.value().destination, ip.value().source,
                 wire::icmpv4::unreachable, wire::icmpv4::port_unreachable, received.packet);
             return;
@@ -205,15 +297,23 @@ class EthernetInterface final
     Result<usize> output(std::span<std::byte> frame, usize length)
     {
         if (!configured_) return Status::not_initialized("network interface is not configured");
+        if (!up_) return Status::not_initialized("network interface is down");
         if (frame.size() < minimum_frame || length > frame.size() - 14 || length > config_.mtu)
             return Status::overflow("packet exceeds the interface frame");
         const wire::Bytes packet{frame.data() + 14, length};
         const u8 version = wire::ip_version(packet);
         if (version == 4 && length >= 20)
         {
-            wire::Ipv4 destination{};
-            for (usize i = 0; i < 4; ++i) destination[i] = std::to_integer<u8>(packet[16 + i]);
-            if (wire::broadcast(destination) || (config_.ipv4 && subnet_broadcast(destination)))
+            wire::Ipv4 source{}, destination{};
+            for (usize i = 0; i < 4; ++i)
+            {
+                source[i] = std::to_integer<u8>(packet[12 + i]);
+                destination[i] = std::to_integer<u8>(packet[16 + i]);
+            }
+            // A source the interface no longer holds (an address replaced
+            // under an open connection) never leaves; 0.0.0.0 does (DHCP).
+            if (!wire::unspecified(source) && !local(source)) { add(stats_.dropped); return Status::invalid_argument("IPv4 source is not local"); }
+            if (wire::broadcast(destination) || subnet_broadcast(destination))
                 return finish(frame, length, wire::broadcast_mac, wire::ethertype_ipv4);
             if (wire::multicast(destination))
                 return finish(frame, length, {0x01, 0x00, 0x5e, static_cast<u8>(destination[1] & 0x7fu), destination[2], destination[3]},
@@ -349,6 +449,7 @@ class EthernetInterface final
     u16 next_identification() { return ++identification_; }
     bool subnet_broadcast(const wire::Ipv4 &a) const
     {
+        if (!config_.ipv4 || !config_.ipv4->prefix || config_.ipv4->prefix >= 31) return false;
         const auto &v4 = *config_.ipv4;
         if (!wire::prefix_match(a, v4.address, v4.prefix)) return false;
         for (u8 bit = v4.prefix; bit < 32; ++bit) if (!((a[bit / 8] >> (7 - bit % 8)) & 1u)) return false;
@@ -382,6 +483,26 @@ class EthernetInterface final
             { a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_, 0}; return; }
     }
     void remove_address(Address &a) { a = {}; }
+    void flush_routes4()
+    {
+        routes4_.remove_if([](const Route<wire::Ipv4> &) { return true; });
+        if (config_.ipv4) config_.ipv4->gateway.reset();
+    }
+    Status connect_ipv4()
+    {
+        if (!up_ || !config_.ipv4) return Status::success();
+        return routes4_.add({config_.ipv4->address, config_.ipv4->prefix, {}, 0, 0, RouteOrigin::connected});
+    }
+    // The configuration view keeps the gateway of the preferred default route.
+    void refresh_gateway()
+    {
+        if (!config_.ipv4) return;
+        std::optional<wire::Ipv4> gateway; u32 metric{};
+        routes4_.each([&](const Route<wire::Ipv4> &r) {
+            if (!r.length && r.gateway && (!gateway || r.metric < metric)) { gateway = r.gateway; metric = r.metric; }
+        });
+        config_.ipv4->gateway = gateway;
+    }
 
     void receive_arp(const wire::Ethernet &eth)
     {
@@ -406,9 +527,12 @@ class EthernetInterface final
         if (built) push(finish(scratch_, built.value(), arp.sender_mac, wire::ethertype_arp));
     }
 
+    // Without an IPv4 address only limited broadcasts are delivered (a DHCP
+    // client's offers and acknowledgements): as on Linux, unicast to an
+    // address the interface does not hold is filtered, so a client that has
+    // no address yet asks for broadcast replies (RFC 2131 BROADCAST flag).
     Received receive_ipv4(wire::Bytes payload, bool group)
     {
-        if (!config_.ipv4) return filtered();
         auto parsed = wire::ipv4(payload); if (!parsed) return dropped();
         const auto &ip = parsed.value();
         const bool broadcast = wire::broadcast(ip.destination) || subnet_broadcast(ip.destination);
@@ -590,7 +714,7 @@ class EthernetInterface final
     }
     void push(Result<usize> length)
     {
-        if (!length) return;
+        if (!length || !up_) return;
         if (control_count_ == control_capacity) { add(stats_.control_dropped); return; }
         auto &f = control_[(control_head_ + control_count_) % control_capacity];
         f.length = length.value();
@@ -619,7 +743,7 @@ class EthernetInterface final
     }
 
     InterfaceConfig config_{};
-    bool configured_{}, router_seen_{};
+    bool configured_{}, up_{}, router_seen_{};
     u16 mtu6_{}, identification_{};
     u64 now_{}, solicit_deadline_{~u64{0}}, icmp_refilled_{};
     u8 solicitations_{}, icmp_tokens_{icmp_burst};

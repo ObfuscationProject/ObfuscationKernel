@@ -22,6 +22,7 @@
 #include "ok/abi/linux_access_call.hpp"
 #include "ok/abi/linux_console_ioctl.hpp"
 #include "ok/user/console_control_dispatch.hpp"
+#include "ok/user/linux_interface_ioctl.hpp"
 #include "ok/user/native_select.hpp"
 #include "ok/user/native_futex.hpp"
 #include "ok/user/linux_clone.hpp"
@@ -470,6 +471,22 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     {
         using Ioctl = lu::TtyIoctlCodec<Profile>;
         using TerminalOperation = sched::ConsoleControlOperation;
+        // Interface and routing requests on a UDP or TCP socket; on any other
+        // descriptor they fall through to the terminal path (ENOTTY).
+        if (const auto request = lu::interface_ioctl(a[1]))
+        {
+            const auto *slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
+            const auto *description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            if (description && description->references && (description->native_udp_handle || description->native_tcp_handle))
+                return native::linux_interface_ioctl<Profile>(kernel.network_interface(), process->credentials().euid == 0,
+                    *request, a[2] & Codec::word_mask,
+                    [&](u64 address, std::span<u8> bytes) {
+                        return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
+                    },
+                    [&](u64 address, std::span<const u8> bytes) {
+                        return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
+                    });
+        }
         std::optional<TerminalOperation> selected;
         if (const auto operation = Ioctl::operation(a[1])) selected = static_cast<TerminalOperation>(*operation);
         const auto fd = Ioctl::scalar_argument(a[0]);
@@ -1417,6 +1434,13 @@ template <lu::Profile Profile> Status complete(hw::UserFrame &frame, i64 result)
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_timedout);
     else if (error == 95)
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_opnotsupp);
+    // Interface ioctls (ok/user/linux_interface_ioctl.hpp).
+    else if (error == 99)
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrnotavail);
+    else if (error == 100)
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netdown);
+    else if (error == 101)
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
     if (error == 111) error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
     else if (error == 106) error = lu::tcp_errno_eisconn[static_cast<usize>(Profile)];
     else if (error == 107) error = lu::tcp_errno_enotconn[static_cast<usize>(Profile)];
