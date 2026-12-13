@@ -251,6 +251,25 @@ class OperationScratch final
         }
     }
     static Status lost() { return Status::denied("Linux UDP operation image authority expired"); }
+    // inet_bind/__inet6_bind: ports below 1024 need CAP_NET_BIND_SERVICE,
+    // which here is euid 0 (no capability sets).
+    static bool may_bind(const sched::ProcessControlBlock &process, u16 port)
+    { return !port || port >= 1024 || process.credentials().euid == 0; }
+    // udp_sendmsg and ip4_datagram_connect: no route is ENETUNREACH, a
+    // broadcast route without SO_BROADCAST is EACCES.
+    template <abi::linux_user::Profile Target, OperationBackend Backend>
+    static i64 destination_error(Backend &backend, u32 endpoint, const net::IpAddress &address)
+    {
+        const auto path = backend.service().route(address);
+        if (path == net::NativeUdpRoute::unreachable) return error<Target>(Error::e_netunreach);
+        if (path == net::NativeUdpRoute::broadcast)
+        {
+            const auto options = backend.service().options(endpoint);
+            if (!options) return status_error<Target>(options.status());
+            if (!options.value().broadcast) return error<Target>(Error::e_acces);
+        }
+        return 0;
+    }
     static void record(Status status, Status &failure) { if (!status && failure) failure = status; }
     static bool any(net::wire::Ipv4 address) { return address == net::wire::Ipv4{}; }
     // A stale handle keeps the IPv4 path, which reports it at its first use.
@@ -386,7 +405,7 @@ class OperationScratch final
                 {address_.data(), static_cast<usize>(request.address_length)});
             if (!peer) return status_error<Target>(peer.status());
             if (peer.value().family != Constants<Target>::af_inet) return error<Target>(Error::e_afnosupport);
-            if (!backend.service().reachable(peer.value().address)) return error<Target>(Error::e_netunreach);
+            if (const auto refused = destination_error<Target>(backend, endpoint, peer.value().address)) return refused;
             const auto connected = backend.service().connect(endpoint, peer.value().address, peer.value().port);
             return connected ? 0 : status_error<Target>(connected);
         }
@@ -445,13 +464,15 @@ class OperationScratch final
                 return status_error<Target>(status);
             return access.live() && backend.current(process) ? 0 : error<Target>(Error::e_io);
         }
-        if ((request.call == lu::UdpCall::sendto || request.call == lu::UdpCall::recvfrom) &&
-            !(selected.value().flags & posix::o_NONBLOCK) &&
-            !(request.flags & *Constants<Target>::message(lu::UdpMessage::dontwait)))
-            return error<Target>(Error::e_opnotsupp);
+        // A send never waits (the frame is queued, held for neighbour
+        // resolution or refused), so a blocking send runs immediately; the
+        // concrete dispatcher parks a blocking receive before this point.
+        const bool blocking = !(selected.value().flags & posix::o_NONBLOCK) &&
+            !(request.flags & *Constants<Target>::message(lu::UdpMessage::dontwait));
+        if (request.call == lu::UdpCall::recvfrom && blocking) return error<Target>(Error::e_opnotsupp);
         if (request.call == lu::UdpCall::bind)
         {
-            if (ipv6(backend, endpoint)) return bind_ipv6<Target>(backend, access, request, endpoint);
+            if (ipv6(backend, endpoint)) return bind_ipv6<Target>(backend, process, access, request, endpoint);
             const auto local = address<Target>(access, request.address, request.address_length);
             if (!local) return status_error<Target>(local.status());
             const auto &value = local.value();
@@ -460,7 +481,7 @@ class OperationScratch final
                 return error<Target>(Error::e_afnosupport);
             if (!any(value.address) && !backend.service().local_address(value.address))
                 return error<Target>(Error::e_addrnotavail);
-            if (value.port && value.port < 1024) return error<Target>(Error::e_acces);
+            if (!may_bind(process, value.port)) return error<Target>(Error::e_acces);
             const auto state = backend.service().binding(endpoint);
             if (!state) return status_error<Target>(state.status());
             if (state.value().bound) return error<Target>(Error::e_inval);
@@ -507,7 +528,7 @@ class OperationScratch final
                 if (value.family != Constants<Target>::af_inet && value.family != Constants<Target>::af_unspec)
                     return error<Target>(Error::e_afnosupport);
                 if (!value.port) return error<Target>(Error::e_inval);
-                if (!backend.service().reachable(value.address)) return error<Target>(Error::e_netunreach);
+                if (const auto refused = destination_error<Target>(backend, endpoint, value.address)) return refused;
                 destination = value.address;
                 port = value.port;
             }
@@ -528,11 +549,15 @@ class OperationScratch final
             if (auto status = backend.executor_status(); !status) return error<Target>(Error::e_io);
             const auto built = backend.service().build_datagram(endpoint, destination, port,
                                                                {payload_.data(), count}, frame_);
-            if (!built) return status_error<Target>(built.status());
+            if (!built) return built.status().code() == StatusCode::denied
+                ? error<Target>(Error::e_acces) : status_error<Target>(built.status());
             if (!access.live()) return error<Target>(Error::e_io);
             // Held for neighbour resolution: the interface transmits it later.
             if (!built.value()) return static_cast<i64>(count);
             const auto submitted = backend.submit({frame_.data(), built.value()});
+            // A full device ring: EAGAIN when nonblocking, else ENOBUFS (Linux
+            // UDP does not wait for the device queue).
+            if (!submitted && submitted.code() == StatusCode::would_block && blocking) return error<Target>(Error::e_nobufs);
             return submitted ? static_cast<i64>(count) : status_error<Target>(submitted);
         }
         if (request.call == lu::UdpCall::recvfrom)
@@ -552,7 +577,8 @@ class OperationScratch final
     // inet6_bind_sk/__inet6_bind order for a v6-only socket; scope_id is
     // ignored because the kernel has one interface.
     template <abi::linux_user::Profile Target, OperationBackend Backend, OperationAccess Access>
-    i64 bind_ipv6(Backend &backend, Access &access, const abi::linux_user::UdpRequest &request, u32 endpoint)
+    i64 bind_ipv6(Backend &backend, const sched::ProcessControlBlock &process, Access &access,
+                  const abi::linux_user::UdpRequest &request, u32 endpoint)
     {
         if (auto status = copy_address(access, request.address, request.address_length); !status)
             return status_error<Target>(status);
@@ -561,7 +587,7 @@ class OperationScratch final
         if (!local) return status_error<Target>(local.status());
         if (local.value().family != Constants<Target>::af_inet6) return error<Target>(Error::e_afnosupport);
         const u16 port = local.value().port;
-        if (port && port < 1024) return error<Target>(Error::e_acces);
+        if (!may_bind(process, port)) return error<Target>(Error::e_acces);
         const auto state = backend.service().binding(endpoint);
         if (!state) return status_error<Target>(state.status());
         if (state.value().bound || net::wire::ipv4_mapped(local.value().address)) return error<Target>(Error::e_inval);

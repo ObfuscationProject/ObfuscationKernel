@@ -88,6 +88,9 @@ class FutexWakeOperationSdkContract(unittest.TestCase):
 
     def test_predecessor_future_and_broadened_contracts_are_refused(self):
         for before, after in (('module_abi = 87', 'module_abi = 65'),
+                              ('module_abi = 87', 'module_abi = 84'),
+                              ('module_abi = 87', 'module_abi = 85'),
+                              ('module_abi = 87', 'module_abi = 86'),
                               ('module_abi = 87', 'module_abi = 88'),
                               ('word_bits = 32', 'word_bits = 64'),
                               ('operand_bits = 12', 'operand_bits = 16'),

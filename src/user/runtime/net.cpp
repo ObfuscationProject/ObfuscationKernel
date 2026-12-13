@@ -1063,10 +1063,14 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
     if (!description_id) return error(description_id.status());
     const Result<u32> handle = kernel.scheduler().open_description(description_id.value())->native_udp_handle;
     const bool ipv6 = handle && native_udp_ipv6(kernel, handle.value());
+    // Ports below 1024 are euid 0's (Linux CAP_NET_BIND_SERVICE).
+    const bool privileged = process->credentials().euid == 0;
     if (number == N::bind && ipv6)
     {
         const auto local = ipv6_from_user(a[1], a[2], -OK_EINVAL);
-        return local.error ? local.error : error(kernel.native_udp().bind(handle.value(), local.address, local.port));
+        if (local.error) return local.error;
+        if (local.port && local.port < 1024 && !privileged) return -OK_EACCES;
+        return error(kernel.native_udp().bind(handle.value(), local.address, local.port));
     }
     if (number == N::bind)
     {
@@ -1076,6 +1080,7 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
                                            address.value().port_be[1]);
         const net::wire::Ipv4 local{address.value().address[0], address.value().address[1],
                                     address.value().address[2], address.value().address[3]};
+        if (port && port < 1024 && !privileged) return -OK_EACCES;
         return error(kernel.native_udp().bind(handle.value(), local, port));
     }
     if (number == N::sendto)

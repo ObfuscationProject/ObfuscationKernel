@@ -1,7 +1,45 @@
 #include "ok/arch/code_publication.hpp"
 
+#if defined(OK_ARCH_TARGET_RV64)
+#include "ok/smp/bringup.hpp"
+
+#include <array>
+#include <atomic>
+#endif
+
 namespace ok::arch
 {
+#if defined(OK_ARCH_TARGET_RV64)
+namespace
+{
+// Published code generations: the global one, and the last each hart fenced.
+constinit std::atomic<u64> code_generation{0};
+constinit std::array<std::atomic<u64>, smp::max_cpus> synchronized_generation{};
+} // namespace
+
+void synchronize_published_code() noexcept
+{
+    const auto cpu = smp::current_cpu();
+    if (cpu >= smp::max_cpus)
+        return;
+    const auto published = code_generation.load(std::memory_order_acquire);
+    if (synchronized_generation[cpu].load(std::memory_order_relaxed) == published)
+        return;
+    asm volatile("fence rw, rw\n\tfence.i" ::: "memory");
+    synchronized_generation[cpu].store(published, std::memory_order_release);
+}
+
+u32 published_code_pending() noexcept
+{
+    const auto published = code_generation.load(std::memory_order_acquire);
+    const auto online = smp::online_mask();
+    u32 pending = 0;
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+        if ((online & (u32{1} << cpu)) != 0 && synchronized_generation[cpu].load(std::memory_order_acquire) != published)
+            pending |= u32{1} << cpu;
+    return pending;
+}
+#endif
 
 void publish_kernel_code([[maybe_unused]] uptr begin, [[maybe_unused]] usize size) noexcept
 {
@@ -32,6 +70,18 @@ void publish_kernel_code([[maybe_unused]] uptr begin, [[maybe_unused]] usize siz
                  : "memory");
 #elif defined(__riscv)
     asm volatile("fence rw, rw\n\tfence.i" ::: "memory");
+#if defined(OK_ARCH_TARGET_RV64)
+    // Other harts fence before they can next reach this code (kernel lock,
+    // return from user mode); the IPI makes idle harts do it promptly.
+    const auto generation = code_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const auto self = smp::current_cpu();
+    if (self < smp::max_cpus)
+        synchronized_generation[self].store(generation, std::memory_order_relaxed);
+    const auto online = smp::online_mask();
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+        if (cpu != self && (online & (u32{1} << cpu)) != 0)
+            smp::send_ipi(cpu, smp::ipi_kick);
+#endif
 #elif defined(__loongarch__)
     asm volatile("dbar 0\n\tibar 0" ::: "memory");
 #elif defined(__mips__)

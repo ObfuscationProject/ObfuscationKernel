@@ -232,7 +232,7 @@ class NativeSignalProfile(unittest.TestCase):
                     path.write_text(declaration if name == marker_name else name)
                 marker = headers / marker_name
                 validate(headers)
-                for version in (69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 86, 88):
+                for version in (69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
                     marker.write_text(declaration.replace("module_abi = 87;", f"module_abi = {version};"))
                     with self.subTest(marker=marker_name, version=version), self.assertRaises(ValueError):
                         validate(headers)
@@ -784,7 +784,7 @@ class NativeSignalProfile(unittest.TestCase):
             previous.write_text('{"existing":true}\n')
             args = argparse.Namespace(output=output, mode='release', define=[RUNTIME],
                                       asflag=[], cxxflag=[], arch='x86_64', headers=headers)
-            for version in (46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 86, 88):
+            for version in (46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
                 module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ABI87'):
                     export_sdk.export(args)

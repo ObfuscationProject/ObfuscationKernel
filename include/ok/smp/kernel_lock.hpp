@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ok/arch/code_publication.hpp"
+
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -53,6 +55,7 @@ inline void bkl_lock() noexcept
 {
     const bool waited = kernel_lock.lock();
     detail::bkl_acquired(current_cpu(), waited);
+    arch::synchronize_published_code();
 }
 
 // `waited`: earlier failed tries of this acquisition (a CPU that serves its
@@ -62,6 +65,7 @@ inline void bkl_lock() noexcept
     if (!kernel_lock.try_lock())
         return false;
     detail::bkl_acquired(current_cpu(), waited);
+    arch::synchronize_published_code();
     return true;
 }
 

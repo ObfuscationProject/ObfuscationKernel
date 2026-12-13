@@ -90,6 +90,9 @@ class FutexRequeueSdkContract(unittest.TestCase):
     def test_predecessor_future_and_broadened_contracts_are_refused(self):
         for before, after in (
                 ('module_abi = 87', 'module_abi = 66'),
+                ('module_abi = 87', 'module_abi = 84'),
+                ('module_abi = 87', 'module_abi = 85'),
+                ('module_abi = 87', 'module_abi = 86'),
                 ('module_abi = 87', 'module_abi = 88'),
                 ('native_futex_requeue_word_bits = 32', 'native_futex_requeue_word_bits = 33'),
                 ('native_futex_requeue_operation_count = 2', 'native_futex_requeue_operation_count = 3'),

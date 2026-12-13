@@ -146,10 +146,20 @@ exporter reads the table back from the shipped `kernel.elf` into
 image is written: AArch64 `dc cvau` per line, `ic ialluis`, barriers; Arm
 DCCMVAU, ICIALLUIS and BPIALLIS; RISC-V `fence.i`; LoongArch `ibar`; MIPS
 `synci` per SYNCI_Step and `jr.hb`; PowerPC `dcbst`/`icbi` per 32-byte line;
-nothing on x86. The Arm sequences reach other CPUs; on the rv64 SMP profile
-only the loading hart executes `fence.i`, so another hart that executed older
-code at the same addresses could still fetch it (QEMU keeps TCG coherent;
-real hardware needs a remote fence.i, listed below).
+nothing on x86. The Arm sequences reach the inner-shareable domain and x86 is
+coherent; LoongArch, MIPS, PowerPC and rv32 are uniprocessor profiles here.
+
+RISC-V `fence.i` is local to one hart, so on rv64 publication also advances a
+code generation and sends every other online hart an IPI (`ipi_kick`, no
+wait). Each hart runs `arch::synchronize_published_code()`, which executes
+`fence.i` when the generation moved, at every point where it could next reach
+module code: after taking the kernel lock (`bkl_lock`, `bkl_try_lock`), on
+return from user mode (syscalls and kernel sections start there) and on an
+IPI. The publisher holds the kernel lock while it loads, so a hart that takes
+the lock afterwards, or enters from user mode, has fenced first.
+`arch::published_code_pending()` reports harts that have not caught up yet;
+the guest check reports `code_sync` and `online_cpus`, and the OS boot glue,
+which loads modules after secondary harts are online, reports it as well.
 
 ## Evidence
 
@@ -174,9 +184,13 @@ real hardware needs a remote fence.i, listed below).
 
 ## Not yet
 
-- W^X: the classes are page-separated, but the kernel's identity map leaves
-  module data executable and text writable.
-- rv64 remote-hart instruction-fetch shootdown after a load.
+- W^X. The layout already puts text, rodata, data and bss on separate pages,
+  but no profile has a kernel page table the loader could change per page:
+  the Arm kernels run with the MMU off outside user entries, x86 maps kernel
+  RAM with 2 MiB identity blocks shared with the kernel image, MIPS runs in
+  unmapped KSEG0/CKSEG0, LoongArch through direct-map windows, RISC-V in
+  M-mode without translation and PowerPC through a few large TLB1 entries.
+  Protecting module pages needs a kernel mapping layer first.
 - Module signatures, module parameters and an unload request from user space
   (the `load_module` system call reaches `load_file`; there is no unload call).
 - Liveness checks for kernel registries other than interrupt lines (timers,

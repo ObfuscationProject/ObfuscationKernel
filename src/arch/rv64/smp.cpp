@@ -1,3 +1,4 @@
+#include "ok/arch/code_publication.hpp"
 #include "ok/arch/smp.hpp"
 
 #include "ok/boot/fdt.hpp"
@@ -138,6 +139,7 @@ void wait_local() noexcept
     {
         Clint::clear_software();
         static_cast<void>(ok::smp::receive_ipi());
+        ok::arch::synchronize_published_code();
     }
     if (devices && (pending & mie_meie))
         if (const u32 source = riscv::Plic::claim(); source != 0)
