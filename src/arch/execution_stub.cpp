@@ -6,6 +6,10 @@ bool supported() noexcept
 {
     return false;
 }
+Status release_idle_tables() noexcept
+{
+    return Status::success();
+}
 OwnershipReport ownership_report() noexcept
 {
     return {Status::unsupported("native execution ownership is not implemented for this architecture"), 0, false};

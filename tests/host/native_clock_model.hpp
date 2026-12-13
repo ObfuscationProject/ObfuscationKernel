@@ -111,6 +111,10 @@ u64 clock_resolution_ns()
 } // namespace ok::arch
 namespace ok::arch::execution
 {
+Status release_idle_tables() noexcept
+{
+    return {};
+}
 OwnershipReport ownership_report() noexcept
 {
 #ifdef OK_SHUTDOWN_RUNTIME_MODEL
