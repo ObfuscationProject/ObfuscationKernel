@@ -449,6 +449,15 @@ ABI 83) follows Linux `__inet_stream_connect`, so a failed
 connect can be retried, and adds the common `SOL_SOCKET` options,
 `TCP_NODELAY`, setsockopt and ENOPROTOOPT.
 
+Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling` also
+planned 84, so whichever merges second restacks) makes a DHCP-acquired
+address work: run-time IPv4 configuration of the interface with Linux's
+devinet/FIB semantics, the Linux interface and routing ioctls on sockets,
+UDP setsockopt with `SO_BROADCAST` and `SO_BINDTODEVICE`, broadcast egress,
+a 0.0.0.0 source, privileged ports for euid 0, blocking UDP sends and a link
+that may activate without IPv4. Its paired OS worktree `feat/net-config`
+applies leases with netd and gates DHCP on ten profiles.
+
 ### WT2.4 `feat/storage-durable` (XL)
 
 Default journalled writer (JBD2 ordered mode), write-back through the page
@@ -457,9 +466,9 @@ cache, extent tree growth, htree directories, ext4 symbolic links,
 power-cut replay matrix on ten profiles, Linux round trip with `e2fsck -fn`
 clean. Depends on WT1.1, WT1.3.
 
-Status on `feat/storage-durable` (module ABI 85; ABI 84 is claimed by
-`feat/net-config` and `feat/smp-scaling`, restack at merge; paired OS
-`fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
+Status on `feat/storage-durable` (module ABI 85 over net-config's 84;
+`feat/smp-scaling` also claims 85, so whichever merges second moves to 86;
+paired OS `fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
 [EXT4_DURABLE_WRITER](qualification/EXT4_DURABLE_WRITER.md).
 - Landed: a volume with an internal journal selects the durable profile of
   `Ext4FileSystem` (the legacy writer is unchanged for volumes without one):

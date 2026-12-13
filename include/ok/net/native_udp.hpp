@@ -60,6 +60,20 @@ struct NativeUdpPeerSnapshot
     [[nodiscard]] bool operator==(const NativeUdpPeerSnapshot &) const = default;
 };
 
+// Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
+// SO_BINDTODEVICE to the one interface). Only `broadcast` changes behaviour:
+// sending to (or connecting to) a broadcast address needs it. Ports are never
+// shared, so `reuse_address` is remembered and reported only.
+struct NativeUdpOptions
+{
+    bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
+    [[nodiscard]] bool operator==(const NativeUdpOptions &) const = default;
+};
+
+// How an IPv4 or IPv6 destination leaves: by a unicast route, as an IPv4
+// limited or directed broadcast, or not at all.
+enum class NativeUdpRoute : u8 { unreachable, unicast, broadcast };
+
 struct NativeUdpDatagram
 {
     IpAddress source{};
@@ -92,24 +106,34 @@ class NativeUdpService final
     [[nodiscard]] EthernetInterface *interface() const { return interface_; }
     Status configure(NativeUdpLink link);
     // Interface mode only: the attached interface takes `config`; the static
-    // peer fields stay unset and every route comes from the interface.
+    // peer fields stay unset and every route comes from the interface. The
+    // configuration may omit IPv4 (an address acquired later, by DHCP):
+    // datagrams then leave from 0.0.0.0 and only broadcasts reach sockets.
     Status configure(const InterfaceConfig &config);
+    // A unicast destination with a route.
     [[nodiscard]] bool reachable(const IpAddress &destination) const;
+    [[nodiscard]] NativeUdpRoute route(const IpAddress &destination) const;
     [[nodiscard]] bool local_address(const IpAddress &address) const;
     // A socket's family is fixed at open; addresses of the other family are
     // refused. IPv6 sockets need the attached interface.
     Result<u32> open(Family family = Family::ipv4);
     [[nodiscard]] Result<Family> family(u32 handle) const;
     Status close(u32 handle);
+    // Ports 1-1023 are the caller's policy (Linux CAP_NET_BIND_SERVICE: the
+    // system call layers admit them for euid 0 only).
     Status bind(u32 handle, IpAddress address, u16 port);
     // Explicit canonical reservation; existing bind/frame ordering is unchanged.
     Status bind_ephemeral(u32 handle, IpAddress address);
     // Implicit reservation preserves an explicit address retained by disconnect.
     Status autobind(u32 handle);
+    // A broadcast peer needs the broadcast option (denied otherwise).
     Status connect(u32 handle, IpAddress address, u16 port);
     Status disconnect(u32 handle);
     // Returns the frame length to transmit, or 0 when the attached interface
-    // holds the packet for neighbour resolution (it is sent from there).
+    // holds the packet for neighbour resolution (it is sent from there). An
+    // IPv4 source is the socket's address, else the interface's current one,
+    // else 0.0.0.0; a bound address the interface no longer holds is
+    // invalid_argument (Linux EINVAL). Broadcast needs the option (denied).
     Result<usize> build_datagram(u32 handle, IpAddress destination, u16 port,
                                  wire::Bytes payload, std::span<std::byte> frame);
     Result<NativeUdpFrame> ingest(wire::Bytes frame, std::span<std::byte> reply);
@@ -128,6 +152,8 @@ class NativeUdpService final
     // Pure generation-checked copied state; available during terminal drainage.
     Result<NativeUdpBindingSnapshot> binding(u32 handle) const;
     Result<NativeUdpPeerSnapshot> peer(u32 handle) const;
+    Result<NativeUdpOptions> options(u32 handle) const;
+    Status set_options(u32 handle, NativeUdpOptions options);
     Result<NativeUdpDatagram> peek(u32 handle) const;
     Status consume(u32 handle);
     [[nodiscard]] usize active_sockets() const;
@@ -173,6 +199,7 @@ class NativeUdpService final
         IpAddress address{};
         IpAddress peer_address{};
         u16 peer_port{};
+        NativeUdpOptions options{};
         usize head{}, count{};
         std::array<Datagram, queue_capacity> queue{};
     };
