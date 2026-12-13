@@ -1,0 +1,792 @@
+// Hosted tests for the durable (journalled) ext4 profile: Linux-made images,
+// the JBD2 ordered-mode writer, recovery, extent tree growth, htree
+// directories, symlinks and metadata_csum. scripts/test_ext4_durable.py runs
+// the modes below against mke2fs images and checks every result with e2fsck
+// and debugfs. These are model tests on the host: no guest, no hardware.
+//
+//   ext4-durable-test IMAGE write         mutate, sync, keep the image
+//   ext4-durable-test IMAGE verify        read back everything `write` made
+//   ext4-durable-test IMAGE profile       print the mount's durable report
+//   ext4-durable-test IMAGE replay        mount (replaying), sync, report
+//   ext4-durable-test IMAGE reject        mount must fail without writing
+//   ext4-durable-test IMAGE crash OUTDIR  power-cut matrix with e2fsck
+
+#include "ext4_realtime_model.hpp"
+#include "ok/fs/ext4/layout.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                                         \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (0)
+#define CHECK_OK(expr)                                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        auto status_ = (expr);                                                                                         \
+        if (!status_)                                                                                                  \
+        {                                                                                                              \
+            auto message_ = status_.message();                                                                         \
+            std::fprintf(stderr, "FAIL %s:%d: %s: %.*s\n", __FILE__, __LINE__, #expr, int(message_.size()),          \
+                         message_.data());                                                                             \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+using namespace ok;
+
+namespace
+{
+
+std::vector<std::byte> load(const char *path)
+{
+    std::FILE *file = std::fopen(path, "rb");
+    CHECK(file);
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    std::fseek(file, 0, SEEK_SET);
+    std::vector<std::byte> bytes(static_cast<usize>(size));
+    CHECK(std::fread(bytes.data(), 1, bytes.size(), file) == bytes.size());
+    std::fclose(file);
+    return bytes;
+}
+
+void save(const char *path, const std::vector<std::byte> &bytes)
+{
+    std::FILE *file = std::fopen(path, "wb");
+    CHECK(file);
+    CHECK(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size());
+    std::fclose(file);
+}
+
+// A memory disk that records every write and flush, so a run can be cut at
+// any device operation and the surviving image reconstructed.
+class RecordingDevice final : public driver::BlockDevice
+{
+  public:
+    struct Operation
+    {
+        bool flush{};
+        u64 sector{};
+        std::vector<std::byte> data{};
+    };
+
+    explicit RecordingDevice(std::vector<std::byte> image, bool record = false)
+        : image_(std::move(image)), record_(record)
+    {
+    }
+    driver::BlockGeometry geometry() const override
+    {
+        return {image_.size() / 512, 512, writable_};
+    }
+    Status read_blocks(u64 first, std::span<std::byte> out) override
+    {
+        if (fail_reads_ || out.size() % 512 || first * 512 + out.size() > image_.size())
+            return Status::fault("read");
+        std::memcpy(out.data(), image_.data() + first * 512, out.size());
+        return Status::success();
+    }
+    Status write_blocks(u64 first, std::span<const std::byte> in) override
+    {
+        if (!writable_ || in.size() % 512 || first * 512 + in.size() > image_.size())
+            return Status::fault("write");
+        std::memcpy(image_.data() + first * 512, in.data(), in.size());
+        ++writes_;
+        if (record_)
+            log_.push_back({false, first, std::vector<std::byte>(in.begin(), in.end())});
+        return Status::success();
+    }
+    Status flush() override
+    {
+        ++flushes_;
+        if (record_)
+            log_.push_back({true, 0, {}});
+        return Status::success();
+    }
+    std::vector<std::byte> &image() { return image_; }
+    const std::vector<Operation> &log() const { return log_; }
+    usize writes() const { return writes_; }
+    usize flushes() const { return flushes_; }
+    void set_writable(bool value) { writable_ = value; }
+
+  private:
+    std::vector<std::byte> image_;
+    std::vector<Operation> log_;
+    bool record_{};
+    bool writable_{true};
+    bool fail_reads_{};
+    usize writes_{}, flushes_{};
+};
+
+std::span<const std::byte> bytes(std::string_view text)
+{
+    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+}
+
+std::string pattern(usize size, u32 seed)
+{
+    std::string out(size, '\0');
+    u32 x = seed * 2654435761u + 1;
+    for (auto &c : out)
+    {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        c = static_cast<char>('a' + x % 26);
+    }
+    return out;
+}
+
+// Node lookups are retained and released so the bounded node cache never
+// pins thousands of names.
+struct Held
+{
+    fs::Node *node{};
+    Held() = default;
+    explicit Held(fs::Node *value) : node(value) {}
+    Held(const Held &) = delete;
+    Held &operator=(const Held &) = delete;
+    Held(Held &&other) noexcept : node(other.node) { other.node = nullptr; }
+    Held &operator=(Held &&other) noexcept
+    {
+        std::swap(node, other.node);
+        return *this;
+    }
+    ~Held()
+    {
+        if (node)
+            static_cast<void>(node->release());
+    }
+    fs::Node *operator->() const { return node; }
+    explicit operator bool() const { return node != nullptr; }
+};
+
+Held find(fs::Node &parent, std::string_view name)
+{
+    auto result = parent.lookup_child_retained(name);
+    return Held(result ? result.value() : nullptr);
+}
+
+Held make(fs::Node &parent, std::string_view name, fs::NodeType type = fs::NodeType::regular)
+{
+    auto result = parent.create_child_retained(
+        name, {type, type == fs::NodeType::directory ? 0755u : 0644u, 1000, 1000});
+    if (!result)
+    {
+        auto message = result.status().message();
+        std::fprintf(stderr, "create %.*s: %.*s\n", int(name.size()), name.data(), int(message.size()),
+                     message.data());
+    }
+    CHECK(result);
+    return Held(result.value());
+}
+
+void write_all(fs::Node &node, usize offset, std::string_view text)
+{
+    for (usize done = 0; done < text.size();)
+    {
+        const usize chunk = std::min<usize>(text.size() - done, 4096);
+        CHECK_OK(node.write(offset + done, bytes(text.substr(done, chunk))));
+        done += chunk;
+    }
+}
+
+std::string read_all(fs::Node &node)
+{
+    std::string out;
+    const auto size = node.metadata().size;
+    while (out.size() < size)
+    {
+        auto chunk = node.read(out.size(), fs::max_file_data);
+        CHECK(chunk && chunk.value().size);
+        out.append(reinterpret_cast<const char *>(chunk.value().data.data()), chunk.value().size);
+    }
+    return out;
+}
+
+std::vector<std::string> names(fs::Node &directory)
+{
+    std::vector<std::string> out;
+    for (usize start = 0;;)
+    {
+        auto page = directory.list_from(start, fs::DirectoryReadIntent::inspection);
+        CHECK(page);
+        for (usize i = 0; i < page.value().count; ++i)
+            out.emplace_back(page.value().entries[i].name.view());
+        if (page.value().count < page.value().entries.size())
+            break;
+        start += page.value().count;
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+u64 fnv(std::string_view text)
+{
+    u64 hash = 1469598103934665603ull;
+    for (const char c : text)
+        hash = (hash ^ static_cast<u8>(c)) * 1099511628211ull;
+    return hash;
+}
+
+// The logical tree: one line per node with type, size, links and contents.
+void snapshot(fs::Node &directory, const std::string &path, std::vector<std::string> &out)
+{
+    for (const auto &name : names(directory))
+    {
+        auto child = find(directory, name);
+        CHECK(child);
+        const auto metadata = child->metadata();
+        char line[512];
+        if (metadata.type == fs::NodeType::directory)
+        {
+            std::snprintf(line, sizeof(line), "d %s/%s links=%u", path.c_str(), name.c_str(), metadata.link_count);
+            out.emplace_back(line);
+            snapshot(*child.node, path + "/" + name, out);
+            continue;
+        }
+        const auto contents = read_all(*child.node);
+        std::snprintf(line, sizeof(line), "%c %s/%s size=%llu links=%u hash=%016llx",
+                      metadata.type == fs::NodeType::symlink ? 'l' : 'f', path.c_str(), name.c_str(),
+                      static_cast<unsigned long long>(metadata.size), metadata.link_count,
+                      static_cast<unsigned long long>(fnv(contents)));
+        out.emplace_back(line);
+    }
+}
+
+std::vector<std::string> tree(fs::Ext4FileSystem &filesystem)
+{
+    std::vector<std::string> out;
+    snapshot(*filesystem.root(), "", out);
+    return out;
+}
+
+// 1 KiB blocks: enough names for an htree index-node level and for inode
+// allocation to spill into uninitialised groups.
+usize directory_names = 700;
+std::string entry_name(usize index)
+{
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "entry-%04zu-%s", index, pattern(index % 17 + 1, u32(index)).c_str());
+    return buffer;
+}
+
+// ---- write / verify ------------------------------------------------------
+
+void workload(fs::Ext4FileSystem &filesystem, u32 block_size)
+{
+    auto *root = filesystem.root();
+    CHECK(root);
+    // Plain files: small, multi-block and appended.
+    {
+        auto small = make(*root, "small.txt");
+        write_all(*small.node, 0, "durable ext4 writer\n");
+        auto big = make(*root, "big.bin");
+        write_all(*big.node, 0, pattern(block_size * 37 + 123, 7));
+        write_all(*big.node, block_size * 37 + 123, "tail");
+    }
+    // Extent tree growth: every other block makes its own extent, beyond the
+    // four inline entries and beyond one leaf block.
+    {
+        auto sparse = make(*root, "sparse.bin");
+        const usize extents = (block_size - 12) / 12 * 4 + 40;
+        for (usize i = 0; i < extents; ++i)
+            write_all(*sparse.node, i * 2 * block_size, pattern(17, u32(i)));
+        CHECK(sparse->metadata().size == (extents - 1) * 2 * block_size + 17);
+        // A second file shrunk across leaf boundaries afterwards.
+        auto shrink = make(*root, "shrink.bin");
+        for (usize i = 0; i < extents; ++i)
+            write_all(*shrink.node, i * 2 * block_size, pattern(9, u32(i + 1000)));
+        CHECK_OK(shrink->truncate((extents / 3) * 2 * block_size + 5));
+    }
+    // Spill block allocation past the first groups (uninitialised bitmaps).
+    {
+        auto fill = make(*root, "fill.bin");
+        const usize blocks = (block_size == 1024 ? 20u : 6u) * 1024 * 1024 / block_size;
+        for (usize i = 0; i < blocks; i += 4)
+            write_all(*fill.node, i * block_size, pattern(block_size * 4, u32(i)));
+    }
+    // htree: enough names for several leaf splits.
+    {
+        auto many = make(*root, "many", fs::NodeType::directory);
+        for (usize i = 0; i < directory_names; ++i)
+        {
+            auto file = make(*many.node, entry_name(i));
+            if (i % 50 == 0)
+                write_all(*file.node, 0, entry_name(i));
+        }
+        // Removals and a rename inside the indexed directory.
+        for (usize i = 0; i < directory_names; i += 7)
+            CHECK_OK(many->remove(entry_name(i), false));
+        CHECK_OK(many->rename(entry_name(1), *many.node, "renamed-inside-htree"));
+        auto nested = make(*many.node, "nested", fs::NodeType::directory);
+        CHECK_OK(nested->create_symlink("up", "../entry-0002", 0, 0));
+        CHECK_OK(many->create_symlink("fast-link", "small.txt", 0, 0));
+        CHECK_OK(many->create_symlink("block-link", std::string(block_size - 1, 'L'), 0, 0));
+    }
+    // Symlinks, hard links, rename with replacement, unlink, rmdir.
+    {
+        CHECK_OK(root->create_symlink("fast", "small.txt", 0, 0));
+        CHECK_OK(root->create_symlink("slow", std::string(300, 's'), 0, 0));
+        auto small = find(*root, "small.txt");
+        CHECK(small);
+        CHECK_OK(root->link("small-alias", *small.node));
+        auto victim = make(*root, "victim.txt");
+        write_all(*victim.node, 0, "replaced");
+        auto source = make(*root, "source.txt");
+        write_all(*source.node, 0, "replacement");
+        CHECK_OK(root->rename("source.txt", *root, "victim.txt"));
+        auto dir = make(*root, "gone", fs::NodeType::directory);
+        CHECK_OK(root->remove("gone", true));
+        auto moved = make(*root, "moved", fs::NodeType::directory);
+        auto many = find(*root, "many");
+        CHECK_OK(root->rename("moved", *many.node, "moved-here"));
+    }
+    // An unlinked file that stays open is reclaimed through the orphan list.
+    {
+        auto open = make(*root, "open-unlinked");
+        write_all(*open.node, 0, pattern(block_size * 3, 99));
+        CHECK_OK(root->remove("open-unlinked", false));
+        CHECK(read_all(*open.node).size() == block_size * 3);
+    }
+    CHECK_OK(filesystem.sync());
+}
+
+void verify(fs::Ext4FileSystem &filesystem, u32 block_size)
+{
+    auto *root = filesystem.root();
+    CHECK(root);
+    auto small = find(*root, "small.txt");
+    CHECK(small && read_all(*small.node) == "durable ext4 writer\n" && small->metadata().link_count == 2);
+    auto big = find(*root, "big.bin");
+    CHECK(big && read_all(*big.node) == pattern(block_size * 37 + 123, 7) + "tail");
+    const usize extents = (block_size - 12) / 12 * 4 + 40;
+    auto sparse = find(*root, "sparse.bin");
+    CHECK(sparse);
+    const auto contents = read_all(*sparse.node);
+    for (usize i = 0; i < extents; ++i)
+    {
+        CHECK(contents.substr(i * 2 * block_size, 17) == pattern(17, u32(i)));
+        if (i + 1 < extents)
+            CHECK(contents.substr(i * 2 * block_size + 17, 2 * block_size - 17) ==
+                  std::string(2 * block_size - 17, '\0'));
+    }
+    auto fill = find(*root, "fill.bin");
+    CHECK(fill);
+    {
+        const usize blocks = (block_size == 1024 ? 20u : 6u) * 1024 * 1024 / block_size;
+        CHECK(fill->metadata().size == blocks * block_size);
+        for (usize i = 0; i < blocks; i += 4 * 97)
+        {
+            auto chunk = fill->read(i * block_size, block_size);
+            CHECK(chunk && std::string_view(reinterpret_cast<const char *>(chunk.value().data.data()), block_size) ==
+                               pattern(block_size * 4, u32(i)).substr(0, block_size));
+        }
+    }
+    auto shrink = find(*root, "shrink.bin");
+    CHECK(shrink && shrink->metadata().size == (extents / 3) * 2 * block_size + 5);
+    const auto shrunk = read_all(*shrink.node);
+    CHECK(shrunk.substr((extents / 3) * 2 * block_size, 5) == pattern(9, u32(extents / 3 + 1000)).substr(0, 5));
+    CHECK(shrunk.substr(((extents / 3) - 1) * 2 * block_size, 9) == pattern(9, u32(extents / 3 - 1 + 1000)));
+    auto many = find(*root, "many");
+    CHECK(many);
+    const auto listed = names(*many.node);
+    usize expected = 0;
+    for (usize i = 0; i < directory_names; ++i)
+    {
+        const auto name = entry_name(i);
+        const bool present = i % 7 != 0 && i != 1;
+        CHECK(std::binary_search(listed.begin(), listed.end(), name) == present);
+        expected += present;
+        if (present && i % 50 == 0)
+        {
+            auto file = find(*many.node, name);
+            CHECK(file && read_all(*file.node) == name);
+        }
+        else if (present && i % 97 == 3)
+            CHECK(find(*many.node, name));
+    }
+    CHECK(listed.size() == expected + 5);
+    CHECK(find(*many.node, "renamed-inside-htree") && find(*many.node, "moved-here"));
+    auto nested = find(*many.node, "nested");
+    CHECK(nested);
+    auto up = find(*nested.node, "up");
+    CHECK(up && read_all(*up.node) == "../entry-0002");
+    auto fast_link = find(*many.node, "fast-link");
+    CHECK(fast_link && read_all(*fast_link.node) == "small.txt");
+    auto block_link = find(*many.node, "block-link");
+    CHECK(block_link && read_all(*block_link.node) == std::string(block_size - 1, 'L'));
+    auto fast = find(*root, "fast");
+    CHECK(fast && fast->metadata().type == fs::NodeType::symlink && read_all(*fast.node) == "small.txt");
+    auto slow = find(*root, "slow");
+    CHECK(slow && read_all(*slow.node) == std::string(300, 's'));
+    auto victim = find(*root, "victim.txt");
+    CHECK(victim && read_all(*victim.node) == "replacement");
+    CHECK(!find(*root, "source.txt") && !find(*root, "gone") && !find(*root, "moved") &&
+          !find(*root, "open-unlinked"));
+}
+
+// ---- power-cut matrix ----------------------------------------------------
+
+// Every step is one VFS operation, hence one transaction: a cut inside a
+// step leaves either the state before it or the state after it.
+Held crash_keep;
+
+std::vector<std::function<void(fs::Ext4FileSystem &)>> crash_steps(u32 b)
+{
+    std::vector<std::function<void(fs::Ext4FileSystem &)>> steps;
+    const usize count = b == 1024 ? 40 : 140;
+    steps.push_back([](fs::Ext4FileSystem &f) { auto a = make(*f.root(), "a"); });
+    steps.push_back([b](fs::Ext4FileSystem &f) {
+        auto a = find(*f.root(), "a");
+        CHECK_OK(a->write(0, bytes(pattern(b - 9, 1))));
+    });
+    steps.push_back([](fs::Ext4FileSystem &f) { auto d = make(*f.root(), "d", fs::NodeType::directory); });
+    for (usize i = 0; i < count; ++i)
+        steps.push_back([i](fs::Ext4FileSystem &f) {
+            auto d = find(*f.root(), "d");
+            auto x = make(*d.node, entry_name(i));
+        });
+    steps.push_back([](fs::Ext4FileSystem &f) {
+        auto a = find(*f.root(), "a");
+        auto d = find(*f.root(), "d");
+        CHECK_OK(d->link("a-link", *a.node));
+    });
+    steps.push_back([b](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        CHECK_OK(d->create_symlink("s", std::string(b / 2, 'q'), 0, 0));
+    });
+    steps.push_back([](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        CHECK_OK(f.root()->rename("a", *d.node, "a-moved"));
+    });
+    for (usize i = 0; i < 6; ++i)
+        steps.push_back([b, i](fs::Ext4FileSystem &f) {
+            auto d = find(*f.root(), "d");
+            auto a = find(*d.node, "a-moved");
+            CHECK_OK(a->write((2 + i * 2) * b, bytes(pattern(11, u32(i)))));
+        });
+    steps.push_back([](fs::Ext4FileSystem &f) { crash_keep = make(*f.root(), "o"); });
+    steps.push_back([b](fs::Ext4FileSystem &) { CHECK_OK(crash_keep->write(0, bytes(pattern(b, 5)))); });
+    steps.push_back([](fs::Ext4FileSystem &f) { CHECK_OK(f.root()->remove("o", false)); });
+    steps.push_back([b](fs::Ext4FileSystem &f) {
+        auto d = find(*f.root(), "d");
+        auto a = find(*d.node, "a-moved");
+        CHECK_OK(a->truncate(b * 5 + 3));
+    });
+    for (usize i = 0; i < count; i += 3)
+        steps.push_back([i](fs::Ext4FileSystem &f) {
+            auto d = find(*f.root(), "d");
+            CHECK_OK(d->remove(entry_name(i), false));
+        });
+    steps.push_back([](fs::Ext4FileSystem &f) { auto e = make(*f.root(), "e", fs::NodeType::directory); });
+    steps.push_back([](fs::Ext4FileSystem &f) { CHECK_OK(f.root()->remove("e", true)); });
+    // Closing the unlinked file reclaims it: one more transaction.
+    steps.push_back([](fs::Ext4FileSystem &) { crash_keep = Held{}; });
+    return steps;
+}
+
+int crash_matrix(const char *image_path, const char *outdir)
+{
+    const auto base = load(image_path);
+    u32 block_size = 0;
+    std::vector<std::vector<std::string>> states;
+    std::vector<usize> completed; // Device-log length when step i returned.
+    RecordingDevice recorder(base, true);
+    {
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(recorder, true));
+        CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
+        block_size = filesystem.root()->metadata().block_size;
+        states.push_back(tree(filesystem));
+        completed.push_back(recorder.log().size());
+        for (const auto &step : crash_steps(block_size))
+        {
+            step(filesystem);
+            states.push_back(tree(filesystem));
+            completed.push_back(recorder.log().size());
+        }
+    }
+    const auto &log = recorder.log();
+    std::printf("crash matrix: %zu device operations, %zu steps\n", log.size(), completed.size() - 1);
+    const std::string scratch = std::string(outdir) + "/cut.img";
+    usize checked = 0, fsck_runs = 0;
+    enum Policy { flushed, issued, subset, torn, policies };
+    const char *policy_names[] = {"flushed", "issued", "subset", "torn"};
+    for (usize cut = 0; cut <= log.size(); ++cut)
+    {
+        usize last_flush = 0;
+        for (usize i = 0; i < cut; ++i)
+            if (log[i].flush)
+                last_flush = i + 1;
+        for (int policy = 0; policy < policies; ++policy)
+        {
+            if (policy != flushed && last_flush == cut)
+                continue; // Nothing volatile: identical to `flushed`.
+            auto image = base;
+            usize last_write = cut;
+            for (usize i = cut; i-- > last_flush;)
+                if (!log[i].flush)
+                {
+                    last_write = i;
+                    break;
+                }
+            for (usize i = 0; i < cut; ++i)
+            {
+                const auto &op = log[i];
+                if (op.flush)
+                    continue;
+                usize length = op.data.size();
+                if (i >= last_flush)
+                {
+                    if (policy == flushed)
+                        continue;
+                    if (policy == subset && ((i * 2654435761u + cut) >> 7) % 2)
+                        continue;
+                    // Sector-granular tearing of the newest write. The 1 KiB
+                    // primary superblock is the one in-place update that the
+                    // model (like Linux ext4) treats as atomic: its feature
+                    // word and its checksum sit in different sectors.
+                    if (policy == torn && i == last_write && op.sector != 2)
+                        length = std::max<usize>(512, length / 2);
+                }
+                std::memcpy(image.data() + op.sector * 512, op.data.data(), length);
+            }
+            // Steps that returned before the last surviving flush are durable;
+            // the step in flight at the cut may or may not have committed.
+            usize lo = 0, hi = 0;
+            for (usize s = 0; s < completed.size(); ++s)
+            {
+                if (completed[s] <= last_flush)
+                    lo = s;
+                if (s == 0 || completed[s - 1] < cut)
+                    hi = s;
+            }
+            RecordingDevice disk(std::move(image));
+            std::vector<std::string> recovered;
+            {
+                fs::Ext4FileSystem filesystem;
+                auto mounted = filesystem.mount(disk, true);
+                if (!mounted)
+                {
+                    auto message = mounted.message();
+                    std::fprintf(stderr, "cut %zu %s: mount failed: %.*s\n", cut, policy_names[policy],
+                                 int(message.size()), message.data());
+                    return 1;
+                }
+                recovered = tree(filesystem);
+                CHECK_OK(filesystem.sync());
+            }
+            bool matched = false;
+            for (usize s = lo; s <= hi && !matched; ++s)
+                matched = recovered == states[s];
+            if (!matched)
+            {
+                std::fprintf(stderr, "cut %zu %s: recovered tree matches no state in [%zu, %zu]\n", cut,
+                             policy_names[policy], lo, hi);
+                for (const auto &line : recovered)
+                    std::fprintf(stderr, "  %s\n", line.c_str());
+                save(scratch.c_str(), disk.image());
+                return 1;
+            }
+            ++checked;
+            // Offline consistency after recovery: e2fsck on every flushed and
+            // torn cut, and on every eighth of the others.
+            if (policy == flushed || policy == torn || cut % 8 == 0)
+            {
+                save(scratch.c_str(), disk.image());
+                const std::string command = "e2fsck -fn " + scratch + " >" + scratch + ".log 2>&1";
+                if (std::system(command.c_str()) != 0)
+                {
+                    std::fprintf(stderr, "cut %zu %s: e2fsck -fn failed after recovery (see %s.log)\n", cut,
+                                 policy_names[policy], scratch.c_str());
+                    return 1;
+                }
+                ++fsck_runs;
+            }
+        }
+    }
+    std::printf("PASS power-cut matrix: %zu cuts x policies, %zu recoveries matched a step boundary, %zu e2fsck -fn clean\n",
+                log.size() + 1, checked, fsck_runs);
+    return 0;
+}
+
+// Saves the image as it stands right after the commit FLUSH of every
+// `stride`-th transaction, before its checkpoint: an independent recovery
+// (e2fsck replaying the journal) must reach the same tree as this writer.
+int commit_cuts(const char *image_path, const char *outdir, usize stride)
+{
+    const auto base = load(image_path);
+    RecordingDevice recorder(base, true);
+    {
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(recorder, true));
+        const u32 block_size = filesystem.root()->metadata().block_size;
+        for (const auto &step : crash_steps(block_size))
+            step(filesystem);
+    }
+    const auto &log = recorder.log();
+    usize commits = 0, saved = 0;
+    bool commit_pending = false;
+    for (usize i = 0; i < log.size(); ++i)
+    {
+        const auto &op = log[i];
+        if (!op.flush)
+        {
+            const auto *d = op.data.data();
+            const auto be = [&](usize at) {
+                return (std::to_integer<u32>(d[at]) << 24) | (std::to_integer<u32>(d[at + 1]) << 16) |
+                       (std::to_integer<u32>(d[at + 2]) << 8) | std::to_integer<u32>(d[at + 3]);
+            };
+            commit_pending = be(0) == 0xc03b3998u && be(4) == 2;
+            continue;
+        }
+        if (!commit_pending)
+            continue;
+        commit_pending = false;
+        if (commits++ % stride)
+            continue;
+        auto image = base;
+        for (usize j = 0; j <= i; ++j)
+            if (!log[j].flush)
+                std::memcpy(image.data() + log[j].sector * 512, log[j].data.data(), log[j].data.size());
+        char name[64];
+        std::snprintf(name, sizeof(name), "/commit-%04zu.img", commits - 1);
+        save((std::string(outdir) + name).c_str(), image);
+        ++saved;
+    }
+    std::printf("saved %zu committed-not-checkpointed images out of %zu commits\n", saved, commits);
+    return saved ? 0 : 1;
+}
+
+// Inserts into and removes from the indexed directory again, e.g. after
+// e2fsck -D rebuilt every index with its own packing.
+void extend(fs::Ext4FileSystem &filesystem)
+{
+    auto many = find(*filesystem.root(), "many");
+    CHECK(many);
+    for (usize i = 0; i < 400; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "again-%04zu-%s", i, pattern(i % 11 + 1, u32(i + 77)).c_str());
+        auto file = make(*many.node, name);
+        if (i % 3 == 0)
+            CHECK_OK(many->remove(name, false));
+    }
+    CHECK_OK(filesystem.sync());
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    testing::ext4_clock::reset();
+    CHECK(argc >= 3);
+    const std::string mode = argv[2];
+    if (mode == "crash")
+    {
+        CHECK(argc == 4);
+        return crash_matrix(argv[1], argv[3]);
+    }
+    if (mode == "commit-cuts")
+    {
+        CHECK(argc == 5);
+        return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
+    }
+    RecordingDevice disk(load(argv[1]));
+    if (mode == "reject-ro")
+    {
+        const auto before = disk.image();
+        fs::Ext4FileSystem filesystem;
+        auto mounted = filesystem.mount(disk, false);
+        CHECK(!mounted && disk.image() == before && !disk.writes());
+        auto message = mounted.message();
+        std::printf("PASS read-only mount refused without writes: %.*s\n", int(message.size()), message.data());
+        return 0;
+    }
+    if (mode == "reject")
+    {
+        const auto before = disk.image();
+        fs::Ext4FileSystem filesystem;
+        auto mounted = filesystem.mount(disk, true);
+        CHECK(!mounted && disk.image() == before && !disk.writes());
+        auto message = mounted.message();
+        std::printf("PASS rejected without writes: %.*s\n", int(message.size()), message.data());
+        return 0;
+    }
+    fs::Ext4FileSystem filesystem;
+    auto mounted = filesystem.mount(disk, mode != "readonly");
+    if (!mounted)
+    {
+        auto message = mounted.message();
+        std::fprintf(stderr, "mount: %.*s\n", int(message.size()), message.data());
+        return 1;
+    }
+    const auto report = filesystem.durable_report();
+    CHECK(report.profile == fs::Ext4WriterProfile::durable);
+    const u32 block_size = filesystem.root()->metadata().block_size;
+    if (block_size == 1024)
+        directory_names = 3200;
+    if (mode == "profile" || mode == "replay")
+    {
+        if (mode == "replay")
+            CHECK_OK(filesystem.sync());
+        std::printf("profile=durable csum=%d dir_index=%d jcsum_v3=%d journal_blocks=%u replayed=%u blocks=%u revoked=%u "
+                    "orphans=%u\n",
+                    report.metadata_csum, report.dir_index, report.journal_checksum_v3, report.journal_blocks,
+                    report.replayed_transactions, report.replayed_blocks, report.revoked_blocks,
+                    report.reclaimed_orphans);
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "tree")
+    {
+        for (const auto &line : tree(filesystem))
+            std::printf("%s\n", line.c_str());
+        CHECK_OK(filesystem.sync());
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "extend")
+    {
+        extend(filesystem);
+        std::printf("PASS durable extend: 400 inserts and 134 removals in the indexed directory\n");
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "write")
+    {
+        workload(filesystem, block_size);
+        verify(filesystem, block_size);
+        const auto after = filesystem.durable_report();
+        std::printf("PASS durable write: %llu transactions, %zu device writes, %zu flushes\n",
+                    static_cast<unsigned long long>(after.commits), disk.writes(), disk.flushes());
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "verify" || mode == "readonly")
+    {
+        verify(filesystem, block_size);
+        if (mode == "readonly")
+        {
+            CHECK(!filesystem.root()->create("forbidden", fs::NodeType::regular));
+            CHECK(!disk.writes());
+        }
+        std::printf("PASS durable %s: contents, htree names, extent trees and symlinks read back\n", mode.c_str());
+        if (mode == "verify")
+            save(argv[1], disk.image());
+        return 0;
+    }
+    std::fprintf(stderr, "unknown mode\n");
+    return 2;
+}
