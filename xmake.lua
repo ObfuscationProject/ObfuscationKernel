@@ -40,7 +40,7 @@ option("kernel_gui")
     set_description("Enable the normal-mode kernel GUI desktop")
 option_end()
 
-option("smp_sections")
+option("smp_unlocked")
     set_default(true)
     set_showmenu(true)
     set_description("Run the native step and the unlocked syscall rows without the big kernel lock; n forces every row under it")
@@ -324,7 +324,7 @@ target("okernel")
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
-    add_ok_smp_sections()
+    add_ok_smp_unlocked()
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end
@@ -403,7 +403,7 @@ target("okernel_image")
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
-    add_ok_smp_sections()
+    add_ok_smp_unlocked()
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end

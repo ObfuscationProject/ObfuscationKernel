@@ -296,20 +296,14 @@ end
 
 -- The native step and the unlocked syscall rows run without the big kernel
 -- lock on every profile (src/user/runtime/dispatch_policy.hpp); option
--- smp_sections=n (smp_unlocked=n from WP7c) is the A/B arm. Kernel sections
--- (ok/smp/kernel_section.hpp, admission closed since WP6) stay compiled on
--- x86_64, aarch64 and rv64 until WP7c deletes them. The private futex peer
--- fixture keeps every syscall under the kernel lock. OK_BKL_DISPATCH_FORCED
--- marks those two builds on every profile: they run the step and dispatch
--- every syscall under the kernel lock whatever the tables say.
-function add_ok_smp_sections()
-    local arch = ok_current_arch()
-    local forced = not has_config("smp_sections") or
-            (get_config("private_futex_peer_fixture") and is_mode("debug"))
-    if forced then
+-- smp_unlocked=n is the A/B arm. The private futex peer fixture keeps every
+-- syscall under the kernel lock. OK_BKL_DISPATCH_FORCED marks those two
+-- builds on every profile: they run the step and dispatch every syscall
+-- under the kernel lock whatever the tables say.
+function add_ok_smp_unlocked()
+    if not has_config("smp_unlocked") or
+            (get_config("private_futex_peer_fixture") and is_mode("debug")) then
         add_defines("OK_BKL_DISPATCH_FORCED")
-    elseif arch == "x86_64" or arch == "aarch64" or arch == "rv64" then
-        add_defines("OK_SMP_SECTIONS")
     end
 end
 
