@@ -31,7 +31,14 @@ void publish_code([[maybe_unused]] uptr begin, [[maybe_unused]] usize size)
 #endif
 }
 
+// The kernel loads modules of its own profile. Hosted model builds compile
+// every profile's kernel sources for a 64-bit host and never load a module;
+// they instantiate the host's profile instead.
+#if defined(OK_KERNEL_FREESTANDING)
 constexpr auto profile = arch::configured_architecture();
+#else
+constexpr auto profile = sizeof(uptr) == 8 ? arch::Architecture::x86_64 : arch::Architecture::i386;
+#endif
 using Object = module_elf::Object<profile>;
 using Relocator = module_elf::Relocator<profile>;
 static_assert(module_elf::Profile<profile>::elf64 == (sizeof(uptr) == 8),
