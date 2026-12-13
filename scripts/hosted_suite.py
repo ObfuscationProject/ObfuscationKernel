@@ -56,6 +56,7 @@ TOOLCHAIN = {
     'shutdown_cross': ['--toolchain-root', '{tc}'],
     'linux_bootstrap': ['--toolchain-root', '{tc}'],
     'service_stack': ['--toolchains', '{tc}'],
+    'module_loader': ['--toolchain-root', '{tc}'],
 }
 
 # Runners whose inputs the suite generates itself with --ext4-fixture (e2fsprogs):
