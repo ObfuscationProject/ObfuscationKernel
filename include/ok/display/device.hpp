@@ -1,0 +1,75 @@
+#pragma once
+
+// Native driver interfaces of the display and input mechanism
+// (docs/modules/display-input.md). Display and input drivers are
+// distribution driver modules (ObfuscationOS drivers/display, drivers/input):
+// they implement these interfaces and publish the object through
+// native_module_publish_device with ModuleDeviceClass::display or ::input and
+// the interface name below. The kernel acquires the device, keeps the counted
+// reference for as long as it is attached, and calls it only under the kernel
+// lock. A device is chosen at run time from whatever modules loaded, so these
+// are virtual: a runtime device boundary.
+
+#include "ok/core/types.hpp"
+
+#include <span>
+#include <string_view>
+
+namespace ok::display
+{
+
+inline constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
+inline constexpr std::string_view input_interface{"ok.input.device.v1"};
+
+struct ScanoutMode
+{
+    u32 width{0};
+    u32 height{0};
+    u32 pitch{0};       // bytes between rows of framebuffer()
+    u32 refresh_mhz{0}; // 60000 = 60 Hz
+    bool hardware_vblank{false};
+};
+
+class ScanoutDevice
+{
+  public:
+    [[nodiscard]] virtual ScanoutMode mode() const = 0;
+    // The device's own scanout memory: mode().pitch * mode().height bytes of
+    // native-endian 0x00RRGGBB words, valid while the device is published.
+    [[nodiscard]] virtual u32 *framebuffer() = 0;
+    // The seat lease holder starts presenting: make framebuffer() the visible
+    // image (ramfb points the firmware at it; virtio-gpu sets the scanout).
+    virtual Status activate() = 0;
+    // The rectangle of framebuffer() changed; push it to the display.
+    virtual Status flush(u32 x, u32 y, u32 width, u32 height) = 0;
+    // The lease ended. The kernel then lets its rescue console take the
+    // display back (ok_platform_display_reclaim).
+    virtual Status deactivate() = 0;
+
+  protected:
+    ~ScanoutDevice() = default;
+};
+
+// One event as a driver reports it; the kernel adds the timestamp. Types and
+// codes are the ok/uapi/input.h numbering (Linux evdev values).
+struct InputRecord
+{
+    u16 type{0};
+    u16 code{0};
+    i32 value{0};
+};
+
+class InputDevice
+{
+  public:
+    // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
+    [[nodiscard]] virtual u32 capabilities() const = 0;
+    // Moves the events the hardware has delivered since the last call into
+    // `events` (never more than its size) and returns how many it wrote.
+    virtual usize poll(std::span<InputRecord> events) = 0;
+
+  protected:
+    ~InputDevice() = default;
+};
+
+} // namespace ok::display

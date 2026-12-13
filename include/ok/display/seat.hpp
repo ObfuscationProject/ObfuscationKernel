@@ -1,0 +1,552 @@
+#pragma once
+
+// The display and input mechanism of seat0 (docs/modules/display-input.md):
+// the attached scanout and input devices, the seat lease, dumb buffer
+// records, present, software vblank and the bounded per-device input queues.
+//
+// This class is pure state: it owns no memory and knows no process. The
+// native runtime (src/user/runtime/display.cpp) supplies the buffer storage
+// (sealed shared-memory files from the native page pool, which draws from the
+// kernel frame allocator), the caller's pid, the clock and the user copies;
+// the kernel glue (src/driver/display_seat.cpp) attaches module devices.
+// Every call runs under the kernel lock.
+
+#include "ok/core/fixed.hpp"
+#include "ok/display/device.hpp"
+#include "ok/uapi/display.h"
+#include "ok/uapi/input.h"
+
+#include <array>
+#include <span>
+#include <string_view>
+
+namespace ok::display
+{
+
+inline constexpr usize max_scanouts = OK_DISPLAY_MAX_DEVICES;
+inline constexpr usize max_inputs = OK_INPUT_MAX_DEVICES;
+inline constexpr usize max_buffers = OK_DISPLAY_MAX_BUFFERS;
+inline constexpr usize input_queue_capacity = 64;
+inline constexpr usize display_event_capacity = 16;
+inline constexpr usize buffer_page_size = 4096;
+// A dumb buffer covers at most 1920x1080 XRGB8888 (2025 pages).
+inline constexpr usize max_buffer_bytes = 1920u * 1080u * 4u;
+// mmap offset of buffer handle H on a display descriptor: H windows of 16 MiB,
+// so every offset fits a 32-bit profile's off_t.
+inline constexpr u64 buffer_offset_stride = u64{1} << 24;
+inline constexpr u32 default_refresh_mhz = 60000;
+
+using SeatPid = u64;
+
+// What the runtime keeps per buffer to reach its pages; opaque here.
+struct BufferStorage
+{
+    std::array<u64, 3> words{};
+    constexpr bool operator==(const BufferStorage &) const = default;
+};
+
+struct BufferRecord
+{
+    bool used{false};
+    bool reserved{false};
+    u32 handle{0};
+    u32 display{0};
+    SeatPid owner{0};
+    u32 width{0};
+    u32 height{0};
+    u32 pitch{0};
+    u32 format{0};
+    usize length{0};
+    BufferStorage storage{};
+};
+
+struct PresentResult
+{
+    u64 sequence{0};
+    u64 deadline_ns{0};
+};
+
+class Seat final
+{
+  public:
+    constexpr Seat() = default;
+    Seat(const Seat &) = delete;
+    Seat &operator=(const Seat &) = delete;
+
+    // --- Devices -----------------------------------------------------------
+    Result<u32> add_scanout(ScanoutDevice &device, std::string_view name)
+    {
+        for (u32 index = 0; index < max_scanouts; ++index)
+            if (!scanouts_[index].device)
+            {
+                const auto mode = device.mode();
+                if (!mode.width || !mode.height || mode.pitch < mode.width * 4u || !device.framebuffer())
+                    return Status::invalid_argument("scanout device reports no usable mode");
+                auto &slot = scanouts_[index];
+                if (auto status = slot.name.assign(name); !status) return status;
+                slot.device = &device;
+                slot.mode = mode;
+                if (!slot.mode.refresh_mhz) slot.mode.refresh_mhz = default_refresh_mhz;
+                slot.active = false;
+                slot.pending_count = 0;
+                slot.event_head = slot.event_count = 0;
+                slot.presents = 0;
+                return index;
+            }
+        return Status::no_space("every display slot is attached");
+    }
+    Result<u32> add_input(InputDevice &device, std::string_view name)
+    {
+        for (u32 index = 0; index < max_inputs; ++index)
+            if (!inputs_[index].device)
+            {
+                auto &slot = inputs_[index];
+                if (auto status = slot.name.assign(name); !status) return status;
+                slot.device = &device;
+                slot.head = slot.count = 0;
+                slot.dropped = 0;
+                slot.delivered = 0;
+                return index;
+            }
+        return Status::no_space("every input slot is attached");
+    }
+    [[nodiscard]] bool has_scanout(u32 index) const { return index < max_scanouts && scanouts_[index].device; }
+    [[nodiscard]] bool has_input(u32 index) const { return index < max_inputs && inputs_[index].device; }
+    [[nodiscard]] usize scanout_count() const
+    {
+        usize count = 0;
+        for (const auto &slot : scanouts_) count += slot.device ? 1 : 0;
+        return count;
+    }
+    [[nodiscard]] usize input_count() const
+    {
+        usize count = 0;
+        for (const auto &slot : inputs_) count += slot.device ? 1 : 0;
+        return count;
+    }
+    [[nodiscard]] std::string_view scanout_name(u32 index) const
+    {
+        return has_scanout(index) ? scanouts_[index].name.view() : std::string_view{};
+    }
+    [[nodiscard]] std::string_view input_name(u32 index) const
+    {
+        return has_input(index) ? inputs_[index].name.view() : std::string_view{};
+    }
+
+    // --- Lease -------------------------------------------------------------
+    // `alive` says whether a recorded holder still exists; a dead holder's
+    // lease is reclaimed (its retire may not have run yet).
+    template <typename Alive> Result<u64> acquire(SeatPid pid, Alive &&alive)
+    {
+        if (!pid) return Status::invalid_argument("seat lease needs a process");
+        if (holder_ == pid) return generation_;
+        if (holder_ && alive(holder_)) return Status::busy("seat0 is leased to another process");
+        if (holder_) static_cast<void>(end_lease());
+        holder_ = pid;
+        ++generation_;
+        // Input that arrived while nobody held the lease belongs to nobody.
+        for (auto &slot : inputs_)
+            if (slot.device)
+            {
+                std::array<InputRecord, 16> scratch{};
+                for (usize round = 0; round < 64 && slot.device->poll(scratch) == scratch.size(); ++round) {}
+                slot.head = slot.count = 0;
+            }
+        for (auto &slot : scanouts_)
+        {
+            slot.pending_count = 0;
+            slot.event_head = slot.event_count = 0;
+        }
+        return generation_;
+    }
+    // Ends the holder's lease and deactivates every scanout it activated.
+    // Returns the first deactivate failure; the lease is released either way.
+    Status release(SeatPid pid)
+    {
+        if (!pid || holder_ != pid) return Status::denied("caller does not hold the seat lease");
+        return end_lease();
+    }
+    [[nodiscard]] bool holds(SeatPid pid) const { return pid && holder_ == pid; }
+    [[nodiscard]] SeatPid holder() const { return holder_; }
+    [[nodiscard]] u64 generation() const { return generation_; }
+    // True after a lease ended with scanouts deactivated, until consumed: the
+    // kernel glue then lets its rescue console reclaim the displays.
+    [[nodiscard]] bool take_reclaim()
+    {
+        const bool value = reclaim_;
+        reclaim_ = false;
+        return value;
+    }
+
+    // Process exit: the lease ends and every buffer the process owned is
+    // destroyed; `release_storage(const BufferStorage &)` frees each one.
+    template <typename Release> Status retire(SeatPid pid, Release &&release_storage)
+    {
+        Status result{};
+        if (pid && holder_ == pid)
+            result = end_lease();
+        for (auto &buffer : buffers_)
+            if (buffer.used && buffer.owner == pid)
+            {
+                if (auto status = release_storage(buffer.storage); !status && result) result = status;
+                buffer = {};
+            }
+        return result;
+    }
+
+    // --- Buffers -----------------------------------------------------------
+    // Validates a request and reserves a record; the caller allocates
+    // `length` bytes of storage and commits, or cancels.
+    Result<BufferRecord *> reserve_buffer(SeatPid pid, u32 display, u32 width, u32 height, u32 format, u32 flags)
+    {
+        if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        if (flags) return Status::invalid_argument("buffer flags are reserved");
+        if (format != OK_DISPLAY_FORMAT_XRGB8888) return Status::invalid_argument("buffer format is not XRGB8888");
+        const auto &mode = scanouts_[display].mode;
+        if (!width || !height || width > mode.width || height > mode.height)
+            return Status::invalid_argument("buffer exceeds the display mode");
+        const u64 pitch = u64{width} * 4u;
+        const u64 bytes = pitch * height;
+        if (bytes > max_buffer_bytes) return Status::invalid_argument("buffer exceeds the dumb buffer bound");
+        for (u32 index = 0; index < max_buffers; ++index)
+            if (!buffers_[index].used && !buffers_[index].reserved)
+            {
+                auto &buffer = buffers_[index];
+                buffer = {};
+                buffer.handle = index + 1;
+                buffer.display = display;
+                buffer.owner = pid;
+                buffer.width = width;
+                buffer.height = height;
+                buffer.pitch = static_cast<u32>(pitch);
+                buffer.format = format;
+                buffer.length = static_cast<usize>((bytes + buffer_page_size - 1) / buffer_page_size * buffer_page_size);
+                buffer.reserved = true; // commit_buffer or cancel_buffer ends it.
+                return &buffer;
+            }
+        return Status::system_file_limit("every dumb buffer slot is in use");
+    }
+    Status commit_buffer(BufferRecord &buffer, const BufferStorage &storage)
+    {
+        if (!buffer.reserved || !buffer.handle || buffer.handle > max_buffers || &buffers_[buffer.handle - 1] != &buffer)
+            return Status::invalid_argument("buffer reservation is not this seat's");
+        buffer.storage = storage;
+        buffer.reserved = false;
+        buffer.used = true;
+        return {};
+    }
+    void cancel_buffer(BufferRecord &buffer)
+    {
+        if (buffer.reserved && buffer.handle && buffer.handle <= max_buffers && &buffers_[buffer.handle - 1] == &buffer)
+            buffer = {};
+    }
+    [[nodiscard]] static constexpr u64 offset_of(u32 handle) { return u64{handle} * buffer_offset_stride; }
+    // Only the owner, on the display it was created for.
+    Result<const BufferRecord *> owned_buffer(SeatPid pid, u32 display, u32 handle) const
+    {
+        if (!handle || handle > max_buffers || !buffers_[handle - 1].used)
+            return Status::invalid_argument("no such buffer handle");
+        const auto &buffer = buffers_[handle - 1];
+        if (buffer.owner != pid || buffer.display != display)
+            return Status::denied("buffer belongs to another process or display");
+        return &buffer;
+    }
+    Result<const BufferRecord *> mapped_buffer(SeatPid pid, u32 display, u64 offset, usize length) const
+    {
+        if (offset % buffer_offset_stride) return Status::invalid_argument("offset names no buffer");
+        const auto handle = offset / buffer_offset_stride;
+        if (handle > max_buffers) return Status::invalid_argument("offset names no buffer");
+        auto buffer = owned_buffer(pid, display, static_cast<u32>(handle));
+        if (!buffer) return buffer.status();
+        if (!length || length > buffer.value()->length)
+            return Status::invalid_argument("mapping exceeds the buffer");
+        return buffer;
+    }
+    template <typename Release> Status destroy_buffer(SeatPid pid, u32 display, u32 handle, Release &&release_storage)
+    {
+        auto buffer = owned_buffer(pid, display, handle);
+        if (!buffer) return buffer.status();
+        auto &record = buffers_[handle - 1];
+        const auto status = release_storage(record.storage);
+        record = {};
+        return status;
+    }
+    [[nodiscard]] usize buffers_on(u32 display) const
+    {
+        usize count = 0;
+        for (const auto &buffer : buffers_) count += buffer.used && buffer.display == display ? 1 : 0;
+        return count;
+    }
+    [[nodiscard]] usize buffer_count() const
+    {
+        usize count = 0;
+        for (const auto &buffer : buffers_) count += buffer.used ? 1 : 0;
+        return count;
+    }
+
+    // --- Vblank ------------------------------------------------------------
+    [[nodiscard]] u64 period_ns(u32 display) const
+    {
+        const u64 refresh = has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
+        return 1'000'000'000'000ull / (refresh ? refresh : default_refresh_mhz);
+    }
+    [[nodiscard]] u64 sequence_at(u32 display, u64 now_ns) const { return now_ns / period_ns(display); }
+    [[nodiscard]] u64 deadline_of(u32 display, u64 sequence) const { return sequence * period_ns(display); }
+
+    // --- Present -----------------------------------------------------------
+    // Copies the buffer into the device's scanout, flushes it and returns the
+    // vblank sequence the flip is latched on (the next one). `page(storage,
+    // index)` returns the kernel address of one 4 KiB page of the buffer.
+    template <typename Page>
+    Result<PresentResult> present(SeatPid pid, u32 display, u32 handle, u32 flags, u64 now_ns, Page &&page)
+    {
+        if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        if (!holds(pid)) return Status::denied("present requires the seat lease");
+        if (flags & ~(OK_DISPLAY_PRESENT_WAIT_VBLANK | OK_DISPLAY_PRESENT_EVENT))
+            return Status::invalid_argument("unknown present flag");
+        auto owned = owned_buffer(pid, display, handle);
+        if (!owned) return owned.status();
+        const auto &buffer = *owned.value();
+        auto &slot = scanouts_[display];
+        if (!slot.active)
+        {
+            if (auto status = slot.device->activate(); !status) return status;
+            slot.active = true;
+        }
+        auto *target = reinterpret_cast<std::byte *>(slot.device->framebuffer());
+        if (!target) return Status::fault("scanout device lost its framebuffer");
+        const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
+        const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
+        for (u32 row = 0; row < rows; ++row)
+        {
+            usize source = usize{row} * buffer.pitch;
+            usize copied = 0;
+            while (copied < row_bytes)
+            {
+                const auto *base = page(buffer.storage, source / buffer_page_size);
+                if (!base) return Status::fault("dumb buffer lost a page");
+                const usize within = source % buffer_page_size;
+                usize chunk = buffer_page_size - within;
+                if (chunk > row_bytes - copied) chunk = row_bytes - copied;
+                auto *destination = target + usize{row} * slot.mode.pitch + copied;
+                for (usize index = 0; index < chunk; ++index) destination[index] = base[within + index];
+                copied += chunk;
+                source += chunk;
+            }
+        }
+        if (auto status = slot.device->flush(0, 0, row_bytes / 4u, rows); !status) return status;
+        ++slot.presents;
+        PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
+        result.deadline_ns = deadline_of(display, result.sequence);
+        if (flags & OK_DISPLAY_PRESENT_EVENT)
+        {
+            if (slot.pending_count == slot.pending.size())
+                return Status::would_block("too many unread flip events");
+            slot.pending[slot.pending_count++] = {result.sequence, handle};
+        }
+        return result;
+    }
+    [[nodiscard]] u64 presents(u32 display) const { return has_scanout(display) ? scanouts_[display].presents : 0; }
+    [[nodiscard]] bool active(u32 display) const { return has_scanout(display) && scanouts_[display].active; }
+
+    // --- Display events ----------------------------------------------------
+    Result<usize> read_display_events(SeatPid pid, u32 display, u64 now_ns, std::span<ok_display_event> out)
+    {
+        if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        if (!holds(pid)) return Status::denied("display events require the seat lease");
+        auto &slot = scanouts_[display];
+        // Flips whose vblank has started become events, oldest first.
+        usize kept = 0;
+        for (usize index = 0; index < slot.pending_count; ++index)
+        {
+            const auto flip = slot.pending[index];
+            const auto deadline = deadline_of(display, flip.sequence);
+            if (deadline <= now_ns && slot.event_count < slot.events.size())
+                push_event(slot, {sizeof(ok_display_event), OK_DISPLAY_EVENT_VBLANK, flip.sequence, deadline,
+                                  flip.handle, 0});
+            else
+                slot.pending[kept++] = flip;
+        }
+        slot.pending_count = kept;
+        if (!slot.event_count) return Status::would_block("no display event is due");
+        usize count = 0;
+        while (count < out.size() && slot.event_count)
+        {
+            out[count++] = slot.events[slot.event_head];
+            slot.event_head = (slot.event_head + 1) % slot.events.size();
+            --slot.event_count;
+        }
+        return count;
+    }
+
+    // --- Input -------------------------------------------------------------
+    // Drains the device into its bounded queue (dropping the oldest when it
+    // overflows and counting them) and returns the queued events.
+    Result<usize> read_input(SeatPid pid, u32 index, u64 now_ns, std::span<ok_input_event> out)
+    {
+        if (!has_input(index)) return Status::no_device("input slot has no attached device");
+        if (!holds(pid)) return Status::denied("input events require the seat lease");
+        auto &slot = inputs_[index];
+        drain(slot, now_ns);
+        if (!slot.count) return Status::would_block("no input event is queued");
+        usize count = 0;
+        while (count < out.size() && slot.count)
+        {
+            out[count++] = slot.queue[slot.head];
+            slot.head = (slot.head + 1) % slot.queue.size();
+            --slot.count;
+            ++slot.delivered;
+        }
+        return count;
+    }
+    Result<ok_input_device_info> input_info(u32 index) const
+    {
+        if (!has_input(index)) return Status::no_device("input slot has no attached device");
+        const auto &slot = inputs_[index];
+        ok_input_device_info info{};
+        info.size = sizeof(info);
+        info.version = OK_INPUT_UAPI_VERSION;
+        info.capabilities = slot.device->capabilities();
+        info.queue_capacity = static_cast<u32>(slot.queue.size());
+        info.dropped = slot.dropped;
+        info.queued = static_cast<u32>(slot.count);
+        copy_name(slot.name.view(), info.name, sizeof(info.name));
+        return info;
+    }
+    Result<ok_display_info> display_info(u32 display) const
+    {
+        if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        const auto &slot = scanouts_[display];
+        ok_display_info info{};
+        info.size = sizeof(info);
+        info.version = OK_DISPLAY_UAPI_VERSION;
+        info.mode_count = 1;
+        info.active_mode = 0;
+        info.max_buffers = static_cast<u32>(max_buffers);
+        info.buffers = static_cast<u32>(buffers_on(display));
+        copy_name(slot.name.view(), info.name, sizeof(info.name));
+        auto &mode = info.modes[0];
+        mode.size = sizeof(mode);
+        mode.width = slot.mode.width;
+        mode.height = slot.mode.height;
+        mode.refresh_mhz = slot.mode.refresh_mhz;
+        mode.format = OK_DISPLAY_FORMAT_XRGB8888;
+        mode.flags = slot.mode.hardware_vblank ? 0u : OK_DISPLAY_MODE_SOFTWARE_VBLANK;
+        return info;
+    }
+    Status set_mode(u32 display, u64 mode) const
+    {
+        if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        return mode == 0 ? Status::success() : Status::invalid_argument("the display has one mode");
+    }
+    [[nodiscard]] u32 input_dropped(u32 index) const { return has_input(index) ? inputs_[index].dropped : 0; }
+
+  private:
+    struct Flip
+    {
+        u64 sequence{0};
+        u32 handle{0};
+    };
+    struct ScanoutSlot
+    {
+        ScanoutDevice *device{nullptr};
+        FixedString<OK_DISPLAY_NAME_CAPACITY> name{};
+        ScanoutMode mode{};
+        bool active{false};
+        u64 presents{0};
+        std::array<Flip, display_event_capacity> pending{};
+        usize pending_count{0};
+        std::array<ok_display_event, display_event_capacity> events{};
+        usize event_head{0};
+        usize event_count{0};
+    };
+    struct InputSlot
+    {
+        InputDevice *device{nullptr};
+        FixedString<OK_INPUT_DEVICE_NAME_CAPACITY> name{};
+        std::array<ok_input_event, input_queue_capacity> queue{};
+        usize head{0};
+        usize count{0};
+        u32 dropped{0};
+        u64 delivered{0};
+    };
+
+    static void copy_name(std::string_view name, char *out, usize capacity)
+    {
+        usize index = 0;
+        for (; index + 1 < capacity && index < name.size(); ++index) out[index] = name[index];
+        out[index] = '\0';
+    }
+    static void push_event(ScanoutSlot &slot, const ok_display_event &event)
+    {
+        slot.events[(slot.event_head + slot.event_count) % slot.events.size()] = event;
+        ++slot.event_count;
+    }
+    static void drain(InputSlot &slot, u64 now_ns)
+    {
+        std::array<InputRecord, 16> records{};
+        for (usize round = 0; round < 16; ++round)
+        {
+            const auto polled = slot.device->poll(records);
+            const auto count = polled < records.size() ? polled : records.size();
+            for (usize index = 0; index < count; ++index)
+            {
+                if (slot.count == slot.queue.size())
+                {
+                    slot.head = (slot.head + 1) % slot.queue.size();
+                    --slot.count;
+                    ++slot.dropped;
+                }
+                auto &event = slot.queue[(slot.head + slot.count) % slot.queue.size()];
+                event.timestamp_ns = now_ns;
+                event.type = records[index].type;
+                event.code = records[index].code;
+                event.value = records[index].value;
+                ++slot.count;
+            }
+            if (count < records.size()) break;
+        }
+    }
+    Status end_lease()
+    {
+        Status result{};
+        for (auto &slot : scanouts_)
+            if (slot.device && slot.active)
+            {
+                if (auto status = slot.device->deactivate(); !status && result) result = status;
+                slot.active = false;
+                reclaim_ = true;
+            }
+        for (auto &slot : scanouts_)
+        {
+            slot.pending_count = 0;
+            slot.event_head = slot.event_count = 0;
+        }
+        holder_ = 0;
+        return result;
+    }
+
+    std::array<ScanoutSlot, max_scanouts> scanouts_{};
+    std::array<InputSlot, max_inputs> inputs_{};
+    std::array<BufferRecord, max_buffers> buffers_{};
+    SeatPid holder_{0};
+    u64 generation_{0};
+    bool reclaim_{false};
+};
+
+// The kernel's seat0 (src/driver/display_seat.cpp).
+[[nodiscard]] Seat &seat();
+
+// Attaches a device a driver module published (ModuleDeviceClass::display with
+// scanout_interface, ::input with input_interface): the kernel acquires it
+// and holds the reference until the device is detached. Distribution boot
+// glue decides which devices to attach and in which order; the attach order
+// numbers /dev/displayN and /dev/input/eventN.
+Result<u32> attach_module_scanout(std::string_view device);
+Result<u32> attach_module_input(std::string_view device);
+
+// After a lease ended: let the kernel rescue console show its own image again
+// on the displays the lease holder used (ok_platform_display_reclaim).
+void reclaim_rescue_console();
+
+} // namespace ok::display
