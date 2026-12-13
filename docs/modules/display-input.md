@@ -28,7 +28,7 @@ and calls `attach_module_scanout(name)` / `attach_module_input(name)`; the
 kernel acquires the device (`NativeModuleLoader::acquire_device`) and keeps
 the counted reference, so the loader refuses to unload the module while the
 device is attached. Attach order numbers the nodes. At most four displays and
-four input devices; there is no detach yet.
+eight input devices; there is no detach yet.
 
 ## Nodes and calls
 

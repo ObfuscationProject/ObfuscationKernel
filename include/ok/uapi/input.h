@@ -20,7 +20,7 @@
 
 #define OK_INPUT_UAPI_VERSION 1
 
-#define OK_INPUT_MAX_DEVICES 4U /* /dev/input/event0 .. event3 */
+#define OK_INPUT_MAX_DEVICES 8U /* /dev/input/event0 .. event7 */
 
 #define OK_INPUT_TYPE_SYN 0U
 #define OK_INPUT_TYPE_KEY 1U

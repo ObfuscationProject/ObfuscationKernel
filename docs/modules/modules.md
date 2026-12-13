@@ -133,6 +133,14 @@ merge:
   directory (its layout changes) and `max_root_entry_count`.
 - Kernel exports. `display::lend_rescue_input` joins the module export
   table.
+- Scheduler. `ThreadWaitReason` gains `device_read` (16): a blocking
+  display or input read parked until seat0 finds the node readable.
+- Later in the same generation (the branch is unmerged, so ABI87 is not
+  bumped again): `Seat` gains the service pass, `revoke`,
+  `take_revocation`, `revoked`, the readiness queries and
+  `next_display_deadline`, plus the rescue chord constants;
+  `OK_INPUT_MAX_DEVICES` and `fs::input_node_capacity` grow from 4 to 8
+  (`/dev/input/event0..7`), which changes `DeviceFileSystem`'s layout.
 - UAPI. `ok/uapi/display.h` and `ok/uapi/input.h` move from draft version 0
   to version 1 (`OK_DISPLAY_UAPI_VERSION`, `OK_INPUT_UAPI_VERSION`,
   `OK_SEAT_UAPI_VERSION`): `ok_display_info` grows (name, buffer count),

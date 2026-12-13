@@ -12,7 +12,7 @@ constexpr std::array<std::string_view, DeviceFileSystem::device_count> device_na
 constexpr std::string_view pts_digits{"0123456789"};
 constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inode = 3;
 constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
-constexpr std::string_view input_names[]{"event0", "event1", "event2", "event3"};
+constexpr std::string_view input_names[]{"event0", "event1", "event2", "event3", "event4", "event5", "event6", "event7"};
 static_assert(std::size(display_names) == display_node_capacity && std::size(input_names) == input_node_capacity);
 
 constexpr TerminalNodeKind terminal_kind(Kind kind)

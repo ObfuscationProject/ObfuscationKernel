@@ -63,11 +63,13 @@ class DeviceFileSystem final
           displays_{SeatDevice{*this, {DisplayNodeKind::display, 0}}, SeatDevice{*this, {DisplayNodeKind::display, 1}},
                     SeatDevice{*this, {DisplayNodeKind::display, 2}}, SeatDevice{*this, {DisplayNodeKind::display, 3}}},
           inputs_{SeatDevice{*this, {DisplayNodeKind::input, 0}}, SeatDevice{*this, {DisplayNodeKind::input, 1}},
-                  SeatDevice{*this, {DisplayNodeKind::input, 2}}, SeatDevice{*this, {DisplayNodeKind::input, 3}}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 2}}, SeatDevice{*this, {DisplayNodeKind::input, 3}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 4}}, SeatDevice{*this, {DisplayNodeKind::input, 5}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 6}}, SeatDevice{*this, {DisplayNodeKind::input, 7}}},
           seat_{*this, {DisplayNodeKind::seat, 0}}
     {
     }
-    static_assert(display_node_capacity == 4 && input_node_capacity == 4, "the constructor names four of each");
+    static_assert(display_node_capacity == 4 && input_node_capacity == 8, "the constructor names four displays and eight inputs");
 
     class Device final : public Node
     {
