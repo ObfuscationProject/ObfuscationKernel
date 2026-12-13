@@ -69,6 +69,7 @@ u32 module_fixture_kernel_mix(u32 value);
 } // namespace test
 #endif
 
+#if defined(OK_KERNEL_FREESTANDING)
 namespace
 {
 [[gnu::used]] void kernel_module_export_table()
@@ -159,5 +160,13 @@ std::span<const ModuleExportRecord> kernel_module_exports()
     asm volatile("" ::"r"(&kernel_module_export_table));
     return {ok_kernel_module_exports_begin, ok_kernel_module_exports_end};
 }
+#else
+// Hosted model builds (position-independent host executables) cannot emit
+// absolute symbol records and never load modules: no kernel exports.
+std::span<const ModuleExportRecord> kernel_module_exports()
+{
+    return {};
+}
+#endif
 
 } // namespace ok

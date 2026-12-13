@@ -12,6 +12,25 @@ namespace ok
 namespace
 {
 
+// Hosted model builds of the kernel sources (scripts/test_*.py link src/core)
+// never execute module code: they have no platform interrupt router and no
+// instruction fetch to publish to.
+[[nodiscard]] usize interrupt_handlers_within([[maybe_unused]] uptr begin, [[maybe_unused]] usize size)
+{
+#if defined(OK_KERNEL_FREESTANDING)
+    return interrupt::platform_irq_handlers_within(begin, size);
+#else
+    return 0;
+#endif
+}
+
+void publish_code([[maybe_unused]] uptr begin, [[maybe_unused]] usize size)
+{
+#if defined(OK_KERNEL_FREESTANDING)
+    arch::publish_kernel_code(begin, size);
+#endif
+}
+
 constexpr auto profile = arch::configured_architecture();
 using Object = module_elf::Object<profile>;
 using Relocator = module_elf::Relocator<profile>;
@@ -306,7 +325,7 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record &entry
         return status;
     }
     // Instruction fetch sees the relocated text (and the stubs that end it).
-    arch::publish_kernel_code(entry.base, layout.class_end[static_cast<usize>(module_elf::SectionClass::text)]);
+    publish_code(entry.base, layout.class_end[static_cast<usize>(module_elf::SectionClass::text)]);
 
     // Export table: relocated {address, name} records inside the image.
     entry.exports = 0;
@@ -417,7 +436,7 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
             device = {};
             --entry.devices;
         }
-    if (entry.base != 0 && interrupt::platform_irq_handlers_within(entry.base, entry.bytes) != 0)
+    if (entry.base != 0 && interrupt_handlers_within(entry.base, entry.bytes) != 0)
     {
         entry.state = NativeModuleState::defunct;
         return Status::busy("native module memory is still bound to an interrupt line");
@@ -485,7 +504,7 @@ Status NativeModuleLoader::unload(std::string_view name)
         return Status::busy("native module is used by another module");
     if (entry->references != 0)
         return Status::busy("native module objects are referenced");
-    if (interrupt::platform_irq_handlers_within(entry->base, entry->bytes) != 0)
+    if (interrupt_handlers_within(entry->base, entry->bytes) != 0)
         return Status::busy("native module memory is bound to an interrupt line");
     if (entry->exit == nullptr)
         return Status::denied("native module has no exit entry");
