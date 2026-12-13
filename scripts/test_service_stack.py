@@ -189,7 +189,7 @@ def main():
             payload = output / (mode + "-payload.bin")
             run([str(prefix) + "objcopy", "-O", "binary", elf, payload], mode + "-payload")
             data = payload.read_bytes()
-            capacity = 512 * 32 * 512
+            capacity = 1024 * 32 * 512  # boot16.S BIOS_CHUNKS * 32 sectors (16 MiB)
             if sector.stat().st_size != 512 or len(data) > capacity:
                 raise RuntimeError("BIOS fixture dimensions are invalid")
             disk = output / (mode + "-boot.img")
