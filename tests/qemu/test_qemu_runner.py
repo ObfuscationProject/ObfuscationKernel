@@ -207,7 +207,16 @@ def tsc_lines(secondaries: int) -> str:
     return "".join(tsc_line(cpu) for cpu in range(1, secondaries + 1))
 
 
-def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True) -> str:
+def module_loader_line(arch: str, **overrides: str) -> str:
+    fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
+              "imports": "13", "base": "0x4883000", "execute": "pass", "dependency_refusal": "pass",
+              "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
+              "reload": "pass", "frames": "balanced", **overrides}
+    return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
+def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
+                module_loader: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -239,6 +248,8 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
         "OK_DEBUG boot=complete",
         "OK_MODULES count=12 failed=0",
     ]
+    if module_loader != "":
+        lines.append(module_loader if module_loader is not None else module_loader_line(arch))
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -246,6 +257,23 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
 
 
 class QemuRunnerValidationTests(unittest.TestCase):
+    def test_module_loader_marker_is_required(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_LOADER", stderr.getvalue())
+
+    def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
+        for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
+                     module_loader_line("rv64", scope="model"), module_loader_line("aarch64"),
+                     module_loader_line("rv64", relocations="0")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
+            self.assertEqual(code, 14, line)
+
     def test_marker_in_single_burst_is_consumed_before_child_exits(self) -> None:
         result = qemu_test.run_until_marker([sys.executable, "-c",
             "import os,time;os.write(1,b'boot line\\nOK_TEST_PASS arch=arm32\\n');time.sleep(5)"], 0.3)

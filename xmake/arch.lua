@@ -222,6 +222,7 @@ end
 function add_ok_arch_files()
     local _, spec = ok_require_arch(ok_current_arch())
     add_files(path.join(os.projectdir(), "src/arch/arch.cpp"))
+    add_files(path.join(os.projectdir(), "src/arch/code_publication.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/clock.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/realtime.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/terminal_power.cpp"))

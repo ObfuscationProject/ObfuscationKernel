@@ -1,4 +1,5 @@
 #include "ok/core/kernel.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
@@ -235,6 +236,7 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
+    native_module_loader().bind(memory_.frames());
 
     if (auto status = drivers_.add(console_driver_); !status.ok())
     {
@@ -1178,6 +1180,15 @@ Status Kernel::load_external_kernel_module(std::string_view path)
     if (arch_ == nullptr)
     {
         return Status::not_initialized("kernel architecture is not selected");
+    }
+    // Native ELF modules are placed, relocated and initialized by the kernel
+    // loader; Linux .ko images (no .ok_module descriptor) remain unsupported.
+    if (auto elf = native_module_file_is_elf(vfs_, path); elf && elf.value())
+    {
+        auto loaded = load_native_module_file(vfs_, path, memory_.frames());
+        if (!loaded && loaded.status().code() == StatusCode::exec_format)
+            return Status::unsupported("ELF image is not a native module of this kernel");
+        return loaded.status();
     }
     auto file = read_external_module_file(path);
     if (!file)

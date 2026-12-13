@@ -526,6 +526,25 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
     return 0
 
 
+# The debug kernel's module-loader test point: fixture module images placed,
+# relocated and executed in this guest, then every refusal and unload checked.
+MODULE_LOADER_PASS_FIELDS = ("execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
+                             "abi_refusal", "unload", "reload")
+
+
+def module_loader_problem(arch: str, lines: list[str]) -> str | None:
+    found = [line for line in lines if line.startswith("OK_MODULE_LOADER ")]
+    if not found:
+        return "did not report OK_MODULE_LOADER"
+    fields = parse_fields(found[-1])
+    if fields.get("scope") != "hardware" or fields.get("arch") != arch:
+        return f"reported OK_MODULE_LOADER for scope={fields.get('scope')} arch={fields.get('arch')}"
+    failed = [name for name in MODULE_LOADER_PASS_FIELDS if fields.get(name) != "pass"]
+    if failed or fields.get("frames") != "balanced" or int(fields.get("relocations", "0")) == 0:
+        return "module loader check did not pass: " + ",".join(failed or ["frames/relocations"])
+    return None
+
+
 def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: bool, cpus: int = 1,
                     tsc_skew_test: bool = False) -> int:
     lines = output.splitlines()
@@ -566,6 +585,11 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
     if int(fields.get("debug_test_points", "0")) == 0:
         print("debug kernel did not run debug test points", file=sys.stderr)
         return 7
+
+    problem = module_loader_problem(arch, lines)
+    if problem:
+        print(f"debug kernel {problem}", file=sys.stderr)
+        return 14
 
     coverage = coverage_statuses(arch, fields)
     required = required_coverage_fields(arch)
@@ -615,6 +639,7 @@ def write_summary(
         "OK_DRIVER_ABI",
         "OK_GUI",
         "OK_MODULE_METADATA",
+        "OK_MODULE_LOADER",
         "OK_NETDEV",
         "OK_SOCK",
         "OK_BLOCK",
