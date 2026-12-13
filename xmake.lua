@@ -525,6 +525,12 @@ target("kernel-sdk")
         for _, define in ipairs(image:get("defines") or {}) do
             table.insert(argv, "--define=" .. define)
         end
+        for _, flag in ipairs(module_fixture_flags) do
+            table.insert(argv, "--module-cxxflag=" .. flag)
+        end
+        for _, flag in ipairs(module_fixture_ldflags) do
+            table.insert(argv, "--module-ldflag=" .. flag)
+        end
         os.execv("python3", argv)
     end)
 target_end()

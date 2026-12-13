@@ -9,6 +9,7 @@ import re
 import shutil
 import shlex
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1432,6 +1433,68 @@ def validate_uapi_version(header: Path) -> None:
             raise ValueError(f"kernel SDK UAPI version requires UAPI 0.17.0: invalid {component.lower()} version")
 
 
+NATIVE_MODULE_PROFILE = "okmod-elf-rel-v1"
+
+
+def kernel_module_exports(kernel_elf: Path) -> list[str]:
+    """The linkage names in the linked image's export table (src/core/module_exports.cpp).
+
+    Reads the records between ok_kernel_module_exports_begin and _end from the
+    exact ELF the SDK ships, so the list is what the loader resolves against.
+    """
+    data = kernel_elf.read_bytes()
+    if data[:4] != b"\x7fELF":
+        raise ValueError("kernel ELF is not ELF")
+    wide, order = data[4] == 2, "<" if data[5] == 1 else ">"
+    word = "Q" if wide else "I"
+    shoff = struct.unpack_from(order + word, data, 40 if wide else 32)[0]
+    shentsize, shnum = struct.unpack_from(order + "HH", data, 58 if wide else 46)
+    sections = []
+    for index in range(shnum):
+        at = shoff + index * shentsize
+        if wide:
+            _, kind, _, addr, offset, size, link, _, _, entsize = struct.unpack_from(order + "IIQQQQIIQQ", data, at)
+        else:
+            _, kind, _, addr, offset, size, link, _, _, entsize = struct.unpack_from(order + "IIIIIIIIII", data, at)
+        sections.append((kind, addr, offset, size, link, entsize))
+    symbols = {}
+    for kind, _, offset, size, link, entsize in sections:
+        if kind != 2 or not entsize:
+            continue
+        strings = sections[link][2]
+        for at in range(offset, offset + size, entsize):
+            if wide:
+                name, _, _, _, value, _ = struct.unpack_from(order + "IBBHQQ", data, at)
+            else:
+                name, value, _, _, _, _ = struct.unpack_from(order + "IIIBBH", data, at)
+            end = data.index(b"\0", strings + name)
+            symbols[data[strings + name:end].decode()] = value
+
+    def file_offset(address: int) -> int:
+        for kind, addr, offset, size, _, _ in sections:
+            if kind != 8 and addr and addr <= address < addr + size:
+                return offset + address - addr
+        raise ValueError(f"kernel export table address {address:#x} is not in a file-backed section")
+
+    if "ok_kernel_module_exports_begin" not in symbols or "ok_kernel_module_exports_end" not in symbols:
+        raise ValueError("kernel ELF has no module export table")
+    begin, end = symbols["ok_kernel_module_exports_begin"], symbols["ok_kernel_module_exports_end"]
+    record = 16 if wide else 8
+    if end <= begin or (end - begin) % record:
+        raise ValueError("kernel module export table bounds are invalid")
+    names = []
+    for address in range(begin, end, record):
+        target, name = struct.unpack_from(order + word * 2, data, file_offset(address))
+        at = file_offset(name)
+        text = data[at:data.index(b"\0", at)].decode()
+        if not target or not text:
+            raise ValueError("kernel module export record is empty")
+        names.append(text)
+    if len(names) != len(set(names)):
+        raise ValueError("kernel module export table names a symbol twice")
+    return names
+
+
 def validate_bios_extent(boot: bytes, image_size: int) -> int:
     """Match the fixed disk image to the code-visible BIOS transfer extent."""
     capacity = 512 * 32 * 512
@@ -1480,7 +1543,7 @@ def export(args: argparse.Namespace) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".kernel-sdk-", dir=output.parent) as tmp:
         stage = Path(tmp)
-        for name in ("lib", "boot", "image"):
+        for name in ("lib", "boot", "image", "module"):
             (stage / name).mkdir()
         shutil.copytree(args.headers, stage / "include")
         shutil.copy2(args.library, stage / "lib/libokernel.a")
@@ -1489,6 +1552,8 @@ def export(args: argparse.Namespace) -> None:
         shutil.copy2(args.kernel_bin, stage / "image/kernel.bin")
         shutil.copy2(args.kernel_elf, stage / "image/kernel.elf")
         validate_image(args.arch, args.image_format, (stage / "image/kernel.bin").read_bytes())
+        exports = kernel_module_exports(stage / "image/kernel.elf")
+        (stage / "module/exports.txt").write_text("".join(name + "\n" for name in exports))
         if args.image_format == "bios-disk":
             if args.boot_sector is None:
                 raise ValueError("bios-disk SDK requires --boot-sector")
@@ -1542,6 +1607,10 @@ def export(args: argparse.Namespace) -> None:
             "linux_futex_requeue_profile": FUTEX_REQUEUE_PROFILE,
             "image_format": args.image_format, "kernel_gui": "OK_ENABLE_KERNEL_GUI" in args.define, "compiler": {"family": "gcc", "version": compiler_version},
             "cxxflags": args.cxxflag, "asflags": args.asflag, "ldflags": args.ldflag, "defines": args.define,
+            # Native modules: compile with cxxflags + module_cxxflags, merge with
+            # `<triple>-ld -r` + module_ldflags; imports must be in module_exports.
+            "module_profile": NATIVE_MODULE_PROFILE, "module_cxxflags": getattr(args, "module_cxxflag", []),
+            "module_ldflags": getattr(args, "module_ldflag", []), "module_exports": "module/exports.txt",
             "files": {},
         }
         if args.image_format == "bios-disk":
@@ -1598,7 +1667,7 @@ def main() -> None:
     parser.add_argument("--version", default="0.1.0")
     parser.add_argument("--boot-sector", type=Path)
     parser.add_argument("--boot-object", type=Path, action="append", required=True)
-    for name in ("cxxflag", "asflag", "ldflag", "define"):
+    for name in ("cxxflag", "asflag", "ldflag", "define", "module-cxxflag", "module-ldflag"):
         parser.add_argument("--" + name, action="append", default=[])
     export(parser.parse_args())
 

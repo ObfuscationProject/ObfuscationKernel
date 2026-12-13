@@ -200,6 +200,7 @@ class ReceiptTests(unittest.TestCase):
             path.write_bytes(b'hosted export fixture')
             setattr(self.args, name, path)
         self.args.define = []; self.args.asflag = []; self.args.cxxflag = []; self.args.ldflag = []
+        self.args.module_cxxflag = ['-fno-common']; self.args.module_ldflag = []
         self.args.version = '0.1.0'; self.args.image_format = 'elf'; self.args.triple = 'model-elf'
 
     def full_export(self, finish=None, rename=None):
@@ -208,6 +209,8 @@ class ReceiptTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(EXPORTER.subprocess, 'run', side_effect=self.ar_success))
             stack.enter_context(patch.object(EXPORTER.subprocess, 'check_output', side_effect=query))
+            # The fixture kernel ELF is not a linked image; module_exports_tests.py covers the reader.
+            stack.enter_context(patch.object(EXPORTER, 'kernel_module_exports', return_value=['memcpy']))
             if finish is not None:
                 stack.enter_context(patch.object(EXPORTER, 'finish_boot_archive_receipt', side_effect=finish))
             if rename is not None:
@@ -231,6 +234,12 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(records[0], json.dumps(record, sort_keys=True, separators=(',', ':')))
         self.assertTrue((self.args.output / 'manifest.json').is_file())
         self.assertFalse(self.args.output.with_name('sdk.previous').exists())
+        manifest = json.loads((self.args.output / 'manifest.json').read_text())
+        self.assertEqual(manifest['module_profile'], 'okmod-elf-rel-v1')
+        self.assertEqual(manifest['module_cxxflags'], ['-fno-common'])
+        self.assertEqual(manifest['module_exports'], 'module/exports.txt')
+        self.assertEqual((self.args.output / 'module/exports.txt').read_text(), 'memcpy\n')
+        self.assertIn('module/exports.txt', manifest['files'])
 
     def test_postpublication_failure_restores_previous_sdk_and_prints_no_receipt(self):
         self.configure_export(); self.old_output()

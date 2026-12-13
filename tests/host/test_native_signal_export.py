@@ -656,7 +656,9 @@ class NativeSignalProfile(unittest.TestCase):
                 ar=Path(shutil.which('ar')), boot_object=[payload], linker_script=payload,
                 kernel_bin=payload, kernel_elf=payload, image_format='elf', compiler=Path('/mock/compiler'),
                 triple='riscv64-elf', version='fixture-only')
-            with patch.object(export_sdk.subprocess, 'check_output', side_effect=['riscv64-elf\n', '14.2.0\n']):
+            # The payload is not a linked kernel; module_exports_tests.py covers the export-table reader.
+            with patch.object(export_sdk.subprocess, 'check_output', side_effect=['riscv64-elf\n', '14.2.0\n']), \
+                    patch.object(export_sdk, 'kernel_module_exports', return_value=['memcpy']):
                 export_sdk.export(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
             self.assertEqual(manifest['native_tcp_profile'], export_sdk.NATIVE_TCP_PROFILE)
