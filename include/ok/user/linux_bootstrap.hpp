@@ -38,6 +38,10 @@
 #include "ok/core/kernel.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
+#include "ok/smp/cpu.hpp"
+
+#include <array>
+#include <utility>
 
 namespace ok::user::linux_bootstrap
 {
@@ -249,14 +253,31 @@ i64 linux_statfs(Kernel &kernel, const hw::AddressSpace &space, bool by_fd, bool
     return uaccess::copy_to_user(space, output, bytes.data(), layout.size) ? 0 : -14;
 }
 
+// The stack a vfork-style clone gives its child, per calling CPU. The native
+// runtime's fork takes it and writes the child's stack pointer before it
+// publishes the child: a published child is runnable, and since the step
+// picks without the big kernel lock another CPU may start it at once, which
+// must not happen on the parent's stack (take_vfork_stack).
+inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
+[[nodiscard]] inline uptr take_vfork_stack() noexcept
+{
+    const auto cpu = smp::current_cpu();
+    return cpu < smp::max_cpus ? std::exchange(vfork_stacks[cpu], uptr{0}) : 0;
+}
+
 // vfork and clone(CLONE_VFORK) run as a copy-on-write fork: the child has its
 // own copy of memory, so a caller cannot observe the difference except that
-// the parent is not suspended. A clone stack becomes the child's stack.
+// the parent is not suspended. A clone stack becomes the child's stack. A
+// fork that did not take the stack (a hosted model's) gets it written here,
+// after the fact.
 template <lu::Profile Profile, typename Fork>
 i64 linux_vfork(Kernel &kernel, sched::ProcessId, uptr stack, Fork &&fork)
 {
+    const auto cpu = smp::current_cpu();
+    if (cpu < smp::max_cpus) vfork_stacks[cpu] = stack;
     const i64 child = fork();
-    if (child <= 0 || !stack) return child;
+    const uptr pending = take_vfork_stack();
+    if (child <= 0 || !stack || !pending) return child;
     auto *thread = kernel.scheduler().find_thread(static_cast<sched::ProcessId>(child),
                                                   static_cast<sched::ThreadId>(child));
     if (thread) lu::NativeBridge<Profile>::set_stack_pointer(thread->native_frame, stack);

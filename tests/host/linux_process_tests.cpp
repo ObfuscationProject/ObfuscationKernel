@@ -192,6 +192,34 @@ void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(std::get<0>(rejected) == -38 && std::get<1>(rejected) == 0);
     rejected = call(lu::Operation::clone, {sigchld, hw::user_begin, 0, 0});
     CHECK(std::get<0>(rejected) == -22 && std::get<1>(rejected) == 0);
+    {
+        // A vfork-style clone's stack reaches the fork before the child is
+        // published (the native runtime's fork takes it and writes the SP
+        // itself, so a CPU that picks the child at once never runs it on the
+        // parent's stack); a fork that leaves it gets the SP written after
+        // the fact, and the per-CPU slot never outlives the call.
+        namespace lb = user::linux_bootstrap;
+        constexpr uptr stack = hw::user_begin + 0x3000, sentinel = hw::user_begin + 0x5550;
+        auto child = kernel.posix().fork(pid);
+        CHECK(child);
+        auto *thread = kernel.scheduler().find_thread(child.value(), child.value());
+        CHECK(thread);
+        uptr seen = 0;
+        CHECK(lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 {
+            seen = lb::take_vfork_stack();
+            lu::NativeBridge<P>::set_stack_pointer(thread->native_frame, sentinel);
+            return static_cast<i64>(child.value());
+        }) == static_cast<i64>(child.value()));
+        CHECK(seen == stack && thread->native_frame.sp == sentinel);
+        CHECK(lb::take_vfork_stack() == 0);
+        CHECK(lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 { return static_cast<i64>(child.value()); }) ==
+              static_cast<i64>(child.value()));
+        CHECK(thread->native_frame.sp == stack);
+        CHECK(lb::take_vfork_stack() == 0);
+        CHECK(lb::linux_vfork<P>(kernel, pid, stack, [] { return i64{-11}; }) == -11 && lb::take_vfork_stack() == 0);
+        CHECK(kernel.posix().exit(child.value(), 0));
+        CHECK(kernel.posix().wait(pid, child.value()));
+    }
     auto exec = call(lu::Operation::execve, {hw::user_begin, hw::user_begin+8, hw::user_begin+16, 0}, -14);
     CHECK(std::get<0>(exec) == -14 && std::get<1>(exec) == 1 && std::get<2>(exec).number == OK_SYS_EXECVE);
     if (lu::Codec<P>::syscall_number(lu::Operation::wait4))

@@ -1216,6 +1216,9 @@ Status store(Pages &pages, uptr address, const void *data, usize count)
 i64 fork_process(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock *process,
                  [[maybe_unused]] sched::ThreadId calling_tid, bool &complete)
 {
+    // A vfork-style clone's child stack (linux_vfork), taken before any
+    // failure path so that it never outlives this call.
+    const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
     auto result = kernel.posix().fork(pid, false);
     if (!result)
         return error(result.status());
@@ -1283,6 +1286,8 @@ i64 fork_process(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBloc
         static_cast<void>(kernel.posix().wait(pid, child_pid));
         return error(copied);
     }
+    if (vfork_stack)
+        lu::NativeBridge<lu::configured_native_profile()>::set_stack_pointer(child->leader().native_frame, vfork_stack);
     if (auto status = encode_result(*child, child->leader().native_frame, 0); !status.ok())
     {
         finish(kernel, child_pid, 127);
