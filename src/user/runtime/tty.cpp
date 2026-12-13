@@ -214,11 +214,22 @@ bool tty_drain_outbox(Kernel &kernel)
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)
     {
         auto &terminal = scheduler.terminal_storage(index);
+        // The master writer's wake (outbox room), owed from the first take
+        // until the wake below returned (spec 4.10).
+        const auto writer_key = sched::SchedulerState::pty_wait_key(
+            {static_cast<u16>(index ? index - 1 : 0), 1, sched::private_pty::Side::master});
+        sched::OwedWakeBatch owed{scheduler.owed_wakes()};
+        bool owing = false;
         // An entry is taken under tty and sent after it: a send may run exit
         // and stop paths that release descriptions (lower ranks).
         const auto take = [&]() -> std::optional<sched::TerminalOutboxEntry> {
             const sched::TtyLock::Guard tty(scheduler.tty_lock());
             if (!terminal.outbox_count) return std::nullopt;
+            if (index && !owing)
+            {
+                owed.owe(static_cast<u8>(sched::ThreadWaitReason::pty_write), writer_key);
+                owing = true;
+            }
             return terminal.take_outbox();
         };
         auto entry = take();
@@ -236,9 +247,7 @@ bool tty_drain_outbox(Kernel &kernel)
         while (entry) entry = take();
 #endif
         // A master writer stopped at a full outbox (ISIG budget) may go on.
-        if (index)
-            scheduler.wake_waiters(sched::ThreadWaitReason::pty_write,
-                sched::SchedulerState::pty_wait_key({static_cast<u16>(index - 1), 1, sched::private_pty::Side::master}));
+        if (index) scheduler.wake_waiters(sched::ThreadWaitReason::pty_write, writer_key);
     }
     return drained;
 }

@@ -990,6 +990,11 @@ Status linux_udp_receive_post_arm(Kernel &kernel, const LinuxUdpReceiveWait &wai
 // Re-evaluates the receive waiters of UDP sockets whose readiness moved since
 // the previous pass, or of every socket once the executor's own readiness
 // moved (a link failure ends every wait).
+bool udp_executor_wake_owed(Kernel &kernel)
+{
+    const auto state = kernel.native_udp_executor().state();
+    return state.readiness_sequence != udp_executor_seen || state.failed != udp_executor_failed_seen;
+}
 Status notify_udp_receives(Kernel &kernel)
 {
     // Network service state (net/service_gate.hpp).

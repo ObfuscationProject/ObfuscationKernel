@@ -60,6 +60,12 @@ class TcpStreamWaits final
         const usize index = handle.kind == tcp::HandleKind::connection ? handle.slot : Table::connection_slots + handle.slot;
         return (u64{1} << 63) | index;
     }
+    // Whether the channel `key` (poll_channel_key) is owed a wake: its slot
+    // moved and the wait pass has not visited it yet (spec 4.10).
+    [[nodiscard]] bool wake_owed(u64 key) const
+    {
+        return service_.endpoints().changed_index(static_cast<usize>(key & ~(u64{1} << 63)));
+    }
     // Empty for a stream that has no endpoint yet (nothing to wake it).
     [[nodiscard]] std::optional<u64> poll_channel(TcpStreamHandle stream)
     {

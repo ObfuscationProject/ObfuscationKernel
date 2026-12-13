@@ -2000,7 +2000,13 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
         const TableHold table{task_table_};
         process->group_.id = static_cast<ProcessId>(pgid);
     }
-    if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
+    {
+        // A lost console authority's wake, owed until cancel_console_epoch
+        // woke the channel (spec 4.10).
+        OwedWakeBatch owed{owed_wakes_};
+        owed.owe(static_cast<u8>(ThreadWaitReason::console_read), process->console_epoch_);
+        if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
+    }
     return Status::success();
 }
 Result<ProcessId> SchedulerState::create_session(ProcessId caller)
@@ -2020,7 +2026,11 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
         process->group_.id = caller;
     }
     process->ctty_detached_ = false;
-    if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
+    {
+        OwedWakeBatch owed{owed_wakes_};
+        owed.owe(static_cast<u8>(ThreadWaitReason::console_read), process->console_epoch_);
+        if (console_input_.inherit(process->console_epoch_)) cancel_console_epoch(process->console_epoch_);
+    }
     return caller;
 }
 Status SchedulerState::preflight_replace_image(ProcessId pid, const arch::CpuContext &context) const

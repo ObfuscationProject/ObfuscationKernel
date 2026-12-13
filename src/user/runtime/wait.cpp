@@ -907,6 +907,41 @@ std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &
     return std::nullopt;
 }
 
+namespace
+{
+// Whether some producer still owes a wake to a channel of `wait` (spec
+// 4.10): a pipe, UNIX, PTY or console producer marked the channel under the
+// condition's lock and has not returned from wake_waiters yet; a UDP or TCP
+// slot moved and the network pass has not visited it yet (its change flag,
+// read under the network service gate like the readiness itself).
+bool poll_wake_owed(Kernel &kernel, const PollWait &wait)
+{
+    using Reason = sched::ThreadWaitReason;
+    PollChannels channels{};
+    bool unwatched = false;
+    const usize count = poll_channels(kernel, wait, channels, unwatched);
+    auto &scheduler = kernel.scheduler();
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto &channel = channels[i];
+        if (channel.reason == Reason::udp_receive)
+        {
+            const net::ServiceScope net;
+            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key)) || udp_executor_wake_owed(kernel))
+                return true;
+        }
+        else if (channel.reason == Reason::tcp_stream)
+        {
+            const net::ServiceScope net;
+            if (kernel.native_tcp_waits().wake_owed(channel.key)) return true;
+        }
+        else if (scheduler.wake_owed(channel.reason, channel.key))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
 void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen)
 {
     auto *thread = kernel.scheduler().current_thread();
@@ -923,8 +958,18 @@ void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen)
     if (wait.unwatched) return;
     const auto ready = poll_ready(kernel, wait);
     if (ready && ready.value() == 0) return;
-    smp::count_check(smp::KernelCheck::poll_audit_ready, "poll audit: readiness without a wake");
-    static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, wait.ready_source));
+    // Exact (spec 4.10). A producer marks the channel (or its change flag
+    // stands) from before its commit is visible until its wake_waiters
+    // returned. While some producer owes a channel of this wait its wake, the
+    // verdict waits: the wait stays parked like an unready one, and either
+    // that wake completes it or a later probe, after the mark settled, finds
+    // it still pending and counts it. With no wake owed, readiness that the
+    // read above saw came from a producer whose wake already returned without
+    // completing this wait: a lost wake, counted when this completion is the
+    // one that ends the wait (a wake that beat it is no loss).
+    if (poll_wake_owed(kernel, wait)) return;
+    if (kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, wait.ready_source))
+        smp::count_check(smp::KernelCheck::poll_audit_ready, "poll audit: readiness without a wake");
 }
 } // namespace runtime_detail
 } // namespace ok::user::native

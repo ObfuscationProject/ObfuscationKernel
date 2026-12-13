@@ -968,6 +968,10 @@ std::optional<i64> resume_futex(Kernel &kernel, sched::ProcessControlBlock &proc
 // The poll audit's probed waiter (spec 4.10): readiness no wake reported
 // completes its wait and counts poll_audit_ready.
 void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen);
+// Under the network service gate: whether the UDP executor's readiness moved
+// (transmit credit, link failure) since notify_udp_receives last woke every
+// socket's channel, a wake every UDP poll is still owed (spec 4.10).
+[[nodiscard]] bool udp_executor_wake_owed(Kernel &kernel);
 // Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();

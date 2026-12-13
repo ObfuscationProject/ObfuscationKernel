@@ -129,9 +129,11 @@ void SchedulerState::consume_unix_bytes(u16 pipe, usize count, u16 record)
 {
     if (!count || pipe >= pipes_.size()) return;
     UnixRightsRecord detached{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const PipeGuard guard(pipe_locks_[pipe]);
         detached = consume_unix_bytes_locked(pipe, count, record);
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     if (detached.used)
@@ -165,6 +167,7 @@ Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 
     }
     u16 pipe = invalid_description;
     usize count{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const OfdGuard table(ofd_table_);
         if (!canonical_unix_description(description))
@@ -214,6 +217,7 @@ Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 
         }
         buffer.size += count;
         ++buffer.revision;
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
@@ -333,6 +337,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
     UnixRightsRecord detached{};
     bool stale{};
     const char *why{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const FilesGuard files(resources.files_lock.lock());
         const OfdGuard table(ofd_table_);
@@ -368,6 +373,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
                 --active_unix_receives_;
                 // Held references become descriptor ownership without another fallible retain.
                 if (!peek) detached = consume_unix_bytes_locked(pipe, count, record);
+                if (!peek && count) owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
             }
         }
     }

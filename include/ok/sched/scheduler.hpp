@@ -20,6 +20,7 @@
 #include "ok/sched/terminal_open.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/wait_hash.hpp"
+#include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -1053,6 +1054,13 @@ class SchedulerState
     // the bucket holds no match. The caller holds the lock of the condition
     // it made true (today the kernel lock), never a task lock.
     void wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source = WakeSource::thread);
+    // The wakes producers owe between their commit and their wake_waiters
+    // (spec 4.10: the poll audit counts readiness only when none is owed).
+    [[nodiscard]] OwedWakes &owed_wakes() { return owed_wakes_; }
+    [[nodiscard]] bool wake_owed(ThreadWaitReason reason, u64 key) const
+    {
+        return owed_wakes_.owed(static_cast<u8>(reason), key);
+    }
     // Ready and timed-out waits completed so far, by wake source: the sum of
     // the per-CPU counters, each written only by its CPU.
     [[nodiscard]] u64 wakes(WakeSource source) const;
@@ -1525,6 +1533,8 @@ class SchedulerState
     void clear_association(TerminalRef ref, Terminal &target);
     [[nodiscard]] tty::Termios console_read_termios() const;
     void wake_pty(private_pty::Handle endpoint, u8 wakes);
+    // Under the tty lock: owes the channels wake_pty(endpoint, wakes) wakes.
+    static void owe_pty(OwedWakeBatch &owed, private_pty::Handle endpoint, u8 wakes);
     Status pty_terminal_check(const TerminalSubject &subject, ConsoleControlOperation operation);
     void terminal_changed(TerminalRef ref);
     Result<private_pty::Handle> bind_pty_multiplexer(u16 description, u32 uid, u32 gid);
@@ -1637,6 +1647,7 @@ class SchedulerState
     // Wait channels and the entries each thread slot's waits linked there
     // (written by the owner, or by the quiescer of a thread it retires).
     WaitChannels wait_channels_{};
+    OwedWakes owed_wakes_{};
     std::array<WaitLinks, max_thread_slots> wait_links_{};
     std::atomic<u32> unqueued_waits_{};
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,

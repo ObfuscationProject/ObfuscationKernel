@@ -165,6 +165,7 @@ Status SchedulerState::connect_unix_socket(u16 description, const fs::SocketPath
         return child.status();
     }
     u16 listener_description = invalid_description;
+    OwedWakeBatch owed{owed_wakes_};
     {
         // All fallible admission has completed. Queue ownership is published with
         // both transport endpoints, so data may precede accept without false EOF.
@@ -192,6 +193,7 @@ Status SchedulerState::connect_unix_socket(u16 description, const fs::SocketPath
             count_pipe_endpoints(*server_open, +1);
             listener->pending[listener->pending_count++] = child.value();
             listener_description = listener->description;
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), unix_listener_wait_key(listener_description));
         }
     }
     if (!listener)

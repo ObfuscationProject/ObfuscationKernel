@@ -88,6 +88,16 @@ Result<private_pty::Readiness> SchedulerState::pty_description_readiness(u16 id)
     const TtyLock::Guard tty(tty_lock_);
     return pty_transport_.readiness(open->pty_endpoint);
 }
+void SchedulerState::owe_pty(OwedWakeBatch &owed, private_pty::Handle endpoint, u8 wakes)
+{
+    auto master = endpoint, slave = endpoint;
+    master.side = private_pty::Side::master;
+    slave.side = private_pty::Side::slave;
+    if (wakes & private_pty::wake_master_read) owed.owe(static_cast<u8>(ThreadWaitReason::pty_read), pty_wait_key(master));
+    if (wakes & private_pty::wake_master_write) owed.owe(static_cast<u8>(ThreadWaitReason::pty_write), pty_wait_key(master));
+    if (wakes & private_pty::wake_slave_read) owed.owe(static_cast<u8>(ThreadWaitReason::pty_read), pty_wait_key(slave));
+    if (wakes & private_pty::wake_slave_write) owed.owe(static_cast<u8>(ThreadWaitReason::pty_write), pty_wait_key(slave));
+}
 void SchedulerState::wake_pty(private_pty::Handle endpoint, u8 wakes)
 {
     auto master = endpoint, slave = endpoint;
@@ -110,10 +120,14 @@ Result<usize> SchedulerState::read_pty_description(u16 id, std::span<std::byte> 
         return Status::bad_descriptor("description is not a readable retained raw PTY");
     const auto endpoint = open->pty_endpoint;
     const bool nonblocking = pty_nonblocking(*open);
-    // The PTY table under the tty lock; the wakes after it (A2).
+    // The PTY table under the tty lock; the wakes after it (A2), owed from
+    // the change (spec 4.10).
+    OwedWakeBatch owed{owed_wakes_};
     auto result = [&] {
         const TtyLock::Guard tty(tty_lock_);
-        return pty_transport_.read(endpoint, output, nonblocking);
+        auto read = pty_transport_.read(endpoint, output, nonblocking);
+        if (read) owe_pty(owed, endpoint, read.value().change.wakes);
+        return read;
     }();
     if (!result) return result.status();
     wake_pty(endpoint, result.value().change.wakes);
@@ -125,9 +139,12 @@ Result<usize> SchedulerState::write_pty_description(u16 id, std::span<const std:
     if (!open || !open->references || open->reservation || !open->writable || !open->pty_endpoint)
         return Status::bad_descriptor("description is not a writable retained raw PTY");
     const auto endpoint = open->pty_endpoint;
+    OwedWakeBatch owed{owed_wakes_};
     auto result = [&] {
         const TtyLock::Guard tty(tty_lock_);
-        return pty_transport_.write(endpoint, input);
+        auto written = pty_transport_.write(endpoint, input);
+        if (written) owe_pty(owed, endpoint, written.value().change.wakes);
+        return written;
     }();
     if (!result) return result.status();
     // Master input stores bytes in the slave's N_TTY: its readers are woken
@@ -161,6 +178,7 @@ Result<usize> SchedulerState::stage_pty_read(u16 id, private_pty::Handle endpoin
     const bool nonblocking = pty_nonblocking(*open);
     Result<private_pty::Transfer> dequeued{private_pty::Transfer{}};
     usize size{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const TtyLock::Guard tty(tty_lock_);
         auto prepared = pty_transport_.prepare_read(endpoint, count, nonblocking, timer_expired, timer);
@@ -178,6 +196,7 @@ Result<usize> SchedulerState::stage_pty_read(u16 id, private_pty::Handle endpoin
             return size;
         }
         dequeued = planned.commit();
+        if (dequeued) owe_pty(owed, endpoint, dequeued.value().change.wakes);
     }
     if (!dequeued) return dequeued.status();
     if (dequeued.value().bytes != size) return Status::fault("PTY read dequeued another size");
@@ -208,9 +227,12 @@ Result<usize> SchedulerState::commit_pty_read(PreparedPtyRead &preview)
     const auto endpoint = preview.endpoint();
     // The revision check and the dequeue under the tty lock: a preview another
     // reader overtook since its copy fails with busy and is prepared again.
+    OwedWakeBatch owed{owed_wakes_};
     const auto result = [&] {
         const TtyLock::Guard tty(tty_lock_);
-        return preview.commit();
+        auto committed = preview.commit();
+        if (committed) owe_pty(owed, endpoint, committed.value().change.wakes);
+        return committed;
     }();
     if (!result) return result.status();
     wake_pty(endpoint, result.value().change.wakes);
@@ -254,10 +276,12 @@ Status SchedulerState::bind_pty_slave(u16 id, private_pty::Handle slave)
     if (!pty_bindable(open)) return Status::invalid_argument("PTY open needs a fresh provider-free description");
     if (slave.side != private_pty::Side::slave) return Status::invalid_argument("PTY open names a slave endpoint");
     private_pty::Change change{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const TtyLock::Guard tty(tty_lock_);
         if (auto status = pty_transport_.admit_open(slave); !status) return status;
         change = pty_transport_.attach(slave);
+        owe_pty(owed, slave, change.wakes);
         open->pty_endpoint = slave;
     }
     wake_pty(slave, change.wakes);

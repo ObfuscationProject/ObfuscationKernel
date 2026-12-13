@@ -44,9 +44,14 @@ Status SchedulerState::revoke_console(u32 expected_epoch)
 {
     auto *caller = console_caller();
     if (!caller) return Status::denied("console revoke requires a running user owner");
+    // The console channel's wake (lost authority), owed from the revoke
+    // until cancel_console_epoch woke it (spec 4.10).
+    OwedWakeBatch owed{owed_wakes_};
     const auto status = [&] {
         const TtyLock::Guard tty(tty_lock_);
-        return console_input_.revoke(caller->pid(), expected_epoch);
+        auto revoked = console_input_.revoke(caller->pid(), expected_epoch);
+        if (revoked) owed.owe(static_cast<u8>(ThreadWaitReason::console_read), expected_epoch);
+        return revoked;
     }();
     if (status)
     {
@@ -602,10 +607,13 @@ void SchedulerState::cancel_console_epoch(u32 epoch)
 void SchedulerState::retire_console_process(ProcessId pid)
 {
     u32 epoch{};
+    OwedWakeBatch owed{owed_wakes_};
     const bool retired = [&] {
         const TtyLock::Guard tty(tty_lock_);
         epoch = console_input_.epoch();
-        return console_input_.retire(pid);
+        const bool done = console_input_.retire(pid);
+        if (done) owed.owe(static_cast<u8>(ThreadWaitReason::console_read), epoch);
+        return done;
     }();
     if (retired)
     {

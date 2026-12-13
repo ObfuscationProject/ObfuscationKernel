@@ -255,6 +255,9 @@ Status SchedulerState::release_description(u16 id)
     OpenFileDescription retired{};
     bool last{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
+    // The peers' wakes (pipe ends, PTY endpoints), owed from the change they
+    // report until wake_waiters returned (spec 4.10).
+    OwedWakeBatch owed{owed_wakes_};
     {
         const OfdGuard table(ofd_table_);
         auto *open = open_description(id);
@@ -267,6 +270,12 @@ Status SchedulerState::release_description(u16 id)
         {
             pipe = open->pipe;
             unix_write_pipe = open->unix_write_pipe;
+            for (const auto index : {pipe, unix_write_pipe})
+                if (index < pipes_.size())
+                {
+                    owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), index);
+                    owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), index);
+                }
             count_pipe_endpoints(*open, -1);
         }
         if (open->references == 0 && id >= 3)
@@ -298,6 +307,7 @@ Status SchedulerState::release_description(u16 id)
             const auto retired_pty = [&] {
                 const TtyLock::Guard tty(tty_lock_);
                 auto retired = pty_transport_.retire(pty_endpoint);
+                if (retired) owe_pty(owed, pty_endpoint, private_pty::wake_all);
                 // Linux devpts_pty_kill: /dev/pts/N goes with the master's last open.
                 if (retired && master && retired.value().master_retired)
                 {
@@ -766,6 +776,9 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         return Status::invalid_argument("invalid pipe");
     UnixRightsRecord detached{};
     usize count{};
+    // The writers' wake, owed from the dequeue until wake_waiters returned
+    // (spec 4.10).
+    OwedWakeBatch owed{owed_wakes_};
     {
         const PipeGuard guard(pipe_locks_[pipe]);
         auto &buffer = pipes_[pipe];
@@ -789,6 +802,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         for (usize i = 0; i < count; ++i)
             out[i] = buffer.data[(buffer.head + i) % pipe_capacity];
         detached = consume_unix_bytes_locked(pipe, count, record);
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     if (detached.used)
@@ -809,6 +823,7 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
     if (pipe >= pipes_.size())
         return Status::invalid_argument("invalid pipe");
     usize count{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const PipeGuard guard(pipe_locks_[pipe]);
         auto &buffer = pipes_[pipe];
@@ -828,8 +843,10 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
             buffer.data[(buffer.head + buffer.size + i) % pipe_capacity] = in[i];
         buffer.size += count;
         ++buffer.revision;
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
-    // A2: the data is visible under the pipe lock before the channel is woken.
+    // A2: the data is visible under the pipe lock before the channel is woken,
+    // and the wake is owed from there (spec 4.10).
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
 }

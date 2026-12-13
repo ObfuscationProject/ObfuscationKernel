@@ -147,6 +147,13 @@ class NativeUdpService final
             }
         return count;
     }
+    // Whether socket slot `slot` (1-based, the UDP poll channel key) has a
+    // readiness move take_changed has not visited yet: a wake its channel is
+    // still owed (spec 4.10).
+    [[nodiscard]] bool changed_slot(usize slot) const
+    {
+        return slot >= 1 && slot <= sockets_.size() && sockets_[slot - 1].changed;
+    }
     [[nodiscard]] u64 dropped_frames() const { return dropped_frames_; }
     [[nodiscard]] const NativeUdpLink &link() const { return link_; }
     [[nodiscard]] bool configured() const { return configured_; }
