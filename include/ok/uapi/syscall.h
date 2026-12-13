@@ -247,7 +247,9 @@
 #define OK_ENOMEM 12
 #define OK_EACCES 13
 #define OK_EFAULT 14
+#define OK_EBUSY 16
 #define OK_EEXIST 17
+#define OK_ENODEV 19
 #define OK_EINVAL 22
 #define OK_ENOTTY 25
 #define OK_ENOSPC 28
