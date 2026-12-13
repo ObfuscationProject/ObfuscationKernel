@@ -540,11 +540,16 @@ merge; behavior in `docs/modules/display-input.md`):
 - The kernel keeps its text rescue GUI (ramfb console, VGA text) and rescue
   keyboards (PC i8042, first Virtio keyboard/mouse of the virt boards); the
   product drivers (virtio-gpu, ramfb, virtio-input, PS/2) are OS modules.
-- Remaining: poll/select readiness and blocking reads on display/input
-  descriptors; lease revocation (rescue key, `LEASE_REVOKED` events); mode
-  setting and zero-copy scanout; device detach; retiring the `src/driver`
-  model drivers (virtio-gpu, PS/2, USB HID) once the debug suite's coverage
-  fields move to the module evidence; USB HID needs an OS xHCI driver.
+- Also landed: poll/select readiness and blocking reads on display and input
+  descriptors (`ThreadWaitReason::device_read`, a per-step service pass that
+  drains input devices while a lease is held), lease revocation by the rescue
+  chord Ctrl+Alt+Backspace (`LEASE_REVOKED`, ramfb and the lent i8042 back to
+  the rescue console), mode lists and mode setting, eight input nodes. The OS
+  worktree adds the PS/2 mouse, xHCI and USB HID modules and virtio-gpu modes.
+- Remaining: mapping a PCIe window on the Arm and RISC-V virt boards so OS
+  PCI drivers (xHCI) reach their devices; zero-copy scanout; device detach;
+  retiring the `src/driver` model drivers (virtio-gpu, PS/2, USB HID) once
+  the debug suite's coverage fields move to the module evidence.
 
 ## P3 and later
 
