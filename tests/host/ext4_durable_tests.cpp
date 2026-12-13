@@ -847,6 +847,53 @@ int main(int argc, char **argv)
         save(argv[1], disk.image());
         return 0;
     }
+    if (mode == "age")
+    {
+        // D12: the housekeeping hook drives commit_due() with monotonic time;
+        // an idle batch commits once it is batch_seconds old, an overwrite
+        // that staged nothing still goes home, and a failing hook is dropped.
+        struct Context
+        {
+            fs::Ext4FileSystem *filesystem;
+            usize calls;
+        } context{&filesystem, 0};
+        fs::set_storage_housekeeping(
+            [](void *raw, u64 now) {
+                auto &c = *static_cast<Context *>(raw);
+                ++c.calls;
+                return c.filesystem->commit_due(now);
+            },
+            &context);
+        constexpr u64 second = 1'000'000'000u;
+        CHECK_OK(fs::run_storage_housekeeping(100 * second));
+        const auto base = filesystem.durable_report().commits;
+        auto *root = filesystem.root();
+        { auto file = make(*root, "aged.txt"); write_all(*file.node, 0, "batched by age"); }
+        CHECK(filesystem.durable_report().staged_blocks || filesystem.durable_report().dirty_pages);
+        CHECK_OK(fs::run_storage_housekeeping(100 * second + second / 2)); // inside the interval: not called
+        CHECK(context.calls == 1);
+        CHECK_OK(fs::run_storage_housekeeping(103 * second));
+        CHECK(context.calls == 2 && filesystem.durable_report().commits == base);
+        CHECK_OK(fs::run_storage_housekeeping(105 * second + second / 10));
+        auto report = filesystem.durable_report();
+        CHECK(report.commits == base + 1 && !report.staged_blocks && !report.dirty_pages);
+        // An overwrite inside an allocated block: dirty page only (write-back) or nothing staged.
+        { auto file = find(*root, "aged.txt"); CHECK_OK(file->write(0, bytes("BATCHED"))); }
+        CHECK_OK(fs::run_storage_housekeeping(106 * second));
+        CHECK_OK(fs::run_storage_housekeeping(112 * second));
+        report = filesystem.durable_report();
+        CHECK(!report.staged_blocks && !report.dirty_pages);
+        fs::set_storage_housekeeping(
+            [](void *, u64) { return Status::io_error("injected housekeeping failure"); }, nullptr);
+        CHECK(fs::run_storage_housekeeping(200 * second).code() == StatusCode::io_error);
+        CHECK_OK(fs::run_storage_housekeeping(300 * second)); // dropped after its failure
+        fs::set_storage_housekeeping(nullptr, nullptr);
+        std::printf("PASS durable age: idle batch committed at 5 s by the housekeeping hook, overwrite written home, "
+                    "failing hook reported once and dropped (%llu commits)\n",
+                    static_cast<unsigned long long>(report.commits));
+        save(argv[1], disk.image());
+        return 0;
+    }
     if (mode == "freeze")
     {
         // The shutdown seal: refused while a root reference is held, then a

@@ -527,6 +527,7 @@ void Ext4FileSystem::journal_abort()
     undo_count_ = undo_base_ = 0;
     undo_overflow_ = false;
     batch_pending_ = 0;
+    batch_clock_ = false;
     batch_freed_ = 0;
 }
 
@@ -613,13 +614,11 @@ bool Ext4FileSystem::batch_due() const
         return true;
     if (write_back() && report_.dirty_pages * 2 > cache_account_.limit())
         return true;
-    if (batch_seconds_ && batch_clock_)
-        if (auto sample = arch::realtime_sample(); sample)
-        {
-            const i64 now = sample.value().value.seconds;
-            if (now < batch_started_ || now - batch_started_ >= static_cast<i64>(batch_seconds_))
-                return true;
-        }
+    // Age, on the last monotonic time commit_due() was given.
+    if (batch_seconds_ && batch_clock_ && clock_known_)
+        if (clock_ns_ < batch_started_ns_ ||
+            clock_ns_ - batch_started_ns_ >= u64{batch_seconds_} * 1'000'000'000u)
+            return true;
     return false;
 }
 
@@ -630,11 +629,13 @@ Status Ext4FileSystem::batch_finish()
         undo_active_ && (undo_mutated_ || transaction_count_ > undo_base_ || undo_count_ || undo_overflow_);
     if (mutated)
     {
+        // The batch's age counts from the last housekeeping time (at most
+        // one housekeeping interval early); without one the first
+        // housekeeping call that sees the batch starts it.
         if (!batch_pending_)
         {
-            auto sample = arch::realtime_sample();
-            batch_clock_ = static_cast<bool>(sample);
-            batch_started_ = sample ? sample.value().value.seconds : 0;
+            batch_clock_ = clock_known_;
+            batch_started_ns_ = clock_ns_;
         }
         ++batch_pending_;
     }
@@ -698,6 +699,7 @@ Status Ext4FileSystem::journal_commit()
         undo_count_ = undo_base_ = 0;
         report_.batched_operations += batch_pending_;
         batch_pending_ = 0;
+        batch_clock_ = false;
         batch_freed_ = 0;
         if (write_back())
             if (auto status = cache_writeback_all(); !status)
@@ -841,6 +843,7 @@ Status Ext4FileSystem::journal_commit()
     ++report_.commits;
     report_.batched_operations += batch_pending_;
     batch_pending_ = 0;
+    batch_clock_ = false;
     batch_freed_ = 0;
     return Status::success();
 }

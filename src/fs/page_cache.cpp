@@ -18,6 +18,35 @@ memory::MemoryManager *storage_page_memory()
     return storage_memory;
 }
 
+namespace
+{
+StorageHousekeeping housekeeping_hook{};
+void *housekeeping_context{};
+u64 housekeeping_last{};
+bool housekeeping_ran{};
+} // namespace
+
+void set_storage_housekeeping(StorageHousekeeping hook, void *context)
+{
+    housekeeping_hook = hook;
+    housekeeping_context = context;
+    housekeeping_ran = false;
+}
+
+Status run_storage_housekeeping(u64 now_ns)
+{
+    if (!housekeeping_hook)
+        return Status::success();
+    if (housekeeping_ran && now_ns >= housekeeping_last && now_ns - housekeeping_last < storage_housekeeping_interval_ns)
+        return Status::success();
+    housekeeping_ran = true;
+    housekeeping_last = now_ns;
+    const auto status = housekeeping_hook(housekeeping_context, now_ns);
+    if (!status)
+        housekeeping_hook = nullptr;
+    return status;
+}
+
 FilePageCache::~FilePageCache()
 {
     // Best effort: pinned or dirty pages stay owned rather than freed under a user.

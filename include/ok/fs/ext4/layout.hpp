@@ -163,8 +163,9 @@ struct Ext4MountOptions
     memory::MemoryManager *page_memory{nullptr};
     u32 cache_pages{1024};
     // Batching: the running transaction commits after this many mutating
-    // operations or this many seconds of age (checked at operation
-    // boundaries and by commit_due()), on journal pressure and on sync/fsync.
+    // operations, after this many seconds of age (measured on the monotonic
+    // clock commit_due() is given; 0 disables), on journal pressure and on
+    // sync/fsync.
     // 1 operation commits every operation (no batching).
     u32 batch_operations{32};
     u32 batch_seconds{5};
@@ -314,8 +315,10 @@ class Ext4FileSystem final
     Status sync();
     [[nodiscard]] Result<FilesystemStatistics> statistics() const;
     [[nodiscard]] Ext4DurableReport durable_report() const;
-    // Commits the running batch if it is due by age; for a periodic caller.
-    Status commit_due();
+    // The periodic driver (fs::run_storage_housekeeping): commits the running
+    // batch, or writes dirty pages home, once it is due by age on the
+    // caller's monotonic clock `now_ns`, or by size or pressure.
+    Status commit_due(u64 now_ns);
     // Durable profile: a counted reference for VirtualFileSystem::mount_owned.
     [[nodiscard]] Result<MountedRootReference> retain_root();
     // Clean seal for shutdown: once every root reference is released (the
@@ -563,8 +566,8 @@ class Ext4FileSystem final
     usize undo_count_{0}, undo_base_{0};
     bool undo_active_{false}, undo_overflow_{false}, undo_mutated_{false};
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
-    i64 batch_started_{0};
-    bool batch_clock_{false};
+    u64 batch_started_ns_{0}, clock_ns_{0};
+    bool batch_clock_{false}, clock_known_{false};
     memory::MemoryManager *cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};

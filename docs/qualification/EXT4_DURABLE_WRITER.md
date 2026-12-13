@@ -27,10 +27,10 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D7 | Symbolic links (fast and one-block) on the durable profile; uninitialised block/inode groups, `itable_unused`, `flex_bg`, `resize_inode`, `dir_nlink`, `extra_isize`, `huge_file`, `ext_attr` (no EA blocks) | landed |
 | D8 | Power-cut replay matrix: hosted with four survival policies and e2fsck; debug-kernel test point on ten profiles | landed |
 | D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
-| D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age checked at operation boundaries and by `commit_due()`, on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
-| D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory | landed |
+| D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
+| D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
 | D11 | 64-bit group descriptors, `uninit_bg` crc16 descriptors, `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file` | open (P4/M10 breadth) |
-| D12 | A periodic caller of `commit_due()` (kernel timer or OS service) so an idle batch commits by age | open |
+| D12 | Age driver: the kernel main loop calls the registered storage housekeeping hook (`fs::set_storage_housekeeping`) at most once a second with the monotonic time; the OS hook calls `commit_due(now_ns)`, so an idle batch commits within `batch_seconds` plus one second. A failing hook is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and dropped | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
 `rootfs-ext4` default with `rootfs-ext4-legacy` kept, boot routing of
@@ -112,8 +112,9 @@ committed transaction stays consistent on disk for recovery.
 
 An operation that returns success is durable once its batch commits: on sync
 or fsync of any file (the whole batch), on `freeze_clean()`, after
-`batch_operations` mutating operations, after `batch_seconds` (checked when an
-operation ends or `commit_due()` runs), or on pressure. A crash loses at most
+`batch_operations` mutating operations, after `batch_seconds` of age (on the
+monotonic time of the housekeeping pass, within one more second), or on
+pressure. Without a housekeeping driver only size, pressure and sync commit. A crash loses at most
 the uncommitted batch, and recovery always lands on an operation boundary that
 ended a batch. `batch_operations = 1` restores one transaction per operation.
 
@@ -157,6 +158,9 @@ Kept separate; none of them is physical power loss on hardware.
     forced commit; `e2fsck -fn` clean afterwards.
   - Clean seal: `freeze_clean()` refused while a root reference is held, then a
     clean volume (journal start 0, no needs_recovery) and refused writes.
+  - Age (D12): through the housekeeping hook, an idle batch stays staged
+    before 5 s and commits after; an overwrite with nothing staged goes home;
+    a failing hook is reported once and dropped.
   - Refusals without a single write: default `mke2fs -t ext4`, a corrupted
     superblock checksum.
 - **Linux round trip** (`scripts/test_ext4_linux_roundtrip.py`,
@@ -190,11 +194,8 @@ Kept separate; none of them is physical power loss on hardware.
 
 ## Known limits
 
-- An idle batch commits by age only when the next operation ends or someone
-  calls `commit_due()`; no periodic caller is wired yet (D12).
-- In a guest, `service-ctl halt` passes the storage preflight on the durable
-  root but the native runtime's retirement check fails first (`native
-  shutdown retains page or shared-file ownership`: three native object pages
-  stay, with or without write-back), so the seal is proven hosted only.
+- The age of a batch counts from the housekeeping pass before its first
+  operation, so it can commit up to one second early; it never commits late
+  by more than one housekeeping interval while the main loop runs.
 - Allocation is first fit; no reservation or locality goal.
 - 31-byte VFS names and the 128-entry node cache are VFS limits, not ext4's.

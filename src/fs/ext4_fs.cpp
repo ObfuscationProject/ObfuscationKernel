@@ -399,6 +399,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
         undo_active_ = undo_overflow_ = false;
         batch_operations_ = 1;
         batch_seconds_ = batch_pending_ = 0;
+        batch_clock_ = clock_known_ = false;
+        batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
         std::array<std::byte, 1024> super{};
         if (auto status = device.read_blocks(2, super); !status.ok())
@@ -627,11 +629,20 @@ Ext4DurableReport Ext4FileSystem::durable_report() const
     report.cached_pages = static_cast<u32>(cache_account_.used());
     return report;
 }
-Status Ext4FileSystem::commit_due()
+Status Ext4FileSystem::commit_due(u64 now_ns)
 {
     return operation(nullptr, [&]() -> Status {
-        if (!durable() || !writable_ || (!transaction_count_ && !report_.dirty_pages))
+        if (!durable() || !writable_)
             return Status::success();
+        clock_ns_ = now_ns;
+        clock_known_ = true;
+        if (!transaction_count_ && !report_.dirty_pages)
+            return Status::success();
+        if (!batch_clock_)
+        {
+            batch_clock_ = true;
+            batch_started_ns_ = now_ns;
+        }
         if (!batch_due())
             return Status::success();
         return data_flush();

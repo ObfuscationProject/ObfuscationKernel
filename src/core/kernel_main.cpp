@@ -1,4 +1,6 @@
 #include "ok/arch/arch.hpp"
+#include "ok/arch/clock.hpp"
+#include "ok/fs/page_cache.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
@@ -107,6 +109,14 @@ namespace ok::detail
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
         static_cast<void>(ok::ok_step_userland());
+        // Storage housekeeping: the root provider's batch commits by age.
+        if (auto now = ok::arch::monotonic_nanoseconds(); now)
+            if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
+            {
+                platform_write("OK_STORAGE_HOUSEKEEPING failed=");
+                platform_write(status.message());
+                platform_write("\n");
+            }
         shutdown_boundary();
 #if defined(OK_SMP_HOTPLUG_TEST)
         // Debug knob: cycles the highest secondary CPU while userland runs.

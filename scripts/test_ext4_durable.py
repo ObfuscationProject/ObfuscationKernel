@@ -204,6 +204,14 @@ def freeze(app, tmp, mode):
     print(f'{out} [{mode}]; e2fsck -fn clean, journal empty', flush=True)
 
 
+def age(app, tmp, mode):
+    image = tmp / f'age-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'age'], mode=mode).stdout.strip()
+    fsck_clean(image, f'age {mode}')
+    print(f'{out} [{mode}]; e2fsck -fn clean', flush=True)
+
+
 def refusals(app, tmp):
     default = tmp / 'default.img'
     run(['mke2fs', '-q', '-t', 'ext4', default, '16M'])
@@ -260,6 +268,8 @@ def main():
         enospc(app, tmp, '1024', mode)
     for mode in ('batched', 'per-op'):
         freeze(app, tmp, mode)
+    for mode in ('batched', 'nocache'):
+        age(app, tmp, mode)
     refusals(app, tmp)
     print('PASS hosted durable ext4 lanes (scope=model; no guest or hardware)', flush=True)
 
