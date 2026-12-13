@@ -30,8 +30,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+
+static char cmdline_text[1024];
 
 static void say(const char *format, ...)
 {
@@ -263,13 +266,48 @@ static void linux_workload(void)
     }
     if (exists("/mnt/shrink.bin"))
         must(unlink("/mnt/shrink.bin") == 0, "unlink durable shrink");
+    /* Two files with the same large attribute: ext4 shares one EA block
+     * (h_refcount 2) between them. */
+    unsigned char blob[1000];
+    pattern(blob, sizeof(blob), 77);
+    /* Only with the ext_attr feature (the gate asks for it per profile). */
+    if (strstr(cmdline_text, "okxattr=1"))
+    {
+        write_file("/mnt/linux/xattr-a", 100, 5);
+        write_file("/mnt/linux/xattr-b", 200, 6);
+        must(setxattr("/mnt/linux/xattr-a", "user.blob", blob, sizeof(blob), 0) == 0, "setxattr a");
+        must(setxattr("/mnt/linux/xattr-b", "user.blob", blob, sizeof(blob), 0) == 0, "setxattr b");
+    }
     sync();
+}
+
+/* The shared attribute must still read back on whichever file remains. */
+static void report_xattrs(void)
+{
+    static const char *paths[] = {"/mnt/linux/xattr-a", "/mnt/linux/xattr-b"};
+    unsigned char blob[1000], got[1100];
+    pattern(blob, sizeof(blob), 77);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (!exists(paths[i]))
+            continue;
+        ssize_t size = getxattr(paths[i], "user.blob", got, sizeof(got));
+        say("OK_XATTR path=%s ok=%d\n", paths[i] + 4, size == (ssize_t)sizeof(blob) && !memcmp(got, blob, sizeof(blob)));
+    }
 }
 
 static void dirty_workload(void)
 {
     if (!exists("/mnt/dirty"))
         must(mkdir("/mnt/dirty", 0755) == 0, "mkdir dirty");
+    /* An open, unlinked file at the kill: an orphan to reclaim (in the
+     * orphan file when the feature is on, else on the classic list). */
+    write_file("/mnt/dirty/held", 20000, 3);
+    int held = open("/mnt/dirty/held", O_RDWR | O_CLOEXEC);
+    must(held >= 0, "open held");
+    must(unlink("/mnt/dirty/held") == 0, "unlink held");
+    must(write(held, "still open", 10) == 10, "write held");
+    sync();
     for (unsigned i = 0;; ++i)
     {
         char path[96];
@@ -299,11 +337,11 @@ int main(void)
         dup2(console, 1);
         dup2(console, 2);
     }
-    char cmdline[1024] = {0};
+    char *cmdline = cmdline_text;
     int fd = open("/proc/cmdline", O_RDONLY);
     if (fd >= 0)
     {
-        ssize_t got = read(fd, cmdline, sizeof(cmdline) - 1);
+        ssize_t got = read(fd, cmdline, sizeof(cmdline_text) - 1);
         if (got > 0)
             cmdline[got] = 0;
         close(fd);
@@ -334,6 +372,7 @@ int main(void)
     if (!strcmp(selected, "dirty"))
         dirty_workload();
     print_tree("before");
+    report_xattrs();
     if (!strcmp(selected, "write"))
     {
         linux_workload();

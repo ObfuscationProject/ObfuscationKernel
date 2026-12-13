@@ -176,7 +176,7 @@ def booted_guest(record, start):
 
 
 class Linux:
-    def __init__(self, args, linux_dir, initrd, image, mode, log):
+    def __init__(self, args, linux_dir, initrd, image, mode, log, xattr=False):
         self.log = log
         self.serial = bytearray()
         # The guest clock runs two minutes behind the host: the RTC rounds
@@ -186,7 +186,7 @@ class Linux:
         self.argv = [str(args.qemu), '-machine', 'pc', '-m', '512M', '-nographic', '-no-reboot', '-nic', 'none',
                      '-rtc', f'base={base}',
                      '-kernel', str(linux_dir / 'vmlinuz'), '-initrd', str(initrd),
-                     '-append', f'console=ttyS0 panic=-1 loglevel=4 okmode={mode}',
+                     '-append', f'console=ttyS0 panic=-1 loglevel=4 okmode={mode} okxattr={int(xattr)}',
                      '-drive', f'file={image},format=raw,if=virtio']
         COMMANDS.append(' '.join(self.argv))
         self.process = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -253,22 +253,30 @@ def same(label, mine, theirs):
         raise SystemExit(f'FAIL {label}: trees differ; only Linux: {missing}; only durable writer: {extra}')
 
 
-def lane(args, app, linux_dir, initrd, out, block_size, profile, seeds, record):
-    label = f'{profile}/{block_size}'
+def lane(args, app, linux_dir, initrd, out, block_size, profile, seeds, record, size='64M'):
+    label = f'{profile}/{block_size}' + ('' if size == '64M' else f'/{size}')
     image = out / f'linux-{profile}-{block_size}.img'
-    durable.mkfs(image, block_size, durable.PROFILES[profile], '64M', 16384)
+    durable.mkfs(image, block_size, durable.PROFILES[profile], size, 16384)
     print(run([app, image, 'write']).stdout.strip().splitlines()[-1], f'[{label}]', flush=True)
     durable.fsck_clean(image, f'{label} after durable write')
     mine = ours(app, image)
     durable.fsck_clean(image, f'{label} after durable tree')
+    xattr = 'ext_attr' in durable.PROFILES[profile]
     guest = booted_guest(record, lambda: Linux(args, linux_dir, initrd, image, 'write',
-                                               out / f'{profile}-{block_size}-write.log'))
+                                               out / f'{profile}-{block_size}-write.log', xattr))
     guest.finish(args.timeout)
     same(f'{label} Linux reads the durable image', mine, guest.tree('before'))
     after = guest.tree('after')
     durable.fsck_clean(image, f'{label} after Linux writes')
     same(f'{label} durable writer reads Linux writes', ours(app, image), after)
     durable.fsck_clean(image, f'{label} after durable read-back')
+    if xattr:
+        shared = re.search(r'File ACL: (\d+)', durable.debugfs(image, 'stat /linux/xattr-a'))
+        shared_b = re.search(r'File ACL: (\d+)', durable.debugfs(image, 'stat /linux/xattr-b'))
+        if not shared or not shared_b or shared[1] != shared_b[1] or shared[1] == '0':
+            raise SystemExit(f'FAIL {label}: Linux did not share one EA block between the attribute files')
+        ours(app, image, 'linux-attributes')
+        durable.fsck_clean(image, f'{label} after durable release of a shared EA block')
     run([app, image, 'extend'])
     durable.fsck_clean(image, f'{label} after durable extend on Linux image')
     mine = ours(app, image)
@@ -276,6 +284,8 @@ def lane(args, app, linux_dir, initrd, out, block_size, profile, seeds, record):
                                                out / f'{profile}-{block_size}-reread.log'))
     guest.finish(args.timeout)
     same(f'{label} Linux reads the durable extension', mine, guest.tree('before'))
+    if xattr and (b'OK_XATTR path=/linux/xattr-b ok=1' not in guest.serial or b'xattr-a' in guest.serial):
+        raise SystemExit(f'FAIL {label}: the kept shared attribute did not read back on Linux')
     durable.fsck_clean(image, f'{label} after Linux re-read')
     print(f'PASS linux round trip {label}: durable->Linux {len(mine)} nodes, Linux->durable '
           f'{len(after)} nodes, e2fsck -fn clean at every step', flush=True)
@@ -347,8 +357,10 @@ def main():
               'e2fsck': subprocess.run(['e2fsck', '-V'], capture_output=True, text=True).stderr.splitlines()[0],
               'round_trips': [], 'dirty': [], 'restarts': [], 'commands': COMMANDS, 'status': 'running'}
     try:
-        for block_size, profile in (('4096', 'csum-htree'), ('1024', 'csum-htree'), ('4096', 'plain-journal')):
-            lane(args, app, args.linux_dir, initrd, out, block_size, profile, args.seeds, record)
+        for block_size, profile, size in (('4096', 'csum-htree', '64M'), ('1024', 'csum-htree', '64M'),
+                                          ('4096', 'plain-journal', '64M'), ('1024', 'wide', '300M'),
+                                          ('4096', 'uninit', '64M'), ('4096', 'modern', '64M')):
+            lane(args, app, args.linux_dir, initrd, out, block_size, profile, args.seeds, record, size)
         record['status'] = 'passed'
         print('PASS Linux ext4 round trip and dirty-journal replay (Debian '
               f'{manifest["release"]} in QEMU, durable writer hosted)', flush=True)

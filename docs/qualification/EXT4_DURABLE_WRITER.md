@@ -29,7 +29,8 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
 | D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
 | D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
-| D11 | 64-bit group descriptors, `uninit_bg` crc16 descriptors, `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file` | open (P4/M10 breadth) |
+| D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir` | landed except inline data |
+| D11b | `inline_data` (files and directories in `i_block` plus `system.data`) | open |
 | D12 | Age driver: the kernel main loop calls the registered storage housekeeping hook (`fs::set_storage_housekeeping`) at most once a second with the monotonic time; the OS hook calls `commit_due(now_ns)`, so an idle batch commits within `batch_seconds` plus one second. A failing hook is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and dropped | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
@@ -38,24 +39,38 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
 
 ## Admission (durable profile)
 
-- compat: `has_journal` (required), `ext_attr`, `resize_inode`, `dir_index`.
-- incompat: `filetype` and `extents` (required), `recover`, `flex_bg`,
-  `csum_seed`. Refused: `64bit`, `meta_bg`, `mmp`, `inline_data`, `largedir`,
-  `encrypt`, `casefold`, external journals and everything else.
-- ro_compat: `sparse_super`, `large_file`, `huge_file`, `dir_nlink`,
-  `extra_isize`, `metadata_csum`. Refused: `gdt_csum`, `bigalloc`, `quota`,
-  `project`, `orphan_present` and the rest.
-- Linux creator OS, dynamic revision, 32-byte descriptors, at most 32 groups,
-  internal journal inode 8 mapped by at most eight extents (depth 0 or 1),
-  JBD2 v2 superblock with only `revoke`, `64bit` and `checksum v3`.
+- compat: `has_journal` (required), `ext_attr`, `resize_inode`, `dir_index`,
+  `orphan_file`.
+- incompat: `filetype` and `extents` (required), `recover`, `64bit`,
+  `flex_bg`, `csum_seed`, `largedir`. Refused: `meta_bg`, `mmp`,
+  `inline_data`, `encrypt`, `casefold`, external journals and everything else.
+- ro_compat: `sparse_super`, `large_file`, `huge_file`, `gdt_csum`
+  (uninit_bg), `dir_nlink`, `extra_isize`, `metadata_csum`, `orphan_present`.
+  Refused: `bigalloc`, `quota`, `project` and the rest.
+- Linux creator OS, dynamic revision, 32-byte descriptors or 64-byte ones
+  with `64bit` (every high half zero: below 2^32 blocks), at most 1024 groups
+  (the descriptor table may span blocks), internal journal inode 8 mapped by
+  at most eight extents (depth 0 or 1), JBD2 v2 superblock with only
+  `revoke`, `64bit` and `checksum v3`.
+- Extended-attribute blocks are preserved: a file, directory or symlink with
+  one is written, renamed and truncated with the block untouched; releasing
+  the inode drops one `h_refcount` (checksum updated) and frees the block at
+  zero. In-inode attributes are kept as they are. Attributes are not exposed
+  through the VFS.
+- `orphan_file`: entries Linux left in the orphan file are reclaimed at a
+  writable mount (block checksums verified and rewritten) and
+  `orphan_present` is cleared; the writer keeps its own orphans on the
+  classic `s_last_orphan` list, which Linux and e2fsck also process.
+- `largedir`: lookups and insertion handle two htree node levels; a full root
+  over one node level gains the second level, and a full middle node splits
+  into the root. Directories stay below 4 GiB.
 - Checksums are verified on read: superblock and descriptors at mount, inodes
   on every read, extent blocks along a mapping, directory leaves and index
   blocks on every directory read. A mismatch is an I/O error, not a repair.
 
-`mke2fs -t ext4` defaults (`64bit`, `orphan_file`) are therefore refused; the
-OS profile is `has_journal,extent,filetype,sparse_super,large_file,
-metadata_csum,dir_index` and the tests also cover `flex_bg,resize_inode,
-dir_nlink,extra_isize,huge_file`.
+`mke2fs -t ext4` defaults of e2fsprogs 1.47 (`64bit`, `orphan_file`,
+`metadata_csum`, `flex_bg`, `ext_attr`, ...) are admitted. `inline_data`
+remains refused (D11 remainder).
 
 ## Transaction protocol
 
@@ -161,20 +176,33 @@ Kept separate; none of them is physical power loss on hardware.
   - Age (D12): through the housekeeping hook, an idle batch stays staged
     before 5 s and commits after; an overwrite with nothing staged goes home;
     a failing hook is reported once and dropped.
-  - Refusals without a single write: default `mke2fs -t ext4`, a corrupted
-    superblock checksum.
+  - D11 format breadth: round trips on every profile including `wide`
+    (64bit), `uninit` (uninit_bg) and `modern` (the mke2fs 1.47 default set
+    with `orphan_file`), more than 32 groups (1 KiB blocks, 300 MiB) with 32-
+    and 64-byte descriptors, power-cut matrices on `wide` and `uninit`, EA
+    blocks set by debugfs kept and released, an orphan-file entry reclaimed
+    like `e2fsck -fy`, a `largedir` directory of 350000 names reaching two
+    node levels, and a mke2fs-defaults round trip.
+  - Refusals without a single write: `bigalloc`, a corrupted superblock
+    checksum.
 - **Linux round trip** (`scripts/test_ext4_linux_roundtrip.py`,
   `tests/linux/ext4_roundtrip_init.c`): a Debian bookworm kernel
   (`linux-image-6.1.0-50-amd64` 6.1.176-1, package pinned by URL and the
   SHA-256 of the bookworm Packages index; vmlinuz and the 13 modules it needs
   recorded in `manifest.json` and re-checked each run) boots only inside QEMU
   (TCG, no network) with a generated initramfs. Per profile (csum-htree on
-  4 KiB and 1 KiB, plain-journal on 4 KiB): Linux mounts the writer's image
+  4 KiB and 1 KiB, plain-journal on 4 KiB, wide (64bit) on 1 KiB with 39
+  groups, uninit (uninit_bg) and modern (mke2fs defaults with orphan_file) on
+  4 KiB): Linux mounts the writer's image
   and must list the same tree (contents hashed), writes (delayed allocation,
   a fragmented file, an indexed directory, fast and block symlinks, links,
   renames, unlinks, truncation) and unmounts; the writer must list Linux's
   tree exactly, extends its indexed directory, and Linux must list that back.
-  Then Linux creates files with a sync every ten and QEMU is killed: the image
+  On profiles with `ext_attr`, Linux gives two files one shared EA block
+  (`h_refcount` 2); the writer removes one and grows the other, and Linux
+  must still read the attribute. Then Linux holds an open, unlinked file
+  (an orphan, in the orphan file on `modern`), creates files with a sync
+  every ten and QEMU is killed: the image
   needs recovery, the writer's replay and `e2fsck -fy`'s replay must give the
   same tree with every synced file, and Linux must read the writer's replay
   back. `e2fsck -fn` is silent after every step. The guest clock runs two

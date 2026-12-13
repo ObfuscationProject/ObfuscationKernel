@@ -847,6 +847,88 @@ int main(int argc, char **argv)
         save(argv[1], disk.image());
         return 0;
     }
+    if (mode == "largedir")
+    {
+        // D11 largedir: enough 31-byte hard-link names in one directory to
+        // outgrow a one-node-level htree on 1 KiB blocks, so the root gains
+        // a second node level; then removals and lookups across the tree.
+        CHECK(argc == 4);
+        const usize count = std::strtoul(argv[3], nullptr, 10);
+        auto *root = filesystem.root();
+        CHECK(root->create_child("huge", {fs::NodeType::directory, 0755, 0, 0}));
+        auto huge = find(*root, "huge");
+        std::vector<std::string> targets;
+        for (usize f = 0; f < 6; ++f)
+        {
+            targets.push_back("target-" + std::to_string(f));
+            auto file = make(*huge.node, targets.back());
+        }
+        const auto name = [](usize i) {
+            char buffer[40];
+            std::snprintf(buffer, sizeof(buffer), "link-%07zu-%s", i, std::string(18, char('a' + i % 26)).c_str());
+            return std::string(buffer);
+        };
+        for (usize i = 0; i < count; ++i)
+        {
+            auto target = find(*huge.node, targets[i % targets.size()]);
+            CHECK_OK(huge->link(name(i), *target.node));
+        }
+        for (usize i = 0; i < count; i += 97)
+            CHECK_OK(huge->remove(name(i), false));
+        for (usize i = 1; i < count; i += 89)
+            if (i % 97)
+                CHECK(find(*huge.node, name(i)));
+        CHECK_OK(filesystem.sync());
+        std::printf("PASS durable largedir: %zu links in one directory, every 97th removed, lookups across the tree\n",
+                    count);
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "linux-attributes")
+    {
+        // After the Linux gate's writes: one of two files sharing an EA block
+        // (h_refcount 2) goes, the other grows; the block must stay with
+        // refcount 1 and its checksum updated.
+        auto *root = filesystem.root();
+        auto dir = find(*root, "linux");
+        CHECK(dir);
+        {
+            auto kept = find(*dir.node, "xattr-b");
+            CHECK(kept);
+            CHECK_OK(kept->write(kept->metadata().size, bytes("grown by the durable writer")));
+        }
+        CHECK_OK(dir->remove("xattr-a", false));
+        CHECK_OK(filesystem.sync());
+        for (const auto &line : tree(filesystem))
+            std::printf("%s\n", line.c_str());
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "attributes")
+    {
+        // D11: files carrying extended-attribute blocks (set by debugfs) are
+        // written, renamed, truncated and released; the blocks stay intact
+        // until their inode goes, then return to the free pool.
+        auto *root = filesystem.root();
+        {
+            // Handles go before the removals, or the inodes stay as orphans.
+            auto big = find(*root, "big.bin");
+            CHECK(big);
+            CHECK_OK(big->write(big->metadata().size, bytes("attribute file grows")));
+            auto sparse = find(*root, "sparse.bin");
+            CHECK(sparse);
+            CHECK_OK(sparse->truncate(block_size * 3 + 1));
+        }
+        CHECK_OK(root->rename("sparse.bin", *root, "sparse-renamed.bin"));
+        CHECK_OK(root->remove("big.bin", false));
+        CHECK_OK(root->remove("small.txt", false));
+        CHECK_OK(root->remove("small-alias", false));
+        CHECK_OK(root->remove("slow", false));
+        CHECK_OK(filesystem.sync());
+        std::printf("PASS durable attributes: EA-carrying files written, truncated, renamed and released\n");
+        save(argv[1], disk.image());
+        return 0;
+    }
     if (mode == "age")
     {
         // D12: the housekeeping hook drives commit_due() with monotonic time;
