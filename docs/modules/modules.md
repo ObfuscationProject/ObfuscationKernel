@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 81`;
+- `abi_version`, currently `kernel_module_abi_version == 85`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 83 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 85 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -107,6 +107,29 @@ Roadmap tests cover:
 - the built-in module graph used by the kernel debug suite.
 
 ## ABI history
+
+ABI85 (`storage-durable`, WT2.4) changes exported declarations against ABI83
+(`git diff 770b264.. -- include/`); UAPI stays 0.17.0 (no define, record or
+number changes). ABI84 is claimed by two unmerged branches (`feat/net-config`,
+`feat/smp-scaling`); this branch skips it and the generations restack when
+they merge.
+
+- ext4 writer. `ok/fs/ext4/layout.hpp`: `Ext4FileSystem` gains the durable
+  (journalled) profile: the public `durable_report()` and the
+  `Ext4WriterProfile`/`Ext4DurableReport` types; private journal, transaction
+  (64 staged blocks), checksum-seed, hash-seed and feature state change the
+  object's size and layout; `finish_operation` takes the action's outcome, so
+  the inline `operation` template commits or aborts the transaction; `map`
+  takes an optional owner for extent-block checksum verification; the private
+  directory helpers take the directory's inode number.
+- Behaviour. A volume with an internal journal is now mounted by the durable
+  writer (JBD2 ordered mode, recovery, orphan list, `metadata_csum`, extent tree
+  growth, htree directories); volumes without one keep the legacy writer.
+  Journalled disks previously refused by `Ext4FileSystem` are accepted.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 85, refuse 84 and
+86, and keep refusing 83 and the older values they listed.
 
 ABI83 (`net-socket-options`, a WT2.3 follow-up) changes exported declarations
 against ABI82 (`git diff fd8abee.. -- include/`); UAPI stays 0.17.0 and only
