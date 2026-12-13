@@ -42,7 +42,7 @@ numbers fixed per node and fixed epoch timestamps. Attributes report a size of
 - UP profiles show `0` for `possible`, `present` and `online`, `cpu0/`
   without `online`, and nothing to write.
 
-`concurrent_io()` is false, so kernel sections never serve these files.
+`concurrent_io()` is false, so free file I/O never serves these files: their calls go to the kernel lock.
 `truncate` succeeds without effect (a shell's `>` truncates first). `create`,
 `create_child` and `create_symlink` on a directory return `denied`; `chmod` and
 `chown` return `permission`.

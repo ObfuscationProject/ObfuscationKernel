@@ -98,16 +98,15 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
   `publish_slot` and `release_slot`, which the task-table model drives as
   well). A free slot that still counts a pin is never claimed; it counts
-  `pin_asserts`. `find(pid)` scans the 64 pid words under the kernel lock;
-  a caller without it uses `pin(pid)`. `processes()` is a range over the
+  `pin_asserts`. `find(pid)` scans the 64 pid words under the kernel lock
+  or the task table (`check_lookup`); any other caller uses `pin(pid)`. `processes()` is a range over the
   [live, zombie] slots in slot order, and the `SchedulerPolicy` concept takes
   that range.
 - `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
   marks the slot reaped and frees it at once when no pin is held; otherwise
   the last unpin frees it. A reaped slot is invisible to lookups but keeps
-  its pid and PCB. Reap no longer drains kernel sections and no longer
-  refuses while UNIX receives or descriptor reservations are prepared
-  elsewhere, because no other record moves.
+  its pid and PCB. Reap does not refuse while UNIX receives or descriptor
+  reservations are prepared elsewhere, because no other record moves.
 - Each PCB has eight TCB slots; slot 0 is the group leader (tid == pid).
   `slot_state` is free, embryo (reserved, unused until clone prepares in
   place), live or exited. `live_threads()` yields live slots,
@@ -122,8 +121,8 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
   pin on the process slot that vacating it drops. The POSIX service reads
-  its caller from there (or from an explicit binding, which kernel sections
-  set), never by searching the table.
+  its caller from there (or from an explicit per-CPU binding,
+  `bind_cpu_caller`), never by searching the table.
 
 Model tests: `scripts/test_task_table.py` (slot lifecycle, pins, ranges; a
 host-thread race of pins against reap and reallocation with the real lock)
@@ -145,7 +144,7 @@ flag: the queue of an offline CPU refuses pushes.
 ### Task locks and placement (smp-scaling WP4a)
 
 Every thread transition runs under its process slot's `task` lock (rank 52),
-still inside the big kernel lock; the queue lock nests above it. Each TCB's
+with or without the big kernel lock; the queue lock nests above it. Each TCB's
 `on_cpu` and `queued_cpu` have atomic mirrors in its process slot, and the slot
 mirrors the stop flag (`run_flags`) and the process affinity mask; they are
 stored with the TCB field under the task lock and loaded without it only by
@@ -248,3 +247,31 @@ queue-path transitions, probes, the idle check and the repair audit; and
 re-enqueue and idle against a push on host threads with the real locks
 (`OK_WAIT_PARK_RACE scope=model`). Host threads stand in for CPUs; none of
 these is AP start, IPI or hardware SMP evidence.
+
+## Locking
+
+The scheduler's state is split across the locks of [locking](locking.md):
+
+| State | Lock |
+| --- | --- |
+| Slot allocation, ids, lineage, group enumeration, snapshots, the audit | `task_table` (46) |
+| A process's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
+| One CPU's run queue | its `run_queue` (56) |
+| Wait channels | `wait_hash` (50), 64 buckets |
+| Deadlines | `deadline` (54) |
+| The broken-affinity ring | `affinity_report` (86) |
+| The online mask | an atomic word with one writer, CPU 0 |
+| Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
+
+`pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
+kernel lock. These entry points still require it (`check_bkl`), which is why
+fork, clone, exec, exit and wait still dispatch under the lock:
+
+- `create_process`, `create_user_process`, `create_thread` and the other
+  creators;
+- `fork_process`, `replace_image`, `finish_process` and `exit_thread`;
+- `reap_process`.
+
+Their lineage writes also hold the task table, so the free readers
+(getppid, getpgid, getsid, kill's lookups) see a consistent tree.
+

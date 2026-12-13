@@ -4,9 +4,12 @@
 offline CPUs. The kernel starts with the boot CPU online; secondary bring-up
 publishes the CPUs it discovered and the ones that came online
 (`Kernel::publish_cpu_topology`). x86_64, aarch64 and rv64 start secondaries,
-run native threads and admitted syscalls on them, route device lines to them
-and can stop and restart them; the other seven profiles report UP.
-`docs/qualification/SMP_BRINGUP.md` records the results and limits.
+run native threads and kernel work without the big kernel lock on them,
+route device lines to them and can stop and restart them; the other seven
+profiles report UP. `docs/qualification/SMP_BRINGUP.md` records the bring-up
+results and limits; `docs/qualification/SMP_SCALING_WP*.md` record how
+`feat/smp-scaling` took kernel work off the big kernel lock, and
+[locking](locking.md) is the lock order that resulted.
 
 `TopologyMode` describes the CPU topology policy:
 
@@ -32,26 +35,14 @@ profiles that run UP; AArch64 reads the logical id from the per-CPU block
 it. Hosted model tests instead set a thread's CPU with `ScopedHostedCpu`.
 
 `RankedSpinLock<LockRank>` (`ok/smp/lock.hpp`) records its owner as CPU + 1. A
-CPU takes ranked locks in strictly increasing `LockRank`:
-
-| Rank | Name | Instances |
-| --- | --- | --- |
-| 10 | `big_kernel` | the kernel lock |
-| 14 | `ofd_position` | one per open file description |
-| 16 | `fs_provider` | the ext4 operation gate's recorded hold |
-| 20-60 | `scheduler`, `run_queue`, `wait_queue`, `ipi`, `tlb` | reserved |
-| 64 | `arch_spaces` | the x86_64, aarch64 and rv64 address-space slot locks |
-| 70 | `memory` | reserved |
-| 80 | `irq_router` | the platform interrupt router |
-| 82 | `realtime_clock` | the realtime anchors |
-| 84 | `monotonic_clock` | clock initialization; samples on the UP profiles |
-| 90 | `console` | the runtime's console writer |
-| 255 | `leaf` | |
+CPU takes ranked locks in strictly increasing `LockRank`. The ranks, their
+classes (class B serving gates below rank 30, class A spin locks from 30 up)
+and what each protects are in [locking](locking.md).
 
 `RankedSpinGuard` masks interrupts before acquiring and restores them after
 releasing; `RankedSpinLock::Guard` is for callers that already masked them.
 Debug kernels define `OK_LOCK_DEBUG`, which keeps a per-CPU record of up to
-eight holds and reports these violations to `lock_rank_violation`: a rank not
+12 holds and reports these violations to `lock_rank_violation`: a rank not
 above every held rank, a self-deadlock (reported before spinning; `lock()`
 returns without the lock and its matching `unlock()` leaves the outer hold in
 place), an unlock by a CPU that does not own the lock, an unlock out of LIFO
@@ -64,18 +55,21 @@ so violations are only counted per CPU; the native runtime installs a recorder
 that keeps the first one per CPU. Release builds compile the checks out.
 
 Every CPU has a mode word (`cpu_modes`), written only by that CPU:
-`BKL_HELD` (holds the kernel lock), `SECTION` (runs a kernel section),
-`SPINNING` (waits) and `KERNEL_WORK` (its kernel-lock stretch serves work).
+`BKL_HELD` (holds the kernel lock), `SPINNING` (waits), `KERNEL_WORK` (its
+kernel-lock stretch serves work), `KERNEL_FREE` (runs step or syscall work
+without the kernel lock), `TOP_HALF` (runs an interrupt top half) and
+`WINDOW` (walks user translations inside a kernel window). Bit 2 marked a
+kernel section until smp-scaling WP7c deleted them and stays unused.
 `SpinningScope` sets `SPINNING` for the duration of a wait and counts it; a
-nested scope leaves the outer bit alone. Contended lock waits, ext4 gate,
-position lock and drain waits, the interrupt-serving relock and
-`wait_for_interrupt()` halts that keep the kernel lock all run inside one.
-`spin_service`, installed by the runtime where device lines reach secondary
-CPUs, lets a gate or position-lock wait serve the CPU's pending interrupts.
+nested scope leaves the outer bit alone. Contended lock waits, gate and
+position-lock waits, the interrupt-serving relock and `wait_for_interrupt()`
+halts that keep the kernel lock all run inside one. `spin_service`, installed
+by the runtime where device lines reach secondary CPUs, lets a gate wait or a
+free call's device poll serve the CPU's pending interrupts.
 
 `scripts/test_smp_locks.py` is a hosted model suite (scope=model) where host
-threads stand in for CPUs; it covers the ranks, the `try_lock` order check and
-the gate helpers. The debug test point `smp/ranked-lock-order` takes two
+threads stand in for CPUs; it covers the ranks, the `try_lock` and `lock_as`
+order checks and the gates. The debug test point `smp/ranked-lock-order` takes two
 ranked locks on the boot CPU only. Neither shows AP startup, IPIs or hardware
 SMP execution.
 
@@ -307,148 +301,99 @@ must see the new frame (`remote_remap=pass`).
 aarch64 (GICv2), rv64 (PLIC) and x86_64 (I/O APIC) route each bound device
 line to the (line mod N)-th online CPU, and a line follows a device waiter on
 another CPU. Any CPU runs top halves from its user trap path, its idle wait and
-while it spins for the kernel lock (`lock_kernel_serving_interrupts()`);
-bottom halves run under the kernel lock. A driver waiting for its device
-inside a syscall on a secondary CPU halts there until its line, an IPI or the
-local tick arrives, still holding the kernel lock; inside a kernel section it
-polls. The global tick, `ok_interrupt_tick()` and the timer latency histogram
+while it spins for the kernel lock (`lock_kernel_serving_interrupts()`).
+Bottom halves run on any CPU, with or without the kernel lock: a line's
+handlers run on one CPU at a time (the router's running flag) and take only
+ranks from `device` up (WP7a). A driver waiting for its device inside a
+syscall on a secondary CPU halts there until its line, an IPI or the local
+tick arrives; a free syscall's driver that polls with interrupts masked calls
+`smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
 protocol and `OK_SMP_IRQS`.
 
-## The kernel lock and kernel sections
+## The kernel lock and free kernel work
 
 ### The kernel lock
 
-The kernel lock (`ok/smp/kernel_lock.hpp`, rank `big_kernel`) serializes
-kernel work; each CPU's loop releases it while it runs user code, idles or
-runs a kernel section. It is taken only through `bkl_lock`, `bkl_try_lock`,
-`bkl_unlock` and `BklGuard`, which keep the CPU's `BKL_HELD` bit and its
-`acquired`, `contended` and `done` counters. `bkl_mark_work()` marks the
-current stretch as work (`KERNEL_WORK`): `step()` chose a thread, a user trap
-retook the lock, bottom halves ran, a section result was committed, or the
-boot loop did work. `done` advances at the release of a marked stretch and at
-every section end, so an idle CPU that takes the lock to scan an empty run
-queue counts as neither.
+The kernel lock (`ok/smp/kernel_lock.hpp`, rank `big_kernel`) is a class B
+lock taken only on the paths [locking](locking.md) lists: boot and CPU
+configuration, modules and driver attach, mount topology, power and
+shutdown, CPU 0's rescue loop and kernel GUI, the `smp_hotplug_test` knob,
+and the syscalls still marked `bkl_required`. It is taken only through
+`bkl_lock`, `bkl_try_lock`, `bkl_unlock` and `BklGuard`, which keep the
+CPU's `BKL_HELD` bit and its `acquired`, `contended` and `done` counters.
+`bkl_mark_work()` marks the current stretch as work (`KERNEL_WORK`): the
+locked dispatch of a syscall, a user trap's locked resume, bottom halves, or
+the boot loop's work. `done` advances at the release of a marked stretch, so
+an idle CPU that takes the lock to scan counts as neither. Every acquisition
+made for a thread asks whether a group transition froze its group
+(`bkl_frozen_check`, spec 4.8) and, if so, goes to `put_prev` without
+dispatching.
 
-State that CPUs touch without the kernel lock has its own lock:
+### Kernel-lock checks
 
-- the console writer (`emit`, `emit_line`), rank `console`;
-- the realtime anchors, rank `realtime_clock`, on every access; a reading and
-  `clock_settime` (`arch::set_realtime_now`) take their monotonic sample
-  inside it;
-- clock initialization, and every sample on the UP profiles, rank
-  `monotonic_clock`; x86_64, aarch64 and rv64 sample lock-free above the
-  shared floor;
-- the address-space slots, rank `arch_spaces`. x86_64, aarch64 and rv64 keep
-  a fixed slot table (`fixed_space_slots`: processes, quarantine and one per
-  CPU) whose storage never moves or is freed, so a lookup without the kernel
-  lock is safe.
+Debug kernels check the lock's contracts (`ok/smp/kernel_work.hpp`), armed by
+the runtime just before it admits secondary CPUs (`arm_bkl_checks`):
 
-### Kernel-lock contracts
+- `check_bkl(site)` marks state only a kernel-lock holder may touch: the
+  scheduler entry points of process creation, fork, exec, exit and reap, the
+  syscall origin and VFS stat continuation tables, and
+  `syscall::Table::dispatch`. `require_bkl` is the same check in every build
+  (`bind_platform_irq`).
+- `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed runtime
+  records: the CPU that runs the thread touches them without the lock, any
+  other CPU holds it.
+- `SchedulerState::check_lookup` accepts the task table instead of the lock
+  for `find` and `processes`.
 
-Debug kernels check two contracts (`ok/smp/kernel_section.hpp`), armed by the
-runtime just before it admits secondary CPUs:
+They count `bkl_asserts`. `PosixService` counts a fall-back to the boot
+resources during an armed dispatch for a user caller, and `occupy_cpu` counts
+a CPU filling another CPU's slot. Release builds compile the annotations out
+(except `require_bkl`).
 
-- `check_exclusive(site)` (`require_exclusive`) marks kernel-only state: the
-  scheduler tables and wait registration, the object, native page and entry
-  stack pools, the syscall origin and VFS stat continuation tables,
-  `syscall::Table::dispatch` and `VirtualFileSystem::enter_operation`. It
-  counts `exclusive_asserts` inside a kernel section and, once armed, without
-  the kernel lock. Interrupt binding, bottom-half drains and exec's eviction
-  commit call `require_exclusive` directly, in every build.
-- `check_drained(pid, site)` (`require_drained`) marks the mutators of a
-  process's footprint: installing and closing descriptors,
-  `create_thread_prepared`, `exit_thread`, `fork_process`, `replace_image`,
-  `finish_process`, `clear_current`, `clear_on_cpu`, `replace_native_pages`,
-  copy-on-write resolution and exec before eviction. It counts
-  `drain_asserts` while a section of that process is working or returning.
+### Free kernel work
 
-`PosixService` counts a fall-back to the boot resources inside a section or
-during an armed dispatch for a user caller, and `occupy_cpu` counts a CPU
-filling another CPU's slot. Release builds compile the annotations out.
+The native step and every syscall whose `bkl_required` row is `unlocked`
+(`src/user/runtime/dispatch_policy.hpp`) run without the kernel lock, in mode
+`KERNEL_FREE`, on every profile. The step routes a newly trapped call
+(`route_linux`, `route_native` in `src/user/runtime/entry.cpp`): free, held,
+or a bail-out (an unlocked row a runtime check sends to the lock). Free file
+calls run `free_file_call` with the caller's pinned description, through the
+same `ok/user/linux_file_io.hpp` bodies as the locked path; every other free
+row runs the personality's ordinary dispatcher. State a free call reaches has
+its own lock ([locking](locking.md)); among them:
 
-### Kernel sections
-
-Section admission is off since smp-scaling WP6 (the step no longer calls
-`admit_section`; the converted calls are free syscalls, see "Evidence
-lines"), and the code below is deleted in WP7c. As it worked before:
-a kernel section runs one admitted Linux syscall body with the kernel lock
-released (x86_64, aarch64, rv64; build option `smp_sections`, default on,
-defines `OK_SMP_SECTIONS`; it is off with the debug private futex peer
-fixture). Each CPU has one `SectionRecord`:
-
-1. idle to working: the pin, set only while holding the kernel lock, which is
-   then released;
-2. working to returning: the result is published and the CPU retakes the
-   kernel lock, serving its interrupts while it waits;
-3. returning to committed: under the kernel lock, by the owner or by a CPU
-   that drained it first (a handoff);
-4. committed to idle, by the owner.
-
-`drain(pid)` and `drain_all()` are called holding only the kernel lock (depth
-1): they wait for working sections and commit returning ones through
-`section_commit_handler`. `drain_cpu(cpu)` does the same for one CPU before it
-leaves (hotplug).
-
-`step()` (`src/user/runtime/entry.cpp`) offers a freshly trapped syscall to
-`admit_section` (`src/user/runtime/section.hpp`) under the lock. Converted
-families: `getpid`, `gettid`, `clock_gettime` and `clock_getres` (clocks 0
-and 1, time32 and time64 forms), and `read`, `write`, `pread64`, `pwrite64`,
-`lseek`, `fsync`, `fdatasync` on a description whose node reports
-`concurrent_io()` (only `Ext4Node`). Admission declines with no effect when
-admission is closed or shutdown pending, the runtime failed, the caller is
-not Linux, the number is not converted, something else claims the call, the
-caller waits for the console, or the descriptor, node kind, `O_APPEND`, size
-(64 KiB per call) or argument range disqualify it, or the user range does not
-map. It resolves copy-on-write for an output range before the pin. The first
-of every eight admitted identity calls on a CPU is declined as a shadow: the
-body's result is computed and compared with the kernel-lock path's answer
-(`shadow=<checked>/<mismatched>`). Debug kernels compare a digest of what a
-decline must leave alone (`purity_faults`); a description's offset is part of
-it only while no other CPU's section is working.
-
-The body is the kernel-lock path's own helper (`ok/user/linux_file_io.hpp`)
-with the caller bound in `PosixService` for that CPU. It touches only its own
-process's footprint, read-only, and state behind fine locks:
-
-- **Description position lock.** Each open description has an `ofd_position`
-  lock, held in both modes across every offset-dependent read, write, seek and
-  directory read together with its provider call, and around
+- **Description position lock.** Each open description has an
+  `ofd_position` lock, held across every offset-dependent read, write, seek
+  and directory read together with its provider call, and around
   `F_GETFL`/`F_SETFL`. A node-backed `read(2)` staged in 4 KiB chunks holds
   it across every chunk and the copy-outs between them
   (`PosixService::read_held`), so it reads one contiguous range while other
-  CPUs read the description. No path holds two. A section waiting for one serves its
-  CPU's interrupts; one that would re-enter a lock its CPU holds reports a
-  self-deadlock and a section assertion instead of spinning.
-- **ext4 operation gate.** One operation at a time per filesystem, across
-  CPUs. The owning CPU re-entering gets `busy`; another CPU waits, marked
-  SPINNING and serving its interrupts, then repeats its identity checks. The
-  hold is recorded at rank `fs_provider`
-  (`docs/modules/ext4-storage.md`).
-- **Device waits** inside a section poll: `wait_for_interrupt()` returns
-  false, `drain_platform_irqs()` runs nothing and `bind_platform_irq()`
-  refuses (the last two count `exclusive_asserts`); `OK_IRQ_COMPLETIONS`
-  counts the wait as polled. Before returning false, `wait_for_interrupt()`
-  serves the CPU's own controller, and the OS poll loop calls
-  `smp::serve_while_polling()` on every pass, so top halves of lines routed to
-  a polling CPU still run and wake a kernel-lock waiter elsewhere; bottom
-  halves stay under the lock.
-- The copy-on-write resolver refuses inside a section (`cow_refused`).
+  CPUs read the description. No path holds two.
+- **Provider gates.** One operation at a time per filesystem, across CPUs
+  (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
+  re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving
+  its interrupts, then repeats its identity checks
+  (`docs/modules/ext4-storage.md`). Only a node that reports
+  `concurrent_io()` serves free file I/O; any other one is a bail-out.
+- **Device waits.** A free syscall waits like a kernel-lock holder and drains
+  its own bottom halves. A driver that polls with interrupts masked calls
+  `serve_while_polling()`, which serves the CPU's top halves in
+  `KERNEL_FREE` mode.
 
-Drains run before every other syscall of the process (the choke point in
-`step()`), in `finish()`, `Kernel::kill_process`, the copy-on-write resolver
-(outside a section), and as `drain_all()` in `supervise_daemons`, reap
-compaction, an `F_SETFL` that changes `O_APPEND`, and power-off preparation,
-which closes admission first.
+A free handler that reaches state still under the lock before any side
+effect asks for the whole call to run again under it
+(`smp::request_locked_retry`); the step counts a bail-out.
+
+Kernel sections, the earlier mechanism (one admitted Linux syscall body
+with the lock released, pinned and committed under the lock), were turned
+off in smp-scaling WP6 and deleted in WP7c, together with their drains,
+admission digest and identity shadow (`SMP_SCALING_WP7C.md`).
 
 ### Evidence lines
 
-Since smp-scaling WP6 the step runs without the kernel lock and section
-admission is off (the section code above stays until WP7c): the unlocked
-rows of `src/user/runtime/dispatch_policy.hpp` run as ordinary free syscalls
-(mode `KERNEL_FREE`), and every other call takes the lock at dispatch. Once
-the runtime armed its checks, the interrupt report prints on every profile,
-with one CPU too:
+Once the runtime armed its checks, the interrupt report prints on every
+profile, with one CPU too:
 
 ```
 OK_SMP_KERNEL scope=hardware debug=<0|1> online=<started CPUs> free_syscalls= bkl_syscalls= free_steps= free_concurrent= free_witnessed= max_free_parallel= bail_outs= bkl_acquired= bkl_contended= lock_violations= max_lock_depth= cpuK=<free>:<concurrent>:<witnessed>:<bkl acquired>:<bkl contended>:<bkl syscalls> ...
@@ -482,46 +427,45 @@ held by a mount) asks for the whole call to run again under it
 pipe or PTY wait's resume) runs under the lock and counts as a bail-out of
 its family. Socket calls, their waits, the UDP and TCP services and the link
 poller hold the network service gate (`include/ok/net/service_gate.hpp`,
-class B rank `net_service` 12) instead of the lock; bottom halves run
+class B rank `net_service` 13) instead of the lock; bottom halves run
 without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
 Kernel diagnostic text is staged per CPU and written a whole line at a
 time, so lines of free CPUs never interleave on the console. The
-`smp_sections=n` build (later `smp_unlocked=n`) prints the same lines with
-nothing free. `OK_SMP_KERNEL_CHECKS` lists the assertion counters of
+`smp_unlocked=n` build prints the same lines with nothing free. `OK_SMP_KERNEL_CHECKS` lists the assertion counters of
 `docs/qualification/SMP_SCALING_WP0A.md`; the OS gate
 (`scripts/test_smp_stress.py`) requires every one of them, and
 `lock_violations`, to be 0. A non-zero count adds `OK_SMP_KERNEL_VIOLATION`
 and `OK_SMP_KERNEL_ASSERT` lines naming the first violation and site per
 CPU.
 
-`scripts/test_kernel_section_protocol.py`, `scripts/test_ext4_gate_concurrency.py`
-and `scripts/test_linux_file_io_equivalence.py` are hosted model tests of the
-protocol, the gate and the bodies with admission; none runs a guest.
+`scripts/test_kernel_work.py`, `scripts/test_ext4_gate_concurrency.py` and
+`scripts/test_linux_file_io_equivalence.py` are hosted model tests of the
+checks and evidence counters, the gate and the free file path against the
+locked one; none runs a guest.
 
 ## Native threads on several CPUs
 
 `src/user/runtime/smp.cpp` installs the shared capture's entry: it records
 the CPU's entry, opens the user window and runs the thread on a copy of its
 frame. The step reaches it without the kernel lock (WP6); only a caller that
-holds the lock (the `smp_sections=n` arm, the hosted step models) has it
+holds the lock (the `smp_unlocked=n` arm, the hosted step models) has it
 released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
 releases the lock around its userland step (`step_from_kernel_loop`).
 
-A CPU that retires a thread running elsewhere first takes that CPU's entry
-over: `prepare_eviction` plans the CPUs and validates their active leases, and
-`commit_eviction` quiesces the address space, deactivates each lease, clears
-the thread's CPU and marks the entry revoked (`evict_thread` does both for one
-thread). Exec makes every step that can refuse it first (scheduler
-`preflight_replace_image`, the entry stack plan, the eviction plan and lease
-validation, VFS retirement), so a refused exec leaves siblings running. The
-futex, UDP, syscall-origin and VFS-continuation preflights that follow
-predict invariant breaches and stop the runtime, as a failure after
-`commit_eviction` does, without resuming the caller. An exec that evicted
-entries prints `OK_NATIVE_EXEC_EVICT pid= tid= evicted=N`.
-`scripts/test_native_exec_eviction.py` runs exec with a sibling on a modelled
-second CPU through the actual runtime on all ten profiles (scope=model).
+A CPU never retires a thread running elsewhere. Exec and exit_group claim
+their group under its `task` lock and quiesce it: the claim freezes the
+group, `quiesce_group` kicks the CPUs that still run a sibling and waits,
+with the kernel lock and the signal gate released, until each sibling left
+its CPU through `put_prev` (`docs/modules/scheduler.md`, group transitions).
+A cross-process kill sets a pending exit that a thread of the target applies
+at its next pick. Exec makes every step that can refuse it first (scheduler
+`preflight_replace_image`, the entry stack plan, VFS retirement), so a
+refused exec thaws the group and leaves siblings running.
+`scripts/test_native_exec_eviction.py` and `scripts/test_group_transition.py`
+run exec and exit with siblings on modelled CPUs through the actual runtime
+(scope=model).
 
 `step()` takes the next thread from its CPU's run queue or steals one
 (`SchedulerState::pick`), on every profile and with one CPU too (the `(pid,
@@ -547,9 +491,12 @@ writable copy-on-write frame, as a user store would. Each operation is one
 sequentially consistent atomic: FUTEX_WAKE_OP's update of the second word is
 one read-modify-write, FUTEX_WAIT, WAIT_BITSET and CMP_REQUEUE compare with
 one load, robust-list retirement loads and compare-exchanges the owner word,
-and `clear_child_tid` is one store. The kernel lock still serializes the futex
-queues, so a compare and the enqueue or requeue that follows it cannot be
-split by another futex call. i386 has no CMPXCHG and starts no secondary CPU,
+and `clear_child_tid` is one store. Futex waits queue on 64 hash buckets
+with their own locks (`futex_bucket`, smp-scaling WP4c): FUTEX_WAIT compares
+the word and queues under its bucket (through `uaccess::with_user_word`), and
+WAKE_OP and CMP_REQUEUE hold the caller's `mm` and both buckets, so a compare
+and the enqueue or requeue that follows it cannot be split by another futex
+call. i386 has no CMPXCHG and starts no secondary CPU,
 so it uses plain aligned accesses; the build refuses that fallback on a
 profile that defines `OK_ARCH_SMP_START`. The SDK profiles
 `kernel-lock-atomic-word-...-v2` (wake-op) and
@@ -562,22 +509,26 @@ with respect to every CPU that can run user code on the profile.
 
 `smp::stop_secondary_cpu(kernel, cpu)` and `smp::restart_secondary_cpu(kernel,
 cpu)` take a started secondary CPU offline and back (x86_64, aarch64, rv64;
-the other profiles return `unsupported`). CPU 0 never leaves. The caller holds
-only the kernel lock and gets it back; both calls release it while they wait,
-and one request runs at a time.
+the other profiles return `unsupported`). CPU 0 never leaves and runs both
+calls; one request runs at a time (the `hotplug_turn` try-only token). Since
+smp-scaling WP7b the calls take no kernel lock; a caller that holds it (the
+`smp_hotplug_test` knob, the boot check) has it released while the call
+waits (rule W0).
 
-Stop marks the CPU `stopping`, removes it from the scheduler's online set and
-moves its queued threads (`SchedulerState::offline_cpu`), drains its kernel
-section (`drain_cpu`) and kicks it out of user mode. At its next loop pass,
-outside user code and holding nothing, the CPU:
+Stop marks the CPU `stopping`, removes it from the scheduler's online set
+(`SchedulerState::offline_cpu`: a process whose mask has no other online CPU
+makes it fail with `EBUSY`; the queue is closed and its threads move under
+their `task` locks) and kicks the CPU out of user mode. At its next loop
+pass, outside user code and holding nothing, the CPU:
 
-- takes the kernel lock and clears its runtime per-CPU state
-  (`ok_smp_cpu_leaving`);
+- clears its runtime per-CPU state (`ok_smp_cpu_leaving`, which touches only
+  its own slot and records);
 - leaves the online mask, so IPIs and shootdowns stop covering it and every
   routable controller refuses it as a target;
-- moves its device lines away (`retarget_platform_irqs_away`);
-- releases the lock, serves what its controller already accepted, stops its
-  local timer and clears `ipi_pending`;
+- moves its device lines away under the router lock
+  (`retarget_platform_irqs_away`);
+- serves what its controller already accepted, stops its local timer and
+  clears `ipi_pending`;
 - parks: x86 halts with interrupts masked (`cli; hlt`) until INIT; aarch64
   turns its GIC CPU interface off and calls PSCI CPU_OFF, which the requester
   confirms with AFFINITY_INFO; rv64 returns to the `boot.S` park loop through
@@ -594,42 +545,48 @@ not rebalanced onto it. Nothing a parked CPU could touch is freed, and
 `OK_SMP_CPUS`, `OK_SMP_IRQS` and `OK_SMP_KERNEL` keep listing it with its
 cumulative counters.
 
-Nothing outside tests requests hotplug:
+Requests come from:
 
-- The debug boot test point stops CPU 1, raises an IPI at it while parked
-  (which must not be taken), restarts it and requires an IPI answer:
+- userland, through `/sys/devices/system/cpu/cpuN/online`
+  ([sysfs](sysfs.md)). The write files a request without the kernel lock and
+  waits for CPU 0's service pass; `sched_setaffinity`, `sched_getaffinity`
+  and `getcpu` complete the interface;
+- the debug boot test point, which stops CPU 1, raises an IPI at it while
+  parked (which must not be taken), restarts it and requires an IPI answer:
   `OK_SMP_HOTPLUG_BOOT scope=hardware cpu=1 stop=<pass|fail>
-  parked_ipi=<pass|fail> restart=<pass|fail> ipi=<pass|fail>`.
-- The debug-only option `smp_hotplug_test` makes CPU 0 cycle the highest
-  started secondary every 100 ms while native userland runs. Every interrupt
-  report then repeats a cumulative `OK_SMP_HOTPLUG scope=hardware
+  parked_ipi=<pass|fail> restart=<pass|fail> ipi=<pass|fail>`;
+- the debug-only option `smp_hotplug_test`, which makes CPU 0 cycle the
+  highest started secondary every 100 ms while native userland runs. Every
+  interrupt report then repeats a cumulative `OK_SMP_HOTPLUG scope=hardware
   cycles=<n> failures=<n> cpu=<id>`; the last one is the verdict.
 
 ## What stays serialized
 
-Under the kernel lock, on every CPU:
+The step and most syscalls run without the kernel lock
+([locking](locking.md) lists what still takes it). What remains serialized:
 
-- thread selection, user entry, capture, write-back and per-step housekeeping;
-- every blocking call and its resume;
-- `open`/`openat`, `close`, `dup`, `fcntl`, `stat`, `rename`, `unlink`,
-  `mkdir`, `getdents` dispatch, `chdir` and the whole VFS namespace;
-- pipes, AF_UNIX, PTYs and the console;
-- fork, clone, exec, exit, wait, kill, signals and timers;
-- futex queues (the user-word operations themselves are atomic);
-- mmap, mprotect, munmap, brk, memfd and copy-on-write faults;
-- UDP, TCP, getrandom, module load, power and the rescue GUI;
-- device bottom halves and interrupt binding.
-
-Other limits:
-
-- `O_APPEND` writes and every node other than ext4 stay under the kernel lock.
-- ext4 runs one operation at a time per filesystem, so two file sections
-  never do disk work at the same moment; they overlap with kernel-lock work
-  and identity and clock sections.
-- Each description serializes its own offset-dependent I/O.
-- A process's kernel-lock syscalls wait for that process's sections, and every
-  reap and every `O_APPEND` change waits for all sections.
-- A driver waiting for its device under the kernel lock keeps the lock while it
-  halts.
-- Only the Linux personality on x86_64, aarch64 and rv64 runs sections; the
-  seven UP profiles take the same locks uncontended.
+- **Under the kernel lock:**
+  - fork, clone, vfork, execve, exit, exit_group, wait4 and waitid;
+  - setpgid, setsid, the credential setters, getresuid and getresgid;
+  - the timer family and `clock_settime`;
+  - module, mount, reboot and power calls;
+  - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
+    mapping, a call in progress, a console descriptor, a signal mask for
+    ppoll or pselect6.
+- **Under one global gate or lock:**
+  - all signal state, under the signal gate. Free signal calls of different
+    processes therefore run one at a time, though in parallel with
+    everything else;
+  - the UDP and TCP services, under the network service gate;
+  - the descriptions table, the terminals, the task table and the deadline
+    heap, each under one class A lock.
+- **Per object:**
+  - each filesystem runs one operation at a time (its provider gate);
+  - each description serializes its own offset-dependent I/O;
+  - each process's address-space changes take its `mm`.
+- **Other limits:**
+  - a driver waiting for its device keeps whatever its caller holds while it
+    halts;
+  - the global tick, `ok_interrupt_tick()` and the timer latency histogram
+    stay on CPU 0;
+  - the seven UP profiles take the same locks uncontended (`UpLock`).

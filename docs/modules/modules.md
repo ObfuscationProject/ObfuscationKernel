@@ -241,9 +241,9 @@ ABI79 (`git diff 050aa8e.. -- include/`):
   whether it waited; per-CPU mode words, `SpinningScope`, `spin_service`, the
   gate hold helpers and `lock_debug_depth`), `ok/smp/kernel_lock.hpp`
   (`kernel_lock`, `bkl_lock`, `bkl_try_lock`, `bkl_unlock`, `BklGuard`,
-  `bkl_mark_work`, per-CPU accounting), `ok/smp/kernel_section.hpp` (section
-  records and statistics, drains, `require_exclusive`/`require_drained`,
-  `serve_while_polling`), `ok/smp/bringup.hpp` (`CpuRecord`, the online and
+  `bkl_mark_work`, per-CPU accounting), `ok/smp/kernel_work.hpp` (mode bits,
+  free-work and fine-lock evidence counters, `require_bkl`/`check_bkl`,
+  `check_owner_or_bkl`, `serve_while_polling`, the free-call retry request), `ok/smp/bringup.hpp` (`CpuRecord`, the online and
   started masks, IPI reasons, `start_secondary_cpus`, `stop_secondary_cpu`,
   `restart_secondary_cpu`, `HotplugStatistics`, `ok_smp_secondary_main` and
   the weak `ok_smp_secondary_step`/`ok_smp_cpu_leaving` hooks),
@@ -253,7 +253,7 @@ ABI79 (`git diff 050aa8e.. -- include/`):
   `MadtInterrupts`), `ok/sched/run_queue.hpp` (`ThreadRef`, `CpuRunQueue`;
   `ProcessId`/`ThreadId` move here from `scheduler.hpp`) and
   `ok/user/linux_file_io.hpp` (the Linux regular-file I/O and clock helpers
-  that moved out of `linux_bootstrap.hpp`, shared with kernel sections).
+  that moved out of `linux_bootstrap.hpp`, shared with the free file path).
 - Concepts and arch operations. `ArchitectureInstructions` requires
   `save_and_disable_interrupts`, `restore_interrupts`, `spin_pause` and
   `cpu_index`, so an instruction type that met the ABI79 concept no longer

@@ -1,0 +1,218 @@
+# Locking
+
+This document describes the kernel's lock order: the classes, every rank, the
+paths that still take the big kernel lock (BKL) and the checks that enforce
+the order. `docs/modules/smp.md` covers the CPU side (bring-up, IPIs,
+interrupts, hotplug). `docs/qualification/SMP_SCALING_WP*.md` records how
+each package of `feat/smp-scaling` moved its state under these locks.
+
+## Classes
+
+Every ranked lock is an `ok::smp::LockRank` (`include/ok/smp/lock.hpp`). A CPU
+takes ranked locks in strictly increasing rank. Ranks below `files` (30) are
+class B and ranks from `files` up are class A (`lock_class`,
+`first_spin_rank`).
+
+- **Class B (serving).** The holder may wait: for a device, for a user copy
+  (`copy_*_user`), for `quiesce_root`, or for a lower class B gate. A waiter
+  spins with the CPU marked `SPINNING` and serves its pending interrupts on
+  every pass, so a holder waiting for a device line routed to the waiting CPU
+  is not stalled behind it. Re-entry on the owning CPU returns
+  `Status::busy`. `ServingGate<R>` and `SharedGate<R>`
+  (`include/ok/smp/gate.hpp`) implement the pattern; the BKL's serving acquire
+  (`lock_kernel_serving_interrupts`) and the ext4 operation gate follow it as
+  well.
+- **Class A (spin).** A `RankedSpinLock<R>`. The holder touches memory for a
+  bounded time only. It never waits for a device, a gate, another CPU or a
+  user window, and never runs `copy_*_user`. The one exception is
+  `uaccess::with_user_word` (one word, no fault, inside its own kernel window),
+  which futex compare-and-queue uses under a bucket lock. `lock()` does not
+  serve interrupts.
+- **I1:** no class B acquisition while any class A lock is held.
+- **I2:** no device wait, user copy, quiesce or hotplug wait while any class A
+  lock is held.
+
+  Both follow from the ranks (every class B rank is below every class A rank)
+  and are also counted on their own (`class_asserts`).
+- **W0:** a wait that another CPU must end releases the BKL and the signal
+  gate first, if its caller holds them, and takes them again in rank order
+  afterwards (`wait_unlocked`, `quiesce_group` through
+  `RuntimeQuiesceHost`). The waiter revalidates what it found before the
+  wait.
+
+`FineLock<R>` is the real `RankedSpinLock<R>` on profiles that start secondary
+CPUs and in hosted race tests (`OK_HOSTED_LOCK_MODEL`). On the seven UP
+profiles it is `UpLock<R>`, which keeps the owner word and the order checks
+under `OK_LOCK_DEBUG` and compiles to nothing otherwise. Every primitive uses
+an atomic flag swap or plain loads and stores, so i386 (no compare-exchange)
+has them all.
+
+## Rank table
+
+| Rank | Lock | Class | Instances | Protects |
+| --- | --- | --- | --- | --- |
+| 10 | `big_kernel` | B | 1 | The BKL paths listed below |
+| 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
+| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits and the link poller (WP7a) |
+| 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
+| 16 | `ofd_position` | B | per description | Offset and flags across one offset-dependent I/O with its provider call |
+| 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
+| 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
+| 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
+| 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
+| 32 | `ofd_table` | A | 1 | Description allocation and references, AF_UNIX endpoints, rights records and their garbage collection marks |
+| 34 | `pipe` | A | per pipe | Ring, reader and writer counts, revision |
+| 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
+| 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
+| 39 | `ram_topology` | A | per RAM filesystem | Parent links and child arrays; create, unlink, rename and link |
+| 40 | `page_cache` | A | per cache | Reserved: `FilePageCache` has no users yet |
+| 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
+| 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
+| 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
+| 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
+| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists |
+| 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity |
+| 54 | `deadline` | A | 1 | Indexed deadline heap and its earliest mirror |
+| 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
+| 58 | `ipi` | A | | Reserved |
+| 60 | `entry_stack` | A | 1 | Kernel entry-stack lease records |
+| 62 | `mm_retire` | A | 1 | Address-space quarantine; entries are popped here and destroyed after unlocking |
+| 63 | `tlb` | A | | Reserved |
+| 64 | `arch_spaces` | A | per backend | Address-space slots, space ids, TLB generations (x86_64, aarch64, rv64) |
+| 66 | `shared_files` | A | 1 | memfd tables and ledgers |
+| 68 | `object_pool` | A | per pool | Pages and bitmap |
+| 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
+| 72 | `slab` | A | 1 | Slab allocator |
+| 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
+| 80 | `irq_router` | A | 1 | Platform interrupt router; the lowest rank a top half takes |
+| 82 | `realtime_clock` | A | 1 | Realtime anchors |
+| 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
+| 86 | `affinity_report` | A, leaf | 1 | The scheduler's broken-affinity ring (WP7b) |
+| 88 | `hotplug_request` | A, leaf | 1 | The CPU hotplug request records |
+| 90 | `console` | A | 1 | The runtime's console writer |
+| 92 | `runtime_status` | A, leaf | 1 | The runtime's first failure |
+| 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
+
+Two deviations from the specification's table are in force. The signal state
+is under one global class B gate (`signal`, 12) instead of each process's
+`task` lock, because delivery and sigreturn interleave user copies with state
+updates (`SMP_SCALING_WP7B.md`). The network services are under one class B
+gate (`net_service`, 13) instead of `net_stack` alone (`SMP_SCALING_WP7A.md`).
+A signal gate holder may tear down socket state, and no network gate holder
+takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
+raised after the call released its gates.
+
+`RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
+like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
+
+**Unranked.** These are outside the order and the lock-debug record:
+
+- The try-only tokens `hotplug_turn` and `housekeeping` (an atomic flag and an
+  owner word). Nobody waits for them, so a holder may release and take the BKL
+  again; `check_held` works through the owner word.
+- The leaf locks that call nothing out: `RamNode::lock_`,
+  `VirtualFileSystem::lock_`, `ram_pool_`, ext4 `identity_lock_`, the
+  journalled filesystem's locks and `BlockSessions::lock_`.
+
+## What still takes the big kernel lock
+
+The native step (pick, signal delivery, user entry, capture, write-back,
+`put_prev`) runs without the BKL on every CPU, CPU 0's userland step included.
+So does every syscall whose `bkl_required` row is `unlocked`
+(`src/user/runtime/dispatch_policy.hpp`). The BKL is taken on these paths:
+
+1. **Boot and CPU configuration.** Boot until `secondary_admission` is set,
+   `configure_cpus` and `start_secondary_cpus`.
+2. **Modules and extensions.** Module load and unload, driver attach,
+   `bind_platform_irq`, and rebinding of the UDP, TCP and shared-memory
+   services.
+3. **Mount topology.** Mount, detach, archive import and read-only file
+   creation, which also take `vfs_namespace` exclusive.
+4. **Power and shutdown.** Shutdown admission, the native shutdown coordinator
+   and reboot or poweroff. The shutdown boundary closes the steps and waits,
+   with the BKL released, until every other CPU's slot is empty.
+5. **CPU 0 rescue and the kernel GUI.** `Kernel::tick` (once native userland
+   started it dispatches only `kernel_thread` records), the debug shell, the
+   task manager, and GUI key events before native userland starts.
+6. **The smp_hotplug_test knob and the boot hotplug check.** Their stop and
+   restart waits release the BKL (rule W0). User hotplug runs under the
+   hotplug turn alone (WP7b).
+7. **Syscalls still marked `bkl_required`.**
+   - The process lifetime calls: fork, clone, vfork, execve, exit,
+     exit_group, wait4 and waitid. Their bodies reach scheduler entry points
+     that require the BKL: `fork_process`, `replace_image`,
+     `finish_process`, `create_*`, `exit_thread` and `reap_process`.
+   - setpgid, setsid, the credential setters, getresuid and getresgid.
+   - reboot, the module calls, the mount calls and `clock_settime`, which
+     also re-arms realtime timers.
+   - The timer family.
+   - Every other row not listed as unlocked (family `other`).
+8. **Bail-outs.** An unlocked row is sent to the lock by a runtime check when
+   its handler is not lock-safe for this call:
+   - a descriptor that is not a concurrent-I/O regular file for `file_io`;
+   - a caller with sibling threads for the I/O families and for mm changes;
+   - a file mapping;
+   - a call in progress or a console descriptor;
+   - a signal mask for ppoll or pselect6;
+   - another thread's affinity.
+
+   A free handler that reaches BKL state before any side effect asks for
+   the whole call to run again under the lock (`smp::request_locked_retry`).
+
+The `OK_SMP_KERNEL_BKL_FAMILIES` and `OK_SMP_KERNEL_BAIL_FAMILIES` evidence
+lines count calls by family on each of these paths.
+
+**The `smp_unlocked=n` arm.** `xmake f --smp_unlocked=n` defines
+`OK_BKL_DISPATCH_FORCED`. That build dispatches every row under the BKL and
+runs the step under it, on every profile; the debug private futex peer
+fixture does the same. Group quiesce and hotplug waits release the BKL, so
+the arm stays correct, and the OS gate runs it as its A/B lane: with
+`--smp-sections off` the gate requires that nothing ran free. The OS runner
+keeps that flag name.
+
+## Checks
+
+`OK_LOCK_DEBUG` (debug builds) keeps a per-CPU record of up to 12 holds and
+reports order, self-deadlock, owner, LIFO and nesting violations to
+`lock_rank_violation`. The native runtime records the first violation per CPU
+(`OK_SMP_KERNEL_VIOLATION`).
+
+The BKL annotations (`include/ok/smp/kernel_work.hpp`) are armed by the runtime
+just before it admits secondary CPUs (`arm_bkl_checks`):
+
+- `check_bkl(site)` marks state that only a BKL holder may touch. It is
+  counted in debug builds. Its sites are the scheduler entry points listed
+  above, the syscall origin and VFS stat continuation tables, and
+  `syscall::Table::dispatch`.
+- `require_bkl(site)` is the same check in every build. `bind_platform_irq`
+  calls it.
+- `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed
+  records. The CPU that runs the thread may touch them without the lock;
+  any other CPU needs it.
+- `SchedulerState::check_lookup` accepts the task table or the BKL for
+  `find` and `processes`.
+- `count_bkl_violation(site)` counts a rule with its own condition:
+  `PosixService` falling back to the boot resources during an armed dispatch
+  for a user caller, or a CPU filling another CPU's slot.
+
+These count `bkl_asserts`. A wait above `mm` counts `wait_depth_asserts`.
+A caller that does not hold the lock it names in `check_held` counts `held`.
+The full list of check counters is in `docs/qualification/SMP_SCALING_WP0A.md`. The
+interrupt report prints them as `OK_SMP_KERNEL_CHECKS`, with
+`OK_SMP_KERNEL_ASSERT` and `OK_SMP_CHECK_SITE` naming the first failed site
+per CPU. The OS gate requires every counter and `lock_violations` to be 0.
+
+## Tests
+
+All of these are hosted model tests (scope=model). Host threads stand in for
+CPUs; none is AP start, IPI or hardware SMP evidence.
+
+| Runner | What it covers |
+| --- | --- |
+| `scripts/test_smp_locks.py` | Ranks, `try_lock` and `lock_as` order checks, gates and shared gates, host-thread races |
+| `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
+| `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
+| `scripts/test_linux_file_io_equivalence.py` | The free file path equals the BKL path on ten profiles; a provider without its own gate stays under the lock |
+| `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
+| `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
+| `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

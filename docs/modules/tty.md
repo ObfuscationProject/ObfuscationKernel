@@ -39,9 +39,13 @@ Current behaviour:
 - `OK_TTY` (`fs::TtyDevice`) is a VFS roadmap model. It is not a terminal and is
   not part of this contract.
 
-Scope. All mechanisms run under the kernel lock, serialized at the runtime
-`step()` boundary of whichever CPU runs it ([SMP](smp.md#what-stays-serialized)):
-terminal reads, writes and ioctls never run in a kernel section. Hosted model and runtime runners are model/hosted evidence; debug
+Scope. Terminal state (the PTY transport, every terminal, console input and
+the terminal namespace) is under the `tty` lock ([locking](locking.md)).
+Since smp-scaling WP7a terminal reads, writes and ioctls of a single-threaded
+caller run without the kernel lock; a background-terminal signal, another
+process's terminal association, a console descriptor and a call in progress
+(a PTY wait's resume) go to the kernel lock, and setsid and setpgid still
+dispatch under it. Hosted model and runtime runners are model/hosted evidence; debug
 test points are models booted in QEMU; only the ObfuscationOS guest probes
 (`TTY_DEVPTS_*`, the login and oksh lanes) are guest execution. The contract
 makes no SMP, physical-hardware or process-isolation claim.

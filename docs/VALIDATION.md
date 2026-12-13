@@ -22,7 +22,7 @@ CPUs or full POSIX conformance. Hosted models are listed separately.
 | ext4 host regression | 1/2/4 KiB blocks: mutation, reopen, clean fsck, rename/replacement/hard links, directory topology, unsupported/unclean/read-only rejection, inode reuse and 32-bit ownership |
 | ext4 failure model | 1,776 injected read, partial-write and flush failures; partial rename/link quarantine, logical extent exhaustion, malformed metadata, dirty-marker recovery and retained-unlinked lifetime |
 | Tools | 47 Kernel QEMU runner tests (39 in `test_qemu_runner.py`, 8 in `test_qemu_window_runner.py`); the OS tool suite (1336 tests against the ABI 80 SDK) |
-| SMP (QEMU TCG) | x86_64, aarch64 and rv64 at 2 and 4 vCPUs: secondary start, TSC sync (x86_64), user TLB tags, hotplug test point, device lines on every CPU, kernel sections and atomic futex words under the OS gates below; see [SMP_BRINGUP](qualification/SMP_BRINGUP.md) |
+| SMP (QEMU TCG) | x86_64, aarch64 and rv64 at 2 and 4 vCPUs: secondary start, TSC sync (x86_64), user TLB tags, hotplug test point, device lines on every CPU, kernel work without the big kernel lock (free syscalls) and atomic futex words under the OS gates below; see [SMP_BRINGUP](qualification/SMP_BRINGUP.md) |
 
 All native profiles are retained: i386, x86_64, aarch64, arm32, rv64, rv32,
 loongarch64, mips, mips64 and ppc. SDK checks cover architecture, mode, compiler,
@@ -64,7 +64,7 @@ Kernel lanes and runners (this repository):
   `test_kernel_entry_stack_pool.py`, `test_tsc_sync.py`, `test_tlb_tags.py`,
   `test_futex_word.py`, `test_native_futex_operations.py`,
   `test_irq_wait_time.py`, `test_clock_counter.py`, `test_realtime_clock.py`,
-  `test_kernel_section_protocol.py`, `test_ext4_gate_concurrency.py`,
+  `test_kernel_work.py`, `test_ext4_gate_concurrency.py`,
   `test_linux_file_io_equivalence.py` and `test_native_exec_eviction.py`. The
   hosted suite classifies and runs them.
 
@@ -109,9 +109,10 @@ applications without claiming modeled CPU slots are executing hardware cores.
   are removed/replaced/covered are unreachable by pathname; relative operations
   and getcwd return ENOENT. Reconstructed paths have a 95-byte limit.
 - x86_64, aarch64 and rv64 run native threads on two to four QEMU vCPUs;
-  kernel work other than the admitted kernel sections stays under one kernel
-  lock (`docs/qualification/SMP_BRINGUP.md`); the other profiles run on the
-  boot CPU. x86 PCIDs and the `IA32_TSC_ADJUST` path are not exercised under
+  the step and the syscalls whose `bkl_required` row is unlocked run without
+  the big kernel lock, and the process lifetime calls, the timer family and
+  the rare paths of `docs/modules/locking.md` still take it; the other
+  profiles run on the boot CPU. x86 PCIDs and the `IA32_TSC_ADJUST` path are not exercised under
   TCG. Physical-board DMA, IOMMU, noncoherent cache maintenance, SMP on
   physical CPUs and physical CPU hotplug are unvalidated.
 - The retained MIPS CPUs lack hardware NX. LoongArch's strict branch-to-NX probe
