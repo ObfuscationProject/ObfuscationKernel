@@ -1129,17 +1129,8 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
     case f_SETFL: {
         if (entry->native_udp_handle && (static_cast<u32>(argument) & o_APPEND))
             return Status::unsupported("native UDP does not support append status");
-        bool append_changes{};
-        {
-            const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-            append_changes = ((entry->flags ^ static_cast<u32>(argument)) & o_APPEND) != 0;
-        }
-        // The description may be shared with other processes, and a kernel
-        // section admitted without O_APPEND must not write once it is set:
-        // every section ends first. Only F_SETFL writes the flags, under the
-        // kernel lock, so they stay as read.
-        if (append_changes)
-            smp::drain_all();
+        // Only F_SETFL writes the flags, under the description's position
+        // lock, so a write that read them under that lock saw either value.
         const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
         entry->flags = (entry->flags & ~(o_APPEND | o_NONBLOCK)) |
                        (static_cast<u32>(argument) & (o_APPEND | o_NONBLOCK));

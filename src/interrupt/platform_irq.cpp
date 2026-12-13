@@ -3,7 +3,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
@@ -453,10 +453,8 @@ bool platform_irqs_supported()
 
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void *context)
 {
-    // A kernel section never binds: the router and the bottom halves belong
-    // to the kernel lock's holder.
-    if (!smp::require_exclusive("bind_platform_irq") && smp::in_section())
-        return Status::busy("platform interrupt binding inside a kernel section");
+    // Binding is driver attach work (spec 1.2): it stays under the kernel lock.
+    static_cast<void>(smp::require_bkl("bind_platform_irq"));
     if (!platform_irqs_started())
         return Status::not_initialized("platform interrupts are not started");
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}));
@@ -471,10 +469,7 @@ usize drain_platform_irqs()
 {
     // Bottom halves run on any CPU, with or without the kernel lock (spec 2,
     // WP7a): a line's handlers run on one CPU at a time (the router's running
-    // flag) and take only ranks from `device` up. A kernel section (off
-    // since WP6, its code kept until WP7c) still skips the drain.
-    if (smp::in_section())
-        return 0;
+    // flag) and take only ranks from `device` up.
     const usize serviced = router.drain();
     if (serviced != 0)
     {
@@ -667,15 +662,8 @@ bool wait_device(u32 waits)
 {
     // A device wait never holds a spin lock (I2).
     static_cast<void>(smp::check_class_wait("device wait under a spin lock"));
-    // A kernel section polls: it may not drain the bottom halves. It still
-    // runs the top halves pending here, as its poll loop does on every pass
-    // (smp::serve_while_polling). A free syscall waits like a kernel-lock
-    // holder and drains its bottom halves itself (WP7a).
-    if (smp::in_section())
-    {
-        serve_local_interrupts();
-        return false;
-    }
+    // A free syscall waits like a kernel-lock holder and drains its bottom
+    // halves itself (WP7a).
     // Where device lines reach CPU 0 only, a secondary CPU waiting for a
     // device (a driver inside a syscall, holding the kernel lock) polls.
     if (!platform_irqs_started() || !platform_irqs_supported() ||
@@ -906,10 +894,6 @@ void count_device_wait(DeviceWait device, bool interrupt)
     const auto cpu = smp::current_cpu();
     if (index >= device_wait_count || cpu >= smp::max_cpus)
         return;
-    // Inside a kernel section wait_for_interrupt() refuses, so a driver
-    // waiting on its bound line polled.
-    if (smp::in_section())
-        interrupt = false;
     auto &waits = device_waits[cpu];
     bump(interrupt ? waits.interrupt[index] : waits.polled[index]);
 }

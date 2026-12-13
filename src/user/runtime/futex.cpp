@@ -307,22 +307,13 @@ struct FutexHeldWord
 };
 // WAKE_OP and REQUEUE hold the caller's mm around their resolutions and
 // both buckets (spec 4.5): no translation writer changes the words then, so
-// a failed resolution is a genuine fault and no retry is needed. Holding only
-// the kernel lock, the caller first waits for its process's kernel sections,
-// which walk the page records a resolution rewrites; with the kernel lock
-// held no section of the process is admitted until it returns, so a
-// resolution under mm finds none to wait for.
+// a failed resolution is a genuine fault and no retry is needed.
 class FutexMmHold final
 {
   public:
-    explicit FutexMmHold(sched::ProcessControlBlock &process) : hold_(prepare(process)) {}
+    explicit FutexMmHold(sched::ProcessControlBlock &process) : hold_(process.resources().mm) {}
 
   private:
-    static sched::AddressSpaceGate &prepare(sched::ProcessControlBlock &process)
-    {
-        if constexpr (smp_sections) drain_if_pinned(process.pid());
-        return process.resources().mm;
-    }
     sched::AddressSpaceGate::Hold hold_;
 };
 } // namespace

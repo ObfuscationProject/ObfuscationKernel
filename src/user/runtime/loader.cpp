@@ -1229,9 +1229,6 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
         return 0;
     }
     // The point of no return: replacement releases the siblings' leases.
-    // Every sibling left its CPU, so no kernel section of this process may
-    // still be pinned.
-    smp::check_drained(pid, "exec_image commit");
     thaw.disarm();
     bool vfs_retired{};
     const auto replaced = commit_entry_stacks(entry_stacks, *process, entry_plan,

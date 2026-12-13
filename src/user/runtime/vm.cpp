@@ -287,8 +287,6 @@ Result<usize> resolve_withheld([[maybe_unused]] sched::ProcessResources &resourc
 } // namespace
 bool resolve_user_fault(sched::ProcessResources &resources, const hw::Trap &trap, u32 translations)
 {
-    if constexpr (smp_sections)
-        if (runtime_kernel) drain_if_pinned(runtime_kernel->scheduler().resources_owner(resources));
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead) return false;
     const hw::AddressSpace space = resources.native_space;
@@ -1349,10 +1347,6 @@ ok::Status ok::user::native::resolve_user_access(const arch::execution::AddressS
     auto *owner = space_owner(space);
     if (!owner) return attempt ? (*attempt)() : Status::no_process("user space has no live owner");
     auto &resources = owner->resources();
-    // A write into a process waits for that process's sections, which walk
-    // the records rewritten here; the drain runs before mm is taken.
-    if constexpr (smp_sections)
-        if (write) drain_if_pinned(owner->pid());
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (!same_space(resources.native_space, space))
         return attempt ? (*attempt)() : Status::not_found("user space was replaced");

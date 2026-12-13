@@ -2,7 +2,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/bringup.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "../riscv_common/clint.hpp"
 #include "../riscv_common/plic.hpp"
 #include "../tlb_tags.hpp"

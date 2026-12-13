@@ -30,7 +30,7 @@ void fail_runtime(const Status &status)
 constinit smp::ServingGate<smp::LockRank::signal> signal_gate{};
 void check_signal_held(const char *site)
 {
-    if (smp::exclusive_armed.load(std::memory_order_relaxed) && !signal_gate.owned_by_current_cpu())
+    if (smp::bkl_checks_armed.load(std::memory_order_relaxed) && !signal_gate.owned_by_current_cpu())
         smp::count_check(smp::KernelCheck::held, site);
 }
 ShutdownOwner original_shutdown_owner{};
@@ -321,7 +321,6 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
     if (!quiesce_for_exit(kernel, pid, request)) return;
     code = request.code;
     signal = request.signal;
-    if constexpr (smp_sections) smp::drain(pid); // Its sections end, results committed, before teardown.
     const auto *initial = kernel.scheduler().find(pid);
     if (!initial) return;
     if (initial->state() == sched::ProcessState::zombie || initial->state() == sched::ProcessState::exited)

@@ -3,7 +3,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/smp/smp.hpp"
 
@@ -119,15 +119,16 @@ inline constinit void (*ipi_wake)() noexcept {};
 // changes nothing else.
 Status start_secondary_cpus(Kernel &kernel);
 
-// CPU hotplug of a started secondary (CPU 0 never leaves). The caller holds
-// the kernel lock and nothing else, and is not `cpu`; each call releases the
-// lock while it waits for `cpu` and returns holding it again, so the caller
-// re-resolves any kernel record it kept.
+// CPU hotplug of a started secondary (CPU 0 never leaves). The caller runs
+// on CPU 0 under the hotplug turn, holds no spin lock and is not `cpu`. A
+// caller that holds the kernel lock (the smp_hotplug_test knob, the boot
+// check) has it released while the call waits for `cpu` and gets it back
+// before the call returns, so it re-resolves any kernel record it kept.
 //
 // Stop: `cpu` goes stopping, leaves the scheduler's online set (its queue
-// moves to online CPUs), its kernel sections are drained and it is kicked out
-// of user mode. At its next loop pass outside user code, holding the kernel
-// lock, the CPU itself moves its device lines away and clears its online bit;
+// moves to online CPUs) and it is kicked out of user mode. At its next loop
+// pass outside user code, without the kernel lock, the CPU itself moves its
+// device lines away (under the router lock) and clears its online bit;
 // then, holding nothing, it drains its IPIs, stops its local timer, resets its
 // per-CPU state and parks (x86: cli;hlt until INIT; aarch64: PSCI CPU_OFF;
 // rv64: the boot park loop). Returns once it parked, or fails after a timeout
@@ -310,7 +311,7 @@ inline u32 quiesce_root(uptr root) noexcept
 {
     static_cast<void>(check_class_wait("quiesce_root under a spin lock"));
     if (lock_debug_holds_above(current_cpu(), LockRank::mm))
-        detail::section_assert(&SectionCpu::depth_asserts, "quiesce_root above mm");
+        detail::kernel_assert(&KernelCpu::depth_asserts, "quiesce_root above mm");
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const auto mask = online_mask();
     if ((mask & (mask - 1)) == 0)

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ok/arch/execution.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 #include <atomic>
 #include <cstddef>

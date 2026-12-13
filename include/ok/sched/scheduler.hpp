@@ -22,7 +22,7 @@
 #include "ok/sched/wait_hash.hpp"
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/smp/smp.hpp"
 #include "ok/user/user.hpp"
@@ -572,8 +572,8 @@ struct DeadlineWord
 
 // One open description's offset and flags across one offset-dependent I/O,
 // with the provider call that depends on them (ok/smp/lock.hpp rank
-// ofd_position). Taken in both modes: under the kernel lock and in a kernel
-// section (ok/smp/kernel_section.hpp). No path holds two of them.
+// ofd_position). Taken with and without the kernel lock (a free syscall,
+// ok/smp/kernel_work.hpp). No path holds two of them.
 using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
 
 // Holds a description's position lock for a scope; a null lock holds nothing.
@@ -582,32 +582,7 @@ class DescriptionPositionGuard final
   public:
     explicit DescriptionPositionGuard(DescriptionPositionLock *lock) noexcept : lock_(lock)
     {
-        if (!lock_) return;
-        if (!smp::in_section())
-        {
-            lock_->lock();
-            return;
-        }
-        // A kernel section waits serving this CPU's interrupts: the holder
-        // may hold the kernel lock and wait for a device line routed here.
-        if (lock_->try_lock()) return;
-        if (lock_->owned_by_current_cpu())
-        {
-            // Re-entry on this CPU would spin forever, and every drainer of
-            // the process with it: report it and go on under the outer hold.
-            if constexpr (smp::lock_debug_enabled)
-                smp::lock_rank_violation({smp::LockViolationKind::self_deadlock, DescriptionPositionLock::rank,
-                                          DescriptionPositionLock::rank, lock_, smp::current_cpu()});
-            smp::detail::section_assert(&smp::SectionCpu::section_asserts, "section re-entered a position lock");
-            lock_ = nullptr;
-            return;
-        }
-        const smp::SpinningScope spinning;
-        while (!lock_->try_lock())
-        {
-            smp::serve_while_spinning();
-            arch::ArchOperations::spin_pause();
-        }
+        if (lock_) lock_->lock();
     }
     ~DescriptionPositionGuard() { release(); }
     DescriptionPositionGuard(const DescriptionPositionGuard &) = delete;
@@ -713,8 +688,7 @@ class SchedulerState
         }
     Result<ThreadId> create_thread_prepared(ProcessId pid, arch::CpuContext initial_context, Prepare &&prepare)
     {
-        smp::check_exclusive("SchedulerState::create_thread_prepared");
-        smp::check_drained(pid, "SchedulerState::create_thread_prepared");
+        smp::check_bkl("SchedulerState::create_thread_prepared");
         if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
         auto *process = find(pid);
         if (process == nullptr)
@@ -1442,7 +1416,7 @@ class SchedulerState
     // A lookup's protection: the task table on this CPU, else the kernel lock.
     void check_lookup(const char *site) const
     {
-        if (!task_table_.owned_by_current_cpu()) smp::check_exclusive(site);
+        if (!task_table_.owned_by_current_cpu()) smp::check_bkl(site);
     }
     // What `cpu` runs: its caller binding, written by that CPU.
     [[nodiscard]] const CpuSlot &cpu_slot(smp::CpuId cpu) const { return cpu_slots_[cpu]; }

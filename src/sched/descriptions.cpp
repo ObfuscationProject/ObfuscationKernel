@@ -154,7 +154,6 @@ void SchedulerState::count_pipe_endpoints(const OpenFileDescription &description
 Status SchedulerState::install_descriptor(ProcessResources &resources, i32 fd, u16 description, bool close_on_exec)
 {
     // The slot under files, the description under ofd_table.
-    smp::check_drained(resources_owner(resources), "SchedulerState::install_descriptor");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *slot = resources.files.entry(fd);
     if (slot == nullptr || open_description(description) == nullptr)
@@ -390,7 +389,6 @@ Status SchedulerState::retire_closed_slot(ProcessResources &resources, i32 fd, u
 }
 Status SchedulerState::close_descriptor(ProcessResources &resources, i32 fd)
 {
-    smp::check_drained(resources_owner(resources), "SchedulerState::close_descriptor");
     auto *slot = resources.files.entry(fd);
     u16 description = invalid_description;
     {
@@ -600,7 +598,7 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
     // nothing else runs). Free calls change the table without the kernel lock
     // since WP7a, so a caller holding just the pipe lock (ofd_table is a lower
     // rank) skips it rather than compare against a moving table.
-    const bool scan_valid = ofd_table_.owned_by_current_cpu() || !smp::exclusive_armed.load(std::memory_order_relaxed);
+    const bool scan_valid = ofd_table_.owned_by_current_cpu() || !smp::bkl_checks_armed.load(std::memory_order_relaxed);
     if constexpr (smp::lock_debug_enabled)
         if (scan_valid && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
         {

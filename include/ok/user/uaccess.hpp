@@ -2,7 +2,7 @@
 
 #include "ok/arch/execution.hpp"
 #include "ok/smp/bringup.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <atomic>
@@ -21,8 +21,7 @@
 //   3. retries, up to max_retries times while something was resolved;
 //   4. makes a final attempt holding mm, which no translation writer can then
 //      change: the result is success or a genuine fault.
-// Inside a kernel section nothing is resolved (A6) and the first result
-// stands. Model builds without the native runtime resolve nothing.
+// Model builds without the native runtime resolve nothing.
 //
 // No user access runs under a class A lock (I2, counted as class_asserts),
 // except with_user_word: one word, no fault, inside its own kernel window.
@@ -84,16 +83,6 @@ inline Status recover(const hw::AddressSpace &space, uptr address, usize size, b
 {
     if (&native::resolve_user_access == nullptr)
         return failed;
-    if (smp::in_section())
-    {
-        // A6: a section never rewrites page records; admission resolved its
-        // output range under the kernel lock. A write that still meets a
-        // readable but unwritable page would need a resolution (counted); any
-        // other failure is the caller's fault.
-        if (write && hw::user_range(space, address, size, false))
-            smp::detail::section_assert(&smp::SectionCpu::cow_refused, "copy-on-write resolution inside a section");
-        return failed;
-    }
     for (usize retry = 0; retry < max_retries; ++retry)
     {
         const auto resolved = native::resolve_user_access(space, address, size, write, nullptr);

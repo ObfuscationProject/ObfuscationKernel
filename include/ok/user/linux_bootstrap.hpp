@@ -737,7 +737,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
             });
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }
-    // The positioned, seek and clock bodies are shared with kernel sections.
+    // The positioned, seek and clock bodies are shared with the free path.
     linux_file_io::ProcessAccess file_access{kernel.posix(), kernel.scheduler(), process->resources()};
     if (is(Operation::pwrite64))
         if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)

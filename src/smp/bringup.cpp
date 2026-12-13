@@ -10,7 +10,7 @@
 #include "ok/core/native_shutdown.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/hotplug.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "../arch/tlb_tags.hpp"
 
 #include <array>
@@ -152,7 +152,7 @@ class HotplugTurn
     bool owned_;
 };
 
-// Set by a leaving CPU that still found a user entry or a pinned section;
+// Set by a leaving CPU that still found a user entry;
 // read by its requester once it parked.
 constinit std::array<std::atomic<bool>, max_cpus> leave_faults{};
 
@@ -197,9 +197,6 @@ template <typename Done> bool wait_unlocked(Done done, u64 timeout_ns)
 {
     auto &record = cpu_record(cpu);
     bool clean = ok_smp_cpu_leaving == nullptr || ok_smp_cpu_leaving(cpu);
-    // Its last section ended with its last step; it returns with an idle record.
-    clean = section_records[cpu].load() == SectionState::idle && clean;
-    section_records[cpu].store(SectionState::idle);
     // Out of the online mask first: IPIs and shootdowns stop covering it, and
     // every routable chip refuses it as a target (route() checks the mask
     // under the router lock), so neither bind_platform_irq nor a top half's
@@ -433,7 +430,6 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
         set_state(cpu, CpuState::online);
         return failed(status.code() == StatusCode::busy ? "mask-busy" : "scheduler", status);
     }
-    drain_cpu(cpu);
     // Out of user mode first (its window), then its park; a held kernel lock
     // is released for the park wait (wait_unlocked).
     const auto generation = record.user_generation.load(std::memory_order_acquire);
@@ -452,7 +448,7 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
     }
     static_cast<void>(kernel.topology().mark_offline(cpu));
     if (leave_faults[cpu].load(std::memory_order_relaxed))
-        return failed("leave-fault", Status::fault("leaving CPU still recorded a user entry or a section"));
+        return failed("leave-fault", Status::fault("leaving CPU still recorded a user entry"));
     return Status::success();
 #else
     return Status::unsupported("this profile starts no secondary CPUs");

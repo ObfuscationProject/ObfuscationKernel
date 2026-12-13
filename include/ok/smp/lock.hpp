@@ -113,13 +113,13 @@ inline constinit LockViolationHandler lock_violation_handler{};
 
 inline constexpr usize lock_debug_capacity = 12;
 
-// Per-CPU kernel mode bits (ok/smp/kernel_section.hpp). Only the owning CPU
+// Per-CPU kernel mode bits (ok/smp/kernel_work.hpp). Only the owning CPU
 // writes its word, with a load and a store; other CPUs read it for evidence.
+// Bit 2 marked a kernel section until WP7c removed them; it stays unused.
 inline constexpr u32 cpu_mode_bkl_held = 1; // Holds the big kernel lock.
-inline constexpr u32 cpu_mode_section = 2;  // Runs a kernel section without it.
-inline constexpr u32 cpu_mode_spinning = 4; // Waits for a lock, a gate, a drain or a device.
-// Its kernel-lock stretch serves a thread, a device or a section result (not
-// an idle scan); set by bkl_mark_work, cleared at the release.
+inline constexpr u32 cpu_mode_spinning = 4; // Waits for a lock, a gate or a device.
+// Its kernel-lock stretch serves a thread or a device (not an idle scan); set
+// by bkl_mark_work, cleared at the release.
 inline constexpr u32 cpu_mode_kernel_work = 8;
 // Serves step or syscall work without the big kernel lock.
 inline constexpr u32 cpu_mode_kernel_free = 16;
@@ -157,7 +157,7 @@ inline void clear_cpu_mode(CpuId cpu, u32 bits) noexcept
 }
 
 // A wait that spins with interrupts masked and holds nothing an interrupt's
-// top half takes (a filesystem gate, a kernel section's device poll) serves
+// top half takes (a filesystem gate, a free syscall's device poll) serves
 // this CPU's pending interrupts meanwhile, so a holder waiting for a device
 // line routed here is not stalled behind the spin. Installed once by the
 // runtime where device lines reach secondary CPUs; unset, it does nothing.
@@ -338,7 +338,7 @@ inline void count_lock_contended(LockRank rank, CpuId cpu) noexcept
 
 // Assertion counters of the lock order and its invariants
 // (OK_SMP_KERNEL_CHECKS), in report order. The big kernel lock and wait-depth
-// checks count in the section counters (ok/smp/kernel_section.hpp). A counter
+// checks count in the kernel counters (ok/smp/kernel_work.hpp). A counter
 // nothing feeds yet reports zero until the package that checks it lands.
 enum class KernelCheck : u8
 {

@@ -9,7 +9,7 @@
 #include "ok/user/native_pipe_vectors.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/memory/object_pool.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/syscall/syscall.hpp"
 #include "ok/uapi/syscall.h"
@@ -372,7 +372,7 @@ class SyscallOriginTable final : private NonCopyable
 
     Status prepare(const sched::ThreadControlBlock &thread)
     {
-        smp::check_exclusive("SyscallOriginTable::prepare");
+        smp::check_bkl("SyscallOriginTable::prepare");
         if (auto status = pool_->validate_inactive(thread.entry_stack, {thread.owner, thread.tid}); !status)
             return status;
         auto &record = records_[thread.entry_stack.slot];
@@ -447,7 +447,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void revoke_process(sched::ProcessId pid)
     {
-        smp::check_exclusive("SyscallOriginTable::revoke_process");
+        smp::check_bkl("SyscallOriginTable::revoke_process");
         for (auto &record : records_)
             if (record.identity.pid == pid) revoke_record(record);
     }
@@ -1154,7 +1154,7 @@ class SyscallOriginTable final : private NonCopyable
         {
             const auto *own = scheduler ? scheduler->own_slot(scheduler->current_pid()) : nullptr;
             if (!own || &own->process->resources() != &resources || own->process->live_count() != 1)
-                smp::check_exclusive("SyscallOriginTable::commit_space");
+                smp::check_bkl("SyscallOriginTable::commit_space");
         }
         if (update.owner_ != this || !same_space(resources.native_space, update.next_)) return false;
         // Validate every participant before changing any record.

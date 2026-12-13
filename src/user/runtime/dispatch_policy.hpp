@@ -31,7 +31,7 @@
 #include "ok/abi/linux_profile_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
 
 #include <array>
@@ -285,9 +285,9 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
 template <lu::Profile P> inline constexpr LinuxLockTable linux_lock_modes = wp6_linux_table();
 inline constexpr NativeLockTable native_lock_modes = wp6_native_table();
 
-// The smp_sections=n arm (later smp_unlocked=n) and the private futex peer
-// fixture force the lock on every row, on every profile (xmake/arch.lua
-// add_ok_smp_sections defines OK_BKL_DISPATCH_FORCED), and run the whole
+// The smp_unlocked=n arm and the private futex peer fixture force the lock
+// on every row, on every profile (xmake/arch.lua add_ok_smp_unlocked
+// defines OK_BKL_DISPATCH_FORCED), and run the whole
 // step under it. Every other build, UP profiles included, follows the tables.
 #if defined(OK_BKL_DISPATCH_FORCED)
 inline constexpr bool bkl_dispatch_forced = true;

@@ -84,7 +84,7 @@ class DispatchCaller final
 Response Table::dispatch(const Request &request)
 {
     // Handlers may register at runtime (load_module): never in a section.
-    smp::check_exclusive("syscall::Table::dispatch");
+    smp::check_bkl("syscall::Table::dispatch");
     const DispatchCaller caller(request.caller);
     const auto key = static_cast<u64>(request.number);
     if (key < direct_handlers_.size())

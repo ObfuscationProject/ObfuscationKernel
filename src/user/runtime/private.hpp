@@ -19,7 +19,7 @@
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/user/uaccess.hpp"
 #include "ok/net/service_gate.hpp"
 #include "futex_buckets.hpp"
@@ -298,17 +298,6 @@ class RuntimeFlag final
 extern RuntimeFlag started;
 // Records the runtime's failure and stops it, both under runtime_status_lock.
 void fail_runtime(const Status &status);
-// Kernel sections (src/user/runtime/section.hpp) are compiled in: x86_64,
-// aarch64 and rv64 with option smp_sections.
-#if defined(OK_SMP_SECTIONS)
-inline constexpr bool smp_sections = true;
-#else
-inline constexpr bool smp_sections = false;
-#endif
-// Holding only the kernel lock: commits and waits for `pid`'s kernel
-// sections when any is pinned (src/user/runtime/section.cpp). The check
-// comes first, so a caller holding fine locks with nothing pinned passes.
-void drain_if_pinned(sched::ProcessId pid);
 extern Kernel *runtime_kernel;
 extern RuntimeFailure runtime_failure;
 extern ShutdownOwner original_shutdown_owner;
@@ -979,7 +968,7 @@ std::optional<i64> resume_futex(Kernel &kernel, sched::ProcessControlBlock &proc
 // The poll audit's probed waiter (spec 4.10): readiness no wake reported
 // completes its wait and counts poll_audit_ready.
 void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen);
-// Installs the lock-violation recorder and arms require_exclusive; once,
+// Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();
 RobustWalkReport retire_robust(Kernel &kernel, sched::ProcessControlBlock &process,

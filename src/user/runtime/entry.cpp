@@ -1,6 +1,5 @@
 // Native start/step loop, user entry and syscall dispatch.
 #include "private.hpp"
-#include "section.hpp"
 #include "dispatch_policy.hpp"
 #include "step_lock.hpp"
 
@@ -1031,9 +1030,11 @@ Status start(Kernel &kernel, fs::BootArchive archive)
     original_shutdown_owner = {&original_shutdown_owner, 1, pid.value(), process->leader().tid};
     emit("OK_NATIVE scope=hardware init=loaded\n");
     arm_kernel_checks();
-    // Section admission stays closed (WP6): the commit handler and the spin
-    // service only.
-    start_sections();
+    // A free syscall that waits for a filesystem gate or polls a device
+    // serves its CPU's lines: a kernel-lock holder may wait for one routed
+    // here.
+    if constexpr (!dispatch_policy::bkl_dispatch_forced)
+        smp::spin_service = interrupt::serve_local_interrupts;
     // Every kernel lock acquisition made for a thread asks whether a group
     // transition froze its group (spec 4.8).
     smp::bkl_frozen_check = group_frozen;

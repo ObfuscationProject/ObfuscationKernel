@@ -1,5 +1,5 @@
 #include "ok/posix/posix.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
 namespace ok::posix
 {
@@ -32,9 +32,9 @@ void PosixService::bind_cpu_caller(smp::CpuId cpu, sched::ProcessControlBlock &p
                                    sched::ThreadControlBlock &thread)
 {
     // The pointers are taken under the kernel lock, by the caller's own CPU.
-    smp::check_exclusive("PosixService::bind_cpu_caller");
+    smp::check_bkl("PosixService::bind_cpu_caller");
     if (cpu != smp::current_cpu())
-        smp::count_exclusive_violation("PosixService::bind_cpu_caller for another CPU");
+        smp::count_bkl_violation("PosixService::bind_cpu_caller for another CPU");
     if (cpu < cpu_callers_.size()) cpu_callers_[cpu] = {&process, &thread};
 }
 void PosixService::unbind_cpu_caller(smp::CpuId cpu)
@@ -57,12 +57,11 @@ PosixService::CpuCaller PosixService::caller() const
 }
 void PosixService::boot_fallback([[maybe_unused]] const char *site) const
 {
-    // A10: a section, or a dispatch for a user caller once the runtime armed
-    // its checks, has a caller of its own that the boot state would replace.
+    // A10: a dispatch for a user caller once the runtime armed its checks
+    // has a caller of its own that the boot state would replace.
     if constexpr (smp::lock_debug_enabled)
-        if (smp::in_section() ||
-            (smp::exclusive_armed.load(std::memory_order_relaxed) && syscall::dispatch_caller() != 0))
-            smp::count_exclusive_violation(site);
+        if (smp::bkl_checks_armed.load(std::memory_order_relaxed) && syscall::dispatch_caller() != 0)
+            smp::count_bkl_violation(site);
 }
 sched::ProcessId PosixService::getppid() const
 {

@@ -8,12 +8,12 @@
 namespace ok::smp
 {
 
-// The big kernel lock: every CPU's kernel loop holds it while it touches
-// kernel state (scheduler, runtime tables, VFS, allocators, device bottom
-// halves) and releases it only while that CPU runs user code, idles or runs a
-// kernel section (ok/smp/kernel_section.hpp). User code of different threads
-// therefore runs concurrently; other kernel work is serialized. Finer locks
-// rank after it. Take and release it only through bkl_lock, bkl_try_lock,
+// The big kernel lock (BKL), a class B lock at the lowest rank. The native
+// step and every syscall whose bkl_required row is false run without it
+// (free kernel work, ok/smp/kernel_work.hpp); it serializes only boot and CPU
+// configuration, modules and driver attach, mount topology, power and
+// shutdown, CPU 0's rescue loop and kernel GUI, and the syscalls still marked
+// bkl_required (docs/modules/locking.md). Finer locks rank after it. Take and release it only through bkl_lock, bkl_try_lock,
 // bkl_unlock and BklGuard, which keep this CPU's mode bits and accounting.
 inline constinit RankedSpinLock<LockRank::big_kernel> kernel_lock{};
 
@@ -25,8 +25,7 @@ struct alignas(64) BklCpu
     // Acquisitions that found the lock held elsewhere and waited.
     std::atomic<uptr> contended{};
     // Completed kernel work: every release of a stretch marked with
-    // bkl_mark_work, and every section end. An idle scan that found nothing
-    // to serve does not count.
+    // bkl_mark_work. An idle scan that found nothing to serve does not count.
     std::atomic<uptr> done{};
 };
 inline constinit std::array<BklCpu, max_cpus> bkl_cpus{};
@@ -68,8 +67,8 @@ inline void bkl_count_done(CpuId cpu) noexcept
 }
 
 // Marks this CPU's current kernel-lock stretch as work for the overlap
-// evidence (ok/smp/kernel_section.hpp): it serves a thread, a trap, a device's
-// bottom halves or a section result. Without the lock it does nothing.
+// evidence (ok/smp/kernel_work.hpp): it serves a thread, a trap or a device's
+// bottom halves. Without the lock it does nothing.
 inline void bkl_mark_work() noexcept
 {
     if (kernel_lock.owned_by_current_cpu())

@@ -2,7 +2,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/bringup.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "../arm_common/gicv2.hpp"
 #include "../tlb_tags.hpp"
 #include "secondary.hpp"

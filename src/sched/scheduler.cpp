@@ -177,7 +177,7 @@ Result<ProcessId> RoundRobinPolicy::pick_next(ConstProcessRange processes, Proce
 
 Result<ProcessId> SchedulerState::create_process(std::string_view name, arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_process");
+    smp::check_bkl("SchedulerState::create_process");
     if (next_task_id_ > max_task_id)
         return Status::overflow("process or thread identity exhausted");
     auto result = create_process_with_pid(next_task_id_, name, initial_context);
@@ -188,7 +188,7 @@ Result<ProcessId> SchedulerState::create_process(std::string_view name, arch::Cp
 Result<ProcessId> SchedulerState::create_process_with_pid(ProcessId pid, std::string_view name,
                                                            arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_process_with_pid");
+    smp::check_bkl("SchedulerState::create_process_with_pid");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     FixedString<max_process_name> validated_name;
     if (auto status = validated_name.assign(name); !status.ok())
@@ -233,7 +233,7 @@ Result<ProcessId> SchedulerState::create_process_with_pid(ProcessId pid, std::st
 
 Result<ProcessId> SchedulerState::create_init_process(arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_init_process");
+    smp::check_bkl("SchedulerState::create_init_process");
     if (initial_context.mode != arch::PrivilegeMode::user)
         return Status::invalid_argument("init requires user execution");
     auto pid = create_process_with_pid(user_init_pid, "init", initial_context);
@@ -247,7 +247,7 @@ Result<ProcessId> SchedulerState::create_init_process(arch::CpuContext initial_c
 
 Result<ProcessId> SchedulerState::create_user_process(std::string_view name, arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_user_process");
+    smp::check_bkl("SchedulerState::create_user_process");
     auto pid = create_process(name, initial_context);
     if (!pid)
     {
@@ -265,7 +265,7 @@ Result<ProcessId> SchedulerState::create_user_process(std::string_view name, arc
 
 Result<ProcessId> SchedulerState::create_background_process(std::string_view name, arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_background_process");
+    smp::check_bkl("SchedulerState::create_background_process");
     auto pid = create_process(name, initial_context);
     if (!pid)
     {
@@ -286,7 +286,7 @@ Result<ProcessId> SchedulerState::create_background_process(std::string_view nam
 
 Result<ThreadId> SchedulerState::create_thread(ProcessId pid, arch::CpuContext initial_context)
 {
-    smp::check_exclusive("SchedulerState::create_thread");
+    smp::check_bkl("SchedulerState::create_thread");
     // Generic kernel/model threads have no native entry resources to prepare.
     return create_thread_prepared(pid, initial_context,
         [](ThreadControlBlock &) { return Status::success(); });
@@ -294,8 +294,7 @@ Result<ThreadId> SchedulerState::create_thread(ProcessId pid, arch::CpuContext i
 
 Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 {
-    smp::check_exclusive("SchedulerState::exit_thread");
-    smp::check_drained(pid, "SchedulerState::exit_thread");
+    smp::check_bkl("SchedulerState::exit_thread");
     if (cpu >= cpu_count_)
         return Status::invalid_argument("thread retirement CPU is invalid");
     auto *process = find(pid);
@@ -570,7 +569,7 @@ Status SchedulerState::online_cpu(smp::CpuId cpu)
 
 Status SchedulerState::enqueue_thread(ProcessId pid, ThreadId tid)
 {
-    smp::check_exclusive("SchedulerState::enqueue_thread");
+    smp::check_bkl("SchedulerState::enqueue_thread");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *process = find(pid);
     auto *thread = find_thread(pid, tid);
@@ -817,7 +816,7 @@ bool SchedulerState::eligible_on(ThreadHandle handle, smp::CpuId queue, smp::Cpu
 
 std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
 {
-    smp::check_exclusive("SchedulerState::dequeue_thread");
+    smp::check_bkl("SchedulerState::dequeue_thread");
     if (shutdown_admission_closed_ || !cpu_online(cpu))
         return std::nullopt;
     auto &own = run_queues_.get(cpu);
@@ -1120,7 +1119,7 @@ usize SchedulerState::audit_queues()
 
 Status SchedulerState::mark_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 {
-    smp::check_exclusive("SchedulerState::mark_on_cpu");
+    smp::check_bkl("SchedulerState::mark_on_cpu");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     if (!cpu_online(cpu))
         return Status::invalid_argument("thread CPU is not online");
@@ -1144,8 +1143,7 @@ Status SchedulerState::mark_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 
 Status SchedulerState::clear_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 {
-    smp::check_exclusive("SchedulerState::clear_on_cpu");
-    smp::check_drained(pid, "SchedulerState::clear_on_cpu");
+    smp::check_bkl("SchedulerState::clear_on_cpu");
     if (cpu >= cpu_count_)
         return Status::invalid_argument("thread CPU is not configured");
     auto *process = find(pid);
@@ -1221,10 +1219,10 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock &process, ThreadControlBlock &thread)
 {
     // Once secondary CPUs are admitted, a CPU fills only its own slot: a
-    // section on another CPU reads its bound caller, never a remote write.
+    // free syscall on another CPU reads its bound caller, never a remote write.
     if constexpr (smp::lock_debug_enabled)
-        if (smp::exclusive_armed.load(std::memory_order_relaxed) && cpu != smp::current_cpu())
-            smp::count_exclusive_violation("SchedulerState::occupy_cpu on another CPU");
+        if (smp::bkl_checks_armed.load(std::memory_order_relaxed) && cpu != smp::current_cpu())
+            smp::count_bkl_violation("SchedulerState::occupy_cpu on another CPU");
     auto &current = cpu_slots_[cpu];
     if (current.occupied() && current.thread == &thread && current.tid == thread.tid && thread.on_cpu == cpu)
     {
@@ -1577,7 +1575,7 @@ void SchedulerState::store_thread_affinity(const ProcessControlBlock &process, c
 
 ThreadControlBlock *SchedulerState::thread_at(ThreadHandle handle)
 {
-    smp::check_exclusive("SchedulerState::thread_at");
+    smp::check_bkl("SchedulerState::thread_at");
     if (!handle.valid() || handle.index >= max_thread_slots) return nullptr;
     auto &slot = slots_[handle.index / max_threads_per_process];
     auto &thread = slot.pcb.threads_[handle.index % max_threads_per_process];
@@ -1806,7 +1804,6 @@ usize SchedulerState::open_description_count() const
 }
 void SchedulerState::clear_current(ProcessId pid)
 {
-    smp::check_drained(pid, "SchedulerState::clear_current");
     for (usize cpu = 0; cpu < cpu_slots_.size(); ++cpu)
         if (cpu_slots_[cpu].pid == pid)
             vacate_cpu_slot(cpu);
@@ -1845,8 +1842,7 @@ Status SchedulerState::activate_thread(ProcessId pid, ThreadId tid, smp::CpuId c
 }
 Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 {
-    smp::check_exclusive("SchedulerState::fork_process");
-    smp::check_drained(parent, "SchedulerState::fork_process");
+    smp::check_bkl("SchedulerState::fork_process");
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *source = find(parent);
     if (source == nullptr)
@@ -2046,8 +2042,7 @@ Status SchedulerState::preflight_replace_image(ProcessId pid, const arch::CpuCon
 }
 Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, const MemoryMap &memory)
 {
-    smp::check_exclusive("SchedulerState::replace_image");
-    smp::check_drained(pid, "SchedulerState::replace_image");
+    smp::check_bkl("SchedulerState::replace_image");
     if (auto status = preflight_replace_image(pid, context); !status) return status;
     auto *process = find(pid);
     for (const auto &thread : process->thread_records())
@@ -2144,8 +2139,7 @@ Status SchedulerState::terminate_process(ProcessId pid, u8 signal)
 }
 Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
 {
-    smp::check_exclusive("SchedulerState::finish_process");
-    smp::check_drained(pid, "SchedulerState::finish_process");
+    smp::check_bkl("SchedulerState::finish_process");
     auto *process = find(pid);
     if (process == nullptr)
         return Status::not_found("process not found");
@@ -2292,7 +2286,7 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
 }
 Status SchedulerState::reap_process(ProcessId pid)
 {
-    smp::check_exclusive("SchedulerState::reap_process");
+    smp::check_bkl("SchedulerState::reap_process");
     // A dead init is a terminal boot condition; PID 1 is never recycled.
     if (pid == user_init_pid && find(pid))
         return Status::busy("init must remain available for recovery diagnosis");
@@ -2306,8 +2300,8 @@ Status SchedulerState::reap_process(ProcessId pid)
             return Status::busy("thread entry stacks must be retired before reaping");
     if (process->resources().native_space.root != 0 || !process->resources().native_pages.empty())
         return Status::busy("native address space must be released before reaping");
-    // Nothing moves: other processes' PCBs, a kernel section's bound caller
-    // and pinned slots stay where they are, so no drain is needed.
+    // Nothing moves: other processes' PCBs, a free syscall's bound caller
+    // and pinned slots stay where they are.
     retire_console_process(pid);
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
     if (auto status = user::native::private_signal_before_process_reap(*this); !status)
@@ -2768,7 +2762,7 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
     }
     else if (auto *process = find(ticket.owner); process && in_table(*process))
     {
-        smp::check_exclusive("SchedulerState::complete_wait");
+        smp::check_bkl("SchedulerState::complete_wait");
         slot = &task_slot(*process);
         thread = find_thread(ticket.owner, ticket.thread);
     }

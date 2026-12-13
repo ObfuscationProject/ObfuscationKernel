@@ -1,11 +1,13 @@
 # Native user runtime layout
 
-The native runtime is one service that every online CPU runs under the big
-kernel lock, except for the kernel sections it admits (`docs/modules/smp.md`),
-compiled as separate translation units with one responsibility each. `runtime/private.hpp` is the only
-header the units share; it declares exactly what crosses a unit boundary.
-`runtime/section.hpp` is `section.cpp`'s own header, included only by
-`entry.cpp`, which runs the sections it admits.
+The native runtime is one service that every online CPU runs. Its step and
+every syscall whose `bkl_required` row is false run without the big kernel
+lock; the other rows take it (`docs/modules/smp.md`, `docs/modules/locking.md`).
+It is compiled as separate translation units with one responsibility each.
+`runtime/private.hpp` is the only header the units share; it declares exactly
+what crosses a unit boundary. `runtime/dispatch_policy.hpp` holds the
+per-profile `bkl_required` tables and `runtime/step_lock.hpp` the step's
+lock helpers.
 
 | Unit | Responsibility |
 | --- | --- |
@@ -21,10 +23,10 @@ header the units share; it declares exactly what crosses a unit boundary.
 | `runtime/signals.cpp` | Private signal delivery, frames and waits, signal interruption of blocking calls, per-architecture signal state |
 | `runtime/jobctl.cpp` | Job control: the signal generation core of every sender, kernel-originated signals and their owed retries, native SIG_DFL/SIG_IGN dispositions, parent notification, the orphaned-group pass, default stops and the settle pass, the background-terminal decision (docs/modules/tty.md section 9) |
 | `runtime/timers.cpp` | Linux interval timers: `ITIMER_REAL`, `alarm` and the `timer_create` family, their expiry service and signal records |
-| `runtime/interrupts.cpp` | The interrupt report (`OK_IRQ_PLATFORM`, `OK_IRQ_EVENTS`, `OK_IRQ_COMPLETIONS`, `OK_TIMER_LATENCY`, `OK_TIMERS`, `OK_SMP_CPUS`, `OK_SMP_IRQS`, `OK_NET_WAITS`, the `OK_SMP_KERNEL` lines, `OK_SMP_HOTPLUG` and `OK_SMP_HOTPLUG_FAILURE` with the `smp_hotplug_test` knob), the lock-violation recorder and the arming of the kernel-section checks |
-| `runtime/entry.cpp` | `start`/`step`, user entry through entry-stack leases, syscall dispatch, the kernel-section hook and the choke-point drain |
+| `runtime/interrupts.cpp` | The interrupt report (`OK_IRQ_PLATFORM`, `OK_IRQ_EVENTS`, `OK_IRQ_COMPLETIONS`, `OK_TIMER_LATENCY`, `OK_TIMERS`, `OK_SMP_CPUS`, `OK_SMP_IRQS`, `OK_NET_WAITS`, the `OK_SMP_KERNEL` lines, `OK_SMP_HOTPLUG` and `OK_SMP_HOTPLUG_FAILURE` with the `smp_hotplug_test` knob), the lock-violation recorder and the arming of the kernel lock checks |
+| `runtime/entry.cpp` | `start`/`step`, user entry through entry-stack leases, syscall dispatch: the free path (`free_call`, `free_file_call`) and the kernel-lock path |
 | `runtime/smp.cpp` | Secondary CPUs' share of the runtime: the unlocked user entry, group transitions (`quiesce_group` with the kernel lock released, the frozen check, `request_group_exit`, finish's `quiesce_for_exit`), the secondary step and the hotplug leave hook (`ok_smp_cpu_leaving`) |
-| `runtime/section.cpp` | Kernel sections: the commit handler, decline accounting with its no-effect digest, the shadow comparison of identity calls; `runtime/section.hpp` holds admission, the section bodies and `run_section` (templates `entry.cpp` instantiates for the configured profile) |
+| `runtime/hotplug.cpp` | User CPU hotplug and affinity: the `cpuN/online` write route, `sched_getaffinity`, `sched_setaffinity`, `getcpu` and the `OK_SMP_HOTPLUG_USER`/`OK_SMP_AFFINITY_BROKEN` reports (`docs/modules/sysfs.md`) |
 
 Self-contained helpers that hosted tests also include stay as headers beside the
 units: `native_syscall_origin.hpp`, `native_shared_capture.hpp`,

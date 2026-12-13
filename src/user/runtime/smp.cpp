@@ -8,7 +8,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "dispatch_policy.hpp"
 
 namespace ok::user::native

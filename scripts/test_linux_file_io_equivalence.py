@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Model test: kernel-section bodies (ok/user/linux_file_io.hpp) equal the kernel-lock path, and section
-admission declines in order with no effect, on all ten Linux profiles with a hosted mapping/copy backend.
+"""Model test: the free path of the Linux file-I/O calls (route_linux, free_file_call) equals the
+kernel-lock path (both share ok/user/linux_file_io.hpp), and a provider without its own gate stays
+under the lock, on all ten Linux profiles with a hosted mapping/copy backend.
 
-Built with OK_LOCK_DEBUG so admission checks each decline against its digest (A5). Model coverage only:
-no CPU leaves the kernel lock, no section is pinned and no guest executes.
+Built with OK_LOCK_DEBUG. Model coverage only: no guest executes.
 """
 import argparse
 import os
@@ -33,7 +33,7 @@ def main():
                         '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG', '-I', str(root/'include'),
                         *(str(path) for path in sources), '-o', str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
-    print('PASS all ten Linux file I/O equivalence profiles: hosted section admission and shared bodies; no section pinned, no guest execution', flush=True)
+    print('PASS all ten Linux file I/O equivalence profiles: free path equals the kernel-lock path; no guest execution', flush=True)
 
 
 if __name__ == '__main__':

@@ -46,20 +46,20 @@ std::atomic<usize> checks{};
 
 constexpr usize cpus = 4;
 
-// The kernel lock check the runtime arms at start (require_exclusive), for
+// The kernel lock check the runtime arms at start (require_bkl), for
 // the racing sections of a model: they run as free calls do (WP7a).
 class FreePaths
 {
   public:
-    FreePaths() { smp::arm_exclusive(); }
-    ~FreePaths() { smp::exclusive_armed.store(false, std::memory_order_release); }
+    FreePaths() { smp::arm_bkl_checks(); }
+    ~FreePaths() { smp::bkl_checks_armed.store(false, std::memory_order_release); }
     FreePaths(const FreePaths &) = delete;
     FreePaths &operator=(const FreePaths &) = delete;
 };
 u64 bkl_asserts()
 {
     u64 total = 0;
-    for (const auto &cpu : smp::section_cpus) total += cpu.exclusive_asserts.load(std::memory_order_relaxed);
+    for (const auto &cpu : smp::kernel_cpus) total += cpu.bkl_asserts.load(std::memory_order_relaxed);
     return total;
 }
 
@@ -67,7 +67,7 @@ void expect_clean_checks()
 {
     if (const auto asserts = bkl_asserts())
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-            if (const char *site = smp::section_cpus[cpu].first_site.load(std::memory_order_relaxed))
+            if (const char *site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "bkl_asserts=%llu cpu %u first site %s\n",
                              static_cast<unsigned long long>(asserts), static_cast<unsigned>(cpu), site);
     CHECK(bkl_asserts() == 0);

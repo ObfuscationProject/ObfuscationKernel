@@ -12,9 +12,9 @@
 #include <concepts>
 
 // Regular-file I/O and clock records of the Linux personality, shared by the
-// kernel-lock syscall path and the kernel sections that run the same calls
-// without the lock (src/user/runtime/section.hpp). Both paths call these
-// helpers, so their results are equal by construction. A helper reaches
+// kernel-lock syscall path and the free path that runs the same calls
+// without the lock (free_file_call, src/user/runtime/entry.cpp). Both paths
+// call these helpers, so their results are equal by construction. A helper reaches
 // kernel state only through its Access: the caller's PosixService, the
 // caller's address-space snapshot and the caller's descriptors.
 namespace ok::user::linux_file_io
@@ -65,10 +65,9 @@ class ProcessAccess final
 // one transfer, under PosixService::write's position hold. A read holds the
 // description's position lock across every chunk and the copy-outs between
 // them, so it returns one contiguous range of the file while other CPUs read
-// the same description (Linux holds f_pos_lock the same way). The copy-outs
-// resolve no copy-on-write page that waits for a section: a section's output
-// range was resolved at admission, and the kernel-lock caller's process was
-// drained before the call.
+// the same description (Linux holds f_pos_lock the same way). A copy-out
+// that meets a copy-on-write page resolves it under the caller's mm
+// (ok/user/uaccess.hpp), which ranks above the position lock.
 // `would_block` reports a provider that asked to wait (the caller decides
 // whether its thread blocked).
 template <Access A>

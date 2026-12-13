@@ -180,19 +180,18 @@ u64 runtime_lock_stat(smp::LockStat stat, bool contended)
 //                               work, bail-outs, the kernel lock's use and
 //                               the lock checks; per CPU
 //                               free:concurrent:witnessed:bkl_acquired:bkl_contended:bkl_syscalls;
-//   OK_SMP_KERNEL_FREE_SYSCALLS the former section families' calls that ran free;
+//   OK_SMP_KERNEL_FREE_SYSCALLS the named identity, clock and file calls that ran free;
 //   OK_SMP_KERNEL_FREE_FAMILIES / OK_SMP_KERNEL_BKL_FAMILIES /
 //   OK_SMP_KERNEL_BAIL_FAMILIES every dispatched syscall (and copy-on-write
 //                               fault) by family: free, held, or a bail-out
 //                               (a call of an unlocked row that a runtime
 //                               check sent to the lock);
 //   OK_SMP_KERNEL_VIOLATION, OK_SMP_KERNEL_ASSERT the first failure per CPU.
-// The smp_unlocked=n arm (still smp_sections=n) prints the same lines with
-// nothing free.
+// The smp_unlocked=n arm prints the same lines with nothing free.
 void report_kernel_free()
 {
     // Only once the runtime armed its checks: the violation baseline is set.
-    if (!smp::exclusive_armed.load(std::memory_order_acquire)) return;
+    if (!smp::bkl_checks_armed.load(std::memory_order_acquire)) return;
     u64 parallel = 0, acquired = 0, contended = 0, violations = 0, depth = 0;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
@@ -277,7 +276,7 @@ void report_kernel_free()
             emit(" wanted="); emit_number(static_cast<u32>(violation.wanted));
             emit("\n");
         }
-        if (const char *site = smp::section_cpus[cpu].first_site.load(std::memory_order_relaxed))
+        if (const char *site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
         {
             emit("OK_SMP_KERNEL_ASSERT scope=hardware cpu="); emit_number(cpu);
             emit(" site="); emit(site); emit("\n");
@@ -318,11 +317,11 @@ void report_hotplug()
 constexpr std::string_view check_line = "OK_SMP_KERNEL_CHECKS scope=hardware debug=";
 void report_kernel_checks()
 {
-    if (!smp::exclusive_armed.load(std::memory_order_acquire)) return;
+    if (!smp::bkl_checks_armed.load(std::memory_order_acquire)) return;
     auto field = [](std::string_view name, u64 value) { emit(" "); emit(name); emit("="); emit_number(value); };
-    auto section_sum = [](std::atomic<uptr> smp::SectionCpu::*counter) {
+    auto kernel_sum = [](std::atomic<uptr> smp::KernelCpu::*counter) {
         u64 total = 0;
-        for (const auto &cpu : smp::section_cpus) total += (cpu.*counter).load(std::memory_order_relaxed);
+        for (const auto &cpu : smp::kernel_cpus) total += (cpu.*counter).load(std::memory_order_relaxed);
         return total;
     };
     u64 violations = 0, depth = 0;
@@ -334,8 +333,8 @@ void report_kernel_checks()
     }
     emit_line(check_line); emit_number(smp::lock_debug_enabled ? 1 : 0);
     field("lock_violations", violations);
-    field("bkl_asserts", section_sum(&smp::SectionCpu::exclusive_asserts));
-    field("wait_depth_asserts", section_sum(&smp::SectionCpu::depth_asserts));
+    field("bkl_asserts", kernel_sum(&smp::KernelCpu::bkl_asserts));
+    field("wait_depth_asserts", kernel_sum(&smp::KernelCpu::depth_asserts));
     for (usize check = 0; check < smp::kernel_check_count; ++check)
         field(smp::kernel_check_names[check], smp::check_total(static_cast<smp::KernelCheck>(check)));
     field("max_lock_depth", depth);
@@ -401,7 +400,7 @@ void arm_kernel_checks()
         for (usize contended = 0; contended < 2; ++contended)
             lock_stat_baseline[stat][contended] = smp::lock_stat_total(static_cast<smp::LockStat>(stat), contended != 0);
     smp::lock_violation_handler = record_lock_violation;
-    smp::arm_exclusive();
+    smp::arm_bkl_checks();
 }
 } // namespace runtime_detail
 inline namespace runtime_detail

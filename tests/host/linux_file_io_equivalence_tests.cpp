@@ -1,10 +1,10 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #include "unavailable_realtime.hpp"
-// Model coverage only: the Linux file-I/O and clock bodies kernel sections
-// share with the kernel-lock path (ok/user/linux_file_io.hpp), and section
-// admission (src/user/runtime/section.hpp), over all ten Linux profiles with a
-// hosted mapping/copy backend. No CPU leaves the kernel lock, no section is
-// pinned and no guest executes; the hardware lane is the OS SMP stress gate.
+// Model coverage only: the free path of the Linux file-I/O calls (route_linux
+// and free_file_call, src/user/runtime/entry.cpp) against the kernel-lock
+// path, which share the bodies of ok/user/linux_file_io.hpp, over all ten
+// Linux profiles with a hosted mapping/copy backend. No guest executes; the
+// hardware lane is the OS SMP stress gate.
 #include "native_runtime_units.hpp"
 #include <atomic>
 #include <cstdio>
@@ -52,7 +52,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 96 * 1024> memory{};
 // The register the profile under test passes its first argument in, as the
-// native trap decoder reports it (the A5 digest reads the descriptor there).
+// native trap decoder reports it.
 ok::usize first_argument_slot{};
 // Runs once after the next copy to user memory: between two chunks of a read.
 std::function<void()> after_copy_out;
@@ -123,7 +123,7 @@ Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
 namespace
 {
 // A regular file whose provider calls serialize themselves (as Ext4Node's
-// operation gate does), so admission accepts it; `concurrent` false models
+// operation gate does), so its calls route free; `concurrent` false models
 // every other provider.
 class MemoryNode final : public fs::Node
 {
@@ -222,50 +222,46 @@ template <lu::Profile P> struct Model
         return result;
     }
     sched::ThreadControlBlock &thread() { return kernel.scheduler().find(pid)->leader(); }
-    // Admission with the frame pending on the process's thread.
-    native::Admission admit(const hw::UserFrame &call, native::SectionCall<P> &admitted)
+    // The step's route for the frame pending on the process's thread.
+    native::SyscallRoute route(const hw::UserFrame &call)
     {
         auto &t = thread();
         t.native_frame = call;
-        t.syscall_pending = true;
-        const auto result = native::admit_section<P>(kernel, *kernel.scheduler().find(pid), t, 0, admitted);
-        t.syscall_pending = false;
-        return result;
+        return native::route_linux<P>(kernel, *kernel.scheduler().find(pid), t);
     }
-    // The section path: admitted, then the body with the caller bound, as
-    // run_section does without leaving the (hosted, absent) kernel lock.
-    i64 section(const hw::UserFrame &call)
+    // The free path: routed free as a file call, then free_file_call with the
+    // caller bound, as the step runs it without the kernel lock.
+    i64 free(const hw::UserFrame &call)
     {
-        native::SectionCall<P> admitted{};
-        if (admit(call, admitted) != native::Admission::run)
+        auto &process = *kernel.scheduler().find(pid);
+        auto &t = thread();
+        auto routed = route(call);
+        if (routed.family != smp::KernelFamily::file_io || !routed.free || routed.bail_out)
         {
-            for (usize reason = 0; reason < smp::section_decline_count; ++reason)
-                std::fprintf(stderr, "%.*s=%zu ", static_cast<int>(smp::section_decline_names[reason].size()),
-                             smp::section_decline_names[reason].data(), static_cast<usize>(smp::section_cpus[0].declines[reason].load()));
-            std::fprintf(stderr, "\n%s: section declined\n", lu::Codec<P>::profile.name);
+            std::fprintf(stderr, "%s: file call not routed free (family %u free %d bail %d)\n",
+                         lu::Codec<P>::profile.name, static_cast<unsigned>(routed.family), routed.free, routed.bail_out);
             std::abort();
         }
-        return body(admitted);
-    }
-    i64 body(native::SectionCall<P> &admitted)
-    {
-        auto &posix = kernel.posix();
-        native::SectionAccess access{posix, kernel.scheduler(), kernel.scheduler().find(pid)->resources()};
-        posix.bind_cpu_caller(0, *admitted.process, *admitted.thread);
-        const auto result = native::section_work<P>(access, admitted);
-        posix.unbind_cpu_caller(0);
+        t.syscall_pending = true;
+        kernel.posix().bind_cpu_caller(0, process, t);
+        bool complete = true;
+        i64 result{};
+        {
+            const smp::FreeSyscallScope scope;
+            result = native::free_file_call<P>(kernel, process, t, routed, true, complete);
+        }
+        kernel.posix().unbind_cpu_caller(0);
+        native::drop_route_pin(routed);
+        t.syscall_pending = false;
+        CHECK(complete);
         return result;
     }
-    // A decline, its reason counted once and nothing else changed.
-    void declines(const hw::UserFrame &call, smp::SectionDecline reason)
+    // A file call the route sends to the kernel lock (a bail-out).
+    void bails(const hw::UserFrame &call)
     {
-        auto &self = smp::section_cpus[0];
-        const auto before = self.declines[static_cast<usize>(reason)].load();
-        const auto declined = self.declined.load();
-        native::SectionCall<P> admitted{};
-        CHECK(admit(call, admitted) == native::Admission::decline);
-        CHECK(self.declines[static_cast<usize>(reason)].load() == before + 1 && self.declined.load() == declined + 1);
-        CHECK(self.purity_faults.load() == 0);
+        auto routed = route(call);
+        CHECK(routed.family == smp::KernelFamily::file_io && !routed.free && routed.bail_out);
+        native::drop_route_pin(routed);
     }
 };
 
@@ -279,7 +275,6 @@ template <lu::Profile P>
 void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 6> slots)
 {
     using O = lu::Operation;
-    using D = smp::SectionDecline;
     Model<P> model{kernel, pid, number_slot, slots};
     mock::first_argument_slot = slots[0];
     auto &process = *kernel.scheduler().find(pid);
@@ -290,7 +285,7 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     t.state = sched::ProcessState::running;
     t.native_active = true;
     process.resources().personality = sched::UserPersonality::linux;
-    // Two descriptions with equal files: the section path uses `a`, the
+    // Two descriptions with equal files: the free path uses `a`, the
     // kernel-lock path `b`, call for call. The RAM nodes are swapped for
     // the model nodes in this serialized model and restored before closing.
     auto a = kernel.posix().open("/file-io-a", posix::o_CREAT | posix::o_TRUNC | posix::o_RDWR, 0600);
@@ -313,7 +308,7 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
         sb[0] = fb;
         std::array<std::byte, 20000> out_a{};
         std::fill(mock::memory.begin() + (output - hw::user_begin), mock::memory.begin() + (output - hw::user_begin) + 20000, std::byte{0});
-        const auto ra_ = model.section(model.frame(operation, sa, wide));
+        const auto ra_ = model.free(model.frame(operation, sa, wide));
         std::memcpy(out_a.data(), mock::memory.data() + (output - hw::user_begin), out_a.size());
         std::fill(mock::memory.begin() + (output - hw::user_begin), mock::memory.begin() + (output - hw::user_begin) + 20000, std::byte{0});
         const auto rb_ = model.locked(model.frame(operation, sb, wide));
@@ -324,8 +319,8 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(na.syncs == nb.syncs);
         return ra_;
     };
-    // lseek, or on a profile with only _llseek (rv32, which never runs
-    // sections) the shared helper through the kernel-lock path on both.
+    // lseek, or on a profile with only _llseek (rv32) _llseek: the free path
+    // on `a`, the kernel-lock path on `b`.
     constexpr bool has_lseek = lu::Codec<P>::syscall_number(O::lseek).has_value();
     auto seek = [&](i64 offset, u64 whence) -> i64 {
         if constexpr (has_lseek)
@@ -335,7 +330,8 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
         {
             const auto fd = k ? fb : fa;
             const auto raw = static_cast<u64>(offset);
-            results[k] = model.locked(model.frame(O::_llseek, {fd, raw >> 32, static_cast<u32>(raw), record, whence}));
+            const auto frame = model.frame(O::_llseek, {fd, raw >> 32, static_cast<u32>(raw), record, whence});
+            results[k] = k ? model.locked(frame) : model.free(frame);
             if (results[k] == 0)
             {
                 u64 value{};
@@ -370,154 +366,45 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(both(O::fsync, {0}) == 0 && na.syncs == 1);
     CHECK(both(O::fdatasync, {0}) == 0 && na.syncs == 2);
     CHECK(both(O::write, {0, input, 0}) == 0 && both(O::read, {0, output, 0}) == 0);
-    // C1: identity and the clock record, with the hosted clocks.
-    const auto pid_locked = model.locked(model.frame(O::getpid, {}));
-    const auto tid_locked = model.locked(model.frame(O::gettid, {}));
-    CHECK(pid_locked == static_cast<i64>(pid) && tid_locked == static_cast<i64>(t.tid));
-    {
-        const auto shadows = smp::section_cpus[0].shadow_checked.load();
-        for (usize i = 0; i < 2 * native::section_shadow_period; ++i)
-        {
-            native::SectionCall<P> admitted{};
-            const auto operation = i % 2 ? O::gettid : O::getpid;
-            const auto admission = model.admit(model.frame(operation, {}), admitted);
-            if (admission == native::Admission::decline)
-            {
-                // A shadow: the kernel-lock path's answer is compared.
-                native::shadow_compare(0, pid, t.tid, model.locked(model.frame(operation, {})));
-                continue;
-            }
-            CHECK(model.body(admitted) == (operation == O::getpid ? pid_locked : tid_locked));
-        }
-        CHECK(smp::section_cpus[0].shadow_checked.load() > shadows && smp::section_cpus[0].shadow_mismatched.load() == 0);
-    }
-    for (const auto operation : {O::clock_gettime, O::clock_getres})
-    {
-        if (!lu::Codec<P>::syscall_number(operation)) continue;
-        for (u64 clock : {u64{1}})
-        {
-            std::array<std::byte, 16> section_record{};
-            const auto result = model.section(model.frame(operation, {clock, record}));
-            std::memcpy(section_record.data(), mock::memory.data() + (record - hw::user_begin), 16);
-            std::memset(mock::memory.data() + (record - hw::user_begin), 0, 16);
-            CHECK(result == model.locked(model.frame(operation, {clock, record})) && result == 0);
-            CHECK(!std::memcmp(section_record.data(), mock::memory.data() + (record - hw::user_begin), 16));
-        }
-    }
-    // Admission declines, in precedence order, each with no effect (A5 with
-    // OK_LOCK_DEBUG); the kernel-lock path then answers the call.
-    model.declines(model.frame(O::read, {~u64{0} >> 33, output, 1}), D::descriptor);
-    CHECK(model.locked(model.frame(O::read, {~u64{0} >> 33, output, 1})) == -9);
-    model.declines(model.frame(O::read, {~u64{0} >> 33, output, 1 << 20}), D::descriptor);
+    // Error cases the kernel-lock path answers before any work: both paths
+    // agree on them.
+    CHECK(both(O::read, {0, 0, 1}) == -14);
+    CHECK(both(O::pread64, {0, output, 1, static_cast<u64>(-1)}, 3) == -22);
     if constexpr (has_lseek)
-    {
-        model.declines(model.frame(O::lseek, {~u64{0} >> 33, 0, 3}), D::descriptor);
-        model.declines(model.frame(O::lseek, {fa, 0, 3}), D::size);
-        CHECK(model.locked(model.frame(O::lseek, {fb, 0, 3})) == -22);
-    }
-    model.declines(model.frame(O::read, {fa, output, native::section_io_limit + 1}), D::size);
-    model.declines(model.frame(O::read, {fa, 0, 1}), D::fault);
-    CHECK(model.locked(model.frame(O::read, {fb, 0, 1})) == -14);
-    model.declines(model.frame(O::pread64, {fa, output, 1, static_cast<u64>(-1)}, 3), D::size);
-    CHECK(model.locked(model.frame(O::pread64, {fb, output, 1, static_cast<u64>(-1)}, 3)) == -22);
-    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND));
-    model.declines(model.frame(O::write, {fa, input, 1}), D::append);
-    model.declines(model.frame(O::write, {fa, input, 1 << 20}), D::append);
-    model.declines(model.frame(O::pwrite64, {fa, input, 1, 0}, 3), D::append);
-    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0));
+        CHECK(both(O::lseek, {0, 0, 3}) == -22);
+    CHECK(seek(0, 0) == 0);
+    static_cast<void>(both(O::read, {0, output, 1 << 20}));
+    // A closed descriptor routes free and fails EBADF there, as under the
+    // lock.
+    CHECK(model.free(model.frame(O::read, {~u64{0} >> 33, output, 1})) == -9);
+    CHECK(model.locked(model.frame(O::read, {~u64{0} >> 33, output, 1})) == -9);
+    // O_APPEND writes at the end on both paths.
+    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND) &&
+          kernel.posix().fcntl(b.value(), posix::f_SETFL, posix::o_APPEND));
+    CHECK(seek(0, 0) == 0);
+    CHECK(both(O::write, {0, input, 7}) == 7 && na.size == 8200);
+    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0) && kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
+    // A provider that does not serialize itself keeps its calls under the
+    // kernel lock.
     na.concurrent = false;
-    model.declines(model.frame(O::read, {fa, 0, 1}), D::kind);
-    model.declines(model.frame(O::fsync, {fa}), D::kind);
+    model.bails(model.frame(O::read, {fa, output, 1}));
+    model.bails(model.frame(O::fsync, {fa}));
     na.concurrent = true;
-    model.declines(model.frame(O::getppid, {}), D::number);
-    t.console_wait_epoch = 1;
-    model.declines(model.frame(O::read, {~u64{0} >> 33, output, 1}), D::console);
-    t.console_wait_epoch = 0;
-    process.resources().personality = sched::UserPersonality::native;
-    model.declines(model.frame(O::getppid, {}), D::personality);
-    process.resources().personality = sched::UserPersonality::linux;
-    native::started = false;
-    model.declines(model.frame(O::fsync, {fa}), D::runtime);
-    native::started = true;
-    smp::close_section_admission();
-    model.declines(model.frame(O::getppid, {}), D::shutdown);
-    smp::open_section_admission();
+    // Identity through the kernel-lock path (the free path runs the same
+    // dispatcher for it).
+    CHECK(model.locked(model.frame(O::getpid, {})) == static_cast<i64>(pid) &&
+          model.locked(model.frame(O::gettid, {})) == static_cast<i64>(t.tid));
     if constexpr (P == lu::Profile::x86_64)
     {
-        // A5 with a section working on another CPU: that section may share
-        // the description (fork) and move its offset, which is then not a
-        // decline's effect; with none working, an offset change is caught.
         auto *shared = description(a.value());
-        t.native_frame = model.frame(O::read, {fa, output, 1});
-        const auto quiet = native::admission_digest(kernel, process, t);
-        CHECK(quiet.offset_stable && native::admission_digest(kernel, process, t).equal(quiet, true));
-        shared->offset += 7;
-        CHECK(!native::admission_digest(kernel, process, t).equal(quiet, true));
-        shared->offset -= 7;
-        smp::section_records[1].store(smp::SectionState::working);
-        const auto busy = native::admission_digest(kernel, process, t);
-        CHECK(!busy.offset_stable);
-        shared->offset += 7;
-        smp::section_records[1].store(smp::SectionState::returning);
-        CHECK(native::admission_digest(kernel, process, t).equal(busy, true));
-        shared->flags ^= posix::o_NONBLOCK;
-        CHECK(!native::admission_digest(kernel, process, t).equal(busy, true));
-        shared->flags ^= posix::o_NONBLOCK;
-        smp::section_records[1].store(smp::SectionState::idle);
-        shared->offset -= 7;
-
-        // A5 with a section of the process pinned: a drain during admission
-        // (the copy-on-write resolver's) commits it, and the commit revokes
-        // its thread's origin record. That is not a decline's effect; the
-        // same change to an unpinned thread's record is. The model's one
-        // thread stands in for the pinned sibling.
-        {
-            using Access = native::SyscallOriginTestAccess;
-            auto *pool = Access::pool(native::syscall_origins);
-            Access::live(native::syscall_origins, t);
-            CHECK(native::syscall_origins.thread_ownership(t).live == 1);
-            auto &sibling = smp::section_records[1];
-            sibling.pid = t.owner;
-            sibling.tid = t.tid;
-            sibling.store(smp::SectionState::returning);
-            const auto pinned = native::admission_digest(kernel, process, t);
-            native::syscall_origins.revoke(t);
-            sibling.store(smp::SectionState::committed);
-            CHECK(native::admission_digest(kernel, process, t).equal(pinned, false));
-            sibling.store(smp::SectionState::idle);
-            Access::live(native::syscall_origins, t);
-            const auto unpinned = native::admission_digest(kernel, process, t);
-            native::syscall_origins.revoke(t);
-            CHECK(!native::admission_digest(kernel, process, t).equal(unpinned, false));
-            sibling.pid = 0;
-            sibling.tid = 0;
-            Access::clear(native::syscall_origins, t, pool);
-        }
-
-        // A section re-entering a position lock this CPU holds reports a
-        // self-deadlock and a section assertion instead of spinning.
         auto *lock = kernel.scheduler().position_lock(shared);
         CHECK(lock != nullptr);
-        const auto asserts = smp::section_cpus[0].section_asserts.load();
-        const auto violations = smp::lock_violation_count(0);
-        smp::set_cpu_mode(0, smp::mode_section);
-        {
-            const sched::DescriptionPositionGuard outer(lock);
-            const sched::DescriptionPositionGuard inner(lock);
-            CHECK(lock->owned_by_current_cpu());
-        }
-        smp::clear_cpu_mode(0, smp::mode_section);
-        CHECK(!lock->owned_by_current_cpu() && lock->try_lock());
-        lock->unlock();
-        CHECK(smp::section_cpus[0].section_asserts.load() == asserts + 1 &&
-              smp::lock_violation_count(0) == violations + 1);
-        smp::section_cpus[0].section_asserts.store(asserts);
 
         // A read staged in several chunks holds the description's position
         // across all of them and the copy-outs between them, on both paths
         // and without re-entering the lock: a reader on another CPU that
         // arrives between two chunks reads after the whole read.
-        for (const bool sectioned : {false, true})
+        for (const bool free_path : {false, true})
         {
             constexpr usize chunk = sched::pipe_capacity;
             na.size = 3 * chunk;
@@ -531,43 +418,32 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
             std::array<std::byte, chunk> second_out{};
             std::thread reader;
             mock::after_copy_out = [&] {
-                // A section of the same process on CPU 1 reads the description.
+                // A free call of the same process on CPU 1 reads the description.
                 reader = std::thread([&] {
                     const smp::ScopedHostedCpu cpu(1);
-                    smp::set_cpu_mode(1, smp::mode_section);
+                    smp::set_cpu_mode(1, smp::mode_kernel_free);
                     kernel.posix().bind_cpu_caller(1, process, t);
                     entered.store(true);
                     second = kernel.posix().read(a.value(), second_out);
                     kernel.posix().unbind_cpu_caller(1);
-                    smp::clear_cpu_mode(1, smp::mode_section);
+                    smp::clear_cpu_mode(1, smp::mode_kernel_free);
                     done.store(true);
                 });
                 while (!entered.load()) std::this_thread::yield();
                 // Room for the second reader to take the position if it were free.
                 for (int spin = 0; spin < 200000 && !done.load(); ++spin) std::this_thread::yield();
             };
-            const auto staged_asserts = smp::section_cpus[0].section_asserts.load();
             const auto staged_violations = smp::lock_violation_count(0) + smp::lock_violation_count(1);
             const auto call = model.frame(O::read, {fa, output, 2 * chunk});
             i64 first{};
-            if (sectioned)
-            {
-                native::SectionCall<lu::Profile::x86_64> admitted{};
-                CHECK(model.admit(call, admitted) == native::Admission::run);
-                smp::set_cpu_mode(0, smp::mode_section);
-                first = model.body(admitted);
-                smp::clear_cpu_mode(0, smp::mode_section);
-            }
-            else
-                first = model.locked(call);
+            first = free_path ? model.free(call) : model.locked(call);
             CHECK(!mock::after_copy_out && reader.joinable());
             reader.join();
             CHECK(first == static_cast<i64>(2 * chunk) && second && second.value() == chunk);
             CHECK(!std::memcmp(mock::memory.data() + (output - hw::user_begin), na.bytes.data(), 2 * chunk));
             CHECK(!std::memcmp(second_out.data(), na.bytes.data() + 2 * chunk, chunk));
             CHECK(shared->offset == 3 * chunk && !lock->owned_by_current_cpu());
-            CHECK(smp::section_cpus[0].section_asserts.load() == staged_asserts &&
-                  smp::lock_violation_count(0) + smp::lock_violation_count(1) == staged_violations);
+            CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == staged_violations);
         }
     }
     // Teardown: the RAM nodes return before their descriptions close.
@@ -578,8 +454,8 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     t.state = saved_state;
     t.native_active = saved_active;
     process.resources().personality = saved_personality;
-    std::printf("PASS Linux file I/O equivalence %s: section bodies equal the kernel-lock path; admission declines "
-                "in order with no effect\n", lu::Codec<P>::profile.name);
+    std::printf("PASS Linux file I/O equivalence %s: the free path equals the kernel-lock path; a provider without "
+                "its own gate stays under the lock\n", lu::Codec<P>::profile.name);
 }
 } // namespace
 
@@ -592,7 +468,6 @@ int main()
     CHECK(made && kernel.posix().activate(made.value()));
     const auto pid = made.value();
     native::started = true;
-    smp::open_section_admission();
     equivalence<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1, 0, 2});
     equivalence<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5, 7, 6});
     equivalence<lu::Profile::aarch64>(kernel, pid, 8, {0, 1, 2, 3, 4, 5});

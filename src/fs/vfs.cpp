@@ -1,7 +1,7 @@
 #include "ok/fs/vfs.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 #include <utility>
 
