@@ -523,6 +523,29 @@ Scaffold (merged to main from `feat/display-input-uapi`):
 Next: kernel display mechanism (`ok::display` buffer objects over the general
 allocator), `/dev/display0` and `/dev/input/eventN` descriptors, seat lease owner.
 
+Status on `feat/display-input-uapi` (module ABI 87 on the branch, restacked at
+merge; behavior in `docs/modules/display-input.md`):
+
+- Landed: UAPI version 1 (display, input, seat records; per-header versions,
+  public UAPI stays 0.17.0); seat0 (`include/ok/display/seat.hpp`: lease, dumb
+  buffers as sealed shared-memory files of the native page pool over the
+  kernel frame allocator, present, software vblank and flip events, bounded
+  input queues); the module driver interfaces `ok.display.scanout.v1` and
+  `ok.input.device.v1` and their attachment; `/dev/displayN`,
+  `/dev/input/eventN`, `/dev/seat0`; native ioctl/read/mmap routing and
+  process retirement; the ramfb rescue console reclaiming the scanout after a
+  lease and the PC rescue keyboard lent to a module during one. Model:
+  `scripts/test_display_seat.py`. Guests: the paired OS worktree runs
+  `seatprobe` through its display and input modules on all ten profiles.
+- The kernel keeps its text rescue GUI (ramfb console, VGA text) and rescue
+  keyboards (PC i8042, first Virtio keyboard/mouse of the virt boards); the
+  product drivers (virtio-gpu, ramfb, virtio-input, PS/2) are OS modules.
+- Remaining: poll/select readiness and blocking reads on display/input
+  descriptors; lease revocation (rescue key, `LEASE_REVOKED` events); mode
+  setting and zero-copy scanout; device detach; retiring the `src/driver`
+  model drivers (virtio-gpu, PS/2, USB HID) once the debug suite's coverage
+  fields move to the module evidence; USB HID needs an OS xHCI driver.
+
 ## P3 and later
 
 Kernel work in P3 is support for the OS compositor and loader (shared mappings,
