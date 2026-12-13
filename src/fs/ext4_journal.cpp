@@ -926,6 +926,30 @@ Status Ext4FileSystem::update_group(u32 group, bool is_inode, const Block *bitma
     return write_block(1024 / block_size_, super);
 }
 
+Status Ext4FileSystem::sync_free_counts()
+{
+    Block buffer{};
+    if (auto status = read_block(first_data_ + 1, buffer); !status.ok())
+        return status;
+    u32 blocks = 0, inodes = 0;
+    for (u32 group = 0; group < groups_; ++group)
+    {
+        blocks += le16(buffer.data() + group * 32 + 12);
+        inodes += le16(buffer.data() + group * 32 + 14);
+    }
+    Block super{};
+    if (auto status = read_block(1024 / block_size_, super); !status.ok())
+        return status;
+    auto *s = super.data() + 1024 % block_size_;
+    if (le32(s + 12) == blocks && le32(s + 16) == inodes)
+        return Status::success();
+    put_le32(s + 12, blocks);
+    put_le32(s + 16, inodes);
+    if (auto status = write_block(1024 / block_size_, super); !status.ok())
+        return status;
+    return journal_quiesce();
+}
+
 // First allocation from an uninitialised group: build its bitmap as mke2fs
 // would (group metadata in use, padding set) and clear the flag.
 Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)

@@ -450,6 +450,9 @@ class Ext4FileSystem final
     // Blocks freed by the batch are reusable only after it commits: commits
     // first when only they could satisfy `count` more allocations.
     Status reserve_blocks(u32 count);
+    // Superblock free counts from the group descriptors (Linux journals only
+    // the descriptors; its counters are recomputed at mount).
+    Status sync_free_counts();
     Status journal_read(u32 logical, Block &out) const;
     Status journal_write(u32 logical, const Block &data);
     Result<u32> journal_physical(u32 logical) const;

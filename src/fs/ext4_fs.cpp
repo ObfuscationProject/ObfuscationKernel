@@ -540,6 +540,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice &device, Ext4MountOption
                 return status;
         if (auto status = reclaim_orphans(); !status)
             return status;
+        if (auto status = sync_free_counts(); !status)
+            return status;
     }
     if (maintained())
     {
