@@ -21,7 +21,7 @@ def main():
     save()
     try:
         binary = out / 'ext4-attributes'
-        run(['g++', '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-frtti', '-fno-exceptions', '-DOK_ARCH_TARGET_X86_64', '-I' + str(root/'include'), root/'tests/host/ext4_attributes_tests.cpp', root/'src/fs/ext4_fs.cpp', root/'src/fs/ext4_journal.cpp', root/'src/fs/ext4_extent_tree.cpp', root/'src/fs/ext4_htree.cpp', root/'src/fs/ext4_page_cache.cpp', root/'src/fs/page_cache.cpp', root/'src/memory/memory.cpp', root/'src/memory/slab.cpp', root/'src/memory/physical_map.cpp', root/'tests/host/ext4_realtime_model.cpp', *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []), '-o', binary], 'compile')
+        run(['g++', '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-frtti', '-fno-exceptions', '-DOK_ARCH_TARGET_X86_64', '-I' + str(root/'include'), root/'tests/host/ext4_attributes_tests.cpp', root/'src/fs/ext4_fs.cpp', root/'src/fs/ext4_journal.cpp', root/'src/fs/ext4_extent_tree.cpp', root/'src/fs/ext4_htree.cpp', root/'src/fs/ext4_page_cache.cpp', root/'src/fs/ext4_inline.cpp', root/'src/fs/page_cache.cpp', root/'src/memory/memory.cpp', root/'src/memory/slab.cpp', root/'src/memory/physical_map.cpp', root/'tests/host/ext4_realtime_model.cpp', *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []), '-o', binary], 'compile')
         seed = out/'seed'; seed.mkdir(); (seed/'sample').write_bytes(b'sample\n'); (seed/'sample').chmod(0o640)
         for block_size in (1024, 2048, 4096):
             for inode_size in (128, 256):

@@ -270,6 +270,12 @@ def lane(args, app, linux_dir, initrd, out, block_size, profile, seeds, record, 
     durable.fsck_clean(image, f'{label} after Linux writes')
     same(f'{label} durable writer reads Linux writes', ours(app, image), after)
     durable.fsck_clean(image, f'{label} after durable read-back')
+    if 'inline_data' in durable.PROFILES[profile]:
+        flags = re.search(r'Flags: (0x[0-9a-f]+)', durable.debugfs(image, 'stat /linux/tiny'))
+        if not flags or not int(flags[1], 16) & 0x10000000:
+            raise SystemExit(f'FAIL {label}: Linux did not store /linux/tiny inline')
+        ours(app, image, 'linux-inline')
+        durable.fsck_clean(image, f'{label} after converting Linux inline inodes')
     if xattr:
         shared = re.search(r'File ACL: (\d+)', durable.debugfs(image, 'stat /linux/xattr-a'))
         shared_b = re.search(r'File ACL: (\d+)', durable.debugfs(image, 'stat /linux/xattr-b'))
@@ -359,7 +365,8 @@ def main():
     try:
         for block_size, profile, size in (('4096', 'csum-htree', '64M'), ('1024', 'csum-htree', '64M'),
                                           ('4096', 'plain-journal', '64M'), ('1024', 'wide', '300M'),
-                                          ('4096', 'uninit', '64M'), ('4096', 'modern', '64M')):
+                                          ('4096', 'uninit', '64M'), ('4096', 'modern', '64M'),
+                                          ('4096', 'inline', '64M')):
             lane(args, app, args.linux_dir, initrd, out, block_size, profile, args.seeds, record, size)
         record['status'] = 'passed'
         print('PASS Linux ext4 round trip and dirty-journal replay (Debian '

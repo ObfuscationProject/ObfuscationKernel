@@ -67,7 +67,7 @@ if has_config("runtime_tests") then
             "src/rescue/shell/status.cpp", "src/rescue/shell/storage.cpp", "src/rescue/shell/task_manager.cpp",
             "src/rescue/shell.cpp", "src/rescue/task_manager.cpp", "src/driver/abi.cpp", "src/driver/block.cpp",
             "src/driver/bus_input.cpp", "src/driver/display.cpp", "src/driver/driver.cpp", "src/fs/archive.cpp",
-            "src/fs/ext4.cpp", "src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp", "src/fs/ext4_extent_tree.cpp", "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp", "src/fs/page_cache.cpp", "src/fs/ext4_recovery.cpp", "src/fs/fat.cpp", "src/fs/simplefs.cpp",
+            "src/fs/ext4.cpp", "src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp", "src/fs/ext4_extent_tree.cpp", "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp", "src/fs/ext4_inline.cpp", "src/fs/page_cache.cpp", "src/fs/ext4_recovery.cpp", "src/fs/fat.cpp", "src/fs/simplefs.cpp",
             "src/fs/storage.cpp", "src/fs/unix.cpp", "src/fs/vfs.cpp", "src/gui/desktop.cpp", "src/gui/gui.cpp",
             "src/interrupt/interrupt.cpp", "src/interrupt/platform_irq.cpp", "src/ipc/ipc.cpp", "src/memory/memory.cpp", "src/memory/physical_map.cpp",
             "src/memory/slab.cpp", "src/net/native_udp.cpp",

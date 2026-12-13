@@ -847,6 +847,61 @@ int main(int argc, char **argv)
         save(argv[1], disk.image());
         return 0;
     }
+    if (mode == "linux-inline")
+    {
+        // After the Linux gate's writes on an inline_data volume: Linux's
+        // small files and directories are inline; changing them converts.
+        auto *root = filesystem.root();
+        auto dir = find(*root, "linux");
+        CHECK(dir);
+        {
+            auto small = find(*dir.node, "small.txt");
+            CHECK(small);
+            CHECK_OK(small->write(small->metadata().size, bytes(" + durable")));
+            auto tiny = find(*dir.node, "tiny");
+            CHECK(tiny);
+            auto added = make(*tiny.node, "added");
+            write_all(*added.node, 0, "added by the durable writer");
+            CHECK_OK(tiny->remove("one", false));
+        }
+        CHECK_OK(filesystem.sync());
+        for (const auto &line : tree(filesystem))
+            std::printf("%s\n", line.c_str());
+        save(argv[1], disk.image());
+        return 0;
+    }
+    if (mode == "inline")
+    {
+        // D11 inline_data, on a mke2fs -d tree (scripts/test_ext4_durable.py
+        // applies the same steps to the host tree): every data change converts
+        // the inline inode to an extent inode first.
+        auto *root = filesystem.root();
+        {
+            auto a = find(*root, "a.txt");
+            CHECK(a);
+            CHECK_OK(a->write(a->metadata().size, bytes("+more")));
+            auto b = find(*root, "b.txt");
+            CHECK(b);
+            CHECK_OK(b->write(10, bytes("X")));
+            auto sub = find(*root, "sub");
+            auto c = find(*sub.node, "c.txt");
+            CHECK(c);
+            CHECK_OK(c->truncate(10));
+            auto mixed = find(*root, "mixed");
+            auto f4 = make(*mixed.node, "f4");
+            write_all(*f4.node, 0, "four");
+            CHECK_OK(mixed->remove("f1", false));
+            CHECK_OK(mixed->remove("f2", false));
+            auto empty = find(*root, "empty");
+            CHECK_OK(sub->rename("deeper", *empty.node, "deeper"));
+        }
+        CHECK_OK(root->remove("gone", true));
+        CHECK_OK(filesystem.sync());
+        for (const auto &line : tree(filesystem))
+            std::printf("%s\n", line.c_str());
+        save(argv[1], disk.image());
+        return 0;
+    }
     if (mode == "largedir")
     {
         // D11 largedir: enough 31-byte hard-link names in one directory to

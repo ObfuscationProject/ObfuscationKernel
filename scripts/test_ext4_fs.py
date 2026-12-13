@@ -68,13 +68,13 @@ def main():
         app = tmp/'ext4-test'
         subprocess.run([args.cxx, '-std=c++23', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-DOK_ARCH_TARGET_X86_64', '-I'+str(root/'include'),
-                        str(root/'tests/host/ext4_fs_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
+                        str(root/'tests/host/ext4_fs_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/ext4_inline.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
                         str(root/'tests/host/ext4_realtime_model.cpp'),
                         '-o', str(app)], check=True)
         faults = tmp/'ext4-failure-test'
         subprocess.run([args.cxx, '-std=c++23', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-DOK_ARCH_TARGET_X86_64', '-I'+str(root/'include'),
-                        str(root/'tests/host/ext4_failure_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
+                        str(root/'tests/host/ext4_failure_tests.cpp'), str(root/'src/fs/ext4_fs.cpp'), str(root/'src/fs/ext4_journal.cpp'), str(root/'src/fs/ext4_extent_tree.cpp'), str(root/'src/fs/ext4_htree.cpp'), str(root/'src/fs/ext4_page_cache.cpp'), str(root/'src/fs/ext4_inline.cpp'), str(root/'src/fs/page_cache.cpp'), str(root/'src/memory/memory.cpp'), str(root/'src/memory/slab.cpp'), str(root/'src/memory/physical_map.cpp'),
                         str(root/'tests/host/ext4_realtime_model.cpp'),
                         '-o', str(faults)], check=True)
         for size in (1024, 2048, 4096):
@@ -97,8 +97,11 @@ def main():
             subprocess.run([str(app), str(disk), 'reject'], check=True)
             assert disk.read_bytes() == unclean
             print(f'PASS hosted ext4 {size}-byte blocks: mutation, reopen and offline e2fsck', flush=True)
-        unsupported = tmp/'default-ext4.img'
-        subprocess.run(['mke2fs', '-q', '-t', 'ext4', str(unsupported), '16M'], check=True)
+        # mke2fs -t ext4 defaults are now the durable profile's; bigalloc
+        # stays unsupported by both writers.
+        unsupported = tmp/'bigalloc-ext4.img'
+        subprocess.run(['mke2fs', '-q', '-t', 'ext4', '-O', 'bigalloc', '-C', '16384', str(unsupported), '64M'],
+                       check=True)
         before = hashlib.sha256(unsupported.read_bytes()).digest()
         subprocess.run([str(app), str(unsupported), 'reject'], check=True)
         assert hashlib.sha256(unsupported.read_bytes()).digest() == before

@@ -29,8 +29,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
 | D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
 | D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
-| D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir` | landed except inline data |
-| D11b | `inline_data` (files and directories in `i_block` plus `system.data`) | open |
+| D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir`, `inline_data` (read; converted to extents on change) | landed |
 | D12 | Age driver: the kernel main loop calls the registered storage housekeeping hook (`fs::set_storage_housekeeping`) at most once a second with the monotonic time; the OS hook calls `commit_due(now_ns)`, so an idle batch commits within `batch_seconds` plus one second. A failing hook is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and dropped | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
@@ -42,8 +41,9 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
 - compat: `has_journal` (required), `ext_attr`, `resize_inode`, `dir_index`,
   `orphan_file`.
 - incompat: `filetype` and `extents` (required), `recover`, `64bit`,
-  `flex_bg`, `csum_seed`, `largedir`. Refused: `meta_bg`, `mmp`,
-  `inline_data`, `encrypt`, `casefold`, external journals and everything else.
+  `flex_bg`, `csum_seed`, `largedir`, `inline_data` (with 256-byte inodes).
+  Refused: `meta_bg`, `mmp`, `encrypt`, `casefold`, external journals and
+  everything else.
 - ro_compat: `sparse_super`, `large_file`, `huge_file`, `gdt_csum`
   (uninit_bg), `dir_nlink`, `extra_isize`, `metadata_csum`, `orphan_present`.
   Refused: `bigalloc`, `quota`, `project` and the rest.
@@ -64,13 +64,23 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
 - `largedir`: lookups and insertion handle two htree node levels; a full root
   over one node level gains the second level, and a full middle node splits
   into the root. Directories stay below 4 GiB.
+- `inline_data`: an inline file's bytes (i_block, then the in-inode
+  `system.data` value) are read directly; an inline directory is read as one
+  synthesized block (`.`, `..`, its records). The first change to an inline
+  inode's data (a write, a truncate, an insert or removal in a directory, a
+  moved directory's `..`) converts it to an extent inode with one block, as
+  Linux does when data outgrows the inode: `system.data` leaves the in-inode
+  attribute area (other in-inode attributes keep their bytes and hashes) and
+  the flag is cleared. Metadata changes (mode, owner, times, links) keep the
+  inode inline. Inline symlinks are refused. The writer never creates inline
+  inodes.
 - Checksums are verified on read: superblock and descriptors at mount, inodes
   on every read, extent blocks along a mapping, directory leaves and index
   blocks on every directory read. A mismatch is an I/O error, not a repair.
 
 `mke2fs -t ext4` defaults of e2fsprogs 1.47 (`64bit`, `orphan_file`,
-`metadata_csum`, `flex_bg`, `ext_attr`, ...) are admitted. `inline_data`
-remains refused (D11 remainder).
+`metadata_csum`, `flex_bg`, `ext_attr`, ...) are admitted, and so is
+`inline_data`.
 
 ## Transaction protocol
 
@@ -182,7 +192,10 @@ Kept separate; none of them is physical power loss on hardware.
     and 64-byte descriptors, power-cut matrices on `wide` and `uninit`, EA
     blocks set by debugfs kept and released, an orphan-file entry reclaimed
     like `e2fsck -fy`, a `largedir` directory of 350000 names reaching two
-    node levels, and a mke2fs-defaults round trip.
+    node levels, a mke2fs-defaults round trip, and an `inline_data` tree laid
+    out by `mke2fs -d` read exactly and converted on change (writes,
+    truncation, directory inserts and removals, a moved directory, rmdir),
+    compared with the same steps on the host tree.
   - Refusals without a single write: `bigalloc`, a corrupted superblock
     checksum.
 - **Linux round trip** (`scripts/test_ext4_linux_roundtrip.py`,
@@ -192,13 +205,15 @@ Kept separate; none of them is physical power loss on hardware.
   recorded in `manifest.json` and re-checked each run) boots only inside QEMU
   (TCG, no network) with a generated initramfs. Per profile (csum-htree on
   4 KiB and 1 KiB, plain-journal on 4 KiB, wide (64bit) on 1 KiB with 39
-  groups, uninit (uninit_bg) and modern (mke2fs defaults with orphan_file) on
-  4 KiB): Linux mounts the writer's image
+  groups, uninit (uninit_bg), modern (mke2fs defaults with orphan_file) and
+  inline (modern plus inline_data) on 4 KiB): Linux mounts the writer's image
   and must list the same tree (contents hashed), writes (delayed allocation,
   a fragmented file, an indexed directory, fast and block symlinks, links,
   renames, unlinks, truncation) and unmounts; the writer must list Linux's
   tree exactly, extends its indexed directory, and Linux must list that back.
-  On profiles with `ext_attr`, Linux gives two files one shared EA block
+  On inline, Linux stores its small files and a small directory inline; the
+  writer converts some of them (append, insert, removal) and Linux reads the
+  result back. On profiles with `ext_attr`, Linux gives two files one shared EA block
   (`h_refcount` 2); the writer removes one and grows the other, and Linux
   must still read the attribute. Then Linux holds an open, unlinked file
   (an orphan, in the orphan file on `modern`), creates files with a sync

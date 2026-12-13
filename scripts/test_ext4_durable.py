@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ['tests/host/ext4_durable_tests.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp',
-           'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp',
+           'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp',
            'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp',
            'tests/host/ext4_realtime_model.cpp']
 BASE = 'none,has_journal,extent,filetype,sparse_super,large_file'
@@ -53,6 +53,9 @@ PROFILES = {
     # D11: the mke2fs 1.47 ext4 default set, with orphan_file and EA blocks.
     'modern': BASE + ',ext_attr,resize_inode,dir_index,orphan_file,64bit,flex_bg,huge_file,dir_nlink,extra_isize,'
                      'metadata_csum',
+    # D11: inline data on top of the default set.
+    'inline': BASE + ',ext_attr,resize_inode,dir_index,orphan_file,64bit,flex_bg,huge_file,dir_nlink,extra_isize,'
+                     'metadata_csum,inline_data',
 }
 
 
@@ -311,6 +314,85 @@ def largedir(app, tmp, profile):
     print(f'{out} [{profile}/1024; indirect levels 2]; e2fsck -fn clean', flush=True)
 
 
+def host_tree(top):
+    # The writer's `tree` lines for a host directory (lost+found added).
+    lines = ['d /lost+found links=2']
+
+    def fnv(data):
+        value = 1469598103934665603
+        for byte in data:
+            value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+        return value
+
+    for path in sorted(Path(top).rglob('*')):
+        name = '/' + str(path.relative_to(top))
+        if path.is_symlink():
+            target = os.readlink(path).encode()
+            lines.append(f'l {name} size={len(target)} links=1 hash={fnv(target):016x}')
+        elif path.is_dir():
+            links = 2 + sum(1 for child in path.iterdir() if child.is_dir() and not child.is_symlink())
+            lines.append(f'd {name} links={links}')
+        else:
+            data = path.read_bytes()
+            lines.append(f'f {name} size={len(data)} links={os.stat(path).st_nlink} hash={fnv(data):016x}')
+    return sorted(lines)
+
+
+def inline_data(app, tmp, block_size):
+    # inline_data: mke2fs -d lays small files and directories out inline (in
+    # i_block and system.data). The writer must read them exactly, then
+    # convert each one it changes; the same steps applied to the host tree
+    # give the expected result.
+    label = f'inline-data/{block_size}'
+    top = tmp / f'inline-tree-{block_size}'
+    for d in ('sub/deeper', 'empty', 'mixed', 'gone'):
+        (top / d).mkdir(parents=True)
+    (top / 'a.txt').write_text('tiny')
+    (top / 'b.txt').write_text('m' * 100)
+    (top / 'sub/c.txt').write_text('c' * 59)
+    (top / 'big.bin').write_text('B' * 5000)
+    (top / 'sub/deeper/d').write_text('x')
+    for i in (1, 2, 3):
+        (top / f'mixed/f{i}').write_text(f'f{i}')
+    os.symlink('a.txt', top / 'link')
+    # A second in-inode attribute beside system.data must survive conversion.
+    try:
+        os.setxattr(top / 'a.txt', 'user.keep', b'kept-value')
+        kept = True
+    except OSError:
+        kept = False
+    image = tmp / f'inline-{block_size}.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-I', '256', '-O', 'inline_data,orphan_file',
+         '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-N', '1024', '-d', top, image, '32M'])
+    inline = re.search(r'Flags: (0x[0-9a-f]+)', debugfs(image, 'stat /mixed'))
+    assert inline and int(inline[1], 16) & 0x10000000, f'{label}: mke2fs made no inline directory'
+    fsck_clean(image, f'{label} as made')
+    mine = sorted(l for l in run([app, image, 'tree']).stdout.splitlines() if l[:2] in ('d ', 'f ', 'l '))
+    if mine != host_tree(top):
+        raise SystemExit(f'FAIL {label}: the writer reads a different tree than mke2fs -d stored')
+    after = sorted(l for l in run([app, image, 'inline']).stdout.splitlines() if l[:2] in ('d ', 'f ', 'l '))
+    fsck_clean(image, f'{label} after conversions')
+    if kept:
+        got = run(['debugfs', '-R', 'ea_get /a.txt user.keep', image]).stdout
+        assert 'kept-value' in got, f'{label}: an in-inode attribute was lost in conversion'
+    with open(top / 'a.txt', 'a') as stream:
+        stream.write('+more')
+    data = bytearray((top / 'b.txt').read_bytes())
+    data[10:11] = b'X'
+    (top / 'b.txt').write_bytes(bytes(data))
+    with open(top / 'sub/c.txt', 'r+') as stream:
+        stream.truncate(10)
+    (top / 'mixed/f4').write_text('four')
+    (top / 'mixed/f1').unlink()
+    (top / 'mixed/f2').unlink()
+    os.rename(top / 'sub/deeper', top / 'empty/deeper')
+    (top / 'gone').rmdir()
+    if after != host_tree(top):
+        raise SystemExit(f'FAIL {label}: converted tree differs from the host steps')
+    print(f'PASS {label}: {len(mine)} nodes read inline, files and directories converted on change, '
+          'e2fsck -fn clean', flush=True)
+
+
 def defaults(app, tmp):
     # mke2fs -t ext4 with this host's defaults (64bit, metadata_csum,
     # flex_bg, ...) plus orphan_file, as the pinned e2fsprogs 1.47.2 makes it.
@@ -394,6 +476,8 @@ def main():
         orphan_file(app, tmp, block_size)
     for profile in ('csum-htree', 'plain-journal'):
         largedir(app, tmp, profile)
+    for block_size in ('4096', '1024'):
+        inline_data(app, tmp, block_size)
     defaults(app, tmp)
     refusals(app, tmp)
     print('PASS hosted durable ext4 lanes (scope=model; no guest or hardware)', flush=True)

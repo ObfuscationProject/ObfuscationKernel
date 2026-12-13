@@ -249,6 +249,10 @@ static void linux_workload(void)
                  'k' + i % 7);
         must(unlink(path) == 0, "unlink many");
     }
+    /* A small directory with small files: inline on inline_data volumes. */
+    must(mkdir("/mnt/linux/tiny", 0755) == 0, "mkdir tiny");
+    write_file("/mnt/linux/tiny/one", 12, 8);
+    write_file("/mnt/linux/tiny/two", 40, 9);
     must(symlink("small.txt", "/mnt/linux/fast-link") == 0, "symlink fast");
     char target[300];
     memset(target, 'z', sizeof(target) - 1);

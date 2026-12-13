@@ -90,7 +90,7 @@ def main():
               'src/posix/fd.cpp', 'src/posix/path.cpp', 'src/posix/process.cpp', 'src/fs/vfs.cpp',
               'src/driver/driver.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
               'src/syscall/linux.cpp', 'src/arch/x86_64/ops.cpp']
-    provider = ['src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'tests/host/ext4_realtime_model.cpp']
+    provider = ['src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'tests/host/ext4_realtime_model.cpp']
     suites = {
         'codec': ['tests/host/linux_stat_codec_tests.cpp'],
         'call': ['tests/host/linux_stat_call_tests.cpp', 'src/syscall/linux.cpp'],
