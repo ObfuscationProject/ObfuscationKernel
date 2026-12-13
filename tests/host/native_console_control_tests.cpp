@@ -309,11 +309,17 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
 {
     auto &scheduler = kernel.scheduler();
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    // Round 2 is the poll audit (spec 4.10): the poll's channel entry is
-    // dropped before the input, as a missing wake site would leave it.
-    for (const int round : {0, 1, 2})
+    // Rounds 2 to 4 are the poll audit (spec 4.10): the poll's channel entry
+    // is dropped before the input, as a missing wake site would leave it. In
+    // round 2 the wake is lost and the audit counts it. In rounds 3 and 4 a
+    // producer owes the channel its wake (its mark, as between its commit and
+    // its wake_waiters): audits that find the readiness then defer and the
+    // poll stays parked. In round 3 the mark settles with no wake (lost after
+    // all) and the next audit counts it; in round 4 the wake completes the
+    // poll and nothing is counted.
+    for (const int round : {0, 1, 2, 3, 4})
     {
-        const bool select = round == 1, audited = round == 2;
+        const bool select = round == 1, audited = round >= 2, owing = round >= 3, woken = round == 4;
         store_pid(static_cast<i32>(login)); CHECK(ioctl(kernel, login, OK_TIOCSPGRP, output) == 0);
         activate(kernel, login);
         const auto tid = scheduler.current_thread()->tid;
@@ -354,8 +360,18 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
         store_pid(static_cast<i32>(peer)); CHECK(ioctl(kernel, peer, OK_TIOCSPGRP, output) == 0);
         CHECK(waiter->state == sched::ProcessState::blocked && waiter->syscall_pending);
         CHECK(waiter->wait_registration.pending(ticket) && mock::outputs == outputs);
-        const char nonce = select ? 'S' : audited ? 'A' : 'P';
+        const char nonce = select ? 'S' : woken ? 'W' : owing ? 'O' : audited ? 'A' : 'P';
         if (audited) scheduler.release_wait_links(*scheduler.find(login), *waiter);
+        std::optional<sched::OwedWakeBatch> owed;
+        sched::WaitTicket poll_ticket{};
+        if (owing)
+        {
+            auto resolved_wait = native::poll_objects.resolve(object); CHECK(resolved_wait);
+            poll_ticket = resolved_wait.value()->ticket;
+            owed.emplace(scheduler.owed_wakes());
+            owed->owe(static_cast<u8>(sched::ThreadWaitReason::console_read), resolved_wait.value()->console_epoch);
+            CHECK(scheduler.wake_owed(sched::ThreadWaitReason::console_read, resolved_wait.value()->console_epoch));
+        }
         native::input(nonce);
         if (audited)
         {
@@ -392,9 +408,28 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
             // Its probed pick finds the readiness although no signal
             // interrupts the wait, counts it once and completes the poll.
             usize passes = 0;
-            for (; passes <= 4 * 256 && scheduler.find_thread(login, tid)->syscall_pending; ++passes)
+            if (owing)
+            {
+                // Two probed picks find the readiness while the wake is owed:
+                // both defer, the poll stays parked and nothing is counted.
+                const auto probes = smp::evidence_total(&smp::EvidenceCpu::probes);
+                for (; passes <= 12 * 256 && smp::evidence_total(&smp::EvidenceCpu::probes) < probes + 2; ++passes)
+                    static_cast<void>(native::step(kernel));
+                CHECK(smp::evidence_total(&smp::EvidenceCpu::probes) >= probes + 2);
+                const auto *parked = scheduler.find_thread(login, tid); CHECK(parked);
+                CHECK(parked->syscall_pending && parked->state == sched::ProcessState::blocked);
+                CHECK(parked->wait_registration.pending(ticket));
+                CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready);
+                // Round 4: the producer's wake arrives (its entry was dropped,
+                // so it completes the ticket directly), then its mark settles.
+                if (woken)
+                    CHECK(scheduler.complete_wait(poll_ticket, sched::WaitCompletion::ready, sched::WakeSource::thread));
+                owed.reset();
+                CHECK(scheduler.owed_wakes().outstanding() == 0);
+            }
+            for (; passes <= 16 * 256 && scheduler.find_thread(login, tid)->syscall_pending; ++passes)
                 static_cast<void>(native::step(kernel));
-            CHECK(passes > 1 && smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready + 1);
+            CHECK(passes > 1 && smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready + (woken ? 0 : 1));
         }
         else
         {
