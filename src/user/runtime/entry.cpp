@@ -120,7 +120,12 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if (number == N::rt_sigaction && process->resources().personality == Personality::native)
         return native_signal_action(kernel, *process, a);
 #endif
-    if (number == N::ioctl) return tty_terminal_control(kernel, *process, a, complete);
+    if (number == N::ioctl)
+    {
+        i64 result{};
+        if (display_ioctl(kernel, *process, a, complete, result)) return result;
+        return tty_terminal_control(kernel, *process, a, complete);
+    }
     if (caller->console_wait_epoch && !kernel.scheduler().console_authorized(pid, caller->console_wait_epoch))
     {
         caller->console_wait_epoch = 0;
@@ -353,6 +358,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     }
     if (number == N::mmap)
     {
+        if (i64 result{}; display_mmap(kernel, *process, a, result)) return result;
         fs::Node *source = nullptr;
         usize file_size = 0;
         if ((a[3] & posix::map_ANONYMOUS) == 0)
@@ -599,6 +605,13 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     syscall::Request request{.number = number, .caller = pid};
     const auto *fd = process->fd_table().entry(static_cast<i32>(a[0]));
     const auto *description = fd && fd->used ? kernel.scheduler().open_description(fd->description) : nullptr;
+    if (number == N::read && description && description->node &&
+        description->node->display_node().kind != fs::DisplayNodeKind::none)
+    {
+        i64 result{};
+        static_cast<void>(display_read(kernel, *process, a, result));
+        return result;
+    }
     if ((number == N::read || number == N::write) && description && description->pty_endpoint)
     {
         const bool writing = number == N::write;

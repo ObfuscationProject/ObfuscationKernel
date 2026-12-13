@@ -272,6 +272,7 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
         auto *process = kernel.scheduler().find(pid);
         if (!process) return Status::fault("native completion lost process");
         if (auto status = retire_group_stacks(*process); !status) return status;
+        if (auto status = retire_display_owner(pid); !status) return status;
         if (!runtime_failure) return runtime_failure;
 #ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
@@ -648,6 +649,7 @@ void release_process(Kernel &kernel, u64 pid)
     {
         if (auto status = retire_group_stacks(*process); !status)
         { runtime_failure = status; return; }
+        if (auto status = retire_display_owner(pid); !status) { runtime_failure = status; return; }
 #ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
 #endif

@@ -715,6 +715,16 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
 i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &caller,
                      const sched::OpenFileDescription &description, std::span<const PipeVector> vectors,
                      bool &complete, const std::array<uptr, 6> &arguments, bool vectored);
+// Display, input and seat descriptors (display.cpp, docs/modules/display-input.md).
+// Each returns false when the descriptor is not a display, input or seat node.
+bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                   bool &complete, i64 &result);
+bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                  i64 &result);
+bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                  i64 &result);
+// An exiting process's seat lease ends and its dumb buffers are destroyed.
+Status retire_display_owner(sched::ProcessId pid);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                          bool &complete);

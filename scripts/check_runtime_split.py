@@ -13,9 +13,12 @@ from pathlib import Path
 # lines), diagnostics output that is runtime.cpp's own responsibility. New
 # responsibilities go into units: WT1.2's interval timers and interrupt report.
 # WT2.2 moved the session, console-control and group-signal marker checks into
-# the tty unit with the other SDK marker checks (17 lines).
-LIMITS = {"lines": 671, "includes": 1}
-UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry")
+# the tty unit with the other SDK marker checks (17 lines). WT2.6 added the
+# seat0 retirement of an exiting process to both teardown paths (2 lines); the
+# display descriptors themselves live in the display unit.
+LIMITS = {"lines": 672, "includes": 1}
+UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts",
+         "entry", "display")
 ROOT = Path(__file__).resolve().parents[1]
 
 
