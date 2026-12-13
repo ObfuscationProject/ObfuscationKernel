@@ -164,6 +164,9 @@ def main():
         freeze(stage/'tests/native/runtime_frame_user.S','user.S')
         # Backends whose entry path reads the per-CPU block through cpu_index().
         per_cpu_ops=[('ops',f'src/arch/{arch}/ops.cpp')] if arch in ('rv64',) else []
+        # The rv64 backend fences published module code on its entry paths.
+        if arch=='rv64':
+            freeze(root/'src/arch/code_publication.cpp','src/arch/code_publication.cpp');per_cpu_ops.append(('code','src/arch/code_publication.cpp'))
         for relative in ['src/memory/memory.cpp',f'src/arch/{arch}/execution.cpp',f'src/arch/{arch}/execution.S','src/interrupt/platform_irq.cpp','src/interrupt/pic8259.hpp','src/arch/arm_common/gicv2.hpp','src/arch/riscv_common/plic.hpp','src/arch/riscv_common/clint.hpp','src/arch/loongarch64/eiointc.hpp','src/arch/ppc/mpic.hpp',*(['src/arch/ops_private.hpp'] if per_cpu_ops else []),*(path for _,path in per_cpu_ops)]:
             freeze(root/relative,relative)
         prefix=root/'toolchains'/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
