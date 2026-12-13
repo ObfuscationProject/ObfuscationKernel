@@ -5,6 +5,7 @@
 
 #include "ok/display/seat.hpp"
 #include "ok/user/native_sleep.hpp"
+#include "ok/interrupt/platform.hpp"
 
 namespace ok::user::native
 {
@@ -204,7 +205,96 @@ i64 display_control(Kernel &kernel, sched::ProcessControlBlock &process, u32 dis
         return -OK_ENOTTY;
     }
 }
+struct DeviceReadWait
+{
+    sched::ProcessId pid{};
+    sched::ThreadId tid{};
+    sched::WaitTicket ticket{};
+    fs::DisplayNode node{};
+};
+// Threads parked in a blocking display or input read. The step pass completes
+// a wait once the node is readable; the read then re-dispatches.
+constinit std::array<DeviceReadWait, sched::max_processes> device_read_waits{};
+
+bool node_readable(display::SeatPid pid, fs::DisplayNode node, u64 now)
+{
+    const auto &seat = display::seat();
+    return node.kind == fs::DisplayNodeKind::display ? seat.display_readable(pid, node.index, now)
+                                                     : seat.input_readable(pid, node.index);
+}
+
+void report_revocation(display::SeatPid pid)
+{
+    if (!pid) return;
+    display::reclaim_rescue_console();
+    emit("OK_SEAT_REVOKE scope=hardware reason=rescue-chord pid=");
+    emit_number(pid);
+    emit(display::rescue_input_lent() ? " rescue_input=lent\n" : " rescue_input=returned\n");
+}
+
+i64 park_read(Kernel &kernel, sched::ProcessControlBlock &process, fs::DisplayNode node, bool &complete)
+{
+    auto *thread = kernel.scheduler().current_thread();
+    if (!thread) return -OK_EINVAL;
+    DeviceReadWait *slot = nullptr;
+    for (auto &entry : device_read_waits)
+        if (!entry.pid) { slot = &entry; break; }
+    if (!slot) return -OK_EAGAIN;
+    const u64 key = (u64{static_cast<u8>(node.kind)} << 8) | node.index;
+    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read, key);
+    if (!ticket) return error(ticket.status());
+    *slot = {process.pid(), thread->tid, ticket.value(), node};
+    complete = false;
+    return -OK_EAGAIN; // Replaced by the re-dispatched read.
+}
 } // namespace
+
+bool display_service(Kernel &kernel, u64 now)
+{
+    auto &seat = display::seat();
+    static_cast<void>(seat.service(now));
+    report_revocation(seat.take_revocation());
+    bool waiting = false;
+    for (auto &entry : device_read_waits)
+    {
+        if (!entry.pid) continue;
+        auto *thread = kernel.scheduler().find_thread(entry.pid, entry.tid);
+        if (!thread || !thread->wait_registration.pending(entry.ticket) ||
+            thread->wait_reason != sched::ThreadWaitReason::device_read)
+        {
+            entry = {};
+            continue;
+        }
+        if (!node_readable(entry.pid, entry.node, now))
+        {
+            waiting = true;
+            continue;
+        }
+        const auto source = entry.node.kind == fs::DisplayNodeKind::input
+            ? interrupt::event_wake_source(interrupt::EventSource::input) : sched::WakeSource::timer;
+        static_cast<void>(kernel.scheduler().complete_wait(entry.ticket, sched::WaitCompletion::ready, source));
+        entry = {};
+    }
+    return waiting;
+}
+
+bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description_id, u16 requested, u16 &events)
+{
+    const auto *description = kernel.scheduler().open_description(description_id);
+    if (!description || !description->node) return false;
+    const auto node = description->node->display_node();
+    if (node.kind == fs::DisplayNodeKind::none) return false;
+    events = 0;
+    if (node.kind == fs::DisplayNodeKind::seat) return true; // No readable or writable data.
+    auto &seat = display::seat();
+    const bool present = node.kind == fs::DisplayNodeKind::display ? seat.has_scanout(node.index)
+                                                                    : seat.has_input(node.index);
+    auto now = arch::monotonic_nanoseconds();
+    if (!present || !now) events = OK_POLLERR;
+    else if (!seat.holds(pid) && pid != seat.revoked()) events = OK_POLLERR;
+    else if ((requested & OK_POLLIN) && node_readable(pid, node, now.value())) events = OK_POLLIN;
+    return true;
+}
 
 bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a,
                    bool &complete, i64 &result)
@@ -240,7 +330,8 @@ bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const st
     return false;
 }
 
-bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a, i64 &result)
+bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a, bool &complete,
+                  i64 &result)
 {
     const auto target = target_of(kernel, process, a[0]);
     if (target.node.kind == fs::DisplayNodeKind::none) return false;
@@ -262,6 +353,10 @@ bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std
         if (!wanted) return i64{-OK_EINVAL};
         if (!hw::user_range(space, a[1], wanted * sizeof(Event), true)) return i64{-OK_EFAULT};
         auto count = read(std::span<Event>{events.data(), wanted});
+        report_revocation(display::seat().take_revocation());
+        if (!count && count.status().code() == StatusCode::would_block &&
+            !(target.description->flags & posix::o_NONBLOCK))
+            return park_read(kernel, process, target.node, complete);
         if (!count) return error(count.status());
         if (!hw::copy_to_user(space, a[1], events.data(), count.value() * sizeof(Event))) return i64{-OK_EFAULT};
         return static_cast<i64>(count.value() * sizeof(Event));
@@ -320,6 +415,8 @@ bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std
 
 Status retire_display_owner(sched::ProcessId pid)
 {
+    for (auto &entry : device_read_waits)
+        if (entry.pid == pid) entry = {};
     const auto status = display::seat().retire(pid, release_storage);
     display::reclaim_rescue_console();
     return status;

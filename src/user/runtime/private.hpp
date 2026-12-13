@@ -720,7 +720,14 @@ i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched:
 bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                    bool &complete, i64 &result);
 bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
-                  i64 &result);
+                  bool &complete, i64 &result);
+// The step pass: drains seat0's input devices, acts on the rescue chord and
+// completes parked display/input reads that became readable. True while a
+// parked read still waits.
+bool display_service(Kernel &kernel, u64 now);
+// Poll readiness of a display, input or seat description for `pid`; false when
+// the description is none of them.
+bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description, u16 requested, u16 &events);
 bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                   i64 &result);
 // An exiting process's seat lease ends and its dumb buffers are destroyed.

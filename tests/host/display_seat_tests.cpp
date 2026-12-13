@@ -251,6 +251,51 @@ void input_queues(display::Seat &seat, FakeInput &input)
     CHECK(seat.retire(10, release) && seat.buffer_count() == 0);
 }
 
+void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInput &input)
+{
+    std::array<ok_display_event, 4> events{};
+    auto reserved = seat.reserve_buffer(30, 0, 8, 8, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(reserved && seat.commit_buffer(*reserved.value(), allocate(reserved.value()->length).value()));
+    const auto handle = reserved.value()->handle;
+    CHECK(seat.acquire(30, alive_set({30})));
+    constexpr u64 now = 5'000'000'000ull;
+    CHECK(!seat.display_readable(30, 0, now) && seat.next_display_deadline(0) == 0);
+    auto flip = seat.present(30, 0, handle, OK_DISPLAY_PRESENT_EVENT, now, page_of);
+    CHECK(flip && seat.next_display_deadline(0) == flip.value().deadline_ns);
+    CHECK(!seat.display_readable(30, 0, now) && seat.display_readable(30, 0, flip.value().deadline_ns));
+    CHECK(seat.display_readable(31, 0, now)); // Not the holder: its read returns at once.
+    // The service pass fills input queues without a read.
+    CHECK(!seat.input_readable(30, 0));
+    input.key(OK_INPUT_KEY_A, OK_INPUT_KEY_PRESSED);
+    CHECK(seat.service(now) == 0 && seat.input_readable(30, 0));
+    // Ctrl+Alt+Backspace on a seat device revokes the lease in the pass.
+    const auto deactivations = scanout.deactivations, input_deactivations = input.deactivations;
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1});
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_right_alt, 1});
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_key, 1});
+    CHECK(seat.service(now + 1) == 30 && !seat.holds(30) && seat.revoked() == 30);
+    CHECK(seat.take_revocation() == 30 && seat.take_revocation() == 0);
+    CHECK(scanout.deactivations == deactivations + 1 && input.deactivations == input_deactivations + 1);
+    CHECK(seat.take_reclaim());
+    // One LEASE_REVOKED for the former holder, then EACCES like anyone else.
+    CHECK(seat.display_readable(30, 0, now));
+    auto read = seat.read_display_events(30, 0, now + 2, events);
+    CHECK(read && read.value() == 1 && events[0].type == OK_DISPLAY_EVENT_LEASE_REVOKED && events[0].timestamp_ns == now + 1);
+    CHECK(seat.read_display_events(30, 0, now + 3, events).status().code() == StatusCode::denied);
+    CHECK(seat.present(30, 0, handle, 0, now, page_of).status().code() == StatusCode::denied);
+    CHECK(seat.read_display_events(31, 0, now, events).status().code() == StatusCode::denied);
+    // Without a holder there is nothing to revoke; a new lease clears the record.
+    CHECK(seat.service(now) == 0 && seat.revoke(now) == 0);
+    CHECK(seat.acquire(32, alive_set({32})) && seat.revoked() == 0);
+    // Modifiers released before the key: no chord.
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1});
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_alt, 1});
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_alt, 0});
+    input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_key, 1});
+    CHECK(seat.service(now) == 0 && seat.holds(32));
+    CHECK(seat.retire(32, release) && seat.retire(30, release));
+}
+
 void device_nodes(FakeScanout &scanout, FakeInput &input)
 {
     static fs::DeviceFileSystem devfs;
@@ -294,10 +339,11 @@ int main()
     buffers(seat);
     present_and_vblank(seat, scanout);
     input_queues(seat, input);
+    readiness_and_revocation(seat, scanout, input);
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;
     device_nodes(second, keyboard);
     std::printf("DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
-                "guest=0\n", checks);
+                "readiness=1 revoke=1 guest=0\n", checks);
     return 0;
 }

@@ -596,8 +596,23 @@ extern "C" int ok_platform_console_poll()
 extern "C" int ok_platform_input_poll()
 {
     // A seat lease holder reads the 8042 through a driver module meanwhile.
+    // The module may reprogram the mouse (standard packets): set it up again
+    // once the controller comes back.
+    static bool lent_before = false;
     if (ok::display::rescue_input_lent())
+    {
+        lent_before = true;
         return -1;
+    }
+    if (lent_before)
+    {
+        lent_before = false;
+        ps2_extended_scancode = false;
+        ps2_mouse_init();
+        // ps2_mouse_init masks the auxiliary line; ok_platform_bind_irqs had both on.
+        if (ok::u8 config = 0; ps2_read_config(config))
+            static_cast<void>(ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq)));
+    }
     if (const int pending = pop_pending_input(); pending >= 0)
     {
         ok::interrupt::post_event(ok::interrupt::EventSource::input);

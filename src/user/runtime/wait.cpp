@@ -175,6 +175,24 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
             u16 canonical{};
             if (requested & (OK_POLLIN | wait.read_normal)) canonical |= OK_POLLIN;
             if (requested & (OK_POLLOUT | wait.write_normal)) canonical |= OK_POLLOUT;
+            if (u16 device_events{}; display_poll_events(kernel, wait.pid, wait.descriptions[i], canonical, device_events))
+            {
+                // Display, input and seat nodes: seat0 answers (display.cpp).
+                if (device_events & OK_POLLIN) device_ready(interrupt::EventSource::input);
+                u16 result = device_events & (OK_POLLERR | OK_POLLHUP);
+                if (device_events & OK_POLLIN) result |= requested & (OK_POLLIN | wait.read_normal);
+                entry.revents = static_cast<i16>(result);
+                if (wait.select_sets)
+                {
+                    const auto bit = u32{1} << entry.fd;
+                    if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
+                    { wait.ready_sets[0] |= bit; ++count; }
+                    if ((result & OK_POLLERR) && (wait.sets.interests[1] & bit))
+                    { wait.ready_sets[1] |= bit; ++count; }
+                }
+                else count += entry.revents != 0;
+                continue;
+            }
             auto ready = wait.linux_events
                 ? retained_description_readiness<posix::ReadinessPolicy::linux>(kernel, wait.descriptions[i], static_cast<posix::ReadyEvents>(canonical))
                 : retained_description_readiness<posix::ReadinessPolicy::native>(kernel, wait.descriptions[i], static_cast<posix::ReadyEvents>(canonical));

@@ -274,7 +274,10 @@ enum class ThreadWaitReason : u8
     pty_write = 14,
     // A terminal call parked by job control, keyed by terminal (0 console,
     // 1 + PTY slot); it re-dispatches when the wait completes.
-    job_control = 15
+    job_control = 15,
+    // A blocking read on a display or input descriptor, keyed by its node
+    // (docs/modules/display-input.md); it re-dispatches when the wait completes.
+    device_read = 16
 };
 
 struct ThreadLocalState

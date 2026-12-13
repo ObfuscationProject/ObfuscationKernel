@@ -609,7 +609,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         description->node->display_node().kind != fs::DisplayNodeKind::none)
     {
         i64 result{};
-        static_cast<void>(display_read(kernel, *process, a, result));
+        static_cast<void>(display_read(kernel, *process, a, complete, result));
         return result;
     }
     if ((number == N::read || number == N::write) && description && description->pty_endpoint)
@@ -1030,6 +1030,7 @@ bool step(Kernel &kernel)
     prune_child_waits(kernel);
     if (!runtime_failure) { started = false; return false; }
     bool waiting_deadline = expire_futex(kernel, now.value());
+    waiting_deadline |= display_service(kernel, now.value());
 #ifdef OK_PRIVATE_POLL_MASK
     waiting_deadline |= private_signal_wait_pending(kernel);
 #endif

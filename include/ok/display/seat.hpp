@@ -35,6 +35,10 @@ inline constexpr usize max_buffer_bytes = 1920u * 1080u * 4u;
 // so every offset fits a 32-bit profile's off_t.
 inline constexpr u64 buffer_offset_stride = u64{1} << 24;
 inline constexpr u32 default_refresh_mhz = 60000;
+// The rescue chord that revokes the lease from whoever holds it: Ctrl+Alt+
+// Backspace on any seat input device (evdev codes, either Ctrl and Alt key).
+inline constexpr u16 chord_left_ctrl = 29, chord_right_ctrl = 97, chord_left_alt = 56, chord_right_alt = 100,
+                     chord_key = 14;
 
 using SeatPid = u64;
 
@@ -144,6 +148,8 @@ class Seat final
         if (holder_) static_cast<void>(end_lease());
         holder_ = pid;
         ++generation_;
+        revoked_pid_ = 0;
+        revoked_events_ = {};
         // Input that arrived while nobody held the lease belongs to nobody.
         for (auto &slot : inputs_)
             if (slot.device)
@@ -152,6 +158,7 @@ class Seat final
                 std::array<InputRecord, 16> scratch{};
                 for (usize round = 0; round < 64 && slot.device->poll(scratch) == scratch.size(); ++round) {}
                 slot.head = slot.count = 0;
+                slot.modifiers = 0;
             }
         for (auto &slot : scanouts_)
         {
@@ -177,6 +184,72 @@ class Seat final
         const bool value = reclaim_;
         reclaim_ = false;
         return value;
+    }
+
+    // The kernel takes the lease back (the rescue chord). The former holder
+    // reads one OK_DISPLAY_EVENT_LEASE_REVOKED per display it had, then EACCES
+    // like any process without the lease. Returns the revoked pid, 0 if none.
+    SeatPid revoke(u64 now_ns)
+    {
+        const auto pid = holder_;
+        if (!pid) return 0;
+        static_cast<void>(end_lease());
+        revoked_pid_ = pid;
+        revoked_at_ = now_ns;
+        revocation_ = pid;
+        for (u32 index = 0; index < max_scanouts; ++index) revoked_events_[index] = scanouts_[index].device != nullptr;
+        return pid;
+    }
+    [[nodiscard]] SeatPid revoked() const { return revoked_pid_; }
+    // The pid a revocation took the lease from since the last call, or 0.
+    [[nodiscard]] SeatPid take_revocation()
+    {
+        const auto pid = revocation_;
+        revocation_ = 0;
+        return pid;
+    }
+
+    // The kernel's periodic pass (every native runtime step): while a lease is
+    // held, every input device is drained into its queue, so the queues fill
+    // from interrupts and ticks rather than only when the holder reads, and the
+    // rescue chord is seen even when the holder never reads. Returns the pid
+    // the chord revoked the lease from, or 0.
+    SeatPid service(u64 now_ns)
+    {
+        if (!holder_) return 0;
+        for (auto &slot : inputs_)
+            if (slot.device && drain(slot, now_ns)) return revoke(now_ns);
+        return 0;
+    }
+    // Readiness for poll and for blocked reads; a caller without the lease is
+    // "ready" because its read returns at once (EACCES or LEASE_REVOKED).
+    [[nodiscard]] bool display_readable(SeatPid pid, u32 display, u64 now_ns) const
+    {
+        if (!has_scanout(display)) return true;
+        if (!holds(pid)) return true;
+        const auto &slot = scanouts_[display];
+        if (slot.event_count) return true;
+        for (usize index = 0; index < slot.pending_count; ++index)
+            if (deadline_of(display, slot.pending[index].sequence) <= now_ns) return true;
+        return false;
+    }
+    [[nodiscard]] bool input_readable(SeatPid pid, u32 index) const
+    {
+        if (!has_input(index) || !holds(pid)) return true;
+        return inputs_[index].count != 0;
+    }
+    // The earliest instant a blocked display read becomes ready, or 0.
+    [[nodiscard]] u64 next_display_deadline(u32 display) const
+    {
+        if (!has_scanout(display)) return 0;
+        u64 earliest = 0;
+        const auto &slot = scanouts_[display];
+        for (usize index = 0; index < slot.pending_count; ++index)
+        {
+            const auto deadline = deadline_of(display, slot.pending[index].sequence);
+            if (!earliest || deadline < earliest) earliest = deadline;
+        }
+        return earliest;
     }
 
     // Process exit: the lease ends and every buffer the process owned is
@@ -354,6 +427,12 @@ class Seat final
     Result<usize> read_display_events(SeatPid pid, u32 display, u64 now_ns, std::span<ok_display_event> out)
     {
         if (!has_scanout(display)) return Status::no_device("display has no attached device");
+        if (pid && pid == revoked_pid_ && revoked_events_[display] && !out.empty())
+        {
+            revoked_events_[display] = false;
+            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, revoked_at_, 0, 0};
+            return usize{1};
+        }
         if (!holds(pid)) return Status::denied("display events require the seat lease");
         auto &slot = scanouts_[display];
         // Flips whose vblank has started become events, oldest first.
@@ -388,7 +467,11 @@ class Seat final
         if (!has_input(index)) return Status::no_device("input slot has no attached device");
         if (!holds(pid)) return Status::denied("input events require the seat lease");
         auto &slot = inputs_[index];
-        drain(slot, now_ns);
+        if (drain(slot, now_ns))
+        {
+            static_cast<void>(revoke(now_ns));
+            return Status::denied("the rescue chord revoked the seat lease");
+        }
         if (!slot.count) return Status::would_block("no input event is queued");
         usize count = 0;
         while (count < out.size() && slot.count)
@@ -470,6 +553,7 @@ class Seat final
         usize count{0};
         u32 dropped{0};
         u64 delivered{0};
+        u8 modifiers{0}; // Rescue chord state: 1 Ctrl, 2 Alt.
     };
 
     static void copy_name(std::string_view name, char *out, usize capacity)
@@ -483,8 +567,11 @@ class Seat final
         slot.events[(slot.event_head + slot.event_count) % slot.events.size()] = event;
         ++slot.event_count;
     }
-    static void drain(InputSlot &slot, u64 now_ns)
+    // Returns true when the rescue chord was pressed (its keys are queued like
+    // any other; the queue is discarded with the lease).
+    static bool drain(InputSlot &slot, u64 now_ns)
     {
+        bool chord = false;
         std::array<InputRecord, 16> records{};
         for (usize round = 0; round < 16; ++round)
         {
@@ -492,6 +579,15 @@ class Seat final
             const auto count = polled < records.size() ? polled : records.size();
             for (usize index = 0; index < count; ++index)
             {
+                const auto &record = records[index];
+                if (record.type == OK_INPUT_TYPE_KEY)
+                {
+                    const u8 bit = record.code == chord_left_ctrl || record.code == chord_right_ctrl ? 1
+                                 : record.code == chord_left_alt || record.code == chord_right_alt ? 2 : 0;
+                    if (bit) slot.modifiers = record.value ? (slot.modifiers | bit) : (slot.modifiers & ~bit);
+                    if (record.code == chord_key && record.value == OK_INPUT_KEY_PRESSED && slot.modifiers == 3)
+                        chord = true;
+                }
                 if (slot.count == slot.queue.size())
                 {
                     slot.head = (slot.head + 1) % slot.queue.size();
@@ -507,6 +603,7 @@ class Seat final
             }
             if (count < records.size()) break;
         }
+        return chord;
     }
     Status end_lease()
     {
@@ -536,6 +633,10 @@ class Seat final
     SeatPid holder_{0};
     u64 generation_{0};
     bool reclaim_{false};
+    SeatPid revoked_pid_{0};
+    SeatPid revocation_{0};
+    u64 revoked_at_{0};
+    std::array<bool, max_scanouts> revoked_events_{};
 };
 
 // The kernel's seat0 (src/driver/display_seat.cpp).
