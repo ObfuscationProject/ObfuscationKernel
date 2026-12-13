@@ -83,10 +83,10 @@ class Elf:
         for index in range(shnum):
             at = shoff + index * shentsize
             if self.wide:
-                name, kind, _flags, addr, offset, size = struct.unpack_from(self.order + 'IIQQQQ', self.data, at)
+                name, kind, flags, addr, offset, size = struct.unpack_from(self.order + 'IIQQQQ', self.data, at)
             else:
-                name, kind, _flags, addr, offset, size = struct.unpack_from(self.order + 'IIIIII', self.data, at)
-            self.sections.append([name, kind, addr, offset, size])
+                name, kind, flags, addr, offset, size = struct.unpack_from(self.order + 'IIIIII', self.data, at)
+            self.sections.append([name, kind, addr, offset, size, flags])
         names = self.sections[shstrndx]
         for section in self.sections:
             end = self.data.index(b'\0', names[3] + section[0])
@@ -184,9 +184,16 @@ def main() -> int:
             script += ['  /DISCARD/ : { *(.comment) *(.note.GNU-stack) }', '}']
             (work / f'{name}.ld').write_text('\n'.join(script) + '\n')
             reference = work / f'{name}.reference.elf'
+            # ld merges SHF_MERGE string sections; the loader copies sections
+            # verbatim. Clear the merge flags on the copy ld links so both
+            # place identical bytes and only relocation results can differ.
+            unmerged = work / f'{name}.unmerged.okmod'
+            merge_flags = [f'--set-section-flags={section[0]}=alloc,load,readonly,data,contents'
+                           for section in Elf(module).sections if section[5] & 0x10 and section[5] & 0x2]
+            subprocess.run([str(bindir / f'{triple}-objcopy'), *merge_flags, str(module), str(unmerged)], check=True)
             subprocess.run([str(bindir / f'{triple}-ld'), '-static', '-nostdlib', '--no-check-sections', '-e', '0',
                             *LD_FLAGS.get(arch, []), *linking[arch], '-T', str(work / f'{name}.ld'),
-                            '-o', str(reference), str(module)], check=True)
+                            '-o', str(reference), str(unmerged)], check=True)
             elf = Elf(reference)
             ours = image.read_bytes()
             compared, mismatches, skipped = 0, [], []
