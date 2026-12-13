@@ -236,7 +236,7 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
-    native_module_loader().bind(memory_.frames());
+    native_module_loader().bind(memory_.frames(), &vfs_);
 
     if (auto status = drivers_.add(console_driver_); !status.ok())
     {
@@ -1183,9 +1183,9 @@ Status Kernel::load_external_kernel_module(std::string_view path)
     }
     // Native ELF modules are placed, relocated and initialized by the kernel
     // loader; Linux .ko images (no .ok_module descriptor) remain unsupported.
-    if (auto elf = native_module_file_is_elf(vfs_, path); elf && elf.value())
+    if (auto elf = native_module_loader().file_is_elf(path); elf && elf.value())
     {
-        auto loaded = load_native_module_file(vfs_, path, memory_.frames());
+        auto loaded = native_module_loader().load_file(path);
         if (!loaded && loaded.status().code() == StatusCode::exec_format)
             return Status::unsupported("ELF image is not a native module of this kernel");
         return loaded.status();

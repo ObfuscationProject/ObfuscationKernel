@@ -90,8 +90,9 @@ struct ModuleDeviceRef
 class NativeModuleLoader final : private NonCopyable
 {
   public:
-    // Binds the frame allocator modules are placed in (kernel boot).
-    void bind(memory::FrameAllocator &frames);
+    // Binds the frame allocator modules are placed in and the filesystem
+    // load_file reads from (kernel boot).
+    void bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs = nullptr);
     [[nodiscard]] bool bound() const
     {
         return frames_ != nullptr;
@@ -100,6 +101,10 @@ class NativeModuleLoader final : private NonCopyable
     // Validates, places, relocates and initializes one module image. The
     // image bytes are only read during the call.
     Result<NativeModuleContext> load(std::span<const std::byte> image);
+    // By path in the bound filesystem (the boot archive or any mount): the
+    // file is staged in frames, loaded, and the staging frames are released.
+    Result<NativeModuleContext> load_file(std::string_view path);
+    [[nodiscard]] Result<bool> file_is_elf(std::string_view path);
     // Refused while another module imports its symbols, a consumer holds one
     // of its devices or an interrupt handler lies in its memory. Otherwise
     // runs exit, .fini_array and releases its frames.
@@ -176,6 +181,7 @@ class NativeModuleLoader final : private NonCopyable
     [[nodiscard]] Status sanitize(const Record &entry, Status status) const;
 
     memory::FrameAllocator *frames_{nullptr};
+    fs::VirtualFileSystem *vfs_{nullptr};
     memory::ChargeAccount charges_{native_module_page_budget};
     std::array<Record, max_native_modules> modules_{};
     std::array<Device, max_native_module_devices> devices_{};
@@ -185,11 +191,6 @@ class NativeModuleLoader final : private NonCopyable
 // The kernel's loader instance.
 [[nodiscard]] NativeModuleLoader &native_module_loader();
 
-// By VFS path (boot archive or any mounted filesystem): the file is staged in
-// frames from `frames`, loaded, and the staging frames are released.
-[[nodiscard]] Result<bool> native_module_file_is_elf(fs::VirtualFileSystem &vfs, std::string_view path);
-Result<NativeModuleContext> load_native_module_file(fs::VirtualFileSystem &vfs, std::string_view path,
-                                                    memory::FrameAllocator &frames);
 
 [[nodiscard]] std::string_view native_module_state_name(NativeModuleState state);
 

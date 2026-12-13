@@ -184,9 +184,10 @@ class NativeModuleLoader::Resolver
     std::string_view missing_{};
 };
 
-void NativeModuleLoader::bind(memory::FrameAllocator &frames)
+void NativeModuleLoader::bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs)
 {
     frames_ = &frames;
+    vfs_ = vfs;
 }
 
 NativeModuleLoader::Record *NativeModuleLoader::record(const NativeModuleContext &context)

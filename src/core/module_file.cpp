@@ -22,9 +22,11 @@ Result<fs::PathReference> open_module(fs::VirtualFileSystem &vfs, std::string_vi
 }
 } // namespace
 
-Result<bool> native_module_file_is_elf(fs::VirtualFileSystem &vfs, std::string_view path)
+Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
 {
-    auto reference = open_module(vfs, path);
+    if (vfs_ == nullptr)
+        return Status::not_initialized("native module loader has no filesystem");
+    auto reference = open_module(*vfs_, path);
     if (!reference)
         return reference.status();
     auto head = reference.value().node()->read(0, 4);
@@ -38,10 +40,12 @@ Result<bool> native_module_file_is_elf(fs::VirtualFileSystem &vfs, std::string_v
            bytes.data[2] == std::byte{'L'} && bytes.data[3] == std::byte{'F'};
 }
 
-Result<NativeModuleContext> load_native_module_file(fs::VirtualFileSystem &vfs, std::string_view path,
-                                                    memory::FrameAllocator &frames)
+Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
 {
-    auto reference = open_module(vfs, path);
+    if (vfs_ == nullptr || frames_ == nullptr)
+        return Status::not_initialized("native module loader has no filesystem or frame allocator");
+    auto &frames = *frames_;
+    auto reference = open_module(*vfs_, path);
     if (!reference)
         return reference.status();
     auto *node = reference.value().node();
@@ -85,7 +89,7 @@ Result<NativeModuleContext> load_native_module_file(fs::VirtualFileSystem &vfs, 
         offset += chunk.value().size;
     }
     const auto released = reference.value().release();
-    Result<NativeModuleContext> loaded = read_status ? (released ? native_module_loader().load({bytes, size})
+    Result<NativeModuleContext> loaded = read_status ? (released ? load({bytes, size})
                                                                  : Result<NativeModuleContext>(released))
                                                      : Result<NativeModuleContext>(read_status);
     static_cast<void>(frames.release_contiguous(staging.value(), pages, staging_charges));

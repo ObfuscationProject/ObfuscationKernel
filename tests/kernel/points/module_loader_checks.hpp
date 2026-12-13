@@ -192,6 +192,19 @@ inline Status check_native_module_loader(Kernel &kernel)
     if (auto status = loader.unload("ok-fixture-provider"); !status)
         return status;
 
+    // By VFS path: the image is read in chunks from a file and staged in frames.
+    constexpr std::string_view file{"/tmp/ok-module-fixture.okmod"};
+    if (auto status = kernel.vfs().create_readonly_file(file, provider_image, 0444u); !status)
+        return status;
+    if (auto elf = loader.file_is_elf(file); !elf || !elf.value())
+        return Status::fault("module file was not recognized as ELF");
+    auto from_file = loader.load_file(file);
+    static_cast<void>(kernel.vfs().unlink(file));
+    if (!from_file)
+        return from_file.status();
+    if (auto status = loader.unload("ok-fixture-provider"); !status)
+        return status;
+
     if (kernel.memory().frames().free_frames() != free_before || loader.module_count() != modules_before ||
         loader.pages_in_use() != 0)
         return Status::fault("module unload did not return every frame");
@@ -221,7 +234,7 @@ inline Status check_native_module_loader(Kernel &kernel)
         }
     }
     emit(" execute=pass dependency_refusal=pass live_refusal=pass unresolved_refusal=pass abi_refusal=pass unload=pass "
-         "reload=pass "
+         "reload=pass file=pass "
          "frames=balanced\n");
     return Status::success();
 }
