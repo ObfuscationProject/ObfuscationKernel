@@ -546,7 +546,12 @@ Status copy_from_user(const AddressSpace &space, void *destination, uptr source,
     const smp::KernelWindow window(space.root);
     if ((destination == nullptr && size != 0) || !user_range(space, source, size))
         return Status::fault("invalid user read range");
+    // The second lookup can miss: a writer that marked the space retiring
+    // after user_range's lookup (its process exited and was reaped) waits for
+    // this window before it frees the tables, but find() no longer names it.
     const auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::fault("user space retired during the copy");
     auto *output = static_cast<std::byte *>(destination);
     for (usize i = 0; i < size;)
     {
@@ -566,7 +571,10 @@ Status copy_to_user(const AddressSpace &space, uptr destination, const void *sou
     const smp::KernelWindow window(space.root);
     if ((source == nullptr && size != 0) || !user_range(space, destination, size, true))
         return Status::fault("invalid user write range");
+    // As in copy_from_user: the space may have been retired since user_range.
     const auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::fault("user space retired during the copy");
     const auto *input = static_cast<const std::byte *>(source);
     for (usize i = 0; i < size;)
     {
