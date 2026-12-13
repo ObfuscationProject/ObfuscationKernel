@@ -1,5 +1,7 @@
 #include "ok/fs/devfs.hpp"
 
+#include "ok/display/seat.hpp"
+
 namespace ok::fs
 {
 namespace
@@ -8,7 +10,10 @@ using Kind = DeviceFileSystem::Kind;
 constexpr std::array<std::string_view, DeviceFileSystem::device_count> device_names{"null", "zero", "full",
                                                                                    "tty", "console", "ptmx"};
 constexpr std::string_view pts_digits{"0123456789"};
-constexpr u64 directory_inode = 1, pts_directory_inode = 2;
+constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inode = 3;
+constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
+constexpr std::string_view input_names[]{"event0", "event1", "event2", "event3"};
+static_assert(std::size(display_names) == display_node_capacity && std::size(input_names) == input_node_capacity);
 
 constexpr TerminalNodeKind terminal_kind(Kind kind)
 {
@@ -140,7 +145,7 @@ Status DeviceFileSystem::Device::write(usize, std::span<const std::byte>)
 
 Metadata DeviceFileSystem::Directory::metadata() const
 {
-    return directory_metadata(directory_inode, 1); // pts.
+    return directory_metadata(directory_inode, owner_.input_root_.present() ? 2 : 1); // pts and input.
 }
 
 Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) const
@@ -156,6 +161,18 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
     auto &entry = listing.entries[listing.count++];
     if (auto status = entry.name.assign(owner_.pts_root_.name()); !status) return status;
     entry.metadata = owner_.pts_root_.metadata();
+    const Node *seat_nodes[display_node_capacity + 2]{};
+    usize seat_count = 0;
+    for (const auto &display : owner_.displays_)
+        if (display.present()) seat_nodes[seat_count++] = &display;
+    if (owner_.seat_.present()) seat_nodes[seat_count++] = &owner_.seat_;
+    if (owner_.input_root_.present()) seat_nodes[seat_count++] = &owner_.input_root_;
+    for (usize index = 0; index < seat_count; ++index)
+    {
+        auto &seat_entry = listing.entries[listing.count++];
+        if (auto status = seat_entry.name.assign(seat_nodes[index]->name()); !status) return status;
+        seat_entry.metadata = seat_nodes[index]->metadata();
+    }
     return result;
 }
 
@@ -170,6 +187,10 @@ Node *DeviceFileSystem::Directory::lookup(std::string_view child)
     for (auto &device : owner_.devices_)
         if (device.name() == child) return &device;
     if (child == owner_.pts_root_.name()) return &owner_.pts_root_;
+    for (auto &display : owner_.displays_)
+        if (display.name() == child) return display.present() ? &display : nullptr;
+    if (child == owner_.seat_.name()) return owner_.seat_.present() ? &owner_.seat_ : nullptr;
+    if (child == owner_.input_root_.name()) return owner_.input_root_.present() ? &owner_.input_root_ : nullptr;
     return nullptr;
 }
 
@@ -246,5 +267,86 @@ Result<FileBuffer> DeviceFileSystem::PtsDevice::read(usize, usize) const
 Status DeviceFileSystem::PtsDevice::write(usize, std::span<const std::byte>)
 {
     return Status::unsupported("terminal nodes open through the terminal service");
+}
+std::string_view DeviceFileSystem::SeatDevice::name() const
+{
+    switch (node_.kind)
+    {
+    case DisplayNodeKind::display:
+        return display_names[node_.index];
+    case DisplayNodeKind::input:
+        return input_names[node_.index];
+    case DisplayNodeKind::seat:
+        return "seat0";
+    case DisplayNodeKind::none:
+        break;
+    }
+    return {};
+}
+
+Metadata DeviceFileSystem::SeatDevice::metadata() const
+{
+    const auto number = display_device_number(node_);
+    // Linux devtmpfs gives DRM and evdev nodes 0660 root:video/input; this
+    // distribution has no such groups yet, so access is the seat lease.
+    return device_metadata(u64{number.major} * 256 + number.minor, number, 0666u, 0, 0);
+}
+
+bool DeviceFileSystem::SeatDevice::present() const
+{
+    auto &seat = display::seat();
+    switch (node_.kind)
+    {
+    case DisplayNodeKind::display:
+        return seat.has_scanout(node_.index);
+    case DisplayNodeKind::input:
+        return seat.has_input(node_.index);
+    case DisplayNodeKind::seat:
+        return seat.scanout_count() || seat.input_count();
+    case DisplayNodeKind::none:
+        break;
+    }
+    return false;
+}
+
+Metadata DeviceFileSystem::InputDirectory::metadata() const
+{
+    return directory_metadata(input_directory_inode, 0);
+}
+
+bool DeviceFileSystem::InputDirectory::present() const
+{
+    return display::seat().input_count() != 0;
+}
+
+Result<DirectoryListing> DeviceFileSystem::InputDirectory::list(DirectoryReadIntent) const
+{
+    Result<DirectoryListing> result{std::in_place};
+    auto &listing = result.value();
+    for (const auto &device : owner_.inputs_)
+    {
+        if (!device.present()) continue;
+        auto &entry = listing.entries[listing.count++];
+        if (auto status = entry.name.assign(device.name()); !status) return status;
+        entry.metadata = device.metadata();
+    }
+    return result;
+}
+
+Result<FixedString<96>> DeviceFileSystem::InputDirectory::directory_path(const Node &root) const
+{
+    FixedString<96> path;
+    if (&root == this) return path;
+    if (&root != &owner_.root_) return Status::not_found("directory is outside this root");
+    if (auto status = path.assign("/input"); !status) return status;
+    return path;
+}
+
+Node *DeviceFileSystem::InputDirectory::lookup(std::string_view child)
+{
+    if (child == "..") return &owner_.root_;
+    for (auto &device : owner_.inputs_)
+        if (device.name() == child) return device.present() ? &device : nullptr;
+    return nullptr;
 }
 } // namespace ok::fs

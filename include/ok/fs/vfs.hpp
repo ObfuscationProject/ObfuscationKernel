@@ -9,6 +9,7 @@
 #include "ok/fs/mount_retention.hpp"
 #include "ok/fs/mount_snapshot.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
+#include "ok/fs/display_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 
 #include "ok/core/fixed.hpp"
@@ -233,6 +234,12 @@ class Node
     // A terminal device node (/dev/tty, /dev/console, /dev/ptmx, /dev/pts/N).
     // open() converts it through the scheduler, which re-validates the node.
     [[nodiscard]] virtual TerminalNode terminal_node() const
+    {
+        return {};
+    }
+    // A display, input or seat device node (/dev/displayN, /dev/input/eventN,
+    // /dev/seat0); the native runtime routes its descriptors to seat0.
+    [[nodiscard]] virtual DisplayNode display_node() const
     {
         return {};
     }
