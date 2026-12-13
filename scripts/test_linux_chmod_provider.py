@@ -5,13 +5,13 @@ p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);p
 kernel=Path(__file__).resolve().parents[1];out=a.output.resolve();out.mkdir(parents=True,exist_ok=False);source=out/'input';source.mkdir()
 sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
 files=[p for p in (kernel/'include').rglob('*') if p.is_file()]
-files += [kernel/n for n in ('src/fs/ext4_fs.cpp','src/syscall/linux.cpp','tests/host/chmod_provider_tests.cpp','tests/host/chmod_unsupported_inode_tests.cpp','tests/host/ext4_realtime_model.cpp','tests/host/ext4_realtime_model.hpp')]
+files += [kernel/n for n in ('src/fs/ext4_fs.cpp','src/fs/ext4_journal.cpp','src/fs/ext4_extent_tree.cpp','src/fs/ext4_htree.cpp','src/fs/ext4/checksum.hpp','src/fs/ext4/dirent.hpp','src/fs/ext4/htree_hash.hpp','src/syscall/linux.cpp','tests/host/chmod_provider_tests.cpp','tests/host/chmod_unsupported_inode_tests.cpp','tests/host/ext4_realtime_model.cpp','tests/host/ext4_realtime_model.hpp')]
 for p in files:
  h=sha(p);target=source/p.relative_to(kernel);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,target);assert sha(p)==sha(target)==h
 shutil.copy2(__file__,source/'test_linux_chmod_provider.py')
 lua=['set_project("chmod-provider-admission")','set_languages("cxx23")']
 for name,test in [('provider','chmod_provider_tests.cpp'),('unsupported','chmod_unsupported_inode_tests.cpp')]:
- lua += [f'target("chmod-{name}")','set_kind("binary")','add_includedirs("include")','add_cxxflags("-O1","-g","-frtti","-Wall","-Wextra","-Werror","-ffunction-sections","-fdata-sections",{force=true})','add_ldflags("-Wl,--gc-sections",{force=true})','add_files("src/fs/ext4_fs.cpp","src/syscall/linux.cpp","tests/host/ext4_realtime_model.cpp",'+json.dumps('tests/host/'+test)+')']
+ lua += [f'target("chmod-{name}")','set_kind("binary")','add_includedirs("include")','add_cxxflags("-O1","-g","-frtti","-Wall","-Wextra","-Werror","-ffunction-sections","-fdata-sections",{force=true})','add_ldflags("-Wl,--gc-sections",{force=true})','add_files("src/fs/ext4_fs.cpp","src/fs/ext4_journal.cpp","src/fs/ext4_extent_tree.cpp","src/fs/ext4_htree.cpp","src/syscall/linux.cpp","tests/host/ext4_realtime_model.cpp",'+json.dumps('tests/host/'+test)+')']
  if a.sanitize:lua += ['add_cxxflags("-fsanitize=address,undefined","-fno-omit-frame-pointer",{force=true})','add_ldflags("-fsanitize=address,undefined",{force=true})']
  lua += ['target_end()']
 (source/'xmake.lua').write_text('\n'.join(lua)+'\n');inputs={str(p.relative_to(source)):sha(p) for p in source.rglob('*') if p.is_file()}

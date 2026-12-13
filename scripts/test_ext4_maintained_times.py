@@ -168,7 +168,8 @@ def main():
         run(['e2fsck', '-V'], 'e2fsck-version')
         snapshot = output / 'sources'
         files = [*sorted((root / 'include').rglob('*')),
-                 root / 'src/fs/ext4_fs.cpp', root / 'tests/host/ext4_maintained_times_tests.cpp',
+                 root / 'src/fs/ext4_fs.cpp', root / 'src/fs/ext4_journal.cpp', root / 'src/fs/ext4_extent_tree.cpp', root / 'src/fs/ext4_htree.cpp', *sorted((root / 'src/fs/ext4').glob('*.hpp')),
+                 root / 'tests/host/ext4_maintained_times_tests.cpp',
                  root / 'tests/host/ext4_realtime_model.cpp', root / 'tests/host/ext4_realtime_model.hpp',
                  root / 'scripts/test_ext4_maintained_times.py']
         files = [p for p in files if p.is_file()]
@@ -198,7 +199,7 @@ def main():
                '    add_cxxflags(' + ', '.join(map(q, flags)) + ', {force = true})']
         if args.sanitize:
             lua.append('    add_ldflags("-fsanitize=address,undefined", {force = true})')
-        for source in ('src/fs/ext4_fs.cpp', 'tests/host/ext4_maintained_times_tests.cpp', 'tests/host/ext4_realtime_model.cpp'):
+        for source in ('src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'tests/host/ext4_maintained_times_tests.cpp', 'tests/host/ext4_realtime_model.cpp'):
             lua.append('    add_files(' + q(str(snapshot / source)) + ')')
         (project / 'xmake.lua').write_text('\n'.join(lua) + '\n')
         run(['xmake', 'f', '-P', project, '-o', output / 'build', '-m', 'release', '--toolchain=gcc', '-y'], 'configure', project)

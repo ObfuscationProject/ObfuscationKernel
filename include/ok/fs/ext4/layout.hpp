@@ -157,6 +157,27 @@ struct Ext4MountOptions
     Ext4TimestampPolicy timestamps{Ext4TimestampPolicy::unqualified};
 };
 
+// Which writer a mount selected. `legacy` is the bounded non-journalled subset;
+// `durable` is the journalled (JBD2 ordered-mode) profile chosen whenever the
+// volume has an internal journal. See docs/qualification/EXT4_DURABLE_WRITER.md.
+enum class Ext4WriterProfile : u8 { none, legacy, durable };
+struct Ext4DurableReport
+{
+    Ext4WriterProfile profile{Ext4WriterProfile::none};
+    bool metadata_csum{false};
+    bool dir_index{false};
+    bool journal_checksum_v3{false};
+    u32 journal_blocks{0};
+    // Recovery performed by this mount before it published the root.
+    u32 replayed_transactions{0};
+    u32 replayed_blocks{0};
+    u32 revoked_blocks{0};
+    u32 reclaimed_orphans{0};
+    // Transactions this mount committed and checkpointed; the next sequence.
+    u64 commits{0};
+    u32 next_sequence{0};
+};
+
 class Ext4FileSystem;
 class Ext4Node final : public Node
 {
@@ -235,10 +256,22 @@ class Ext4Node final : public Node
     FixedString<max_path_segment> name_{};
 };
 
-// Deliberately bounded, non-journalled ext4 writer. Unsupported on-disk features
-// are rejected before any write. Ordinary file mutations require inline extents
-// (at most four runs); symlinks use inline bytes or one block. Filesystem blocks
-// are 1/2/4 KiB with 32-bit block numbers.
+// ext4 writer with two admitted profiles; unsupported on-disk features are
+// rejected before any write. Filesystem blocks are 1/2/4 KiB with 32-bit block
+// numbers and 32-byte group descriptors.
+//
+// Legacy: the deliberately bounded, non-journalled subset (extent, filetype,
+// sparse_super, large_file). Ordinary file mutations require inline extents (at
+// most four runs); symlinks use inline bytes or one block; the volume is marked
+// unclean while dirty.
+//
+// Durable (has_journal): every operation is one JBD2 transaction in ordered
+// mode. Metadata blocks are staged in a bounded in-memory transaction, data
+// blocks reach their home before the commit block, and the transaction is
+// checkpointed before the operation returns. Mount replays committed
+// transactions (checksum v3 or none, revoke, 32/64-bit tags) and reclaims the
+// orphan list. Adds metadata_csum read and write, extent tree growth, htree
+// directories, dir_index/flex_bg/resize_inode/uninit groups.
 //
 // Operation gate: one operation at a time per filesystem, across CPUs. It is
 // held across all device I/O and drains detached nodes before it opens. The
@@ -253,13 +286,15 @@ class Ext4FileSystem final
     [[nodiscard]] Node *root();
     Status sync();
     [[nodiscard]] Result<FilesystemStatistics> statistics() const;
+    [[nodiscard]] Ext4DurableReport durable_report() const;
 
   private:
     friend class Ext4Node;
     Status begin_operation(const Ext4Node *node, bool mounting = false);
     // Identity lock held and the gate free: this CPU owns it.
     void claim_operation_locked();
-    Status finish_operation();
+    // A failed action aborts the durable transaction; success commits it.
+    Status finish_operation(bool succeeded = true);
     Status drain_detached();
     void detach(Ext4Node &node);
     [[nodiscard]] bool owns(const Node &node) const;
@@ -274,12 +309,12 @@ class Ext4FileSystem final
         };
         if (auto status = begin_operation(node, mounting); !status) return failure(status);
         auto value = action();
-        const auto status = finish_operation();
         const bool succeeded = [&]() {
             if constexpr (std::is_same_v<Value, ModeChangeResult>)
                 return value.kind() != ModeChangeResult::Kind::failed;
             else return static_cast<bool>(value);
         }();
+        const auto status = finish_operation(succeeded);
         if (!status && succeeded)
         {
             if constexpr (std::is_same_v<Value, Result<Node *>>)
@@ -318,25 +353,72 @@ class Ext4FileSystem final
         u16 offset;
         u16 length;
     };
+    struct DirectoryBlock
+    {
+        u32 physical{};
+        usize end{};   // Walk records in [0, end).
+        bool skip{};   // An htree index node: no records.
+        bool root{};   // The htree root: only '.' and '..' are records.
+    };
+    Result<DirectoryBlock> directory_block(u32 ino, const Inode &directory, u32 logical, Block &out) const;
     Status io_status(Status status) const;
     [[nodiscard]] bool data_block(u32 block) const;
     [[nodiscard]] bool data_range(u32 first, u32 count) const;
     void restore_dirty_marker(std::array<std::byte, 1024> &super);
     Status read_block(u32 block, Block &out) const;
+    // Metadata: staged in the durable transaction, or written through (legacy).
     Status write_block(u32 block, const Block &data);
+    // File contents: always written to the home block (ordered data).
+    Status write_data_block(u32 block, const Block &data);
     Result<Inode> inode(u32 ino) const;
     Status save_inode(u32 ino, const Inode &data);
-    Result<u32> map(const Inode &inode, u32 logical) const;
+    // A nonzero owner verifies extent block checksums with its inode seed.
+    Result<u32> map(const Inode &inode, u32 logical, u32 owner = 0) const;
     Status append(Inode &inode, u32 logical, u32 physical);
+    // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
+    [[nodiscard]] bool durable() const { return profile_ == Ext4WriterProfile::durable; }
+    Status admit_durable(const std::byte *super, bool writable);
+    Status load_journal();
+    Status recover_journal();
+    Status reclaim_orphans();
+    Status journal_commit();
+    Status journal_quiesce();
+    void journal_abort();
+    Status journal_reserve(usize blocks);
+    Status journal_read(u32 logical, Block &out) const;
+    Status journal_write(u32 logical, const Block &data);
+    Result<u32> journal_physical(u32 logical) const;
+    Status set_recovery_flag(bool on);
+    [[nodiscard]] usize transaction_slot(u32 block) const; // transaction_capacity when absent
+    Status update_group(u32 group, bool inode, const Block *bitmap, int delta, bool directory, u32 used_index);
+    Status initialize_group(u32 group, bool inode);
+    Result<bool> committed_free(u32 group, u32 bit);
+    [[nodiscard]] u32 inode_seed_of(u32 ino, const Inode &data) const;
+    void seal_directory_block(u32 ino, const Inode &owner, Block &block) const;
+    Status write_directory_block(u32 ino, const Inode &owner, u32 physical, Block &block);
+    Status verify_directory_block(u32 ino, const Inode &owner, u32 logical, const Block &block) const;
+    void seal_extent_block(u32 ino, const Inode &owner, Block &block) const;
+    Status extent_insert(u32 ino, Inode &inode, u32 logical, u32 physical);
+    Status extent_truncate(u32 ino, Inode &inode, u32 keep);
+    Status orphan_add(u32 ino, Inode &record);
+    Status orphan_remove(u32 ino);
+    Status release_inode(u32 ino, Inode &record);
+    Status htree_insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
+    Status htree_create(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
+    // Leaf logical block for a name. *next_hash in: 0, or a continuation key to
+    // follow; out: the next key when it continues the same hash, else 0.
+    Result<u32> htree_leaf(u32 ino, const Inode &directory, std::string_view name, u32 *next_hash = nullptr) const;
+    [[nodiscard]] usize directory_end() const { return block_size_ - (metadata_csum_ ? 12 : 0); }
     Result<u32> allocate(bool inode, bool directory = false);
     Status free_number(u32 number, bool inode, bool directory = false);
     Status counts(u32 group, bool inode, int delta, bool directory);
-    Result<Location> find(const Inode &directory, std::string_view name) const;
-    Result<u32> child(const Inode &directory, std::string_view name) const;
+    Result<Location> find(u32 dir, const Inode &directory, std::string_view name) const;
+    Result<u32> child(u32 dir, const Inode &directory, std::string_view name) const;
     Status insert(u32 parent, Inode &directory, std::string_view name, u32 ino, NodeType type);
-    Status replace_entry(const Inode &directory, std::string_view name, u32 ino, NodeType type);
-    Result<bool> empty_directory(const Inode &directory) const;
-    Result<FixedString<max_path_segment>> child_name(const Inode &directory, u32 ino) const;
+    Status replace_entry(u32 dir, const Inode &directory, std::string_view name, u32 ino, NodeType type);
+    Status erase_entry(u32 dir, const Inode &directory, std::string_view name);
+    Result<bool> empty_directory(u32 dir, const Inode &directory) const;
+    Result<FixedString<max_path_segment>> child_name(u32 dir, const Inode &directory, u32 ino) const;
     Status validate_move(u32 source, u32 destination_parent) const;
     struct NamespaceMutation
     {
@@ -346,7 +428,8 @@ class Ext4FileSystem final
         }
         ~NamespaceMutation()
         {
-            if (active && !committed && fs.write_sequence_ != writes)
+            // A durable operation that fails aborts its whole transaction.
+            if (active && !committed && fs.write_sequence_ != writes && !fs.durable())
                 fs.failed_ = true;
         }
         Ext4FileSystem &fs;
@@ -379,6 +462,29 @@ class Ext4FileSystem final
         bool superblock{};
     };
     std::array<Group, 32> group_layout_{};
+    // Durable profile state.
+    Ext4WriterProfile profile_{Ext4WriterProfile::none};
+    bool metadata_csum_{false}, dir_index_{false}, flex_bg_{false}, uninit_groups_{false};
+    u16 reserved_gdt_{0}, extra_isize_{0};
+    u32 csum_seed_{0};
+    std::array<u32, 4> hash_seed_{};
+    u8 default_hash_{0};
+    bool unsigned_hash_{false};
+    struct Journal
+    {
+        struct Run { u32 logical{}, physical{}, length{}; };
+        std::array<Run, 8> runs{};
+        u32 run_count{}, blocks{};
+        u32 first{}, last{}, sequence{}, head{};
+        u32 incompat{};
+        u32 seed{};
+        bool csum_v3{}, wide{}, upgrade{}, recover_on_disk{}, empty_on_disk{true};
+    } journal_{};
+    static constexpr usize transaction_capacity = 64;
+    std::array<u32, transaction_capacity> transaction_blocks_{};
+    std::array<Block, transaction_capacity> transaction_data_{};
+    usize transaction_count_{0};
+    Ext4DurableReport report_{};
     std::array<Ext4Node, 128> nodes_{};
     mutable smp::SpinLock identity_lock_{};
     bool operation_active_{false};

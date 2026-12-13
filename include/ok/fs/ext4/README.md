@@ -18,6 +18,14 @@ partial ownership below and module self-containment.
 New code goes into the lowest module that already holds everything it uses. A
 module that needs a higher one is a layering error, not a reason to reorder.
 
+## Durable writer implementation
+
+`Ext4FileSystem` (in `layout.hpp`) is implemented by `src/fs/ext4_fs.cpp`,
+`ext4_journal.cpp`, `ext4_extent_tree.cpp` and `ext4_htree.cpp`. Their shared
+checksum, htree-hash and directory-record helpers are private headers under
+`src/fs/ext4/`; they are not exported with the SDK and no module includes them.
+See `docs/qualification/EXT4_DURABLE_WRITER.md`.
+
 ## SDK contract markers
 
 `ok/fs/ext4_directory_create_sdk_profile.hpp` (included by `alloc.hpp`) and
