@@ -1,0 +1,98 @@
+# Display, input and seat (seat0)
+
+WT2.6 (`feat/display-input-uapi`). The kernel owns the mechanism: device
+interfaces, seat0 (lease, dumb buffers, present, vblank, input queues), the
+device nodes and the system-call routing. Display and input *drivers* are
+distribution driver modules (ObfuscationOS `drivers/display`,
+`drivers/input`, paired worktree `feat/display-input-drivers`); the kernel's
+own display and keyboard paths remain only as the text rescue console.
+
+## Pieces
+
+| Piece | Where |
+| --- | --- |
+| UAPI records, ioctl numbers, versions | `include/ok/uapi/display.h`, `include/ok/uapi/input.h` (version 1) |
+| Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v1`) |
+| seat0 state | `include/ok/display/seat.hpp` (`ok::display::Seat`), instance in `src/driver/display_seat.cpp` |
+| Module device attachment | `src/core/display_attach.cpp` (`attach_module_scanout`, `attach_module_input`) |
+| Device nodes | `include/ok/fs/display_node.hpp`, `src/fs/devfs.cpp` |
+| System calls | `src/user/runtime/display.cpp` (native personality) |
+| Rescue console reclaim | `ok_platform_display_reclaim` in the fw_cfg platforms, `RamFbConsole::reclaim` |
+
+## Device attachment
+
+A driver module publishes its object with `native_module_publish_device`
+(`ModuleDeviceClass::display` or `::input`, the interface names above). The
+distribution's boot glue decides which devices to attach and in which order
+and calls `attach_module_scanout(name)` / `attach_module_input(name)`; the
+kernel acquires the device (`NativeModuleLoader::acquire_device`) and keeps
+the counted reference, so the loader refuses to unload the module while the
+device is attached. Attach order numbers the nodes. At most four displays and
+four input devices; there is no detach yet.
+
+## Nodes and calls
+
+`/dev/displayN` (226:N), `/dev/input/eventN` (13:64+N) and `/dev/seat0`
+(10:242) are listed and looked up only while seat0 has the device; without
+display hardware the device filesystem is unchanged. Opening is the ordinary
+devfs open; ioctl, read and mmap on these descriptors go to
+`src/user/runtime/display.cpp` before the terminal and file paths.
+
+| Node | Call | Behavior |
+| --- | --- | --- |
+| seat0 | `OK_SEAT_IOC_ACQUIRE` | The lease; `EBUSY` while another live process holds it. A dead holder's lease is reclaimed. Acquiring discards input queued while nobody held it. |
+| seat0 | `OK_SEAT_IOC_RELEASE` | Ends the lease: every activated scanout is deactivated and the rescue console reclaims the display. |
+| displayN | `GET_INFO` | One mode (the driver's), the name, buffer counts, `OK_DISPLAY_MODE_SOFTWARE_VBLANK` unless the driver has a hardware vblank. |
+| displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
+| displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
+| displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
+| displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
+| displayN | `read` | Whole `ok_display_event` records whose vblank has started; `EAGAIN` when none. |
+| eventN | `GET_INFO` | Capabilities, queue capacity (64), queued and dropped counts, name. |
+| eventN | `read` | Requires the lease. Drains the driver into the bounded queue (oldest dropped and counted), returns whole `ok_input_event` records; `EAGAIN` when empty. |
+
+Software vblank: sequence N of a display starts at N * 10^12 / refresh_mhz ns
+of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the
+sequence paces presents and timestamps events, it is not a scanout signal.
+
+A process's buffers are destroyed and its lease ends when it exits (both
+teardown paths). Buffers belong to a process, not to a descriptor; closing a
+descriptor neither releases the lease nor destroys buffers. A forked child
+inherits mappings (like any shared mapping) but is not the owner.
+
+## Rescue console
+
+The kernel keeps its text rescue GUI on its own scanout paths (the ramfb
+console on fw_cfg boards, VGA text on the PC without ramfb) and its own
+keyboard paths (PS/2 on the PC, the first Virtio keyboard and mouse of the
+Arm, RISC-V and LoongArch virt boards). A display module that shares the
+rescue console's device, ramfb, points the firmware at its own framebuffer
+on `activate`; when the lease ends `ok_platform_display_reclaim` points it
+back. Driver modules take only devices nobody has claimed (a Virtio device
+whose status is nonzero belongs to the kernel rescue console).
+
+## Evidence
+
+- Model (scope=model): `scripts/test_display_seat.py` (fake devices and
+  pages; lease, buffers, present across pages, vblank, input queues and
+  drops, retirement, device nodes) and `scripts/test_display_input_uapi.py`
+  (LP64/ILP32 layouts).
+- QEMU guests (scope=hardware, emulated devices): ObfuscationOS
+  `scripts/test_display_input.py` runs `seatprobe` through the OS driver
+  modules and checks QMP screendumps and QMP key input; per-profile device
+  coverage is in ObfuscationOS `docs/DRIVER_MODULES.md`.
+
+## Not yet
+
+- poll/select readiness and blocking reads on display and input descriptors
+  (reads return `EAGAIN`); `OK_DISPLAY_EVENT_LEASE_REVOKED` is never sent
+  (nothing revokes a live holder; the rescue console has no revoke key).
+- Mode setting beyond the driver's one mode; hardware vblank; zero-copy
+  scanout of a dumb buffer (present copies into the driver framebuffer).
+- Device detach and hot plug; more than one seat; Linux personality access.
+- The kernel's model drivers in `src/driver` (`VirtioGpuPciDisplayDriver`,
+  the PS/2 and USB HID models) still provide the debug suite's `gpu`, `usb`
+  and `input` coverage fields; they never drove hardware and are not
+  product drivers. The PC's PS/2 and the virt boards' first Virtio keyboard
+  stay kernel rescue paths; a PS/2 and a USB HID (xHCI) driver module are
+  remaining OS work.
