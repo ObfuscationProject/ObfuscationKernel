@@ -509,9 +509,12 @@ Slices (status as of the branch head):
   shipped kernel ELF; ABI 86 markers, exporter and contract tests.
 - S5 OS consumer (paired OS worktree): drivers built as modules against the
   SDK, loaded through the kernel loader from the boot archive.
+- Pre-PR (landed): rv64 SMP code publication reaches every hart (generation,
+  IPI and fence.i at kernel-lock acquisition, user-mode return and IPIs).
 - Remaining (not on this branch): W^X module mappings (the classes are already
-  page-separated), rv64 remote-hart instruction-fetch shootdown, module
-  signatures, module parameters, an unload request path from user space,
+  page-separated, but no profile has a per-page kernel mapping layer yet; see
+  the loader document), module signatures, module parameters, an unload
+  request path from user space,
   Linux `.ko` adaptation (OS-owned, on top of this loader), and address-range
   liveness checks for kernel registries other than interrupt lines (timers,
   wait queues, kernel processes) once modules use them.

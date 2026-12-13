@@ -2,7 +2,9 @@
 
 #include "../modules/fixture_interface.hpp"
 #include "ok/arch/arch.hpp"
+#include "ok/arch/code_publication.hpp"
 #include "ok/core/kernel.hpp"
+#include "ok/smp/bringup.hpp"
 #include "ok/core/module_loader.hpp"
 
 #include <array>
@@ -123,6 +125,14 @@ inline Status check_native_module_loader(Kernel &kernel)
     auto provider = loader.load(provider_image);
     if (!provider)
         return provider.status();
+    // rv64 SMP: every other online hart fences the new code after the
+    // publication IPI (ok/arch/code_publication.hpp); elsewhere nothing is pending.
+    u32 code_pending = arch::published_code_pending();
+    for (u32 spin = 0; code_pending != 0 && spin < 50'000'000u; ++spin)
+    {
+        arch::ArchOperations::spin_pause();
+        code_pending = arch::published_code_pending();
+    }
     auto consumer = loader.load(consumer_image);
     if (!consumer)
         return consumer.status();
@@ -233,6 +243,10 @@ inline Status check_native_module_loader(Kernel &kernel)
             emit({&digit, 1});
         }
     }
+    emit(" code_sync=");
+    emit(code_pending == 0 ? "pass" : "pending");
+    emit(" online_cpus=");
+    emit_number(smp::cpu_count(smp::online_mask()));
     emit(" execute=pass dependency_refusal=pass live_refusal=pass unresolved_refusal=pass abi_refusal=pass unload=pass "
          "reload=pass file=pass "
          "frames=balanced\n");
