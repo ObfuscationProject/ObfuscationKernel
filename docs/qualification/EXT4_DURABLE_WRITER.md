@@ -3,14 +3,16 @@
 `Ext4FileSystem` admits two profiles. A volume without `has_journal` keeps the
 bounded legacy writer byte for byte (its tests are unchanged). A volume with an
 internal journal selects the **durable** profile, which is now the default
-journalled writer: every VFS operation is one JBD2 transaction in ordered mode.
-`Ext4FileSystem::durable_report()` exposes the selected profile, recovery work
-done by the mount and the commit count.
+journalled writer: VFS operations collect in a running JBD2 transaction
+(ordered mode) that commits in batches, and file data can be written back
+through the kernel page cache. `Ext4FileSystem::durable_report()` exposes the
+selected profile, recovery work, commits, batching and write-back counters.
 
 Code: `src/fs/ext4_fs.cpp` (profile selection, I/O paths, directory walks),
-`src/fs/ext4_journal.cpp` (admission, transactions, recovery, group
-accounting, orphan list), `src/fs/ext4_extent_tree.cpp`, `src/fs/ext4_htree.cpp`
-and the private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
+`src/fs/ext4_journal.cpp` (admission, transactions, batching and undo,
+recovery, group accounting, orphan list), `src/fs/ext4_extent_tree.cpp`,
+`src/fs/ext4_htree.cpp`, `src/fs/ext4_page_cache.cpp` (write-back) and the
+private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 
 ## Slice plan
 
@@ -24,9 +26,11 @@ and the private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D6 | htree directories: linear-to-htree conversion at the first overflow, hashed insert with leaf split and collision bit, index-node level, node split, hashed lookup; legacy/half-MD4/TEA, signed and unsigned | landed |
 | D7 | Symbolic links (fast and one-block) on the durable profile; uninitialised block/inode groups, `itable_unused`, `flex_bg`, `resize_inode`, `dir_nlink`, `extra_isize`, `huge_file`, `ext_attr` (no EA blocks) | landed |
 | D8 | Power-cut replay matrix: hosted with four survival policies and e2fsck; debug-kernel test point on ten profiles | landed |
-| D9 | Write-back of file data through `fs::FilePageCache` (dirty pages, ordered flush before the commit that publishes an allocation, fsync) | open |
-| D10 | Batched transactions across operations (commit on fsync/sync, journal pressure or a timer) | open, needs D9 |
+| D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
+| D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age checked at operation boundaries and by `commit_due()`, on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
+| D10b | Clean seal: `retain_root()` for an owned mount and `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes); the OS shutdown preflight and seal use it | landed |
 | D11 | 64-bit group descriptors, `uninit_bg` crc16 descriptors, `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file` | open (P4/M10 breadth) |
+| D12 | A periodic caller of `commit_due()` (kernel timer or OS service) so an idle batch commits by age | open |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
 `rootfs-ext4` default with `rootfs-ext4-legacy` kept, boot routing of
@@ -55,10 +59,13 @@ dir_nlink,extra_isize,huge_file`.
 
 ## Transaction protocol
 
-Metadata writes go to a bounded in-memory transaction (64 blocks); reads see
-it. File data and zeroing go straight to their home blocks. At the end of each
-operation (`finish_operation`), a failed operation drops its transaction, a
-successful one commits:
+Metadata writes go to a bounded in-memory transaction (96 blocks); reads see
+it. The transaction spans operations (a batch). A failed operation is undone
+inside the batch: the first time it changes a block staged by an earlier
+operation, the block's image is saved (40 at most; past that a failure
+quarantines the mount instead), and on failure those images return and the
+blocks it added are dropped. A write keeps the pages it completed before a
+failing page (a short write). When a batch is due (see D10) it commits:
 
 1. write the journal superblock (`s_start` = this transaction, `s_sequence`),
    the descriptor(s) and the payload copies; set `needs_recovery` on the home
@@ -68,17 +75,52 @@ successful one commits:
 
 Because the checkpoint completes before the next transaction starts, and every
 commit first moves `s_start` to itself, at most the newest committed
-transaction is replayable. A block freed by a transaction is not reallocated
-until that transaction is on disk (the allocator checks the committed bitmap),
-so revoke records are never needed for this writer's own log. Long writes
-commit their prefix at a block boundary instead of overflowing the transaction.
+transaction is replayable. A block freed by the batch is not reallocated until
+the batch is on disk (the allocator checks the committed bitmap); a block both
+allocated and freed inside the batch may be reused at once, and its staged
+image is dropped so it never reaches the home block again. Revoke records are
+never needed for this writer's own log. When only blocks freed by the batch
+could satisfy an allocation, the batch commits first. Long writes commit their
+prefix at a page or block boundary instead of overflowing the transaction.
 Truncation leaves the bytes past a new end inside a partial block in place
-(zeroing them would be a data write visible under the old size); every
-extension zeroes them first.
+(zeroing them would be a data write visible under the old size); an extension
+zeroes them first, after committing a staged batch, so the zeros never land
+inside a shrink that is not yet on disk.
 
-`sync` (and `fsync`) commits, writes `s_start = 0` and clears
-`needs_recovery`: the volume is clean for offline checkers until the next
-transaction. Mount replays when `needs_recovery` is set (writable mounts only;
+## File data: write-back and ordering
+
+With `page_memory`, each regular file's 4 KiB pages are cached in kernel
+frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
+from disk when it enters the cache; a write allocates the blocks it covers in
+the batch and copies its bytes into the page, marking it dirty. Dirty pages
+go home at every commit: blocks the batch allocated before the log (ordered
+mode), overwrites of blocks committed earlier after the commit block, so a
+crash never pairs new data with metadata older than the write that produced
+it. With nothing staged, sync and fsync write pages home directly. Page
+account exhaustion commits and evicts clean pages; a truncation commits before
+it drops pages. Without `page_memory` data is written through; an overwrite of
+a committed block then commits the batch first, for the same guarantee. With
+write-back the provider stays under the big kernel lock (`concurrent_io()` is
+false) because the page cache uses the kernel allocators.
+
+A failed write-back is an I/O error: the mount is quarantined, the call that
+triggered it (a commit at the end of an operation, sync, fsync, freeze) and
+every later call fail, dirty data not yet written is lost, and the last
+committed transaction stays consistent on disk for recovery.
+
+## Durability points
+
+An operation that returns success is durable once its batch commits: on sync
+or fsync of any file (the whole batch), on `freeze_clean()`, after
+`batch_operations` mutating operations, after `batch_seconds` (checked when an
+operation ends or `commit_due()` runs), or on pressure. A crash loses at most
+the uncommitted batch, and recovery always lands on an operation boundary that
+ended a batch. `batch_operations = 1` restores one transaction per operation.
+
+`sync` (and `fsync`) writes pages home, commits, writes `s_start = 0` and
+clears `needs_recovery`: the volume is clean for offline checkers until the
+next transaction. `freeze_clean()` does the same once no root reference is
+held and then refuses writes; it is the shutdown seal. Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
 orphan list, each orphan in its own transaction.
 
@@ -105,8 +147,16 @@ Kept separate; none of them is physical power loss on hardware.
     recovered by the writer and by `e2fsck -fy`; both trees agree, both clean.
   - Power-cut matrix: every device operation of the workload is a cut point
     with four policies (flushed only, all issued, a reordered subset, a torn
-    newest write); every recovery must equal the tree at a step boundary and
-    pass `e2fsck -fn`.
+    newest write); every recovery must equal the tree at a step boundary no
+    older than the last batch that had committed, and pass `e2fsck -fn`. It
+    runs batched with write-back, batched written through, and per operation;
+    the workload includes syncs, an fsync, an overwrite and a truncate followed
+    by an extension past the partial block.
+  - ENOSPC inside a batch: the failing write is undone, the batch's earlier
+    operations and completed pages stay, freed blocks become reusable after a
+    forced commit; `e2fsck -fn` clean afterwards.
+  - Clean seal: `freeze_clean()` refused while a root reference is held, then a
+    clean volume (journal start 0, no needs_recovery) and refused writes.
   - Refusals without a single write: default `mke2fs -t ext4`, a corrupted
     superblock checksum.
 - **Guest execution, ten profiles** (`ext4/durable-power-cut-matrix` debug test
@@ -121,7 +171,7 @@ Kept separate; none of them is physical power loss on hardware.
 
 ## Known limits
 
-- One transaction per operation with three FLUSHes: correct, not fast.
-- File data is written through; D9/D10 are the write-back work.
+- An idle batch commits by age only when the next operation ends or someone
+  calls `commit_due()`; no periodic caller is wired yet (D12).
 - Allocation is first fit; no reservation or locality goal.
 - 31-byte VFS names and the 128-entry node cache are VFS limits, not ext4's.

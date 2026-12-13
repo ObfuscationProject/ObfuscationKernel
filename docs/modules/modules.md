@@ -122,6 +122,15 @@ they merge.
   the inline `operation` template commits or aborts the transaction; `map`
   takes an optional owner for extent-block checksum verification; the private
   directory helpers take the directory's inode number.
+  The same generation also carries the write-back, batching and seal work:
+  `Ext4MountOptions` gains `page_memory`, `cache_pages`, `batch_operations`
+  and `batch_seconds`; `Ext4DurableReport` gains batching, write-back, staged
+  and frozen fields; `Ext4FileSystem` gains `commit_due()`, `retain_root()`
+  and `freeze_clean()` and a mounted-root retention domain (layout change);
+  `Ext4Node` holds a `FilePageCache` and its `concurrent_io()` is false with
+  write-back. `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
+  `storage_page_memory()`; `ok/fs/mount_retention.hpp` lets `Ext4FileSystem`
+  issue mounted-root references.
 - Behaviour. A volume with an internal journal is now mounted by the durable
   writer (JBD2 ordered mode, recovery, orphan list, `metadata_csum`, extent tree
   growth, htree directories); volumes without one keep the legacy writer.

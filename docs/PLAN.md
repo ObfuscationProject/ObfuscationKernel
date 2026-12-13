@@ -478,9 +478,14 @@ Status on `feat/storage-durable` (module ABI 85; ABI 84 is claimed by
   recovery matrix inside the kernel on all ten profiles and matches the
   hosted, e2fsck-checked final image; the OS boots the journalled root on
   QEMU and survives kill/replay rounds.
-- Open: D9 write-back of file data through `fs::FilePageCache`, D10 batched
-  transactions, D11 format breadth (64-bit descriptors, `uninit_bg` crc16,
-  `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file`).
+- Follow-up on the same branch: D9 write-back of file data through
+  `fs::FilePageCache` (blocks a batch allocated go home before its commit,
+  overwrites after it), D10 batched transactions with in-batch undo (commit on
+  sync/fsync, 32 operations, 5 s of age at operation boundaries, pressure) and
+  the clean seal (`retain_root`, `freeze_clean`) used by the OS shutdown.
+- Open: D11 format breadth (64-bit descriptors, `uninit_bg` crc16,
+  `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file`) and
+  D12 a periodic `commit_due()` caller.
 
 ### WT2.5 `feat/module-loader` (L)
 
