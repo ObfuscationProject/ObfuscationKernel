@@ -191,9 +191,11 @@ Status SchedulerState::connect_unix_socket(u16 description, const fs::SocketPath
             auto *server_open = open_description(child.value());
             server_open->references = 1; server_open->unix_queue_references = 1;
             count_pipe_endpoints(*server_open, +1);
+            // Owed before the queue count moves: readiness reads the count
+            // without ofd_table (OwedWakes::owe).
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), unix_listener_wait_key(listener->description));
             listener->pending[listener->pending_count++] = child.value();
             listener_description = listener->description;
-            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), unix_listener_wait_key(listener_description));
         }
     }
     if (!listener)

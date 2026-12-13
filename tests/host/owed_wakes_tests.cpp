@@ -78,6 +78,7 @@ template <bool UseMarks> void audit(Channel &c, const sched::OwedWakes &owed, Ve
         c.lock.unlock();
     }
     if (!ready) return;
+    sched::OwedWakes::reader_fence();
     const bool window = c.pending.load(std::memory_order_acquire);
     const bool is_owed = UseMarks && owed.owed(pipe_read, channel);
     if (window) ++v.windows;

@@ -46,7 +46,11 @@ class OwedWakes final
         return (static_cast<u32>(reason + 1u) << key_bits) | (static_cast<u32>(key) & key_mask);
     }
 
-    // On the producer's CPU, under the lock of the condition it changes.
+    // On the producer's CPU, under the lock of the condition it changes and
+    // before the commit's stores: the fence orders the mark before them, for
+    // a reader that reads the condition without that lock (a UNIX
+    // listener's queue count), which issues reader_fence() between its
+    // condition reads and owed().
     [[nodiscard]] Mark owe(u8 reason, u64 key) noexcept
     {
         const auto cpu = smp::current_cpu();
@@ -56,7 +60,8 @@ class OwedWakes final
         for (usize slot = 0; slot < slots_per_cpu; ++slot)
             if (own.slots[slot].load(std::memory_order_relaxed) == 0)
             {
-                own.slots[slot].store(word, std::memory_order_release);
+                own.slots[slot].store(word, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 return {static_cast<u8>(cpu), static_cast<u8>(slot)};
             }
         return owe_overflow();
@@ -68,9 +73,13 @@ class OwedWakes final
         const auto cpu = smp::current_cpu();
         if (cpu >= smp::max_cpus) return {};
         auto &own = cpus_[cpu];
-        own.overflow.store(own.overflow.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        own.overflow.store(own.overflow.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         return {static_cast<u8>(cpu), overflow_slot};
     }
+
+    // Between a reader's reads of a condition and its owed() calls.
+    static void reader_fence() noexcept { std::atomic_thread_fence(std::memory_order_seq_cst); }
 
     // After wake_waiters for the channel returned.
     void settle(Mark mark) noexcept

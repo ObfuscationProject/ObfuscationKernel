@@ -921,6 +921,7 @@ bool poll_wake_owed(Kernel &kernel, const PollWait &wait)
     bool unwatched = false;
     const usize count = poll_channels(kernel, wait, channels, unwatched);
     auto &scheduler = kernel.scheduler();
+    sched::OwedWakes::reader_fence();
     for (usize i = 0; i < count; ++i)
     {
         const auto &channel = channels[i];
