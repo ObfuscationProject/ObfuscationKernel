@@ -64,7 +64,7 @@ Kernel lanes and runners (this repository):
   `test_kernel_entry_stack_pool.py`, `test_tsc_sync.py`, `test_tlb_tags.py`,
   `test_futex_word.py`, `test_native_futex_operations.py`,
   `test_irq_wait_time.py`, `test_clock_counter.py`, `test_realtime_clock.py`,
-  `test_kernel_work.py`, `test_ext4_gate_concurrency.py`,
+  `test_kernel_work.py`, `test_owed_wakes.py`, `test_ext4_gate_concurrency.py`,
   `test_linux_file_io_equivalence.py` and `test_native_exec_eviction.py`. The
   hosted suite classifies and runs them.
 

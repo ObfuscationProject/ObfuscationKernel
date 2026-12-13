@@ -211,6 +211,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | --- | --- |
 | `scripts/test_smp_locks.py` | Ranks, `try_lock` and `lock_as` order checks, gates and shared gates, host-thread races |
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
+| `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
 | `scripts/test_linux_file_io_equivalence.py` | The free file path equals the BKL path on ten profiles; a provider without its own gate stays under the lock |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |

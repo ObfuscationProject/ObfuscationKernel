@@ -438,10 +438,11 @@ time, so lines of free CPUs never interleave on the console. The
 and `OK_SMP_KERNEL_ASSERT` lines naming the first violation and site per
 CPU.
 
-`scripts/test_kernel_work.py`, `scripts/test_ext4_gate_concurrency.py` and
-`scripts/test_linux_file_io_equivalence.py` are hosted model tests of the
-checks and evidence counters, the gate and the free file path against the
-locked one; none runs a guest.
+`scripts/test_kernel_work.py`, `scripts/test_ext4_gate_concurrency.py`,
+`scripts/test_owed_wakes.py` and `scripts/test_linux_file_io_equivalence.py`
+are hosted model tests. They cover the checks and evidence counters, the
+gate, the owed-wake marks of the exact poll audit (`docs/modules/scheduler.md`)
+and the free file path against the locked one. None of them runs a guest.
 
 ## Native threads on several CPUs
 

@@ -206,6 +206,31 @@ itself idle.
   queued (orphan_runnable), or is blocked without a pending wait
   (stuck_completed), is made runnable and queued; each repair counts
   `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
+- The poll audit (spec 4.10): every fourth queue audit, `probe_poll_waiters()`
+  probes and queues every parked poll. At its pick, `audit_probed_poll`
+  (src/user/runtime/wait.cpp) evaluates the poll's readiness. If the poll is
+  ready while its wait is still pending, the verdict is exact:
+  - **A wake is still owed:** the audit defers. A producer commits a
+    channel's condition under the condition's lock and wakes the channel
+    after it (spec 4.3 A2). In between, readiness is visible but its wake
+    has not run. So that producer marks the channel in `OwedWakes`
+    (include/ok/sched/owed_wakes.hpp, eight one-word slots per CPU) before it
+    releases the lock, and `OwedWakeBatch` settles the mark after its
+    `wake_waiters` returned. UDP and TCP sockets use their `changed` flags
+    instead; those are read under the network service gate. While a channel
+    of the poll is owed a wake, the poll stays parked like an unready one.
+    Then either that wake completes it, or a later probe finds it still
+    pending once the mark settled.
+  - **No wake is owed:** the readiness came from a producer whose wake has
+    already returned without completing this wait. That is a lost wake. The
+    audit completes the poll and counts `poll_audit_ready` if its own
+    completion is the one that ended the wait. The gates require that
+    counter to be 0.
+  - **Coverage:** the marking sites are the pipe and UNIX stream transfers,
+    the last close of a pipe end or PTY endpoint, a UNIX connect onto a
+    listener, the PTY transfers, a slave open, the outbox drain and a lost
+    console authority. Wakes issued while still holding the tty lock (console
+    input, termios changes, flushes) have no window and need no mark.
 - Completed waits are counted per CPU and per source (`wakes()` sums them).
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
   `clear_on_cpu` remain for the hosted models; they take the same task
