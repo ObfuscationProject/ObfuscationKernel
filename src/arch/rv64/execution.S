@@ -432,13 +432,3 @@ ok_rv64_kernel_fault:
     wfi
     j 1b
 .size ok_rv64_kernel_fault, . - ok_rv64_kernel_fault
-
-# Points this hart's mtvec at the fault vector (boot hart in boot.S, started
-# harts in ok_rv64_secondary_execution; a user entry saves and restores it).
-.global ok_rv64_install_fault_vector
-.type ok_rv64_install_fault_vector,@function
-ok_rv64_install_fault_vector:
-    la t0, ok_rv64_kernel_fault
-    csrw mtvec, t0
-    ret
-.size ok_rv64_install_fault_vector, . - ok_rv64_install_fault_vector

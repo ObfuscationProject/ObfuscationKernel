@@ -20,13 +20,19 @@ _start:
     # tp is this hart's per-CPU block, or 0 in probes without the backend.
     la t0, boot_cpu_block
     ld tp, 0(t0)
-    # A kernel fault reports itself instead of spinning at mtvec 0.
-    call ok_rv64_install_fault_vector
+    # A kernel fault reports itself instead of spinning at mtvec 0. The
+    # vector is in execution.S; a probe linked without it keeps mtvec 0.
+    ld t0, .Lfault_vector
+    csrw mtvec, t0
     call ok_boot_capture
     call kernel_main
 3:
     wfi
     j 3b
+.balign 8
+.Lfault_vector:
+    .dword ok_rv64_kernel_fault
+.weak ok_rv64_kernel_fault
 
 # A parked hart has no stack and takes no trap (mstatus.MIE is clear); its
 # MSIP only ends the wait. A start request in its mailbox entry names the

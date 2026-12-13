@@ -158,8 +158,8 @@ static_assert(offsetof(Trap, fault_address) == 16);
 extern "C"
 {
 constinit std::array<ok::arch::execution::CpuBlock, ok::smp::max_cpus> ok_rv64_cpu_blocks{};
-// execution.S: points this hart's mtvec at the machine-mode fault report.
-void ok_rv64_install_fault_vector() noexcept;
+// execution.S: the machine-mode fault vector of the kernel.
+void ok_rv64_kernel_fault() noexcept;
 }
 
 namespace ok::arch::execution
@@ -689,7 +689,8 @@ extern "C" void ok_rv64_secondary_execution() noexcept
 {
     using namespace ok::arch;
     asm volatile("csrw mie, zero" : : : "memory");
-    ok_rv64_install_fault_vector();
+    // A started hart's kernel faults report too (boot.S sets hart 0's).
+    asm volatile("csrw mtvec, %0" : : "r"(&ok_rv64_kernel_fault) : "memory");
     riscv::Clint::set_compare(~ok::u64{0});
     execution::allow_user_memory();
     execution::prepare_tlb_tags(execution::this_cpu());
