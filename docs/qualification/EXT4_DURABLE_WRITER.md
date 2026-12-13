@@ -1,0 +1,127 @@
+# Durable ext4 writer (WT2.4 `feat/storage-durable`)
+
+`Ext4FileSystem` admits two profiles. A volume without `has_journal` keeps the
+bounded legacy writer byte for byte (its tests are unchanged). A volume with an
+internal journal selects the **durable** profile, which is now the default
+journalled writer: every VFS operation is one JBD2 transaction in ordered mode.
+`Ext4FileSystem::durable_report()` exposes the selected profile, recovery work
+done by the mount and the commit count.
+
+Code: `src/fs/ext4_fs.cpp` (profile selection, I/O paths, directory walks),
+`src/fs/ext4_journal.cpp` (admission, transactions, recovery, group
+accounting, orphan list), `src/fs/ext4_extent_tree.cpp`, `src/fs/ext4_htree.cpp`
+and the private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
+
+## Slice plan
+
+| Slice | Content | State |
+| --- | --- | --- |
+| D1 | `metadata_csum` read and write: superblock, group descriptors, block/inode bitmaps, inodes (lo/hi), extent blocks, directory leaf tails, htree `dx_tail`; `csum_seed` | landed |
+| D2 | JBD2 ordered-mode transaction per operation, synchronous checkpoint, needs_recovery handling, journal checksum v3 (upgraded on first commit like Linux) or none | landed |
+| D3 | Mount-time recovery of any committed log: descriptor/commit/revoke records, 32/64-bit tags, escapes, checksum v3 or none, ring wrap; foreign (debugfs/Linux) journals | landed |
+| D4 | Orphan list (`s_last_orphan`/`i_dtime`): unlink of an open inode survives a crash; mount reclaims it | landed |
+| D5 | Extent tree growth to depth 3 (root grow, leaf/index split, append siblings), truncation that frees emptied tree blocks and collapses a one-child root | landed |
+| D6 | htree directories: linear-to-htree conversion at the first overflow, hashed insert with leaf split and collision bit, index-node level, node split, hashed lookup; legacy/half-MD4/TEA, signed and unsigned | landed |
+| D7 | Symbolic links (fast and one-block) on the durable profile; uninitialised block/inode groups, `itable_unused`, `flex_bg`, `resize_inode`, `dir_nlink`, `extra_isize`, `huge_file`, `ext_attr` (no EA blocks) | landed |
+| D8 | Power-cut replay matrix: hosted with four survival policies and e2fsck; debug-kernel test point on ten profiles | landed |
+| D9 | Write-back of file data through `fs::FilePageCache` (dirty pages, ordered flush before the commit that publishes an allocation, fsync) | open |
+| D10 | Batched transactions across operations (commit on fsync/sync, journal pressure or a timer) | open, needs D9 |
+| D11 | 64-bit group descriptors, `uninit_bg` crc16 descriptors, `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file` | open (P4/M10 breadth) |
+
+OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
+`rootfs-ext4` default with `rootfs-ext4-legacy` kept, boot routing of
+journalled disks to this writer. See the OS `docs/STORAGE.md`.
+
+## Admission (durable profile)
+
+- compat: `has_journal` (required), `ext_attr`, `resize_inode`, `dir_index`.
+- incompat: `filetype` and `extents` (required), `recover`, `flex_bg`,
+  `csum_seed`. Refused: `64bit`, `meta_bg`, `mmp`, `inline_data`, `largedir`,
+  `encrypt`, `casefold`, external journals and everything else.
+- ro_compat: `sparse_super`, `large_file`, `huge_file`, `dir_nlink`,
+  `extra_isize`, `metadata_csum`. Refused: `gdt_csum`, `bigalloc`, `quota`,
+  `project`, `orphan_present` and the rest.
+- Linux creator OS, dynamic revision, 32-byte descriptors, at most 32 groups,
+  internal journal inode 8 mapped by at most eight extents (depth 0 or 1),
+  JBD2 v2 superblock with only `revoke`, `64bit` and `checksum v3`.
+- Checksums are verified on read: superblock and descriptors at mount, inodes
+  on every read, extent blocks along a mapping, directory leaves and index
+  blocks on every directory read. A mismatch is an I/O error, not a repair.
+
+`mke2fs -t ext4` defaults (`64bit`, `orphan_file`) are therefore refused; the
+OS profile is `has_journal,extent,filetype,sparse_super,large_file,
+metadata_csum,dir_index` and the tests also cover `flex_bg,resize_inode,
+dir_nlink,extra_isize,huge_file`.
+
+## Transaction protocol
+
+Metadata writes go to a bounded in-memory transaction (64 blocks); reads see
+it. File data and zeroing go straight to their home blocks. At the end of each
+operation (`finish_operation`), a failed operation drops its transaction, a
+successful one commits:
+
+1. write the journal superblock (`s_start` = this transaction, `s_sequence`),
+   the descriptor(s) and the payload copies; set `needs_recovery` on the home
+   superblock if it is clear; **FLUSH** (ordered data, log, superblocks);
+2. write the commit block (checksum v3 when enabled); **FLUSH**;
+3. write every staged block home; **FLUSH**.
+
+Because the checkpoint completes before the next transaction starts, and every
+commit first moves `s_start` to itself, at most the newest committed
+transaction is replayable. A block freed by a transaction is not reallocated
+until that transaction is on disk (the allocator checks the committed bitmap),
+so revoke records are never needed for this writer's own log. Long writes
+commit their prefix at a block boundary instead of overflowing the transaction.
+Truncation leaves the bytes past a new end inside a partial block in place
+(zeroing them would be a data write visible under the old size); every
+extension zeroes them first.
+
+`sync` (and `fsync`) commits, writes `s_start = 0` and clears
+`needs_recovery`: the volume is clean for offline checkers until the next
+transaction. Mount replays when `needs_recovery` is set (writable mounts only;
+a read-only mount refuses), wipes a stale log otherwise, then reclaims the
+orphan list, each orphan in its own transaction.
+
+Assumption: like Linux ext4, the in-place update of the 1 KiB primary
+superblock (setting/clearing `needs_recovery`) is treated as atomic. Every other
+write after the last FLUSH may be lost or reordered, and the newest one may be
+torn at sector granularity (the hosted matrix models exactly these cases).
+
+## Evidence lanes
+
+Kept separate; none of them is physical power loss on hardware.
+
+- **Hosted model** (`scripts/test_ext4_durable.py`, `tests/host/ext4_durable_tests.cpp`):
+  - Round trip on 1/2/4 KiB blocks × three feature profiles: mke2fs image,
+    writer workload (files, extent trees to depth 2, htree with an index-node
+    level, symlinks, links, renames, an open-unlinked orphan, uninitialised
+    group initialisation), `e2fsck -fn` with no message at all, debugfs htree
+    and extent dumps, read-only verification without a write, debugfs writes,
+    `e2fsck -fyD` re-indexing, then the writer extends e2fsprogs-built indexes.
+  - Foreign replay: debugfs `jo/jw/jc` transactions (checksum v3 and none, with a
+    revoke) are refused read-only, replayed writable, and the replayed blocks
+    equal e2fsck's own replay.
+  - Own log, independent recovery: images cut right after a commit FLUSH are
+    recovered by the writer and by `e2fsck -fy`; both trees agree, both clean.
+  - Power-cut matrix: every device operation of the workload is a cut point
+    with four policies (flushed only, all issued, a reordered subset, a torn
+    newest write); every recovery must equal the tree at a step boundary and
+    pass `e2fsck -fn`.
+  - Refusals without a single write: default `mke2fs -t ext4`, a corrupted
+    superblock checksum.
+- **Guest execution, ten profiles** (`ext4/durable-power-cut-matrix` debug test
+  point, `tests/fixtures/ext4_durable_workload.hpp`): the writer runs a 77-step
+  workload on a RAM disk inside the debug kernel, then recovers every flushed
+  cut and every fourth all-issued cut on a copy-on-write view; each recovered
+  tree must match a step boundary, and the final image (journal excluded) must
+  hash to the value the hosted reference produced and e2fsck checked
+  (`scripts/make_ext4_durable_fixture.py --check`). This runs the code on every
+  CPU profile, including the big-endian ones; the disk is modelled.
+- The OS lane (Virtio disk, journalled root, QEMU) is recorded in the OS repo.
+
+## Known limits
+
+- One transaction per operation with three FLUSHes: correct, not fast.
+- File data is written through; D9/D10 are the write-back work.
+- Allocation is first fit; no reservation or locality goal.
+- 31-byte VFS names and the 128-entry node cache are VFS limits, not ext4's.
