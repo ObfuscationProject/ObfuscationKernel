@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 81`;
+- `abi_version`, currently `kernel_module_abi_version == 86`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 83 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -106,7 +106,39 @@ Roadmap tests cover:
   restart;
 - the built-in module graph used by the kernel debug suite.
 
+## Executable native modules
+
+Built-in modules above are linked into the image. Executable modules (ELF
+relocatable objects placed, relocated and initialized at run time, with
+dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
+`native-module-loader.md`.
+
 ## ABI history
+
+ABI86 (`module-loader`, WT2.5) changes exported declarations against ABI83
+(`git diff 770b264.. -- include/`); UAPI stays 0.17.0 (no define, record or
+number changes). ABI84 and ABI85 are claimed by the unmerged
+`feat/net-config`, `feat/smp-scaling` and `feat/storage-durable`; the
+numbers are restacked at merge:
+
+- Native modules. New `ok/core/module_abi.hpp` (the module descriptor,
+  `OK_NATIVE_MODULE`, `OK_MODULE_EXPORT`, `ModuleDeviceClass`,
+  `NativeModuleContext` and the publish, withdraw and log calls) and
+  `ok/core/module_loader.hpp` (`NativeModuleLoader`, `ModuleExportRecord`,
+  `kernel_module_exports`, `ModuleDeviceRef`, `NativeModuleInfo`, loading by
+  VFS path).
+- Code publication. New `ok/arch/code_publication.hpp`
+  (`arch::publish_kernel_code`).
+- Interrupts. `ok/interrupt/irq_chip.hpp` gains
+  `IrqRouter::handlers_within` (no layout change) and
+  `ok/interrupt/platform.hpp` `platform_irq_handlers_within`.
+- SDK manifest. `module_profile` (`okmod-elf-rel-v1`), `module_cxxflags`,
+  `module_ldflags` and `module_exports` (`module/exports.txt`, the kernel
+  export table's linkage names). Adding an export widens the module ABI.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 86, refuse 85 and
+87, and keep refusing the older values they listed.
 
 ABI83 (`net-socket-options`, a WT2.3 follow-up) changes exported declarations
 against ABI82 (`git diff fd8abee.. -- include/`); UAPI stays 0.17.0 and only
