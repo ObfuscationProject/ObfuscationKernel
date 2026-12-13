@@ -576,7 +576,6 @@ Status shutdown_retire(Kernel &kernel)
     if (auto status = trim(native_udp_receive_objects); !status) return hold_shutdown_failure(status);
     if (auto status = trim(linux_udp_receive_objects); !status) return hold_shutdown_failure(status);
     started = false;
-    // Every space is gone: the backend's slot table storage goes back too.
     if (auto status = hw::release_idle_tables(); !status) return hold_shutdown_failure(status);
     if (auto status = native_retirement_empty(shutdown_report(kernel)); !status) return hold_shutdown_failure(status);
     shutdown_retirement_completed = true;
