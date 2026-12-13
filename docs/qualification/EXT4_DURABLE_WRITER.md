@@ -159,6 +159,25 @@ Kept separate; none of them is physical power loss on hardware.
     clean volume (journal start 0, no needs_recovery) and refused writes.
   - Refusals without a single write: default `mke2fs -t ext4`, a corrupted
     superblock checksum.
+- **Linux round trip** (`scripts/test_ext4_linux_roundtrip.py`,
+  `tests/linux/ext4_roundtrip_init.c`): a Debian bookworm kernel
+  (`linux-image-6.1.0-50-amd64` 6.1.176-1, package pinned by URL and the
+  SHA-256 of the bookworm Packages index; vmlinuz and the 13 modules it needs
+  recorded in `manifest.json` and re-checked each run) boots only inside QEMU
+  (TCG, no network) with a generated initramfs. Per profile (csum-htree on
+  4 KiB and 1 KiB, plain-journal on 4 KiB): Linux mounts the writer's image
+  and must list the same tree (contents hashed), writes (delayed allocation,
+  a fragmented file, an indexed directory, fast and block symlinks, links,
+  renames, unlinks, truncation) and unmounts; the writer must list Linux's
+  tree exactly, extends its indexed directory, and Linux must list that back.
+  Then Linux creates files with a sync every ten and QEMU is killed: the image
+  needs recovery, the writer's replay and `e2fsck -fy`'s replay must give the
+  same tree with every synced file, and Linux must read the writer's replay
+  back. `e2fsck -fn` is silent after every step. The guest clock runs two
+  minutes behind (superblock times must not be in the future). The writer
+  recomputes the superblock free counts from the group descriptors at a
+  writable mount, as Linux does, because Linux does not journal them.
+  The writer side is hosted (the model program), not the guest kernel.
 - **Guest execution, ten profiles** (`ext4/durable-power-cut-matrix` debug test
   point, `tests/fixtures/ext4_durable_workload.hpp`): the writer runs a 77-step
   workload on a RAM disk inside the debug kernel, then recovers every flushed
