@@ -140,7 +140,11 @@ merge:
   `take_revocation`, `revoked`, the readiness queries and
   `next_display_deadline`, plus the rescue chord constants;
   `OK_INPUT_MAX_DEVICES` and `fs::input_node_capacity` grow from 4 to 8
-  (`/dev/input/event0..7`), which changes `DeviceFileSystem`'s layout.
+  (`/dev/input/event0..7`), which changes `DeviceFileSystem`'s layout;
+  `ScanoutDevice` gains the virtual `mode_count`, `mode_at`, `active_mode`
+  and `set_mode` (vtable change) and `Seat::set_mode` takes the caller and
+  the clock. `OK_DISPLAY_IOC_SET_MODE` keeps its number and record and now
+  accepts every listed mode.
 - UAPI. `ok/uapi/display.h` and `ok/uapi/input.h` move from draft version 0
   to version 1 (`OK_DISPLAY_UAPI_VERSION`, `OK_INPUT_UAPI_VERSION`,
   `OK_SEAT_UAPI_VERSION`): `ok_display_info` grows (name, buffer count),

@@ -114,7 +114,7 @@ void devices_and_lease(display::Seat &seat, FakeScanout &scanout, FakeInput &inp
     CHECK(info.value().modes[0].flags == OK_DISPLAY_MODE_SOFTWARE_VBLANK);
     CHECK(std::string_view{info.value().name} == "virtio-gpu0");
     CHECK(seat.display_info(1).status().code() == StatusCode::no_device);
-    CHECK(seat.set_mode(0, 0) && !seat.set_mode(0, 1));
+    CHECK(seat.set_mode(10, 0, 0, 0).code() == StatusCode::denied && !seat.set_mode(10, 0, 1, 0));
 
     // One holder at a time; a dead holder's lease is reclaimed.
     CHECK(seat.acquire(0, alive_set({})).status().code() == StatusCode::invalid_argument);
@@ -296,6 +296,59 @@ void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInp
     CHECK(seat.retire(32, release) && seat.retire(30, release));
 }
 
+// A scanout with two modes whose framebuffer moves on a switch.
+class ModalScanout final : public display::ScanoutDevice
+{
+  public:
+    display::ScanoutMode mode() const override { return mode_at(active_); }
+    u32 *framebuffer() override { return active_ ? large_.data() : small_.data(); }
+    Status activate() override { return {}; }
+    Status flush(u32, u32, u32, u32) override { return {}; }
+    Status deactivate() override { return {}; }
+    usize mode_count() const override { return 2; }
+    display::ScanoutMode mode_at(usize index) const override
+    {
+        return index ? display::ScanoutMode{32, 16, 128, 75000, false} : display::ScanoutMode{16, 8, 64, 0, false};
+    }
+    usize active_mode() const override { return active_; }
+    Status set_mode(usize index) override
+    {
+        if (index > 1) return Status::invalid_argument("mode");
+        active_ = index;
+        ++switches;
+        return {};
+    }
+    usize active_{0}, switches{0};
+    std::vector<u32> small_ = std::vector<u32>(16 * 8), large_ = std::vector<u32>(32 * 16);
+};
+
+void modes()
+{
+    display::Seat seat;
+    ModalScanout scanout;
+    CHECK(seat.add_scanout(scanout, "modal0").value() == 0);
+    auto info = seat.display_info(0);
+    CHECK(info && info.value().mode_count == 2 && info.value().active_mode == 0);
+    CHECK(info.value().modes[0].width == 16 && info.value().modes[1].width == 32 && info.value().modes[1].refresh_mhz == 75000);
+    CHECK(info.value().modes[0].refresh_mhz == display::default_refresh_mhz);
+    CHECK(seat.set_mode(40, 0, 1, 0).code() == StatusCode::denied); // No lease.
+    CHECK(seat.acquire(40, alive_set({40})));
+    CHECK(seat.set_mode(40, 0, 2, 0).code() == StatusCode::invalid_argument);
+    CHECK(seat.set_mode(40, 0, 0, 0) && scanout.switches == 0); // Already active.
+    CHECK(seat.set_mode(40, 0, 1, 1'000'000'000) && scanout.switches == 1);
+    CHECK(seat.display_info(0).value().active_mode == 1 && seat.period_ns(0) == 1'000'000'000'000ull / 75000);
+    std::array<ok_display_event, 2> events{};
+    auto read = seat.read_display_events(40, 0, 1'000'000'000, events);
+    CHECK(read && read.value() == 1 && events[0].type == OK_DISPLAY_EVENT_MODE_CHANGED && events[0].data == 1);
+    // A buffer of the new size is admitted; presenting copies into the moved framebuffer.
+    auto reserved = seat.reserve_buffer(40, 0, 32, 16, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(reserved && seat.commit_buffer(*reserved.value(), allocate(reserved.value()->length).value()));
+    put(*reserved.value(), 31, 15, 0x00abcdefu);
+    CHECK(seat.present(40, 0, reserved.value()->handle, 0, 1'000'000'000, page_of));
+    CHECK(scanout.large_[15 * 32 + 31] == 0x00abcdefu);
+    CHECK(seat.retire(40, release));
+}
+
 void device_nodes(FakeScanout &scanout, FakeInput &input)
 {
     static fs::DeviceFileSystem devfs;
@@ -340,10 +393,11 @@ int main()
     present_and_vblank(seat, scanout);
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);
+    modes();
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;
     device_nodes(second, keyboard);
     std::printf("DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
-                "readiness=1 revoke=1 guest=0\n", checks);
+                "readiness=1 revoke=1 modes=1 guest=0\n", checks);
     return 0;
 }

@@ -42,14 +42,34 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | --- | --- | --- |
 | seat0 | `OK_SEAT_IOC_ACQUIRE` | The lease; `EBUSY` while another live process holds it. A dead holder's lease is reclaimed. Acquiring discards input queued while nobody held it. |
 | seat0 | `OK_SEAT_IOC_RELEASE` | Ends the lease: every activated scanout is deactivated and the rescue console reclaims the display. |
-| displayN | `GET_INFO` | One mode (the driver's), the name, buffer counts, `OK_DISPLAY_MODE_SOFTWARE_VBLANK` unless the driver has a hardware vblank. |
+| displayN | `GET_INFO` | The driver's modes (up to 8) and the active one, the name, buffer counts, `OK_DISPLAY_MODE_SOFTWARE_VBLANK` unless the driver has a hardware vblank. |
+| displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
 | displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
 | displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
-| displayN | `read` | Whole `ok_display_event` records whose vblank has started; `EAGAIN` when none. |
+| displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
+| displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
 | eventN | `GET_INFO` | Capabilities, queue capacity (64), queued and dropped counts, name. |
-| eventN | `read` | Requires the lease. Drains the driver into the bounded queue (oldest dropped and counted), returns whole `ok_input_event` records; `EAGAIN` when empty. |
+| eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted); blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+
+Blocking and readiness: a blocking read with nothing to return parks the
+thread in `ThreadWaitReason::device_read`; every native runtime step runs
+`display_service`, which drains seat0's input devices while a lease is held
+(so queues fill from device interrupts and ticks, not only on read), handles
+the rescue chord, and completes parked reads whose node became readable; the
+read then re-dispatches. Poll and select evaluate the same readiness on their
+usual rescan. Wakeups: virtio-input binds its interrupt line, whose interrupt
+ends the kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the
+same; display events are due on the clock and are seen on the next tick.
+These waits use rescans, not wait queues, so they owe no queue wakeup.
+
+Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
+service pass even when the holder never reads, revokes the lease: scanouts
+and input devices are deactivated (ramfb and the lent i8042 go back to the
+rescue console), the console prints
+`OK_SEAT_REVOKE scope=hardware reason=rescue-chord pid=P rescue_input=returned|lent`,
+and the former holder's next display read returns `LEASE_REVOKED`.
 
 Software vblank: sequence N of a display starts at N * 10^12 / refresh_mhz ns
 of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the
@@ -84,15 +104,12 @@ whose status is nonzero belongs to the kernel rescue console).
 
 ## Not yet
 
-- poll/select readiness and blocking reads on display and input descriptors
-  (reads return `EAGAIN`); `OK_DISPLAY_EVENT_LEASE_REVOKED` is never sent
-  (nothing revokes a live holder; the rescue console has no revoke key).
-- Mode setting beyond the driver's one mode; hardware vblank; zero-copy
-  scanout of a dumb buffer (present copies into the driver framebuffer).
-- Device detach and hot plug; more than one seat; Linux personality access.
+- Hardware vblank; zero-copy scanout of a dumb buffer (present copies into
+  the driver framebuffer).
+- Device detach and hot plug; more than one seat; Linux personality access;
+  a configurable rescue chord.
 - The kernel's model drivers in `src/driver` (`VirtioGpuPciDisplayDriver`,
   the PS/2 and USB HID models) still provide the debug suite's `gpu`, `usb`
   and `input` coverage fields; they never drove hardware and are not
-  product drivers. The PC's PS/2 and the virt boards' first Virtio keyboard
-  stay kernel rescue paths; a PS/2 and a USB HID (xHCI) driver module are
-  remaining OS work.
+  product drivers. The product drivers are ObfuscationOS modules (virtio-gpu,
+  ramfb, virtio-input, PS/2 keyboard and mouse, xHCI with USB HID).

@@ -163,7 +163,11 @@ i64 display_control(Kernel &kernel, sched::ProcessControlBlock &process, u32 dis
         if (argument > display::max_buffers) return -OK_EINVAL;
         return error(seat.destroy_buffer(pid, display, static_cast<u32>(argument), release_storage));
     case OK_DISPLAY_IOC_SET_MODE:
-        return error(seat.set_mode(display, argument));
+    {
+        auto now = arch::monotonic_nanoseconds();
+        if (!now) return error(now.status());
+        return error(seat.set_mode(pid, display, argument, now.value()));
+    }
     case OK_DISPLAY_IOC_PRESENT:
     {
         ok_display_present present{};

@@ -45,6 +45,15 @@ class ScanoutDevice
     // The lease ended. The kernel then lets its rescue console take the
     // display back (ok_platform_display_reclaim).
     virtual Status deactivate() = 0;
+    // Modes the device can switch to; mode() is the active one. A device with
+    // one mode keeps the defaults. set_mode may move framebuffer().
+    [[nodiscard]] virtual usize mode_count() const { return 1; }
+    [[nodiscard]] virtual ScanoutMode mode_at(usize index) const { return index ? ScanoutMode{} : mode(); }
+    [[nodiscard]] virtual usize active_mode() const { return 0; }
+    virtual Status set_mode(usize index)
+    {
+        return index ? Status::invalid_argument("the device has one mode") : Status::success();
+    }
 
   protected:
     ~ScanoutDevice() = default;

@@ -504,24 +504,47 @@ class Seat final
         ok_display_info info{};
         info.size = sizeof(info);
         info.version = OK_DISPLAY_UAPI_VERSION;
-        info.mode_count = 1;
-        info.active_mode = 0;
+        const auto count = slot.device->mode_count();
+        info.mode_count = static_cast<u32>(count < OK_DISPLAY_MAX_MODES ? count : OK_DISPLAY_MAX_MODES);
+        info.active_mode = static_cast<u32>(slot.device->active_mode());
         info.max_buffers = static_cast<u32>(max_buffers);
         info.buffers = static_cast<u32>(buffers_on(display));
         copy_name(slot.name.view(), info.name, sizeof(info.name));
-        auto &mode = info.modes[0];
-        mode.size = sizeof(mode);
-        mode.width = slot.mode.width;
-        mode.height = slot.mode.height;
-        mode.refresh_mhz = slot.mode.refresh_mhz;
-        mode.format = OK_DISPLAY_FORMAT_XRGB8888;
-        mode.flags = slot.mode.hardware_vblank ? 0u : OK_DISPLAY_MODE_SOFTWARE_VBLANK;
+        for (u32 index = 0; index < info.mode_count; ++index)
+        {
+            const auto source = slot.device->mode_at(index);
+            auto &mode = info.modes[index];
+            mode.size = sizeof(mode);
+            mode.width = source.width;
+            mode.height = source.height;
+            mode.refresh_mhz = source.refresh_mhz ? source.refresh_mhz : default_refresh_mhz;
+            mode.format = OK_DISPLAY_FORMAT_XRGB8888;
+            mode.flags = source.hardware_vblank ? 0u : OK_DISPLAY_MODE_SOFTWARE_VBLANK;
+        }
         return info;
     }
-    Status set_mode(u32 display, u64 mode) const
+    // The lease holder switches the display to one of its modes. Buffers keep
+    // their size (present clips to the mode); the holder reads
+    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index.
+    Status set_mode(SeatPid pid, u32 display, u64 mode, u64 now_ns)
     {
         if (!has_scanout(display)) return Status::no_device("display has no attached device");
-        return mode == 0 ? Status::success() : Status::invalid_argument("the display has one mode");
+        auto &slot = scanouts_[display];
+        if (mode >= slot.device->mode_count() || mode >= OK_DISPLAY_MAX_MODES)
+            return Status::invalid_argument("no such display mode");
+        if (!holds(pid)) return Status::denied("mode setting requires the seat lease");
+        if (mode == slot.device->active_mode()) return Status::success();
+        if (auto status = slot.device->set_mode(static_cast<usize>(mode)); !status) return status;
+        const auto changed = slot.device->mode();
+        if (!changed.width || !changed.height || changed.pitch < changed.width * 4u || !slot.device->framebuffer())
+            return Status::fault("display reported no usable mode after the switch");
+        slot.mode = changed;
+        if (!slot.mode.refresh_mhz) slot.mode.refresh_mhz = default_refresh_mhz;
+        slot.pending_count = 0;
+        if (slot.event_count < slot.events.size())
+            push_event(slot, {sizeof(ok_display_event), OK_DISPLAY_EVENT_MODE_CHANGED, sequence_at(display, now_ns),
+                              now_ns, static_cast<u32>(mode), 0});
+        return Status::success();
     }
     [[nodiscard]] u32 input_dropped(u32 index) const { return has_input(index) ? inputs_[index].dropped : 0; }
 

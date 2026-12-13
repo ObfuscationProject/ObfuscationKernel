@@ -11,9 +11,12 @@
  * BTN_LEFT is 0x110) so a Wayland compositor can reuse its decoding tables;
  * the numbers are nevertheless this project's UAPI.
  *
- * read() returns whole events and EAGAIN when none is queued; a reader that
- * does not hold the lease gets EACCES. Events that arrive while nobody holds
- * the lease are discarded when it is acquired.
+ * read() returns whole events; without O_NONBLOCK it blocks until one is
+ * queued, with it EAGAIN. poll/select report POLLIN when an event is queued
+ * and POLLERR to a process without the lease, whose read gets EACCES. Events
+ * that arrive while nobody holds the lease are discarded when it is acquired.
+ * Ctrl+Alt+Backspace on any seat input device makes the kernel revoke the
+ * lease (OK_DISPLAY_EVENT_LEASE_REVOKED, ok/uapi/display.h).
  */
 
 #include <stdint.h>

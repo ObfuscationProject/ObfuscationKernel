@@ -108,7 +108,10 @@ struct ok_display_event {
 };
 
 /* ioctl requests in the 'oD' group. DESTROY_BUFFER and SET_MODE take their
- * argument by value; the others take a pointer to the record. */
+ * argument by value (SET_MODE: an index into ok_display_info.modes, lease
+ * holder only; it queues OK_DISPLAY_EVENT_MODE_CHANGED); the others take a
+ * pointer to the record. Display descriptors are readable for poll/select
+ * when an event is due; a read without O_NONBLOCK blocks until one is. */
 #define OK_DISPLAY_IOC_GET_INFO       0x6f440001U
 #define OK_DISPLAY_IOC_CREATE_BUFFER  0x6f440002U
 #define OK_DISPLAY_IOC_DESTROY_BUFFER 0x6f440003U
