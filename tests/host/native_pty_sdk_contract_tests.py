@@ -201,7 +201,7 @@ class NativePtySdkContract(unittest.TestCase):
                 (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'native_pty_termios = 1', 'native_pty_termios = 0'),
                 ('ok/uapi/syscall.h', 'OK_SYS_PTY_PAIR 1035ULL', 'OK_SYS_PTY_PAIR 1036ULL'),
                 ('ok/uapi/syscall.h', 'MINOR 17', 'MINOR 16'),
-                ('ok/core/module.hpp', 'version = 83', 'version = 82'),
+                ('ok/core/module.hpp', 'version = 85', 'version = 84'),
                 ('ok/user/native_sessions_profile.hpp', 'module_abi = 85', 'module_abi = 73'),
                 ('ok/user/native_console_control_profile.hpp', 'module_abi = 85', 'module_abi = 73')):
             name = 'include/' + relative
