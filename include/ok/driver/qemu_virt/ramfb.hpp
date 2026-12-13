@@ -16,6 +16,15 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         return ready_;
     }
 
+    // A display driver module scanned the firmware framebuffer out from its own
+    // memory while a seat lease was held; point the firmware back at this
+    // console (docs/modules/display-input.md, ok_platform_display_reclaim).
+    static void reclaim()
+    {
+        if (ready_)
+            static_cast<void>(dma_write(ramfb_selector_, &ramfb_config_, ramfb_config_size));
+    }
+
     static void clear()
     {
         initialize();
@@ -334,6 +343,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         {
             return;
         }
+        ramfb_selector_ = ramfb_selector;
         ramfb_config_ = RamFbConfig{
             .address = bswap64(reinterpret_cast<uptr>(pixels_)),
             .fourcc = bswap32(fourcc('X', 'R', '2', '4')),
@@ -659,6 +669,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
 
     static inline bool initialized_{false};
     static inline bool ready_{false};
+    static inline u16 ramfb_selector_{0};
     static inline u32 cursor_column_{0};
     static inline u32 cursor_row_{0};
     static inline u32 pointer_x_{framebuffer_width / 2};

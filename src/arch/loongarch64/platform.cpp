@@ -205,6 +205,13 @@ extern "C" void ok_platform_console_write_char(char value)
     uart_write_char(value);
 }
 
+// The seat lease ended: the rescue console's framebuffer becomes the
+// firmware scanout again (an OS ramfb module may have replaced it).
+extern "C" void ok_platform_display_reclaim()
+{
+    RamFb::reclaim();
+}
+
 extern "C" void ok_platform_display_clear()
 {
     RamFb::clear();
