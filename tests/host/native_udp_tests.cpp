@@ -41,7 +41,9 @@ void run()
     auto first = engine.open(); auto second = engine.open();
     CHECK(first.ok() && second.ok() && first.value() != second.value());
     CHECK(engine.bind(first.value(), {}, 54321).ok());
-    CHECK(engine.bind(second.value(), link.local_ip, 1023).code() == StatusCode::invalid_argument);
+    // Port 0 is not a binding; ports below 1024 are the system call layers'
+    // privilege policy, not the service's.
+    CHECK(engine.bind(second.value(), link.local_ip, 0).code() == StatusCode::invalid_argument);
     CHECK(engine.bind(second.value(), link.local_ip, 54321).code() == StatusCode::already_exists);
     CHECK(engine.bind(second.value(), link.local_ip, 54320).ok());
 

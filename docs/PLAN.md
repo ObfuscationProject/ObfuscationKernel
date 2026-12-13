@@ -449,6 +449,15 @@ ABI 83) follows Linux `__inet_stream_connect`, so a failed
 connect can be retried, and adds the common `SOL_SOCKET` options,
 `TCP_NODELAY`, setsockopt and ENOPROTOOPT.
 
+Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling` also
+planned 84, so whichever merges second restacks) makes a DHCP-acquired
+address work: run-time IPv4 configuration of the interface with Linux's
+devinet/FIB semantics, the Linux interface and routing ioctls on sockets,
+UDP setsockopt with `SO_BROADCAST` and `SO_BINDTODEVICE`, broadcast egress,
+a 0.0.0.0 source, privileged ports for euid 0, blocking UDP sends and a link
+that may activate without IPv4. Its paired OS worktree `feat/net-config`
+applies leases with netd and gates DHCP on ten profiles.
+
 ### WT2.4 `feat/storage-durable` (XL)
 
 Default journalled writer (JBD2 ordered mode), write-back through the page
@@ -462,8 +471,9 @@ clean. Depends on WT1.1, WT1.3.
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
-Module ABI 86 on the branch (84 and 85 are claimed by `feat/net-config`,
-`feat/smp-scaling` and `feat/storage-durable`; restacked at merge). Design and
+Module ABI 86 on the branch over main's 84 (net-config); 85 is claimed by both
+`feat/smp-scaling` and `feat/storage-durable`, so the final number is
+restacked at merge. Design and
 behavior: `docs/modules/native-module-loader.md`.
 
 Slices (status as of the branch head):

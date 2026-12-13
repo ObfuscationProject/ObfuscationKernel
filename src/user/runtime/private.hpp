@@ -1080,7 +1080,8 @@ class TcpImmediateRuntime final
                 }
                 if (selected.value() != TcpDescriptionKind::retained_tcp)
                 {
-                    if (selected.value() == TcpDescriptionKind::not_socket && access.operation() == Call::getsockopt)
+                    if (selected.value() == TcpDescriptionKind::not_socket &&
+                        (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                         if (const u32 udp = udp_socket(kernel, *current, original_fd))
                         {
                             auto request = decode(saved_frame, access);
@@ -1089,7 +1090,9 @@ class TcpImmediateRuntime final
                                 auto encoded = mapped_error(access, request.status());
                                 return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
                             }
-                            auto result = udp_option(kernel, access, request.value(), udp);
+                            auto result = access.operation() == Call::getsockopt
+                                ? udp_option(kernel, access, request.value(), udp)
+                                : udp_set_option(kernel, access, request.value(), udp, current->credentials().euid == 0);
                             return result ? publish(kernel, access, result.value()) : result.status();
                         }
                     const auto number = access.linux_personality()
@@ -1379,8 +1382,10 @@ class TcpImmediateRuntime final
     // does SOL_IP (do_ip_getsockopt) and SOL_IPV6 on an IPv6 socket; there an
     // unknown option is ENOPROTOOPT. Any other level is EOPNOTSUPP on IPv4
     // (do_ip_getsockopt) and ENOPROTOOPT on IPv6 (ipv6_getsockopt).
+    // SO_BROADCAST and SO_BINDTODEVICE are named for UDP sockets of the Linux
+    // personality only (the native UAPI has no names for them).
     enum class SocketOption : u8 { none, type, error, reuse_address, keep_alive, send_buffer, receive_buffer,
-                                   accept_connection, protocol, domain, no_delay };
+                                   accept_connection, protocol, domain, no_delay, broadcast, bind_device };
     enum class OptionLevel : u8 { known, foreign };
     struct OptionName { OptionLevel level{OptionLevel::foreign}; SocketOption option{SocketOption::none}; };
     static constexpr u32 sol_ip = 0, sol_ipv6 = 41;
@@ -1402,6 +1407,11 @@ class TcpImmediateRuntime final
                 {value(lu::tcp_so_protocol, OK_SO_PROTOCOL), SocketOption::protocol},
                 {value(lu::tcp_so_domain, OK_SO_DOMAIN), SocketOption::domain}}};
             for (const auto &[number, name] : names) if (option == number) return {OptionLevel::known, name};
+            if (request.linux && protocol == OK_IPPROTO_UDP)
+            {
+                if (option == lu::tcp_so_broadcast[profile]) return {OptionLevel::known, SocketOption::broadcast};
+                if (option == lu::tcp_so_bindtodevice[profile]) return {OptionLevel::known, SocketOption::bind_device};
+            }
             return {OptionLevel::known, SocketOption::none};
         }
         if (level == protocol)
@@ -1437,17 +1447,28 @@ class TcpImmediateRuntime final
     }
     // getsockopt on a UDP socket: SO_ERROR takes a pending ICMP refusal
     // (reported once, like a receive or send would), SO_TYPE is SOCK_DGRAM.
-    // The buffers are the fixed receive queue and one datagram; UDP stores
-    // no options, so SO_REUSEADDR and SO_KEEPALIVE read 0.
+    // The buffers are the fixed receive queue and one datagram; the flags
+    // read what setsockopt stored. SO_BINDTODEVICE is sock_getbindtodevice:
+    // an unbound socket reports length 0, a bound one needs IFNAMSIZ bytes.
     static Result<lu::Return> udp_option(Kernel &kernel, Access &access, const Request &request, u32 udp)
     {
         u32 semantic{};
         auto result = [&]() -> Result<usize> {
             auto family = kernel.native_udp().family(udp); if (!family) return family.status();
+            auto stored = kernel.native_udp().options(udp); if (!stored) return stored.status();
+            const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
+            if (name.level == OptionLevel::known && name.option == SocketOption::bind_device)
+            {
+                auto length = socket_option_length(access, request, semantic); if (!length) return length.status();
+                return copy_bound_device(access, request, length.value(), stored.value().bound_device, semantic);
+            }
             return get_option(access, request, OK_IPPROTO_UDP, family.value(), semantic, [&](SocketOption option) -> Result<u32> {
                 using Udp = std::remove_cvref_t<decltype(kernel.native_udp())>;
                 switch (option)
                 {
+                case SocketOption::broadcast: return u32{stored.value().broadcast};
+                case SocketOption::reuse_address: return u32{stored.value().reuse_address};
+                case SocketOption::keep_alive: return u32{stored.value().keep_alive};
                 case SocketOption::type: return request.linux ? Constants::sock_dgram : OK_SOCK_DGRAM;
                 case SocketOption::error:
                 {
@@ -1463,6 +1484,102 @@ class TcpImmediateRuntime final
                 default: return u32{0};
                 }
             });
+        }();
+        if (!access.live()) return Status::denied("UDP option lost captured image before publication");
+        return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
+    }
+    static Result<usize> copy_bound_device(Access &access, const Request &request, i32 length, bool bound, u32 &semantic)
+    {
+        constexpr auto name = net::EthernetInterface::name;
+        std::array<std::byte, name.size() + 1> bytes{};
+        for (usize i = 0; i < name.size(); ++i) bytes[i] = static_cast<std::byte>(name[i]);
+        usize size = 0;
+        if (bound)
+        {
+            if (length < 16) { semantic = error(request, lu::UdpErrno::e_inval, 22); return Status::fault(); }
+            if (auto status = access.write(request.arguments[3], bytes); !status) return status;
+            size = bytes.size();
+        }
+        std::array<u8, 4> raw{};
+        if (request.linux)
+        {
+            if (auto status = lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, static_cast<u32>(size)); !status)
+                return status;
+        }
+        else raw = std::bit_cast<std::array<u8, 4>>(static_cast<u32>(size));
+        std::array<std::byte, 4> length_bytes{};
+        for (usize i = 0; i < raw.size(); ++i) length_bytes[i] = std::byte{raw[i]};
+        if (auto status = access.write(request.arguments[4], length_bytes); !status) return status;
+        return usize{0};
+    }
+    // setsockopt on a UDP socket. A negative length is EINVAL first
+    // (__sys_setsockopt). SOL_SOCKET is sk_setsockopt: SO_BINDTODEVICE copies
+    // at most IFNAMSIZ - 1 name bytes ("" or a zero length unbinds, another
+    // name than the interface's is ENODEV, rebinding without euid 0 is
+    // EPERM); every other option needs an int (EINVAL, then EFAULT) and then
+    // SO_BROADCAST, SO_REUSEADDR and SO_KEEPALIVE are stored, SO_SNDBUF and
+    // SO_RCVBUF accepted for the fixed queue, and the rest ENOPROTOOPT.
+    // SOL_UDP reads the int too (udp_lib_setsockopt) and names nothing;
+    // other levels are ENOPROTOOPT without reading (ip_setsockopt,
+    // ipv6_setsockopt).
+    static Result<lu::Return> udp_set_option(Kernel &kernel, Access &access, const Request &request, u32 udp,
+                                             bool privileged)
+    {
+        u32 semantic{};
+        auto result = [&]() -> Result<usize> {
+            auto family = kernel.native_udp().family(udp); if (!family) return family.status();
+            auto options = kernel.native_udp().options(udp); if (!options) return options.status();
+            const i32 length = static_cast<i32>(static_cast<u32>(request.arguments[4]));
+            if (length < 0) { semantic = error(request, lu::UdpErrno::e_inval, 22); return Status::fault(); }
+            const u32 level = static_cast<u32>(request.arguments[1]);
+            const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
+            const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
+            if (!socket_level && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
+            { semantic = enoprotoopt(request); return Status::fault(); }
+            auto stored = options.value();
+            if (socket_level && name.option == SocketOption::bind_device)
+            {
+                constexpr auto device = net::EthernetInterface::name;
+                std::array<std::byte, 16> bytes{};
+                const usize count = length > 15 ? 15 : static_cast<usize>(length);
+                if (count) if (auto status = access.read(request.arguments[3], std::span{bytes}.first(count)); !status) return status;
+                bool bind = bytes[0] != std::byte{};
+                if (bind)
+                {
+                    usize size = 0; while (size < count && bytes[size] != std::byte{}) ++size;
+                    bool same = size == device.size();
+                    for (usize i = 0; same && i < size; ++i) same = static_cast<char>(bytes[i]) == device[i];
+                    // ENODEV and EPERM are 19 and 1 on every profile, MIPS included.
+                    if (!same) { semantic = 19; return Status::fault(); }
+                }
+                if (stored.bound_device && !privileged) { semantic = 1; return Status::fault(); }
+                stored.bound_device = bind;
+                if (auto status = kernel.native_udp().set_options(udp, stored); !status) return status;
+                return usize{0};
+            }
+            if (length < 4) { semantic = error(request, lu::UdpErrno::e_inval, 22); return Status::fault(); }
+            std::array<std::byte, 4> bytes{};
+            if (auto status = access.read(request.arguments[3], bytes); !status) return status;
+            std::array<u8, 4> raw{};
+            for (usize i = 0; i < raw.size(); ++i) raw[i] = std::to_integer<u8>(bytes[i]);
+            i32 value{};
+            if (request.linux)
+            {
+                auto decoded = lu::UdpWire<lu::configured_native_profile()>::decode_socklen(raw); if (!decoded) return decoded.status();
+                value = decoded.value();
+            }
+            else value = std::bit_cast<i32>(raw);
+            if (!socket_level) { semantic = enoprotoopt(request); return Status::fault(); }
+            switch (name.option)
+            {
+            case SocketOption::broadcast: stored.broadcast = value != 0; break;
+            case SocketOption::reuse_address: stored.reuse_address = value != 0; break;
+            case SocketOption::keep_alive: stored.keep_alive = value != 0; break;
+            case SocketOption::send_buffer: case SocketOption::receive_buffer: return usize{0};
+            default: semantic = enoprotoopt(request); return Status::fault();
+            }
+            if (auto status = kernel.native_udp().set_options(udp, stored); !status) return status;
+            return usize{0};
         }();
         if (!access.live()) return Status::denied("UDP option lost captured image before publication");
         return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
@@ -1667,7 +1784,7 @@ class TcpImmediateRuntime final
                             return u32{current.endpoint && current.endpoint->kind == net::tcp::HandleKind::listener};
                         case SocketOption::protocol: return OK_IPPROTO_TCP;
                         case SocketOption::domain: return current.family == net::Family::ipv6 ? OK_AF_INET6 : OK_AF_INET;
-                        case SocketOption::none: break;
+                        case SocketOption::none: case SocketOption::broadcast: case SocketOption::bind_device: break;
                         }
                         return Status::invalid_argument("unnamed TCP socket option");
                     });

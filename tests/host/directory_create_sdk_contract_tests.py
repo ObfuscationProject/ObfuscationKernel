@@ -110,7 +110,7 @@ class DirectoryCreateSdkContract(unittest.TestCase):
         for arch, mode in (('aarch64', 'debug'), ('x86_64', 'release')):
             with self.subTest(arch=arch, mode=mode), self.assertRaises(ValueError):
                 CONSUMER.validate_sdk(fixture.sdk, arch, mode)
-        for version in (62, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 85, 87):
+        for version in (62, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 84, 85, 87):
             fixture.manifest['abi_version'] = version
             fixture.save()
             with self.subTest(version=version), self.assertRaises(ValueError):

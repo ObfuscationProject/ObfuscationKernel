@@ -364,7 +364,7 @@ Status test_module_abi_contract()
             return Status::fault("compiled current ABI86 module admission control failed");
         }
     }
-    for (const u32 version : std::array<u32, 14>{1, 2, 49, 51, 65, 66, 67, 68, 69, 70, 71, 72, 73, kernel_module_abi_version + 1})
+    for (const u32 version : std::array<u32, 16>{1, 2, 49, 51, 65, 66, 67, 68, 69, 70, 71, 72, 73, 84, 85, kernel_module_abi_version + 1})
     {
         ManifestOverrideModule wrong_abi{ModuleManifest{
             .name = "wrong-abi",
