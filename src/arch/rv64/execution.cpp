@@ -158,6 +158,8 @@ static_assert(offsetof(Trap, fault_address) == 16);
 extern "C"
 {
 constinit std::array<ok::arch::execution::CpuBlock, ok::smp::max_cpus> ok_rv64_cpu_blocks{};
+// execution.S: points this hart's mtvec at the machine-mode fault report.
+void ok_rv64_install_fault_vector() noexcept;
 }
 
 namespace ok::arch::execution
@@ -614,10 +616,67 @@ extern "C" ok::uptr ok_rv64_cpu_block(ok::u32 cpu, ok::uptr hart) noexcept
     return reinterpret_cast<ok::uptr>(&block);
 }
 
+// The machine-mode fault report (execution.S ok_rv64_kernel_fault). The
+// kernel runs in M-mode with mstatus.MIE clear, so a trap taken outside a
+// user entry is a fault: a bad load, store or fetch. Before this vector it
+// went to mtvec 0 and spun there with no word on the console. The report
+// writes the trap's registers to the virt UART directly (no console lock:
+// the faulting hart may hold it) and halts the hart. A fault inside the
+// report halts at once.
+namespace
+{
+constinit std::array<std::atomic<bool>, 16> ok_rv64_faulted{};
+constinit std::atomic_flag ok_rv64_fault_uart{};
+void fault_putc(char value)
+{
+    volatile auto *const uart = reinterpret_cast<volatile ok::u8 *>(ok::uptr{0x10000000});
+    if (value == '\n') fault_putc('\r');
+    for (ok::u32 spin = 0; spin < 1'000'000 && (uart[5] & (1u << 5)) == 0; ++spin) {}
+    uart[0] = static_cast<ok::u8>(value);
+}
+void fault_puts(const char *text)
+{
+    while (*text) fault_putc(*text++);
+}
+void fault_hex(ok::uptr value)
+{
+    fault_puts("0x");
+    for (int shift = 60; shift >= 0; shift -= 4) fault_putc("0123456789abcdef"[(value >> shift) & 15]);
+}
+} // namespace
+// One 2 KiB stack per hart id for the report (execution.S switches to it:
+// the faulting stack pointer may be the fault).
+extern "C"
+{
+alignas(16) constinit std::array<std::byte, 16 * 2048> ok_rv64_fault_stacks{};
+}
+extern "C" [[noreturn]] void ok_rv64_kernel_fault_report(ok::uptr cause, ok::uptr epc, ok::uptr value, ok::uptr ra,
+                                                         ok::uptr sp, ok::uptr hart) noexcept
+{
+    if (hart < ok_rv64_faulted.size() && !ok_rv64_faulted[hart].exchange(true, std::memory_order_acq_rel))
+    {
+        // Other harts' reports go one at a time; a stuck one does not keep this one out.
+        bool owned = false;
+        for (ok::u32 spin = 0; spin < 10'000'000 && !owned; ++spin)
+            owned = !ok_rv64_fault_uart.test_and_set(std::memory_order_acquire);
+        fault_puts("\nOK_RV64_KERNEL_FAULT hart=");
+        fault_hex(hart);
+        fault_puts(" cause="); fault_hex(cause);
+        fault_puts(" epc="); fault_hex(epc);
+        fault_puts(" tval="); fault_hex(value);
+        fault_puts(" ra="); fault_hex(ra);
+        fault_puts(" sp="); fault_hex(sp);
+        fault_puts("\n");
+        if (owned) ok_rv64_fault_uart.clear(std::memory_order_release);
+    }
+    for (;;) asm volatile("wfi");
+}
+
 extern "C" void ok_rv64_secondary_execution() noexcept
 {
     using namespace ok::arch;
     asm volatile("csrw mie, zero" : : : "memory");
+    ok_rv64_install_fault_vector();
     riscv::Clint::set_compare(~ok::u64{0});
     execution::allow_user_memory();
     execution::prepare_tlb_tags(execution::this_cpu());

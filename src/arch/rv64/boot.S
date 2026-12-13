@@ -20,6 +20,8 @@ _start:
     # tp is this hart's per-CPU block, or 0 in probes without the backend.
     la t0, boot_cpu_block
     ld tp, 0(t0)
+    # A kernel fault reports itself instead of spinning at mtvec 0.
+    call ok_rv64_install_fault_vector
     call ok_boot_capture
     call kernel_main
 3:
