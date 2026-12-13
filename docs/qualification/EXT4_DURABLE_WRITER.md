@@ -28,7 +28,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D8 | Power-cut replay matrix: hosted with four survival policies and e2fsck; debug-kernel test point on ten profiles | landed |
 | D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
 | D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age checked at operation boundaries and by `commit_due()`, on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
-| D10b | Clean seal: `retain_root()` for an owned mount and `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes); the OS shutdown preflight and seal use it | landed |
+| D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory | landed |
 | D11 | 64-bit group descriptors, `uninit_bg` crc16 descriptors, `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file` | open (P4/M10 breadth) |
 | D12 | A periodic caller of `commit_due()` (kernel timer or OS service) so an idle batch commits by age | open |
 
@@ -173,5 +173,9 @@ Kept separate; none of them is physical power loss on hardware.
 
 - An idle batch commits by age only when the next operation ends or someone
   calls `commit_due()`; no periodic caller is wired yet (D12).
+- In a guest, `service-ctl halt` passes the storage preflight on the durable
+  root but the native runtime's retirement check fails first (`native
+  shutdown retains page or shared-file ownership`: three native object pages
+  stay, with or without write-back), so the seal is proven hosted only.
 - Allocation is first fit; no reservation or locality goal.
 - 31-byte VFS names and the 128-entry node cache are VFS limits, not ext4's.
