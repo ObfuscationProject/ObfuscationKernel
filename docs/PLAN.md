@@ -334,7 +334,8 @@ mapping and copy-on-write faults, descriptors, the VFS namespace and
 providers, pipes, AF_UNIX, PTYs, the console, UDP and TCP, getrandom, device
 bottom halves and CPU hotplug, which userland drives through
 `/sys/devices/system/cpu`. The kernel-section machinery is deleted and the
-A/B build option is `smp_unlocked=n`.
+A/B build option is `smp_unlocked=n`. Module ABI 84 (`feat/net-config`
+also targets 84; whichever merges second restacks its markers).
 Carried forward: fork, clone, exec, exit, wait, setpgid, setsid, the
 credential setters and the timer family still dispatch under the big lock;
 I/O and memory-map calls of multi-threaded callers and file mappings fall
