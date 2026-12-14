@@ -222,7 +222,8 @@ class Linux:
     def finish(self, timeout):
         self.wait(lambda: self.process.poll() is not None, timeout)
         if b'OK_LINUX_EXIT code=0' not in self.serial:
-            raise RuntimeError(f'Linux guest did not exit cleanly ({self.log.name})')
+            raise RuntimeError(f'Linux guest did not exit cleanly, QEMU exit status {self.process.returncode} '
+                               f'({self.log.name})')
 
     def kill(self):
         if self.process.poll() is None:
