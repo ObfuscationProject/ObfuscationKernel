@@ -244,6 +244,10 @@ Kept separate; none of them is physical power loss on hardware.
   (`scripts/make_ext4_durable_fixture.py --check`). This runs the code on every
   CPU profile, including the big-endian ones; the disk is modelled.
 - The OS lane (Virtio disk, journalled root, QEMU) is recorded in the OS repo.
+  It also runs on 4 vCPUs on x86_64, aarch64 and rv64 (`test_durable_ext4.py
+  --cpus 4`): kill/replay rounds, the age commit and the halt seal, with every
+  kernel report showing 4 CPUs online, file syscalls running free of the BKL
+  and every lock-check counter and lock violation count at 0.
 
 ## Known limits
 
