@@ -5,6 +5,7 @@
 #include "ok/arch/code_publication.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/lock.hpp"
 #include "ok/core/module_loader.hpp"
 
 #include <array>
@@ -139,11 +140,20 @@ inline Status check_native_module_loader(Kernel &kernel)
     auto provider_info = loader.info("ok-fixture-provider");
     auto consumer_info = loader.info("ok-fixture-consumer");
     if (!provider_info || !consumer_info || provider_info.value().users != 1 ||
-        consumer_info.value().dependencies != 1 || provider_info.value().exports != 2 ||
+        consumer_info.value().dependencies != 1 || provider_info.value().exports != 3 ||
         provider_info.value().state != NativeModuleState::live)
         return Status::fault("module dependency reference was not recorded");
     if (!loader.resolve("module_fixture_provider_add"))
         return Status::fault("module export is not resolvable");
+    // The provider's own copy of smp::spin_service (inline, emitted weak or
+    // unique in the module) is bound to the kernel's.
+    auto shared = loader.resolve("module_fixture_provider_shared_state");
+    if (!shared)
+        return shared.status();
+    using SharedState = const void *(*)();
+    const auto preempted = provider_info.value().preempted;
+    if (reinterpret_cast<SharedState>(shared.value())() != &smp::spin_service || preempted == 0)
+        return Status::fault("module vague-linkage copy of kernel state was not bound to the kernel's");
     if (loader.load(provider_image).status().code() != StatusCode::already_exists)
         return Status::fault("duplicate module name was not refused");
 
@@ -243,6 +253,9 @@ inline Status check_native_module_loader(Kernel &kernel)
             emit({&digit, 1});
         }
     }
+    emit(" preempted=");
+    emit_number(preempted);
+    emit(" shared_state=pass");
     emit(" code_sync=");
     emit(code_pending == 0 ? "pass" : "pending");
     emit(" online_cpus=");

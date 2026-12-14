@@ -140,6 +140,27 @@ in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
 
+### Kernel state in header-inline code
+
+Header-inline kernel code keeps state in inline variables (the lock order
+records `smp::lock_debug_cpus`, the check counters `smp::check_cpus`, the lock
+statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler).
+The compiler emits such a variable weak (`V`) or unique (`u`) in every object
+that uses it, so a module that takes a kernel lock carries its own copy, and
+before this binding a driver's serving gate saw a null spin service (no
+interrupt serving while it spun) and kept its lock holds out of the kernel's
+order checks. The loader binds a module's weak or unique object to the
+kernel's definition when the kernel export table names it
+(`module_elf::PreemptingResolver`, `NativeModuleLoader::Resolver::preempt`),
+as a dynamic linker binds every copy of a vague-linkage object to one
+definition. The six objects above are exported for it; only the kernel table
+preempts, so modules never share such state through each other.
+`NativeModuleInfo::preempted` counts the bindings. The guest check's provider
+returns its view of `&smp::spin_service` and the check requires the kernel's
+address (`preempted=N shared_state=pass`). The OS packaging step refuses a
+module that defines an `ok::` vague-linkage object the kernel does not export,
+so new shared state cannot fork silently.
+
 ## Instruction-cache publication
 
 `arch::publish_kernel_code` (`src/arch/code_publication.cpp`) runs after the

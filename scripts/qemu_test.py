@@ -528,7 +528,7 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
 
 # The debug kernel's module-loader test point: fixture module images placed,
 # relocated and executed in this guest, then every refusal and unload checked.
-MODULE_LOADER_PASS_FIELDS = ("code_sync", "execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
+MODULE_LOADER_PASS_FIELDS = ("shared_state", "code_sync", "execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
                              "abi_refusal", "unload", "reload", "file")
 
 

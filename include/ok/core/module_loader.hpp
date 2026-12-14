@@ -67,6 +67,8 @@ struct NativeModuleInfo
     usize stubs{0};
     usize got{0};
     usize imports{0};
+    // Of the imports: the module's vague-linkage objects bound to the kernel's.
+    usize preempted{0};
     usize exports{0};
     usize dependencies{0};
     usize users{0};
