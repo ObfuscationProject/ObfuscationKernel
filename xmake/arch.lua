@@ -22,7 +22,10 @@ OK_PROFILE_CAPABILITIES = {
 -- assembler would otherwise emit linker-relaxation sequences, no relaxation:
 -- the loader applies relocations exactly and never relaxes. MIPS stays
 -- non-PIC (no GOT/abicalls), PowerPC keeps small data off (-msdata=none).
-OK_MODULE_CXXFLAGS = {"-fno-pic", "-fno-pie", "-fno-common", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"}
+-- OK_NATIVE_MODULE_BUILD makes header-inline kernel state extern, imported
+-- from the kernel (ok/core/kernel_state.hpp).
+OK_MODULE_CXXFLAGS = {"-fno-pic", "-fno-pie", "-fno-common", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+                      "-DOK_NATIVE_MODULE_BUILD"}
 
 OK_ARCH_SPECS = {
     i386 = {

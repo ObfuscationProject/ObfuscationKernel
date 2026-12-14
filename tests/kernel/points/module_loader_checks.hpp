@@ -145,15 +145,14 @@ inline Status check_native_module_loader(Kernel &kernel)
         return Status::fault("module dependency reference was not recorded");
     if (!loader.resolve("module_fixture_provider_add"))
         return Status::fault("module export is not resolvable");
-    // The provider's own copy of smp::spin_service (inline, emitted weak or
-    // unique in the module) is bound to the kernel's.
+    // The provider reaches smp::spin_service, which header-inline lock code
+    // shares, as the kernel's object (ok/core/kernel_state.hpp).
     auto shared = loader.resolve("module_fixture_provider_shared_state");
     if (!shared)
         return shared.status();
     using SharedState = const void *(*)();
-    const auto preempted = provider_info.value().preempted;
-    if (reinterpret_cast<SharedState>(shared.value())() != &smp::spin_service || preempted == 0)
-        return Status::fault("module vague-linkage copy of kernel state was not bound to the kernel's");
+    if (reinterpret_cast<SharedState>(shared.value())() != &smp::spin_service)
+        return Status::fault("module reached a private copy of kernel state");
     if (loader.load(provider_image).status().code() != StatusCode::already_exists)
         return Status::fault("duplicate module name was not refused");
 
@@ -253,8 +252,6 @@ inline Status check_native_module_loader(Kernel &kernel)
             emit({&digit, 1});
         }
     }
-    emit(" preempted=");
-    emit_number(preempted);
     emit(" shared_state=pass");
     emit(" code_sync=");
     emit(code_pending == 0 ? "pass" : "pending");

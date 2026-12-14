@@ -56,8 +56,6 @@ inline constexpr u16 shn_common = 0xfff2;
 inline constexpr u8 stb_local = 0;
 inline constexpr u8 stb_global = 1;
 inline constexpr u8 stb_weak = 2;
-inline constexpr u8 stb_gnu_unique = 10;
-inline constexpr u8 stt_object = 1;
 inline constexpr u8 stt_tls = 6;
 
 // Relocation numbers (checked against the host <elf.h> by the host tests).
@@ -661,24 +659,11 @@ struct RelocationStats
     usize stubs{0};
     usize got{0};
     usize imports{0};
-    // Vague-linkage objects bound to the kernel's definition (a subset of imports).
-    usize preempted{0};
 };
 
 template <typename R>
 concept SymbolResolver = requires(R resolver, std::string_view name, bool weak) {
     { resolver.resolve(name, weak) } -> std::same_as<Result<Address>>;
-};
-
-// A resolver that can also preempt a module's vague-linkage object (an inline
-// variable or a template's static data, emitted weak or unique in every
-// object that uses it) with the kernel's own definition of the same name, as
-// a dynamic linker binds every copy to one definition. Without this a module
-// would carry a private copy of kernel state that header-inline code uses
-// (the lock order records, the spin service, the check counters).
-template <typename R>
-concept PreemptingResolver = SymbolResolver<R> && requires(R resolver, std::string_view name) {
-    { resolver.preempt(name) } -> std::same_as<Result<Address>>;
 };
 
 // The rules call back into their relocator for branch stubs, GOT slots and
@@ -1787,7 +1772,6 @@ template <arch::Architecture A> class Relocator final
         stubs_used_ = 0;
         got_used_ = 0;
         imports_used_ = 0;
-        preempted_ = 0;
         pending_count_ = 0;
     }
 
@@ -1838,7 +1822,6 @@ template <arch::Architecture A> class Relocator final
         }
         stats.stubs = stubs_used_;
         stats.got = got_used_;
-        stats.preempted = preempted_;
         return Status::success();
     }
 
@@ -1949,33 +1932,6 @@ template <arch::Architecture A> class Relocator final
         }
         if (symbol.section == shn_abs)
             return symbol.value;
-        if constexpr (PreemptingResolver<R>)
-        {
-            if (symbol.type() == stt_object && (symbol.binding() == stb_weak || symbol.binding() == stb_gnu_unique))
-            {
-                for (usize i = 0; i < imports_used_; ++i)
-                    if (import_symbols_[i] == index)
-                        return import_values_[i];
-                if (auto kernel = resolver.preempt(object_->symbol_name(symbol)); kernel)
-                {
-                    if (imports_used_ >= import_symbols_.size())
-                        return Status::overflow("module imports more symbols than the loader bound");
-                    import_symbols_[imports_used_] = index;
-                    import_values_[imports_used_++] = kernel.value();
-                    ++preempted_;
-                    return kernel.value();
-                }
-            }
-        }
-        else
-        {
-            // The pairing scan's resolver: a preempted object was bound when
-            // its first site was applied.
-            if (symbol.type() == stt_object && (symbol.binding() == stb_weak || symbol.binding() == stb_gnu_unique))
-                for (usize i = 0; i < imports_used_; ++i)
-                    if (import_symbols_[i] == index)
-                        return import_values_[i];
-        }
         if (symbol.section == shn_common)
             return Status::unsupported("module common symbols are not supported; build with -fno-common");
         if (symbol.section >= shn_loreserve)
@@ -2065,7 +2021,6 @@ template <arch::Architecture A> class Relocator final
     std::array<u32, 512> import_symbols_{};
     std::array<Address, 512> import_values_{};
     usize imports_used_{0};
-    usize preempted_{0};
     std::array<Site, max_pending_hi16> pending_{};
     usize pending_count_{0};
 };

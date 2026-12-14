@@ -209,7 +209,7 @@ def tsc_lines(secondaries: int) -> str:
 
 def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
-              "imports": "13", "base": "0x4883000", "preempted": "4", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
+              "imports": "13", "base": "0x4883000", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
               "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
               "reload": "pass", "file": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")

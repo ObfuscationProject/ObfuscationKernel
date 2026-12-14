@@ -2,7 +2,7 @@
 // class the compiler emits for ordinary driver code (absolute data pointers,
 // vtables, jump tables, cross-section calls, calls into the kernel), a global
 // constructor, exports for another module and the kernel check, one published
-// device, and a vague-linkage copy of kernel state the loader binds to the kernel.
+// device, and a reference to kernel state that header-inline code shares.
 
 #include "fixture_interface.hpp"
 
@@ -113,9 +113,9 @@ extern "C" u32 module_fixture_provider_add(u32 a, u32 b)
     return a + b + counter;
 }
 
-// The module's view of kernel state that header-inline code shares (an inline
-// variable the module also defines as a vague-linkage copy): the loader binds
-// it to the kernel's definition, so this is the kernel's address.
+// The module's view of kernel state that header-inline code shares
+// (ok/core/kernel_state.hpp): a module build imports the kernel's definition,
+// so this is the kernel's address, not a private copy.
 extern "C" const void *module_fixture_provider_shared_state()
 {
     return &ok::smp::spin_service;

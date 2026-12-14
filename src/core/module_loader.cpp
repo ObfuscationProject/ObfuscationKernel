@@ -183,16 +183,6 @@ class NativeModuleLoader::Resolver
         missing_ = name;
         return Status::not_found("native module imports a symbol no kernel or module exports");
     }
-    // A module's own copy of a vague-linkage object the kernel defines and
-    // exports binds to the kernel's (module_elf::PreemptingResolver). Only
-    // the kernel table: two modules never share such state through each other.
-    Result<module_elf::Address> preempt(std::string_view name)
-    {
-        for (const auto &record : kernel_module_exports())
-            if (name == record.name)
-                return static_cast<module_elf::Address>(record.address);
-        return Status::not_found("kernel does not export this object");
-    }
     [[nodiscard]] std::span<const u8> dependencies() const
     {
         return {dependencies_.data(), count_};
@@ -413,7 +403,6 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record &entry
     entry.statistics.stubs = stats.stubs;
     entry.statistics.got = stats.got;
     entry.statistics.imports = stats.imports;
-    entry.statistics.preempted = stats.preempted;
     entry.statistics.exports = entry.export_count;
 
     const auto descriptor_offset = layout.offsets[descriptor.value().section];

@@ -140,10 +140,11 @@ moves to 88:
 - SDK manifest. `module_profile` (`okmod-elf-rel-v1`), `module_cxxflags`,
   `module_ldflags` and `module_exports` (`module/exports.txt`, the kernel
   export table's linkage names). Adding an export widens the module ABI. The
-  table includes `interrupt::wait_for_line` and the lock machinery's inline
-  variables (`smp::lock_violation_handler`, `cpu_modes`, `spin_service`,
-  `lock_stat_cpus`, `check_cpus`, `lock_debug_cpus`), to which the loader binds
-  a module's vague-linkage copies.
+  table includes `interrupt::wait_for_line` and the lock machinery's shared
+  state (`smp::lock_violation_handler`, `cpu_modes`, `spin_service`,
+  `lock_stat_cpus`, `check_cpus`, `lock_debug_cpus` in debug builds), which the
+  new `ok/core/kernel_state.hpp` (`OK_KERNEL_STATE`) declares extern in module
+  builds (`-DOK_NATIVE_MODULE_BUILD` in `module_cxxflags`).
 
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 87, refuse 84, 85,
