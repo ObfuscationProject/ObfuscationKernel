@@ -32,6 +32,7 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <time.h>
+#include <termios.h>
 #include <unistd.h>
 
 static char cmdline_text[1024];
@@ -49,6 +50,11 @@ static void halt_now(int code)
 {
     say("OK_LINUX_EXIT code=%d\n", code);
     sync();
+    /* Let the console's UART drain before power-off: a slow host otherwise
+     * loses the last lines when QEMU exits. */
+    tcdrain(STDOUT_FILENO);
+    struct timespec settle = {0, 300 * 1000 * 1000};
+    nanosleep(&settle, NULL);
     reboot(RB_POWER_OFF);
     for (;;)
         pause();
