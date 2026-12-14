@@ -484,7 +484,8 @@ symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
 Module ABI 87 on the branch over main's 85 (smp-scaling). It sits on
 `feat/storage-durable`'s 86, which merges first; `feat/display-input-uapi`
-moves to 88. Design and
+moves to 88. The loader stays under the big kernel lock (see
+`docs/modules/locking.md`, Modules). Design and
 behavior: `docs/modules/native-module-loader.md`.
 
 Slices (status as of the branch head):
@@ -520,8 +521,11 @@ Slices (status as of the branch head):
   shipped kernel ELF; ABI 87 markers, exporter and contract tests.
 - S5 OS consumer (paired OS worktree): drivers built as modules against the
   SDK, loaded through the kernel loader from the boot archive.
-- Pre-PR (landed): rv64 SMP code publication reaches every hart (generation,
-  IPI and fence.i at kernel-lock acquisition, user-mode return and IPIs).
+- Pre-PR (landed): code publication reaches every CPU on the SMP profiles
+  (x86_64, aarch64, rv64): a generation, an IPI, and cpuid, isb or fence.i on
+  each CPU before it can next reach module code (kernel-lock acquisition, the
+  return from user mode, IPIs, interrupt handler calls, device acquisition).
+  The debug SMP boot checks it (`OK_SMP_CODE_SYNC`).
 - Remaining (not on this branch): W^X module mappings (the classes are already
   page-separated, but no profile has a per-page kernel mapping layer yet; see
   the loader document), module signatures, module parameters, an unload

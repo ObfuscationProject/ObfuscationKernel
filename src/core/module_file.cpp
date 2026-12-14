@@ -4,6 +4,7 @@
 #include "ok/core/module_loader.hpp"
 
 #include "ok/fs/vfs.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 namespace ok
 {
@@ -42,6 +43,9 @@ Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
 
 Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
 {
+    // Under the big kernel lock like every loader entry (docs/modules/locking.md);
+    // the VFS gates it takes here (vfs_namespace, fs_provider) rank after it.
+    smp::check_bkl("module.load_file");
     if (vfs_ == nullptr || frames_ == nullptr)
         return Status::not_initialized("native module loader has no filesystem or frame allocator");
     auto &frames = *frames_;

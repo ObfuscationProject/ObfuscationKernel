@@ -209,7 +209,7 @@ def tsc_lines(secondaries: int) -> str:
 
 def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
-              "imports": "13", "base": "0x4883000", "execute": "pass", "dependency_refusal": "pass",
+              "imports": "13", "base": "0x4883000", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
               "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
               "reload": "pass", "file": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
@@ -269,6 +269,19 @@ class QemuRunnerValidationTests(unittest.TestCase):
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
                      module_loader_line("rv64", scope="model"), module_loader_line("aarch64"),
                      module_loader_line("rv64", relocations="0")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_smp_code_sync_line_must_pass_when_printed(self) -> None:
+        good = "OK_SMP_CODE_SYNC scope=hardware cpus=4 pending=0 code_sync=pass"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qemu_test.validate_output(
+                "rv64", make_output("rv64", module_loader=module_loader_line("rv64") + "\n" + good), 0, False), 0)
+        for line in (module_loader_line("rv64", code_sync="pending"),
+                     module_loader_line("rv64") + "\nOK_SMP_CODE_SYNC scope=hardware cpus=4 pending=4 code_sync=fail",
+                     module_loader_line("rv64") + "\nOK_SMP_CODE_SYNC scope=hardware cpus=4 pending=2 code_sync=pass"):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)

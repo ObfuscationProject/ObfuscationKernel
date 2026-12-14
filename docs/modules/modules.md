@@ -128,9 +128,12 @@ moves to 88:
   `kernel_module_exports`, `ModuleDeviceRef`, `NativeModuleInfo`, loading by
   VFS path).
 - Code publication. New `ok/arch/code_publication.hpp`
-  (`arch::publish_kernel_code`, `synchronize_published_code`,
-  `published_code_pending`); `ok/smp/kernel_lock.hpp` (`bkl_lock`,
-  `bkl_try_lock`) calls the synchronization.
+  (`arch::publish_kernel_code`, `published_code_pending` and the inline
+  `synchronize_published_code` with its generation counters).
+  `ok/smp/kernel_lock.hpp` (`bkl_lock`, `bkl_try_lock`), `ok/smp/bringup.hpp`
+  (`receive_ipi`) and `ok/interrupt/irq_chip.hpp` (`IrqRouter::drain`, before
+  handler calls) call it; on x86_64, aarch64 and rv64 it synchronizes
+  instruction fetch with code published since the CPU last did.
 - Interrupts. `ok/interrupt/irq_chip.hpp` gains
   `IrqRouter::handlers_within` (no layout change) and
   `ok/interrupt/platform.hpp` `platform_irq_handlers_within`.

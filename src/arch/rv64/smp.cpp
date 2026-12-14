@@ -139,7 +139,6 @@ void wait_local() noexcept
     {
         Clint::clear_software();
         static_cast<void>(ok::smp::receive_ipi());
-        ok::arch::synchronize_published_code();
     }
     if (devices && (pending & mie_meie))
         if (const u32 source = riscv::Plic::claim(); source != 0)

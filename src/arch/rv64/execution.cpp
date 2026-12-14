@@ -431,7 +431,6 @@ void complete_irq(Trap &trap, const CpuBlock &cpu)
     {
         riscv::Clint::clear_software();
         static_cast<void>(smp::receive_ipi());
-        arch::synchronize_published_code();
         return;
     }
     const u32 source = riscv::Plic::claim();

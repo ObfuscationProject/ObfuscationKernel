@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/code_publication.hpp"
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
 #include "ok/interrupt/interrupt.hpp"
@@ -427,6 +428,9 @@ template <IrqChip Chip> class IrqRouter final : private NonCopyable
                     handlers = entry.handlers;
                     count = entry.count;
                 }
+                // A handler may be module code bound since this CPU last
+                // synchronized (ok/arch/code_publication.hpp).
+                arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                     handlers[i].handler(handlers[i].context, line);
                 Guard guard(lock_);

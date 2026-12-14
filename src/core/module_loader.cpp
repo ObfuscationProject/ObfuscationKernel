@@ -4,6 +4,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 extern "C" void ok_platform_console_write_char(char) __attribute__((weak));
 
@@ -461,6 +462,7 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
 
 Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> image)
 {
+    smp::check_bkl("module.load");
     if (frames_ == nullptr)
         return Status::not_initialized("native module loader has no frame allocator");
     usize slot = modules_.size();
@@ -501,6 +503,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
 
 Status NativeModuleLoader::unload(std::string_view name)
 {
+    smp::check_bkl("module.unload");
     auto *entry = find(name);
     if (entry == nullptr)
         return Status::not_found("native module is not loaded");
@@ -533,6 +536,7 @@ Status NativeModuleLoader::unload(std::string_view name)
 Status NativeModuleLoader::publish_device(const NativeModuleContext &context, ModuleDeviceClass device_class,
                                           std::string_view name, std::string_view interface, void *object)
 {
+    smp::check_bkl("module.publish_device");
     auto *owner = record(context);
     if (owner == nullptr || (owner->state != NativeModuleState::initializing && owner->state != NativeModuleState::live))
         return Status::denied("device publisher is not a loading or live module");
@@ -557,6 +561,7 @@ Status NativeModuleLoader::publish_device(const NativeModuleContext &context, Mo
 
 Status NativeModuleLoader::withdraw_device(const NativeModuleContext &context, std::string_view name)
 {
+    smp::check_bkl("module.withdraw_device");
     auto *owner = record(context);
     if (owner == nullptr)
         return Status::denied("device owner is not a loaded module");
@@ -576,6 +581,7 @@ Status NativeModuleLoader::withdraw_device(const NativeModuleContext &context, s
 Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(ModuleDeviceClass device_class, std::string_view name,
                                                            std::string_view interface)
 {
+    smp::check_bkl("module.acquire_device");
     for (usize i = 0; i < devices_.size(); ++i)
     {
         auto &device = devices_[i];
@@ -588,6 +594,8 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(ModuleDeviceClass dev
             return Status::busy("device owner is not live");
         ++device.references;
         ++owner.references;
+        // The caller may call into the device next.
+        arch::synchronize_published_code();
         return ModuleDeviceRef{static_cast<u32>(i), device.generation, device.object};
     }
     return Status::not_found("no module publishes this device");
@@ -595,6 +603,7 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(ModuleDeviceClass dev
 
 Status NativeModuleLoader::release_device(ModuleDeviceRef &reference)
 {
+    smp::check_bkl("module.release_device");
     if (!reference.valid() || reference.slot >= devices_.size())
         return Status::invalid_argument("device reference is invalid");
     auto &device = devices_[reference.slot];
