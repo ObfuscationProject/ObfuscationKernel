@@ -100,7 +100,7 @@ Group create(Kernel &kernel, bool linux)
     auto *process = kernel.scheduler().find(made.value());
     process->resources().personality = linux ? sched::UserPersonality::linux : sched::UserPersonality::native;
     process->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
-    auto &thread = process->threads()[0]; CHECK(native::prepare_native_thread(thread)); thread.native_active = true;
+    auto &thread = process->leader(); CHECK(native::prepare_native_thread(thread)); thread.native_active = true;
     CHECK(kernel.scheduler().set_runnable(made.value()));
     CHECK(kernel.scheduler().activate_thread(made.value(), made.value())); CHECK(kernel.posix().activate(made.value()));
     native::runtime_kernel = &kernel; native::started = true; return {made.value(), linux};
@@ -120,7 +120,7 @@ i64 invoke(Kernel &kernel, Group group, u32 number, std::array<uptr, 6> argument
     constexpr std::array<usize, 6> slots{9, 10, 11, 5, 7, 6};
     for (usize at = 0; at < slots.size(); ++at) frame.registers[slots[at]] = arguments[at];
     caller->native_frame = frame; caller->syscall_pending = false;
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     const auto entries = mock::entries; expect(native::step(kernel)); expect(mock::entries == entries + 1);
     expect(native::runtime_status().ok() && !caller->syscall_pending);
     expect(!native::TcpImmediateAccess<lu::Profile::x86_64>::acquire(native::syscall_origins, *process, *caller));
@@ -288,6 +288,14 @@ native::PollWait *poll_wait(sched::ProcessId pid)
             if (auto resolved = native::poll_objects.resolve(entry.object)) return resolved.value();
     return nullptr;
 }
+// The poll's entries on the stream's wait channel (spec 4.3).
+usize tcp_poll_links(Kernel &kernel, Group group, i32 fd)
+{
+    const auto *slot = kernel.scheduler().find(group.pid)->fd_table().entry(fd);
+    const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    const auto key = open ? kernel.native_tcp_waits().poll_channel(open->native_tcp_handle) : std::nullopt;
+    return key ? kernel.scheduler().wait_channels().linked(static_cast<u8>(sched::ThreadWaitReason::tcp_stream), *key) : 0;
+}
 void poll_until_data(Kernel &kernel, Group group, i32 fd, Peer &peer, std::span<const std::byte> data)
 {
     auto *caller = kernel.scheduler().find_thread(group.pid, group.pid); CHECK(caller);
@@ -298,14 +306,15 @@ void poll_until_data(Kernel &kernel, Group group, i32 fd, Peer &peer, std::span<
     frame.registers[14] = group.linux ? 7 : OK_SYS_POLL; frame.registers[9] = fds; frame.registers[10] = 1;
     frame.registers[11] = ~uptr{0};
     caller->native_frame = frame; caller->syscall_pending = false;
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel));
     expect(caller->syscall_pending);
     mock::entry_trap = {hw::TrapKind::timer};
-    auto *wait = poll_wait(group.pid); expect(wait && wait->socket_only && !wait->dirty);
+    auto *wait = poll_wait(group.pid); expect(wait && tcp_poll_links(kernel, group, fd) == 1);
     for (usize pass = 0; pass < 3; ++pass)
     {
-        expect(native::step(kernel)); expect(caller->syscall_pending && wait->socket_only && !wait->dirty);
+        // An idle pass: nothing is due, so the step may report idle.
+        static_cast<void>(native::step(kernel)); expect(caller->syscall_pending && tcp_poll_links(kernel, group, fd) == 1);
     }
     CHECK(peer.write(data)); extension.send_peer(peer); CHECK(kernel.poll_network()); extension.receive_peer(peer);
     expect(native::step(kernel));

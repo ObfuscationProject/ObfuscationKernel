@@ -108,6 +108,51 @@ Roadmap tests cover:
 
 ## ABI history
 
+ABI85 (`smp-scaling`, the P2 follow-up to WT2.1) changes exported
+declarations against ABI84 (`git diff 788ada8.. -- include/`); UAPI stays
+0.17.0 and no UAPI header changes. It was planned as 84 alongside
+`feat/net-config`, which merged first and holds 84; this branch restacked
+onto 85.
+
+- Locks. `ok/smp/lock.hpp` renumbers `LockRank` into one global order with
+  class B (serving) ranks below 30 and class A (spin) ranks from 30 up, adds
+  `FineLock`/`UpLock`, `lock_as`, the class checks and the check counters;
+  the new `ok/smp/gate.hpp` exports `ServingGate` and `SharedGate`.
+  `ok/smp/kernel_section.hpp` is replaced by `ok/smp/kernel_work.hpp` (mode
+  bits, free-work and fine-lock evidence, `require_bkl`/`check_bkl`); the
+  section records, drains and admission are gone. `ok/smp/kernel_lock.hpp`
+  gains the frozen-check hook, `ok/smp/bringup.hpp` the user windows,
+  `quiesce_root` and the hotplug turn, and the new `ok/smp/hotplug.hpp` the
+  user hotplug records.
+- Scheduler. `ok/sched/scheduler.hpp` changes its layout throughout: the new
+  `ok/sched/task_table.hpp` (fixed process slots with `task` locks, pins,
+  `ThreadHandle`), `wait_hash.hpp` and `group_quiesce.hpp`, and the indexed
+  deadline heap in `deadline.hpp`;
+  per-CPU `CpuSlot`s, run queues with closed flags and count mirrors,
+  per-thread affinity, the broken-affinity ring and an atomic online mask.
+  `ok/sched/resources.hpp` adds the `files` and `mm` locks and the address
+  space gate.
+- Files and devices. `ok/fs/vfs.hpp` adds `Node::append`, the provider gates
+  and the namespace gate; the new `ok/fs/sysfs.hpp` and
+  `ok/fs/control_node.hpp` export the CPU attribute tree. The ext4, FAT and
+  simplefs headers take their per-filesystem gates; `ok/interrupt/irq_chip.hpp`
+  adds the router's running flag and unbind wait.
+- Memory. `frames.hpp`, `slab.hpp`, `object_pool.hpp`,
+  `kernel_entry_stack_pool.hpp`, `native_page_pool.hpp` and
+  `native_shared_files.hpp` take their allocator locks; the new
+  `ok/user/uaccess.hpp` exports the user-access protocol and
+  `ok/user/cpu_control.hpp` the cpuN/online write.
+- Network. The new `ok/net/service_gate.hpp` and `transmit_backlog.hpp`;
+  `tcp_stream_checked.hpp` and `tcp_stream_wait.hpp` change; `Kernel` gains
+  the `net_stack` lock and the transmit backlog.
+- Native syscalls. `ok/syscall/syscall.hpp` numbers `sched_setaffinity`,
+  `sched_getaffinity` and `getcpu`. `ok/driver/abi.hpp`'s `OkMutex` holds an
+  atomic flag.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 85, refuse 84 and
+86, and keep refusing the older values they listed. The OS requires 85.
+
 ABI84 (`net-config`, a WT2.3 follow-up) changes exported declarations against
 ABI83 (`git diff 770b264.. -- include/`); UAPI stays 0.17.0 (no define,
 record or number changes):
@@ -136,7 +181,7 @@ Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 84, refuse 83 and
 85, and keep refusing the older values they listed. Kernel
 `feat/smp-scaling` (WP6-WP7b, unmerged) also planned ABI 84; whichever of the
-two merges second restacks onto 85.
+two merges second restacks onto 85; smp-scaling did (ABI85 above).
 
 ABI83 (`net-socket-options`, a WT2.3 follow-up) changes exported declarations
 against ABI82 (`git diff fd8abee.. -- include/`); UAPI stays 0.17.0 and only
@@ -295,9 +340,9 @@ ABI79 (`git diff 050aa8e.. -- include/`):
   whether it waited; per-CPU mode words, `SpinningScope`, `spin_service`, the
   gate hold helpers and `lock_debug_depth`), `ok/smp/kernel_lock.hpp`
   (`kernel_lock`, `bkl_lock`, `bkl_try_lock`, `bkl_unlock`, `BklGuard`,
-  `bkl_mark_work`, per-CPU accounting), `ok/smp/kernel_section.hpp` (section
-  records and statistics, drains, `require_exclusive`/`require_drained`,
-  `serve_while_polling`), `ok/smp/bringup.hpp` (`CpuRecord`, the online and
+  `bkl_mark_work`, per-CPU accounting), `ok/smp/kernel_work.hpp` (mode bits,
+  free-work and fine-lock evidence counters, `require_bkl`/`check_bkl`,
+  `check_owner_or_bkl`, `serve_while_polling`, the free-call retry request), `ok/smp/bringup.hpp` (`CpuRecord`, the online and
   started masks, IPI reasons, `start_secondary_cpus`, `stop_secondary_cpu`,
   `restart_secondary_cpu`, `HotplugStatistics`, `ok_smp_secondary_main` and
   the weak `ok_smp_secondary_step`/`ok_smp_cpu_leaving` hooks),
@@ -307,7 +352,7 @@ ABI79 (`git diff 050aa8e.. -- include/`):
   `MadtInterrupts`), `ok/sched/run_queue.hpp` (`ThreadRef`, `CpuRunQueue`;
   `ProcessId`/`ThreadId` move here from `scheduler.hpp`) and
   `ok/user/linux_file_io.hpp` (the Linux regular-file I/O and clock helpers
-  that moved out of `linux_bootstrap.hpp`, shared with kernel sections).
+  that moved out of `linux_bootstrap.hpp`, shared with the free file path).
 - Concepts and arch operations. `ArchitectureInstructions` requires
   `save_and_disable_interrupts`, `restore_interrupts`, `spin_pause` and
   `cpu_index`, so an instruction type that met the ABI79 concept no longer

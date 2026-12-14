@@ -405,3 +405,30 @@ ok_rv64_kernel_fault_text:
     .asciz "RV64_NATIVE_KERNEL_FAULT\n"
 .option pop
 .section .note.GNU-stack,"",@progbits
+
+# Machine-mode fault vector of the kernel (execution.cpp
+# ok_rv64_kernel_fault_report). The kernel never enables M-mode interrupts,
+# so every trap that reaches it is a fault: it takes the trap registers,
+# moves to the hart's report stack and never returns.
+.section .text
+.align 2
+.global ok_rv64_kernel_fault
+.type ok_rv64_kernel_fault,@function
+ok_rv64_kernel_fault:
+    csrr a0, mcause
+    csrr a1, mepc
+    csrr a2, mtval
+    mv a3, ra
+    mv a4, sp
+    csrr a5, mhartid
+    li t0, 16
+    bgeu a5, t0, 1f
+    la t0, ok_rv64_fault_stacks
+    addi t1, a5, 1
+    slli t1, t1, 11
+    add sp, t0, t1
+    call ok_rv64_kernel_fault_report
+1:
+    wfi
+    j 1b
+.size ok_rv64_kernel_fault, . - ok_rv64_kernel_fault

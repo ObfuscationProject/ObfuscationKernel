@@ -138,7 +138,7 @@ void data_and_nonblock_priority(Kernel &kernel, bool nonblock)
     }
     else packet(kernel,g);
     expect(!native::private_linux_udp_signal_ready(kernel,process(kernel,g),thread(kernel,g)));
-    const auto entries=mock::entries; native::last_pid=native::last_tid=0;
+    const auto entries=mock::entries;
     expect(native::step(kernel)); expect(mock::entries==entries);
     expect(!thread(kernel,g).syscall_pending && !native::linux_udp_receive_objects.resolve(object));
     const i64 result=nonblock ? -static_cast<i64>(*C::errno_number(lu::UdpErrno::e_again)) : 3;
@@ -153,7 +153,7 @@ void recipient_step(Kernel &kernel, unsigned mode)
     if(mode==1) { packet(kernel,g); CHECK(native::scan_linux_udp_receives(kernel)); CHECK(kernel.native_udp().consume(g.endpoint)); }
     if(mode==2) native::private_signal_table(kernel,g.pid)->find(10)->handler=0;
     mock::entry_trap={hw::TrapKind::timer}; const auto entries=mock::entries;
-    native::last_pid=native::last_tid=0; expect(native::step(kernel));
+    expect(native::step(kernel));
     expect(!native::linux_udp_receive_objects.resolve(object) && !native::linux_udp_receive_object(g.pid,g.pid).pool);
     if(mode==2)
     {

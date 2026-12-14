@@ -28,7 +28,7 @@ i64 invoke(Kernel &kernel,lu::UdpCall call,std::array<uptr,6> args) {
   constexpr usize slots[]{9,10,11,5,7,6};
   for(usize i=0;i<6;++i) frame.registers[slots[i]]=args[i];
   caller.native_frame=frame; caller.syscall_pending=false; mock::entry_trap={hw::TrapKind::syscall,256};
-  native::last_pid=native::last_tid=0; const auto entries=mock::entries;
+  const auto entries=mock::entries;
   expect(native::step(kernel)); ++invocations;
   expect(mock::entries==entries+1 && !caller.syscall_pending && caller.native_active && native::runtime_status().ok());
   auto retired=native::LinuxUdpImmediateAccess<lu::Profile::x86_64>::acquire(native::syscall_origins,*kernel.scheduler().find(pid),caller);

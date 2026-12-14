@@ -15,7 +15,8 @@ from pathlib import Path
 # WT2.2 moved the session, console-control and group-signal marker checks into
 # the tty unit with the other SDK marker checks (17 lines).
 LIMITS = {"lines": 671, "includes": 1}
-UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry")
+UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry",
+         "smp", "hotplug", "diagnostics")
 ROOT = Path(__file__).resolve().parents[1]
 
 

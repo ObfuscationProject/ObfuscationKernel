@@ -42,11 +42,10 @@ class KernelOperationBackend final
         if (!current(process)) return Status::denied("Linux UDP descriptor owner changed");
         return kernel_.posix().install_native_udp(endpoint, cloexec, nonblock);
     }
+    // Try-transmit, or the kernel's backlog; no_space when that is full.
     Status submit(std::span<const std::byte> frame)
     {
-        auto *extension = kernel_.extension();
-        return extension ? extension->network_try_transmit(kernel_, frame)
-                         : Status::not_initialized("Linux UDP transmitter is unavailable");
+        return kernel_.transmit_datagram(frame);
     }
   private:
     Kernel &kernel_;
@@ -555,9 +554,13 @@ class OperationScratch final
             // Held for neighbour resolution: the interface transmits it later.
             if (!built.value()) return static_cast<i64>(count);
             const auto submitted = backend.submit({frame_.data(), built.value()});
-            // A full device ring: EAGAIN when nonblocking, else ENOBUFS (Linux
-            // UDP does not wait for the device queue).
-            if (!submitted && submitted.code() == StatusCode::would_block && blocking) return error<Target>(Error::e_nobufs);
+            // A full transmit backlog is ENOBUFS (spec 4.13); Linux would count
+            // the drop and report success unless IP_RECVERR is set. A full
+            // device ring is EAGAIN when nonblocking, else ENOBUFS (Linux UDP
+            // does not wait for the device queue).
+            if (!submitted && (submitted.code() == StatusCode::no_space ||
+                               (submitted.code() == StatusCode::would_block && blocking)))
+                return error<Target>(Error::e_nobufs);
             return submitted ? static_cast<i64>(count) : status_error<Target>(submitted);
         }
         if (request.call == lu::UdpCall::recvfrom)

@@ -29,10 +29,10 @@ std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits{};
 }
 bool pipe_ranges(const hw::AddressSpace &space, uptr address, usize count, const PipeVectors &vectors, bool output)
 {
-    if (!vectors.count) return hw::user_range(space, address, count, output);
+    if (!vectors.count) return uaccess::user_range(space, address, count, output);
     if (!vectors.staged_count(sched::pipe_capacity + 1)) return false;
     for (usize i = 0; i < vectors.count; ++i)
-        if (vectors.entries[i].length && !hw::user_range(space, vectors.entries[i].base, vectors.entries[i].length, output))
+        if (vectors.entries[i].length && !uaccess::user_range(space, vectors.entries[i].base, vectors.entries[i].length, output))
             return false;
     return true;
 }
@@ -40,13 +40,13 @@ namespace
 {
 Status pipe_gather(const hw::AddressSpace &space, std::span<std::byte> bytes, uptr address, const PipeVectors &vectors)
 {
-    if (!vectors.count) return hw::copy_from_user(space, bytes.data(), address, bytes.size());
+    if (!vectors.count) return uaccess::copy_from_user(space, bytes.data(), address, bytes.size());
     usize offset = 0;
     for (usize i = 0; i < vectors.count && offset < bytes.size(); ++i)
     {
         const auto length = vectors.entries[i].length < bytes.size() - offset ? vectors.entries[i].length : bytes.size() - offset;
         if (length)
-            if (auto status = hw::copy_from_user(space, bytes.data() + offset, vectors.entries[i].base, length); !status) return status;
+            if (auto status = uaccess::copy_from_user(space, bytes.data() + offset, vectors.entries[i].base, length); !status) return status;
         offset += length;
     }
     return offset == bytes.size() ? Status::success() : Status::fault("short copied pipe vector input");
@@ -54,13 +54,13 @@ Status pipe_gather(const hw::AddressSpace &space, std::span<std::byte> bytes, up
 } // namespace
 Status pipe_scatter(const hw::AddressSpace &space, uptr address, std::span<const std::byte> bytes, const PipeVectors &vectors)
 {
-    if (!vectors.count) return hw::copy_to_user(space, address, bytes.data(), bytes.size());
+    if (!vectors.count) return uaccess::copy_to_user(space, address, bytes.data(), bytes.size());
     usize offset = 0;
     for (usize i = 0; i < vectors.count && offset < bytes.size(); ++i)
     {
         const auto length = vectors.entries[i].length < bytes.size() - offset ? vectors.entries[i].length : bytes.size() - offset;
         if (length)
-            if (auto status = hw::copy_to_user(space, vectors.entries[i].base, bytes.data() + offset, length); !status) return status;
+            if (auto status = uaccess::copy_to_user(space, vectors.entries[i].base, bytes.data() + offset, length); !status) return status;
         offset += length;
     }
     return offset == bytes.size() ? Status::success() : Status::fault("short copied pipe vector output");
@@ -175,7 +175,7 @@ i64 resume_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process,
     auto read = kernel.scheduler().read_pipe(wait.pipe, {buffer.data(), wait.count}, true);
     if (!read && read.status().code() == StatusCode::would_block && !(description->flags & posix::o_NONBLOCK))
     {
-        auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::pipe_read, wait.pipe);
+        auto registration = kernel.scheduler().arm_pipe_wait(sched::ThreadWaitReason::pipe_read, wait.pipe);
         if (!registration)
         {
             const auto result = error(registration.status());
@@ -211,9 +211,9 @@ i64 begin_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::
         return pipe_scatter(space, output, {buffer.data(), read.value()}, vectors) ? static_cast<i64>(read.value()) : -14;
     if (read.status().code() != StatusCode::would_block || (description->flags & posix::o_NONBLOCK))
         return error(read.status());
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pipe_read_waits)
-        if (!entry.pid) { slot = &entry; break; }
+    // The caller's own lease entry (a free call arms without the kernel lock).
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pipe_read_waits, *own) : nullptr;
     if (!slot) return -12;
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return error(status);
@@ -228,7 +228,7 @@ i64 begin_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::
     { cancel_pipe_read(kernel, object); return error(status); }
     wait.pid = process.pid(); wait.tid = tid; wait.output = output; wait.count = count; wait.vectors = vectors;
     wait.fd = fd; wait.description = description_id; wait.pipe = description->pipe;
-    auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::pipe_read, wait.pipe);
+    auto registration = kernel.scheduler().arm_pipe_wait(sched::ThreadWaitReason::pipe_read, wait.pipe);
     if (!registration)
     { cancel_pipe_read(kernel, object); return error(registration.status()); }
     wait.ticket = registration.value();
@@ -359,7 +359,7 @@ Status gather_pipe_write(const hw::AddressSpace &space, std::span<std::byte> byt
     if (!wait.vectors.count)
     {
         if (wait.input > ~uptr{0} - wait.committed) return Status::fault("pipe input overflow");
-        return hw::copy_from_user(space, bytes.data(), wait.input + wait.committed, bytes.size());
+        return uaccess::copy_from_user(space, bytes.data(), wait.input + wait.committed, bytes.size());
     }
     usize skip = wait.committed, copied = 0;
     for (usize i = 0; i < wait.vectors.count && copied < bytes.size(); ++i)
@@ -369,11 +369,20 @@ Status gather_pipe_write(const hw::AddressSpace &space, std::span<std::byte> byt
         const auto available = vector.length - skip;
         const auto length = available < bytes.size() - copied ? available : bytes.size() - copied;
         if (vector.base > ~uptr{0} - skip) return Status::fault("pipe vector input overflow");
-        if (auto status = hw::copy_from_user(space, bytes.data() + copied, vector.base + skip, length); !status)
+        if (auto status = uaccess::copy_from_user(space, bytes.data() + copied, vector.base + skip, length); !status)
             return status;
         copied += length; skip = 0;
     }
     return copied == bytes.size() ? Status::success() : Status::fault("short pipe write suffix");
+}
+// The free bytes a parked write waits for: all of an atomic (small, non-UNIX)
+// write, one byte otherwise (spec 4.3 A1 recheck in arm_pipe_wait).
+usize pipe_write_needed(Kernel &kernel, const PipeWriteWait &wait)
+{
+    const auto *description = kernel.scheduler().open_description(wait.description);
+    const bool atomic = wait.count <= sched::pipe_capacity && description &&
+                        description->unix_write_pipe == sched::invalid_description;
+    return atomic ? wait.count : 1;
 }
 Result<usize> attempt_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process, const PipeWriteWait &wait)
 {
@@ -483,7 +492,7 @@ i64 resume_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process,
         (!write && write.status().code() == StatusCode::would_block && blocking))
     {
         const auto before_rearm = pipe_write_origin_binding(object, wait);
-        auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::pipe_write, wait.pipe);
+        auto registration = kernel.scheduler().arm_pipe_wait(sched::ThreadWaitReason::pipe_write, wait.pipe, pipe_write_needed(kernel, wait));
         if (!registration)
         {
             const auto result = pipe_write_terminal_result(wait, error(registration.status()));
@@ -525,8 +534,8 @@ i64 begin_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     if ((write && (initial.committed == count || !blocking)) ||
         (!write && (write.status().code() != StatusCode::would_block || !blocking)))
         return pipe_write_terminal_result(initial, write ? 0 : error(write.status()));
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pipe_write_waits) if (!entry.pid) { slot = &entry; break; }
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pipe_write_waits, *own) : nullptr;
     if (!slot) return pipe_write_terminal_result(initial, -12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return pipe_write_terminal_result(initial, error(status));
@@ -539,7 +548,7 @@ i64 begin_pipe_write(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     if (auto status = kernel.scheduler().retain_description(description_id); !status)
     { cancel_pipe_write(kernel, object); return pipe_write_terminal_result(initial, error(status)); }
     auto &wait = *resolved.value(); wait = initial;
-    auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::pipe_write, wait.pipe);
+    auto registration = kernel.scheduler().arm_pipe_wait(sched::ThreadWaitReason::pipe_write, wait.pipe, pipe_write_needed(kernel, wait));
     if (!registration)
     { const auto result = pipe_write_terminal_result(wait, error(registration.status())); cancel_pipe_write(kernel, object); return result; }
     wait.ticket = registration.value(); wait.request = wait.ticket.generation;

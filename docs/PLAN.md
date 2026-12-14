@@ -325,12 +325,23 @@ and limits in [SMP_BRINGUP](qualification/SMP_BRINGUP.md)):
   with sections at 1/2/4 vCPUs, hotplug, futex, sections-off and release
   arms); receipts in ObfuscationEvidence
   `receipts/ObfuscationKernel@bf3c63c/feat/smp-bringup/`.
-Carried forward: other kernel work (blocking calls, VFS namespace, pipes and
-sockets, fork/exec/exit, signals, memory mapping, futex queues, networking,
-bottom halves) stays under the big lock; ext4 runs one operation at a time per
-filesystem; a device wait under the big lock holds it; x86 PCIDs and the
-`IA32_TSC_ADJUST` path are unexercised under TCG; hotplug has no user-facing
-interface; QEMU TCG evidence only.
+Follow-up `feat/smp-scaling` (P2, packages WP0a-WP7c; spec and per-package
+notes `docs/qualification/SMP_SCALING_WP*.md`): the native step and most
+syscalls run without the big kernel lock under a ranked lock order
+([locking](modules/locking.md)): selection and entry, blocking calls and
+their wakeups, futex buckets, the signal calls under one signal gate, memory
+mapping and copy-on-write faults, descriptors, the VFS namespace and
+providers, pipes, AF_UNIX, PTYs, the console, UDP and TCP, getrandom, device
+bottom halves and CPU hotplug, which userland drives through
+`/sys/devices/system/cpu`. The kernel-section machinery is deleted and the
+A/B build option is `smp_unlocked=n`. Module ABI 85 (planned as 84;
+`feat/net-config` merged first with 84 and this branch restacked).
+Carried forward: fork, clone, exec, exit, wait, setpgid, setsid, the
+credential setters and the timer family still dispatch under the big lock;
+I/O and memory-map calls of multi-threaded callers and file mappings fall
+back to it; signal state is one global gate rather than per process; each
+filesystem runs one operation at a time; x86 PCIDs and the `IA32_TSC_ADJUST`
+path are unexercised under TCG; QEMU TCG evidence only.
 
 ### WT2.2 `feat/tty-jobctl` (L)
 
@@ -449,8 +460,8 @@ ABI 83) follows Linux `__inet_stream_connect`, so a failed
 connect can be retried, and adds the common `SOL_SOCKET` options,
 `TCP_NODELAY`, setsockopt and ENOPROTOOPT.
 
-Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling` also
-planned 84, so whichever merges second restacks) makes a DHCP-acquired
+Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling`, which
+also planned 84, merged second and restacked onto 85) makes a DHCP-acquired
 address work: run-time IPv4 configuration of the interface with Linux's
 devinet/FIB semantics, the Linux interface and routing ioctls on sockets,
 UDP setsockopt with `SO_BROADCAST` and `SO_BINDTODEVICE`, broadcast egress,

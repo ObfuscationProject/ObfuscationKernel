@@ -1,7 +1,7 @@
 // PTY pair I/O continuations and their owners (raw pairs and ptmx-style pairs),
 // for both personalities. A Linux wait binds its syscall origin when armed; the
 // terminal signal family (jobctl.cpp) interrupts or restarts it. A read that
-// waits below VMIN or with VMIN 0 runs its VTIME timer (expire_tty_timers).
+// waits below VMIN or with VMIN 0 runs its VTIME timer (a deadline-heap key).
 // Slave reads, and slave writes under TOSTOP, pass the job-control gate at
 // entry and again when a continue ended their wait.
 #include "private.hpp"
@@ -123,7 +123,7 @@ Status gather_pty_suffix(const hw::AddressSpace &space, std::span<std::byte> byt
     if (!wait.vectors.count)
     {
         if (wait.address > ~uptr{0} - wait.committed) return Status::fault("PTY input range wraps");
-        return hw::copy_from_user(space, bytes.data(), wait.address + wait.committed, bytes.size());
+        return uaccess::copy_from_user(space, bytes.data(), wait.address + wait.committed, bytes.size());
     }
     usize skip = wait.committed, copied = 0;
     for (usize index = 0; index < wait.vectors.count && copied < bytes.size(); ++index)
@@ -132,7 +132,7 @@ Status gather_pty_suffix(const hw::AddressSpace &space, std::span<std::byte> byt
         if (skip >= vector.length) { skip -= vector.length; continue; }
         const auto length = vector.length - skip < bytes.size() - copied ? vector.length - skip : bytes.size() - copied;
         if (vector.base > ~uptr{0} - skip) return Status::fault("PTY vector range wraps");
-        if (auto status = hw::copy_from_user(space, bytes.data() + copied, vector.base + skip, length); !status) return status;
+        if (auto status = uaccess::copy_from_user(space, bytes.data() + copied, vector.base + skip, length); !status) return status;
         copied += length; skip = 0;
     }
     return copied == bytes.size() ? Status{} : Status::fault("PTY input vector is short");
@@ -153,26 +153,13 @@ Result<usize> attempt_pty_io(Kernel &kernel, sched::ProcessControlBlock &process
         {
             if (!pipe_ranges(space, wait.address, wait.count, wait.vectors, true))
                 return Status::fault("PTY output mapping changed");
-            auto prepared = kernel.scheduler().prepare_pty_read(wait.description, wait.count, timer_expired, wait.vtime);
-            if (!prepared) return prepared.status();
-            auto &preview = prepared.value();
-            if (preview.endpoint() != wait.endpoint)
-            { preview.cancel(); return Status::bad_descriptor("PTY preview endpoint changed"); }
-            // The plan is copied out first and consumed only after the copy worked.
-            std::array<std::byte, sched::private_pty::RawPtyTable<>::queue_capacity> staged{};
-            const auto count = preview.size();
-            if (preview.copy({staged.data(), count}) != count)
-            { preview.cancel(); return Status::busy("PTY preview changed before copy-out"); }
-            if (!pipe_scatter(space, wait.address, {staged.data(), count}, wait.vectors))
-            { preview.cancel(); return Status::fault("PTY output copy failed before dequeue"); }
-            auto consumed = kernel.scheduler().commit_pty_read(preview);
-            if (!consumed || consumed.value() != count)
-            {
-                preview.cancel();
-                runtime_failure = Status::fault("PTY serialized read commit changed");
-                return runtime_failure;
-            }
-            return count;
+            // The plan is copied out first and consumed only after the copy
+            // worked; a commit another reader overtook is prepared again.
+            return kernel.scheduler().read_pty_prepared(wait.description, wait.endpoint, wait.count, timer_expired,
+                wait.vtime, [&](std::span<const std::byte> staged) -> Status {
+                    return pipe_scatter(space, wait.address, staged, wait.vectors)
+                        ? Status{} : Status::fault("PTY output copy failed before dequeue");
+                }, [&](usize) { return pipe_ranges(space, wait.address, wait.count, wait.vectors, true); });
         }();
         if (auto status = kernel.scheduler().release_description(wait.description); !status)
         { runtime_failure = status; return status; }
@@ -238,6 +225,12 @@ Status pty_arm_timer(Kernel &kernel, PtyWait &wait)
     if (!wait.deadline) wait.deadline = 1;
     wait.timer = value.timer_deciseconds; wait.interbyte = interbyte; wait.received_mark = value.received;
     return {};
+}
+// A running VTIME timer is the wait's deadline (spec 4.6): its expiry
+// completes the wait as timed out and the read retries with the timer expired.
+void pty_arm_deadline(Kernel &kernel, const PtyWait &wait)
+{
+    if (wait.deadline) static_cast<void>(kernel.scheduler().arm_wait_deadline(wait.ticket, wait.deadline));
 }
 // A Linux wait carries its bound origin to the new ticket (and write progress).
 void pty_rebind(sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread,
@@ -326,6 +319,7 @@ i64 resume_pty_io(Kernel &kernel, sched::ProcessControlBlock &process,
         if (!registration)
         { const auto result = pty_terminal_result(wait, error(registration.status())); cancel_pty_wait(kernel, object, "error", result); return result; }
         wait.ticket = registration.value();
+        pty_arm_deadline(kernel, wait);
         thread->terminal_gate_mark = process.job_control().continue_generation;
         pty_rebind(process, *thread, object, before, wait);
         emit_pty_wait(wait, false, "rearm"); complete = false; return -11;
@@ -373,8 +367,8 @@ i64 begin_pty_io(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thr
         (!transferred && (transferred.status().code() != StatusCode::would_block || !blocking)))
         return pty_terminal_result(initial, transferred ? static_cast<i64>(transferred.value()) : error(transferred.status()));
     if (pty_wait_object(process.pid(), tid).pool) return pty_terminal_result(initial, -22);
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : pty_waits) if (!entry.pid) { slot = &entry; break; }
+    const auto *own = kernel.scheduler().find_thread(process.pid(), tid);
+    PollWaitIndex *slot = own ? lease_wait_slot(pty_waits, *own) : nullptr;
     if (!slot) return pty_terminal_result(initial, -12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return pty_terminal_result(initial, error(status));
@@ -399,6 +393,7 @@ i64 begin_pty_io(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thr
     if (!registration)
     { const auto result = pty_terminal_result(wait, error(registration.status())); cancel_pty_wait(kernel, object); return result; }
     wait.ticket = registration.value(); wait.request = wait.ticket.generation;
+    pty_arm_deadline(kernel, wait);
     thread->terminal_gate_mark = process.job_control().continue_generation;
     *slot = {wait.pid, wait.tid, object};
     if (wait.personality == Personality::linux)
