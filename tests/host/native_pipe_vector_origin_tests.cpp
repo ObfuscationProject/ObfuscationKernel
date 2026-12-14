@@ -7,10 +7,11 @@ namespace ok::user::native
 {
 struct SyscallOriginTestAccess
 {
+    // The calling CPU's count of the per-CPU sequences; ~0 exhausts it.
     static u64 capture(SyscallOrigins &table, u64 next)
-    { const auto previous = table.capture_sequence_; table.capture_sequence_ = next; return previous; }
+    { return table.capture_sequence_.exchange_count(next == ~u64{0} ? smp::PerCpuSequence::limit : next); }
     static u64 image(SyscallOrigins &table, u64 next)
-    { const auto previous = table.image_sequence_; table.image_sequence_ = next; return previous; }
+    { return table.image_sequence_.exchange_count(next == ~u64{0} ? smp::PerCpuSequence::limit : next); }
 };
 }
 namespace
@@ -34,9 +35,9 @@ Group create(Kernel &kernel)
     p->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin + 4096, hw::page_read | hw::page_execute));
-    auto peer = kernel.scheduler().create_thread(p->pid(), p->threads()[0].context); CHECK(peer);
-    for (auto &thread : p->threads()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
-    p->threads()[0].native_active = false;
+    auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context); CHECK(peer);
+    for (auto &thread : p->thread_records()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
+    p->leader().native_active = false;
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     CHECK(kernel.scheduler().activate_thread(p->pid(), p->pid())); CHECK(kernel.posix().activate(p->pid()));
     native::runtime_kernel = &kernel; native::started = true;

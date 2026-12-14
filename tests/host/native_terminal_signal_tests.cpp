@@ -82,6 +82,29 @@ usize take(Kernel &kernel, u64 pid, i32 fd, usize count)
     return read ? read.value() : 0;
 }
 
+// One step() that enters (pid, tid) if anything does. The queue path has
+// no cursor: the CPU is vacated and the other queued threads are set aside
+// for this one step, so its pick finds only the thread, queued already or by
+// the step's own probe of an interrupted wait; they are queued again after.
+bool step_into(Kernel &kernel, u64 pid, u64 tid)
+{
+    CHECK(kernel.posix().activate(0));
+    std::array<sched::ThreadRef, sched::max_processes * sched::max_threads_per_process> aside{};
+    usize count{};
+    bool chosen{};
+    // A probed thread (blocked) is dropped by dequeue_thread; it is chosen too.
+    const auto &target = thread_of(kernel, pid, tid);
+    chosen = target.state == sched::ProcessState::blocked && target.probe && target.queued_cpu != sched::no_cpu;
+    while (const auto next = kernel.scheduler().dequeue_thread(0))
+        if (next->pid == pid && next->tid == tid) chosen = true;
+        else aside[count++] = *next;
+    if (chosen) CHECK(kernel.scheduler().enqueue_thread(pid, tid));
+    const auto stepped = native::step(kernel);
+    for (usize index = 0; index < count; ++index)
+        static_cast<void>(kernel.scheduler().enqueue_thread(aside[index].pid, aside[index].tid));
+    return stepped;
+}
+
 // The Linux x86_64 syscall instruction at `site`, entered through step().
 void enter(Kernel &kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
 {
@@ -92,8 +115,7 @@ void enter(Kernel &kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
     thread.native_frame.registers[9] = a0; thread.native_frame.registers[10] = a1; thread.native_frame.registers[11] = a2;
     *user(site) = std::byte{0x0f}; *user(site + 1) = std::byte{0x05};
     mock::entry_trap = {hw::TrapKind::syscall, 256};
-    native::last_pid = pid; native::last_tid = tid - 1;
-    expect(native::step(kernel));
+    expect(step_into(kernel, pid, tid));
     ++linux_calls;
 }
 bool pending(Kernel &kernel, u64 pid, u64 tid) { return thread_of(kernel, pid, tid).syscall_pending; }
@@ -102,8 +124,7 @@ i64 result_of(Kernel &kernel, u64 pid, u64 tid) { return static_cast<i64>(thread
 void resume(Kernel &kernel, u64 pid, u64 tid)
 {
     mock::entry_trap = {hw::TrapKind::timer};
-    native::last_pid = pid; native::last_tid = tid - 1;
-    static_cast<void>(native::step(kernel));
+    static_cast<void>(step_into(kernel, pid, tid));
 }
 void caught(Kernel &kernel, u64 pid, u32 signal, bool restart)
 {
@@ -115,6 +136,8 @@ void enqueue(Kernel &kernel, u64 pid, u64 tid, u32 signal)
 {
     auto *queue = native::private_signal_queue(thread_of(kernel, pid, tid)); CHECK(queue);
     expect(queue->enqueue({signal, -6, static_cast<u32>(pid), 0}) == native::PrivateSignalQueue::Enqueue::queued);
+    // Generation probes the waits a queued signal may interrupt (spec 4.7).
+    native::private_signal_probe(kernel, *kernel.scheduler().find(pid));
 }
 i64 linux_kill(Kernel &kernel, u64 sender, u64 target, u64 signal)
 {
@@ -191,9 +214,13 @@ void pty_read_step(Kernel &kernel)
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
     expect(pending(kernel, pid, reader));
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGINT) == native::KernelSignalSend::sent);
+    const auto probes = smp::evidence_cpus[0].probes.load();
     resume(kernel, pid, reader);
     const auto &thread = thread_of(kernel, pid, reader);
     expect(!thread.syscall_pending && !native::pty_wait_object(pid, reader).pool && thread.native_frame.pc == handler);
+    // The queue path probed the parked reader, picked it blocked and settled
+    // the wait on its CPU before entering the handler.
+    expect(smp::evidence_cpus[0].probes.load() == probes + 1 && !thread.probe);
     release(kernel, pid);
 }
 
@@ -414,7 +441,7 @@ ConsoleJob console_job(Kernel &kernel, u64 init)
     std::memcpy(user(argument_at), &c.job, 4);
     expect(console_call(kernel, c.login, N::ioctl, {0, OK_TIOCSPGRP, argument_at}) == 0);
     scheduler.find(c.job)->resources().personality = sched::UserPersonality::linux;
-    for (const auto pid : {init, c.login}) for (auto &thread : scheduler.find(pid)->threads()) thread.native_active = false;
+    for (const auto pid : {init, c.login}) for (auto &thread : scheduler.find(pid)->thread_records()) thread.native_active = false;
     c.saved = scheduler.console_terminal().termios;
     return c;
 }
@@ -423,7 +450,7 @@ void console_done(Kernel &kernel, u64 init, const ConsoleJob &c)
     auto &scheduler = kernel.scheduler();
     scheduler.console_terminal().ldisc.flush_input();
     scheduler.console_terminal().termios = c.saved;
-    for (const auto pid : {init, c.login}) for (auto &each : scheduler.find(pid)->threads()) each.native_active = true;
+    for (const auto pid : {init, c.login}) for (auto &each : scheduler.find(pid)->thread_records()) each.native_active = true;
     release(kernel, c.job);
     expect(console_call(kernel, init, N::console_revoke, {static_cast<uptr>(c.epoch)}) == 0);
     release(kernel, c.login);
@@ -521,6 +548,19 @@ void console_read_ready(Kernel &kernel, u64 init)
     console_done(kernel, init, c);
 }
 
+// The reader's VTIME timer as its deadline-heap key (spec 4.6); never when
+// it has none.
+u64 heap_deadline(Kernel &kernel, u64 pid, u64 tid)
+{
+    const auto *process = kernel.scheduler().find(pid);
+    return kernel.scheduler().deadline_of(process->thread_index(thread_of(kernel, pid, tid)));
+}
+// An expiry pass at `now` with nothing else of the step.
+void expire(Kernel &kernel, u64 now)
+{
+    std::array<u16, sched::max_processes> due{};
+    static_cast<void>(kernel.scheduler().expire_deadlines(now, due));
+}
 // VTIME: a VMIN 0 read returns 0 when its timer runs out; below VMIN the
 // timer restarts on new input; a signal interrupts a timed wait.
 void vtime(Kernel &kernel)
@@ -534,7 +574,9 @@ void vtime(Kernel &kernel)
     auto object = native::pty_wait_object(pid, reader);
     expect(pending(kernel, pid, reader) && native::pty_wait_objects.resolve(object).value()->deadline == mock::now + 200000000ULL);
     mock::now += 199999999ULL;
-    expect(native::expire_tty_timers(kernel, mock::now) && pending(kernel, pid, reader));
+    expect(heap_deadline(kernel, pid, reader) == mock::now + 1);
+    expire(kernel, mock::now);
+    expect(pending(kernel, pid, reader) && heap_deadline(kernel, pid, reader) == mock::now + 1);
     mock::now += 1;
     resume(kernel, pid, reader);
     expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 0 && !native::pty_wait_object(pid, reader).pool);
@@ -608,7 +650,7 @@ void vtime(Kernel &kernel)
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
     enqueue(kernel, pid, reader, 10);
     expect(native::private_terminal_signal_complete(kernel, *kernel.scheduler().find(pid), thread_of(kernel, pid, reader)));
-    expect(result_of(kernel, pid, reader) == -4 && !native::expire_tty_timers(kernel, mock::now));
+    expect(result_of(kernel, pid, reader) == -4 && heap_deadline(kernel, pid, reader) == sched::DeadlineHeap<sched::deadline_keys>::never);
     release(kernel, pid);
 }
 

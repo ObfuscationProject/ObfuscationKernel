@@ -8,7 +8,7 @@ built-in `ModuleManager` graph (`modules.md`) and from the text `OKMOD`
 package metadata that `ModuleImageLoader` parses; metadata parsing is not code
 loading, and this loader is the only path that executes module code.
 
-Module ABI 86 introduced it (WT2.5, `feat/module-loader`); see the ABI
+Module ABI 87 introduced it (WT2.5, `feat/module-loader`); see the ABI
 history in `modules.md`.
 
 ## What a module is

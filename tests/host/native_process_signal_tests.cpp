@@ -4,6 +4,7 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "native_clock_model.hpp"
+#include "native_pending_exit.hpp"
 #include <source_location>
 
 namespace
@@ -32,8 +33,8 @@ Group create(Kernel &kernel)
     p->resources().personality = sched::UserPersonality::linux;
     p->resources().native_space = {0x100000 + p->pid() * 4096, static_cast<u32>(p->pid() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    const auto peer = kernel.scheduler().create_thread(p->pid(), p->threads()[0].context); CHECK(peer);
-    for (auto &t : p->threads()) { CHECK(native::prepare_native_thread(t)); t.native_active = true; reset_frame(t); }
+    const auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context); CHECK(peer);
+    for (auto &t : p->thread_records()) { CHECK(native::prepare_native_thread(t)); t.native_active = true; reset_frame(t); }
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     native::runtime_kernel = &kernel; native::started = true;
     return {p->pid(), peer.value()};
@@ -140,7 +141,7 @@ void routing(Kernel &kernel)
     const auto g = create(kernel), sender = create(kernel);
     kernel.scheduler().find(sender.pid)->set_credentials({.uid = 71, .euid = 0});
     action(kernel, g, 10); action(kernel, g, 12);
-    for (auto &t : kernel.scheduler().find(g.pid)->threads()) { t.native_signal_mask.set(10); t.native_signal_mask.set(12); }
+    for (auto &t : kernel.scheduler().find(g.pid)->thread_records()) { t.native_signal_mask.set(10); t.native_signal_mask.set(12); }
     expect(call(kernel, sender, sender.pid, lu::Operation::kill, {g.peer, 10}) == 0);
     expect(kill(kernel, sender, g.pid, 10) == 0);
     expect(shared(kernel, g).pending_mask().contains(10));
@@ -238,7 +239,7 @@ void permissions_and_lifecycle(Kernel &kernel)
     p->resources().personality=sched::UserPersonality::native;
     expect(kill(kernel,sender,g.peer,0)==0 && owners()==before);
     expect(kill(kernel,sender,g.peer,10)==0 && owners()==before+1 && native::private_signal_find(g.pid)->deferred_fatal==10);
-    native::private_signal_find(g.pid)->deferred_fatal=0;
+    native::forget_pending_exit(kernel, g.pid);
     p->resources().personality=sched::UserPersonality::linux;
     // SIGSTOP stops at generation (nothing is pending ahead of it); SIGCONT
     // continues and leaves a WCONTINUED report.
@@ -269,7 +270,7 @@ void permissions_and_lifecycle(Kernel &kernel)
     expect(shared(kernel, g).pending_mask().contains(10));
     retire(kernel, child);
     p = kernel.scheduler().find(g.pid);
-    auto newpeer = kernel.scheduler().create_thread_prepared(g.pid, p->threads()[0].context, [](auto &t) {
+    auto newpeer = kernel.scheduler().create_thread_prepared(g.pid, p->leader().context, [](auto &t) {
         t.native_active = true; reset_frame(t); return native::prepare_native_thread(t);
     }); CHECK(newpeer);
     expect(&shared(kernel, g) == q && view(kernel, g, newpeer.value()).peek({}, selected));
@@ -283,12 +284,22 @@ void permissions_and_lifecycle(Kernel &kernel)
     expect(kill(kernel, g, newpeer.value(), 0) == -3);
     expect(q->peek({}, ticket));
     // Group retirement invalidates both allocated and fallback shared tickets.
+    const auto retired_slot = kernel.scheduler().find(g.pid)->process_slot();
     native::finish(kernel, g.pid, 17);
     expect(!q->consume(ticket) && !v.consume(selected));
     expect(kill(kernel, g, g.pid, 0) == 0 && kill(kernel, g, g.pid, 10) == 0);
     expect(kill(kernel, g, g.pid, 65) == -22);
     CHECK(kernel.scheduler().reap_orphans());
-    const auto replacement = create(kernel);
+    // The shared table is indexed by process slot: the replacement must take
+    // the retired group's slot to reuse its entry (slots are handed out
+    // walking forward, so cycle until it wraps there).
+    auto replacement = create(kernel);
+    for (usize tries = 0; kernel.scheduler().find(replacement.pid)->process_slot() != retired_slot; ++tries)
+    {
+        CHECK(tries < sched::max_processes);
+        retire(kernel, replacement);
+        replacement = create(kernel);
+    }
     auto &rebound = shared(kernel, replacement);
     expect(&rebound == q && rebound.identity() != ticket.owner && rebound.identity().generation > ticket.owner.generation &&
            !q->consume(ticket));
@@ -366,11 +377,11 @@ void nonleader_exec(Kernel &kernel)
         std::fprintf(stderr, "PROCESS_SIGNAL_EXEC result=%lld complete=%u\n",
                      static_cast<long long>(exec_result), static_cast<unsigned>(complete));
     expect(exec_result == 0 && !complete);
-    auto *p=kernel.scheduler().find(g.pid); expect(p&&p->threads().size()==1&&p->threads()[0].tid==g.pid);
+    auto *p=kernel.scheduler().find(g.pid); expect(p&&p->record_count()==1&&p->leader().tid==g.pid);
     expect(&shared(kernel,g)==q&&q->identity()==identity&&q->pending_mask().contains(10));
-    expect(native::private_signal_queue(p->threads()[0])->pending_mask().contains(12));
-    expect(!native::private_signal_queue(p->threads()[0])->pending_mask().contains(4));
-    expect(p->threads()[0].native_signal_mask.contains(10)&&p->threads()[0].native_signal_mask.contains(12));
+    expect(native::private_signal_queue(p->leader())->pending_mask().contains(12));
+    expect(!native::private_signal_queue(p->leader())->pending_mask().contains(4));
+    expect(p->leader().native_signal_mask.contains(10)&&p->leader().native_signal_mask.contains(12));
     expect(native::private_signal_table(kernel,g.pid)->find(10)->handler==0);
     expect(native::private_signal_table(kernel,g.pid)->find(14)->handler==1);
     expect(q->consume(ticket)); retire(kernel,g);
@@ -391,25 +402,27 @@ void blocked_fatal(Kernel &kernel)
     // A terminating default no thread can take now is the Linux fatal shortcut.
     expect(kill(kernel, sender, g.pid, 15) == 0 && native::private_signal_find(g.pid)->deferred_fatal == 15);
     expect(!shared(kernel, g).pending_mask().contains(15));
-    native::private_signal_find(g.pid)->deferred_fatal = 0;
-    for (auto &t : kernel.scheduler().find(g.pid)->threads()) t.native_signal_mask.set(10);
+    native::forget_pending_exit(kernel, g.pid);
+    for (auto &t : kernel.scheduler().find(g.pid)->thread_records()) t.native_signal_mask.set(10);
     expect(kill(kernel, sender, g.pid, 10) == 0 && shared(kernel, g).pending_mask().contains(10));
     const auto entries = mock::entries;
     expect(kill(kernel, sender, g.peer, 9) == 0);
     expect(kernel.scheduler().find(g.pid)->state() == sched::ProcessState::blocked);
     // Fatal service is independent of both frame readiness and wait admission.
-    native::private_process_signal_fatal(kernel);
+    native::deliver_pending_exits(kernel);
     expect(mock::entries == entries && kernel.scheduler().find(g.pid)->state() == sched::ProcessState::zombie);
-    for (const auto &t : kernel.scheduler().find(g.pid)->threads()) expect(!t.native_active && !t.entry_stack.pool);
+    for (const auto &t : kernel.scheduler().find(g.pid)->thread_records()) expect(!t.native_active && !t.entry_stack.pool);
     retire(kernel, g); retire(kernel, sender);
-    // Self-kill publishes before the next step retires the current native image.
+    // Self-kill publishes a pending exit (spec 4.8): the caller's group exits
+    // at its next pick, before any of its threads is entered again.
     const auto self = create(kernel);
     expect(call(kernel, self, self.peer, lu::Operation::kill, {self.pid, 9}) == 0);
-    expect(thread(kernel, self.pid, self.peer).native_active);
-    native::started = true; mock::clock_fail = true;
-    expect(!native::step(kernel)); mock::clock_fail = false;
+    expect(thread(kernel, self.pid, self.peer).native_active && kernel.scheduler().exit_pending(self.pid));
+    native::started = true;
+    for (usize step = 0; step < 4 && kernel.scheduler().find(self.pid)->state() != sched::ProcessState::zombie; ++step)
+        static_cast<void>(native::step(kernel));
     expect(kernel.scheduler().find(self.pid)->state() == sched::ProcessState::zombie && mock::entries == entries);
-    // Clock failure after teardown is unrelated to signal lifetime.
+    expect(kernel.scheduler().find(self.pid)->wait_status() == 9);
     native::runtime_failure = Status::success(); retire(kernel, self);
 }
 } // namespace

@@ -272,6 +272,14 @@ class EndpointTable final
             if (listeners_[i].changed) { listeners_[i].changed = false; visit(listener_handle(i)); ++count; }
         return count;
     }
+    // Whether the slot at poll index `index` (connections first, then
+    // listeners) has a readiness move take_changed has not visited yet: a wake
+    // its channel is still owed (spec 4.10).
+    [[nodiscard]] bool changed_index(usize index) const
+    {
+        if (index < Connections) return connections_[index].changed;
+        return index - Connections < Listeners && listeners_[index - Connections].changed;
+    }
     [[nodiscard]] Result<Readiness> readiness(Handle handle) const
     {
         Readiness out{}; out.handle = handle;

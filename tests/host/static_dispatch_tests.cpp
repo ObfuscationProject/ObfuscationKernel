@@ -1,9 +1,12 @@
 #include "ok/arch/arch.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/lock.hpp"
+#include "../../src/user/runtime/dispatch_policy.hpp"
 
 #include <type_traits>
 #include <memory>
+#include <utility>
 
 namespace
 {
@@ -24,13 +27,16 @@ struct NewestRunnablePolicy
 {
     usize selections{0};
 
-    Result<sched::ProcessId> pick_next(std::span<const sched::ProcessControlBlock> processes, sched::ProcessId current,
-                                       smp::CpuId cpu)
+    Result<sched::ProcessId> pick_next(sched::ConstProcessRange processes, sched::ProcessId current, smp::CpuId cpu)
     {
         ++selections;
-        for (usize i = processes.size(); i != 0; --i)
+        // Slots hand out forward, so the last visible slot is the newest
+        // until the table wraps.
+        for (usize i = processes.capacity(); i != 0; --i)
         {
-            const auto &process = processes[i - 1];
+            const auto *found = processes.at(i - 1);
+            if (!found) continue;
+            const auto &process = *found;
             if (process.can_run_on(cpu) &&
                 (process.state() == sched::ProcessState::runnable || process.pid() == current))
             {
@@ -163,7 +169,7 @@ void test_reject_foreign_process_target()
     auto kernel_thread = processes.create_kernel_thread("kernel", arch::ArchOperations{}.make_kernel_context(1, 2));
     check(kernel_thread);
     check(processes.execve(kernel_thread.value(), {}, other).code() == StatusCode::unsupported);
-    check(processes.find(kernel_thread.value())->threads()[0].context.mode == arch::PrivilegeMode::kernel);
+    check(processes.find(kernel_thread.value())->leader().context.mode == arch::PrivilegeMode::kernel);
 }
 
 template <sched::SchedulerPolicy Policy>
@@ -228,8 +234,140 @@ void test_alternate_policy_and_ownership()
 
 } // namespace
 
+// Every syscall of every profile still dispatches under the big kernel lock,
+// and fine locks are selected at build time: the spin lock on the profiles
+// that start secondaries (scripts/test_static_dispatch.py passes
+// OK_ARCH_SMP_START as xmake/arch.lua does, and OK_EXPECT_CONCURRENT_LOCKS
+// from its own fixed list), an UpLock elsewhere.
+#if !defined(OK_EXPECT_CONCURRENT_LOCKS)
+#error "scripts/test_static_dispatch.py defines OK_EXPECT_CONCURRENT_LOCKS"
+#endif
+static_assert(smp::concurrent_locks == (OK_EXPECT_CONCURRENT_LOCKS != 0),
+              "OK_ARCH_SMP_START does not match the profile's SMP start");
+static_assert(std::is_same_v<smp::FineLock<smp::LockRank::task>, smp::RankedSpinLock<smp::LockRank::task>> ==
+              (OK_EXPECT_CONCURRENT_LOCKS != 0));
+
+// A flipped row dispatches unlocked unless the build forces the lock, on
+// every profile; indices past a table stay under the lock.
+void test_dispatch_policy_rows()
+{
+    namespace policy = user::native::dispatch_policy;
+    constexpr auto flipped = [] {
+        auto table = policy::all_bkl<policy::LinuxLockTable>();
+        table[3] = policy::LockMode::unlocked;
+        return table;
+    }();
+    static_assert(!policy::row_requires_bkl(flipped, 3, false));
+    static_assert(policy::row_requires_bkl(flipped, 3, true));
+    static_assert(policy::row_requires_bkl(flipped, 2, false));
+    static_assert(policy::row_requires_bkl(flipped, flipped.size(), false));
+    constexpr auto native = [] {
+        auto table = policy::all_bkl<policy::NativeLockTable>();
+        table[0] = policy::LockMode::unlocked;
+        return table;
+    }();
+    static_assert(!policy::row_requires_bkl(native, 0, false) && policy::row_requires_bkl(native, 0, true));
+    // This runner builds without OK_BKL_DISPATCH_FORCED: the tables decide.
+    static_assert(!policy::bkl_dispatch_forced);
+    check(!policy::row_requires_bkl(flipped, 3, policy::bkl_dispatch_forced));
+}
+
+// The WP6 and WP7a rows (spec 7): exactly the converted families' rows are
+// unlocked (WP7a adds the I/O families and getrandom), the same on every
+// profile; every other row, and every unknown number, stays under the lock.
+template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
+{
+    namespace policy = user::native::dispatch_policy;
+    using O = abi::linux_user::Operation;
+    using N = syscall::Number;
+    static_assert(sizeof...(Profiles) == policy::profile_count);
+    for (usize operation = 0; operation < policy::linux_operation_count; ++operation)
+    {
+        const auto op = static_cast<O>(operation);
+        check(((policy::bkl_required<static_cast<abi::linux_user::Profile>(Profiles)>(op) ==
+                !policy::linux_unlocked(op)) && ...));
+    }
+    // The converted families and a sample of the ones that stay locked.
+    for (const auto op : {O::getpid, O::gettid, O::clock_gettime, O::clock_getres_time64, O::read, O::write,
+                          O::pread64, O::pwrite64, O::lseek, O::_llseek, O::fsync, O::fdatasync, O::futex,
+                          O::futex_time64, O::set_tid_address, O::set_robust_list, O::get_robust_list, O::nanosleep,
+                          O::clock_nanosleep_time64, O::mmap, O::mmap2, O::munmap, O::mprotect, O::brk,
+                          O::sched_getaffinity, O::sched_setaffinity, O::getcpu,
+                          // WP7a: the I/O families and getrandom.
+                          O::openat, O::close, O::readv, O::writev, O::pipe2, O::poll, O::ppoll_time64,
+                          O::pselect6, O::ioctl, O::dup3, O::fcntl, O::fstat, O::getdents64, O::newfstatat,
+                          O::statx, O::renameat2, O::unlinkat, O::mkdirat, O::getrandom,
+                          // WP7b: lineage reads, the caller's own ids and thread pointer.
+                          O::getppid, O::getpgid, O::getpgrp, O::getsid, O::getuid, O::geteuid, O::getgid,
+                          O::getegid, O::getuid32, O::geteuid32, O::getgid32, O::getegid32, O::set_thread_area,
+                          O::arch_prctl, O::arm_set_tls,
+                          // WP7b: the signal calls, under the signal gate.
+                          O::kill, O::tkill, O::tgkill, O::rt_sigaction, O::rt_sigprocmask, O::rt_sigreturn,
+                          O::rt_sigpending, O::rt_sigsuspend, O::rt_sigtimedwait, O::rt_sigtimedwait_time64,
+                          O::sigaltstack})
+        check(policy::linux_unlocked(op));
+    for (const auto op : {O::clone, O::fork, O::execve, O::exit_group, O::wait4, O::waitid, O::timer_settime,
+                          O::setitimer, O::clock_settime, O::setsid, O::setpgid, O::setuid, O::setresuid,
+                          O::getresuid, O::uname})
+        check(!policy::linux_unlocked(op));
+    for (const auto family : {smp::KernelFamily::fd, smp::KernelFamily::vfs, smp::KernelFamily::pipe,
+                              smp::KernelFamily::unix_socket, smp::KernelFamily::tty, smp::KernelFamily::net,
+                              smp::KernelFamily::poll})
+        check(policy::converted(family) && policy::wp7a_family(family));
+    check(policy::converted(smp::KernelFamily::signal) && !policy::converted(smp::KernelFamily::process) &&
+          !policy::converted(smp::KernelFamily::other) && policy::converted(smp::KernelFamily::hotplug));
+    // Every row of a converted family is unlocked (the OS gate's
+    // BKL_FAMILIES = 0 for them assumes it): a row that stays locked, such
+    // as clock_settime, names another family.
+    for (usize operation = 0; operation < policy::linux_operation_count; ++operation)
+    {
+        const auto op = static_cast<O>(operation);
+        if (policy::converted(policy::linux_family(op))) check(policy::linux_unlocked(op));
+    }
+    for (u64 number = 0; number < policy::native_syscall_limit; ++number)
+        if (policy::converted(policy::native_family(number))) check(policy::native_unlocked(number));
+    check(policy::linux_family(O::clock_settime) == smp::KernelFamily::other &&
+          policy::native_family(static_cast<u64>(N::clock_settime)) == smp::KernelFamily::other);
+    check(policy::linux_family(O::read) == smp::KernelFamily::file_io &&
+          policy::linux_family(O::futex) == smp::KernelFamily::futex &&
+          policy::linux_family(O::set_robust_list) == smp::KernelFamily::futex &&
+          policy::linux_family(O::mmap2) == smp::KernelFamily::mm &&
+          policy::linux_family(O::getcpu) == smp::KernelFamily::affinity &&
+          policy::linux_family(O::kill) == smp::KernelFamily::signal);
+    for (u64 number = 0; number < policy::native_syscall_limit + 8; ++number)
+        check(policy::native_bkl_required(number) == !policy::native_unlocked(number));
+    for (const auto number : {N::getpid, N::read, N::write, N::lseek, N::pread64, N::fsync, N::mmap, N::brk,
+                              N::nanosleep, N::sched_yield, N::getcpu, N::open, N::close, N::poll, N::pipe2,
+                              N::socket, N::sendto, N::socketpair, N::recvmsg, N::pty_pair, N::getrandom,
+                              N::getppid, N::getpgid, N::getpgrp, N::getsid, N::getuid, N::geteuid, N::getgid,
+                              N::getegid, N::kill, N::rt_sigaction, N::rt_sigprocmask})
+        check(!policy::native_bkl_required(static_cast<u64>(number)));
+    for (const auto number : {N::fork, N::execve, N::wait4, N::clock_settime, N::console_claim, N::load_module,
+                              N::mount_info, N::setsid, N::setpgid})
+        check(policy::native_bkl_required(static_cast<u64>(number)));
+    check(policy::native_family(static_cast<u64>(N::socket)) == smp::KernelFamily::net &&
+          policy::native_family(static_cast<u64>(N::socketpair)) == smp::KernelFamily::unix_socket &&
+          policy::native_family(static_cast<u64>(N::openat)) == smp::KernelFamily::vfs &&
+          policy::native_family(static_cast<u64>(N::dup3)) == smp::KernelFamily::fd &&
+          policy::native_family(static_cast<u64>(N::pty_pair)) == smp::KernelFamily::tty);
+    check(policy::native_bkl_required(u64{1} << 40));
+    // A Linux number names its unlocked operation, or nothing.
+    constexpr auto profile = static_cast<abi::linux_user::Profile>(0);
+    using Codec = abi::linux_user::Codec<profile>;
+    if (const auto number = Codec::syscall_number(O::read))
+        check(policy::unlocked_operation<profile>(*number) == O::read);
+    if (const auto number = Codec::syscall_number(O::openat))
+        check(policy::unlocked_operation<profile>(*number) == O::openat &&
+              policy::linux_number_family<profile>(*number) == smp::KernelFamily::vfs);
+    if (const auto number = Codec::syscall_number(O::clone))
+        check(!policy::unlocked_operation<profile>(*number) &&
+              policy::linux_number_family<profile>(*number) == smp::KernelFamily::process);
+}
+
 int main()
 {
+    test_dispatch_policy_tables(std::make_index_sequence<user::native::dispatch_policy::profile_count>{});
+    test_dispatch_policy_rows();
     test_architecture_dispatch();
     test_reject_foreign_process_target();
     test_default_policy();

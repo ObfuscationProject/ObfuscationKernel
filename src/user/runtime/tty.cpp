@@ -1,6 +1,6 @@
 // Terminals in the runtime: console ingress with echo, console output through
-// OPOST, prepared console reads (a Linux one binds its wait for signals), PTY
-// VTIME expiry, terminal ioctls for the native personality, the job-control
+// OPOST, prepared console reads (a Linux one binds its wait for signals),
+// terminal ioctls for the native personality, the job-control
 // gate of every terminal call (SIGTTIN, SIGTTOU, TOSTOP; docs/modules/tty.md
 // section 9.6), and the signal outboxes of the console and every PTY slave.
 // The scheduler owns the terminal objects; this unit moves their bytes to the
@@ -12,6 +12,8 @@
 #include "ok/user/native_job_control_profile.hpp"
 #include "ok/user/native_pty_profile.hpp"
 #include "ok/user/native_tty_profile.hpp"
+
+#include <optional>
 
 namespace ok::user::native
 {
@@ -84,13 +86,17 @@ struct TtyEmitSink
     usize put(std::span<const std::byte> bytes)
     {
         emit({reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+        // User output is not diagnostic text: it reaches the console now,
+        // even without a newline (a prompt), not at the step's end.
+        flush_emit();
         return bytes.size();
     }
 };
 
-void tty_emit_echo(sched::Terminal &terminal)
+void tty_emit_echo(sched::SchedulerState &scheduler, sched::Terminal &terminal)
 {
     TtyEmitSink sink;
+    const sched::TtyLock::Guard tty(scheduler.tty_lock());
     static_cast<void>(terminal.ldisc.drain_echo(sink));
 }
 
@@ -118,7 +124,7 @@ Result<usize> tty_user_ranges(const hw::AddressSpace &space, std::span<const Pip
     for (const auto &vector : vectors)
     {
         const usize length = vector.length < limit - total ? vector.length : limit - total;
-        if (!hw::user_range(space, vector.base, length, write)) return Status::fault();
+        if (!uaccess::user_range(space, vector.base, length, write)) return Status::fault();
         total += length;
         if (total == limit) break;
     }
@@ -147,6 +153,9 @@ TtyGate tty_check(Kernel &kernel, sched::ProcessControlBlock &process, sched::Th
     if (!terminal || (access == TtyAccess::write && !(terminal->termios.lflag & tty::lflag::tostop))) return TtyGate::go;
     const auto facts = scheduler.terminal_job_facts(process.pid(), ref);
     if (!facts.is_ctty || !facts.has_foreground || facts.in_foreground) return TtyGate::go;
+    // A background call sends a job-control signal or parks: signal state,
+    // still under the kernel lock. A free call runs again under it (WP7a).
+    if (smp::request_locked_retry()) return TtyGate::io_error;
 #ifdef OK_PRIVATE_POLL_MASK
     switch (private_terminal_background(kernel, process, thread, access == TtyAccess::read ? job::native.ttin : job::native.ttou))
     {
@@ -195,29 +204,50 @@ Status tty_gate(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thre
 
 bool tty_drain_outbox(Kernel &kernel)
 {
+    // A free call leaves the outbox to the housekeeping drain (CPU 0's next
+    // pass), which also wakes a master writer stopped at a full outbox
+    // (WP7a); the drain's signals are signal state (WP7b).
+    if (smp::in_kernel_free()) return false;
+    const SignalHold signal_hold;
     auto &scheduler = kernel.scheduler();
     bool drained = false;
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)
     {
         auto &terminal = scheduler.terminal_storage(index);
-        if (!terminal.outbox_count) continue;
+        // The master writer's wake (outbox room), owed from the first take
+        // until the wake below returned (spec 4.10).
+        const auto writer_key = sched::SchedulerState::pty_wait_key(
+            {static_cast<u16>(index ? index - 1 : 0), 1, sched::private_pty::Side::master});
+        sched::OwedWakeBatch owed{scheduler.owed_wakes()};
+        bool owing = false;
+        // An entry is taken under tty and sent after it: a send may run exit
+        // and stop paths that release descriptions (lower ranks).
+        const auto take = [&]() -> std::optional<sched::TerminalOutboxEntry> {
+            const sched::TtyLock::Guard tty(scheduler.tty_lock());
+            if (!terminal.outbox_count) return std::nullopt;
+            if (index && !owing)
+            {
+                owed.owe(static_cast<u8>(sched::ThreadWaitReason::pty_write), writer_key);
+                owing = true;
+            }
+            return terminal.take_outbox();
+        };
+        auto entry = take();
+        if (!entry) continue;
         drained = true;
 #ifdef OK_PRIVATE_POLL_MASK
         // Each send may run exit and stop paths that queue again; stay bounded.
-        for (usize sent = 0; terminal.outbox_count && sent < 4 * sched::terminal_outbox_capacity; ++sent)
+        for (usize sent = 0; entry && sent < 4 * sched::terminal_outbox_capacity; ++sent, entry = take())
         {
-            const auto entry = terminal.take_outbox();
-            const auto signal = tty_native_signal(entry.signal);
-            if (entry.group) static_cast<void>(send_kernel_group_signal(kernel, entry.target, signal));
-            else static_cast<void>(send_kernel_process_signal(kernel, entry.target, signal));
+            const auto signal = tty_native_signal(entry->signal);
+            if (entry->group) static_cast<void>(send_kernel_group_signal(kernel, entry->target, signal));
+            else static_cast<void>(send_kernel_process_signal(kernel, entry->target, signal));
         }
 #else
-        while (terminal.outbox_count) static_cast<void>(terminal.take_outbox());
+        while (entry) entry = take();
 #endif
         // A master writer stopped at a full outbox (ISIG budget) may go on.
-        if (index)
-            scheduler.wake_waiters(sched::ThreadWaitReason::pty_write,
-                sched::SchedulerState::pty_wait_key({static_cast<u16>(index - 1), 1, sched::private_pty::Side::master}));
+        if (index) scheduler.wake_waiters(sched::ThreadWaitReason::pty_write, writer_key);
     }
     return drained;
 }
@@ -225,7 +255,7 @@ bool tty_drain_outbox(Kernel &kernel)
 void tty_console_input(Kernel &kernel, char value, sched::WakeSource source)
 {
     static_cast<void>(kernel.scheduler().console_input(value, source));
-    tty_emit_echo(kernel.scheduler().console_terminal());
+    tty_emit_echo(kernel.scheduler(), kernel.scheduler().console_terminal());
     tty_drain_outbox(kernel);
 }
 
@@ -245,9 +275,10 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
             if (parked) complete = false;
             return error(status);
         }
-    auto &terminal = kernel.scheduler().console_terminal();
+    auto &scheduler = kernel.scheduler();
+    auto &terminal = scheduler.console_terminal();
     // n_tty_write: pending echo goes out before program output.
-    tty_emit_echo(terminal);
+    tty_emit_echo(scheduler, terminal);
     std::array<std::byte, tty_chunk> input{};
     std::array<std::byte, 2 * tty_chunk> output{};
     usize written = 0;
@@ -257,9 +288,11 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
             const usize remaining = total.value() - written < vector.length - position
                 ? total.value() - written : vector.length - position;
             const usize count = remaining < input.size() ? remaining : input.size();
-            if (!hw::copy_from_user(space, input.data(), vector.base + position, count))
+            if (!uaccess::copy_from_user(space, input.data(), vector.base + position, count))
                 return written ? static_cast<i64>(written) : i64{-14};
             std::span<const std::byte> pending{input.data(), count};
+            // Output processing (column state) under tty, after the copy-in.
+            const sched::TtyLock::Guard tty(scheduler.tty_lock());
             while (!pending.empty())
             {
                 // A whole expansion (at most 8 bytes, XTABS) always fits the output chunk.
@@ -267,6 +300,8 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
                 emit({reinterpret_cast<const char *>(output.data()), moved.produced});
                 pending = pending.subspan(moved.consumed);
             }
+            // User output reaches the console now (TtyEmitSink::put).
+            flush_emit();
             position += count;
             written += count;
         }
@@ -301,10 +336,9 @@ i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched:
     if (!total) return -14;
     const auto epoch = caller.console_wait_epoch ? caller.console_wait_epoch : process.console_epoch();
     const bool nonblocking = description.flags & posix::o_NONBLOCK;
-    const auto plan = scheduler.prepare_console_read(process.pid(), epoch, total.value(), nonblocking);
-    if (!plan)
-    {
-        if (plan.status().code() != StatusCode::would_block || nonblocking) return error(plan.status());
+    // No input to read (yet): EAGAIN, or the console-read wait.
+    const auto unready = [&](const Status &status) -> i64 {
+        if (status.code() != StatusCode::would_block || nonblocking) return error(status);
         caller.console_wait_epoch = epoch;
         caller.terminal_gate_mark = process.job_control().continue_generation;
         auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::console_read, epoch);
@@ -324,44 +358,56 @@ i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched:
             }
         complete = false;
         return -11;
-    }
-    // Copy out first and consume only after every copy worked: EFAULT keeps the input.
-    std::array<std::byte, tty_chunk> chunk{};
-    usize offset = 0;
-    for (const auto &vector : vectors)
-        for (usize position = 0; position < vector.length && offset < plan.value().copy;)
+    };
+    // prepare (tty lock), copy-out (no lock), commit (tty lock, revision): a
+    // commit another reader or new input overtook is prepared again (spec
+    // 4.13). The last attempt stages and consumes in one hold, so a steady
+    // input stream cannot starve the read; its destination is checked again
+    // first, so a bad buffer fails EFAULT with the input kept (WP7a). Only a
+    // sibling thread unmapping it before the copy-out still loses the bytes,
+    // as Linux's tty_read does through its kernel buffer.
+    for (usize attempt = 0;; ++attempt)
+    {
+        if (attempt + 1 == sched::SchedulerState::pty_read_attempts)
         {
-            const auto count = scheduler.preview_console_read(plan.value(),
-                std::span<std::byte>{chunk.data(), vector.length - position < chunk.size()
-                    ? vector.length - position : chunk.size()}, offset);
-            if (!hw::copy_to_user(space, vector.base + position, chunk.data(), count)) return -14;
-            position += count;
-            offset += count;
+            for (const auto &vector : vectors)
+                if (vector.length && !uaccess::user_range(space, vector.base, vector.length, true)) return -14;
+            std::array<std::byte, tty_console_read_limit> staged{};
+            const auto size = scheduler.stage_console_read(process.pid(), epoch, total.value(), nonblocking, staged);
+            if (!size) return unready(size.status());
+            usize offset = 0;
+            for (const auto &vector : vectors)
+            {
+                if (offset == size.value()) break;
+                const usize count = vector.length < size.value() - offset ? vector.length : size.value() - offset;
+                if (!uaccess::copy_to_user(space, vector.base, staged.data() + offset, count)) return -14;
+                offset += count;
+            }
+            return static_cast<i64>(size.value());
         }
-    if (auto status = scheduler.commit_console_read(plan.value()); !status)
-    {
-        runtime_failure = status;
-        return error(status);
+        const auto plan = scheduler.prepare_console_read(process.pid(), epoch, total.value(), nonblocking);
+        if (!plan) return unready(plan.status());
+        // Copy out first and consume only after every copy worked: EFAULT keeps the input.
+        std::array<std::byte, tty_chunk> chunk{};
+        usize offset = 0;
+        for (const auto &vector : vectors)
+            for (usize position = 0; position < vector.length && offset < plan.value().copy;)
+            {
+                const auto count = scheduler.preview_console_read(plan.value(),
+                    std::span<std::byte>{chunk.data(), vector.length - position < chunk.size()
+                        ? vector.length - position : chunk.size()}, offset);
+                if (!uaccess::copy_to_user(space, vector.base + position, chunk.data(), count)) return -14;
+                position += count;
+                offset += count;
+            }
+        if (auto status = scheduler.commit_console_read(plan.value()); !status)
+        {
+            // Overtaken (busy): prepared again; the last attempt cannot be.
+            if (status.code() == StatusCode::busy) continue;
+            return error(status);
+        }
+        return static_cast<i64>(plan.value().copy);
     }
-    return static_cast<i64>(plan.value().copy);
-}
-
-bool expire_tty_timers(Kernel &kernel, u64 now)
-{
-    bool pending = false;
-    for (const auto &entry : pty_waits)
-    {
-        if (!entry.pid) continue;
-        auto resolved = pty_wait_objects.resolve(entry.object);
-        if (!resolved) { runtime_failure = resolved.status(); continue; }
-        const auto &wait = *resolved.value();
-        const auto *thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!wait.deadline || !thread || !thread->wait_registration.pending(wait.ticket)) continue;
-        if (now < wait.deadline) { pending = true; continue; }
-        // The read retries with the timer expired (resume_pty_io).
-        static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::timeout));
-    }
-    return pending;
 }
 
 i64 tty_terminal_control(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a,
@@ -379,14 +425,14 @@ i64 tty_terminal_control(Kernel &kernel, sched::ProcessControlBlock &process, co
             return terminal_request_gate(kernel, process.pid(), subject, operation, fd, parked);
         },
         [&](u64 address, std::span<u8> bytes) {
-            return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
+            return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
         },
         [&](const sched::TerminalSubject &subject, const sched::TerminalRequest &request) {
             return kernel.posix().terminal_control(subject, request);
         },
-        [&](u64 address, usize bytes) { return hw::user_range(space, static_cast<uptr>(address), bytes, true); },
+        [&](u64 address, usize bytes) { return uaccess::user_range(space, static_cast<uptr>(address), bytes, true); },
         [&](u64 address, std::span<const u8> bytes) {
-            return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
+            return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
         });
     tty_drain_outbox(kernel);
     if (parked) complete = false;
@@ -401,6 +447,13 @@ Status terminal_request_gate(Kernel &kernel, sched::ProcessId pid, const sched::
                              sched::ConsoleControlOperation operation, i32 fd, bool &parked)
 {
     using Op = sched::ConsoleControlOperation;
+    // Requests that change or report a session's terminal association
+    // (TIOCSCTTY, TIOCNOTTY, TIOCSPGRP, TIOCGSID, TIOCGPGRP) read and write
+    // other processes' lineage, still under the kernel lock: a free call runs
+    // again under it before anything changed (WP7a).
+    if ((operation == Op::acquire || operation == Op::detach || operation == Op::set_foreground ||
+         operation == Op::get_session || operation == Op::get_foreground) && smp::request_locked_retry())
+        return Status::busy("terminal association request runs under the kernel lock");
     const bool checked = operation == Op::set_now || operation == Op::set_drain || operation == Op::set_flush ||
         operation == Op::set_foreground ||
         (subject.side != sched::TerminalSide::pty_master && (operation == Op::drain_break || operation == Op::flush));

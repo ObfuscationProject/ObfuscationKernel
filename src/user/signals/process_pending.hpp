@@ -119,6 +119,14 @@ public:
         return mask;
     }
     [[nodiscard]] usize realtime_size() const { return queue_.realtime_size(); }
+    // The lock-free hint of Queue::maybe_pending, fallback records included.
+    [[nodiscard]] bool maybe_pending() const noexcept
+    {
+        if (queue_.maybe_pending()) return true;
+        for (const auto &record : fallback_)
+            if (Queue::relaxed(record) != 0) return true;
+        return false;
+    }
 private:
     Queue queue_{};
     Identity owner_{};

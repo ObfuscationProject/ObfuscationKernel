@@ -2,6 +2,7 @@
 // Private to the native runtime units (src/user/runtime.cpp and src/user/runtime/).
 // The runtime is one serialized boot-CPU owner; every declaration here has
 // exactly one definition in one unit, and all state is constant-initialized.
+#include "ok/smp/gate.hpp"
 #include "ok/user/native_signal_config.hpp"
 #include "ok/uapi/signal.h"
 #include "ok/uapi/job_control.h"
@@ -15,9 +16,13 @@
 #include "ok/user/native_group_signal_profile.hpp"
 #include "ok/user/native_console_control_profile.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
+#include "ok/user/uaccess.hpp"
+#include "ok/net/service_gate.hpp"
+#include "futex_buckets.hpp"
 #include "ok/user/native_sleep.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
 #define OK_PRIVATE_POLL_MASK 1
@@ -138,7 +143,17 @@ extern memory::KernelEntryStackPool entry_stacks;
 using SyscallOrigins = SyscallOriginTable<lu::configured_native_profile()>;
 extern SyscallOrigins syscall_origins;
 extern VfsStatContinuation<lu::configured_native_profile()> vfs_continuations;
-extern u64 entry_syscalls, entry_timers, entry_interrupts, entry_faults, entry_rejections;
+// User entries by outcome, per CPU: written only by that CPU (a load and a
+// store), summed by entry_total for reports and admission digests.
+struct alignas(64) EntryCpu
+{
+    std::atomic<uptr> syscalls{}, timers{}, interrupts{}, faults{}, rejections{};
+};
+extern std::array<EntryCpu, smp::max_cpus> entry_cpus;
+void count_entry(std::atomic<uptr> EntryCpu::*counter);
+[[nodiscard]] u64 entry_total(std::atomic<uptr> EntryCpu::*counter);
+// Every outcome on every CPU.
+[[nodiscard]] u64 entry_total();
 struct QuarantinedSpace
 {
     enum class Ownership : u8 { borrowed, pending, discharged };
@@ -151,16 +166,47 @@ struct QuarantinedSpace
     usize pinned_count{};
     bool used{};
     bool reserved{};
+    // Claimed by one CPU that works on it with mm_retire_lock released.
+    bool busy{};
     bool table_retired{};
     bool pin_complete{};
 };
 // A process holds at most one live space and transactions build one
 // replacement at a time: one slot per process plus one candidate.
+//
+// mm_retire_lock (rank mm_retire) covers each slot's state words (used,
+// reserved, busy, space, table_retired, pin_complete) and quarantine_live.
+// A slot's pages, ownership bits and pin count belong to the CPU that
+// reserved it or claimed it busy; that CPU destroys tables and releases
+// frames after unlocking (entries are popped under the lock, destroyed
+// outside it).
 extern std::array<QuarantinedSpace, sched::max_processes + 1> quarantined_spaces;
-// The runtime's failure and started state: written only by the kernel lock's
-// holder (a kernel section reads them at admission, under the lock). The
-// wrappers keep the Status and bool interfaces; every write, and every
-// Status reference handed out, is a require_exclusive site.
+extern smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock;
+// Slots in use, read without the lock to skip an empty retry pass.
+extern std::atomic<u32> quarantine_live;
+// A free slot reserved for the caller, or null when every slot is taken.
+[[nodiscard]] QuarantinedSpace *reserve_quarantine();
+void cancel_quarantine(QuarantinedSpace &saved);
+// The caller's reserved or free-claimed slot becomes used and stays busy.
+void publish_quarantine(QuarantinedSpace &saved, const hw::AddressSpace &space, bool table_retired,
+                        bool pin_complete);
+// Marks a used slot whose space matches (any, for root 0) busy for the caller.
+[[nodiscard]] QuarantinedSpace *claim_quarantine(const hw::AddressSpace &space, bool retired_only);
+void unclaim_quarantine(QuarantinedSpace &saved);
+void set_quarantine_state(QuarantinedSpace &saved, bool table_retired, bool pin_complete);
+[[nodiscard]] bool space_quarantined(const hw::AddressSpace &space);
+// The runtime's failure and started state, written by any CPU (the step and
+// the free syscalls run without the kernel lock since WP6). The wrappers
+// keep the Status and bool interfaces. A failure is stored under
+// runtime_status_lock (rank runtime_status, a leaf) and read without it: a
+// failure is a word that only ever leaves `ok`, and every CPU stops at its
+// next check; `started` is an atomic flag. The one
+// exception is net_sink(): a plain Status reference for the UDP and TCP
+// operation bodies (their original-description guards record release
+// failures into it), whose writes bypass runtime_status_lock; those bodies
+// run under the network service gate (WP7a), one at a time. It is named, not
+// an implicit conversion, so no other write can bypass the lock unnoticed.
+extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 class RuntimeFailure final
 {
   public:
@@ -168,19 +214,35 @@ class RuntimeFailure final
     RuntimeFailure(const RuntimeFailure &) = default;
     RuntimeFailure &operator=(const RuntimeFailure &other)
     {
-        checked() = other.value_;
+        store(other.value_);
         return *this;
     }
     template <typename T>
         requires std::convertible_to<const T &, Status>
     RuntimeFailure &operator=(const T &value)
     {
-        checked() = value;
+        store(value);
         return *this;
     }
-    operator Status &()
+    void store(const Status &value)
     {
-        return checked();
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
+        store_locked(value);
+    }
+    // The caller holds runtime_status_lock.
+    void store_locked(const Status &value)
+    {
+        value_ = value;
+    }
+    // Writes through this reference skip runtime_status_lock (see above):
+    // only the network service gate's holder takes it (its socket operation
+    // bodies record their first failure through it, WP7a); a concurrent
+    // store() of another failure may interleave with it, and either way the
+    // runtime has failed.
+    [[nodiscard]] Status &net_sink()
+    {
+        net::check_service_gate("runtime_failure net_sink");
+        return value_;
     }
     operator const Status &() const
     {
@@ -209,57 +271,46 @@ class RuntimeFailure final
     }
 
   private:
-    Status &checked()
-    {
-        static_cast<void>(smp::require_exclusive("runtime_failure"));
-        return value_;
-    }
     Status value_{};
 };
 class RuntimeFlag final
 {
   public:
     constexpr RuntimeFlag() = default;
-    RuntimeFlag(const RuntimeFlag &) = default;
+    RuntimeFlag(const RuntimeFlag &other) noexcept : value_(static_cast<bool>(other)) {}
     RuntimeFlag &operator=(const RuntimeFlag &other)
     {
-        return *this = other.value_;
+        return *this = static_cast<bool>(other);
     }
     RuntimeFlag &operator=(bool value)
     {
-        static_cast<void>(smp::require_exclusive("runtime started"));
-        value_ = value;
+        value_.store(value, std::memory_order_release);
         return *this;
     }
-    constexpr operator bool() const
+    operator bool() const
     {
-        return value_;
+        return value_.load(std::memory_order_acquire);
     }
 
   private:
-    bool value_{};
+    std::atomic<bool> value_{};
 };
 extern RuntimeFlag started;
-// Kernel sections (src/user/runtime/section.hpp) are compiled in: x86_64,
-// aarch64 and rv64 with option smp_sections.
-#if defined(OK_SMP_SECTIONS)
-inline constexpr bool smp_sections = true;
-#else
-inline constexpr bool smp_sections = false;
-#endif
-// Holding only the kernel lock: commits and waits for `pid`'s kernel
-// sections when any is pinned (src/user/runtime/section.cpp). The check
-// comes first, so a caller holding fine locks with nothing pinned passes.
-void drain_if_pinned(sched::ProcessId pid);
+// Records the runtime's failure and stops it, both under runtime_status_lock.
+void fail_runtime(const Status &status);
 extern Kernel *runtime_kernel;
 extern RuntimeFailure runtime_failure;
 extern ShutdownOwner original_shutdown_owner;
-extern bool shutdown_admission_closed, shutdown_retirement_started, shutdown_retirement_completed;
-// Per CPU: inside step(), and whether its last step found nothing to run.
-extern std::array<bool, smp::max_cpus> runtime_step_active, runtime_idle;
+extern std::atomic<bool> shutdown_admission_closed;
+extern bool shutdown_retirement_started, shutdown_retirement_completed;
+// Per CPU: inside step(). Whether its last step found nothing to run is the
+// scheduler's idle flag (SchedulerState::enter_idle).
+extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
+// Set by the shutdown wait for other CPUs' steps (wait_other_steps) before it
+// scans runtime_step_active; a step that published itself active and then
+// finds it set returns at once.
+extern std::atomic<bool> steps_closed;
 bool any_step_active();
-// A CPU leaving (hotplug): its round-robin cursor starts fresh on return.
-void forget_cpu_cursor(smp::CpuId cpu);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -268,25 +319,49 @@ extern std::atomic<bool> secondary_admission;
 // CPU runs user code (src/user/runtime/smp.cpp).
 Result<hw::Trap> enter_unlocked(hw::AddressSpace &space, hw::UserFrame &frame, const hw::KernelEntryStackView &view,
                                 memory::KernelEntryStackHandle lease, u64 pid, u64 tid);
-// Takes over the entry of every other CPU that is running a thread, so its
-// lease and address space can be retired. Planning can refuse and changes
-// nothing; a plan's commit fails only on an invariant breach (a damaged
-// lease), and it still revokes every planned entry.
-struct EvictionPlan
-{
-    sched::ProcessId pid{};
-    uptr root{};
-    u32 cpus{};
-};
-// Plans every thread of `threads` (all of process `pid`) that another CPU runs.
-Status prepare_eviction(sched::ProcessId pid, uptr root, std::span<const sched::ThreadControlBlock> threads,
-                        EvictionPlan &plan);
-// Whether every leased thread of `threads` is inactive once `plan` commits:
-// planned ones run on the lease their TCB names, the others are inactive.
-Status validate_evicted_leases(std::span<const sched::ThreadControlBlock> threads, const EvictionPlan &plan);
-Status commit_eviction(Kernel &kernel, const EvictionPlan &plan);
-// Plans and commits the eviction of one thread.
-Status evict_thread(Kernel &kernel, const sched::ThreadControlBlock &thread);
+// Group transitions (spec 4.8, smp.cpp). The frozen check of a kernel lock
+// acquisition made for a thread of `pid` (smp::bkl_frozen_check).
+bool group_frozen(u64 pid) noexcept;
+// Claims exec or exit for `claimer` and waits, the kernel lock released,
+// until no other thread of the group runs on a CPU.
+sched::QuiesceResult quiesce_group(Kernel &kernel, sched::ProcessId pid, sched::ThreadId claimer,
+                                   sched::GroupTransition kind, sched::ExitRequest request = {},
+                                   std::optional<sched::ExitRequest> *owed = nullptr);
+// A kill or fatal decision that never waits: pending_exit, probes, queue
+// entries for parked threads and kicks for running ones (spec 4.8).
+void request_group_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest request);
+// finish's quiesce: false when the exit is left to the group (another exit
+// claims it, an exec runs, or the caller is a thread of another process and
+// the group exits at its next pick).
+// A kill accepted before the exit claim replaces `request` with its status.
+bool quiesce_for_exit(Kernel &kernel, sched::ProcessId pid, sched::ExitRequest &request);
+// The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
+// kernel lock released and serving interrupts, until no other CPU runs a
+// step and every other CPU's slot is empty.
+void wait_other_steps(Kernel &kernel);
+// The status a recorded kill or fatal decision owes: the signal state names
+// its signal (SIGKILL wins) and is consumed.
+sched::ExitRequest owed_exit(sched::ProcessId pid, sched::ExitRequest request);
+// Every lease of a quiesced group is inactive.
+Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threads);
+// The delivery point (spec 4.8): a picked thread of a process with a pending
+// exit exits the group with the recorded status. False when none is pending.
+bool deliver_pending_exit(Kernel &kernel, sched::ProcessId pid);
+// runtime/smp.cpp: the rescue kill's exit claim; true when the caller finishes the group.
+bool claim_rescue_exit(Kernel &kernel, sched::ProcessId pid, u8 signal);
+// User CPU hotplug and affinity (hotplug.cpp). A thread's finished hotplug
+// request: the stored result, consumed once by the step's resume chain when
+// the woken writer is dispatched again (never for a newly trapped syscall).
+std::optional<i64> cpu_control_resume(const sched::ThreadControlBlock &thread);
+// A thread retires, or exec replaces its image: its armed or done record
+// goes, a running one is abandoned to the service.
+void cpu_control_retire(const sched::ThreadControlBlock &thread);
+void cpu_control_retire(memory::KernelEntryStackHandle lease, sched::ProcessId pid, sched::ThreadId tid);
+i64 sched_affinity_get(Kernel &kernel, sched::ProcessId pid, u64 target, u64 length, uptr output);
+i64 sched_affinity_set(Kernel &kernel, sched::ProcessId pid, u64 target, u64 length, uptr input);
+i64 cpu_number(Kernel &kernel, sched::ProcessId pid, uptr cpu, uptr node);
+void report_affinity_broken(Kernel &kernel);
+void report_cpu_hotplug();
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
 // The backend owns capability/capture tokens; this table owns per-lease state.
 using PrivateMipsReadiness = MipsO32SignalReadiness;
@@ -371,6 +446,9 @@ extern std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity>
 // For markers emitted when a preemption interrupted user output: starts a new
 // line first, so the marker never joins a partial user line.
 void emit_line(std::string_view text);
+// Writes this CPU's staged diagnostic text that ends no line yet (emit keeps
+// each CPU's lines whole on the console).
+void flush_emit();
 #ifdef OK_PRIVATE_POLL_MASK
 extern PollSignalMasks poll_signal_masks;
 extern SignalWaitState<lu::configured_native_profile()> signal_waits;
@@ -414,23 +492,64 @@ struct PollWait
     std::array<u32, 3> ready_sets{};
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
-    // Every descriptor is a socket whose wait queue holds this wait: it is
-    // evaluated only after a queue signalled (dirty) or its timeout.
-    bool socket_only{}, dirty{};
+    // Set by its last arm: a watched source has no channel entry (no channel
+    // covers it, or the pool was exhausted) and a timer re-evaluates it.
+    bool unwatched{};
 };
 using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1>;
 constexpr usize poll_object_pages = (sched::max_processes + PollObjectsLayout::slots_per_page - 1) /
                                    PollObjectsLayout::slots_per_page;
 using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages>;
 extern PollObjects poll_objects;
+// One wait index entry (poll, pipe, PTY, child and UDP waits): identities
+// only, the records live in owned pages. Since WP7a a free call arms its wait
+// without the kernel lock, so the entry is its thread's entry-stack lease
+// slot (lease_wait_slot), written only by its owner or its quiescer; other
+// CPUs scan the identity words without a lock: the object is stored before
+// the pid is published and the pid cleared before the object.
 struct PollWaitIndex
 {
-    sched::ProcessId pid{};
-    sched::ThreadId tid{};
+    std::atomic<u32> pid{};
+    std::atomic<u32> tid{};
     memory::ObjectHandle object{};
+
+    constexpr PollWaitIndex() = default;
+    PollWaitIndex(sched::ProcessId owner, sched::ThreadId thread, memory::ObjectHandle wait)
+        : pid(static_cast<u32>(owner)), tid(static_cast<u32>(thread)), object(wait)
+    {
+    }
+    PollWaitIndex(const PollWaitIndex &other)
+        : pid(other.pid.load(std::memory_order_acquire)), tid(other.tid.load(std::memory_order_relaxed)),
+          object(other.object)
+    {
+    }
+    PollWaitIndex &operator=(const PollWaitIndex &other)
+    {
+        const auto owner = other.pid.load(std::memory_order_acquire);
+        pid.store(0, std::memory_order_release);
+        tid.store(other.tid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        object = other.object;
+        pid.store(owner, std::memory_order_release);
+        return *this;
+    }
 };
+// The entry `thread` arms in (spec 3.8): its entry-stack lease's slot, or
+// nullptr while that one is in use; a thread without a lease (the hosted
+// models' threads, under the kernel lock) takes the first free entry.
+template <usize N>
+PollWaitIndex *lease_wait_slot(std::array<PollWaitIndex, N> &table, const sched::ThreadControlBlock &thread)
+{
+    if (thread.entry_stack.pool && thread.entry_stack.slot < N)
+    {
+        auto &entry = table[thread.entry_stack.slot];
+        return entry.pid.load(std::memory_order_acquire) ? nullptr : &entry;
+    }
+    for (auto &entry : table)
+        if (!entry.pid.load(std::memory_order_acquire)) return &entry;
+    return nullptr;
+}
 // This bounded index contains identities only; the records live in owned pages.
-extern std::array<PollWaitIndex, sched::max_processes> poll_waits;
+extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
 Status activate_pool(Kernel *kernel = nullptr);
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -453,6 +572,11 @@ struct FutexWait
     bool pin_owned{};
     memory::PhysicalFrame pending_transfer_frame{};
     bool pending_transfer_pin_owned{};
+    // Queue position (futex_buckets.hpp): guarded by the bucket that lists
+    // the wait; `bucket` (futex_no_bucket when unlisted) is also loaded by
+    // the owner without a lock. A waker never retires the record.
+    FutexWait *bucket_prev{}, *bucket_next{};
+    u32 bucket{futex_no_bucket};
     u64 queue_sequence{};
     sched::WaitTicket ticket{};
     sched::DeadlineWait timeout{};
@@ -466,7 +590,42 @@ constexpr usize futex_object_pages =
     (sched::max_processes + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
 using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages>;
 extern FutexObjects futex_objects;
-extern std::array<PollWaitIndex, sched::max_processes> futex_waits;
+// The futex wait index (spec 3.8): one entry per entry-stack lease slot, so
+// a waiting thread (FUTEX_WAIT runs without the kernel lock since WP6)
+// writes only its own lease's entry; its quiescer clears it at teardown.
+// Other CPUs scan the identity words without a lock: the object is stored
+// before the pid is published and the pid cleared before the object.
+struct FutexWaitIndex
+{
+    std::atomic<u32> pid{};
+    std::atomic<u32> tid{};
+    memory::ObjectHandle object{};
+
+    constexpr FutexWaitIndex() = default;
+    FutexWaitIndex(sched::ProcessId owner, sched::ThreadId thread, memory::ObjectHandle wait)
+        : pid(static_cast<u32>(owner)), tid(static_cast<u32>(thread)), object(wait)
+    {
+    }
+    FutexWaitIndex(const FutexWaitIndex &other)
+        : pid(other.pid.load(std::memory_order_acquire)), tid(other.tid.load(std::memory_order_relaxed)),
+          object(other.object)
+    {
+    }
+    FutexWaitIndex &operator=(const FutexWaitIndex &other)
+    {
+        const auto owner = other.pid.load(std::memory_order_acquire);
+        pid.store(0, std::memory_order_release);
+        tid.store(other.tid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        object = other.object;
+        pid.store(owner, std::memory_order_release);
+        return *this;
+    }
+};
+extern std::array<FutexWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits;
+// The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
+using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
+extern FutexBucketTable futex_buckets;
+[[nodiscard]] u32 futex_bucket_of(const FutexWait::Key &key);
 
 // A blocking read owns the original request and open description. A
 // descriptor number is only a name in a mutable shared table, not ownership.
@@ -613,6 +772,7 @@ u64 poll_syscall_number(const hw::UserFrame &frame, bool select_sets);
 void cancel_poll(Kernel &kernel, memory::ObjectHandle object, std::string_view reason = "cancelled", i64 result = -4);
 
 void cancel_poll(Kernel &kernel, sched::ProcessId pid);
+void prune_poll_waits(Kernel &kernel);
 
 Result<usize> poll_ready(Kernel &kernel, PollWait &wait);
 
@@ -628,9 +788,16 @@ Status activate_pool(Kernel *kernel);
 Status check_runtime_objects();
 #endif
 bool same_space(const hw::AddressSpace &a, const hw::AddressSpace &b);
-#ifdef OK_NATIVE_COW_FORK
-bool resolve_native_write(const hw::AddressSpace &space, uptr page);
-#endif
+// Counts translation_writer_asserts when a translation writer on a published
+// space runs without its owner's mm.
+void check_translation_writer(const sched::ProcessResources &resources, const char *site);
+// A user page fault of the process that owns `resources`, under its mm: a
+// write to a withheld page, or a fault on a translation replaced meanwhile.
+// True when the thread may resume.
+bool resolve_user_fault(sched::ProcessResources &resources, const hw::Trap &trap, u32 translations);
+// Process teardown under its mm: retires the space and every frame, then
+// marks the address space dead.
+void release_address_space(sched::ProcessResources &resources);
 const memory::PhysicalFrame *owned_frame(const Pages &pages, const hw::PageMapping &page);
 Status discharge_quarantine(QuarantinedSpace &saved, bool all = false, uptr begin = 0, usize size = 0);
 Status finish_quarantine(QuarantinedSpace &saved, bool retry_owners = true);
@@ -674,6 +841,19 @@ i64 begin_pipe_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::
 
 // Signal policy uses the ordinary serialized native signal service.
 void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadId tid);
+// The SIGPIPE a free call owes its own thread (queue_pipe_sigpipe), per CPU;
+// the step takes it once the call returned and queues it under the lock.
+inline constinit std::array<std::atomic<u32>, smp::max_cpus> free_sigpipes{};
+inline void owe_free_sigpipe(sched::ThreadId tid)
+{
+    if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
+        free_sigpipes[cpu].store(static_cast<u32>(tid), std::memory_order_relaxed);
+}
+[[nodiscard]] inline sched::ThreadId take_free_sigpipe()
+{
+    const auto cpu = smp::current_cpu();
+    return cpu < smp::max_cpus ? free_sigpipes[cpu].exchange(0, std::memory_order_relaxed) : 0;
+}
 
 memory::ObjectHandle pipe_write_object(sched::ProcessId pid, sched::ThreadId tid);
 void cancel_pipe_write(Kernel &kernel, memory::ObjectHandle object,
@@ -691,9 +871,6 @@ memory::ObjectHandle pty_wait_object(sched::ProcessId pid, sched::ThreadId tid);
 void cancel_pty_waits(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 // Retires one PTY wait object (the signal family's interruption).
 void cancel_pty_wait(Kernel &kernel, memory::ObjectHandle object, std::string_view outcome = "cancelled", i64 result = -125);
-// Completes PTY reads whose VTIME timer ran out (they retry with the timer
-// expired); true while a timer still runs.
-bool expire_tty_timers(Kernel &kernel, u64 now);
 void prune_pty_waits(Kernel &kernel);
 i64 resume_pty_io(Kernel &kernel, sched::ProcessControlBlock &process,
                   memory::ObjectHandle object, bool &complete);
@@ -763,13 +940,41 @@ struct UdpWaitCounters { u64 queued{}, evaluated{}, unqueued{}; };
 UdpWaitCounters udp_wait_statistics();
 // The kernel's TCP wait counters, bound when the runtime starts.
 extern const net::TcpWaitStats *tcp_wait_stats;
+// The kernel's datagram transmit backlog (OK_NET_TX), bound when the runtime starts.
+extern const net::TransmitBacklog<> *transmit_backlog_stats;
 void report_network_waits();
-// Enlists a thread's armed registration in a UDP socket's wait queue.
-bool watch_udp_socket(sched::ThreadControlBlock &thread, u32 endpoint);
-// Marks the poll wait holding `ticket` for evaluation (a socket queue signalled it).
-void mark_poll_dirty(sched::WaitTicket ticket);
-bool watch_poll_sockets(Kernel &kernel, PollWait &wait);
-// Installs the lock-violation recorder and arms require_exclusive; once,
+// A UDP socket's poll channel (udp_receive, its slot): the receive-change
+// pass wakes it for each socket whose readiness moved, and every socket when
+// the executor's did (transmit credit, link failure).
+[[nodiscard]] constexpr u64 udp_poll_channel(u32 endpoint) { return endpoint & 0xffu; }
+// The owned result of a thread's completed poll, futex WAIT or sleep,
+// settled at its dispatch (spec 4.4); empty when it has none and dispatch
+// goes on.
+std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                     sched::ThreadControlBlock &thread, bool &complete);
+// The waits a syscall dispatched without the kernel lock arms (WP6): a futex
+// WAIT or a sleep. free_owned_wait: the running thread's finished wait is
+// one of them (only its own records are read); resume_free_wait settles it
+// as resume_owned_wait does, without the kernel lock.
+bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread);
+std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                    sched::ThreadControlBlock &thread);
+bool free_hotplug_result(const sched::ThreadControlBlock &thread);
+// A completed futex WAIT's result (spec 4.4): ready 0, timeout -110, any
+// other completion -4. The wait leaves its queue if it is still listed (a
+// timeout or a cancel left it there) and its record is retired. Empty when
+// the record is not this continuation's (it is retired) or the runtime
+// stopped.
+std::optional<i64> resume_futex(Kernel &kernel, sched::ProcessControlBlock &process,
+                                sched::ThreadControlBlock &thread, memory::ObjectHandle object);
+// The poll audit's probed waiter (spec 4.10): readiness no wake reported
+// completes its wait and counts poll_audit_ready.
+void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen);
+// Under the network service gate: whether the UDP executor's readiness moved
+// (transmit credit, link failure) since notify_udp_receives last woke every
+// socket's channel, a wake every UDP poll is still owed (spec 4.10).
+[[nodiscard]] bool udp_executor_wake_owed(Kernel &kernel);
+// Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();
 RobustWalkReport retire_robust(Kernel &kernel, sched::ProcessControlBlock &process,
@@ -777,6 +982,56 @@ RobustWalkReport retire_robust(Kernel &kernel, sched::ProcessControlBlock &proce
 void clear_child_tid(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadLocalState &tls, bool peers);
 void clear_group_tids(Kernel &kernel, sched::ProcessControlBlock &process);
 void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal = 0);
+// The signal gate (WP7b): one class B gate (rank `signal`, above the kernel
+// lock) over the runtime's signal state: the per-process actions, queues
+// and records (private_signal_actions), the per-thread queues and
+// altstacks, the threads' signal masks, the signal-wait and poll-mask
+// records, owed kernel signals and the timer tables. Every path that reads
+// or writes that state holds it: the signal calls (which then need no
+// kernel lock), and under the kernel lock the delivery, the interrupted-wait
+// resumes, the park's owner check, housekeeping, and the process and wait
+// calls. Its holder may copy to and from user memory (class B) but never
+// takes the kernel lock; a group quiesce releases it while it waits (rule
+// W0). A hold is re-entrant on its CPU.
+extern constinit smp::ServingGate<smp::LockRank::signal> signal_gate;
+class SignalHold final
+{
+  public:
+    SignalHold() noexcept : entered_(!signal_gate.owned_by_current_cpu() && signal_gate.enter().ok()) {}
+    ~SignalHold()
+    {
+        if (entered_) signal_gate.leave();
+    }
+    SignalHold(const SignalHold &) = delete;
+    SignalHold &operator=(const SignalHold &) = delete;
+
+  private:
+    bool entered_;
+};
+// The task table for a signal call's lookups of other processes and their
+// generation (spec 3.2 (c), 4.7), which a kill made without the kernel lock
+// needs; re-entrant on its CPU. No user copy may run under it.
+class TaskTableLookup final
+{
+  public:
+    explicit TaskTableLookup(sched::TaskTableLock &lock) noexcept : lock_(lock), taken_(!lock.owned_by_current_cpu())
+    {
+        if (taken_) lock_.lock();
+    }
+    ~TaskTableLookup()
+    {
+        if (taken_) lock_.unlock();
+    }
+    TaskTableLookup(const TaskTableLookup &) = delete;
+    TaskTableLookup &operator=(const TaskTableLookup &) = delete;
+
+  private:
+    sched::TaskTableLock &lock_;
+    bool taken_;
+};
+// Counts held_asserts when the runtime armed its checks and this CPU does not
+// hold the signal gate.
+void check_signal_held(const char *site);
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
 // Ordinary bounded boot-CPU service; diagnostics have a separate Debug gate.
 inline constexpr auto private_signal_profile = lu::configured_native_profile();
@@ -850,7 +1105,6 @@ bool private_signal_wait_complete(Kernel &kernel, sched::ProcessControlBlock &pr
                                    sched::ThreadControlBlock &thread, u64 now);
 bool private_signal_wait_pending(Kernel &kernel);
 i64 native_process_kill(Kernel &kernel, const sched::ProcessControlBlock &sender, u64 raw_pid, u64 raw_signal);
-void private_process_signal_fatal(Kernel &kernel);
 bool private_signal_call(Kernel &kernel, sched::ProcessControlBlock &process,
                          sched::ThreadControlBlock &thread, bool &complete, i64 &result);
 // Interval timers (timers.cpp). An expiry signal is sent, dropped as ignored
@@ -861,7 +1115,11 @@ PrivateTimerSend private_timer_signal(Kernel &kernel, sched::ProcessControlBlock
                                       sched::ThreadId tid, sched::PendingSignalInfo info, bool replay = false);
 bool private_timer_call(Kernel &kernel, sched::ProcessControlBlock &process,
                         sched::ThreadControlBlock &thread, i64 &result);
+// Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel &kernel, u64 now);
+// The timers of the process slots whose deadline key expired (spec 4.6);
+// each one's key is set to its next expiry again.
+void private_timer_service_due(Kernel &kernel, u64 now, std::span<const u16> slots);
 void private_timer_exec(sched::ProcessId pid);
 void private_timer_discard(Kernel &kernel, sched::ProcessId pid, u32 signal);
 // A CONT or stop discarded `signal`: an expiry still owed to its timer goes
@@ -889,6 +1147,32 @@ i64 private_signal_wait_enqueue(Kernel &kernel, sched::ProcessControlBlock &reci
                                 sched::PendingSignalInfo info);
 bool private_signal_admit_blocked(Kernel &kernel, const sched::ProcessControlBlock &recipient,
                                   const sched::ThreadControlBlock &target);
+// The step's lock-free signal hint (WP6): whether the running `thread` or its
+// process may have a signal queued. Signal state changes under the kernel
+// lock until WP7b; a stale "no" only delays a signal queued meanwhile to the
+// thread's next kernel entry (at most a tick), a stale "yes" takes the lock.
+bool private_signal_maybe_pending(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                  const sched::ThreadControlBlock &thread);
+// private_signal_admit_blocked for the running thread's own futex, sleep or
+// cpuN/online wait, the waits a syscall dispatched without the kernel lock
+// arms: it reads only that thread's records. nullopt for any other wait.
+std::optional<bool> private_free_wait_admitted(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                               const sched::ThreadControlBlock &thread);
+// Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
+// interruptible class its owner recorded at park (the predicate decides an
+// armed wait not parked yet; a parked wait without a class counts
+// admit_shadow_mismatch, WP7b). False for a thread not waiting.
+bool private_wait_interruptible(Kernel &kernel, const sched::ProcessControlBlock &process,
+                                const sched::ThreadControlBlock &thread);
+// Generation's probe (spec 4.7): after a signal was queued for `process`,
+// every waiting thread whose wait it may interrupt is probed; a parked one
+// is queued so that its resume re-evaluates the wait.
+void private_signal_probe(Kernel &kernel, sched::ProcessControlBlock &process);
+// Whether a pending signal settles `thread`'s wait at its next dispatch: the
+// readiness of the per-family signal completions the resume runs (a signal
+// that interrupts the wait, or an ignored one a signal wait discards).
+bool private_wait_signal_ready(Kernel &kernel, const sched::ProcessControlBlock &process,
+                               const sched::ThreadControlBlock &thread, u64 now);
 // The first pending signal `thread` would take that interrupts a wait (not
 // ignored, not a default stop), when its action is supported.
 bool private_signal_interrupting(Kernel &kernel, const sched::ProcessControlBlock &process,
@@ -932,6 +1216,10 @@ JobSignalOutcome private_generate_signal(Kernel &kernel, sched::ProcessControlBl
 }
 // tkill/tgkill admission of a blocked target: job-control signals and stopped
 // targets reach the generation core without interrupting the wait.
+// Before fork publication: a pending fatal default `thread` can take becomes
+// the group's pending exit (spec 4.12; Linux copy_process with a signal
+// pending).
+void private_fork_condemn(Kernel &kernel, sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread);
 bool private_jobctl_admit_blocked(Kernel &kernel, const sched::ProcessControlBlock &recipient,
                                   const sched::ThreadControlBlock &target, i32 signal);
 // Kernel-originated signals (Linux SEND_SIG_PRIV): SI_KERNEL, no permission
@@ -974,8 +1262,49 @@ Status private_exit_commit(Kernel &kernel, sched::ProcessId pid, const PrivateCh
                            const PrivateChildExit::Adoption &adoption);
 #endif
 void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadId tid);
-bool finish_futex(Kernel &kernel, memory::ObjectHandle object, sched::WaitCompletion cause, i64 result);
-bool expire_futex(Kernel &kernel, u64 now);
+// Completes one queued futex wait as a WAKE would (the peer fixture's
+// control completion); its owner produces the result when it resumes.
+bool wake_futex_object(Kernel &kernel, memory::ObjectHandle object);
+enum class FutexInterrupt : u8
+{
+    interrupted, // Published and interrupted.
+    completed,   // A waker, the timeout or a cancel completed it first.
+    failed,      // The publication or the interrupt failed.
+};
+// The signal side of spec 4.5, at the owner's probed dispatch. Under the
+// bucket that lists the wait, it leaves the queue, and while it is still
+// pending `publish` writes the interrupted call's outcome into the owner's
+// frame and the ticket is interrupted. A wait some other completion reached
+// first is left to the resume, which produces that result; the signal stays
+// pending. `failed` means a lost publication (the runtime stops).
+//
+// Every completion of an untimed wait other than this one holds its bucket
+// (WAKE, WAKE_OP, REQUEUE) or runs while the owner is off its CPU (the
+// quiescer's cancel), so the pending check, the publication and the
+// interrupt cannot be split; only an untimed wait restarts, and its restart
+// permit validates only while the wait is pending. The expiry of a timed
+// wait holds `task` alone, so a timed wait is interrupted first and its
+// EINTR published after: an expiry that lands in between finds it complete.
+template <typename Publish>
+FutexInterrupt interrupt_futex_wait(Kernel &kernel, FutexWait &wait, Publish &&publish)
+{
+    const auto index = futex_buckets.lock_linked(wait);
+    if (index == FutexBucketTable::none) return FutexInterrupt::completed;
+    futex_buckets.unlink(index, wait);
+    auto outcome = FutexInterrupt::completed;
+    if (wait.timeout.armed())
+    {
+        if (kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+            outcome = std::forward<Publish>(publish)() ? FutexInterrupt::interrupted : FutexInterrupt::failed;
+    }
+    else if (kernel.scheduler().wait_pending(wait.ticket))
+        outcome = std::forward<Publish>(publish)() &&
+                          kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted)
+                      ? FutexInterrupt::interrupted
+                      : FutexInterrupt::failed;
+    futex_buckets[index].lock.unlock();
+    return outcome;
+}
 
 void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal);
 
@@ -1007,6 +1336,8 @@ class TcpImmediateRuntime final
   public:
     Status dispatch(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread)
     {
+        // One instance for every CPU: the network service gate serializes it.
+        const net::ServiceScope net_service;
         if (busy_) return Status::busy("TCP immediate runtime is not reentrant");
         struct Scope { bool &busy; explicit Scope(bool &value) : busy(value) { busy = true; } ~Scope() { busy = false; } } scope{busy_};
         auto admitted = Access::acquire(syscall_origins, process, thread);
@@ -1024,7 +1355,7 @@ class TcpImmediateRuntime final
                 return {socketcall.call, true, socketcall.array, socketcall.bytes()};
             return AcceptCall::route(snapshot);
         }();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure};
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
         const auto operation = [&]() -> Status
         {
             if (!access.live()) return Status::denied("TCP dispatch lost captured image");
@@ -1973,7 +2304,7 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
                     hw::AddressSpace &space, syscall::Number number, const std::array<uptr, 6> &a,
                     bool &complete);
 i64 fork_process(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock *process,
-                 sched::ThreadId calling_tid);
+                 sched::ThreadId calling_tid, bool &complete);
 i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock *process,
                sched::ThreadId calling_tid, hw::AddressSpace &space, const std::array<uptr, 6> &a,
                bool &complete);
