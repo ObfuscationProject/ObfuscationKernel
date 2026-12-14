@@ -18,8 +18,11 @@
 namespace ok::display
 {
 
-inline constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
-inline constexpr std::string_view input_interface{"ok.input.device.v1"};
+// Names compared by content, not shared state: internal linkage, so a module
+// build that uses one keeps no vague-linkage copy of a kernel object (the OS
+// packaging step refuses unexported ones, ok/core/kernel_state.hpp).
+constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
+constexpr std::string_view input_interface{"ok.input.device.v1"};
 
 struct ScanoutMode
 {

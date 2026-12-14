@@ -123,7 +123,8 @@ smp-scaling at ABI85). ABI86 is `feat/storage-durable` and ABI87
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
   `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
-  and `ok.input.device.v1`, `lend_rescue_input`, `rescue_input_lent`) and
+  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
   `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
   `PresentResult`, `seat()`, `attach_module_scanout`,
   `attach_module_input`, `reclaim_rescue_console`).
