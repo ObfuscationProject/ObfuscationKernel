@@ -210,6 +210,11 @@ class Linux:
                 self.serial += chunk
                 self.log.write_bytes(bytes(self.serial))
             elif self.process.poll() is not None:
+                # QEMU exited between the select and the poll: what it wrote
+                # last is still in the pipe, so read it to the end first.
+                while chunk := os.read(self.process.stdout.fileno(), 65536):
+                    self.serial += chunk
+                self.log.write_bytes(bytes(self.serial))
                 break
         if b'OK_LINUX_FAIL' in self.serial:
             raise RuntimeError('Linux guest failed: ' +
