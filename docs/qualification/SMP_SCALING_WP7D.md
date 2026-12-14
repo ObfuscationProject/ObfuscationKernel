@@ -220,6 +220,37 @@ the receipts are in ObfuscationEvidence.
   - Pinned with `taskset` to one host CPU and to two, it passes on all ten
     profiles. Before the fix it failed on the first profile.
 
+### CI fixes after PR 23
+
+- **`test_group_transition.py`, second ordering (`54285c0`).**
+  - CI failed on loongarch64: CPU 0 had 0 turns in its 20000 passes, and
+    the secondaries took 19999.
+  - Cause: the extension predicate did not ask for CPU 0's own turn, which
+    the final check requires. CPU 0 waits for the lock, so on a small host
+    it gets the lock just as a secondary's turn releases it for its window,
+    and the token refuses it.
+  - Fix: the model now runs until every outcome the check needs has
+    occurred. Past its minimum budget each side holds off while the other's
+    outcome is missing, and CPU 0 goes first when both are missing. CPU 0
+    may pass beyond its budget, for at most a minute, until it has a turn.
+  - Validation, housekeeping model alone, each profile:
+    - 300 runs pinned to one host CPU and 300 pinned to two: 6000/6000.
+      The pre-fix model, pinned to two CPUs, failed 81 of 3000.
+    - 140 runs on four CPUs shared with four busy loops: all pass.
+    - Whole binaries pinned to one and to two host CPUs: 20/20.
+    - CI shard 1 confined to four host CPUs: 19/19.
+- **hosted-models (native_vm) time (`55c694c`).**
+  - The job took about 25 minutes (main: about 2-3) and once hit the
+    30-minute timeout. The model runs take under a second.
+  - Cause: fe4d291 made the runner build every profile, each with and
+    without copy-on-write fork. That is twenty sanitized compiles of the
+    whole runtime, about 70 s each on a runner, where main does two.
+  - Fix: the runner builds four at a time, and CI splits the job into
+    three matrix entries (4, 3 and 3 profiles). Every profile and fork mode
+    is still built and run with the same sanitizer flags.
+  - Locally each group takes about 1m43s, and the full run 4m24s instead of
+    about 16 minutes.
+
 ### Merge of net-config and module ABI 85
 
 Kernel main `788ada8` (net-config, module ABI 84) and OS main `30bed7c`
