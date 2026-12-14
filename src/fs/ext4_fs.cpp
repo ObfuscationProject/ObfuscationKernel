@@ -87,7 +87,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node *node, bool mounting)
             return refused;
         }
     }
-    if (refused)
+    if (!refused)
     {
         // A release may have left a detached node to this holder: drain it.
         const auto finished = finish_operation();
