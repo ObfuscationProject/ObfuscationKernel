@@ -1,4 +1,4 @@
-"""Producer/consumer SDK85 requeue contract models; no target execution."""
+"""Producer/consumer SDK86 requeue contract models; no target execution."""
 from pathlib import Path
 import importlib.util
 import hashlib
@@ -80,7 +80,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
         for mutated in SDK_FIXTURES.nondeclaration_marker_sources(DECLARATIONS):
             self.profile.write_text(mutated)
             with self.subTest(mutation=mutated):
-                self.refused("(?:futex requeue|SDK85 contract markers must be unconditional and free of local macros|SDK85 contract markers cannot use physical line continuations)")
+                self.refused("(?:futex requeue|SDK86 contract markers must be unconditional and free of local macros|SDK86 contract markers cannot use physical line continuations)")
         # A documentary raw literal cannot substitute for a declaration, and
         # does not hide the real canonical declaration placed after it.
         self.profile.write_text('constexpr auto example = R"example(\n' +

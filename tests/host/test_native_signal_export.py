@@ -315,7 +315,7 @@ class NativeSignalProfile(unittest.TestCase):
             header.write_text(declaration)
             export_sdk.validate_module_abi(header)
 
-    def test_existing_native_contracts_require_real_typed_markers_and_ABI85(self):
+    def test_existing_native_contracts_require_real_typed_markers_and_ABI86(self):
         cases = ((export_sdk.COMMON_HEADERS, export_sdk.COMMON_HEADERS[0], COMMON_HEADER, export_sdk.validate_common_profile),
                  (export_sdk.UDP_PROFILE_HEADERS, export_sdk.UDP_PROFILE_HEADER, UDP_HEADER, export_sdk.validate_udp_profile),
                  (export_sdk.SHARED_FILE_PROFILE_HEADERS, export_sdk.SHARED_FILE_PROFILE_HEADER, SHARED_FILE_HEADER, export_sdk.validate_shared_file_profile),
@@ -784,7 +784,7 @@ class NativeSignalProfile(unittest.TestCase):
                                       asflag=[], cxxflag=[], arch='x86_64', headers=headers)
             for version in (46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 87):
                 module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
-                with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ABI85'):
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ABI86'):
                     export_sdk.export(args)
             module.write_text('inline constexpr u32 kernel_module_abi_version = 86;\n')
             uapi.write_text(UAPI_HEADER.replace('MINOR 17', 'MINOR 9'))

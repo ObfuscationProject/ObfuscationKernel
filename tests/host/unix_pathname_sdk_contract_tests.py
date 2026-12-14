@@ -1,4 +1,4 @@
-"""Private ABI85 pathname profile producer/consumer admission; no code loading."""
+"""Private ABI86 pathname profile producer/consumer admission; no code loading."""
 from pathlib import Path
 import importlib.util
 import tempfile

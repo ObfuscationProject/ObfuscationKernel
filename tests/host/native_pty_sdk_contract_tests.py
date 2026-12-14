@@ -1,4 +1,4 @@
-"""SDK85 producer/consumer raw PTY admission models; no target execution."""
+"""SDK86 producer/consumer raw PTY admission models; no target execution."""
 from pathlib import Path
 import hashlib
 import importlib.util
@@ -55,7 +55,7 @@ class NativePtySdkContract(unittest.TestCase):
         PRODUCER.validate_native_pty_profile(self.headers)
         CONSUMER.validate_native_pty_profile(self.headers)
 
-    def refused(self, diagnostic='(?:native PTY|ABI85|UAPI 0.17.0)'):
+    def refused(self, diagnostic='(?:native PTY|ABI86|UAPI 0.17.0)'):
         for validator in (PRODUCER.validate_native_pty_profile,
                           CONSUMER.validate_native_pty_profile):
             with self.assertRaisesRegex(ValueError, diagnostic):
@@ -146,7 +146,7 @@ class NativePtySdkContract(unittest.TestCase):
         for version in (82, 83, 84, 85, 87):
             self.module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
             with self.subTest(module_abi=version):
-                self.refused('ABI85')
+                self.refused('ABI86')
         self.module.write_text('inline constexpr u32 kernel_module_abi_version = 86;\n')
         for version in (16, 18):
             self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 17', f'MINOR {version}'))
