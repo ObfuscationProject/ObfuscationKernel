@@ -246,10 +246,13 @@ the receipts are in ObfuscationEvidence.
     without copy-on-write fork. That is twenty sanitized compiles of the
     whole runtime, about 70 s each on a runner, where main does two.
   - Fix: the runner builds four at a time, and CI splits the job into
-    three matrix entries (4, 3 and 3 profiles). Every profile and fork mode
-    is still built and run with the same sanitizer flags.
-  - Locally each group takes about 1m43s, and the full run 4m24s instead of
-    about 16 minutes.
+    five matrix entries of two profiles, whose four builds run at once.
+    Every profile and fork mode is still built and run with the same
+    sanitizer flags.
+  - Timings:
+    - a three-profile group took 4m56s on a runner (two rounds of builds);
+    - a two-profile group takes 53 s locally;
+    - the full run takes 4m24s locally instead of about 16 minutes.
 
 ### Merge of net-config and module ABI 85
 

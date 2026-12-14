@@ -44,16 +44,20 @@ jobs:
           - cpu_topology
           - smp_locks
         # The native VM model builds the whole runtime once per profile and
-        # fork mode (twenty sanitized builds of about a minute each): three
-        # jobs of at most eight builds, run four at a time, keep each job near
-        # the others' time without dropping a profile.
+        # fork mode (twenty sanitized builds of about a minute each): five
+        # jobs of two profiles, whose four builds run at once, keep each job
+        # near main's single-profile time without dropping a profile.
         include:
           - suite: native_vm
-            args: --arch i386,x86_64,aarch64,arm32
+            args: --arch i386,x86_64
           - suite: native_vm
-            args: --arch rv64,rv32,loongarch64
+            args: --arch aarch64,arm32
           - suite: native_vm
-            args: --arch mips,mips64,ppc
+            args: --arch rv64,rv32
+          - suite: native_vm
+            args: --arch loongarch64,mips
+          - suite: native_vm
+            args: --arch mips64,ppc
     steps:
       - uses: actions/checkout@v4
       # Some runners build their hosted binaries through a generated xmake project.
