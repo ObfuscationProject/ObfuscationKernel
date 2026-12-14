@@ -7,10 +7,11 @@ namespace ok::user::native
 {
 struct SyscallOriginTestAccess
 {
+    // The calling CPU's count of the per-CPU sequences; ~0 exhausts it.
     static u64 capture(SyscallOrigins &table, u64 next)
-    { const auto previous = table.capture_sequence_; table.capture_sequence_ = next; return previous; }
+    { return table.capture_sequence_.exchange_count(next == ~u64{0} ? smp::PerCpuSequence::limit : next); }
     static u64 image(SyscallOrigins &table, u64 next)
-    { const auto previous = table.image_sequence_; table.image_sequence_ = next; return previous; }
+    { return table.image_sequence_.exchange_count(next == ~u64{0} ? smp::PerCpuSequence::limit : next); }
 };
 }
 namespace
@@ -34,9 +35,9 @@ Group create(Kernel &kernel)
     p->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin + 4096, hw::page_read | hw::page_execute));
-    auto peer = kernel.scheduler().create_thread(p->pid(), p->threads()[0].context); CHECK(peer);
-    for (auto &thread : p->threads()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
-    p->threads()[0].native_active = false;
+    auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context); CHECK(peer);
+    for (auto &thread : p->thread_records()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
+    p->leader().native_active = false;
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     CHECK(kernel.scheduler().activate_thread(p->pid(), p->pid())); CHECK(kernel.posix().activate(p->pid()));
     native::runtime_kernel = &kernel; native::started = true;
@@ -120,7 +121,7 @@ void step_arm(Kernel &kernel, Group g, i32 fd, bool thumb = false)
     auto *thread = kernel.scheduler().find_thread(g.pid, g.reader);
     thread->native_frame = read_frame(fd, hw::user_begin + 1024, 3, thumb);
     mock::entry_trap = syscall_trap();
-    native::last_pid = native::last_tid = 0;
+
     const auto entries = mock::entries;
     expect(native::step(kernel)); expect(mock::entries == entries + 1);
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::pipe_read);
@@ -179,8 +180,13 @@ void lifecycle(Kernel &kernel, bool thumb)
     }
     mock::memory[captured.pc - instruction_bytes(thumb) - hw::user_begin] = std::byte{0xff};
     expect(native::syscall_origins.validate_restart(permit.value(), id, captured, wait));
-    // Numeric fd reuse wakes A spuriously. Rearm keeps capture and pinned A.
+    // Numeric fd reuse: the wait still holds A, so replacing the slot changes
+    // no endpoint count and wakes nobody (smp-scaling WP5; before, a spurious
+    // wake). A spurious completion (B data cannot satisfy A) rearms, keeping
+    // the capture and pinned A.
     leader(kernel, g); CHECK(kernel.posix().duplicate_to(b.value()[0], a.value()[0])); put(kernel, b.value()[1], 'B');
+    expect(thread->wait_registration.pending(wait.ticket) && binding(kernel, g).ticket.generation == wait.ticket.generation);
+    expect(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
     const auto entries = mock::entries; expect(native::step(kernel)); expect(mock::entries == entries);
     const auto rearmed = binding(kernel, g);
     expect(origin(kernel, g) == id && rearmed.ticket.generation > wait.ticket.generation);
@@ -195,11 +201,11 @@ void lifecycle(Kernel &kernel, bool thumb)
     expect(native::syscall_origins.validate_restart(permit.value(), id, captured, wait));
     const auto failed = native::replace_entry_stacks(native::entry_stacks, *p, [&] { return Status::denied("exec control"); });
     expect(!failed && !failed.committed && native::syscall_origins.validate_restart(permit.value(), id, captured, wait));
-    // Process compaction moves the canonical frame; no stored frame pointer is used.
+    // Reaping another process moves nothing: the frame stays where it was.
     auto *old_address = thread;
     native::release_process(kernel, first.pid); CHECK(kernel.scheduler().exit_process(first.pid, 0)); CHECK(kernel.scheduler().reap_orphans());
     p = kernel.scheduler().find(g.pid); thread = kernel.scheduler().find_thread(g.pid, g.reader);
-    expect(thread != old_address && origin(kernel, g) == id);
+    expect(thread == old_address && origin(kernel, g) == id);
     expect(native::syscall_origins.validate_restart(permit.value(), id, thread->native_frame, wait));
     // Actual runtime table replacement: failed destroy does not alter origins.
     mock::spaces_enabled = true; const auto previous_space = p->resources().native_space;
@@ -335,7 +341,7 @@ void consume_and_exec(Kernel &kernel, unsigned mode)
     {
         native::ExecRetirement retirement{*p, g.pid};
         auto replaced = native::replace_entry_stacks(native::entry_stacks, *p,
-            [&] { return kernel.posix().exec(g.pid, p->threads()[0].context, p->resources().memory); });
+            [&] { return kernel.posix().exec(g.pid, p->leader().context, p->resources().memory); });
         expect(replaced && replaced.committed); retirement.consume(kernel, *p);
         expect(!native::pipe_read_object(g.pid, g.reader).pool);
         auto image_retirement = native::ImageRetirementReservation::reserve(); CHECK(image_retirement);
@@ -351,12 +357,12 @@ void consume_and_exec(Kernel &kernel, unsigned mode)
         image.frame = read_frame(a.value()[0]);
         native::release(p->resources().native_space, p->resources().native_pages);
         CHECK(native::install(*p, image));
-        expect(!native::syscall_origins.live(native::syscall_origins.identity(*p, p->threads()[0])));
+        expect(!native::syscall_origins.live(native::syscall_origins.identity(*p, p->leader())));
         Group replacement{g.pid, g.pid}; step_arm(kernel, replacement, a.value()[0]);
         const auto replacement_id = origin(kernel, replacement);
         expect(replacement_id.image > id.image && replacement_id.capture > id.capture);
         expect(!native::syscall_origins.validate_restart(permit.value(), replacement_id,
-            p->threads()[0].native_frame, binding(kernel, replacement)));
+            p->leader().native_frame, binding(kernel, replacement)));
     }
     else if (mode == 2) { CHECK(native::retire_native_thread(*thread)); CHECK(kernel.scheduler().exit_thread(g.pid, g.reader)); native::prune_pipe_reads(kernel); }
     else if (mode == 3) { CHECK(native::set_result(*p, thread->native_frame, -4)); }
@@ -376,7 +382,7 @@ void shared_transaction(Kernel &kernel)
     auto g = create(kernel); auto a = kernel.posix().pipe(0), b = kernel.posix().pipe(0); CHECK(a && b);
     step_arm(kernel, g, a.value()[0]);
     auto *p = kernel.scheduler().find(g.pid);
-    auto made = kernel.scheduler().create_thread(g.pid, p->threads()[0].context); CHECK(made);
+    auto made = kernel.scheduler().create_thread(g.pid, p->leader().context); CHECK(made);
     auto *second = kernel.scheduler().find_thread(g.pid, made.value()); CHECK(native::prepare_native_thread(*second)); second->native_active = true;
     Group h{g.pid, made.value()}; step_arm(kernel, h, b.value()[0]);
     auto *first = kernel.scheduler().find_thread(g.pid, g.reader); second = kernel.scheduler().find_thread(h.pid, h.reader);
@@ -449,7 +455,7 @@ void immediate(Kernel &kernel)
         if (mode == 1) { CHECK(kernel.posix().fcntl(a.value()[0], posix::f_SETFL, posix::o_NONBLOCK)); }
         if (mode == 2) { CHECK(kernel.posix().fcntl(a.value()[0], posix::f_SETFL, 0)); put(kernel, a.value()[1], 'I'); }
         thread->native_frame = read_frame(a.value()[0], hw::user_begin + 1024, mode == 0 ? 0 : 3);
-        mock::entry_trap = syscall_trap(); native::last_pid = native::last_tid = 0;
+        mock::entry_trap = syscall_trap();
         const auto entries = mock::entries; expect(native::step(kernel)); expect(mock::entries == entries + 1);
         expect(!thread->syscall_pending && !native::pipe_read_object(g.pid, g.reader).pool);
         expect(!native::syscall_origins.live(origin(kernel, g)));

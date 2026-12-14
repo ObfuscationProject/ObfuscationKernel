@@ -1,5 +1,6 @@
 // poll/select readiness waits and wait4 child waits.
 #include "private.hpp"
+#include "ok/smp/hotplug.hpp"
 #include <ok/net/tcp_stream_poll.hpp>
 
 namespace ok::user::native
@@ -7,7 +8,7 @@ namespace ok::user::native
 inline namespace runtime_detail
 {
 constinit PollObjects poll_objects{page_pool, sched::max_processes};
-std::array<PollWaitIndex, sched::max_processes> poll_waits{};
+std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits{};
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait &wait)
 { return {object, wait.ticket, wait.request, wait.operation}; }
 constinit ChildWaitObjects child_wait_objects{page_pool, child_wait_capacity};
@@ -53,6 +54,7 @@ void emit_poll_arm(const PollWait &wait)
 } // namespace
 void cancel_poll(Kernel &kernel, memory::ObjectHandle object, std::string_view reason, i64 result)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     auto found = poll_objects.resolve(object);
     if (!found)
     {
@@ -70,6 +72,10 @@ void cancel_poll(Kernel &kernel, memory::ObjectHandle object, std::string_view r
             entry = {};
     if (wait.ticket.generation)
         static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
+    // Owner unlink (spec 4.3): the channels the poll watched drop its entries.
+    if (auto *process = kernel.scheduler().find(wait.pid))
+        if (auto *owner = kernel.scheduler().find_thread(wait.pid, wait.tid); owner && !owner->wait_registration.active())
+            kernel.scheduler().release_wait_links(*process, *owner);
     for (usize i = 0; i < wait.count; ++i)
         if (wait.descriptions[i] != sched::invalid_description)
             if (auto status = kernel.scheduler().release_description(wait.descriptions[i]); !status)
@@ -97,42 +103,151 @@ void cancel_poll(Kernel &kernel, sched::ProcessId pid)
             cancel_poll(kernel, entry.object);
 }
 
-
-void mark_poll_dirty(sched::WaitTicket ticket)
+// Ownership only, like the pipe and PTY prunes: drops a poll whose owner is
+// gone or whose wait was replaced. Readiness and timeouts are not evaluated
+// here; wakes and deadlines complete a poll and its owner settles it.
+void prune_poll_waits(Kernel &kernel)
 {
     for (const auto &entry : poll_waits)
     {
         if (!entry.pid) continue;
-        auto resolved = poll_objects.resolve(entry.object);
-        if (resolved && resolved.value()->ticket == ticket) { resolved.value()->dirty = true; return; }
+        const auto object = entry.object;
+        auto resolved = poll_objects.resolve(object);
+        if (!resolved) { runtime_failure = resolved.status(); continue; }
+        const auto &wait = *resolved.value();
+        const auto *process = kernel.scheduler().find(wait.pid);
+        const auto *thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
+        if (!process || !thread || !thread->native_active ||
+            process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited ||
+            thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket ||
+            (thread->wait_registration.active() &&
+             (thread->state != sched::ProcessState::blocked || thread->wait_reason != sched::ThreadWaitReason::poll)))
+            cancel_poll(kernel, object);
     }
 }
-// A poll over sockets only sleeps on their wait queues. A UDP descriptor
-// asking for output keeps the rescan: its writability follows transmit
-// credit, which signals no queue. Unconnected TCP streams have no queue.
-bool watch_poll_sockets(Kernel &kernel, PollWait &wait)
+
+
+namespace
 {
-    auto *thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-    if (!wait.count || !thread || !thread->wait_registration.pending(wait.ticket)) return false;
+// One wait channel a poll links (spec 4.3 poll_channels).
+struct PollChannel
+{
+    sched::ThreadWaitReason reason{};
+    u64 key{};
+};
+using PollChannels = std::array<PollChannel, sched::max_wait_links>;
+void add_channel(PollChannels &channels, usize &count, bool &unwatched, sched::ThreadWaitReason reason, u64 key)
+{
+    for (usize i = 0; i < count; ++i)
+        if (channels[i].reason == reason && channels[i].key == key) return;
+    // Two channels per descriptor at most (max_wait_links).
+    if (count == channels.size()) { unwatched = true; return; }
+    channels[count++] = {reason, key};
+}
+// The channels whose wakes cover every readiness source poll_ready consults
+// for the watched descriptors: pipe and UNIX stream buffers (read side,
+// write side, their peers' closes), a UNIX listener's accept queue, PTY
+// endpoints, the console input, UDP sockets (the receive-change pass, which
+// also follows transmit credit) and TCP streams (their wait pass). Regular
+// files, memfds and console output are always ready and need none. A source
+// without a channel sets `unwatched` and that poll re-evaluates on a timer:
+// a TCP stream with no endpoint yet (always ready unless only exceptional
+// conditions are selected) or a description kind no channel serves.
+usize poll_channels(Kernel &kernel, const PollWait &wait, PollChannels &channels, bool &unwatched)
+{
+    using Reason = sched::ThreadWaitReason;
+    auto &scheduler = kernel.scheduler();
+    usize count = 0;
     for (usize i = 0; i < wait.count; ++i)
     {
-        const auto *description = kernel.scheduler().open_description(wait.descriptions[i]);
-        if (!description) return false;
+        const auto id = wait.descriptions[i];
+        if (wait.fds[i].fd < 0 || id == sched::invalid_description) continue;
+        const auto *description = scheduler.open_description(id);
+        if (!description || !description->references) continue;
+        const auto requested = static_cast<u16>(wait.fds[i].events);
+        const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
         if (description->native_tcp_handle)
         {
-            // The stream queues signal a poll through this notice.
-            kernel.native_tcp_waits().set_foreign_notice(nullptr, [](void *, sched::WaitTicket ticket) { mark_poll_dirty(ticket); });
-            if (!kernel.native_tcp_waits().watch(description->native_tcp_handle, thread->wait_registration)) return false;
+            const net::ServiceScope net;
+            if (const auto key = kernel.native_tcp_waits().poll_channel(description->native_tcp_handle))
+                add_channel(channels, count, unwatched, Reason::tcp_stream, *key);
+            else unwatched = true;
         }
         else if (description->native_udp_handle)
+            add_channel(channels, count, unwatched, Reason::udp_receive, udp_poll_channel(description->native_udp_handle));
+        else if (description->pty_endpoint)
         {
-            if ((static_cast<u16>(wait.fds[i].events) & (OK_POLLOUT | wait.write_normal)) ||
-                !watch_udp_socket(*thread, description->native_udp_handle))
-                return false;
+            const auto key = sched::SchedulerState::pty_wait_key(description->pty_endpoint);
+            add_channel(channels, count, unwatched, Reason::pty_read, key);
+            if (output) add_channel(channels, count, unwatched, Reason::pty_write, key);
         }
-        else return false;
+        else if (description->native_shared_file) {}
+        else if (scheduler.is_unix_socket(id) && description->pipe == sched::invalid_description)
+            add_channel(channels, count, unwatched, Reason::pipe_read, sched::SchedulerState::unix_listener_wait_key(id));
+        else if (description->pipe != sched::invalid_description)
+        {
+            if (description->readable) add_channel(channels, count, unwatched, Reason::pipe_read, description->pipe);
+            if (description->writable)
+                add_channel(channels, count, unwatched, Reason::pipe_write,
+                            description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
+                                                                                         : description->pipe);
+        }
+        else if (description->input_console)
+            add_channel(channels, count, unwatched, Reason::console_read, wait.console_epoch);
+        else if (const auto key = description->node ? display_node_wait_key(description->node->display_node()) : 0)
+            add_channel(channels, count, unwatched, Reason::device_read, key);
+        else if (description->console || description->node) {}
+        else unwatched = true;
     }
-    return true;
+    return count;
+}
+// How soon a poll some of whose sources have no channel re-evaluates.
+constexpr u64 poll_retry_ns = 10'000'000;
+} // namespace
+// Arms a poll's wait (spec 4.3 A3): registers it, links every watched
+// channel, then checks readiness again. A waker sets its condition before it
+// scans its bucket, and the poll linked before it checked: either the check
+// sees the condition or the waker sees the entry. Returns the ready count
+// of that check (non-zero: the caller completes the poll now and cancels the
+// wait), or 0 once the wait is armed with its timeout.
+Result<usize> arm_poll(Kernel &kernel, sched::ThreadControlBlock &thread, memory::ObjectHandle object, PollWait &wait,
+                       bool rearm)
+{
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto &scheduler = kernel.scheduler();
+    auto registration = scheduler.register_current_wait(sched::ThreadWaitReason::poll, 0);
+    if (!registration) return registration.status();
+    const auto previous = wait.ticket;
+    wait.ticket = registration.value();
+#ifdef OK_PRIVATE_POLL_MASK
+    if (!rearm && !poll_signal_masks.bind(thread, object, wait.ticket))
+        return Status::invalid_argument("poll signal mask is not admitted");
+    if (rearm) poll_signal_masks.rebind(thread, object, previous, wait.ticket);
+#else
+    static_cast<void>(thread); static_cast<void>(object); static_cast<void>(previous); static_cast<void>(rearm);
+#endif
+    PollChannels channels{};
+    bool channel_less = false;
+    const usize count = poll_channels(kernel, wait, channels, channel_less);
+    // A link the exhausted pool refused counts unqueued there.
+    bool linked = true;
+    for (usize i = 0; i < count; ++i)
+        if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key)) linked = false;
+    wait.unwatched = channel_less || !linked;
+    if (wait.unwatched)
+    {
+        // No wake reaches a source without an entry: re-evaluate on a timer.
+        // A source no channel covers is no exhaustion: it counts poll_retry.
+        if (const auto cpu = smp::current_cpu(); channel_less && cpu < smp::max_cpus)
+            smp::detail::owner_add(smp::evidence_cpus[cpu].poll_retries);
+        if (auto now = arch::monotonic_nanoseconds(); now)
+            static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, now.value() + poll_retry_ns,
+                                                          sched::DeadlineAction::retry));
+    }
+    if (wait.timeout.armed()) static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timeout.deadline()));
+    auto ready = poll_ready(kernel, wait);
+    if (!ready) return ready.status();
+    return ready.value();
 }
 template <posix::ReadinessPolicy Policy>
 Result<posix::DescriptorReadiness> retained_description_readiness(
@@ -141,10 +256,12 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     const auto *description = kernel.scheduler().open_description(id);
     if (!description || !description->references)
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    if (!description->native_tcp_handle && !description->native_udp_handle)
+        return kernel.posix().poll_description<Policy>(id, requested);
+    // Socket state belongs to the network services (net/service_gate.hpp).
+    const net::ServiceScope net;
     if (description->native_tcp_handle)
         return net::native_tcp_descriptor_readiness(kernel.native_tcp(), description->native_tcp_handle, requested);
-    if (!description->native_udp_handle)
-        return kernel.posix().poll_description<Policy>(id, requested);
     const auto joined = kernel.native_udp_executor().readiness(
         kernel.native_udp(), description->native_udp_handle);
     return net::native_udp_descriptor_readiness(joined, description->readable,
@@ -251,18 +368,18 @@ bool poll_output(const hw::AddressSpace &space, const PollWait &wait)
             const auto width = wait.sets.word_bytes;
             for (usize i = 0; i < width; ++i)
                 bytes[i] = static_cast<u8>(u64{wait.ready_sets[set]} >> (8 * (wait.big_endian ? width - 1 - i : i)));
-            if (!hw::copy_to_user(space, wait.sets.output[set], bytes.data(), width)) return false;
+            if (!uaccess::copy_to_user(space, wait.sets.output[set], bytes.data(), width)) return false;
         }
         return true;
     }
-    if (!wait.linux_events && !hw::user_range(space, wait.output, wait.count * sizeof(ok_pollfd), true))
+    if (!wait.linux_events && !uaccess::user_range(space, wait.output, wait.count * sizeof(ok_pollfd), true))
         return false;
     for (usize i = 0; i < wait.count; ++i)
     {
         const auto value = static_cast<u16>(wait.fds[i].revents);
         const std::array<u8, 2> bytes{static_cast<u8>(value >> (wait.big_endian ? 8 : 0)),
                                       static_cast<u8>(value >> (wait.big_endian ? 0 : 8))};
-        if (!hw::copy_to_user(space, wait.output + i * sizeof(ok_pollfd) + offsetof(ok_pollfd, revents),
+        if (!uaccess::copy_to_user(space, wait.output + i * sizeof(ok_pollfd) + offsetof(ok_pollfd, revents),
                               bytes.data(), bytes.size()))
             return false;
     }
@@ -280,7 +397,7 @@ namespace
 bool child_wait_output_valid(const sched::ProcessControlBlock &process, const ChildWaitRequest &request)
 {
     return !request.siginfo && !request.output ? true :
-        hw::user_range(process.resources().native_space, request.output, request.siginfo ? 128 : 4, true);
+        uaccess::user_range(process.resources().native_space, request.output, request.siginfo ? 128 : 4, true);
 }
 } // namespace
 i64 child_wait_probe(Kernel &kernel, sched::ProcessId pid, const ChildWaitRequest &request, ChildWaitReport *report)
@@ -437,7 +554,7 @@ i64 complete_child_wait(Kernel &kernel, sched::ProcessId pid, const ChildWaitReq
     const auto *parent = kernel.scheduler().find(pid);
     if (!parent) return -3;
     if (request.siginfo || (ready && request.output))
-        if (!hw::copy_to_user(parent->resources().native_space, request.output, bytes.data(), request.siginfo ? 128 : 4))
+        if (!uaccess::copy_to_user(parent->resources().native_space, request.output, bytes.data(), request.siginfo ? 128 : 4))
             return -14;
     return request.siginfo ? 0 : ready;
 }
@@ -483,8 +600,7 @@ i64 start_child_wait(Kernel &kernel, sched::ProcessId pid, const ChildWaitReques
     ChildWaitReport report{};
     const auto ready = child_wait_probe(kernel, pid, request, &report);
     if (ready != -11) return complete_child_wait(kernel, pid, request, ready, report);
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : child_waits) if (!entry.pid) { slot = &entry; break; }
+    PollWaitIndex *slot = lease_wait_slot(child_waits, *thread);
     if (!slot) return -12;
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return error(status);
@@ -527,11 +643,12 @@ void finish_poll_timeout(const hw::AddressSpace &space, const PollTimeoutOutput 
     }
     // Linux poll_select_finish ignores timeout copyout failure when there is no
     // signal restart. It must never replace the descriptor operation's result.
-    static_cast<void>(hw::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
+    static_cast<void>(uaccess::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
 }
 
 i64 begin_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, sched::SignalMask requested)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #ifdef OK_PRIVATE_POLL_MASK
     auto *process = kernel.scheduler().find(pid);
     auto *thread = kernel.scheduler().current_thread();
@@ -547,6 +664,7 @@ i64 begin_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, sched::SignalMa
 }
 void finish_poll_signal_mask(Kernel &kernel, sched::ProcessId pid, bool complete)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
 #ifdef OK_PRIVATE_POLL_MASK
     auto *thread = kernel.scheduler().current_thread();
     if (complete && thread && thread->owner == pid) poll_signal_masks.restore(*thread);
@@ -574,9 +692,19 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
         return finish(-22);
     for (const auto &candidate : poll_waits)
         if (candidate.pid == pid && candidate.tid == current->tid) return finish(-22);
-    PollWaitIndex *entry = nullptr;
-    for (auto &candidate : poll_waits)
-        if (candidate.pid == 0) { entry = &candidate; break; }
+    // The console's readiness reads the console lease leader's process
+    // record (another process), and seat0's is kernel lock state: a free
+    // poll of a console or a display, input or seat node runs again under
+    // the kernel lock, before anything changed (WP7a).
+    if (smp::in_kernel_free())
+        for (const auto &descriptor : request.descriptors)
+            if (const auto *slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
+                if (const auto *open = kernel.scheduler().open_description(slot->description);
+                    open && (open->console || open->input_console ||
+                             (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)) &&
+                    smp::request_locked_retry())
+                    return 0;
+    PollWaitIndex *entry = lease_wait_slot(poll_waits, *current);
     if (!entry) return finish(-12);
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return finish(error(status));
@@ -631,20 +759,22 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
         if (wait->timeout.complete(now.value(), armed.value()))
             return done(poll_output(space, *wait) ? 0 : -14);
     }
-    auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::poll, 0);
-    if (!registration)
-        return done(error(registration.status()));
-    wait->ticket = registration.value();
-#ifdef OK_PRIVATE_POLL_MASK
-    if (!poll_signal_masks.bind(*current, object, wait->ticket)) return done(-22);
-#endif
-    *entry = {pid, current->tid, object};
-    wait->socket_only = watch_poll_sockets(kernel, *wait);
+    auto armed = arm_poll(kernel, *current, object, *wait, false);
+    if (!armed) return done(armed.status().code() == StatusCode::invalid_argument ? -22 : error(armed.status()));
+    // Ready between the first check and the links: complete now.
+    if (armed.value()) return done(poll_output(space, *wait) ? static_cast<i64>(armed.value()) : -14);
     if (process->resources().personality == Personality::linux && (wait->select_sets || wait->linux_events))
     {
         wait->syscall = poll_syscall_number(current->native_frame, wait->select_sets);
         wait->resume = current->native_frame.pc;
     }
+    // Published only once armed, as the pipe, PTY and child waits are: since
+    // WP7a a free poll arms without the kernel lock while housekeeping's
+    // prune_poll_waits runs under it on another CPU, and a published entry
+    // whose ticket is not yet the thread's looks replaced to the prune, which
+    // would cancel the poll under its arm (freeing the object and dropping the
+    // channel link the arm just made: a lost wake).
+    *entry = {pid, current->tid, object};
     emit_poll_arm(*wait);
     complete = false;
     return 0;
@@ -661,7 +791,7 @@ i64 begin_select(Kernel &kernel, sched::ProcessId pid, const SelectRequest &requ
 {
     static_assert(sched::max_process_fds == 32, "Select mask must follow descriptor table growth");
     auto *process = kernel.scheduler().find(pid);
-    if (!process || process->threads().empty() || kernel.scheduler().current_pid() != pid ||
+    if (!process || process->record_count() == 0 || kernel.scheduler().current_pid() != pid ||
         request.sets.count > sched::max_process_fds ||
         (request.sets.word_bytes != 4 && request.sets.word_bytes != 8)) return -22;
     const auto allowed = request.sets.count == 32 ? ~u32{0} : request.sets.count ? (u32{1} << request.sets.count) - 1 : 0;
@@ -691,4 +821,179 @@ i64 begin_select(Kernel &kernel, sched::ProcessId pid, const SelectRequest &requ
     readiness.read_normal = readiness.write_normal = 0;
     return begin_readiness_wait(kernel, pid, readiness, complete, &request.sets);
 }
+
+inline namespace runtime_detail
+{
+namespace
+{
+// resume_poll (spec 4.4): the owner re-runs poll_ready after its wait
+// completed. Readiness or the timeout produces the result; otherwise the
+// readiness that woke it was consumed by a peer meanwhile and the poll
+// re-arms (Linux do_poll), which is a documented change from completing on
+// the wake. A wait cancelled or interrupted some other way drops the object
+// and the call is dispatched again, as before.
+std::optional<i64> resume_poll(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
+                               memory::ObjectHandle object, bool &complete)
+{
+    auto resolved = poll_objects.resolve(object);
+    if (!resolved)
+    {
+        runtime_failure = resolved.status();
+        return error(resolved.status());
+    }
+    auto &wait = *resolved.value();
+    const auto completion = thread.wait_registration.completion();
+    if (wait.pid != process.pid() || wait.tid != thread.tid || thread.wait_registration.active() ||
+        thread.wait_registration.ticket() != wait.ticket ||
+        (completion != sched::WaitCompletion::ready && completion != sched::WaitCompletion::timeout))
+    {
+        cancel_poll(kernel, object);
+        return std::nullopt;
+    }
+    auto &space = process.resources().native_space;
+    const auto now = arch::monotonic_nanoseconds();
+    if (!now)
+    {
+        cancel_poll(kernel, object);
+        return error(now.status());
+    }
+    auto ready = poll_ready(kernel, wait);
+    const bool expired = wait.timeout.armed() && now.value() >= wait.timeout.deadline();
+    if (ready && ready.value() == 0 && !expired)
+    {
+        auto armed = arm_poll(kernel, thread, object, wait, true);
+        if (armed && !armed.value())
+        {
+            complete = false;
+            return 0;
+        }
+        if (!armed)
+        {
+            const auto result = error(armed.status());
+            cancel_poll(kernel, object, "error", result);
+            return result;
+        }
+        ready = armed.value();
+    }
+    i64 result = ready ? static_cast<i64>(ready.value()) : error(ready.status());
+    if (ready && !poll_output(space, wait)) result = -14;
+    finish_poll_timeout(space, wait.timeout_output, now.value());
+    cancel_poll(kernel, object, ready && !ready.value() ? "timeout" : "ready", result);
+    return result;
+}
+// Deadline sleep (spec 4.4): a timed-out wait returns 0. Any other end of
+// the wait (a cancel) drops the deadline and dispatches the call again.
+std::optional<i64> resume_sleep(sched::ThreadControlBlock &thread)
+{
+    const bool timed_out = thread.wait_registration.completion() == sched::WaitCompletion::timeout;
+    thread.native_deadline.cancel();
+    if (!timed_out) return std::nullopt;
+    return 0;
+}
+} // namespace
+
+std::optional<i64> resume_owned_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                     sched::ThreadControlBlock &thread, bool &complete)
+{
+    if (thread.wait_registration.active()) return std::nullopt;
+    if (const auto object = poll_object(process.pid(), thread.tid); object.pool)
+        return resume_poll(kernel, process, thread, object, complete);
+    if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
+        return resume_futex(kernel, process, thread, object);
+    if (thread.native_deadline.armed()) return resume_sleep(thread);
+    if (free_hotplug_result(thread)) return cpu_control_resume(thread);
+    return std::nullopt;
+}
+
+bool free_owned_wait(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread)
+{
+    return !thread.wait_registration.active() &&
+           (futex_object(process.pid(), thread.tid).pool || thread.native_deadline.armed() ||
+            free_hotplug_result(thread));
+}
+
+// A cpuN/online write whose request the CPU 0 service finished (WP7b): its
+// result waits in the writer's own record, consumed once by ticket.
+bool free_hotplug_result(const sched::ThreadControlBlock &thread)
+{
+    return thread.syscall_pending && thread.entry_stack.pool && smp::hotplug::finished(thread.entry_stack.slot);
+}
+
+std::optional<i64> resume_free_wait(Kernel &kernel, sched::ProcessControlBlock &process,
+                                    sched::ThreadControlBlock &thread)
+{
+    if (thread.wait_registration.active()) return std::nullopt;
+    if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
+        return resume_futex(kernel, process, thread, object);
+    if (thread.native_deadline.armed()) return resume_sleep(thread);
+    if (free_hotplug_result(thread)) return cpu_control_resume(thread);
+    return std::nullopt;
+}
+
+namespace
+{
+// Whether some producer still owes a wake to a channel of `wait` (spec
+// 4.10): a pipe, UNIX, PTY or console producer marked the channel under the
+// condition's lock and has not returned from wake_waiters yet; a UDP or TCP
+// slot moved and the network pass has not visited it yet (its change flag,
+// read under the network service gate like the readiness itself).
+bool poll_wake_owed(Kernel &kernel, const PollWait &wait)
+{
+    using Reason = sched::ThreadWaitReason;
+    PollChannels channels{};
+    bool unwatched = false;
+    const usize count = poll_channels(kernel, wait, channels, unwatched);
+    auto &scheduler = kernel.scheduler();
+    sched::OwedWakes::reader_fence();
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto &channel = channels[i];
+        if (channel.reason == Reason::udp_receive)
+        {
+            const net::ServiceScope net;
+            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key)) || udp_executor_wake_owed(kernel))
+                return true;
+        }
+        else if (channel.reason == Reason::tcp_stream)
+        {
+            const net::ServiceScope net;
+            if (kernel.native_tcp_waits().wake_owed(channel.key)) return true;
+        }
+        else if (scheduler.wake_owed(channel.reason, channel.key))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
+void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen)
+{
+    auto *thread = kernel.scheduler().current_thread();
+    if (!thread || thread->tid != chosen.tid || thread->state != sched::ProcessState::blocked ||
+        thread->wait_reason != sched::ThreadWaitReason::poll || !thread->wait_registration.active())
+        return;
+    const auto object = poll_object(chosen.pid, chosen.tid);
+    if (!object.pool) return;
+    auto resolved = poll_objects.resolve(object);
+    if (!resolved || !thread->wait_registration.pending(resolved.value()->ticket)) return;
+    auto &wait = *resolved.value();
+    // A source with no channel entry is re-evaluated by its retry timer, not
+    // woken: readiness there is no missing wake.
+    if (wait.unwatched) return;
+    const auto ready = poll_ready(kernel, wait);
+    if (ready && ready.value() == 0) return;
+    // Exact (spec 4.10). A producer marks the channel (or its change flag
+    // stands) from before its commit is visible until its wake_waiters
+    // returned. While some producer owes a channel of this wait its wake, the
+    // verdict waits: the wait stays parked like an unready one, and either
+    // that wake completes it or a later probe, after the mark settled, finds
+    // it still pending and counts it. With no wake owed, readiness that the
+    // read above saw came from a producer whose wake already returned without
+    // completing this wait: a lost wake, counted when this completion is the
+    // one that ends the wait (a wake that beat it is no loss).
+    if (poll_wake_owed(kernel, wait)) return;
+    if (kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, wait.ready_source))
+        smp::count_check(smp::KernelCheck::poll_audit_ready, "poll audit: readiness without a wake");
+}
+} // namespace runtime_detail
 } // namespace ok::user::native

@@ -1,5 +1,5 @@
 #include "ok/posix/posix.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
 namespace ok::posix
 {
@@ -20,41 +20,48 @@ Status PosixService::initialize(fs::VirtualFileSystem &vfs, driver::ConsoleDrive
 }
 sched::ProcessId PosixService::getpid() const
 {
-    if (const auto *caller = section_caller()) return caller->process->pid();
+    if (const auto bound = caller(); bound.process) return bound.process->pid();
     return scheduler_ == nullptr ? 0 : scheduler_->current_pid();
 }
 sched::ThreadId PosixService::gettid() const
 {
-    if (const auto *caller = section_caller()) return caller->thread->tid;
+    if (const auto bound = caller(); bound.process) return bound.thread->tid;
     return scheduler_ == nullptr ? 0 : scheduler_->current_tid(smp::current_cpu());
 }
-void PosixService::bind_section_caller(smp::CpuId cpu, sched::ProcessControlBlock &process,
-                                       sched::ThreadControlBlock &thread)
+void PosixService::bind_cpu_caller(smp::CpuId cpu, sched::ProcessControlBlock &process,
+                                   sched::ThreadControlBlock &thread)
 {
-    // The pointers are taken under the kernel lock, by the section's own CPU.
-    smp::check_exclusive("PosixService::bind_section_caller");
+    // The pointers are taken under the kernel lock, by the caller's own CPU.
+    smp::check_bkl("PosixService::bind_cpu_caller");
     if (cpu != smp::current_cpu())
-        smp::count_exclusive_violation("PosixService::bind_section_caller for another CPU");
-    if (cpu < section_callers_.size()) section_callers_[cpu] = {&process, &thread};
+        smp::count_bkl_violation("PosixService::bind_cpu_caller for another CPU");
+    if (cpu < cpu_callers_.size()) cpu_callers_[cpu] = {&process, &thread};
 }
-void PosixService::unbind_section_caller(smp::CpuId cpu)
+void PosixService::unbind_cpu_caller(smp::CpuId cpu)
 {
-    // Inside the section, before it ends: only this CPU reads its entry.
-    if (cpu < section_callers_.size()) section_callers_[cpu] = {};
+    // Before the binding's scope ends: only this CPU reads its entry.
+    if (cpu < cpu_callers_.size()) cpu_callers_[cpu] = {};
 }
-const PosixService::SectionCaller *PosixService::section_caller() const
+PosixService::CpuCaller PosixService::caller() const
 {
     const auto cpu = smp::current_cpu();
-    return cpu < section_callers_.size() && section_callers_[cpu].process ? &section_callers_[cpu] : nullptr;
+    if (cpu >= cpu_callers_.size()) return {};
+    if (cpu_callers_[cpu].process) return cpu_callers_[cpu];
+    // The thread this CPU runs: its slot never moves or frees while it does.
+    if (scheduler_ == nullptr || cpu >= scheduler_->cpu_count()) return {};
+    const auto &slot = scheduler_->cpu_slot(cpu);
+    if (!slot.occupied() || !slot.process || !slot.thread || slot.process->pid() != slot.pid ||
+        slot.thread->tid != slot.tid)
+        return {};
+    return {slot.process, slot.thread};
 }
 void PosixService::boot_fallback([[maybe_unused]] const char *site) const
 {
-    // A10: a section, or a dispatch for a user caller once the runtime armed
-    // its checks, has a caller of its own that the boot state would replace.
+    // A10: a dispatch for a user caller once the runtime armed its checks
+    // has a caller of its own that the boot state would replace.
     if constexpr (smp::lock_debug_enabled)
-        if (smp::in_section() ||
-            (smp::exclusive_armed.load(std::memory_order_relaxed) && syscall::dispatch_caller() != 0))
-            smp::count_exclusive_violation(site);
+        if (smp::bkl_checks_armed.load(std::memory_order_relaxed) && syscall::dispatch_caller() != 0)
+            smp::count_bkl_violation(site);
 }
 sched::ProcessId PosixService::getppid() const
 {
@@ -83,7 +90,7 @@ Status PosixService::setpgid(i32 pid, i32 group)
 }
 sched::ProcessResources &PosixService::resources()
 {
-    if (const auto *caller = section_caller()) return caller->process->resources();
+    if (const auto bound = caller(); bound.process) return bound.process->resources();
     if (scheduler_ == nullptr)
         return unbound_resources_;
     auto *process = scheduler_->find(getpid());
@@ -93,7 +100,7 @@ sched::ProcessResources &PosixService::resources()
 }
 const sched::ProcessResources &PosixService::resources() const
 {
-    if (const auto *caller = section_caller()) return caller->process->resources();
+    if (const auto bound = caller(); bound.process) return bound.process->resources();
     if (scheduler_ == nullptr)
         return unbound_resources_;
     const auto *process = scheduler_->find(getpid());
@@ -103,21 +110,21 @@ const sched::ProcessResources &PosixService::resources() const
 }
 sched::ThreadLocalState &PosixService::thread_local_state()
 {
-    if (const auto *caller = section_caller()) return caller->thread->tls;
+    if (const auto bound = caller(); bound.process) return bound.thread->tls;
     auto *process = scheduler_ == nullptr ? nullptr : scheduler_->find(getpid());
-    if (process == nullptr || process->threads().empty())
+    if (process == nullptr || process->record_count() == 0)
     {
         boot_fallback("PosixService::thread_local_state boot fallback");
         return boot_tls_;
     }
-    for (auto &thread : process->threads())
+    for (auto &thread : process->thread_records())
         if (thread.tid == scheduler_->current_tid(smp::current_cpu()))
             return thread.tls;
-    return process->threads()[0].tls;
+    return process->leader().tls;
 }
 user::Credentials PosixService::user_credentials() const
 {
-    if (const auto *caller = section_caller()) return caller->process->credentials();
+    if (const auto bound = caller(); bound.process) return bound.process->credentials();
     const auto *process = scheduler_ == nullptr ? nullptr : scheduler_->find(getpid());
     return process == nullptr ? boot_credentials_ : process->credentials();
 }
@@ -172,14 +179,49 @@ usize PosixService::open_file_count() const
 PosixService::FileDescriptor *PosixService::descriptor(Fd fd)
 {
     const auto *slot = resources().files.entry(fd);
-    return scheduler_ == nullptr || slot == nullptr || !slot->used ? nullptr
-                                                                   : scheduler_->open_description(slot->description);
+    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
+        return nullptr;
+    return scheduler_->open_description(slot->description);
 }
 const PosixService::FileDescriptor *PosixService::descriptor(Fd fd) const
 {
     const auto *slot = resources().files.entry(fd);
-    return scheduler_ == nullptr || slot == nullptr || !slot->used ? nullptr
-                                                                   : scheduler_->open_description(slot->description);
+    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
+        return nullptr;
+    return scheduler_->open_description(slot->description);
+}
+sched::PinnedDescription PosixService::pin(Fd fd) const
+{
+    if (scheduler_ == nullptr) return {};
+    // Only the caller's own thread closes a single-threaded process's slots.
+    const auto bound = caller();
+    const bool shared = !bound.process || bound.process->live_count() > 1;
+    // The pin changes only the description's reference, never the table. An
+    // expectation (a free call's) pins its own description or none.
+    std::optional<u16> required{};
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size() && expectations_[cpu].fd >= 0 &&
+                                             expectations_[cpu].fd == fd)
+        required = expectations_[cpu].id;
+    return scheduler_->pin_descriptor(const_cast<sched::ProcessResources &>(resources()), fd, shared, required);
+}
+void PosixService::expect_description(Fd fd, u16 id)
+{
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size()) expectations_[cpu] = {fd, id};
+}
+const sched::OpenFileDescription *PosixService::expected_description(Fd fd) const
+{
+    return descriptor(fd);
+}
+void PosixService::end_expectation()
+{
+    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size()) expectations_[cpu] = {};
+}
+bool PosixService::expectation_refuses(Fd fd, u16 id) const
+{
+    const auto cpu = smp::current_cpu();
+    if (cpu >= expectations_.size()) return false;
+    const auto &expected = expectations_[cpu];
+    return expected.fd >= 0 && expected.fd == fd && expected.id != id;
 }
 Result<Fd> PosixService::allocate_fd(Fd minimum)
 {
@@ -190,7 +232,41 @@ Result<Fd> PosixService::allocate_fd(Fd minimum)
             return static_cast<Fd>(i);
     return Status::process_file_limit("file descriptor table full");
 }
-Result<fs::ResolveContext> PosixService::path_context(Fd dirfd, std::string_view path)
+Result<HeldResolveContext> PosixService::cwd_context(fs::ResolveContext context)
+{
+    auto &owned = resources();
+    for (usize attempt = 0; attempt < cwd_retain_attempts; ++attempt)
+    {
+        fs::PathHandle start{};
+        {
+            const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+            start = {owned.cwd_node, owned.cwd_mount_id};
+        }
+        context.start = start;
+        if (!start.node)
+            return HeldResolveContext{context, nullptr};
+        const auto retained = start.node->retain();
+        bool current{};
+        {
+            const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+            current = owned.cwd_node == start.node && owned.cwd_mount_id == start.mount_id;
+        }
+        if (retained && current)
+            return HeldResolveContext{context, start.node};
+        if (retained) static_cast<void>(start.node->release());
+        else if (current) return retained;
+    }
+    return Status::busy("current directory kept changing during the path walk setup");
+}
+
+// The walk's start is retained for the walk (spec 3.7). A dirfd's node is
+// retained through the pin, which keeps the description (and its node
+// reference) live meanwhile. The cwd is read under the files lock and
+// retained outside it (a provider's retain may enter its gate), then
+// rechecked: a chdir in between gives the stale reference back and the read
+// is repeated. Provider nodes live in their filesystem's pool while it is
+// mounted, and a mount that holds a cwd cannot be detached.
+Result<HeldResolveContext> PosixService::path_context(Fd dirfd, std::string_view path)
 {
     if (!initialized_ || !vfs_)
         return Status::not_initialized("POSIX service not initialized");
@@ -198,13 +274,11 @@ Result<fs::ResolveContext> PosixService::path_context(Fd dirfd, std::string_view
         return Status::not_found("empty pathname");
     fs::ResolveContext context{.credentials = credentials(), .check_search = true};
     if (path.front() == '/')
-        return context;
+        return HeldResolveContext{context, nullptr};
     if (dirfd == at_FDCWD)
-    {
-        context.start = {resources().cwd_node, resources().cwd_mount_id};
-        return context;
-    }
-    auto *entry = descriptor(dirfd);
+        return cwd_context(context);
+    auto pinned = pin(dirfd);
+    auto *entry = pinned.get();
     if (!entry || !entry->used || !entry->node)
         return Status::bad_descriptor("bad directory file descriptor");
     auto metadata = entry->node->query_metadata();
@@ -212,8 +286,10 @@ Result<fs::ResolveContext> PosixService::path_context(Fd dirfd, std::string_view
         return metadata.status();
     if (metadata.value().type != fs::NodeType::directory)
         return Status::not_directory("file descriptor is not a directory");
+    if (auto status = entry->node->retain(); !status)
+        return status;
     context.start = {entry->node, entry->mount_id};
-    return context;
+    return HeldResolveContext{context, entry->node};
 }
 
 Result<fs::PathReference> PosixService::resolve_node(Fd dirfd, std::string_view path, fs::FinalComponent policy)
@@ -226,9 +302,10 @@ Result<fs::PathReference> PosixService::resolve_node(Fd dirfd, std::string_view 
 
 Status PosixService::copy_descriptor(Fd source, Fd target, u32 flags)
 {
-    auto *entry = resources().files.entry(source);
-    if (scheduler_ == nullptr || entry == nullptr || !entry->used)
+    // The source stays pinned until the target holds its own reference.
+    const auto pinned = pin(source);
+    if (scheduler_ == nullptr || !pinned || !pinned->used)
         return Status::invalid_argument("bad file descriptor");
-    return scheduler_->install_descriptor(resources(), target, entry->description, (flags & o_CLOEXEC) != 0);
+    return scheduler_->install_descriptor(resources(), target, pinned.id(), (flags & o_CLOEXEC) != 0);
 }
 } // namespace ok::posix

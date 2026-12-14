@@ -19,8 +19,7 @@ keeping descriptor flags and tables independent. Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,
 write, seek and directory read together with its provider call, and around
 `F_GETFL`/`F_SETFL`; a node-backed `read(2)` staged in 4 KiB chunks holds it
-across all of them. No path holds two. An `F_SETFL` that changes `O_APPEND`
-first drains every kernel section. Last close releases the open
+across all of them. No path holds two. Last close releases the open
 description. `exec` closes only CLOEXEC descriptors and preserves cwd/identity.
 Legacy descriptor-table metadata helpers reject copying or closing live
 descriptions; those operations must go through the scheduler to maintain counts.

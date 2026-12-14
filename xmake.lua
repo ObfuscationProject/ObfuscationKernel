@@ -40,10 +40,10 @@ option("kernel_gui")
     set_description("Enable the normal-mode kernel GUI desktop")
 option_end()
 
-option("smp_sections")
+option("smp_unlocked")
     set_default(true)
     set_showmenu(true)
-    set_description("Run converted syscalls as kernel sections without the big kernel lock (x86_64, aarch64, rv64)")
+    set_description("Run the native step and the unlocked syscall rows without the big kernel lock; n forces every row under it")
 option_end()
 
 option("x86_tsc_skew_test")
@@ -279,7 +279,8 @@ local function build_kernel_image(target)
         os.cp(boot_sector, path.join(target:targetdir(), "boot16.bin"))
 
         local payload_size = os.filesize(payload_bin)
-        local payload_capacity = 512 * 32 * 512
+        -- The loader's fixed extent (boot16.S BIOS_CHUNKS * 32 sectors): 16 MiB.
+        local payload_capacity = 1024 * 32 * 512
         if payload_size > payload_capacity then
             raise("kernel payload is too large: %d bytes > %d bytes", payload_size, payload_capacity)
         end
@@ -363,7 +364,7 @@ target("okernel")
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
-    add_ok_smp_sections()
+    add_ok_smp_unlocked()
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end
@@ -448,7 +449,7 @@ target("okernel_image")
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
-    add_ok_smp_sections()
+    add_ok_smp_unlocked()
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end

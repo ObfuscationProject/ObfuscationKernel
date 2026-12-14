@@ -74,7 +74,7 @@ def main():
             image = (folder / "payload.bin").read_bytes()
             if manifest["image_format"] == "bios-disk":
                 capacity = manifest.get("bios_payload_bytes", 4 * 1024 * 1024)
-                if capacity not in (4 * 1024 * 1024, 8 * 1024 * 1024) or len(image) > capacity:
+                if capacity not in (4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024) or len(image) > capacity:
                     raise ValueError("BIOS payload exceeds loader bound")
                 image = (sdk / "boot/boot16.bin").read_bytes() + image + bytes(capacity - len(image))
         (folder / "missing.bin").write_bytes(image)

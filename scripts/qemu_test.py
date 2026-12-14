@@ -528,7 +528,7 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
 
 # The debug kernel's module-loader test point: fixture module images placed,
 # relocated and executed in this guest, then every refusal and unload checked.
-MODULE_LOADER_PASS_FIELDS = ("execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
+MODULE_LOADER_PASS_FIELDS = ("shared_state", "code_sync", "execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
                              "abi_refusal", "unload", "reload", "file")
 
 
@@ -542,6 +542,13 @@ def module_loader_problem(arch: str, lines: list[str]) -> str | None:
     failed = [name for name in MODULE_LOADER_PASS_FIELDS if fields.get(name) != "pass"]
     if failed or fields.get("frames") != "balanced" or int(fields.get("relocations", "0")) == 0:
         return "module loader check did not pass: " + ",".join(failed or ["frames/relocations"])
+    # With secondaries online (debug SMP boots): a code publication reached
+    # every other online CPU and each synchronized with it.
+    for line in lines:
+        if line.startswith("OK_SMP_CODE_SYNC "):
+            sync = parse_fields(line)
+            if sync.get("scope") != "hardware" or sync.get("code_sync") != "pass" or sync.get("pending") != "0":
+                return "OK_SMP_CODE_SYNC did not pass: " + line.strip()
     return None
 
 
@@ -693,7 +700,8 @@ def write_summary(
             handle.write(f"smp.hardware.{key}={smp_hardware[key]}\n")
         for key in sorted(smp_tlb or {}):
             handle.write(f"smp.tlb.{key}={smp_tlb[key]}\n")
-        for marker, prefix in (("OK_SMP_HOTPLUG_BOOT", "smp.hotplug_boot"), ("OK_SMP_HOTPLUG", "smp.hotplug")):
+        for marker, prefix in (("OK_SMP_HOTPLUG_BOOT", "smp.hotplug_boot"), ("OK_SMP_HOTPLUG", "smp.hotplug"),
+                               ("OK_SMP_CODE_SYNC", "smp.code_sync"), ("OK_MODULE_LOADER", "module_loader")):
             fields = next((parse_fields(line) for line in reversed(lines) if line.startswith(marker + " ")), {})
             for key in sorted(fields):
                 handle.write(f"{prefix}.{key}={fields[key]}\n")

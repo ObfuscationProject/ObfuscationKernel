@@ -10,6 +10,7 @@
 #include <array>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace ok::posix
 {
@@ -158,6 +159,32 @@ struct UnameInfo
     FixedString<32> machine{"unknown"};
 };
 
+// A path walk's context whose start (a dirfd's or the cwd's directory) is
+// retained for the walk (spec 3.7), so a sibling thread's close or chdir
+// cannot release that node while the walk still uses it.
+class HeldResolveContext final : public fs::ResolveContext
+{
+  public:
+    HeldResolveContext(fs::ResolveContext context, fs::Node *retained) noexcept
+        : fs::ResolveContext(context), retained_(retained)
+    {
+    }
+    HeldResolveContext(HeldResolveContext &&other) noexcept
+        : fs::ResolveContext(other), retained_(std::exchange(other.retained_, nullptr))
+    {
+    }
+    HeldResolveContext(const HeldResolveContext &) = delete;
+    HeldResolveContext &operator=(const HeldResolveContext &) = delete;
+    HeldResolveContext &operator=(HeldResolveContext &&) = delete;
+    ~HeldResolveContext()
+    {
+        if (retained_) static_cast<void>(retained_->release());
+    }
+
+  private:
+    fs::Node *retained_{};
+};
+
 class PosixService final
 {
   public:
@@ -169,13 +196,23 @@ class PosixService final
     }
     [[nodiscard]] sched::ProcessId getpid() const;
     [[nodiscard]] sched::ThreadId gettid() const;
-    // Kernel sections (ok/smp/kernel_section.hpp): the caller a section on
-    // `cpu` acts for, bound by that CPU under the kernel lock before the
-    // section starts and unbound by it before the section ends. While bound,
-    // getpid, gettid, user_credentials, resources() and thread_local_state()
-    // read it and never the scheduler, so the boot fallback is unreachable.
-    void bind_section_caller(smp::CpuId cpu, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread);
-    void unbind_section_caller(smp::CpuId cpu);
+    // Caller identity (spec 3.5): getpid, gettid, user_credentials,
+    // resources() and thread_local_state() read this CPU's caller and never
+    // search the scheduler. The caller is the explicit binding when one is
+    // set (a kernel section binds its caller under the kernel lock before it
+    // starts and unbinds it before it ends), else the thread the scheduler's
+    // CPU slot names. Without either, the boot fallback applies.
+    void bind_cpu_caller(smp::CpuId cpu, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread);
+    void unbind_cpu_caller(smp::CpuId cpu);
+    // A syscall dispatched without the kernel lock that pinned description
+    // `id` for `fd` binds it for this CPU's caller: until the binding ends,
+    // every lookup of `fd` (descriptor, pin) resolves to that description or
+    // to none, never to one a sibling installed meanwhile (dup2 over it). Set
+    // and cleared by the CPU itself; invalid_description for a closed fd.
+    void expect_description(Fd fd, u16 id);
+    void end_expectation();
+    // The description `fd` names for this CPU's caller, within the expectation.
+    [[nodiscard]] const sched::OpenFileDescription *expected_description(Fd fd) const;
     [[nodiscard]] sched::ProcessId getppid() const;
     Result<sched::ProcessId> getpgid(i32 pid = 0) const;
     Result<sched::ProcessId> getsid(i32 pid = 0) const;
@@ -380,19 +417,26 @@ class PosixService final
     [[nodiscard]] sched::ThreadLocalState &thread_local_state();
     [[nodiscard]] FileDescriptor *descriptor(Fd fd);
     [[nodiscard]] const FileDescriptor *descriptor(Fd fd) const;
+    // pin(fd) (spec 3.6): the description, held by a reference while the
+    // caller's process may run another thread that could close the slot.
+    [[nodiscard]] sched::PinnedDescription pin(Fd fd) const;
     [[nodiscard]] Result<Fd> allocate_fd(Fd minimum = 0);
-    [[nodiscard]] Result<fs::ResolveContext> path_context(Fd dirfd, std::string_view path);
+    // A cwd read whose retain a concurrent chdir overtook is repeated this often.
+    static constexpr usize cwd_retain_attempts = 8;
+    [[nodiscard]] Result<HeldResolveContext> path_context(Fd dirfd, std::string_view path);
+    // The cwd as a retained start (none for a process without one).
+    [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
     [[nodiscard]] static bool node_backed(const FileDescriptor &entry);
     // Reads at the description's offset and moves it; the caller holds its position lock.
     Result<usize> read_node(FileDescriptor &entry, std::span<std::byte> out);
-    struct SectionCaller
+    struct CpuCaller
     {
         sched::ProcessControlBlock *process{};
         sched::ThreadControlBlock *thread{};
     };
-    // This CPU's bound section caller, or null.
-    [[nodiscard]] const SectionCaller *section_caller() const;
+    // This CPU's caller (binding, else CPU slot); null process without one.
+    [[nodiscard]] CpuCaller caller() const;
     // The boot resources stand in for a missing caller (A10 checks why).
     void boot_fallback(const char *site) const;
 
@@ -407,7 +451,16 @@ class PosixService final
     u64 clock_resolution_{1000000};
     driver::EntropySource *entropy_source_{nullptr};
     // Each entry is written and read only by its own CPU.
-    std::array<SectionCaller, smp::max_cpus> section_callers_{};
+    std::array<CpuCaller, smp::max_cpus> cpu_callers_{};
+    struct Expectation
+    {
+        Fd fd{-1};
+        u16 id{};
+    };
+    // Per CPU, like cpu_callers_ (expect_description).
+    std::array<Expectation, smp::max_cpus> expectations_{};
+    // Whether this CPU's expectation refuses `fd` resolving to description `id`.
+    [[nodiscard]] bool expectation_refuses(Fd fd, u16 id) const;
 };
 
 template <DirectoryPolicy Policy, typename Consumer>
@@ -416,7 +469,8 @@ template <DirectoryPolicy Policy, typename Consumer>
     }
 Result<usize> PosixService::enumerate_directory(Fd fd, Consumer &&consumer)
 {
-    auto *description = descriptor(fd);
+    auto pinned = pin(fd);
+    auto *description = pinned.get();
     if (!description || !description->used)
         return Status::bad_descriptor("bad directory descriptor");
     if (!description->node)

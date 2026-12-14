@@ -17,8 +17,8 @@ from pathlib import Path
 # retirement of an exiting process runs inside the vm unit's process memory
 # teardown; the display descriptors live in the display unit.
 LIMITS = {"lines": 671, "includes": 1}
-UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts",
-         "entry", "display")
+UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry",
+         "smp", "hotplug", "diagnostics", "display")
 ROOT = Path(__file__).resolve().parents[1]
 
 

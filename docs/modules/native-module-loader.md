@@ -8,7 +8,7 @@ built-in `ModuleManager` graph (`modules.md`) and from the text `OKMOD`
 package metadata that `ModuleImageLoader` parses; metadata parsing is not code
 loading, and this loader is the only path that executes module code.
 
-Module ABI 86 introduced it (WT2.5, `feat/module-loader`); see the ABI
+Module ABI 87 introduced it (WT2.5, `feat/module-loader`); see the ABI
 history in `modules.md`.
 
 ## What a module is
@@ -140,6 +140,27 @@ in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
 
+### Kernel state in header-inline code
+
+Header-inline kernel code keeps state in inline variables (the lock order
+records `smp::lock_debug_cpus`, the check counters `smp::check_cpus`, the lock
+statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler).
+Compiled into a module, each would be a weak or unique copy private to the
+module: a driver's serving gate would see a null spin service (no interrupt
+serving while it spins) and its lock holds would stay out of the kernel's
+order checks and counters. Such variables are declared with
+`OK_KERNEL_STATE` (`ok/core/kernel_state.hpp`): inline in the kernel image,
+`extern` in a module build (`-DOK_NATIVE_MODULE_BUILD` is part of the SDK's
+`module_cxxflags`), and listed in the export table, so a module imports the
+kernel's object like any other export. Binding the module's own copies at
+load time instead does not work everywhere: the compiler addresses a defined
+object PC-relatively, and on LoongArch the kernel image lies beyond the
++-2 GiB reach of module memory, while an external object goes through a GOT
+slot the loader fills. The guest check's provider returns its view of
+`&smp::spin_service` and the check requires the kernel's address
+(`shared_state=pass`). The OS packaging step refuses a module that defines an
+`ok::` vague-linkage object, so new shared state cannot fork silently.
+
 ## Instruction-cache publication
 
 `arch::publish_kernel_code` (`src/arch/code_publication.cpp`) runs after the
@@ -149,17 +170,68 @@ DCCMVAU, ICIALLUIS and BPIALLIS; RISC-V `fence.i`; LoongArch `ibar`; MIPS
 nothing on x86. The Arm sequences reach the inner-shareable domain and x86 is
 coherent; LoongArch, MIPS, PowerPC and rv32 are uniprocessor profiles here.
 
-RISC-V `fence.i` is local to one hart, so on rv64 publication also advances a
-code generation and sends every other online hart an IPI (`ipi_kick`, no
-wait). Each hart runs `arch::synchronize_published_code()`, which executes
-`fence.i` when the generation moved, at every point where it could next reach
-module code: after taking the kernel lock (`bkl_lock`, `bkl_try_lock`), on
-return from user mode (syscalls and kernel sections start there) and on an
-IPI. The publisher holds the kernel lock while it loads, so a hart that takes
-the lock afterwards, or enters from user mode, has fenced first.
-`arch::published_code_pending()` reports harts that have not caught up yet;
-the guest check reports `code_sync` and `online_cpus`, and the OS boot glue,
-which loads modules after secondary harts are online, reports it as well.
+### Other CPUs
+
+The stores and cache maintenance above are not enough for a CPU that did not
+run them. RISC-V `fence.i` is local to one hart; AArch64 needs a
+context-synchronizing event (`isb`) on the CPU that will execute the code even
+after the broadcast invalidation (Linux's arm64 `flush_icache_range` kicks
+every CPU for the same reason); x86 needs a serializing instruction on the
+executing CPU for cross-modified code. So on the three profiles that start
+secondary CPUs (x86_64, aarch64, rv64) publication also advances a code
+generation and sends every other online CPU an IPI (`ipi_kick`, no wait).
+`arch::synchronize_published_code()` (inline in
+`ok/arch/code_publication.hpp`) costs one acquire load when nothing changed and
+otherwise runs `fence.i`, `isb` or `cpuid` and records the generation.
+
+Every way another CPU can reach module code passes through it first:
+
+- the big kernel lock (`bkl_lock`, `bkl_try_lock`): the loader, module init
+  and exit, driver attach and every `bkl_required` path run under it;
+- the return from user mode on every CPU (the rv64, aarch64 and x86_64
+  `enter` paths): every syscall, locked or free, and every user-mode
+  interrupt start there, so free syscalls and the per-CPU native step are
+  covered whether or not they take the lock;
+- every IPI (`smp::receive_ipi`), which also makes idle CPUs synchronize
+  promptly;
+- every interrupt handler call (`IrqRouter::drain` before it runs the
+  handler snapshot), wherever the bottom half runs;
+- device acquisition (`NativeModuleLoader::acquire_device`).
+
+A pointer into module code that one CPU hands to another through shared
+memory outside these paths needs the receiver to synchronize before the call;
+nothing in the kernel or the OS does that today (the OS caches driver
+pointers at boot under the lock, and its callers on other CPUs reach them
+from syscalls, which start at the user-mode return).
+
+Waiting for the other CPUs inside the publication is not an option: a CPU
+spinning for the big kernel lock does not serve interrupts, so a publisher
+that waited under the lock could deadlock with it. The lazy scheme needs no
+wait. `arch::published_code_pending()` reports the CPUs that have not caught
+up yet. The guest module check reports `code_sync` and `online_cpus` (it runs
+before secondary CPUs start); the debug SMP boot publishes once more with
+every secondary online and prints `OK_SMP_CODE_SYNC scope=hardware cpus=N
+pending=0 code_sync=pass`, which `scripts/qemu_test.py` requires when printed;
+the OS boot glue, which loads its driver modules with every CPU online,
+reports `OK_DRIVER_MODULE code_sync=pass online_cpus=N`.
+
+## Locking
+
+The loader runs under the big kernel lock: module load and unload (by image
+or by VFS path), module init and exit with their device publication and
+withdrawal, device acquisition and release, and unload refusal. That is the
+"Modules and extensions" path of `docs/modules/locking.md`; the `load_module`
+system call is a `bkl_required` row. Each entry point carries
+`smp::check_bkl("module.*")`, counted as `bkl_asserts` in
+`OK_SMP_KERNEL_CHECKS` once the runtime armed its checks. No new rank is
+needed:
+
+- the kernel export table is a constant section, read without a lock;
+- the module table, dependency counts and device table are BKL state;
+- `load_file` takes the VFS gates (`vfs_namespace` 14, `fs_provider` 18) and
+  the frame allocator (`frame` 74) inside the BKL (10), in rank order;
+- the code generation counters are atomics outside the lock order: the
+  publisher increments under the BKL, each CPU writes only its own word.
 
 ## Evidence
 

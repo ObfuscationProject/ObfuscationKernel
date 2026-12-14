@@ -76,9 +76,6 @@ class DirectoryCreateSdkContract(unittest.TestCase):
         for before, after in (('module_abi = 87', 'module_abi = 62'),
                               ('module_abi = 87', 'module_abi = 64'),
                               ('module_abi = 87', 'module_abi = 65'),
-                              ('module_abi = 87', 'module_abi = 84'),
-                              ('module_abi = 87', 'module_abi = 85'),
-                              ('module_abi = 87', 'module_abi = 86'),
                               ('module_abi = 87', 'module_abi = 88'),
                               ('home_capacity = 8', 'home_capacity = 9'),
                               ('owner_buffers = 9', 'owner_buffers = 8'),
@@ -113,7 +110,7 @@ class DirectoryCreateSdkContract(unittest.TestCase):
         for arch, mode in (('aarch64', 'debug'), ('x86_64', 'release')):
             with self.subTest(arch=arch, mode=mode), self.assertRaises(ValueError):
                 CONSUMER.validate_sdk(fixture.sdk, arch, mode)
-        for version in (62, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
+        for version in (62, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 88):
             fixture.manifest['abi_version'] = version
             fixture.save()
             with self.subTest(version=version), self.assertRaises(ValueError):

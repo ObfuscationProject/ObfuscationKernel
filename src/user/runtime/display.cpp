@@ -6,6 +6,10 @@
 #include "ok/display/seat.hpp"
 #include "ok/user/native_sleep.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/sched/owed_wakes.hpp"
+#include "ok/smp/kernel_work.hpp"
+
+#include <atomic>
 
 namespace ok::user::native
 {
@@ -209,22 +213,57 @@ i64 display_control(Kernel &kernel, sched::ProcessControlBlock &process, u32 dis
         return -OK_ENOTTY;
     }
 }
-struct DeviceReadWait
+// Seat0's state (the lease, dumb buffers, present and vblank, the input
+// queues) is big kernel lock state (docs/modules/locking.md): every path
+// below runs under it. The descriptor calls reach it through bail-outs (the
+// route sends display, input and seat descriptors to the lock), the step
+// pass through housekeeping, retirement through process teardown.
+//
+// Blocking reads and polls wait on the channel (device_read, node key). The
+// service pass is the only producer of readiness: poll readiness is read at
+// the time of the last pass (serviced_ns), so time alone (a vblank deadline)
+// never makes a wait ready without a wake. Each wake is covered by an owed
+// mark (spec 4.10) so that the exact poll audit tells it from a lost one.
+constinit u64 serviced_ns{};
+constinit std::atomic<bool> service_due{};
+
+u64 node_key(fs::DisplayNode node)
 {
-    sched::ProcessId pid{};
-    sched::ThreadId tid{};
-    sched::WaitTicket ticket{};
-    fs::DisplayNode node{};
-};
-// Threads parked in a blocking display or input read. The step pass completes
-// a wait once the node is readable; the read then re-dispatches.
-constinit std::array<DeviceReadWait, sched::max_processes> device_read_waits{};
+    return (u64{static_cast<u8>(node.kind)} << 8) | node.index;
+}
 
 bool node_readable(display::SeatPid pid, fs::DisplayNode node, u64 now)
 {
     const auto &seat = display::seat();
     return node.kind == fs::DisplayNodeKind::display ? seat.display_readable(pid, node.index, now)
                                                      : seat.input_readable(pid, node.index);
+}
+
+// Wakes the readers and polls of one node. `all`: every node with a device
+// (a lease change), otherwise only the readable ones.
+void wake_node(Kernel &kernel, fs::DisplayNode node, bool all)
+{
+    const auto &seat = display::seat();
+    const bool present = node.kind == fs::DisplayNodeKind::display ? seat.has_scanout(node.index)
+                                                                    : seat.has_input(node.index);
+    if (!present) return;
+    if (!all && !node_readable(seat.holder(), node, serviced_ns) &&
+        !(seat.revoked() && node_readable(seat.revoked(), node, serviced_ns)))
+        return;
+    auto &scheduler = kernel.scheduler();
+    const auto source = node.kind == fs::DisplayNodeKind::input
+        ? interrupt::event_wake_source(interrupt::EventSource::input) : sched::WakeSource::timer;
+    sched::OwedWakeBatch owed{scheduler.owed_wakes()};
+    owed.owe(static_cast<u8>(sched::ThreadWaitReason::device_read), node_key(node));
+    scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
+}
+
+void wake_nodes(Kernel &kernel, bool all)
+{
+    for (u32 index = 0; index < display::max_scanouts; ++index)
+        wake_node(kernel, {fs::DisplayNodeKind::display, index}, all);
+    for (u32 index = 0; index < display::max_inputs; ++index)
+        wake_node(kernel, {fs::DisplayNodeKind::input, index}, all);
 }
 
 void report_revocation(display::SeatPid pid)
@@ -236,18 +275,13 @@ void report_revocation(display::SeatPid pid)
     emit(display::rescue_input_lent() ? " rescue_input=lent\n" : " rescue_input=returned\n");
 }
 
-i64 park_read(Kernel &kernel, sched::ProcessControlBlock &process, fs::DisplayNode node, bool &complete)
+// Parks the caller on its node's channel; the read re-dispatches when the
+// service pass wakes it. Under the kernel lock, as the pass is, so no wake
+// falls between the empty read and the link.
+i64 park_read(Kernel &kernel, fs::DisplayNode node, bool &complete)
 {
-    auto *thread = kernel.scheduler().current_thread();
-    if (!thread) return -OK_EINVAL;
-    DeviceReadWait *slot = nullptr;
-    for (auto &entry : device_read_waits)
-        if (!entry.pid) { slot = &entry; break; }
-    if (!slot) return -OK_EAGAIN;
-    const u64 key = (u64{static_cast<u8>(node.kind)} << 8) | node.index;
-    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read, key);
+    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read, node_key(node));
     if (!ticket) return error(ticket.status());
-    *slot = {process.pid(), thread->tid, ticket.value(), node};
     complete = false;
     return -OK_EAGAIN; // Replaced by the re-dispatched read.
 }
@@ -255,31 +289,28 @@ i64 park_read(Kernel &kernel, sched::ProcessControlBlock &process, fs::DisplayNo
 
 bool display_service(Kernel &kernel, u64 now)
 {
+    smp::check_bkl("display.service");
     auto &seat = display::seat();
-    static_cast<void>(seat.service(now));
+    const auto revoked = seat.service(now);
+    serviced_ns = now;
     report_revocation(seat.take_revocation());
-    bool waiting = false;
-    for (auto &entry : device_read_waits)
-    {
-        if (!entry.pid) continue;
-        auto *thread = kernel.scheduler().find_thread(entry.pid, entry.tid);
-        if (!thread || !thread->wait_registration.pending(entry.ticket) ||
-            thread->wait_reason != sched::ThreadWaitReason::device_read)
-        {
-            entry = {};
-            continue;
-        }
-        if (!node_readable(entry.pid, entry.node, now))
-        {
-            waiting = true;
-            continue;
-        }
-        const auto source = entry.node.kind == fs::DisplayNodeKind::input
-            ? interrupt::event_wake_source(interrupt::EventSource::input) : sched::WakeSource::timer;
-        static_cast<void>(kernel.scheduler().complete_wait(entry.ticket, sched::WaitCompletion::ready, source));
-        entry = {};
-    }
-    return waiting;
+    wake_nodes(kernel, revoked != 0);
+    // A lease holder's readers wait for input from polled controllers
+    // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
+    // its pass going while one is held.
+    const bool due = seat.holder() != 0 || seat.revoked() != 0;
+    service_due.store(due, std::memory_order_relaxed);
+    return due;
+}
+
+bool display_service_due()
+{
+    return service_due.load(std::memory_order_relaxed);
+}
+
+u64 display_node_wait_key(fs::DisplayNode node)
+{
+    return node.kind == fs::DisplayNodeKind::display || node.kind == fs::DisplayNodeKind::input ? node_key(node) : 0;
 }
 
 bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description_id, u16 requested, u16 &events)
@@ -293,10 +324,10 @@ bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description_i
     auto &seat = display::seat();
     const bool present = node.kind == fs::DisplayNodeKind::display ? seat.has_scanout(node.index)
                                                                     : seat.has_input(node.index);
-    auto now = arch::monotonic_nanoseconds();
-    if (!present || !now) events = OK_POLLERR;
+    smp::check_bkl("display.poll");
+    if (!present) events = OK_POLLERR;
     else if (!seat.holds(pid) && pid != seat.revoked()) events = OK_POLLERR;
-    else if ((requested & OK_POLLIN) && node_readable(pid, node, now.value())) events = OK_POLLIN;
+    else if ((requested & OK_POLLIN) && node_readable(pid, node, serviced_ns)) events = OK_POLLIN;
     return true;
 }
 
@@ -304,13 +335,18 @@ bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const st
                    bool &complete, i64 &result)
 {
     const auto target = target_of(kernel, process, a[0]);
+    if (target.node.kind != fs::DisplayNodeKind::none) smp::check_bkl("display.ioctl");
     switch (target.node.kind)
     {
     case fs::DisplayNodeKind::seat:
+        // A lease change makes every node of the former holder ready (POLLERR).
         result = seat_control(kernel, process, a[1], a[2]);
+        wake_nodes(kernel, true);
         return true;
     case fs::DisplayNodeKind::display:
+        // A mode change queues its event now.
         result = display_control(kernel, process, target.node.index, a[1], a[2], complete);
+        wake_nodes(kernel, false);
         return true;
     case fs::DisplayNodeKind::input:
     {
@@ -339,6 +375,7 @@ bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std
 {
     const auto target = target_of(kernel, process, a[0]);
     if (target.node.kind == fs::DisplayNodeKind::none) return false;
+    smp::check_bkl("display.read");
     if (!target.description->readable)
     {
         result = -OK_EBADF;
@@ -360,7 +397,7 @@ bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std
         report_revocation(display::seat().take_revocation());
         if (!count && count.status().code() == StatusCode::would_block &&
             !(target.description->flags & posix::o_NONBLOCK))
-            return park_read(kernel, process, target.node, complete);
+            return park_read(kernel, target.node, complete);
         if (!count) return error(count.status());
         if (!hw::copy_to_user(space, a[1], events.data(), count.value() * sizeof(Event))) return i64{-OK_EFAULT};
         return static_cast<i64>(count.value() * sizeof(Event));
@@ -394,6 +431,7 @@ bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std
     if (a[3] & posix::map_ANONYMOUS) return false;
     const auto target = target_of(kernel, process, a[4]);
     if (target.node.kind == fs::DisplayNodeKind::none) return false;
+    smp::check_bkl("display.mmap");
     if (target.node.kind != fs::DisplayNodeKind::display || !(a[3] & posix::map_SHARED))
     {
         result = -OK_ENODEV;
@@ -419,8 +457,7 @@ bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std
 
 Status retire_display_owner(sched::ProcessId pid)
 {
-    for (auto &entry : device_read_waits)
-        if (entry.pid == pid) entry = {};
+    smp::check_bkl("display.retire");
     const auto status = display::seat().retire(pid, release_storage);
     display::reclaim_rescue_console();
     return status;

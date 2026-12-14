@@ -139,7 +139,6 @@ void wait_local() noexcept
     {
         Clint::clear_software();
         static_cast<void>(ok::smp::receive_ipi());
-        ok::arch::synchronize_published_code();
     }
     if (devices && (pending & mie_meie))
         if (const u32 source = riscv::Plic::claim(); source != 0)
@@ -163,6 +162,11 @@ void park_self(ok::smp::CpuId) noexcept
 // M-mode harts cannot be stopped from outside: an abandoned one idles
 // outside the online mask, and its mailbox entry keeps it from a restart.
 void abandon(ok::smp::CpuId, u64) noexcept {}
+
+std::string_view start_failure(ok::smp::CpuId) noexcept
+{
+    return {};
+}
 
 bool parked(ok::smp::CpuId, u64 hardware_id) noexcept
 {

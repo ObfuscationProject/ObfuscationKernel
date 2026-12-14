@@ -13,6 +13,7 @@
 #include "ok/arch/native.hpp"
 #include "ok/display/device.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/smp/lock.hpp"
 
 extern "C"
 {
@@ -138,11 +139,24 @@ namespace
     OK_MODULE_EXPORT(interrupt::unbind_platform_irq);
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);
+    OK_MODULE_EXPORT(interrupt::wait_for_line);
     OK_MODULE_EXPORT(interrupt::count_device_wait);
     OK_MODULE_EXPORT(interrupt::pci_intx_line);
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);
     OK_MODULE_EXPORT(interrupt::post_event);
     OK_MODULE_EXPORT(interrupt::drive_events);
+
+    // Kernel state that header-inline code shares with modules
+    // (ok/core/kernel_state.hpp): a module build declares it extern and
+    // imports these definitions.
+    OK_MODULE_EXPORT(smp::lock_violation_handler);
+    OK_MODULE_EXPORT(smp::cpu_modes);
+    OK_MODULE_EXPORT(smp::spin_service);
+    OK_MODULE_EXPORT(smp::lock_stat_cpus);
+    OK_MODULE_EXPORT(smp::check_cpus);
+#if defined(OK_LOCK_DEBUG)
+    OK_MODULE_EXPORT(smp::lock_debug_cpus);
+#endif
 
     // Display and input drivers: borrowing the rescue console's keyboard controller.
     OK_MODULE_EXPORT(display::lend_rescue_input);

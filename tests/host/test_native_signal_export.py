@@ -232,7 +232,7 @@ class NativeSignalProfile(unittest.TestCase):
                     path.write_text(declaration if name == marker_name else name)
                 marker = headers / marker_name
                 validate(headers)
-                for version in (69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
+                for version in (69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 88):
                     marker.write_text(declaration.replace("module_abi = 87;", f"module_abi = {version};"))
                     with self.subTest(marker=marker_name, version=version), self.assertRaises(ValueError):
                         validate(headers)
@@ -339,9 +339,6 @@ class NativeSignalProfile(unittest.TestCase):
                        declaration.replace("module_abi = 87", "module_abi = 62"),
                        declaration.replace("module_abi = 87", "module_abi = 64"),
                        declaration.replace("module_abi = 87", "module_abi = 65"),
-                       declaration.replace("module_abi = 87", "module_abi = 84"),
-                       declaration.replace("module_abi = 87", "module_abi = 85"),
-                       declaration.replace("module_abi = 87", "module_abi = 86"),
                        declaration.replace("module_abi = 87", "module_abi = 88")]
                 for line in declaration.splitlines(keepends=True):
                     field = line.split(" = ", 1)[0].rsplit(" ", 1)[1]
@@ -368,9 +365,6 @@ class NativeSignalProfile(unittest.TestCase):
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 62"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 64"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 65"),
-                TCP_HEADER.replace("module_abi = 87", "module_abi = 84"),
-                TCP_HEADER.replace("module_abi = 87", "module_abi = 85"),
-                TCP_HEADER.replace("module_abi = 87", "module_abi = 86"),
                 TCP_HEADER.replace("module_abi = 87", "module_abi = 88")]
             for line in TCP_HEADER.splitlines(keepends=True):
                 if "capacity" in line or "poll_budget" in line:
@@ -577,7 +571,7 @@ class NativeSignalProfile(unittest.TestCase):
                 path.write_bytes(saved)
 
     def test_bios_extent_requires_versioned_loader_and_exact_image_size(self):
-        capacity = 512 * 32 * 512
+        capacity = 1024 * 32 * 512
         boot = bytearray(512)
         boot[0x1f0:0x1f8] = b'OKB2' + capacity.to_bytes(4, 'little')
         boot[-2:] = b'\x55\xaa'
@@ -585,11 +579,19 @@ class NativeSignalProfile(unittest.TestCase):
         for size in (512 + capacity - 1, 512 + capacity + 512):
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'BIOS image'):
                 export_sdk.validate_bios_extent(boot, size)
-        for offset, value in ((0x1f0, ord('X')), (0x1f6, 0), (510, 0)):
+        # The extent's top byte (16 MiB = 0x01000000), the marker and the signature.
+        for offset, value in ((0x1f0, ord('X')), (0x1f7, 0), (510, 0)):
             corrupted = bytearray(boot)
             corrupted[offset] = value
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'BIOS boot sector'):
                 export_sdk.validate_bios_extent(corrupted, 512 + capacity)
+        # The earlier 8 MiB loader record is not this loader's extent.
+        earlier = 512 * 32 * 512
+        old = bytearray(boot)
+        old[0x1f0:0x1f8] = b'OKB2' + earlier.to_bytes(4, 'little')
+        for size in (512 + earlier, 512 + capacity):
+            with self.subTest(earlier=size), self.assertRaisesRegex(ValueError, 'BIOS'):
+                export_sdk.validate_bios_extent(old, size)
 
     def test_all_architecture_modes(self):
         for arch in ARCHES:
@@ -790,7 +792,7 @@ class NativeSignalProfile(unittest.TestCase):
             previous.write_text('{"existing":true}\n')
             args = argparse.Namespace(output=output, mode='release', define=[RUNTIME],
                                       asflag=[], cxxflag=[], arch='x86_64', headers=headers)
-            for version in (46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
+            for version in (46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 88):
                 module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ABI87'):
                     export_sdk.export(args)

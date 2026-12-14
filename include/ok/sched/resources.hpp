@@ -1,5 +1,6 @@
 #pragma once
 #include "ok/arch/execution.hpp"
+#include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
@@ -7,7 +8,9 @@
 #include "ok/memory/memory.hpp"
 #include "ok/user/native_mapping_pages.hpp"
 #include "ok/user/native_shared_file_handle.hpp"
+#include "ok/smp/gate.hpp"
 #include <array>
+#include <atomic>
 namespace ok::fs
 {
 class Node;
@@ -89,6 +92,9 @@ struct OpenFileDescription
     // pairs and the boot stdio. Console I/O reads it only to exempt a
     // /dev/console open from job control (Linux redirected_tty_write).
     fs::TerminalNodeKind terminal_origin{};
+    // A kernel control attribute this description opened; writes to a
+    // cpu_online one go to the CPU hotplug service (docs/modules/sysfs.md).
+    fs::ControlNode control{};
     UnixEndpointHandle unix_endpoint{}; // One pathname endpoint owner per canonical OFD.
     u32 native_udp_handle{0}; // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
@@ -215,6 +221,107 @@ struct MemoryLimits
     }
 };
 
+// One process's address-space gate (rank mm, class B: its holder may wait
+// for quiesce_root, a frame copy or a lower gate). It covers the VM records
+// (native_pages, memory, mappings), native_space publication, the program
+// break, memory_limits, space_sequence and dead. Translation writers
+// (remap, destroy_space) of a live space run holding it.
+//
+// native_space is published under a seqcount: space_sequence is odd while
+// the holder rewrites the handle, so a reader without the gate (a user entry)
+// retries a torn copy. translation_sequence moves after the holder changed a
+// translation of the live space in place (copy-on-write resolution); a page
+// fault taken while the change ran finds it moved once it holds the gate.
+// `dead` is set once teardown retired the space; a later holder finds
+// nothing to change.
+//
+// A process record is copied when the table compacts (reap), never while its
+// gate is held: a copy takes the sequence and `dead`, and a fresh gate.
+class AddressSpaceGate final
+{
+  public:
+    constexpr AddressSpaceGate() noexcept = default;
+    AddressSpaceGate(const AddressSpaceGate &other) noexcept
+        : space_sequence(other.space_sequence.load(std::memory_order_relaxed)),
+          translation_sequence(other.translation_sequence.load(std::memory_order_relaxed)), dead(other.dead)
+    {
+    }
+    AddressSpaceGate &operator=(const AddressSpaceGate &other) noexcept
+    {
+        if (this != &other)
+        {
+            space_sequence.store(other.space_sequence.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            translation_sequence.store(other.translation_sequence.load(std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+            dead = other.dead;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] Status enter() noexcept { return gate_.enter(); }
+    void leave() noexcept { gate_.leave(); }
+    [[nodiscard]] bool owned_by_current_cpu() const noexcept { return gate_.owned_by_current_cpu(); }
+    [[nodiscard]] bool held() const noexcept { return gate_.held(); }
+
+    // Holds the gate for a scope unless this CPU holds it already (a nested
+    // user-access resolution inside a held stretch).
+    class Hold final
+    {
+      public:
+        explicit Hold(AddressSpaceGate &gate) noexcept
+            : gate_(gate), entered_(!gate.owned_by_current_cpu() && gate.enter().ok())
+        {
+        }
+        ~Hold()
+        {
+            if (entered_)
+                gate_.leave();
+        }
+        Hold(const Hold &) = delete;
+        Hold &operator=(const Hold &) = delete;
+
+      private:
+        AddressSpaceGate &gate_;
+        bool entered_;
+    };
+
+    // After the in-place change is complete (its translations installed);
+    // only the holder writes, with a load and a store.
+    void translations_changed() noexcept
+    {
+        translation_sequence.store(translation_sequence.load(std::memory_order_relaxed) + 1,
+                                   std::memory_order_release);
+    }
+
+    std::atomic<u32> space_sequence{};
+    std::atomic<u32> translation_sequence{};
+    bool dead{};
+
+  private:
+    smp::ServingGate<smp::LockRank::mm> gate_{};
+};
+
+// One process's `files` lock (class A, rank files): the descriptor table
+// (slots, reservations), cwd_node/cwd_mount_id/cwd and file_mode_mask. Held
+// for memory work only: a slot is read or written under it, and a provider
+// call, a description release or a user copy happens after it is dropped. A
+// spin lock on every profile, like the task locks (task_table.hpp), because
+// process records sit in the exported layout. Copying a ProcessResources
+// (fork, the record's initialization) gives the copy a fresh, free lock.
+class FilesLock final
+{
+  public:
+    using Lock = smp::RankedSpinLock<smp::LockRank::files>;
+    constexpr FilesLock() noexcept = default;
+    FilesLock(const FilesLock &) noexcept {}
+    FilesLock &operator=(const FilesLock &) noexcept { return *this; }
+    [[nodiscard]] Lock &lock() noexcept { return lock_; }
+    [[nodiscard]] bool owned_by_current_cpu() const noexcept { return lock_.owned_by_current_cpu(); }
+
+  private:
+    Lock lock_{};
+};
+
 struct ProcessResources
 {
     usize unix_receive_operations{}; // Prepared UNIX receives/accepts prevent resource retirement.
@@ -234,7 +341,41 @@ struct ProcessResources
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     MemoryLimits memory_limits{};
+    AddressSpaceGate mm{};
+    FilesLock files_lock{};
 };
+
+// The mm holder publishes a new handle (seqcount writer).
+inline void publish_native_space(ProcessResources &resources, const arch::execution::AddressSpace &space) noexcept
+{
+    smp::check_held(resources.mm, "publish_native_space");
+    auto &sequence = resources.mm.space_sequence;
+    const auto start = sequence.load(std::memory_order_relaxed);
+    sequence.store(start + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<uptr>{resources.native_space.root}.store(space.root, std::memory_order_relaxed);
+    std::atomic_ref<u32>{resources.native_space.slot}.store(space.slot, std::memory_order_relaxed);
+    std::atomic_ref<u32>{resources.native_space.generation}.store(space.generation, std::memory_order_relaxed);
+    sequence.store(start + 2, std::memory_order_release);
+}
+
+// A consistent copy of the handle without the gate (seqcount reader).
+[[nodiscard]] inline arch::execution::AddressSpace read_native_space(const ProcessResources &resources) noexcept
+{
+    auto &space = const_cast<arch::execution::AddressSpace &>(resources.native_space);
+    for (;;)
+    {
+        const auto before = resources.mm.space_sequence.load(std::memory_order_acquire);
+        const arch::execution::AddressSpace copy{
+            std::atomic_ref<uptr>{space.root}.load(std::memory_order_relaxed),
+            std::atomic_ref<u32>{space.slot}.load(std::memory_order_relaxed),
+            std::atomic_ref<u32>{space.generation}.load(std::memory_order_relaxed)};
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((before & 1) == 0 && resources.mm.space_sequence.load(std::memory_order_relaxed) == before)
+            return copy;
+        arch::ArchOperations::spin_pause();
+    }
+}
 
 inline constexpr usize max_process_pipes = 16;
 inline constexpr usize pipe_capacity = 4096;
@@ -246,9 +387,17 @@ struct UnixRightsRecord
     usize start{}, end{}, count{};
     std::array<u16, max_unix_rights> descriptions{};
 };
+// A pipe or AF_UNIX stream buffer. Ring, counts, revision and rights records
+// are changed under the scheduler's per-pipe `pipe` lock (rank pipe).
+// `readers`/`writers` count the referenced open descriptions that read from
+// or write into it (a description counts from its first reference to its
+// last release), replacing a scan of every description.
 struct PipeBuffer
 {
     bool used{false};
+    u16 readers{0};
+    u16 writers{0};
+    u16 rights_count{0}; // Used rights records.
     u64 revision{1};
     usize head{0};
     usize size{0};
@@ -275,9 +424,13 @@ enum class ThreadWaitReason : u8
     // A terminal call parked by job control, keyed by terminal (0 console,
     // 1 + PTY slot); it re-dispatches when the wait completes.
     job_control = 15,
-    // A blocking read on a display or input descriptor, keyed by its node
-    // (docs/modules/display-input.md); it re-dispatches when the wait completes.
-    device_read = 16
+    // A write to /sys/devices/system/cpu/cpuN/online waiting for CPU 0's
+    // hotplug service; uninterruptible, keyed 0 (docs/modules/sysfs.md).
+    cpu_hotplug = 16,
+    // A blocking read on a display or input descriptor, linked on the
+    // channel keyed by its node (docs/modules/display-input.md); it
+    // re-dispatches when the wait completes.
+    device_read = 17
 };
 
 struct ThreadLocalState

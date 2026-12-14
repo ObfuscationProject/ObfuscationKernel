@@ -38,12 +38,26 @@ jobs:
           - native_page_pool
           - native_mapping_pages
           - mapping_view
-          - native_vm
           - process_resources
           - irq_wait_time
           - run_queues
           - cpu_topology
           - smp_locks
+        # The native VM model builds the whole runtime once per profile and
+        # fork mode (twenty sanitized builds of about a minute each): five
+        # jobs of two profiles, whose four builds run at once, keep each job
+        # near main's single-profile time without dropping a profile.
+        include:
+          - suite: native_vm
+            args: --arch i386,x86_64
+          - suite: native_vm
+            args: --arch aarch64,arm32
+          - suite: native_vm
+            args: --arch rv64,rv32
+          - suite: native_vm
+            args: --arch loongarch64,mips
+          - suite: native_vm
+            args: --arch mips64,ppc
     steps:
       - uses: actions/checkout@v4
       # Some runners build their hosted binaries through a generated xmake project.
@@ -51,7 +65,7 @@ jobs:
         with:
           xmake-version: latest
       - name: Run hosted model suite
-        run: python3 -B scripts/test_${{ matrix.suite }}.py --sanitize
+        run: python3 -B scripts/test_${{ matrix.suite }}.py --sanitize ${{ matrix.args }}
   # Every self-contained runner under scripts/test_*.py, classified by
   # scripts/hosted_suite.py, plus the ext4 runners that take the clean image it
   # builds with e2fsprogs. Runners that need other images, oracles, OS-built ELFs

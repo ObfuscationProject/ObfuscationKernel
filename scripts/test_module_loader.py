@@ -35,6 +35,8 @@ BASES = {'i386': 0x00400000, 'x86_64': 0x00400000, 'aarch64': 0x40400000, 'arm32
          'mips64': 0xffffffff80400000, 'ppc': 0x01400000}
 FAR = {'x86_64': 0x200000000, 'aarch64': 0x10000000, 'arm32': 0x10000000, 'loongarch64': 0x10000000,
        'mips': 0x10000000, 'mips64': 0x10000000, 'ppc': 0x10000000}
+# Imported kernel state (OK_KERNEL_STATE objects) the fixtures reference as data.
+KERNEL_STATE = {'_ZN2ok3smp12spin_serviceE'}
 STUB_BYTES = {'x86_64': 16, 'aarch64': 16, 'arm32': 8, 'loongarch64': 20, 'mips': 16, 'mips64': 16, 'ppc': 16}
 LD_FLAGS = {'rv64': ['--no-relax'], 'rv32': ['--no-relax'], 'loongarch64': ['--no-relax']}
 KERNEL_FLAGS = ['-std=c++23', '-ffreestanding', '-fno-exceptions', '-fno-stack-protector', '-fno-use-cxa-atexit',
@@ -100,6 +102,35 @@ class Elf:
 def undefined_symbols(nm: Path, obj: Path) -> list[str]:
     out = subprocess.run([str(nm), '-u', str(obj)], check=True, capture_output=True, text=True).stdout
     return sorted({line.split()[-1] for line in out.splitlines() if line.strip()})
+
+
+def got_pc_sites(objdump: Path, obj: Path) -> dict[str, list[tuple[int, str]]]:
+    """Per section, the offsets of R_LARCH_GOT_PC_HI20 sites (pcalau12i; the ld.d follows) and their symbols."""
+    sites: dict[str, list[tuple[int, str]]] = {}
+    section = None
+    for line in subprocess.run([str(objdump), '-r', str(obj)], check=True, capture_output=True, text=True).stdout.splitlines():
+        if line.startswith('RELOCATION RECORDS FOR ['):
+            section = line[len('RELOCATION RECORDS FOR ['):].split(']')[0]
+            continue
+        fields = line.split()
+        if section and len(fields) == 3 and fields[1] == 'R_LARCH_GOT_PC_HI20':
+            sites.setdefault(section, []).append((int(fields[0], 16), fields[2]))
+    return sites
+
+
+def got_site_loads(image: bytes, base: int, section_offset: int, site: int, expected: int) -> bool:
+    """Whether the pcalau12i/ld.d pair at `site` reads a slot of the image that holds `expected`."""
+    hi = int.from_bytes(image[section_offset + site:section_offset + site + 4], 'little')
+    lo = int.from_bytes(image[section_offset + site + 4:section_offset + site + 8], 'little')
+    if hi >> 25 != 0b0001101 or (lo >> 22) & 0x3ff != 0b0010100011:  # pcalau12i, ld.d
+        return False
+    si20 = (hi >> 5) & 0xfffff
+    si12 = (lo >> 10) & 0xfff
+    pc = base + section_offset + site
+    slot = (pc & ~0xfff) + ((si20 - (1 << 20) if si20 & (1 << 19) else si20) << 12) + \
+        (si12 - (1 << 12) if si12 & (1 << 11) else si12)
+    at = slot - base
+    return 0 <= at <= len(image) - 8 and int.from_bytes(image[at:at + 8], 'little') == expected
 
 
 def read_layout(path: Path) -> tuple[dict, list[tuple[int, int, int, str]]]:
@@ -197,6 +228,7 @@ def main() -> int:
             elf = Elf(reference)
             ours = image.read_bytes()
             compared, mismatches, skipped = 0, [], []
+            got_sites = got_pc_sites(bindir / f'{triple}-objdump', module) if arch == 'loongarch64' else {}
             for _index, offset, size, section in sections:
                 found = elf.find(section) if names.count(section) == 1 else None
                 if found is None:
@@ -204,15 +236,28 @@ def main() -> int:
                     continue
                 if found[1] == 8:  # NOBITS
                     continue
-                theirs = elf.data[found[3]:found[3] + found[4]]
-                mine = ours[offset:offset + size]
+                theirs = bytearray(elf.data[found[3]:found[3] + found[4]])
+                mine = bytearray(ours[offset:offset + size])
+                # GOT-indirect sites (LoongArch external data): ld and the
+                # loader place the GOT differently, so those instruction words
+                # differ by design; each pair must instead load, from the
+                # loader's own slot, the import's address.
+                for site, symbol in got_sites.get(section, []):
+                    if not got_site_loads(ours, base, offset, site, near[symbol]):
+                        mismatches.append({'section': section, 'got_site': site, 'symbol': symbol})
+                    for at in (site, site + 4):
+                        theirs[at:at + 4] = mine[at:at + 4] = b'\0' * 4
                 if found[2] != base + offset or theirs != mine:
                     first = next((i for i in range(min(len(theirs), len(mine))) if theirs[i] != mine[i]), None)
                     mismatches.append({'section': section, 'address': hex(found[2]), 'first_difference': first})
                 compared += size
             far_row = None
             if arch in FAR:
-                far = {symbol: base + FAR[arch] + 0x40 * i for i, symbol in enumerate(imports)}
+                # Code imports go far; kernel state a module reads as data
+                # (ok/core/kernel_state.hpp) stays within the profile's data
+                # reach, as the kernel keeps it next to module memory.
+                far = {symbol: (near[symbol] if symbol in KERNEL_STATE else base + FAR[arch] + 0x40 * i)
+                       for i, symbol in enumerate(imports)}
                 far_image, far_layout = work / f'{name}.far.image', work / f'{name}.far.layout'
                 subprocess.run([str(tool), 'relocate', arch, str(module), hex(base), str(far_image), str(far_layout),
                                 *[f'{s}={hex(a)}' for s, a in far.items()]], check=True)

@@ -65,7 +65,7 @@ def main() -> int:
     boot_object, boot_sector = out/"boot16.o", out/"boot16.bin"
     subprocess.run([gcc, "-c", str(project/"src/arch/x86_64/boot16.S"), "-o", str(boot_object)], check=True)
     subprocess.run([ld, "-Ttext=0x7c00", "--oformat=binary", str(boot_object), "-o", str(boot_sector)], check=True)
-    capacity = 512 * 32 * 512
+    capacity = 1024 * 32 * 512  # boot16.S BIOS_CHUNKS * 32 sectors
     data = payload.read_bytes()
     if len(data) > capacity:
         raise RuntimeError("native test payload exceeds BIOS capacity")
@@ -96,8 +96,8 @@ def main() -> int:
     if args.smp > 1 and "OK_NATIVE_IOAPIC scope=hardware retarget_away=pass" not in output:
         raise RuntimeError("native hardware test did not retarget a secondary CPU's lines away")
     if args.smp > 1 and \
-            "OK_NATIVE_IOAPIC scope=hardware cpus=2 section_wait_serve=pass section_poll_serve=pass" not in output:
-        raise RuntimeError("native hardware test: a polling kernel section did not serve its line")
+            "OK_NATIVE_IOAPIC scope=hardware cpus=2 free_poll_serve=pass" not in output:
+        raise RuntimeError("native hardware test: a polling free syscall did not serve its line")
     return 0
 
 

@@ -143,7 +143,7 @@ class NativePtySdkContract(unittest.TestCase):
         self.accepted()
 
     def test_mixed_module_and_uapi_cohorts_are_refused(self):
-        for version in (84, 85, 86, 88):
+        for version in (86, 88):
             self.module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
             with self.subTest(module_abi=version):
                 self.refused('ABI87')

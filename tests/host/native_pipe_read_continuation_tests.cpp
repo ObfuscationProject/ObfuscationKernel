@@ -15,8 +15,8 @@ Group create(Kernel &kernel)
     const auto pid = made.value();
     auto *process = kernel.scheduler().find(pid);
     process->resources().personality = sched::UserPersonality::linux;
-    const auto peer = kernel.scheduler().create_thread(pid, process->threads()[0].context); CHECK(peer);
-    for (auto &thread : process->threads())
+    const auto peer = kernel.scheduler().create_thread(pid, process->leader().context); CHECK(peer);
+    for (auto &thread : process->thread_records())
     {
         CHECK(native::prepare_native_thread(thread));
         thread.native_active = true;
@@ -77,14 +77,14 @@ void identity(Kernel &kernel, bool duplicate, bool close_first)
     leader(kernel, g);
     if (close_first) CHECK(kernel.posix().close(a.value()[0]));
     CHECK(kernel.posix().duplicate_to(b.value()[0], a.value()[0]));
-    // Dropping a description emits a spurious wake. B data cannot satisfy A.
+    // The wait still holds the description: dropping the slot's reference
+    // changes no endpoint count and wakes nobody (smp-scaling WP5; before, a
+    // spurious wake). B data cannot satisfy A.
     put(kernel, b.value()[1], 'B');
-    expect(resume(kernel, g, false) == -11);
     auto *thread = kernel.scheduler().find_thread(g.pid, g.peer);
-    const auto rearmed = thread->wait_registration.ticket();
-    expect(rearmed.generation > ticket.generation && thread->wait_registration.pending(rearmed));
-    expect(!kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::ready));
+    expect(thread->wait_registration.pending(ticket));
     leader(kernel, g); put(kernel, a.value()[1], 'A');
+    expect(!thread->wait_registration.pending(ticket));
     mock::memory[129] = std::byte{0x55};
     expect(resume(kernel, g) == 1); expect(mock::memory[128] == std::byte{'A'} && mock::memory[129] == std::byte{0x55});
     expect(!native::pipe_read_object(g.pid, g.peer).pool);
@@ -121,7 +121,7 @@ void eof_and_fault(Kernel &kernel, unsigned mode)
 void multiple(Kernel &kernel)
 {
     auto g = create(kernel); auto a = kernel.posix().pipe(0); CHECK(a);
-    auto second = kernel.scheduler().create_thread(g.pid, kernel.scheduler().find(g.pid)->threads()[0].context); CHECK(second);
+    auto second = kernel.scheduler().create_thread(g.pid, kernel.scheduler().find(g.pid)->leader().context); CHECK(second);
     auto *thread = kernel.scheduler().find_thread(g.pid, second.value()); CHECK(native::prepare_native_thread(*thread)); thread->native_active = true;
     const auto id = description(kernel, g, a.value()[0]);
     arm(kernel, g, a.value()[0]); Group other{g.pid, second.value()}; const auto ticket = arm(kernel, other, a.value()[0], output + 1);
@@ -192,7 +192,7 @@ void lifecycle(Kernel &kernel)
             auto *p = kernel.scheduler().find(g.pid);
             native::ExecRetirement retirement{*p, g.pid};
             const auto replaced = native::replace_entry_stacks(native::entry_stacks, *p, [&] {
-                return kernel.posix().exec(g.pid, p->threads()[0].context, p->resources().memory);
+                return kernel.posix().exec(g.pid, p->leader().context, p->resources().memory);
             });
             CHECK(replaced && replaced.committed); retirement.consume(kernel, *p);
         }
@@ -251,15 +251,15 @@ void capacity(Kernel &kernel)
     {
         const auto g = create(kernel); owners[i] = g;
         auto *p = kernel.scheduler().find(g.pid);
-        while (p->threads().size() < sched::max_threads_per_process)
+        while (p->record_count() < sched::max_threads_per_process)
         {
-            const auto made = kernel.scheduler().create_thread(g.pid, p->threads()[0].context); CHECK(made);
+            const auto made = kernel.scheduler().create_thread(g.pid, p->leader().context); CHECK(made);
             auto *thread = kernel.scheduler().find_thread(g.pid, made.value());
             CHECK(native::prepare_native_thread(*thread)); thread->native_active = true;
         }
         const auto pipe = kernel.posix().pipe(0); CHECK(pipe);
         descriptions[i] = description(kernel, g, pipe.value()[0]);
-        for (const auto &thread : p->threads()) arm(kernel, {g.pid, thread.tid}, pipe.value()[0]);
+        for (const auto &thread : p->thread_records()) arm(kernel, {g.pid, thread.tid}, pipe.value()[0]);
         expect(kernel.scheduler().open_description(descriptions[i])->references == sched::max_threads_per_process + 1);
     }
     expect(native::pipe_read_objects.accounting().live_objects == native::pipe_read_capacity);

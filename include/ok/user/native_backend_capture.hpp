@@ -3,6 +3,8 @@
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/sched/scheduler.hpp"
 
+#include <optional>
+
 namespace ok::user::native
 {
 // One real backend entry per active lease epoch. Both observers consume this
@@ -51,16 +53,26 @@ class BackendCapture final : private NonCopyable
 
     // The backend entry. The native runtime installs one that leaves the
     // kernel lock while user code runs on this CPU; the thread is named by its
-    // identity because its records may move while the lock is not held.
+    // identity because another CPU may retire it while the lock is not held.
     // Without one, the backend is entered directly.
     using Entry = Result<Trap> (*)(Space &space, Frame &frame, const View &view, Lease lease, u64 pid, u64 tid);
     explicit constexpr BackendCapture(Pool &pool, Entry entry = nullptr) : pool_(&pool), entry_(entry) {}
     void set_entry(Entry entry) { entry_ = entry; }
-    // On success `process`/`thread` name the canonical records again, which
-    // may have moved. A no_process status means another CPU retired the
+    // A process's address space as its threads' captures see it: since WP6
+    // a step captures without the kernel lock, so a sibling's mmap, munmap,
+    // mprotect or brk (which replace the space under the process's mm) could
+    // fall between the capture's reading of the live space and its
+    // observers' claims. With `space_hold`, a thread with live siblings holds
+    // its process's mm from its return from user mode until the caller drops
+    // the hold after the observers ran: the space it records is the live one
+    // throughout (a replacement waits, or finished before the hold). A
+    // single thread's space changes only by its own calls.
+    using SpaceHold = std::optional<sched::AddressSpaceGate::Hold>;
+    // On success `process`/`thread` still name the canonical records (they
+    // never move). A no_process status means another CPU retired the
     // thread while it ran: its lease and frame are no longer this caller's.
     Result<Observation> enter(sched::SchedulerState &scheduler, sched::ProcessControlBlock *&process,
-                              sched::ThreadControlBlock *&thread, const View &view)
+                              sched::ThreadControlBlock *&thread, const View &view, SpaceHold *space_hold = nullptr)
     {
         if (!process || !thread || !canonical(scheduler, *process, *thread) || thread->syscall_pending ||
             !thread->native_active || thread->state != sched::ProcessState::running || thread->entry_stack.pool != pool_)
@@ -72,17 +84,21 @@ class BackendCapture final : private NonCopyable
         auto &entry = entries_[lease.slot];
         if (entry.lease == lease && entry.epoch == epoch.value())
             return Status::already_exists("backend already invoked for this active lease epoch");
-        if (sequence_ == ~u64{0}) return Status::overflow("shared backend capture sequence exhausted");
+        const auto sequence = sequence_.next();
+        if (!sequence) return Status::overflow("shared backend capture sequence exhausted");
         Space space = process->resources().native_space;
         // Consume the epoch even on backend failure; replay requires a new entry.
-        entry = {lease, epoch.value(), ++sequence_, 0};
+        entry = {lease, epoch.value(), sequence, 0};
         Frame frame = thread->native_frame;
         auto trap = entry_ ? entry_(space, frame, view, lease, pid, tid)
                            : arch::execution::enter_owned(space, frame, view);
+        if (space_hold && process->live_count() > 1) space_hold->emplace(process->resources().mm);
         if (!trap && trap.status().code() == StatusCode::no_process) return trap.status();
-        process = scheduler.find(pid);
-        thread = process ? scheduler.find_thread(pid, tid) : nullptr;
-        if (!process || !thread) return Status::no_process("native thread retired during its user entry");
+        // The records never move; a slot that another CPU retired or reused
+        // while this thread ran no longer carries these identities.
+        if (process->pid() != pid || thread->owner != pid || thread->tid != tid ||
+            thread->slot_state == sched::ThreadSlotState::free || scheduler.find(pid) != process)
+            return Status::no_process("native thread retired during its user entry");
         thread->native_frame = frame;
         // The backend ran on the copy; its capture now names the canonical frame.
         arch::execution::rebind_owned_capture(frame, thread->native_frame);
@@ -93,7 +109,13 @@ class BackendCapture final : private NonCopyable
         // A sibling on another CPU may have replaced the address space while
         // this thread ran (mmap, munmap, mprotect): the old tables were
         // quiesced before they were freed, and the trap belongs to the live one.
+        const Space entered = space;
         space = process->resources().native_space;
+        // A replacement that marked the entered space retiring after this
+        // entry read its handle makes the backend refuse it (spec 4.11): no
+        // user code ran, and the next dispatch enters the current space.
+        if (!trap && !same_space(entered, space))
+            return Status::would_block("native address space was replaced during the entry");
         if (!trap) return trap.status();
         const auto stack = trap.value().kernel_stack_pointer;
         const bool required = trap.value().kind == arch::execution::TrapKind::syscall ||
@@ -150,7 +172,9 @@ class BackendCapture final : private NonCopyable
     struct Record { Lease lease{}; u64 epoch{}, sequence{}; u8 claimed{}; };
     Pool *pool_{};
     Entry entry_{};
+    // By lease slot: only the CPU the lease is active on touches its record.
     std::array<Record, Pool::capacity> entries_{};
-    u64 sequence_{};
+    // Per CPU (spec 4.14): each CPU tags the sequences of its own entries.
+    smp::PerCpuSequence sequence_{};
 };
 } // namespace ok::user::native

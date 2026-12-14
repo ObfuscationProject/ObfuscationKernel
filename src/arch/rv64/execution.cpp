@@ -3,7 +3,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/bringup.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "../riscv_common/clint.hpp"
 #include "../riscv_common/plic.hpp"
 #include "../tlb_tags.hpp"
@@ -31,9 +31,10 @@ struct Space
     detail::TlbSpaceTag tlb{};
 };
 constinit SpaceTable<Space, fixed_space_slots> spaces;
-// The slot storage is fixed, so entries look a space up without the kernel
-// lock; slot acquire and release, space ids and TLB generations are
-// serialized by spaces_lock.
+// The slot storage is fixed, so entries and user copies validate their space
+// lock-free inside their window (ok/smp/bringup.hpp); slot acquire, publish,
+// retire and release, space ids and TLB generation bumps are serialized by
+// spaces_lock.
 constinit smp::RankedSpinLock<smp::LockRank::arch_spaces> spaces_lock{};
 using SpacesGuard = smp::RankedSpinLock<smp::LockRank::arch_spaces>::Guard;
 constinit detail::TlbSpaceIds space_ids{};
@@ -44,10 +45,26 @@ Space *lookup(const AddressSpace &space)
 {
     return spaces.find(space);
 }
-const PageMapping *mapping(const Space &space, uptr address)
+// The leaf entry of a user address, read as the hardware walks it; 0 when
+// unmapped (PROT_NONE has no entry). User accesses go through the tables, not
+// the runtime's records, which it edits in place before a remap.
+u64 leaf(const Space &space, uptr address)
 {
-    const auto *page = space.mappings.find(address);
-    return page && page->flags ? page : nullptr;
+    if (address < user_begin || address >= user_end)
+        return 0;
+    const auto middle = std::atomic_ref<u64>{space.middle->entries[(address >> 21) & 511u]}.load(std::memory_order_acquire);
+    if ((middle & pte_valid) == 0)
+        return 0;
+    auto &entry = reinterpret_cast<Table *>((middle >> 10) << 12)->entries[(address >> 12) & 511u];
+    return std::atomic_ref<u64>{entry}.load(std::memory_order_acquire);
+}
+[[nodiscard]] bool permits(u64 entry, u64 access)
+{
+    return (entry & (pte_valid | pte_user | access)) == (pte_valid | pte_user | access);
+}
+[[nodiscard]] uptr frame_of(u64 entry)
+{
+    return static_cast<uptr>((entry >> 10) << 12);
 }
 u64 table_entry(const Table &table)
 {
@@ -142,6 +159,8 @@ static_assert(offsetof(Trap, fault_address) == 16);
 extern "C"
 {
 constinit std::array<ok::arch::execution::CpuBlock, ok::smp::max_cpus> ok_rv64_cpu_blocks{};
+// execution.S: the machine-mode fault vector of the kernel.
+void ok_rv64_kernel_fault() noexcept;
 }
 
 namespace ok::arch::execution
@@ -267,39 +286,113 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     space.mappings = mappings;
     asm volatile("fence rw,rw\nfence.i" ::: "memory");
-    entry.value()->root = reinterpret_cast<uptr>(space.root);
+    {
+        const SpacesGuard guard(spaces_lock);
+        spaces.publish(*entry.value(), reinterpret_cast<uptr>(space.root));
+    }
     return spaces.handle(*entry.value());
+}
+// The leaf word of a user page whose middle entry exists, else nullptr.
+static u64 *leaf_word(const Space &space, uptr address)
+{
+    const auto middle = space.middle->entries[(address >> 21) & 511u];
+    if ((middle & pte_valid) == 0)
+        return nullptr;
+    return &reinterpret_cast<Table *>((middle >> 10) << 12)->entries[(address >> 12) & 511u];
+}
+// New stores visible to every walker and this hart's instruction fetch, then
+// the generation moves.
+static void publish_leaves(Space &stored)
+{
+    asm volatile("fence rw,rw\nfence.i" ::: "memory");
+    const SpacesGuard guard(spaces_lock);
+    stored.tlb.changed();
+}
+// Writer order (the owning process's mm held) for the present leaves of
+// `mappings`. A leaf that keeps its frame is rewritten in place (Sv39 allows
+// it), then the generation moves and quiesce_root returns. A leaf whose frame
+// changes is cleared first and written only after quiesce_root, then the
+// generation moves again (a hart may have cached the invalid entry in the
+// gap): no hart reaches the old and the new frame at the same time. A user
+// access in the gap faults (the runtime resumes it once the page is mapped)
+// and a kernel copy fails (uaccess retries). A hart that cached an old entry
+// fences it at its next entry: untagged harts fence every entry, and a tagged
+// one fences the ASID once the generation moved. The caller frees what an old
+// entry reached only after this returns.
+static Status rewrite(const AddressSpace &space, Space &stored, MappingView mappings)
+{
+    Status result{};
+    usize changed = 0, moved = 0, done = 0;
+    for (; done < mappings.size(); ++done)
+    {
+        const auto &mapping = mappings[done];
+        if (mapping.flags == 0)
+            continue;
+        if (!admissible(mapping))
+        {
+            result = Status::invalid_argument("invalid Sv39 user remap");
+            break;
+        }
+        auto *entry = leaf_word(stored, mapping.virtual_address);
+        if (entry == nullptr || (*entry & pte_valid) == 0)
+        {
+            result = Status::not_found("native user page has no translation");
+            break;
+        }
+        const auto replacement = leaf_entry(mapping);
+        const bool move = frame_of(*entry) != frame_of(replacement);
+        std::atomic_ref<u64>{*entry}.store(move ? 0 : replacement, std::memory_order_release);
+        moved += move ? 1 : 0;
+        ++changed;
+    }
+    if (changed == 0)
+        return result;
+    publish_leaves(stored);
+    static_cast<void>(smp::quiesce_root(space.root));
+    if (moved == 0)
+        return result;
+    for (usize index = 0; index < done; ++index)
+    {
+        const auto &mapping = mappings[index];
+        if (mapping.flags == 0)
+            continue;
+        auto *entry = leaf_word(stored, mapping.virtual_address);
+        if (*entry == 0)
+            std::atomic_ref<u64>{*entry}.store(leaf_entry(mapping), std::memory_order_release);
+    }
+    publish_leaves(stored);
+    return result;
 }
 Status remap(const AddressSpace &space, const PageMapping &mapping)
 {
     auto *stored = lookup(space);
     if (stored == nullptr)
         return Status::invalid_argument("stale native address space");
-    if (!admissible(mapping) || mapping.flags == 0)
+    if (mapping.flags == 0)
         return Status::invalid_argument("invalid Sv39 user remap");
-    const auto middle = stored->middle->entries[(mapping.virtual_address >> 21) & 511u];
-    if ((middle & pte_valid) == 0)
-        return Status::not_found("native user page has no translation");
-    auto &entry = reinterpret_cast<Table *>((middle >> 10) << 12)->entries[(mapping.virtual_address >> 12) & 511u];
-    if ((entry & pte_valid) == 0)
-        return Status::not_found("native user page has no translation");
-    // Every other hart in this space leaves U-mode first. A hart that cached
-    // the old entry fences it at its next entry: untagged harts fence every
-    // entry, and a tagged one fences the ASID once the generation moved.
-    static_cast<void>(smp::require_exclusive("address-space quiesce"));
-    static_cast<void>(smp::quiesce_root(space.root));
-    entry = leaf_entry(mapping);
-    asm volatile("fence rw,rw\nfence.i" ::: "memory");
-    const SpacesGuard guard(spaces_lock);
-    stored->tlb.changed();
-    return Status::success();
+    return rewrite(space, *stored, MappingView{&mapping, 1});
+}
+// remap() for a run of records, with one generation bump and one quiesce
+// while every frame stays.
+Status protect(const AddressSpace &space, MappingView mappings)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::invalid_argument("stale native address space");
+    return rewrite(space, *stored, mappings);
 }
 Status destroy_space(AddressSpace &space)
 {
     auto *stored = lookup(space);
     if (stored == nullptr)
         return Status::invalid_argument("stale native address space");
-    static_cast<void>(smp::require_exclusive("address-space quiesce"));
+    // Retiring: no new window finds the space; quiesce_root waits for the
+    // windows that found it before the tables go back.
+    {
+        const SpacesGuard guard(spaces_lock);
+        static_cast<void>(spaces.retire(*stored));
+        stored->tlb.changed();
+    }
     static_cast<void>(smp::quiesce_root(space.root));
     const auto released = release_tables(*stored);
     const SpacesGuard guard(spaces_lock);
@@ -338,7 +431,6 @@ void complete_irq(Trap &trap, const CpuBlock &cpu)
     {
         riscv::Clint::clear_software();
         static_cast<void>(smp::receive_ipi());
-        arch::synchronize_published_code();
         return;
     }
     const u32 source = riscv::Plic::claim();
@@ -357,20 +449,19 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     auto &cpu = this_cpu();
     if (cpu.executing.load(std::memory_order_relaxed))
         return Status::busy("nested native entry is unsupported");
-    detail::TlbSpaceTag tlb;
-    {
-        const SpacesGuard guard(spaces_lock);
-        auto *stored = lookup(space);
-        if (stored == nullptr)
-            return Status::not_initialized("native address space is unavailable");
-        tlb = stored->tlb;
-        const auto *entry = mapping(*stored, frame.pc);
-        // Like Linux, the stack need not be mapped; only an access to it faults (a
-        // detached musl thread unmaps its own stack before its exit syscall).
-        if (entry == nullptr || !(entry->flags & page_execute) || (frame.pc & 1) != 0 || frame.sp <= user_begin ||
-            frame.sp > user_end)
-            return Status::invalid_argument("invalid user entry frame");
-    }
+    // The caller opened this hart's user window (begin_user), so the space
+    // validated here is not freed before the window closes. A replacement
+    // that marked it retiring first is refused here; the shared capture sees
+    // the new space and the thread enters that one at its next dispatch.
+    const auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::not_initialized("native address space is unavailable");
+    const auto tlb = stored->tlb.current();
+    // Like Linux, the stack need not be mapped; only an access to it faults (a
+    // detached musl thread unmaps its own stack before its exit syscall).
+    if (!permits(leaf(*stored, frame.pc), pte_execute) || (frame.pc & 1) != 0 || frame.sp <= user_begin ||
+        frame.sp > user_end)
+        return Status::invalid_argument("invalid user entry frame");
     uptr saved_status;
     asm volatile("csrrc %0, mstatus, %1" : "=r"(saved_status) : "r"(uptr{8}) : "memory");
     cpu.executing.store(true, std::memory_order_release);
@@ -421,8 +512,23 @@ void set_return_value(UserFrame &frame, i64 value)
 {
     frame.registers[10] = static_cast<uptr>(value);
 }
+// User accesses walk the tables inside a kernel window. A page whose write
+// access is withheld (copy-on-write) fails a write; the runtime's uaccess
+// layer resolves it outside the window and retries.
+//
+// The kernel address of `address` for this access, from one read of its leaf:
+// a copy uses the entry it checked, never a second read that a writer may
+// have cleared meanwhile (nullptr: not accessible now).
+static std::byte *user_bytes(const Space &stored, uptr address, bool write)
+{
+    const auto entry = leaf(stored, address);
+    if (!permits(entry, write ? pte_write : pte_read))
+        return nullptr;
+    return reinterpret_cast<std::byte *>(frame_of(entry) + (address & (page_size - 1)));
+}
 bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
 {
+    const smp::KernelWindow window(space.root);
     const auto *stored = lookup(space);
     if (stored == nullptr)
         return false;
@@ -432,28 +538,44 @@ bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
         return false;
     for (uptr cursor = address; cursor < address + size;)
     {
-        const auto *page = mapping(*stored, cursor);
-        if (page == nullptr || (!(page->flags & (write ? page_write : page_read)) &&
-                                !(write && resolve_write(space, cursor & ~(page_size - 1)) &&
-                                  (page->flags & page_write))))
+        if (!permits(leaf(*stored, cursor), write ? pte_write : pte_read))
             return false;
         const auto next = (cursor & ~(page_size - 1)) + page_size;
         cursor = next < address + size ? next : address + size;
     }
     return true;
 }
+#if defined(OK_NATIVE_PROBE_HOOKS)
+// The native probe's hook between a copy's range check and its own lookup:
+// a regression test retires the space there, as a reap on another hart may.
+void (*copy_after_range_hook)(const AddressSpace &space) = nullptr;
+inline void after_range(const AddressSpace &space)
+{
+    if (const auto hook = copy_after_range_hook) hook(space);
+}
+#else
+inline void after_range(const AddressSpace &) {}
+#endif
 Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size)
 {
+    const smp::KernelWindow window(space.root);
     if ((destination == nullptr && size != 0) || !user_range(space, source, size))
         return Status::fault("invalid user read range");
+    after_range(space);
+    // The second lookup can miss: a writer that marked the space retiring
+    // after user_range's lookup (its process exited and was reaped) waits for
+    // this window before it frees the tables, but find() no longer names it.
     const auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::fault("user space retired during the copy");
     auto *output = static_cast<std::byte *>(destination);
     for (usize i = 0; i < size;)
     {
-        const auto *page = mapping(*stored, source + i);
+        const auto *input = user_bytes(*stored, source + i, false);
+        if (input == nullptr)
+            return Status::fault("user source page changed during the copy");
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        const auto *input = reinterpret_cast<const std::byte *>(page->physical_address + offset);
         for (usize j = 0; j < chunk; ++j)
             output[i + j] = input[j];
         i += chunk;
@@ -462,29 +584,40 @@ Status copy_from_user(const AddressSpace &space, void *destination, uptr source,
 }
 Status copy_to_user(const AddressSpace &space, uptr destination, const void *source, usize size)
 {
+    const smp::KernelWindow window(space.root);
     if ((source == nullptr && size != 0) || !user_range(space, destination, size, true))
         return Status::fault("invalid user write range");
+    after_range(space);
+    // As in copy_from_user: the space may have been retired since user_range.
     const auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::fault("user space retired during the copy");
     const auto *input = static_cast<const std::byte *>(source);
     for (usize i = 0; i < size;)
     {
-        const auto *page = mapping(*stored, destination + i);
+        auto *output = user_bytes(*stored, destination + i, true);
+        if (output == nullptr)
+            return Status::fault("user destination page changed during the copy");
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        auto *output = reinterpret_cast<std::byte *>(page->physical_address + offset);
         for (usize j = 0; j < chunk; ++j)
             output[j] = input[i + j];
         i += chunk;
     }
     return Status::success();
 }
+// The pointer outlives this call's window: the caller holds the owning mm
+// or its own window (with_user_word) while it uses the word.
 Result<u32 *> user_word(const AddressSpace &space, uptr address, bool write)
 {
+    const smp::KernelWindow window(space.root);
     if (address % sizeof(u32))
         return Status::invalid_argument("user word is misaligned");
-    if (!user_range(space, address, sizeof(u32), write))
+    const auto *stored = lookup(space);
+    auto *word = stored == nullptr ? nullptr : user_bytes(*stored, address, write);
+    if (word == nullptr)
         return Status::fault("user word is not mapped with the requested access");
-    return reinterpret_cast<u32 *>(mapping(*lookup(space), address)->physical_address + (address & (page_size - 1)));
+    return reinterpret_cast<u32 *>(word);
 }
 } // namespace ok::arch::execution
 
@@ -498,10 +631,68 @@ extern "C" ok::uptr ok_rv64_cpu_block(ok::u32 cpu, ok::uptr hart) noexcept
     return reinterpret_cast<ok::uptr>(&block);
 }
 
+// The machine-mode fault report (execution.S ok_rv64_kernel_fault). The
+// kernel runs in M-mode with mstatus.MIE clear, so a trap taken outside a
+// user entry is a fault: a bad load, store or fetch. Before this vector it
+// went to mtvec 0 and spun there with no word on the console. The report
+// writes the trap's registers to the virt UART directly (no console lock:
+// the faulting hart may hold it) and halts the hart. A fault inside the
+// report halts at once.
+namespace
+{
+constinit std::array<std::atomic<bool>, 16> ok_rv64_faulted{};
+constinit std::atomic_flag ok_rv64_fault_uart{};
+void fault_putc(char value)
+{
+    volatile auto *const uart = reinterpret_cast<volatile ok::u8 *>(ok::uptr{0x10000000});
+    if (value == '\n') fault_putc('\r');
+    for (ok::u32 spin = 0; spin < 1'000'000 && (uart[5] & (1u << 5)) == 0; ++spin) {}
+    uart[0] = static_cast<ok::u8>(value);
+}
+void fault_puts(const char *text)
+{
+    while (*text) fault_putc(*text++);
+}
+void fault_hex(ok::uptr value)
+{
+    fault_puts("0x");
+    for (int shift = 60; shift >= 0; shift -= 4) fault_putc("0123456789abcdef"[(value >> shift) & 15]);
+}
+} // namespace
+// One 2 KiB stack per hart id for the report (execution.S switches to it:
+// the faulting stack pointer may be the fault).
+extern "C"
+{
+alignas(16) constinit std::array<std::byte, 16 * 2048> ok_rv64_fault_stacks{};
+}
+extern "C" [[noreturn]] void ok_rv64_kernel_fault_report(ok::uptr cause, ok::uptr epc, ok::uptr value, ok::uptr ra,
+                                                         ok::uptr sp, ok::uptr hart) noexcept
+{
+    if (hart < ok_rv64_faulted.size() && !ok_rv64_faulted[hart].exchange(true, std::memory_order_acq_rel))
+    {
+        // Other harts' reports go one at a time; a stuck one does not keep this one out.
+        bool owned = false;
+        for (ok::u32 spin = 0; spin < 10'000'000 && !owned; ++spin)
+            owned = !ok_rv64_fault_uart.test_and_set(std::memory_order_acquire);
+        fault_puts("\nOK_RV64_KERNEL_FAULT hart=");
+        fault_hex(hart);
+        fault_puts(" cause="); fault_hex(cause);
+        fault_puts(" epc="); fault_hex(epc);
+        fault_puts(" tval="); fault_hex(value);
+        fault_puts(" ra="); fault_hex(ra);
+        fault_puts(" sp="); fault_hex(sp);
+        fault_puts("\n");
+        if (owned) ok_rv64_fault_uart.clear(std::memory_order_release);
+    }
+    for (;;) asm volatile("wfi");
+}
+
 extern "C" void ok_rv64_secondary_execution() noexcept
 {
     using namespace ok::arch;
     asm volatile("csrw mie, zero" : : : "memory");
+    // A started hart's kernel faults report too (boot.S sets hart 0's).
+    asm volatile("csrw mtvec, %0" : : "r"(&ok_rv64_kernel_fault) : "memory");
     riscv::Clint::set_compare(~ok::u64{0});
     execution::allow_user_memory();
     execution::prepare_tlb_tags(execution::this_cpu());

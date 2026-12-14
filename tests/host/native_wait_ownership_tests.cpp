@@ -15,7 +15,7 @@ int main()
     const auto pid = created.value();
     CHECK(kernel.posix().activate(pid));
     auto *process = kernel.scheduler().find(pid);
-    auto &thread = process->threads()[0];
+    auto &thread = process->leader();
     CHECK(native::prepare_native_thread(thread));
     thread.native_active = true;
     native::started = true;
@@ -72,7 +72,7 @@ int main()
     CHECK(native::step(kernel) && mock::outputs == before + 1);
     CHECK(kernel.scheduler().open_description(reader)->references == 1);
 
-    // Runtime cleanup finds the exact thread, even when it is not threads()[0].
+    // Runtime cleanup finds the exact thread, even when it is not leader().
     std::array<std::byte, 1> consumed{};
     CHECK(kernel.scheduler().read_pipe(kernel.scheduler().open_description(reader)->pipe, consumed, true));
     auto second = kernel.scheduler().create_thread_prepared(pid, thread.context,
@@ -104,9 +104,11 @@ int main()
     CHECK(kernel.scheduler().open_description(reader)->references == 1);
     CHECK(kernel.scheduler().complete_wait(thread.wait_registration.ticket(), WaitCompletion::ready));
     thread.native_active = true;
-    CHECK(native::step(kernel) && mock::last_frame.pc == hw::user_begin + 128);
+    // The run queue is FIFO: the peer was queued when it was put back, before
+    // the leader's completion queued the leader. Then they alternate.
     CHECK(native::step(kernel) && mock::last_frame.pc == hw::user_begin + 256);
     CHECK(native::step(kernel) && mock::last_frame.pc == hw::user_begin + 128);
+    CHECK(native::step(kernel) && mock::last_frame.pc == hw::user_begin + 256);
     native::release_process(kernel, pid);
     CHECK(native::entry_stacks.accounting().leased_slots == 0 && native::runtime_status());
     CHECK(kernel.scheduler().terminate_process(pid, 9));

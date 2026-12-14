@@ -3,6 +3,7 @@
 #include "ok/abi/linux_native.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/syscall/linux.hpp"
+#include "ok/user/uaccess.hpp"
 
 namespace ok::user::linux_bootstrap
 {
@@ -55,7 +56,7 @@ i64 clone_thread(Kernel &kernel, sched::ProcessId pid, const arch::execution::Us
         if constexpr (Profile == lu::Profile::i386)
         {
             std::array<u8, 16> bytes{};
-            if (!hw::copy_from_user(space, bytes.data(), tls_argument, bytes.size())) return -14;
+            if (!uaccess::copy_from_user(space, bytes.data(), tls_argument, bytes.size())) return -14;
             auto word = [&](usize offset) {
                 u32 value = 0;
                 for (usize i = 0; i < 4; ++i) value |= static_cast<u32>(bytes[offset + i]) << (i * 8);
@@ -80,18 +81,24 @@ i64 clone_thread(Kernel &kernel, sched::ProcessId pid, const arch::execution::Us
             child.tls.gs_base = frame.gs_base;
             child.tls.clear_tid_address = flags & clone_flags::child_cleartid ? child_tid : 0;
             child.tls.set_tid_address = flags & clone_flags::child_settid ? child_tid : 0;
-            return std::forward<PrepareThread>(prepare)(child);
+            auto prepared = std::forward<PrepareThread>(prepare)(child);
+            // Before the child is published: it may run on another CPU at
+            // once (picks take no kernel lock), and Linux stores the parent's
+            // tid word before the child runs. A failed store is ignored, as
+            // on Linux. The child store is deferred until that TCB's first
+            // user entry, before its continuation.
+            if (prepared && (flags & clone_flags::parent_settid))
+            {
+                std::array<u8, 4> bytes{};
+                for (usize i = 0; i < bytes.size(); ++i)
+                    bytes[i] = static_cast<u8>(child.tid >> (8 * (Codec::profile.big_endian ? 3 - i : i)));
+                static_cast<void>(uaccess::copy_to_user(space, static_cast<uptr>(a[2]), bytes.data(), bytes.size()));
+            }
+            return prepared;
         });
     if (!created) return -syscall::ErrnoMapper::errno_for(created.status());
-    if (flags & clone_flags::parent_settid)
-    {
-        std::array<u8, 4> bytes{};
-        for (usize i = 0; i < bytes.size(); ++i)
-            bytes[i] = static_cast<u8>(created.value() >> (8 * (Codec::profile.big_endian ? 3 - i : i)));
-        // Linux ignores this store failure after task creation. The child store
-        // is deferred until that TCB's first user entry, before its continuation.
-        static_cast<void>(hw::copy_to_user(space, static_cast<uptr>(a[2]), bytes.data(), bytes.size()));
-    }
+    // The new thread started with its caller's mask (Linux copies it at
+    // clone): install_thread takes it from the creating CPU's thread.
     return static_cast<i64>(created.value());
 }
 } // namespace ok::user::linux_bootstrap

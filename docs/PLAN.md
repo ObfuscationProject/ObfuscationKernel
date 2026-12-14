@@ -325,12 +325,23 @@ and limits in [SMP_BRINGUP](qualification/SMP_BRINGUP.md)):
   with sections at 1/2/4 vCPUs, hotplug, futex, sections-off and release
   arms); receipts in ObfuscationEvidence
   `receipts/ObfuscationKernel@bf3c63c/feat/smp-bringup/`.
-Carried forward: other kernel work (blocking calls, VFS namespace, pipes and
-sockets, fork/exec/exit, signals, memory mapping, futex queues, networking,
-bottom halves) stays under the big lock; ext4 runs one operation at a time per
-filesystem; a device wait under the big lock holds it; x86 PCIDs and the
-`IA32_TSC_ADJUST` path are unexercised under TCG; hotplug has no user-facing
-interface; QEMU TCG evidence only.
+Follow-up `feat/smp-scaling` (P2, packages WP0a-WP7c; spec and per-package
+notes `docs/qualification/SMP_SCALING_WP*.md`): the native step and most
+syscalls run without the big kernel lock under a ranked lock order
+([locking](modules/locking.md)): selection and entry, blocking calls and
+their wakeups, futex buckets, the signal calls under one signal gate, memory
+mapping and copy-on-write faults, descriptors, the VFS namespace and
+providers, pipes, AF_UNIX, PTYs, the console, UDP and TCP, getrandom, device
+bottom halves and CPU hotplug, which userland drives through
+`/sys/devices/system/cpu`. The kernel-section machinery is deleted and the
+A/B build option is `smp_unlocked=n`. Module ABI 85 (planned as 84;
+`feat/net-config` merged first with 84 and this branch restacked).
+Carried forward: fork, clone, exec, exit, wait, setpgid, setsid, the
+credential setters and the timer family still dispatch under the big lock;
+I/O and memory-map calls of multi-threaded callers and file mappings fall
+back to it; signal state is one global gate rather than per process; each
+filesystem runs one operation at a time; x86 PCIDs and the `IA32_TSC_ADJUST`
+path are unexercised under TCG; QEMU TCG evidence only.
 
 ### WT2.2 `feat/tty-jobctl` (L)
 
@@ -449,8 +460,8 @@ ABI 83) follows Linux `__inet_stream_connect`, so a failed
 connect can be retried, and adds the common `SOL_SOCKET` options,
 `TCP_NODELAY`, setsockopt and ENOPROTOOPT.
 
-Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling` also
-planned 84, so whichever merges second restacks) makes a DHCP-acquired
+Follow-up `net-config` (module ABI 84; kernel `feat/smp-scaling`, which
+also planned 84, merged second and restacked onto 85) makes a DHCP-acquired
 address work: run-time IPv4 configuration of the interface with Linux's
 devinet/FIB semantics, the Linux interface and routing ioctls on sockets,
 UDP setsockopt with `SO_BROADCAST` and `SO_BINDTODEVICE`, broadcast egress,
@@ -471,9 +482,10 @@ clean. Depends on WT1.1, WT1.3.
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
-Module ABI 86 on the branch over main's 84 (net-config); 85 is claimed by both
-`feat/smp-scaling` and `feat/storage-durable`, so the final number is
-restacked at merge. Design and
+Module ABI 87 on the branch over main's 85 (smp-scaling). It sits on
+`feat/storage-durable`'s 86, which merges first; `feat/display-input-uapi`
+moves to 88. The loader stays under the big kernel lock (see
+`docs/modules/locking.md`, Modules). Design and
 behavior: `docs/modules/native-module-loader.md`.
 
 Slices (status as of the branch head):
@@ -506,11 +518,14 @@ Slices (status as of the branch head):
   on all ten profiles.
 - S4 SDK contract (landed): manifest `module_profile` `okmod-elf-rel-v1`,
   `module_cxxflags`, `module_ldflags` and `module/exports.txt` read from the
-  shipped kernel ELF; ABI 86 markers, exporter and contract tests.
+  shipped kernel ELF; ABI 87 markers, exporter and contract tests.
 - S5 OS consumer (paired OS worktree): drivers built as modules against the
   SDK, loaded through the kernel loader from the boot archive.
-- Pre-PR (landed): rv64 SMP code publication reaches every hart (generation,
-  IPI and fence.i at kernel-lock acquisition, user-mode return and IPIs).
+- Pre-PR (landed): code publication reaches every CPU on the SMP profiles
+  (x86_64, aarch64, rv64): a generation, an IPI, and cpuid, isb or fence.i on
+  each CPU before it can next reach module code (kernel-lock acquisition, the
+  return from user mode, IPIs, interrupt handler calls, device acquisition).
+  The debug SMP boot checks it (`OK_SMP_CODE_SYNC`).
 - Remaining (not on this branch): W^X module mappings (the classes are already
   page-separated, but no profile has a per-page kernel mapping layer yet; see
   the loader document), module signatures, module parameters, an unload

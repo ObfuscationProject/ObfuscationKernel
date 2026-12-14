@@ -1,4 +1,4 @@
-// Native runtime service state, diagnostics, thread retirement, result encoding,
+// Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
 #include "runtime/private.hpp"
 
@@ -19,9 +19,18 @@ SyscallOrigins syscall_origins{entry_stacks};
 VfsStatContinuation<lu::configured_native_profile()> vfs_continuations{entry_stacks};
 constinit RuntimeFlag started{};
 Kernel *runtime_kernel{};
+constinit smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock{};
 constinit RuntimeFailure runtime_failure{};
+void fail_runtime(const Status &status)
+{
+    const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
+    runtime_failure.store_locked(status);
+    started = false;
+}
 ShutdownOwner original_shutdown_owner{};
-bool shutdown_admission_closed{}, shutdown_retirement_started{}, shutdown_retirement_completed{};
+// Admission is read by steps on every CPU without the kernel lock.
+std::atomic<bool> shutdown_admission_closed{};
+bool shutdown_retirement_started{}, shutdown_retirement_completed{};
 namespace
 {
 Status shutdown_failure{};
@@ -43,10 +52,12 @@ Status retire_native_thread(sched::ThreadControlBlock &thread
 #endif
 )
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     if (linux_udp_receive_object(thread.owner, thread.tid).pool)
         return Status::busy("native thread retirement must first retire its Linux UDP receive owner");
-    if (runtime_kernel)
-        if (auto status = evict_thread(*runtime_kernel, thread); !status) return status;
+    cpu_control_retire(thread); // Its hotplug record goes first (docs/modules/sysfs.md).
+    // No CPU runs the thread: it is the caller, or a quiesced group's sibling
+    // (spec 4.8), or it never ran; its lease is inactive (spec 3.10).
     if (auto status = cancel_native_vfs_thread(thread); !status) return status;
 #ifdef OK_PRIVATE_POLL_MASK
     const auto signal_lease = thread.entry_stack;
@@ -122,34 +133,6 @@ Status prepare_native_thread(sched::ThreadControlBlock &thread)
 #endif
     return status;
 }
-extern "C" void ok_platform_console_write_char(char) __attribute__((weak));
-namespace
-{
-constinit smp::RankedSpinLock<smp::LockRank::console> console_lock{}; // One text out whole, from any CPU.
-char console_last{'\n'};
-void emit_text(std::string_view text, bool line)
-{
-    const decltype(console_lock)::Guard guard(console_lock);
-    for (const auto part : {std::string_view{line && console_last != '\n' ? "\n" : ""}, text})
-        for (char c : part)
-            if (console_last = c; ok_platform_console_write_char != nullptr) ok_platform_console_write_char(c);
-}
-} // namespace
-void emit(std::string_view text) { emit_text(text, false); }
-void emit_line(std::string_view text) { emit_text(text, true); }
-void emit_number(u64 value)
-{
-    char digits[20];
-    usize first = sizeof digits;
-    do { digits[--first] = static_cast<char>('0' + value % 10); value /= 10; } while (value);
-    emit({&digits[first], sizeof digits - first});
-}
-[[maybe_unused]] void emit_hex(u64 value)
-{
-    char digits[18] = {'0','x'};
-    for (usize i=0;i<16;++i) digits[i+2] = "0123456789abcdef"[(value >> ((15-i)*4)) & 15];
-    emit({digits,18});
-}
 void emit_entry_stack_stats()
 {
     const auto stats = entry_stacks.accounting();
@@ -172,10 +155,10 @@ void emit_entry_stack_stats()
     emit(" reservations="); emit_number(stats.reservations);
     emit(" releases="); emit_number(stats.releases);
     emit(" activations="); emit_number(stats.activations);
-    emit(" syscalls="); emit_number(entry_syscalls);
-    emit(" timers="); emit_number(entry_timers);
-    emit(" faults="); emit_number(entry_faults);
-    emit(" rejected="); emit_number(entry_rejections);
+    emit(" syscalls="); emit_number(entry_total(&EntryCpu::syscalls));
+    emit(" timers="); emit_number(entry_total(&EntryCpu::timers));
+    emit(" faults="); emit_number(entry_total(&EntryCpu::faults));
+    emit(" rejected="); emit_number(entry_total(&EntryCpu::rejections));
     emit(" guards=mapped-canaries smp=0\n");
     report_interrupts();
 }
@@ -183,14 +166,14 @@ namespace
 {
 Status validate_group_stacks(const sched::ProcessControlBlock &process)
 {
-    for (const auto &thread : process.threads())
+    for (const auto &thread : process.thread_records())
         if (auto status = validate_entry_stack(entry_stacks, thread); !status) return status;
     return Status::success();
 }
 Status retire_group_stacks(sched::ProcessControlBlock &process)
 {
     if (auto status = validate_group_stacks(process); !status) return status;
-    for (auto &thread : process.threads())
+    for (auto &thread : process.thread_records())
         if (auto status = retire_native_thread(thread
 #ifdef OK_PRIVATE_POLL_MASK
                                                , "group"
@@ -205,7 +188,7 @@ Status string_from_user(const hw::AddressSpace &space, uptr address, FixedString
     for (usize i = 0; i < 256; ++i)
     {
         char c;
-        if (address + i < address || !hw::copy_from_user(space, &c, address + i, 1))
+        if (address + i < address || !uaccess::copy_from_user(space, &c, address + i, 1))
             return Status::fault("invalid user string");
         if (c == 0)
             return Status::success();
@@ -243,7 +226,14 @@ Status set_result(const sched::ProcessControlBlock &process, hw::UserFrame &fram
 
 void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
 {
-    if constexpr (smp_sections) smp::drain(pid); // Its sections end, results committed, before teardown.
+    const SignalHold signal_hold; // Signal state (WP7b).
+    // exit_group (spec 4.8): no other thread of the group runs on a CPU from
+    // here on, or the exit is left to the group itself. A kill accepted
+    // before the claim decides the status.
+    sched::ExitRequest request{code, signal};
+    if (!quiesce_for_exit(kernel, pid, request)) return;
+    code = request.code;
+    signal = request.signal;
     const auto *initial = kernel.scheduler().find(pid);
     if (!initial) return;
     if (initial->state() == sched::ProcessState::zombie || initial->state() == sched::ProcessState::exited)
@@ -282,7 +272,7 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
         if (!runtime_failure) return runtime_failure;
         emit_pool_stats();
         emit_entry_stack_stats();
-        for (auto &thread : process->threads())
+        for (auto &thread : process->thread_records())
         {
             thread.native_deadline.cancel();
             thread.native_active = false;
@@ -336,7 +326,7 @@ Status original_init_state(Kernel &kernel)
     if (ids.kernel_space || ids.uid || ids.euid || ids.suid || ids.gid || ids.egid || ids.sgid)
         return Status::denied("shutdown original init requires all six root identities");
     usize live{};
-    for (const auto &thread : process->threads())
+    for (const auto &thread : process->thread_records())
         live += thread.state != sched::ProcessState::exited;
     if (live != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
         return Status::denied("shutdown original init must retain its single leader");
@@ -356,7 +346,7 @@ Status shutdown_quiesced_groups(Kernel &kernel, ShutdownOwner owner)
             return Status::busy("native shutdown requires quiesced user child groups");
         if (process.resources().native_space.root || !process.resources().native_pages.empty())
             return Status::busy("completed user child still retains native VM ownership");
-        for (const auto &thread : process.threads())
+        for (const auto &thread : process.thread_records())
             if (thread.native_active || thread.entry_stack.pool || thread.kernel_stack_top || thread.syscall_pending ||
                 thread.wait_registration.active() || thread.native_deadline.armed())
                 return Status::busy("completed user child still retains native continuation ownership");
@@ -435,6 +425,9 @@ Status shutdown_outer_boundary(Kernel &kernel)
 #ifdef OK_KERNEL_FREESTANDING
     if (auto status = require_cpu_service_stack(); !status) return status;
 #endif
+    // Steps run without the kernel lock: other CPUs leave theirs, and their
+    // CPU slots, before anything is retired (spec 1.4).
+    if (native_shutdown_pending() || shutdown_admission_closed) wait_other_steps(kernel);
     if (any_step_active() || entry_stacks.accounting().active_slots)
         return Status::busy("native shutdown requires return from the complete runtime step");
     const auto backend = hw::ownership_report();
@@ -463,7 +456,7 @@ NativeShutdownReport shutdown_report(Kernel &kernel)
         result.live_user_groups += process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited;
         result.address_spaces += process.resources().native_space.root != 0;
         result.mapping_pages += process.resources().native_pages.size();
-        for (const auto &thread : process.threads())
+        for (const auto &thread : process.thread_records())
         {
             result.native_threads += thread.native_active;
             result.wait_members += thread.wait_registration.active() || thread.native_deadline.armed() || thread.syscall_pending;
@@ -478,10 +471,14 @@ NativeShutdownReport shutdown_report(Kernel &kernel)
     result.leased_entries = entries.leased_slots;
     result.quarantined_entries = entries.quarantined_slots;
     for (const auto &entry : stranded_entry_stacks) result.stranded_entries += entry.handle.pool != nullptr;
-    for (const auto &space : quarantined_spaces)
     {
-        result.quarantined_spaces += space.used || space.reserved || space.space.root || !space.pages.empty();
-        result.quarantined_pins += space.pinned_count;
+        const decltype(mm_retire_lock)::Guard guard(mm_retire_lock);
+        for (const auto &space : quarantined_spaces)
+        {
+            result.quarantined_spaces += space.used || space.reserved || space.busy || space.space.root ||
+                                         (!space.busy && !space.pages.empty());
+            if (!space.busy) result.quarantined_pins += space.pinned_count;
+        }
     }
     auto members = [&](const auto &waits) {
         for (const auto &entry : waits) result.wait_members += entry.pid || entry.tid || entry.object.pool;
@@ -603,6 +600,7 @@ Status runtime_status()
 }
 Status terminate_native_process(Kernel &kernel, u64 pid, u8 signal)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     const auto *process = kernel.scheduler().find(pid);
     if (!pid || !process) return Status::not_found("native termination process not found");
     if (process->execution() != sched::ProcessExecution::user_process || process->state() == sched::ProcessState::created)
@@ -620,7 +618,7 @@ Status terminate_native_process(Kernel &kernel, u64 pid, u8 signal)
     if (!process->resources().native_space.root || process->resources().native_pages.empty())
         return Status::invalid_argument("native termination requires a retained address space");
     usize live{};
-    for (const auto &thread : process->threads())
+    for (const auto &thread : process->thread_records())
         if (thread.state != sched::ProcessState::exited)
         {
             if (!thread.native_active || !thread.entry_stack.pool || !thread.kernel_stack_top)
@@ -629,6 +627,8 @@ Status terminate_native_process(Kernel &kernel, u64 pid, u8 signal)
             ++live;
         }
     if (!live) return Status::invalid_argument("native termination has no live native thread");
+    // The rescue kill never waits (spec 4.8, WP7b; runtime/smp.cpp).
+    if (!claim_rescue_exit(kernel, pid, signal)) return Status::interrupted("native termination left to the group");
     finish(kernel, pid, 0, signal);
     return runtime_failure;
 }
@@ -654,7 +654,7 @@ void release_process(Kernel &kernel, u64 pid)
         clear_group_tids(kernel, *process);
         release_process_memory(*process);
         emit_entry_stack_stats();
-        for (auto &thread : process->threads())
+        for (auto &thread : process->thread_records())
         {
             thread.native_deadline.cancel();
             thread.wait_registration.cancel();

@@ -22,7 +22,10 @@ OK_PROFILE_CAPABILITIES = {
 -- assembler would otherwise emit linker-relaxation sequences, no relaxation:
 -- the loader applies relocations exactly and never relaxes. MIPS stays
 -- non-PIC (no GOT/abicalls), PowerPC keeps small data off (-msdata=none).
-OK_MODULE_CXXFLAGS = {"-fno-pic", "-fno-pie", "-fno-common", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"}
+-- OK_NATIVE_MODULE_BUILD makes header-inline kernel state extern, imported
+-- from the kernel (ok/core/kernel_state.hpp).
+OK_MODULE_CXXFLAGS = {"-fno-pic", "-fno-pie", "-fno-common", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+                      "-DOK_NATIVE_MODULE_BUILD"}
 
 OK_ARCH_SPECS = {
     i386 = {
@@ -324,14 +327,16 @@ function add_ok_debug_lock_checks()
     end
 end
 
--- Kernel sections (ok/smp/kernel_section.hpp) on the profiles that run
--- kernel code on several CPUs; option smp_sections=n is the A/B arm. The
--- private futex peer fixture keeps every syscall under the kernel lock.
-function add_ok_smp_sections()
-    local arch = ok_current_arch()
-    if (arch == "x86_64" or arch == "aarch64" or arch == "rv64") and has_config("smp_sections") and
-            not (get_config("private_futex_peer_fixture") and is_mode("debug")) then
-        add_defines("OK_SMP_SECTIONS")
+-- The native step and the unlocked syscall rows run without the big kernel
+-- lock on every profile (src/user/runtime/dispatch_policy.hpp); option
+-- smp_unlocked=n is the A/B arm. The private futex peer fixture keeps every
+-- syscall under the kernel lock. OK_BKL_DISPATCH_FORCED marks those two
+-- builds on every profile: they run the step and dispatch every syscall
+-- under the kernel lock whatever the tables say.
+function add_ok_smp_unlocked()
+    if not has_config("smp_unlocked") or
+            (get_config("private_futex_peer_fixture") and is_mode("debug")) then
+        add_defines("OK_BKL_DISPATCH_FORCED")
     end
 end
 

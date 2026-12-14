@@ -1,12 +1,15 @@
 #pragma once
 
+#include "ok/net/service_gate.hpp"
+
 #include "ok/user/native_syscall_restart.hpp"
+#include "ok/user/uaccess.hpp"
 #include "ok/user/native_backend_capture.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_pipe_vectors.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/memory/object_pool.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/syscall/syscall.hpp"
 #include "ok/uapi/syscall.h"
@@ -369,17 +372,17 @@ class SyscallOriginTable final : private NonCopyable
 
     Status prepare(const sched::ThreadControlBlock &thread)
     {
-        smp::check_exclusive("SyscallOriginTable::prepare");
+        smp::check_bkl("SyscallOriginTable::prepare");
         if (auto status = pool_->validate_inactive(thread.entry_stack, {thread.owner, thread.tid}); !status)
             return status;
         auto &record = records_[thread.entry_stack.slot];
         if (record.linux_udp_borrows) return Status::busy("syscall origin prepare has a live Linux UDP borrow");
         record = {};
-        if (image_sequence_ == ~u64{0}) return Status::overflow("syscall origin image sequence exhausted");
+        if (image_sequence_.exhausted()) return Status::overflow("syscall origin image sequence exhausted");
         record.identity.lease = thread.entry_stack;
         record.identity.pid = thread.owner;
         record.identity.tid = thread.tid;
-        record.identity.image = ++image_sequence_;
+        record.identity.image = image_sequence_.next();
         return Status::success();
     }
     // The checks prepare makes of a lease's record, for exec to make before it
@@ -389,7 +392,7 @@ class SyscallOriginTable final : private NonCopyable
         if (lease.pool != pool_ || lease.slot >= capacity)
             return Status::invalid_argument("syscall origin prepare names a foreign lease");
         if (records_[lease.slot].linux_udp_borrows) return Status::busy("syscall origin prepare has a live Linux UDP borrow");
-        if (image_sequence_ == ~u64{0}) return Status::overflow("syscall origin image sequence exhausted");
+        if (image_sequence_.exhausted()) return Status::overflow("syscall origin image sequence exhausted");
         return Status::success();
     }
     struct Ownership
@@ -444,12 +447,13 @@ class SyscallOriginTable final : private NonCopyable
     }
     void revoke_process(sched::ProcessId pid)
     {
+        smp::check_bkl("SyscallOriginTable::revoke_process");
         for (auto &record : records_)
             if (record.identity.pid == pid) revoke_record(record);
     }
     void revoke_frame(const sched::ProcessControlBlock &process, const Frame &frame)
     {
-        for (const auto &thread : process.threads())
+        for (const auto &thread : process.thread_records())
             if (&thread.native_frame == &frame) { revoke(thread); return; }
     }
 
@@ -502,8 +506,8 @@ class SyscallOriginTable final : private NonCopyable
             const auto tcp_operation = native_tcp_call(call, scheduler, process);
             if (tcp_operation != abi::linux_user::TcpCall::none && Adapter::syscall_trap(observation.trap()))
             {
-                if (capture_sequence_ == ~u64{0}) return Status::overflow("TCP capture sequence exhausted");
-                record->identity.capture = ++capture_sequence_;
+                if (capture_sequence_.exhausted()) return Status::overflow("TCP capture sequence exhausted");
+                record->identity.capture = capture_sequence_.next();
                 record->identity.epoch = stage.epoch_;
                 record->identity.space = observation.space();
                 record->identity.lower = view.lower(); record->identity.top = view.top();
@@ -518,9 +522,9 @@ class SyscallOriginTable final : private NonCopyable
                 call.number != static_cast<uptr>(syscall::Number::recvfrom) ||
                 call.arguments[0] > static_cast<uptr>(__INT32_MAX__) || call.arguments[3] ||
                 bool(call.arguments[4]) != bool(call.arguments[5])) return {};
-            if (capture_sequence_ == ~u64{0})
+            if (capture_sequence_.exhausted())
                 return Status::overflow("syscall origin capture sequence exhausted");
-            record->identity.capture = ++capture_sequence_;
+            record->identity.capture = capture_sequence_.next();
             record->identity.epoch = stage.epoch_;
             record->identity.space = observation.space();
             record->identity.lower = view.lower();
@@ -534,9 +538,9 @@ class SyscallOriginTable final : private NonCopyable
             return {};
         }
         if (process.resources().personality != sched::UserPersonality::linux) return {};
-        if (capture_sequence_ == ~u64{0})
+        if (capture_sequence_.exhausted())
             return Status::overflow("syscall origin capture sequence exhausted");
-        const u64 sequence = ++capture_sequence_;
+        const u64 sequence = capture_sequence_.next();
         const auto raw_call = Adapter::Bridge::decode_call(observation.frame(), 0);
         if (linux_unix_path_call<Selected>(observation.frame(), scheduler, process) != abi::linux_user::UnixPathCall::none)
             return {}; // UNIX precedes TCP and UDP origin capture.
@@ -584,7 +588,7 @@ class SyscallOriginTable final : private NonCopyable
                     [&](uptr address, std::span<u8> bytes) {
                         if (!executable(process.resources(), address, bytes.size()))
                             return Status::fault("Linux UDP restart opcode is not completely executable");
-                        return hw::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
+                        return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
                     });
                 if (plan)
                 {
@@ -606,7 +610,7 @@ class SyscallOriginTable final : private NonCopyable
             [&](uptr address, std::span<u8> bytes) {
                 if (!executable(process.resources(), address, bytes.size()))
                     return Status::fault("syscall origin opcode is not completely executable");
-                return hw::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
+                return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
             });
         if (!plan) return Status{};
         record->identity.capture = sequence;
@@ -795,6 +799,21 @@ class SyscallOriginTable final : private NonCopyable
             record->write_binding == binding && same_frame(record->frame, frame) && thread && thread->syscall_pending &&
             thread->wait_registration.ticket() == binding.ticket && !thread->wait_registration.active() &&
             thread->wait_registration.completion() == sched::WaitCompletion::cancelled;
+    }
+    // A FUTEX_WAIT whose wait completed (woken, timed out or cancelled) and
+    // whose owner has not produced its result yet: the binding still names
+    // the record's capture and frame. validate_bound admits a pending wait
+    // only, so a completed one can neither restart nor be published as one.
+    [[nodiscard]] bool validate_completed_futex(const Identity &identity, const Frame &frame,
+                                                const FutexBinding &binding) const
+    {
+        const auto *record = resolve(identity, false);
+        const auto *thread = record && record->scheduler ? record->scheduler->find_thread(identity.pid, identity.tid) : nullptr;
+        return record && record->kind == Kind::linux_restart && record->bound &&
+            family_admits<FutexBinding>(record->family) && record->terminal == terminal_tag<FutexBinding>() &&
+            record->futex_binding == binding && same_frame(record->frame, frame) && thread && thread->syscall_pending &&
+            thread->wait_registration.ticket() == binding.ticket && !thread->wait_registration.active() &&
+            thread->wait_registration.completion() != sched::WaitCompletion::none;
     }
     bool advance_pipe_write(const Identity &identity, const Frame &frame,
                             const PipeWriteBinding &before, const PipeWriteBinding &after)
@@ -990,7 +1009,7 @@ class SyscallOriginTable final : private NonCopyable
     [[nodiscard]] Status retire_linux_udp_receive(const LinuxUdpReceiveCapture &capture,
         const LinuxUdpReceiveBinding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_linux_udp_receive");
+        net::check_service_gate("SyscallOriginTable::retire_linux_udp_receive");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity)
             return Status::denied("foreign Linux UDP receive capture");
@@ -1099,7 +1118,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_native_udp(const NativeUdpCapture &capture, const NativeUdpReceiveBinding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_native_udp");
+        net::check_service_gate("SyscallOriginTable::retire_native_udp");
         if (capture.owner_ != this || capture.identity_.lease.pool != pool_ ||
             capture.identity_.lease.slot >= capacity) return;
         auto &record = records_[capture.identity_.lease.slot];
@@ -1128,7 +1147,15 @@ class SyscallOriginTable final : private NonCopyable
     bool commit_space(const SpaceUpdate &update, sched::SchedulerState *scheduler,
                        const sched::ProcessResources &resources)
     {
-        smp::check_exclusive("SyscallOriginTable::commit_space");
+        // The caller's own single-threaded process (a free mmap, munmap,
+        // mprotect or brk: only its own records follow the space), or the
+        // kernel lock's holder.
+        if constexpr (smp::lock_debug_enabled)
+        {
+            const auto *own = scheduler ? scheduler->own_slot(scheduler->current_pid()) : nullptr;
+            if (!own || &own->process->resources() != &resources || own->process->live_count() != 1)
+                smp::check_bkl("SyscallOriginTable::commit_space");
+        }
         if (update.owner_ != this || !same_space(resources.native_space, update.next_)) return false;
         // Validate every participant before changing any record.
         for (usize slot = 0; slot < records_.size(); ++slot)
@@ -1190,7 +1217,7 @@ class SyscallOriginTable final : private NonCopyable
     };
     static void revoke_record(Record &record)
     {
-        smp::check_exclusive("SyscallOriginTable::revoke_record");
+        // revoke() for the owner (its CPU, or the kernel lock), revoke_process under the lock.
         if (record.linux_udp_borrows) record.linux_udp_revoke_pending = true;
         else { record.live = false; record.bound = false; }
     }
@@ -1246,7 +1273,7 @@ class SyscallOriginTable final : private NonCopyable
     template <typename Binding> requires supported_binding<Binding>
     void retire_binding(sched::ProcessId pid, sched::ThreadId tid, const Binding &binding)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_binding");
+        smp::check_owner_or_bkl(pid, tid, "SyscallOriginTable::retire_binding");
         for (auto &record : records_)
             if (record.kind == Kind::linux_restart && record.live && record.bound && record.identity.pid == pid && record.identity.tid == tid &&
                 family_admits<Binding>(record.family) && record.terminal == terminal_tag<Binding>() &&
@@ -1281,7 +1308,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *owned(const sched::ThreadControlBlock &thread) const
     {
-        smp::check_exclusive("SyscallOriginTable::owned");
+        smp::check_owner_or_bkl(thread.owner, thread.tid, "SyscallOriginTable::owned");
         if (thread.entry_stack.pool != pool_ || thread.entry_stack.slot >= capacity) return nullptr;
         const auto &record = records_[thread.entry_stack.slot];
         return record.identity.lease == thread.entry_stack && record.identity.pid == thread.owner &&
@@ -1291,9 +1318,10 @@ class SyscallOriginTable final : private NonCopyable
     { return const_cast<Record *>(static_cast<const SyscallOriginTable *>(this)->owned(thread)); }
     [[nodiscard]] const Record *resolve(const Identity &identity, bool check_wait = true) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve");
+        // An empty identity (a call with no capture) names no record.
         if (identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.capture ||
             !identity.epoch || !identity.image || !identity.pid || !identity.tid) return nullptr;
+        smp::check_owner_or_bkl(identity.pid, identity.tid, "SyscallOriginTable::resolve");
         const auto &record = records_[identity.lease.slot];
         const auto retained = pool_->inactive_epoch(identity.lease, {identity.pid, identity.tid});
         if (record.kind != Kind::linux_restart || !record.live || record.identity != identity || !retained || retained.value() != identity.epoch)
@@ -1317,7 +1345,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_linux_udp_immediate(const LinuxUdpImmediateCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_linux_udp_immediate");
+        net::check_service_gate("SyscallOriginTable::resolve_linux_udp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -1343,7 +1371,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_tcp_immediate(const TcpImmediateCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_tcp_immediate");
+        net::check_service_gate("SyscallOriginTable::resolve_tcp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -1369,7 +1397,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_tcp_immediate(const TcpImmediateCapture &capture)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_tcp_immediate");
+        net::check_service_gate("SyscallOriginTable::retire_tcp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity) return;
         auto &record = records_[identity.lease.slot];
@@ -1380,7 +1408,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void retire_linux_udp_immediate(const LinuxUdpImmediateCapture &capture)
     {
-        smp::check_exclusive("SyscallOriginTable::retire_linux_udp_immediate");
+        net::check_service_gate("SyscallOriginTable::retire_linux_udp_immediate");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity) return;
         auto &record = records_[identity.lease.slot];
@@ -1399,7 +1427,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_linux_udp_receive_identity(const Identity &identity) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_linux_udp_receive_identity");
+        net::check_service_gate("SyscallOriginTable::resolve_linux_udp_receive_identity");
         if (identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid || !identity.tid ||
             !identity.image || !identity.capture || !identity.epoch) return nullptr;
         const auto &record = records_[identity.lease.slot];
@@ -1465,7 +1493,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     void drop_linux_udp_borrow(const Identity &identity)
     {
-        smp::check_exclusive("SyscallOriginTable::drop_linux_udp_borrow");
+        net::check_service_gate("SyscallOriginTable::drop_linux_udp_borrow");
         // Exact revocation/retirement refuses a nonzero count. This cannot access
         // a revoked record or an object/description on a normal or failed exit.
         auto &record = records_[identity.lease.slot];
@@ -1481,7 +1509,7 @@ class SyscallOriginTable final : private NonCopyable
     }
     [[nodiscard]] const Record *resolve_native_udp(const NativeUdpCapture &capture) const
     {
-        smp::check_exclusive("SyscallOriginTable::resolve_native_udp");
+        net::check_service_gate("SyscallOriginTable::resolve_native_udp");
         const auto &identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity ||
             !identity.pid || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -1733,7 +1761,20 @@ class SyscallOriginTable final : private NonCopyable
             owned(*thread) == &record && same_space(process->resources().native_space, space) &&
             same_frame(thread->native_frame, record.frame) &&
             pool_->validate_inactive(thread->entry_stack, {thread->owner, thread->tid}).ok() &&
-            (!record.bound || current_bound_wait(record));
+            (!record.bound || current_bound_wait(record) || completed_futex_wait(record));
+    }
+    // A FUTEX_WAIT a waker or its timeout completed keeps its binding until its
+    // owner produces the result at its next dispatch (resume_futex). A sibling
+    // that replaces the address space meanwhile carries the record along; the
+    // wait is not current for a restart (current_bound_wait admits pending
+    // futex waits only).
+    [[nodiscard]] static bool completed_futex_wait(const Record &record)
+    {
+        if (record.kind != Kind::linux_restart || record.family != Adapter::Family::futex_wait ||
+            record.terminal != Terminal::none) return false;
+        const auto *thread = record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
+        return thread && thread->syscall_pending && thread->wait_registration.ticket() == record.futex_binding.ticket &&
+            !thread->wait_registration.active() && thread->wait_registration.completion() != sched::WaitCompletion::none;
     }
     [[nodiscard]] static bool executable(const sched::ProcessResources &resources, uptr address, usize bytes)
     {
@@ -1748,7 +1789,7 @@ class SyscallOriginTable final : private NonCopyable
                 if (mapping.virtual_address == page && (mapping.flags & hw::page_execute)) { found = true; break; }
             if (!found) return false;
         }
-        return hw::user_range(resources.native_space, address, bytes);
+        return uaccess::user_range(resources.native_space, address, bytes);
     }
 #ifdef OK_SYSCALL_ORIGIN_MODEL
     friend struct SyscallOriginTestAccess;
@@ -1756,7 +1797,9 @@ class SyscallOriginTable final : private NonCopyable
     Pool *pool_{};
     BackendCapture legacy_capture_;
     std::array<Record, capacity> records_{};
-    u64 image_sequence_{}, capture_sequence_{};
+    // Per-CPU tagged sequences (spec 4.14): the running CPU stages and
+    // observes its own thread's records, so no CPU writes another's counter.
+    smp::PerCpuSequence image_sequence_{}, capture_sequence_{};
 };
 
 } // namespace ok::user::native

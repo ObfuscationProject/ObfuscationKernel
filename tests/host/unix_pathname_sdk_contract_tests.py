@@ -67,9 +67,6 @@ class UnixPathnameSdkContract(unittest.TestCase):
         for before, after in (('module_abi = 87', 'module_abi = 61'),
                               ('module_abi = 87', 'module_abi = 64'),
                               ('module_abi = 87', 'module_abi = 65'),
-                              ('module_abi = 87', 'module_abi = 84'),
-                              ('module_abi = 87', 'module_abi = 85'),
-                              ('module_abi = 87', 'module_abi = 86'),
                               ('module_abi = 87', 'module_abi = 88'),
                               ('endpoint_capacity = 32', 'endpoint_capacity = 33'),
                               ('backlog_capacity = 4', 'backlog_capacity = 5'),
@@ -105,7 +102,7 @@ class UnixPathnameSdkContract(unittest.TestCase):
         for arch, mode in (('aarch64', 'debug'), ('x86_64', 'release')):
             with self.subTest(arch=arch, mode=mode), self.assertRaises(ValueError):
                 CONSUMER.validate_sdk(fixture.sdk, arch, mode)
-        for version in (61, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 84, 85, 86, 88):
+        for version in (61, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 88):
             fixture.manifest['abi_version'] = version
             fixture.save()
             with self.subTest(version=version), self.assertRaises(ValueError):
