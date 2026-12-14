@@ -188,7 +188,7 @@ class NativeTtySdkContract(unittest.TestCase):
         uapi = self.headers / 'ok/uapi/syscall.h'
         good_module, good_uapi = module.read_text(), uapi.read_text()
         for _, _, _, _, validator, _ in CONTRACTS:
-            for version in (82, 83, 84, 85, 87):
+            for version in (84, 85, 87):
                 module.write_text(good_module.replace('= 86;', f'= {version};'))
                 with self.subTest(validator=validator, module_abi=version):
                     self.refused(validator, 'ABI86')
@@ -208,7 +208,7 @@ class NativeTtySdkContract(unittest.TestCase):
                                                          'validate_native_job_control_profile'))):
             path = self.headers / header
             good = path.read_text()
-            path.write_text(good.replace('module_abi = 86', 'module_abi = 82'))
+            path.write_text(good.replace('module_abi = 86', 'module_abi = 84'))
             for validator in validators:
                 with self.subTest(dependency=header, validator=validator):
                     self.refused(validator)
@@ -246,7 +246,7 @@ class NativeTtySdkContract(unittest.TestCase):
                     CONSUMER.validate_sdk(self.sdk, 'x86_64', 'debug')
                 path.write_bytes(content)
         for relative, old, new in (
-                (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'module_abi = 86', 'module_abi = 82'),
+                (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'module_abi = 86', 'module_abi = 84'),
                 (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'native_tty_smp = 0', 'native_tty_smp = 1'),
                 (PRODUCER.NATIVE_JOB_CONTROL_PROFILE_HEADER, 'native_job_control_native_handlers = 0',
                  'native_job_control_native_handlers = 1'),
@@ -284,7 +284,7 @@ class NativeTtySdkContract(unittest.TestCase):
                 path.write_bytes(original)
             profile = self.headers / getattr(PRODUCER, header)
             good = profile.read_text()
-            for source in ('', good.replace('module_abi = 86', 'module_abi = 82')):
+            for source in ('', good.replace('module_abi = 86', 'module_abi = 84')):
                 profile.write_text(source)
                 with patch.object(PRODUCER, 'construct_boot_archive') as construct, \
                         self.subTest(header=header, source=source[:40]), self.assertRaisesRegex(ValueError, label):

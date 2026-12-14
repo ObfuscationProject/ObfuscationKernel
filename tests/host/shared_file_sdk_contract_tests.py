@@ -40,7 +40,7 @@ class SharedFileProducerTests(unittest.TestCase):
                               ("module_abi = 86", "module_abi = 64"),
                               ("module_abi = 86", "module_abi = 65"),
                               ("module_abi = 86", "module_abi = 58"),
-                              ("module_abi = 86", "module_abi = 84"),
+                              ("module_abi = 86", "module_abi = 87"),
                               ("write-eager-pages-v3", "write-eager-pages-v2"),
                               ("page_size = 4096", "page_size = 8192"),
                               ("supported_seals = 15", "supported_seals = 7"),
