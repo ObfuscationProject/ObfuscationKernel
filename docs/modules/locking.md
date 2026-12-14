@@ -169,6 +169,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;
    - a call in progress or a console descriptor;
+   - a display, input or seat descriptor (seat0's lease, buffers, present
+     and input queues are BKL state; `docs/modules/display-input.md`);
    - a signal mask for ppoll or pselect6;
    - another thread's affinity.
 

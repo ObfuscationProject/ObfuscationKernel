@@ -54,15 +54,37 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted); blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
 
 Blocking and readiness: a blocking read with nothing to return parks the
-thread in `ThreadWaitReason::device_read`; every native runtime step runs
-`display_service`, which drains seat0's input devices while a lease is held
+thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its
+node; a poll or select of a display or input node watches the same channel.
+Housekeeping runs `display_service` (CPU 0 on every pass, another CPU when a
+deadline is due), which drains seat0's input devices while a lease is held
 (so queues fill from device interrupts and ticks, not only on read), handles
-the rescue chord, and completes parked reads whose node became readable; the
-read then re-dispatches. Poll and select evaluate the same readiness on their
-usual rescan. Wakeups: virtio-input binds its interrupt line, whose interrupt
-ends the kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the
-same; display events are due on the clock and are seen on the next tick.
-These waits use rescans, not wait queues, so they owe no queue wakeup.
+the rescue chord and wakes the channel of every readable node; a lease
+change or a mode change wakes from its ioctl. A woken read re-dispatches.
+Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
+kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
+while a lease is held CPU 0's step keeps its pass going, for polled
+controllers (xHCI) and display events, which are due on the clock.
+
+Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
+present and vblank, the input queues, the revocation record) is big kernel
+lock state. A free ioctl or poll that names a display, input or seat node
+bails out to the lock (the route, and `begin_poll` before any side effect);
+read and file mmap of these nodes bail out as for any provider without
+concurrent I/O; the service pass runs under the lock in housekeeping, and
+retirement runs from process teardown under it. Each entry point checks it
+(`check_bkl("display.service" | ".ioctl" | ".read" | ".mmap" | ".poll" |
+".retire")`, counted as `bkl_asserts`). Revocation by the rescue chord thus
+never races a reader on another CPU: every reader of the lease and the queues
+holds the same lock. Devices attach only through the module loader
+(`acquire_device`, `check_bkl("module.*")`).
+
+The poll audit is exact for these waits (spec 4.10): the service pass is the
+only producer of readiness, poll readiness is read at the time of the last
+pass rather than the live clock (so a vblank deadline alone never makes a
+parked poll ready without a wake), and each wake is covered by an owed-wake
+mark from before the commit is visible (under the lock) until
+`wake_waiters` returned.
 
 Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
 service pass even when the holder never reads, revokes the lease: scanouts
@@ -76,7 +98,8 @@ of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the
 sequence paces presents and timestamps events, it is not a scanout signal.
 
 A process's buffers are destroyed and its lease ends when it exits (both
-teardown paths). Buffers belong to a process, not to a descriptor; closing a
+teardown paths, after `release_address_space` dropped its mappings under
+the mm gate). Buffers belong to a process, not to a descriptor; closing a
 descriptor neither releases the lease nor destroys buffers. A forked child
 inherits mappings (like any shared mapping) but is not the owner.
 
