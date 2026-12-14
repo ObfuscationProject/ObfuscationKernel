@@ -12,6 +12,9 @@ namespace ok::user::native
 Status prepare_memory();
 Status start(Kernel &kernel, fs::BootArchive archive);
 bool step(Kernel &kernel);
+// CPU 0's userland step from its kernel loop, which holds the kernel lock:
+// released for the step unless the build forces it (smp_unlocked=n).
+bool step_from_kernel_loop(Kernel &kernel);
 // True when the last step found no thread to run: the kernel loop may idle
 // until an interrupt (a tick, a device line) instead of stepping again.
 bool idle();

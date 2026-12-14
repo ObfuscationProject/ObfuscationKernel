@@ -33,9 +33,9 @@ Group create(Kernel &kernel)
     p->resources().personality = sched::UserPersonality::linux;
     p->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_write | hw::page_execute));
-    auto peer = kernel.scheduler().create_thread(p->pid(), p->threads()[0].context); CHECK(peer);
-    for (auto &thread : p->threads()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
-    p->threads()[0].native_active = false;
+    auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context); CHECK(peer);
+    for (auto &thread : p->thread_records()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
+    p->leader().native_active = false;
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     CHECK(kernel.scheduler().activate_thread(p->pid(), p->pid())); CHECK(kernel.posix().activate(p->pid()));
     native::runtime_kernel = &kernel; native::started = true;
@@ -65,6 +65,8 @@ void enqueue(Kernel &kernel, Group g, u32 signal=10)
 {
     auto *t=kernel.scheduler().find_thread(g.pid,g.waiter);
     expect(native::private_signal_queue(*t)->enqueue({signal,-6,static_cast<u32>(g.pid),0})==native::PrivateSignalQueue::Enqueue::queued);
+    // Generation probes the waits a queued signal may interrupt (spec 4.7).
+    native::private_signal_probe(kernel,*kernel.scheduler().find(g.pid));
 }
 void invoke(Kernel &kernel, Group g, i32 fd, bool select, bool timed=true, unsigned error=0, uptr stack=hw::user_begin+8192)
 {
@@ -91,7 +93,7 @@ void invoke(Kernel &kernel, Group g, i32 fd, bool select, bool timed=true, unsig
     if(error==4)mock::forbidden=output;
     if(error==5)put(timeout+8,1000000000);
     if(error==6){put(timeout,0);put(timeout+8,0);}
-    mock::entry_trap={hw::TrapKind::syscall,256};native::last_pid=native::last_tid=0;
+    mock::entry_trap={hw::TrapKind::syscall,256};
     expect(native::step(kernel));mock::forbidden=0;
 }
 u64 saved_mask(const hw::UserFrame &frame)

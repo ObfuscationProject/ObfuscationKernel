@@ -83,43 +83,220 @@ stateful policy, priority/affinity, copied policy ownership, invalid CPU IDs,
 and compile-time rejection of a policy with an incompatible signature. These
 tests are not hardware preemption or SMP evidence.
 
+## Task storage
+
+Processes and threads live in fixed slots (`include/ok/sched/task_table.hpp`,
+smp-scaling WP2). Nothing moves or compacts, so a PCB or TCB pointer stays
+valid memory for the scheduler's lifetime; what it names is checked by id.
+
+- 64 `ProcessSlot`s. Each holds the slot's `task` lock, the `pid` and
+  `lifecycle` words that any CPU may load (free, embryo, live, exiting, zombie,
+  reaped), a pin count, the per-thread affinity words (`thread_affinity`, the
+  sched_setaffinity masks) and the PCB. Allocation walks forward from the last
+  allocated slot, so slot order follows creation order until it wraps. It
+  claims a slot (embryo), builds the PCB in place and publishes the pid,
+  holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
+  `publish_slot` and `release_slot`, which the task-table model drives as
+  well). A free slot that still counts a pin is never claimed; it counts
+  `pin_asserts`. `find(pid)` scans the 64 pid words under the kernel lock
+  or the task table (`check_lookup`); any other caller uses `pin(pid)`. `processes()` is a range over the
+  [live, zombie] slots in slot order, and the `SchedulerPolicy` concept takes
+  that range.
+- `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
+  marks the slot reaped and frees it at once when no pin is held; otherwise
+  the last unpin frees it. A reaped slot is invisible to lookups but keeps
+  its pid and PCB. Reap does not refuse while UNIX receives or descriptor
+  reservations are prepared elsewhere, because no other record moves.
+- Each PCB has eight TCB slots; slot 0 is the group leader (tid == pid).
+  `slot_state` is free, embryo (reserved, unused until clone prepares in
+  place), live or exited. `live_threads()` yields live slots,
+  `thread_records()` live and exited ones, `leader()` slot 0 whatever its
+  state, `main_thread()` the leader while it lives and else the lowest live
+  slot. Thread exit keeps an exited record; a later clone reuses the first
+  exited record that holds nothing, and exec clears every sibling slot.
+- `ThreadHandle{index = slot * 8 + thread, tid}` names a thread while that
+  slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
+  `complete_wait` finds its waiter without a search; a ticket armed outside
+  `register_current_wait` (no index) is still found by its identities.
+- Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
+  counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
+  pin on the process slot that vacating it drops. The POSIX service reads
+  its caller from there (or from an explicit per-CPU binding,
+  `bind_cpu_caller`), never by searching the table.
+
+Model tests: `scripts/test_task_table.py` (slot lifecycle, pins, ranges; a
+host-thread race of pins against reap and reallocation with the real lock)
+and `scripts/test_thread_lifecycle.py` (stale handles and tickets after slot
+reuse, pins against reap, exited-slot iteration).
+
 ## Per-CPU run queues
 
 `SchedulerState` owns one `CpuRunQueue` per CPU (`include/ok/sched/run_queue.hpp`):
-a bounded FIFO of `ThreadRef{pid, tid}` identities, never PCB/TCB addresses,
-because process storage compacts on reap and task identities are never reused.
-Each queue has its own lock, selected at build time through `SchedulerRunQueue`
-and constrained by the `RunQueue` concept; every queue operation takes only that
-lock, so no path holds two queue locks. Queues are a mechanism: nothing enqueues
-implicitly, and the native runtime still picks threads by its own scan.
+a bounded FIFO of `ThreadHandle{index, tid}` entries, never PCB/TCB addresses
+(see Task storage above). Each queue has its own `run_queue` lock (rank 56, a
+`RankedSpinLock` on every profile so that the exported layout is one),
+selected at build time through `SchedulerRunQueue` and constrained by the
+`RunQueue` concept; every queue operation takes only that lock, so no path
+holds two queue locks. A queue keeps an atomic mirror of its entry count,
+which idle checks and victim choice load without the lock, and a `closed`
+flag: the queue of an offline CPU refuses pushes.
 
-- `set_online_cpus(mask)` keeps CPU 0 online and refuses unconfigured CPUs; the
-  default is CPU 0 only. `configure_cpus` intersects the online set with the new
-  count and places entries of removed CPUs again.
-- CPU hotplug uses `offline_cpu(cpu)` and `online_cpu(cpu)`. A secondary CPU
-  that leaves the online set has its queue popped and every live entry placed
-  again on an online queue, and stale entries are dropped, so no thread is lost
-  or queued twice. Its current slot stays until that CPU vacates it.
-  `online_cpu` only sets the bit again, and the CPU starts with an empty queue.
-- `enqueue_thread` places a runnable thread once (`queued_cpu`); a thread already
-  queued or on a CPU is left alone. `select_cpu` prefers the last CPU while it is
-  online and allowed, then the allowed online CPU with the shortest queue (lowest
-  id on a tie), and otherwise CPU 0. It never picks an offline CPU. CPU 0 runs such
-  an entry only when the affinity names no configured CPU. Otherwise the entry
-  waits on CPU 0's queue until a CPU it allows comes online and dequeues or
-  steals it.
-- `dequeue_thread(cpu)` pops the CPU's own queue, discarding stale entries
-  (threads that blocked after they were queued) and moving entries whose
-  affinity changed. An empty queue steals the oldest eligible entry from the longest
-  other online queue, try-locking each victim after releasing its own lock.
-- `mark_on_cpu` dispatches a thread on a vacant online CPU and refuses a thread
-  already on another CPU; `clear_on_cpu` vacates it. `on_cpu` mirrors each CPU's
-  current slot and replaces the per-CPU scan that guarded double dispatch.
-- Thread exit, exec, process exit and reap remove the affected entries, so each
-  queue holds at most one entry per thread record and cannot overflow.
-- A preempted thread leaves its process `running` while another of its threads
-  is still on a CPU; with one CPU the transitions are unchanged.
+### Task locks and placement (smp-scaling WP4a)
 
-`python3 -B scripts/test_run_queues.py --sanitize` is the hosted model suite
-(`OK_RUN_QUEUES scope=model`). Host threads stand in for CPUs in its contention
-case; it is not AP start, IPI or hardware SMP evidence.
+Every thread transition runs under its process slot's `task` lock (rank 52),
+with or without the big kernel lock; the queue lock nests above it. Each TCB's
+`on_cpu` and `queued_cpu` have atomic mirrors in its process slot, and the slot
+mirrors the stop flag (`run_flags`) and the process affinity mask; they are
+stored with the TCB field under the task lock and loaded without it only by
+stealing. A write without the task lock counts `queue_asserts`.
+
+A process stores only its lifecycle (created, live, zombie, exited);
+`state()` is `derived_state()`: running, runnable or blocked as its live
+threads are. No thread transition rewrites a process state.
+
+Transitions queue a `user_process` thread whenever it may run and is neither
+on a CPU nor queued (`enqueue_locked`, spec 4.2): completion of a parked wait
+(`complete_wait`), `put_prev`, clone (`install_thread`), `set_runnable`
+(spawn, fork, init), `continue_process`, exec (the leader takes the exec
+caller's CPU slot, also when it was parked or had exited and a sibling
+called exec, and that CPU's `put_prev` queues it: picks take no kernel lock,
+so a leader queued inside exec could start elsewhere first; only an exec
+without a CPU of the process, a kernel claimer's, queues it), the probe of
+an interruptible wait and the repair audit. `kernel_thread` records are never queued this way; the
+kernel tick keeps dispatching them through its policy. A thread may run when
+it is runnable, or blocked with `probe` set (a pending signal may interrupt
+its wait), its process is live, not stopped and not frozen; a thread of a
+process with a pending exit may run in any state, stopped or not, unless
+its group is frozen (see group transitions below). After the unlock the waker
+fences and wakes the chosen CPU with a reschedule IPI if that CPU published
+itself idle.
+
+- `pick(cpu)` takes the next entry from the CPU's own queue (bounded by the
+  count it found plus one), then steals the oldest entry another online queue
+  holds for this CPU, try-locking victims in order of length; the steal
+  predicate loads only the slot mirrors. Each entry is validated under its
+  task lock against the queue it came from: a stale entry (slot reused) or a
+  superseded one (the thread names another queue) is dropped and leaves the
+  field alone; one the affinity no longer admits is queued again where it may
+  run. A runnable thread becomes running; a probed one stays blocked until its
+  resume completes the wait (`resume_current`). Pick fills the `CpuSlot` and
+  takes the slot pin of spec 3.2 (b).
+- `put_prev(cpu)` (and `vacate_cpu_slot`, which `activate(0)`, exit and exec
+  use) turns a running thread back to runnable, queues it if
+  it may run, drops the CPU-slot pin and releases `on_cpu` last.
+- `enter_idle(cpu)` is the idle side of the handshake: it publishes the CPU
+  idle, fences and loads the queue counts. `halt` when every queue is empty;
+  `own_work` (the flag is cleared) when its own queue holds entries;
+  `steal_hint` when only other queues do, so the caller may try one more steal
+  and then halts with the flag published. A push to its own queue after the
+  fence sees the flag and wakes it.
+- `set_online_cpus`, `configure_cpus`, `offline_cpu(cpu)` and `online_cpu(cpu)`
+  keep each queue's closed flag equal to "the CPU is offline". A CPU that
+  leaves the online set has its queue closed and popped, and every live entry
+  placed again on an online queue (stale entries are dropped), so no thread is
+  lost or queued twice. `online_cpu` reopens the queue.
+- Placement (`select_cpu`/`select_from`) prefers the last CPU while it is
+  online and allowed, then the allowed online CPU with the shortest queue
+  (lowest id on a tie), and otherwise CPU 0, never an offline CPU. CPU 0 runs
+  such an entry only when the affinity names no configured CPU. A push a
+  closed queue refuses tries the next allowed CPU.
+- `audit_queues()`, run by CPU 0 every 256th step in debug and release
+  kernels (spec 4.10), visits every live user process under `task_table` and
+  then its `task` lock. A thread that may run but is neither on a CPU nor
+  queued (orphan_runnable), or is blocked without a pending wait
+  (stuck_completed), is made runnable and queued; each repair counts
+  `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
+- The poll audit (spec 4.10): every fourth queue audit, `probe_poll_waiters()`
+  probes and queues every parked poll. At its pick, `audit_probed_poll`
+  (src/user/runtime/wait.cpp) evaluates the poll's readiness. If the poll is
+  ready while its wait is still pending, the verdict is exact:
+  - **A wake is still owed:** the audit defers. A producer commits a
+    channel's condition under the condition's lock and wakes the channel
+    after it (spec 4.3 A2). In between, readiness is visible but its wake
+    has not run. So that producer marks the channel in `OwedWakes`
+    (include/ok/sched/owed_wakes.hpp, eight one-word slots per CPU) before it
+    releases the lock, and `OwedWakeBatch` settles the mark after its
+    `wake_waiters` returned. UDP and TCP sockets use their `changed` flags
+    instead; those are read under the network service gate. While a channel
+    of the poll is owed a wake, the poll stays parked like an unready one.
+    Then either that wake completes it, or a later probe finds it still
+    pending once the mark settled.
+  - **No wake is owed:** the readiness came from a producer whose wake has
+    already returned without completing this wait. That is a lost wake. The
+    audit completes the poll and counts `poll_audit_ready` if its own
+    completion is the one that ended the wait. The gates require that
+    counter to be 0.
+  - **Coverage:** the marking sites are the pipe and UNIX stream transfers,
+    the last close of a pipe end or PTY endpoint, a UNIX connect onto a
+    listener, the PTY transfers, a slave open, the outbox drain and a lost
+    console authority. Wakes issued while still holding the tty lock (console
+    input, termios changes, flushes) have no window and need no mark.
+- Completed waits are counted per CPU and per source (`wakes()` sums them).
+- The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
+  `clear_on_cpu` remain for the hosted models; they take the same task
+  locks.
+
+Group transitions (spec 4.8, `src/sched/group_transition.inc`,
+`include/ok/sched/group_quiesce.hpp`): exec and exit_group claim their
+process under its task lock (`claim_transition`). The claim sets the
+`frozen` run flag, so pick and `enqueue_locked` refuse every other thread of
+the group, drops their queue entries and names the CPUs that still run one.
+`quiesce_group` then kicks those CPUs and, holding no spin lock and with the
+kernel lock released, waits until every sibling's `on_cpu` mirror reads
+`no_cpu`; each 2 s of waiting counts `quiesce_timeouts` and kicks again. A
+second exec gets `exec_held` and returns to the boundary; an exit wanted
+while an exec runs sets `pending_exit` (exit beats exec at the exec's
+commit check, `exec_superseded`). A failed exec thaws the group
+(`unfreeze`). A CPU that claims for no thread of the group (its kernel
+loop, boot) claims as `kernel_claimer(cpu)`, an
+identity above every task id, so two such claims never take each other's
+for their own. An exit claim taken while `pending_exit` is recorded returns
+that status (`GroupClaim::owed`): a kill accepted first decides how the
+group exits. A kill never waits: `request_group_exit` sets `pending_exit`
+with its status, probes and queues the parked threads and returns the CPUs
+to kick; the group's next picked thread exits it. Fork publishes its child
+with `publish_fork`, which refuses a parent with a pending exit under the
+task table, and no thread joins a group with a pending exit or a
+transition. A syscall a frozen thread trapped stays pending with
+`syscall_deferred` (and its MIPS delay-slot exclusion in
+`syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
+
+The native step uses the queues on every profile, UP and `-smp 1` included
+(queue 0 only on one CPU), so threads run in FIFO order; the earlier `(pid,
+tid)` scan and its `legacy_select` A/B option are gone (smp-scaling WP6).
+
+`python3 -B scripts/test_run_queues.py --sanitize` is the hosted queue model
+(`OK_RUN_QUEUES scope=model`); `scripts/test_scheduler_waits.py` models the
+queue-path transitions, probes, the idle check and the repair audit; and
+`scripts/test_wait_park_race.py` races park against complete, steal against
+re-enqueue and idle against a push on host threads with the real locks
+(`OK_WAIT_PARK_RACE scope=model`). Host threads stand in for CPUs; none of
+these is AP start, IPI or hardware SMP evidence.
+
+## Locking
+
+The scheduler's state is split across the locks of [locking](locking.md):
+
+| State | Lock |
+| --- | --- |
+| Slot allocation, ids, lineage, group enumeration, snapshots, the audit | `task_table` (46) |
+| A process's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
+| One CPU's run queue | its `run_queue` (56) |
+| Wait channels | `wait_hash` (50), 64 buckets |
+| Deadlines | `deadline` (54) |
+| The broken-affinity ring | `affinity_report` (86) |
+| The online mask | an atomic word with one writer, CPU 0 |
+| Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
+
+`pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
+kernel lock. These entry points still require it (`check_bkl`), which is why
+fork, clone, exec, exit and wait still dispatch under the lock:
+
+- `create_process`, `create_user_process`, `create_thread` and the other
+  creators;
+- `fork_process`, `replace_image`, `finish_process` and `exit_thread`;
+- `reap_process`.
+
+Their lineage writes also hold the task table, so the free readers
+(getppid, getpgid, getsid, kill's lookups) see a consistent tree.
+

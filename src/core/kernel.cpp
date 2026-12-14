@@ -1,4 +1,5 @@
 #include "ok/core/kernel.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
@@ -684,10 +685,48 @@ Status Kernel::handle_gui_taskbar_launcher(gui::TaskbarApp app)
     return Status::success();
 }
 
+bool Kernel::flush_transmit_backlog_locked()
+{
+    smp::check_held(net_stack_, "Kernel::flush_transmit_backlog_locked");
+    auto *owner = extension();
+    if (!owner) return transmit_backlog_.empty();
+    return transmit_backlog_.flush([&](std::span<const std::byte> frame) {
+        return owner->network_try_transmit(*this, frame);
+    });
+}
+
+Status Kernel::transmit_datagram(std::span<const std::byte> frame)
+{
+    auto *owner = extension();
+    if (!owner) return Status::not_initialized("native UDP transmitter is unavailable");
+    {
+        // Try-transmit under net_stack: the NIC's ring takes the frame now or
+        // it waits in the backlog, behind any older one (spec 4.13).
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        const auto offered = transmit_backlog_.offer(frame, [&](std::span<const std::byte> bytes) {
+            return owner->network_try_transmit(*this, bytes);
+        });
+        // Sent, refused by the NIC for good, or the backlog full: nothing waits.
+        if (!offered || !transmit_backlog_.size()) return offered;
+    }
+    // The poller offers the backlog again on its next pass.
+    interrupt::post_event(interrupt::EventSource::network);
+    return {};
+}
+
 Status Kernel::poll_network()
 {
+    // The link poller is network service work (net/service_gate.hpp): it runs
+    // without the kernel lock once native userland started (WP7a).
+    const net::ServiceScope net_service;
     if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
     if (network_poll_active_) return Status::busy("Ethernet poll is not reentrant");
+    {
+        // Frames a send could not hand to the NIC go first, in order; what
+        // the ring still refuses is offered again after this pass reaped it.
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        static_cast<void>(flush_transmit_backlog_locked());
+    }
     struct PollScope
     {
         bool &active;
@@ -765,6 +804,13 @@ Status Kernel::poll_network()
     const auto state = native_ethernet_executor_.state();
     if (state.receive_backlog)
         interrupt::post_event(EventSource::network);
+    {
+        // The pass reaped finished transmits: the backlog gets the freed
+        // ring slots now. Frames the ring still refuses wait for the next
+        // pass (a transmit completion or the idle tick), not a busy loop.
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        static_cast<void>(flush_transmit_backlog_locked());
+    }
     if (network_probe_.armed() && !state.retired)
         network_probe_.step(network_interface_, native_tcp_, now, iss,
                             [](std::string_view text) {
@@ -1829,15 +1875,11 @@ Status Kernel::kill_process(sched::ProcessId pid)
     {
         return Status::invalid_argument("process id must be non-zero");
     }
-#if defined(OK_SMP_SECTIONS)
-    // The process's kernel sections end, their results committed, first.
-    smp::drain(pid);
-#endif
     const auto *process = scheduler_.find(pid);
     bool native_resources = process && (process->resources().native_space.root ||
                                        !process->resources().native_pages.empty());
     if (process)
-        for (const auto &thread : process->threads())
+        for (const auto &thread : process->thread_records())
             native_resources |= thread.native_active || thread.entry_stack.pool || thread.kernel_stack_top;
     const bool native_linux = process && process->resources().personality == sched::UserPersonality::linux &&
         process->state() != sched::ProcessState::created;
@@ -1848,10 +1890,13 @@ Status Kernel::kill_process(sched::ProcessId pid)
     const auto task_manager_process = find_task_manager_by_process(pid);
     if (native_linux || native_owner)
     {
-        if (auto status = user::native::terminate_native_process(*this, pid, 9); !status) return status;
+        // A group with a thread on a CPU, or a transition in flight, exits by
+        // itself (the kill never waits): its parent or the orphan sweep reaps it.
+        const auto terminated = user::native::terminate_native_process(*this, pid, 9);
+        if (!terminated && terminated.code() != StatusCode::interrupted) return terminated;
         // Native administrative cleanup retains its immediate-erase policy,
         // after the checked completion has rebound adopted child lineage.
-        if (!native_linux)
+        if (terminated && !native_linux)
             if (auto status = scheduler_.reap_process(pid); !status) return status;
     }
     else
@@ -1904,10 +1949,6 @@ Status Kernel::kill_process(sched::ProcessId pid)
 Status Kernel::supervise_daemons()
 {
     if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
-#if defined(OK_SMP_SECTIONS)
-    // Restarts replace processes: none may have a section pinned.
-    smp::drain_all();
-#endif
     StaticVector<driver::DriverManager::DriverProcessRestart, driver::max_drivers> driver_restarts;
     if (auto status = drivers_.supervise_kernel_processes(driver_restarts); !status.ok())
     {

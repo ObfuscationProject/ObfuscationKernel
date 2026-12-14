@@ -39,9 +39,13 @@ Current behaviour:
 - `OK_TTY` (`fs::TtyDevice`) is a VFS roadmap model. It is not a terminal and is
   not part of this contract.
 
-Scope. All mechanisms run under the kernel lock, serialized at the runtime
-`step()` boundary of whichever CPU runs it ([SMP](smp.md#what-stays-serialized)):
-terminal reads, writes and ioctls never run in a kernel section. Hosted model and runtime runners are model/hosted evidence; debug
+Scope. Terminal state (the PTY transport, every terminal, console input and
+the terminal namespace) is under the `tty` lock ([locking](locking.md)).
+Since smp-scaling WP7a terminal reads, writes and ioctls of a single-threaded
+caller run without the kernel lock; a background-terminal signal, another
+process's terminal association, a console descriptor and a call in progress
+(a PTY wait's resume) go to the kernel lock, and setsid and setpgid still
+dispatch under it. Hosted model and runtime runners are model/hosted evidence; debug
 test points are models booted in QEMU; only the ObfuscationOS guest probes
 (`TTY_DEVPTS_*`, the login and oksh lanes) are guest execution. The contract
 makes no SMP, physical-hardware or process-isolation claim.
@@ -328,8 +332,10 @@ password.
   in force when it first waited, as Linux `n_tty_read` does, so a TCSETS during
   the wait neither restarts nor shortens its timer; VMIN is re-read on every
   wakeup (a consequence of item 8 in §14). The timer belongs to the read: a
-  caught signal interrupts the wait (§9.9). The console treats VTIME as 0
-  (§14).
+  caught signal interrupts the wait (§9.9). The running timer is the waiting
+  thread's key in the scheduler's deadline heap (smp-scaling WP4b), whose
+  expiry completes the wait as timed out; the read then retries with the
+  timer expired. The console treats VTIME as 0 (§14).
 - Echo goes through OPOST; its ring holds 512 bytes and drops (and counts) the
   oldest bytes on overflow. A terminal write first flushes pending echo. As
   in Linux, the output column moves only for echo that is written (taken by

@@ -5,46 +5,65 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+namespace
+{
+// ELF admission reads metadata from a file prefix. The first read covers what
+// admission usually needs and goes to a static buffer, which one load at a
+// time claims (always so while loads hold the kernel lock); a load that finds
+// it claimed by another CPU reads into a kernel-object run of its own. An
+// architecture check that needs more (a section table after debug data, an
+// ABI record after the text) grows the prefix into a run. Runs are released
+// when the load ends.
 #ifdef OK_PRIVATE_PPC32_SIGNAL
-namespace
-{
 // Pinned PPC musl debug files retain section tables after their debug data.
-// This bounded private prefix is metadata storage, not executable image memory.
-std::array<std::byte, 512 * 1024> elf_buffer{};
-} // namespace
+constexpr usize elf_buffer_bytes = 512 * 1024;
 #else
-namespace
-{
-std::array<std::byte, 128 * 1024> elf_buffer{};
-} // namespace
+constexpr usize elf_buffer_bytes = 128 * 1024;
 #endif
-namespace
+struct ElfBuffer
 {
-// ELF admission reads metadata from a file prefix. When an architecture check
-// needs more than the static buffer (a section table after debug data, an ABI
-// record after the text), the prefix it asks for is read into a kernel object
-// run, released when the load ends.
+    std::atomic_flag claimed{};
+    std::array<std::byte, elf_buffer_bytes> bytes{};
+};
+constinit ElfBuffer elf_buffer{};
 class ElfPrefix final : private NonCopyable
 {
   public:
+    static constexpr usize initial_bytes = elf_buffer_bytes;
     static constexpr usize max_bytes = 16 * 1024 * 1024;
     ElfPrefix() = default;
-    ~ElfPrefix() { if (run_) static_cast<void>(page_pool.release_object_run(run_, pages_)); }
-    [[nodiscard]] std::byte *data() const { return run_ ? reinterpret_cast<std::byte *>(run_) : elf_buffer.data(); }
+    ~ElfPrefix() { release(); }
+    [[nodiscard]] std::byte *data() const
+    { return buffered_ ? elf_buffer.bytes.data() : reinterpret_cast<std::byte *>(run_); }
     [[nodiscard]] usize size() const { return size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const { return {data(), size_}; }
+    // Gives the storage back; data() is empty afterwards.
+    void release()
+    {
+        if (run_) static_cast<void>(page_pool.release_object_run(run_, pages_));
+        if (buffered_) elf_buffer.claimed.clear(std::memory_order_release);
+        run_ = 0;
+        pages_ = size_ = 0;
+        buffered_ = false;
+    }
     [[nodiscard]] Status read(fs::Node &node, usize size)
     {
-        if (size > elf_buffer.size())
+        if (size > capacity())
         {
             if (size > max_bytes) return Status::no_memory("ELF metadata prefix exceeds the admission bound");
-            if (auto status = activate_pool(); !status) return status;
-            const usize pages = (size + hw::page_size - 1) / hw::page_size;
-            auto run = page_pool.allocate_object_run(pages);
-            if (!run) return run.status();
-            if (run_) static_cast<void>(page_pool.release_object_run(run_, pages_));
-            run_ = run.value();
-            pages_ = pages;
+            if (!run_ && !buffered_ && size <= elf_buffer_bytes &&
+                !elf_buffer.claimed.test_and_set(std::memory_order_acquire))
+                buffered_ = true;
+            else
+            {
+                if (auto status = activate_pool(); !status) return status;
+                const usize pages = (size + hw::page_size - 1) / hw::page_size;
+                auto run = page_pool.allocate_object_run(pages);
+                if (!run) return run.status();
+                release();
+                run_ = run.value();
+                pages_ = pages;
+            }
         }
         for (usize offset = 0; offset < size;)
         {
@@ -61,8 +80,10 @@ class ElfPrefix final : private NonCopyable
     }
 
   private:
+    [[nodiscard]] usize capacity() const { return buffered_ ? elf_buffer_bytes : pages_ * hw::page_size; }
     uptr run_{};
     usize pages_{}, size_{};
+    bool buffered_{};
 };
 // The prefix the configured architecture's admission still needs, if more.
 usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[maybe_unused]] usize file_bytes)
@@ -216,18 +237,13 @@ class ImageRetirementReservation final : private NonCopyable
     ~ImageRetirementReservation() { cancel(); }
     [[nodiscard]] static Result<ImageRetirementReservation> reserve()
     {
-        for (auto &saved : quarantined_spaces)
-            if (!saved.used && !saved.reserved)
-            {
-                saved.reserved = true;
-                return ImageRetirementReservation{saved};
-            }
+        if (auto *saved = reserve_quarantine()) return ImageRetirementReservation{*saved};
         return Status::no_memory("native image retirement bookkeeping is full");
     }
     [[nodiscard]] bool active() const { return saved_ != nullptr; }
     void cancel()
     {
-        if (saved_) saved_->reserved = false;
+        if (saved_) cancel_quarantine(*saved_);
         saved_ = nullptr;
     }
     Status retire(hw::AddressSpace &space, Pages &pages) { return transfer(space, pages, true); }
@@ -246,24 +262,31 @@ class ImageRetirementReservation final : private NonCopyable
         }
         auto &saved = *std::exchange(saved_, nullptr);
         saved.pages = std::move(pages);
-        saved.space = std::exchange(space, {});
-        saved.used = true;
-        saved.reserved = false;
-        saved.table_retired = saved.space.root == 0;
-        saved.pin_complete = saved.table_retired;
+        const auto table = std::exchange(space, {});
         saved.pinned_count = 0;
         saved.reset(QuarantinedSpace::Ownership::pending);
+        // The slot stays claimed by this CPU until the transfer ends.
+        publish_quarantine(saved, table, table.root == 0, table.root == 0);
+        const auto result = transfer_claimed(saved, table, destroy_table);
+        unclaim_quarantine(saved);
+        return result;
+    }
+    // The caller claimed `saved`, which names `table`.
+    static Status transfer_claimed(QuarantinedSpace &saved, hw::AddressSpace table, bool destroy_table)
+    {
         for (const auto &page : saved.pages)
             if (!owned_frame(saved.pages, page))
                 return Status::fault("native image retirement lost an exact owner token");
         Status result{};
-        if (!saved.table_retired && destroy_table)
+        bool retired = table.root == 0;
+        if (!retired && destroy_table)
         {
-            result = hw::destroy_space(saved.space);
-            saved.table_retired = result.ok();
-            saved.pin_complete = saved.table_retired;
+            // Destroyed outside mm_retire_lock: quiesce_root may wait here.
+            result = hw::destroy_space(table);
+            retired = result.ok();
+            if (retired) set_quarantine_state(saved, true, true);
         }
-        if (!saved.table_retired)
+        if (!retired)
         {
             for (usize index = 0; index < saved.pages.size(); ++index)
             {
@@ -273,14 +296,14 @@ class ImageRetirementReservation final : private NonCopyable
                 saved.pin_held(index) = true;
                 ++saved.pinned_count;
             }
-            saved.pin_complete = true;
+            set_quarantine_state(saved, false, true);
             if (!destroy_table) return Status::success();
         }
         const auto discharged = discharge_quarantine(saved);
-        if (!saved.table_retired) return !result ? result : discharged;
-        const auto retired = finish_quarantine(saved, false);
+        if (!retired) return !result ? result : discharged;
+        const auto finished = finish_quarantine(saved, false);
         if (!discharged) return discharged;
-        return retired;
+        return finished;
     }
     QuarantinedSpace *saved_{};
 };
@@ -344,7 +367,8 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         !status.ok())
         return status;
     ElfPrefix prefix;
-    if (auto status = prefix.read(*node, metadata.size < elf_buffer.size() ? metadata.size : elf_buffer.size());
+    if (auto status = prefix.read(*node, metadata.size < ElfPrefix::initial_bytes ? metadata.size
+                                                                                  : ElfPrefix::initial_bytes);
         !status.ok())
         return status;
     // Each grown prefix can expose one further record (section names, then
@@ -529,19 +553,14 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
             return fail(status);
         const usize interpreter_prefix = interpreter_metadata.size < lu::X86DynamicExec::max_prefix_bytes ?
             interpreter_metadata.size : lu::X86DynamicExec::max_prefix_bytes;
-        usize interpreter_offset = 0;
-        while (interpreter_offset < interpreter_prefix)
-        {
-            auto bytes = interpreter_node->read(interpreter_offset, interpreter_prefix - interpreter_offset);
-            if (!bytes)
-                return fail(bytes.status());
-            if (bytes.value().size == 0 || bytes.value().size > interpreter_prefix - interpreter_offset)
-                return fail(Status::invalid_argument("truncated musl interpreter prefix"));
-            copy_bytes(elf_buffer.data() + interpreter_offset, bytes.value().data.data(), bytes.value().size);
-            interpreter_offset += bytes.value().size;
-        }
-        auto inspected = lu::X86DynamicExec::inspect(
-            {elf_buffer.data(), interpreter_prefix}, interpreter_metadata.size, true);
+        // The image's own prefix is read no more; its storage (usually the
+        // static buffer) takes the interpreter's.
+        prefix.release();
+        ElfPrefix interpreter_bytes;
+        if (auto status = interpreter_bytes.read(*interpreter_node, interpreter_prefix); !status.ok())
+            return fail(status.code() == StatusCode::invalid_argument
+                            ? Status::invalid_argument("truncated musl interpreter prefix") : status);
+        auto inspected = lu::X86DynamicExec::inspect(interpreter_bytes.bytes(), interpreter_metadata.size, true);
         if (!inspected)
             return fail(inspected.status());
         constexpr uptr interpreter_bias = 0x60000000;
@@ -682,7 +701,7 @@ Status argument_from_user(const hw::AddressSpace &space, uptr address, Arguments
         const uptr at = address + length;
         const usize to_page = hw::page_size - (at & (hw::page_size - 1));
         const usize count = to_page < chunk.size() ? to_page : chunk.size();
-        if (!hw::copy_from_user(space, chunk.data(), at, count)) return Status::fault("invalid user string");
+        if (!uaccess::copy_from_user(space, chunk.data(), at, count)) return Status::fault("invalid user string");
         usize used = 0;
         while (used < count && chunk[used]) ++used;
         length += used;
@@ -693,7 +712,7 @@ Status argument_from_user(const hw::AddressSpace &space, uptr address, Arguments
     // Copy into the arena now that the length is known and bounded.
     auto bytes = out.reserve(length, environment, environment ? out.envc() : out.argc());
     if (!bytes) return bytes.status();
-    if (!hw::copy_from_user(space, bytes.value(), address, length)) return Status::fault("invalid user string");
+    if (!uaccess::copy_from_user(space, bytes.value(), address, length)) return Status::fault("invalid user string");
     return Status::success();
 }
 Status arguments_from_user(const hw::AddressSpace &space, uptr pointer, Arguments &out, bool environment)
@@ -704,7 +723,7 @@ Status arguments_from_user(const hw::AddressSpace &space, uptr pointer, Argument
     {
         uptr value{};
         const uptr address = pointer + i * sizeof(uptr);
-        if (address < pointer || !hw::copy_from_user(space, &value, address, sizeof(value)))
+        if (address < pointer || !uaccess::copy_from_user(space, &value, address, sizeof(value)))
             return Status::fault("invalid argument vector");
         if (value == 0)
             return Status::success();
@@ -714,17 +733,18 @@ Status arguments_from_user(const hw::AddressSpace &space, uptr pointer, Argument
 }
 namespace
 {
-Status install(sched::ProcessControlBlock &process, Image &image, sched::SignalMask mask = {})
+// Holding the process's mm (taken here unless the caller holds it).
+Status install(sched::ProcessControlBlock &process, Image &image, sched::SignalMask mask = {},
+               u16 thread_affinity = sched::cpu_affinity_any)
 {
+    const sched::AddressSpaceGate::Hold hold(process.resources().mm);
     // Native bridges currently execute only on the boot CPU.
-    bool previous_quarantined = false;
-    for (const auto &saved : quarantined_spaces)
-        previous_quarantined |= saved.space.root && same_space(saved.space, process.resources().native_space);
+    const bool previous_quarantined = space_quarantined(process.resources().native_space);
     if (!process.resources().native_pages.empty() ||
         (process.resources().native_space.root && !previous_quarantined))
         return Status::busy("previous native image must retire before installation");
     auto &resources = process.resources();
-    auto &thread = process.threads()[0];
+    auto &thread = process.leader();
     if (auto status = cancel_native_vfs_thread(thread); !status) return status;
     const auto previous_thread = thread;
     const auto previous_memory = resources.memory;
@@ -734,18 +754,21 @@ Status install(sched::ProcessControlBlock &process, Image &image, sched::SignalM
     const auto previous_break = resources.program_break;
     const auto previous_break_limit = resources.program_break_limit;
     const auto previous_affinity = process.cpu_affinity_mask();
+    auto *scheduler = runtime_kernel ? &runtime_kernel->scheduler() : nullptr;
+    const auto previous_thread_affinity = scheduler ? scheduler->thread_affinity(process, thread) : sched::cpu_affinity_any;
     bool origin_prepared = false;
     auto fail_prepare = [&](Status status) {
         if (origin_prepared) syscall_origins.retire(thread);
         vfs_continuations.revoke(thread);
         thread = previous_thread;
         resources.memory = previous_memory;
-        resources.native_space = previous_space;
+        sched::publish_native_space(resources, previous_space);
         resources.personality = previous_personality;
         resources.program_break_base = previous_break_base;
         resources.program_break = previous_break;
         resources.program_break_limit = previous_break_limit;
         process.set_cpu_affinity_mask(previous_affinity);
+        if (scheduler) scheduler->store_thread_affinity(process, thread, previous_thread_affinity);
         return status;
     };
     // Native threads run on every online CPU; the scheduler places them.
@@ -767,12 +790,14 @@ Status install(sched::ProcessControlBlock &process, Image &image, sched::SignalM
         emit(" physical_last="); emit_hex(last); emit(" owner=retained\n");
     }
     resources.personality = image.personality;
-    resources.native_space = image.space;
+    sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
     resources.program_break_limit = hw::user_end - 0x100000 - 17 * hw::page_size;
     thread.tls = {};
     thread.native_signal_mask = mask;
+    // The exec'ing thread's affinity, which the new image's only thread keeps.
+    if (scheduler) scheduler->store_thread_affinity(process, thread, thread_affinity);
     thread.native_frame = image.frame;
     thread.native_active = true;
     thread.syscall_pending = false;
@@ -803,11 +828,17 @@ Status install(sched::ProcessControlBlock &process, Image &image, sched::SignalM
     return Status::success();
 }
 } // namespace
+// The exec commit, under the process's mm: the old image retires (its tables
+// are destroyed, a translation write) and the new one is published.
 template <typename Install>
 Status retire_then_install(sched::ProcessResources &resources, Image &image,
                            ImageRetirementReservation &previous, Install &&install_image)
 {
-    const auto retired = previous.retire(resources.native_space, resources.native_pages);
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    auto previous_space = resources.native_space;
+    check_translation_writer(resources, "exec retires the previous image");
+    const auto retired = previous.retire(previous_space, resources.native_pages);
+    sched::publish_native_space(resources, previous_space);
     if (!retired)
     {
         static_cast<void>(image.retire());
@@ -827,13 +858,13 @@ class VfsImageRetirement final : private NonCopyable
   public:
     Status prepare(sched::SchedulerState &scheduler, sched::ProcessControlBlock &process)
     {
-        if (staged_ || scheduler.find(process.pid()) != &process || process.threads().empty())
+        if (staged_ || scheduler.find(process.pid()) != &process || process.record_count() == 0)
             return Status::denied("VFS image retirement has no canonical source image");
         staged_ = true;
         process_ = &process; scheduler_ = &scheduler; pid_ = process.pid();
         image_ = process.address_space_id(); space_ = process.resources().native_space;
         usize requests{};
-        for (const auto &thread : process.threads())
+        for (const auto &thread : process.thread_records())
         {
             auto handle = vfs_continuations.pending(pid_, thread.tid);
             const auto ticket = vfs_continuations.ticket(handle);
@@ -863,11 +894,11 @@ class VfsImageRetirement final : private NonCopyable
     {
         if (!prepared_ || consumed_ || scheduler_ != &scheduler || process_ != &process ||
             scheduler.find(pid_) != &process || process.pid() != pid_ || process.address_space_id() == image_ ||
-            !same_space(process.resources().native_space, space_) || process.threads().size() != 1)
+            !same_space(process.resources().native_space, space_) || process.record_count() != 1)
             return Status::fault("VFS image cancellation requires its committed scheduler image");
         if (vfs_continuations.pending_count(pid_) != requests_)
             return Status::fault("VFS image cancellation changed its staged request count");
-        const auto &leader = process.threads()[0];
+        const auto &leader = process.leader();
         const bool leader_lease = records_[0].lease.pool ? leader.entry_stack == records_[0].lease
             : !records_[0].handle.request && entry_stacks.validate_inactive(leader.entry_stack, {pid_, records_[0].tid}).ok();
         if (leader.tid != records_[0].tid || !leader_lease ||
@@ -929,7 +960,7 @@ struct ExecRetirement
     sched::ThreadId caller{};
     ExecRetirement(const sched::ProcessControlBlock &process, sched::ThreadId invoking) : caller(invoking)
     {
-        for (const auto &thread : process.threads())
+        for (const auto &thread : process.thread_records())
             if (thread.state != sched::ProcessState::exited)
                 static_cast<void>(threads.push_back({thread.tid, thread.tls}));
     }
@@ -1058,10 +1089,52 @@ Status resolve_scripts(Kernel &kernel, FixedString<256> &path, Arguments &argume
     }
 }
 } // namespace
+namespace
+{
+// An exec claim that ends without a commit thaws the group (spec 4.8): every
+// sibling kept its frame and continues.
+class ExecThaw final
+{
+  public:
+    ExecThaw(sched::SchedulerState &scheduler, sched::ProcessId pid, sched::ThreadId claimer)
+        : scheduler_(scheduler), pid_(pid), claimer_(claimer)
+    {
+    }
+    ~ExecThaw()
+    {
+        if (armed_) scheduler_.unfreeze(pid_, claimer_);
+    }
+    ExecThaw(const ExecThaw &) = delete;
+    ExecThaw &operator=(const ExecThaw &) = delete;
+    void disarm() { armed_ = false; }
+
+  private:
+    sched::SchedulerState &scheduler_;
+    sched::ProcessId pid_;
+    sched::ThreadId claimer_;
+    bool armed_{true};
+};
+} // namespace
 i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock *process,
                sched::ThreadId calling_tid, hw::AddressSpace &space, const std::array<uptr, 6> &a,
                bool &complete)
 {
+    // quiesce_group first (spec 4.8, 4.12): every other thread of the group
+    // leaves its CPU before anything is read, so nothing captured below
+    // needs revalidating after the wait, which releases the kernel lock.
+    // Another transition of the group returns this call to the boundary
+    // with its syscall pending: an exit or the winning exec ends this thread.
+    switch (quiesce_group(kernel, pid, calling_tid, sched::GroupTransition::exec))
+    {
+    case sched::QuiesceResult::quiesced:
+        break;
+    case sched::QuiesceResult::lost:
+        complete = false;
+        return 0;
+    case sched::QuiesceResult::departed:
+        return error(Status::no_process("exec caller's group departed"));
+    }
+    ExecThaw thaw{kernel.scheduler(), pid, calling_tid};
     FixedString<256> path;
     Arguments arguments;
     if (auto status = string_from_user(space, a[0], path); !status.ok())
@@ -1087,13 +1160,22 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
 #else
     const auto inherited_mask = kernel.scheduler().find_thread(pid, calling_tid)->native_signal_mask;
 #endif
+    const auto inherited_affinity =
+        kernel.scheduler().thread_affinity(*process, *kernel.scheduler().find_thread(pid, calling_tid));
+    // Every old thread's hotplug record goes with the old image, the
+    // surviving leader's too: its lease and wait ticket carry over.
+    std::array<RetainedEntryStack, sched::max_threads_per_process> hotplug_writers{};
+    usize hotplug_writer_count{};
+    for (const auto &old_thread : process->thread_records())
+        if (old_thread.entry_stack.pool)
+            hotplug_writers[hotplug_writer_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     const auto personality_before_exec = process->resources().personality;
     auto *pending_before_exec = private_signal_queue(*kernel.scheduler().find_thread(pid, calling_tid));
     const auto altstack_before_exec = *private_signal_altstack(*kernel.scheduler().find_thread(pid, calling_tid));
     std::array<RetainedEntryStack, sched::max_threads_per_process> old_signal_owners{};
     usize old_signal_owner_count{};
-    for (const auto &old_thread : process->threads())
+    for (const auto &old_thread : process->thread_records())
         if (old_thread.entry_stack.pool)
             old_signal_owners[old_signal_owner_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
 #endif
@@ -1106,14 +1188,14 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
 #if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_PPC32_SIGNAL)
     std::array<u32, sched::max_threads_per_process> previous_signal_slots{};
     usize previous_signal_count{};
-    for (const auto &old_thread : process->threads())
+    for (const auto &old_thread : process->thread_records())
         if (old_thread.entry_stack.pool) previous_signal_slots[previous_signal_count++] = old_thread.entry_stack.slot;
 #endif
-    // Everything that can refuse the exec runs while sibling threads still run
-    // on other CPUs. Evicting one discards its entry, so it would lose its user
-    // progress if the exec then failed: after eviction only commits remain,
-    // and those fail only on an invariant breach, which stops the runtime
-    // without resuming the caller's frame, so it receives no error.
+    // Every sibling is off its CPU and frozen with its frame kept: a refusal
+    // thaws the group (ExecThaw) and no sibling loses user progress. Past
+    // the preflights only commits remain, and those fail only on an
+    // invariant breach, which stops the runtime without resuming the
+    // caller's frame, so it receives no error.
     const auto stop = [&](Status status) -> i64 {
         static_cast<void>(image.value().retain_for_diagnosis());
         runtime_failure = status;
@@ -1126,11 +1208,9 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
     EntryStackPlan entry_plan;
     if (auto status = prepare_entry_stacks(entry_stacks, *process, entry_plan); !status)
         return error(status);
-    const std::span<const sched::ThreadControlBlock> old_threads{process->threads().begin(), process->threads().size()};
-    EvictionPlan eviction;
-    if (auto status = prepare_eviction(pid, process->resources().native_space.root, old_threads, eviction); !status)
-        return error(status);
-    if (auto status = validate_evicted_leases(old_threads, eviction); !status) return error(status);
+    // Every slot in place; a free one names no owner.
+    const std::span<const sched::ThreadControlBlock> old_threads{&process->thread_slot(0), sched::max_threads_per_process};
+    if (auto status = validate_quiesced_leases(old_threads); !status) return error(status);
     // These predict retirement and install steps whose failure is an invariant
     // breach that stops the runtime; finding it first stops it the same way.
     if (auto status = prepare_cancel_futex(pid); !status) return stop(status);
@@ -1138,21 +1218,18 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
     if (auto status = prepare_linux_udp_receives_for_exec(pid); !status) return stop(status);
     if (auto status = syscall_origins.preflight_prepare(entry_plan.leader().handle); !status) return stop(status);
     if (auto status = vfs_continuations.preflight_prepare(entry_plan.leader().handle); !status) return stop(status);
-    // The point of no return: siblings leave the other CPUs, and replacement
-    // releases their leases. Exec is the caller's own syscall, so no kernel
-    // section of this process may still be pinned.
-    smp::check_drained(pid, "exec_image before eviction");
-    if (auto status = commit_eviction(kernel, eviction); !status) return stop(status);
-    // Only an exec that took other CPUs' entries over reports it (never on one CPU).
-    if (eviction.cpus)
+    // The commit check (spec 4.8): exit beats exec. A pending exit set while
+    // the claim waited (a kill, a sibling's exit_group) converts the claim,
+    // and this thread exits the group in place of the exec.
+    if (const auto superseded = kernel.scheduler().exec_superseded(pid, calling_tid))
     {
-        // Counted per CPU: std::popcount calls a libgcc helper that the
-        // mips64 kernel cannot link.
-        u64 evicted{};
-        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) evicted += (eviction.cpus >> cpu) & 1;
-        emit("OK_NATIVE_EXEC_EVICT pid="); emit_number(pid); emit(" tid="); emit_number(calling_tid);
-        emit(" evicted="); emit_number(evicted); emit("\n");
+        thaw.disarm();
+        finish(kernel, pid, superseded->code, superseded->signal);
+        complete = false;
+        return 0;
     }
+    // The point of no return: replacement releases the siblings' leases.
+    thaw.disarm();
     bool vfs_retired{};
     const auto replaced = commit_entry_stacks(entry_stacks, *process, entry_plan,
         [&] {
@@ -1160,6 +1237,8 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
         }, [&] {
             // Scheduler commit has escrowed the old entry stacks. A failed
             // futex discharge must retain them and both VM generations.
+            for (usize i = 0; i < hotplug_writer_count; ++i)
+                cpu_control_retire(hotplug_writers[i].handle, pid, hotplug_writers[i].owner.tid);
             if (auto status = cancel_futex(kernel, pid); !status) return status;
             const auto native_udp_retired = retire_native_udp_receives_for_exec(kernel, pid);
             const auto linux_udp_retired = retire_linux_udp_receives_for_exec(kernel, pid);
@@ -1189,10 +1268,10 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
     {
         if (!replaced.committed)
         {
-            // The leases are back in their TCBs. Without an evicted sibling the
-            // old image simply continues; an evicted one lost its entry.
-            if (!eviction.cpus) return error(replaced.status);
-            return stop(replaced.status);
+            // The leases are back in their TCBs: the old image continues,
+            // its siblings thawed with their frames.
+            kernel.scheduler().unfreeze(pid, calling_tid);
+            return error(replaced.status);
         }
         // Exec cannot return to the old image after scheduler commit. Keep
         // both VM generations and every unreleased lease for diagnosis.
@@ -1216,7 +1295,7 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
         return 0;
     }
     if (auto status = retire_then_install(process->resources(), image.value(), previous_image_retirement.value(),
-            [&] { return install(*process, image.value(), inherited_mask); }); !status)
+            [&] { return install(*process, image.value(), inherited_mask, inherited_affinity); }); !status)
     {
         runtime_failure = status;
         started = false;
@@ -1227,7 +1306,7 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
     private_signal_exec(kernel, *process, pending_before_exec, altstack_before_exec);
     private_jobctl_exec(kernel, *process, personality_before_exec);
     for (usize index = 0; index < old_signal_owner_count; ++index)
-        if (old_signal_owners[index].handle != process->threads()[0].entry_stack)
+        if (old_signal_owners[index].handle != process->leader().entry_stack)
             private_signal_thread_retire(pid, old_signal_owners[index].owner.tid, old_signal_owners[index].handle);
 #endif
     complete = false; // The new image has its own entry register state.
@@ -1264,7 +1343,7 @@ Result<sched::ProcessId> install_init(Kernel &kernel, const fs::BootArchive &arc
     }
     auto *process = kernel.scheduler().find(pid.value());
     process->set_credentials(initial_credentials);
-    if (auto status = prepare_native_thread(process->threads()[0]); !status)
+    if (auto status = prepare_native_thread(process->leader()); !status)
     {
         finish(kernel, pid.value(), 127);
         return status;

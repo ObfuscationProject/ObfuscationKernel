@@ -8,12 +8,12 @@
 namespace ok::smp
 {
 
-// The big kernel lock: every CPU's kernel loop holds it while it touches
-// kernel state (scheduler, runtime tables, VFS, allocators, device bottom
-// halves) and releases it only while that CPU runs user code, idles or runs a
-// kernel section (ok/smp/kernel_section.hpp). User code of different threads
-// therefore runs concurrently; other kernel work is serialized. Finer locks
-// rank after it. Take and release it only through bkl_lock, bkl_try_lock,
+// The big kernel lock (BKL), a class B lock at the lowest rank. The native
+// step and every syscall whose bkl_required row is false run without it
+// (free kernel work, ok/smp/kernel_work.hpp); it serializes only boot and CPU
+// configuration, modules and driver attach, mount topology, power and
+// shutdown, CPU 0's rescue loop and kernel GUI, and the syscalls still marked
+// bkl_required (docs/modules/locking.md). Finer locks rank after it. Take and release it only through bkl_lock, bkl_try_lock,
 // bkl_unlock and BklGuard, which keep this CPU's mode bits and accounting.
 inline constinit RankedSpinLock<LockRank::big_kernel> kernel_lock{};
 
@@ -25,19 +25,13 @@ struct alignas(64) BklCpu
     // Acquisitions that found the lock held elsewhere and waited.
     std::atomic<uptr> contended{};
     // Completed kernel work: every release of a stretch marked with
-    // bkl_mark_work, and every section end. An idle scan that found nothing
-    // to serve does not count.
+    // bkl_mark_work. An idle scan that found nothing to serve does not count.
     std::atomic<uptr> done{};
 };
 inline constinit std::array<BklCpu, max_cpus> bkl_cpus{};
 
 namespace detail
 {
-inline void owner_add(std::atomic<uptr> &counter, uptr amount = 1) noexcept
-{
-    counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
-}
-
 inline void bkl_acquired(CpuId cpu, bool waited) noexcept
 {
     if (cpu >= max_cpus)
@@ -73,8 +67,8 @@ inline void bkl_count_done(CpuId cpu) noexcept
 }
 
 // Marks this CPU's current kernel-lock stretch as work for the overlap
-// evidence (ok/smp/kernel_section.hpp): it serves a thread, a trap, a device's
-// bottom halves or a section result. Without the lock it does nothing.
+// evidence (ok/smp/kernel_work.hpp): it serves a thread, a trap or a device's
+// bottom halves. Without the lock it does nothing.
 inline void bkl_mark_work() noexcept
 {
     if (kernel_lock.owned_by_current_cpu())
@@ -90,6 +84,26 @@ inline void bkl_unlock() noexcept
         bkl_count_done(cpu);
     kernel_lock.unlock();
 }
+
+// The frozen check (a group transition quiesces its threads): an
+// acquisition of the kernel lock made on behalf of a thread of `pid` asks it
+// after acquiring, and a frozen thread skips trap handling and dispatch.
+// Nothing installs it until group transitions freeze; until then no thread
+// is frozen and the check answers false.
+using BklFrozenCheck = bool (*)(u64 pid) noexcept;
+inline constinit BklFrozenCheck bkl_frozen_check{};
+
+[[nodiscard]] inline bool bkl_thread_frozen(u64 pid) noexcept
+{
+    const auto check = bkl_frozen_check;
+    return check != nullptr && check(pid);
+}
+
+// Try-only tokens, never waited for (TryToken): one CPU at a time stops or
+// restarts a secondary CPU, and one CPU at a time runs the runtime's
+// housekeeping sweeps.
+inline constinit TryToken hotplug_turn{};
+inline constinit TryToken housekeeping{};
 
 class BklGuard final
 {

@@ -26,12 +26,6 @@ sched::WaitQueue<udp_queue_capacity> &udp_receive_queue(u32 endpoint)
     return udp_receive_queues[index && index <= udp_receive_queues.size() ? index - 1 : 0];
 }
 } // namespace
-bool watch_udp_socket(sched::ThreadControlBlock &thread, u32 endpoint)
-{
-    if (!thread.wait_registration.active()) return false;
-    const auto status = udp_receive_queue(endpoint).enlist(thread.wait_registration);
-    return status || status.code() == StatusCode::already_exists;
-}
 namespace
 {
 void enlist_udp_receive(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, u32 endpoint)
@@ -81,6 +75,8 @@ PollWaitIndex *native_udp_receive_member(memory::ObjectHandle object)
 }
 void retire_native_udp_receive(Kernel &kernel, memory::ObjectHandle object)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     if (!object.pool) return;
     if (object.pool != &native_udp_receive_objects)
     {
@@ -124,6 +120,8 @@ void retire_native_udp_receive(Kernel &kernel, memory::ObjectHandle object)
 void retire_native_udp_receives(Kernel &kernel, sched::ProcessId pid,
                                std::optional<sched::ThreadId> tid)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     for (const auto &entry : native_udp_receive_waits)
         if (entry.pid == pid && (!tid || entry.tid == *tid))
             retire_native_udp_receive(kernel, entry.object);
@@ -147,6 +145,8 @@ Status prepare_native_udp_receives_for_exec(sched::ProcessId pid)
 }
 Status retire_native_udp_receives_for_exec(Kernel &kernel, sched::ProcessId pid)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     // Called after scheduler commit while every old entry lease remains escrowed.
     retire_native_udp_receives(kernel, pid);
     return runtime_failure;
@@ -182,12 +182,12 @@ Result<usize> copy_native_udp_datagram(Kernel &kernel, const hw::AddressSpace &s
     const usize copied = operation.count < received.value().payload.size()
         ? operation.count : received.value().payload.size();
     // Preflight every effective destination before publishing any output.
-    if ((copied && !hw::user_range(space, operation.output, copied, true)) ||
+    if ((copied && !uaccess::user_range(space, operation.output, copied, true)) ||
         (operation.source_address &&
-         (!hw::user_range(space, operation.source_address, name_size, true) ||
-          !hw::user_range(space, operation.source_length, sizeof(u32), true))))
+         (!uaccess::user_range(space, operation.source_address, name_size, true) ||
+          !uaccess::user_range(space, operation.source_length, sizeof(u32), true))))
         return Status::fault("native UDP receive output is not writable");
-    if (copied && !hw::copy_to_user(space, operation.output, received.value().payload.data(), copied))
+    if (copied && !uaccess::copy_to_user(space, operation.output, received.value().payload.data(), copied))
         return Status::fault("native UDP payload publication failed");
     if (operation.source_address && received.value().source.v6())
     {
@@ -198,8 +198,8 @@ Result<usize> copy_native_udp_datagram(Kernel &kernel, const hw::AddressSpace &s
         for (usize at = 0; at < 16; ++at) source.address[at] = received.value().source[at];
         source.scope_id = net::wire::link_local(received.value().source.ipv6()) ? 1u : 0u;
         constexpr u32 actual = sizeof(source);
-        if (!hw::copy_to_user(space, operation.source_address, &source, sizeof(source)) ||
-            !hw::copy_to_user(space, operation.source_length, &actual, sizeof(actual)))
+        if (!uaccess::copy_to_user(space, operation.source_address, &source, sizeof(source)) ||
+            !uaccess::copy_to_user(space, operation.source_length, &actual, sizeof(actual)))
             return Status::fault("native UDP source publication failed");
     }
     else if (operation.source_address)
@@ -210,8 +210,8 @@ Result<usize> copy_native_udp_datagram(Kernel &kernel, const hw::AddressSpace &s
         source.port_be[1] = static_cast<u8>(received.value().source_port);
         for (usize at = 0; at < 4; ++at) source.address[at] = received.value().source[at];
         constexpr u32 actual = sizeof(source);
-        if (!hw::copy_to_user(space, operation.source_address, &source, sizeof(source)) ||
-            !hw::copy_to_user(space, operation.source_length, &actual, sizeof(actual)))
+        if (!uaccess::copy_to_user(space, operation.source_address, &source, sizeof(source)) ||
+            !uaccess::copy_to_user(space, operation.source_length, &actual, sizeof(actual)))
             return Status::fault("native UDP source publication failed");
     }
     if (auto status = kernel.native_udp().consume(endpoint); !status) return status;
@@ -257,6 +257,8 @@ i64 begin_native_udp_receive(Kernel &kernel, sched::ProcessControlBlock &process
     sched::ThreadControlBlock &thread, u16 description_id,
     const SyscallOrigins::NativeUdpReceiveRequest &operation, bool &complete)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     const auto *description = kernel.scheduler().open_description(description_id);
     if (!description || !description->references || !description->readable || !description->native_udp_handle)
         return -9;
@@ -268,9 +270,7 @@ i64 begin_native_udp_receive(Kernel &kernel, sched::ProcessControlBlock &process
         return error(native_udp_receive_invariant(Status::fault("duplicate UDP receive owner")));
     const auto captured = syscall_origins.native_udp_capture(process, thread);
     if (!captured) return error(captured.status());
-    PollWaitIndex *slot = nullptr;
-    for (auto &entry : native_udp_receive_waits)
-        if (!entry.pid) { slot = &entry; break; }
+    PollWaitIndex *slot = lease_wait_slot(native_udp_receive_waits, thread);
     if (!slot) return -12;
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status) return error(status);
@@ -319,6 +319,8 @@ i64 begin_native_udp_receive(Kernel &kernel, sched::ProcessControlBlock &process
 i64 resume_native_udp_receive(Kernel &kernel, sched::ProcessControlBlock &process,
                              memory::ObjectHandle object, bool &complete)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     auto *member = native_udp_receive_member(object);
     auto resolved = member ? native_udp_receive_objects.resolve(object)
                            : Result<NativeUdpReceiveWait *>{Status::fault("UDP receive resume lost membership")};
@@ -364,6 +366,8 @@ i64 resume_native_udp_receive(Kernel &kernel, sched::ProcessControlBlock &proces
 }
 Status scan_native_udp_receives(Kernel &kernel)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     // Waiters of sockets whose readiness moved are woken first; the scan then
     // keeps ownership, capture and descriptor checks.
     if (auto status = notify_udp_receives(kernel); !status) return status;
@@ -422,7 +426,21 @@ Status scan_native_udp_receives(Kernel &kernel)
 }
 namespace
 {
-linux_udp::OperationScratch linux_udp_operations;
+// One operation scratch per CPU on the profiles that run several (spec
+// 4.13); its busy_ guard stays an assertion against same-CPU re-entry.
+#if defined(OK_ARCH_SMP_START)
+smp::PerCpu<linux_udp::OperationScratch> linux_udp_operation_scratch;
+linux_udp::OperationScratch &linux_udp_operations()
+{
+    return linux_udp_operation_scratch.get(smp::current_cpu());
+}
+#else
+linux_udp::OperationScratch linux_udp_operation_scratch;
+linux_udp::OperationScratch &linux_udp_operations()
+{
+    return linux_udp_operation_scratch;
+}
+#endif
 } // namespace
 
 // UDP errors are already target-numbered. Generic bootstrap translation would
@@ -490,14 +508,16 @@ class LinuxUdpOperationRuntimeAuthority final
             thread.syscall_pending = false;
             return set_linux_udp_result(process, thread.native_frame, value);
         };
-        return linux_udp_operations.dispatch<lu::configured_native_profile()>(
-            kernel, process, thread, access, begin, publish, runtime_failure);
+        return linux_udp_operations().dispatch<lu::configured_native_profile()>(
+            kernel, process, thread, access, begin, publish, runtime_failure.net_sink());
     }
 };
 
 Status dispatch_linux_udp(Kernel &kernel, sched::ProcessControlBlock &process,
                           sched::ThreadControlBlock &thread)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     return LinuxUdpOperationRuntimeAuthority::dispatch(kernel, process, thread);
 }
 TcpImmediateRuntime tcp_immediate_runtime;
@@ -586,7 +606,7 @@ class LinuxUdpReceiveAccess final
         if (output.empty()) return {};
         auto space = borrow_.address_space();
         if (!space) return lost();
-        const auto status = hw::copy_from_user(space.value(), output.data(), address, output.size());
+        const auto status = uaccess::copy_from_user(space.value(), output.data(), address, output.size());
         return live() ? status : lost();
     }
     [[nodiscard]] Status write(u64 address, std::span<const std::byte> input)
@@ -595,7 +615,7 @@ class LinuxUdpReceiveAccess final
         if (input.empty()) return {};
         auto space = borrow_.address_space();
         if (!space) return lost();
-        const auto status = hw::copy_to_user(space.value(), address, input.data(), input.size());
+        const auto status = uaccess::copy_to_user(space.value(), address, input.data(), input.size());
         return live() ? status : lost();
     }
   private:
@@ -612,6 +632,8 @@ class LinuxUdpReceiveAccess final
 [[maybe_unused]] Status retire_linux_udp_receive(Kernel &kernel, memory::ObjectHandle object,
                                                LinuxUdpReceiveRetirement cause)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     static_cast<void>(cause); // Retirement never publishes to a departed image or delivers a caught signal.
     if (!object.pool) return {};
     if (object.pool != &linux_udp_receive_objects)
@@ -653,6 +675,8 @@ class LinuxUdpReceiveAccess final
 [[maybe_unused]] Status retire_linux_udp_receives(Kernel &kernel, sched::ProcessId pid,
     std::optional<sched::ThreadId> tid, LinuxUdpReceiveRetirement cause)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     Status failure{};
     for (auto &entry : linux_udp_receive_waits)
         if (entry.pid == pid && (!tid || entry.tid == *tid))
@@ -665,7 +689,9 @@ class LinuxUdpReceiveAccess final
 
 UdpWaitCounters udp_wait_statistics() { return udp_wait_counters; }
 [[maybe_unused]] Status retire_linux_udp_receives_for_exec(Kernel &kernel, sched::ProcessId pid)
-{ return retire_linux_udp_receives(kernel, pid, {}, LinuxUdpReceiveRetirement::exec); }
+{
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service; return retire_linux_udp_receives(kernel, pid, {}, LinuxUdpReceiveRetirement::exec); }
 [[maybe_unused]] Status prepare_linux_udp_receives_for_exec(sched::ProcessId pid)
 {
     // The checks retire_linux_udp_receive makes before it detaches anything.
@@ -697,6 +723,8 @@ Status linux_udp_receive_start_status()
 
 Status prune_departed_linux_udp_receives(Kernel &kernel)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     Status failure{};
     for (const auto &entry : linux_udp_receive_waits)
     {
@@ -719,9 +747,24 @@ Status prune_departed_linux_udp_receives(Kernel &kernel)
 namespace
 {
 
-linux_udp::ReceiveScratch linux_udp_owned_receive_scratch;
+// Per CPU on the SMP-capable profiles, as the operation scratch.
+#if defined(OK_ARCH_SMP_START)
+smp::PerCpu<linux_udp::ReceiveScratch> linux_udp_owned_receive_scratches;
+linux_udp::ReceiveScratch &linux_udp_owned_receive_scratch()
+{
+    return linux_udp_owned_receive_scratches.get(smp::current_cpu());
+}
+#else
+linux_udp::ReceiveScratch linux_udp_owned_receive_scratches;
+linux_udp::ReceiveScratch &linux_udp_owned_receive_scratch()
+{
+    return linux_udp_owned_receive_scratches;
+}
+#endif
 Result<usize> copy_linux_udp_received(Kernel &kernel, memory::ObjectHandle object)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     auto admitted = LinuxUdpReceiveAccess::acquire(kernel, object);
     if (!admitted) return admitted.status();
     auto &access = admitted.value();
@@ -729,7 +772,7 @@ Result<usize> copy_linux_udp_received(Kernel &kernel, memory::ObjectHandle objec
     if (!resolved) return resolved.status();
     const auto operation = resolved.value()->operation;
     const auto endpoint = resolved.value()->endpoint;
-    const auto received = linux_udp_owned_receive_scratch.receive<lu::configured_native_profile()>(
+    const auto received = linux_udp_owned_receive_scratch().receive<lu::configured_native_profile()>(
         kernel.native_udp(), endpoint, access, {.payload=operation.payload, .count=operation.count,
         .source=operation.address, .source_length=operation.source_length, .flags=operation.flags});
     return access.live() ? received : Result<usize>{Status::denied("Linux UDP receive lost borrowed completion")};
@@ -737,6 +780,8 @@ Result<usize> copy_linux_udp_received(Kernel &kernel, memory::ObjectHandle objec
 
 Status complete_linux_udp_receive(Kernel &kernel, memory::ObjectHandle object, i64 target_result)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     auto *member = linux_udp_receive_member(object);
     auto resolved = member ? linux_udp_receive_objects.resolve(object)
         : Result<LinuxUdpReceiveWait *>{Status::denied("Linux UDP receive completion lost membership")};
@@ -850,6 +895,8 @@ Status linux_udp_receive_post_arm(Kernel &kernel, const LinuxUdpReceiveWait &wai
 [[maybe_unused]] Status resume_linux_udp_receive(Kernel &kernel, sched::ProcessControlBlock &process,
     sched::ThreadControlBlock &thread, memory::ObjectHandle object)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     constexpr auto profile = lu::configured_native_profile();
     auto *member = linux_udp_receive_member(object);
     auto resolved = member ? linux_udp_receive_objects.resolve(object)
@@ -897,6 +944,8 @@ Status linux_udp_receive_post_arm(Kernel &kernel, const LinuxUdpReceiveWait &wai
 }
 [[maybe_unused]] Status scan_linux_udp_receives(Kernel &kernel)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     if (auto status = notify_udp_receives(kernel); !status) return status;
     for (const auto &entry : linux_udp_receive_waits)
     {
@@ -941,8 +990,15 @@ Status linux_udp_receive_post_arm(Kernel &kernel, const LinuxUdpReceiveWait &wai
 // Re-evaluates the receive waiters of UDP sockets whose readiness moved since
 // the previous pass, or of every socket once the executor's own readiness
 // moved (a link failure ends every wait).
+bool udp_executor_wake_owed(Kernel &kernel)
+{
+    const auto state = kernel.native_udp_executor().state();
+    return state.readiness_sequence != udp_executor_seen || state.failed != udp_executor_failed_seen;
+}
 Status notify_udp_receives(Kernel &kernel)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     // A failed executor ends every wait without advancing its sequence.
     const auto state = kernel.native_udp_executor().state();
     const bool all = state.readiness_sequence != udp_executor_seen || state.failed != udp_executor_failed_seen;
@@ -973,12 +1029,24 @@ Status notify_udp_receives(Kernel &kernel)
             const auto *thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
             return !thread || !thread->wait_registration.pending(ticket);
         }
-        // Not a receive wait: a poll or select watching this socket.
-        mark_poll_dirty(ticket);
+        // Not a receive wait (none other enlists here): drop it.
         return true;
     };
-    kernel.native_udp().take_changed([&](u32 handle) { if (!all) udp_receive_queue(handle).notify(evaluate); });
-    if (all) for (auto &queue : udp_receive_queues) queue.notify(evaluate);
+    // The UDP wake sites of poll (spec 4.3): each socket whose readiness
+    // moved wakes its poll channel; a move of the executor's readiness
+    // (transmit credit, link failure) wakes every socket's.
+    auto &scheduler = kernel.scheduler();
+    const auto source = interrupt::event_wake_source(interrupt::EventSource::network);
+    kernel.native_udp().take_changed([&](u32 handle) {
+        if (!all) udp_receive_queue(handle).notify(evaluate);
+        scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(handle), source);
+    });
+    if (all)
+    {
+        for (auto &queue : udp_receive_queues) queue.notify(evaluate);
+        for (u32 slot = 1; slot <= udp_receive_queues.size(); ++slot)
+            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), source);
+    }
     if (udp_receive_rescan)
     {
         bool waiting = false;
@@ -994,6 +1062,8 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
                     hw::AddressSpace &space, syscall::Number number, const std::array<uptr, 6> &a,
                     bool &complete)
 {
+    // Network service state (net/service_gate.hpp).
+    const net::ServiceScope net_service;
     using N = syscall::Number;
     // Native UAPI numbers and sockaddr layout are not Linux ABI values on
     // the ten supported targets. A Linux decoder must be added separately.
@@ -1012,7 +1082,7 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
         if (length != sizeof(ok_sockaddr_in))
             return Status::invalid_argument("native UDP address must be sixteen bytes");
         ok_sockaddr_in address{};
-        if (!hw::copy_from_user(space, &address, pointer, sizeof(address)))
+        if (!uaccess::copy_from_user(space, &address, pointer, sizeof(address)))
             return Status::fault("native UDP address is unreadable");
         if (address.family != OK_AF_INET)
             return Status::invalid_argument("native UDP requires AF_INET");
@@ -1026,7 +1096,7 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
     auto ipv6_from_user = [&](u64 pointer, u64 length, i64 mapped) -> Endpoint6 {
         if (length != sizeof(ok_sockaddr_in6)) return {.error = -OK_EINVAL};
         ok_sockaddr_in6 address{};
-        if (!hw::copy_from_user(space, &address, pointer, sizeof(address))) return {.error = -OK_EFAULT};
+        if (!uaccess::copy_from_user(space, &address, pointer, sizeof(address))) return {.error = -OK_EFAULT};
         if (address.family != OK_AF_INET6) return {.error = -OK_EAFNOSUPPORT};
         net::wire::Ipv6 bytes{};
         for (usize at = 0; at < bytes.size(); ++at) bytes[at] = address.address[at];
@@ -1108,15 +1178,18 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
                                           address.value().address[2], address.value().address[3]};
         }
         std::array<std::byte, net::NativeUdpService::datagram_capacity> payload{};
-        if (!hw::copy_from_user(space, payload.data(), a[1], static_cast<usize>(a[2]))) return -14;
+        if (!uaccess::copy_from_user(space, payload.data(), a[1], static_cast<usize>(a[2]))) return -14;
         std::array<std::byte, net::NativeUdpService::frame_capacity> frame{};
         auto length = kernel.native_udp().build_datagram(handle.value(), destination,
             port, {payload.data(), static_cast<usize>(a[2])}, frame);
         if (!length) return error(length.status());
         // Held for neighbour resolution: the interface transmits it later.
         if (!length.value()) return static_cast<i64>(a[2]);
-        if (auto status = extension->network_transmit(kernel, {frame.data(), length.value()}); !status)
-            return error(status);
+        // Try-transmit: a frame the NIC cannot take now waits in the kernel's
+        // backlog; a full backlog is ENOBUFS (spec 4.13). Linux would count
+        // that drop and report success unless IP_RECVERR is set.
+        if (auto status = kernel.transmit_datagram({frame.data(), length.value()}); !status)
+            return status.code() == StatusCode::no_space ? -OK_ENOBUFS : error(status);
         return static_cast<i64>(a[2]);
     }
     if (a[3]) return -22; // MSG_TRUNC and all other receive flags are unsupported.
@@ -1124,11 +1197,11 @@ i64 native_udp_call(Kernel &kernel, sched::ProcessControlBlock *process, sched::
     u32 address_capacity{};
     if (a[4])
     {
-        if (!hw::copy_from_user(space, &address_capacity, a[5], sizeof(address_capacity))) return -14;
+        if (!uaccess::copy_from_user(space, &address_capacity, a[5], sizeof(address_capacity))) return -14;
         const usize name_size = ipv6 ? sizeof(ok_sockaddr_in6) : sizeof(ok_sockaddr_in);
         if (address_capacity < name_size) return -22;
-        if (!hw::user_range(space, a[4], name_size, true) ||
-            !hw::user_range(space, a[5], sizeof(address_capacity), true)) return -14;
+        if (!uaccess::user_range(space, a[4], name_size, true) ||
+            !uaccess::user_range(space, a[5], sizeof(address_capacity), true)) return -14;
     }
     const SyscallOrigins::NativeUdpReceiveRequest request{
         static_cast<i32>(a[0]), a[1], a[2], a[3], a[4], a[5], address_capacity};

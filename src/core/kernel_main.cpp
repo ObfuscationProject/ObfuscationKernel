@@ -6,6 +6,7 @@
 #include "ok/core/native_shutdown.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/user/runtime.hpp"
@@ -105,9 +106,21 @@ namespace ok::detail
     for (;;)
     {
         shutdown_boundary();
+        // Bottom halves and the link poller need no kernel lock once native
+        // userland runs (WP7a): a line's handlers run on one CPU at a time
+        // and the poller holds the network service gate. Boot and the
+        // smp_unlocked=n arm keep them under it.
+#if defined(OK_BKL_DISPATCH_FORCED)
+        constexpr bool forced = true;
+#else
+        constexpr bool forced = false;
+#endif
+        const bool unlocked = native_userland_started && !forced;
+        if (unlocked) ok::smp::bkl_unlock();
         static_cast<void>(ok::interrupt::drain_platform_irqs());
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
+        if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
         static_cast<void>(ok::ok_step_userland());
         // Storage housekeeping: the root provider's batch commits by age.
         if (auto now = ok::arch::monotonic_nanoseconds(); now)
@@ -118,6 +131,9 @@ namespace ok::detail
                 platform_write("\n");
             }
         shutdown_boundary();
+        // User CPU hotplug: one request from /sys/devices/system/cpu per pass.
+        if (native_userland_started)
+            static_cast<void>(ok::smp::hotplug_service_pass());
 #if defined(OK_SMP_HOTPLUG_TEST)
         // Debug knob: cycles the highest secondary CPU while userland runs.
         if (native_userland_started)
@@ -171,7 +187,7 @@ namespace ok::detail
         if (did_work)
             ok::smp::bkl_mark_work();
         bool waited = false;
-        if (!did_work && !ok::interrupt::events_posted())
+        if (!did_work && !ok::interrupt::events_posted() && ok::smp::hotplug::pending() == 0)
         {
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();

@@ -9,7 +9,8 @@
 #include "ok/memory/memory.hpp"
 #include "ok/core/native_shutdown.hpp"
 #include "ok/smp/cpu.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/hotplug.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "../arch/tlb_tags.hpp"
 
 #include <array>
@@ -121,16 +122,27 @@ void set_state(CpuId cpu, CpuState state)
 #if defined(OK_ARCH_SMP_START)
 constexpr u64 stop_timeout_ns = 2'000'000'000;
 
+// Why the latest stop or restart failed (transition_failure), CPU 0 only.
+constinit std::string_view transition_failed{};
+
+[[nodiscard]] Status failed(std::string_view reason, Status status) noexcept
+{
+    transition_failed = reason;
+    return status;
+}
+
 // Stops and restarts run one at a time: x86 starts share one trampoline page.
-constinit std::atomic_flag hotplug_busy = ATOMIC_FLAG_INIT;
+// The turn is a try-only token (hotplug_turn): never waited for and outside
+// the lock-debug record, since its holder releases and retakes the kernel
+// lock while it waits (wait_unlocked).
 class HotplugTurn
 {
   public:
-    HotplugTurn() noexcept : owned_(!hotplug_busy.test_and_set(std::memory_order_acquire)) {}
+    HotplugTurn() noexcept : owned_(hotplug_turn.try_lock()) {}
     ~HotplugTurn()
     {
         if (owned_)
-            hotplug_busy.clear(std::memory_order_release);
+            hotplug_turn.unlock();
     }
     HotplugTurn(const HotplugTurn &) = delete;
     HotplugTurn &operator=(const HotplugTurn &) = delete;
@@ -140,46 +152,51 @@ class HotplugTurn
     bool owned_;
 };
 
-// Set by a leaving CPU that still found a user entry or a pinned section;
+// Set by a leaving CPU that still found a user entry;
 // read by its requester once it parked.
 constinit std::array<std::atomic<bool>, max_cpus> leave_faults{};
 
-// The caller holds the kernel lock: releases it while `done` does not hold,
-// for at most `timeout_ns`, serving this CPU's interrupts meanwhile (lines
-// routed here, IPIs), and takes it again.
+// Waits until `done` holds, for at most `timeout_ns`, serving this CPU's
+// interrupts meanwhile (lines routed here, IPIs). A caller that holds the
+// kernel lock (the smp_hotplug_test knob, the boot check) releases it for
+// the wait and takes it again (rule W0): the CPU waited for may need it.
 template <typename Done> bool wait_unlocked(Done done, u64 timeout_ns)
 {
-    bkl_unlock();
+    static_cast<void>(check_class_wait("hotplug wait under a spin lock"));
+    const bool held = kernel_lock.owned_by_current_cpu();
+    if (held) bkl_unlock();
     const bool met = wait_for(
         [&] {
             interrupt::serve_local_interrupts();
             return done();
         },
         timeout_ns);
-    interrupt::lock_kernel_serving_interrupts();
+    if (held) interrupt::lock_kernel_serving_interrupts();
     return met;
 }
 
+// Stops and restarts are serialized by the hotplug turn alone (WP7b): the
+// kernel lock is not required. They run on CPU 0, which owns the topology
+// (Kernel::tick and the hotplug service run there).
 [[nodiscard]] Status hotplug_request(CpuId cpu)
 {
     if (cpu == 0 || cpu >= max_cpus || cpu == current_cpu())
         return Status::invalid_argument("hotplug acts on a secondary CPU other than the caller");
-    if (!kernel_lock.owned_by_current_cpu())
-        return Status::denied("hotplug runs under the kernel lock");
+    if (current_cpu() != 0)
+        return Status::denied("hotplug runs on the boot CPU");
     if ((started_mask() & (u32{1} << cpu)) == 0)
         return Status::invalid_argument("hotplug acts on a CPU bring-up started");
     return Status::success();
 }
 
-// The CPU leaving, at a loop pass outside user code (stop_secondary_cpu).
+// The CPU leaving, at a loop pass outside user code (stop_secondary_cpu),
+// while its requester holds the hotplug turn. It takes no kernel lock
+// (WP7b): its runtime hook touches only this CPU's slot and records, and the
+// line moves run under the router lock.
 [[noreturn]] void leave(CpuId cpu)
 {
     auto &record = cpu_record(cpu);
-    interrupt::lock_kernel_serving_interrupts();
     bool clean = ok_smp_cpu_leaving == nullptr || ok_smp_cpu_leaving(cpu);
-    // Its last section ended with its last step; it returns with an idle record.
-    clean = section_records[cpu].load() == SectionState::idle && clean;
-    section_records[cpu].store(SectionState::idle);
     // Out of the online mask first: IPIs and shootdowns stop covering it, and
     // every routable chip refuses it as a target (route() checks the mask
     // under the router lock), so neither bind_platform_irq nor a top half's
@@ -188,7 +205,6 @@ template <typename Done> bool wait_unlocked(Done done, u64 timeout_ns)
     // of the move.
     detail::online.fetch_and(~(u32{1} << cpu), std::memory_order_seq_cst);
     static_cast<void>(interrupt::retarget_platform_irqs_away(cpu));
-    bkl_unlock();
     // What reached it before the others saw it leave, then nothing more.
     interrupt::serve_local_interrupts();
     arch::smp::stop_local();
@@ -216,6 +232,7 @@ CpuId cycled_cpu() noexcept
 // Online time of the cycled CPU between two cycles.
 constexpr u64 hotplug_period_ns = 100'000'000;
 constinit HotplugStatistics hotplug_stats{};
+constinit std::array<HotplugFailure, 2> hotplug_failures{};
 u64 hotplug_next{};
 #endif
 
@@ -382,6 +399,7 @@ Status start_secondary_cpus(Kernel &kernel)
     emit_report();
     emit_tlb_report(started_mask);
     bringup_kernel = &kernel;
+    hotplug_attach(kernel);
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START)
     boot_hotplug_check(kernel);
 #endif
@@ -391,17 +409,18 @@ Status start_secondary_cpus(Kernel &kernel)
 Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuId cpu)
 {
 #if defined(OK_ARCH_SMP_START)
+    transition_failed = {};
     if (auto status = hotplug_request(cpu); !status)
-        return status;
+        return failed("request", status);
     const HotplugTurn turn;
     if (!turn)
-        return Status::busy("another CPU hotplug request is running");
-    // The requester holds the kernel lock but only waits for another CPU
-    // (its user window, its park): overlap evidence must not count it.
+        return failed("turn-busy", Status::busy("another CPU hotplug request is running"));
+    // The requester only waits for another CPU (its user window, its park):
+    // overlap evidence must not count it.
     const SpinningScope waiting;
     const u32 bit = u32{1} << cpu;
     if (state_of(cpu) != CpuState::online || (online_mask() & bit) == 0)
-        return Status::invalid_argument("CPU is not online");
+        return failed("not-online", Status::invalid_argument("CPU is not online"));
     auto &record = cpu_record(cpu);
     leave_faults[cpu].store(false, std::memory_order_relaxed);
     set_state(cpu, CpuState::stopping);
@@ -409,11 +428,10 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
     if (auto status = kernel.scheduler().offline_cpu(cpu); !status)
     {
         set_state(cpu, CpuState::online);
-        return status;
+        return failed(status.code() == StatusCode::busy ? "mask-busy" : "scheduler", status);
     }
-    drain_cpu(cpu);
-    // Out of user mode: it then needs the kernel lock to finish that entry,
-    // so only its window is waited for here, the rest with the lock released.
+    // Out of user mode first (its window), then its park; a held kernel lock
+    // is released for the park wait (wait_unlocked).
     const auto generation = record.user_generation.load(std::memory_order_acquire);
     send_ipi(cpu, ipi_kick | ipi_reschedule);
     if ((generation & 1) != 0)
@@ -426,11 +444,11 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
         // It may still leave later; until a restart, it takes no work:
         // Kernel::tick schedules only CPUs its topology lists as online.
         static_cast<void>(kernel.topology().mark_halted(cpu));
-        return Status::io_error("secondary CPU did not park");
+        return failed("park-timeout", Status::io_error("secondary CPU did not park"));
     }
     static_cast<void>(kernel.topology().mark_offline(cpu));
     if (leave_faults[cpu].load(std::memory_order_relaxed))
-        return Status::fault("leaving CPU still recorded a user entry or a section");
+        return failed("leave-fault", Status::fault("leaving CPU still recorded a user entry"));
     return Status::success();
 #else
     return Status::unsupported("this profile starts no secondary CPUs");
@@ -440,20 +458,20 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuI
 Status restart_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] CpuId cpu)
 {
 #if defined(OK_ARCH_SMP_START)
+    transition_failed = {};
     if (auto status = hotplug_request(cpu); !status)
-        return status;
+        return failed("request", status);
     const HotplugTurn turn;
     if (!turn)
-        return Status::busy("another CPU hotplug request is running");
-    // The requester holds the kernel lock but only waits for another CPU
-    // (the start and its clock handshake, its first IPI): overlap evidence
-    // must not count it.
+        return failed("turn-busy", Status::busy("another CPU hotplug request is running"));
+    // The requester only waits for another CPU (the start and its clock
+    // handshake, its first IPI): overlap evidence must not count it.
     const SpinningScope waiting;
     const u32 bit = u32{1} << cpu;
     auto &record = cpu_record(cpu);
     if ((online_mask() & bit) != 0 || state_of(cpu) != CpuState::offline || record.stack_top == 0 ||
         !arch::smp::parked(cpu, record.hardware_id))
-        return Status::invalid_argument("CPU is not parked");
+        return failed("not-parked", Status::invalid_argument("CPU is not parked"));
     // Same stack, same start path; the counters stay cumulative.
     record.ipi_pending.store(0, std::memory_order_relaxed);
     record.reported_id.store(~uptr{0}, std::memory_order_relaxed);
@@ -461,12 +479,13 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] C
     if (auto status = arch::smp::start(cpu, record.hardware_id, record.stack_lower, record.stack_top); !status)
     {
         set_state(cpu, CpuState::offline);
-        return status;
+        const auto reason = arch::smp::start_failure(cpu);
+        return failed(reason.empty() ? std::string_view{"start-error"} : reason, status);
     }
     // Online once it ran C++ and reported its identity. It then rejoins the
     // mask (a running CPU joining needs no lock; only leaving does) and must
-    // answer an IPI, with the kernel lock released: a CPU spinning for the
-    // lock may not take IPIs.
+    // answer an IPI, with any kernel lock hold released: a CPU spinning for
+    // the lock may not take IPIs.
     bool came_online = false, identified = false, delivered = false;
     static_cast<void>(wait_unlocked(
         [&] {
@@ -493,17 +512,27 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel &kernel, [[maybe_unused]] C
         // Never online, or not the CPU it was started as: it stays outside.
         set_state(cpu, came_online ? CpuState::halted : CpuState::offline);
         arch::smp::abandon(cpu, record.hardware_id);
-        return Status::io_error("restarted CPU did not come online");
+        return failed(came_online ? "wrong-identity" : "start-timeout",
+                      Status::io_error("restarted CPU did not come online"));
     }
     if (auto status = kernel.scheduler().online_cpu(cpu); !status)
-        return status;
+        return failed("scheduler", status);
     static_cast<void>(kernel.topology().mark_starting(cpu));
     static_cast<void>(kernel.topology().mark_online(cpu));
     if (!delivered)
-        return Status::io_error("restarted CPU did not answer its IPI");
+        return failed("ipi-timeout", Status::io_error("restarted CPU did not answer its IPI"));
     return Status::success();
 #else
     return Status::unsupported("this profile starts no secondary CPUs");
+#endif
+}
+
+std::string_view transition_failure() noexcept
+{
+#if defined(OK_ARCH_SMP_START)
+    return transition_failed;
+#else
+    return {};
 #endif
 }
 
@@ -515,6 +544,15 @@ HotplugStatistics hotplug_statistics() noexcept
     if (const CpuId cpu = cycled_cpu(); cpu != 0)
         statistics.cpu = cpu;
     return statistics;
+#else
+    return {};
+#endif
+}
+
+HotplugFailure hotplug_failure([[maybe_unused]] bool first) noexcept
+{
+#if defined(OK_SMP_HOTPLUG_TEST) && defined(OK_ARCH_SMP_START)
+    return hotplug_failures[first ? 0 : 1];
 #else
     return {};
 #endif
@@ -537,11 +575,28 @@ void hotplug_test_pass() noexcept
         return;
     }
     // A stop that timed out leaves the CPU stopping: no restart, a failure.
-    bool cycled = true;
+    // The first step that failed is kept with its reason.
+    HotplugFailure failure{};
     if ((online_mask() & (u32{1} << cpu)) != 0)
-        cycled = stop_secondary_cpu(*bringup_kernel, cpu).ok();
-    cycled = state_of(cpu) == CpuState::offline && restart_secondary_cpu(*bringup_kernel, cpu).ok() && cycled;
-    ++(cycled ? hotplug_stats.cycles : hotplug_stats.failures);
+        if (const auto stopped = stop_secondary_cpu(*bringup_kernel, cpu); !stopped)
+            failure = {0, "stop", stopped.message()};
+    if (state_of(cpu) != CpuState::offline)
+    {
+        if (failure.phase.empty())
+            failure = {0, "state", "the cycled CPU is not offline"};
+    }
+    else if (const auto restarted = restart_secondary_cpu(*bringup_kernel, cpu); !restarted && failure.phase.empty())
+        failure = {0, "restart", restarted.message()};
+    if (failure.phase.empty())
+        ++hotplug_stats.cycles;
+    else
+    {
+        ++hotplug_stats.failures;
+        failure.cycle = hotplug_stats.cycles + hotplug_stats.failures;
+        if (hotplug_failures[0].cycle == 0)
+            hotplug_failures[0] = failure;
+        hotplug_failures[1] = failure;
+    }
     const auto after = arch::monotonic_nanoseconds();
     hotplug_next = (after ? after.value() : now.value()) + hotplug_period_ns;
 #endif

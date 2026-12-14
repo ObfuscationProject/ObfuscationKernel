@@ -49,15 +49,30 @@ struct ProcessTimers
 constinit std::array<ProcessTimers, sched::max_processes> process_timers{};
 constinit PrivateTimerCounters timer_counters{};
 
+// Indexed by process slot with a stored pid check; an entry made without the
+// runtime kernel is found by its pid.
 ProcessTimers *find_timers(sched::ProcessId pid)
 {
+    if (!pid) return nullptr;
+    if (runtime_kernel)
+        if (const auto slot = runtime_kernel->scheduler().slot_of(pid); slot && process_timers[*slot].pid == pid)
+            return &process_timers[*slot];
     for (auto &entry : process_timers)
-        if (pid && entry.pid == pid) return &entry;
+        if (entry.pid == pid) return &entry;
     return nullptr;
 }
 ProcessTimers *acquire_timers(sched::ProcessId pid)
 {
     if (auto *entry = find_timers(pid)) return entry;
+    // The process's own slot; a stale entry there belongs to a freed slot.
+    if (runtime_kernel)
+        if (const auto slot = runtime_kernel->scheduler().slot_of(pid);
+            slot && (!process_timers[*slot].pid || !runtime_kernel->scheduler().slot_of(process_timers[*slot].pid)))
+        {
+            process_timers[*slot] = {};
+            process_timers[*slot].pid = pid;
+            return &process_timers[*slot];
+        }
     for (auto &entry : process_timers)
         if (!entry.pid)
         {
@@ -224,6 +239,60 @@ void service_posix(Kernel &kernel, sched::ProcessControlBlock &process, PosixTim
         break;
     }
 }
+// When the process's timers next need the service (spec 4.6 process keys):
+// the earliest armed expiry, or now (0) while one waits for its signal's
+// dequeue, an owed or parked signal, or the wall clock (TIMER_ABSTIME on
+// CLOCK_REALTIME); never once nothing is armed.
+u64 timers_next(const ProcessTimers &timers)
+{
+    constexpr u64 never = sched::DeadlineHeap<sched::deadline_keys>::never;
+    if (!timers.pid) return never;
+    if (timers.real_owed || timers.real.state() == TimerState::signalled) return 0;
+    u64 next = timers.real.state() == TimerState::armed ? timers.real.expiry() : never;
+    for (const auto &timer : timers.posix)
+    {
+        if (!timer.used) continue;
+        if (timer.owed || timer.parked || (timer.timer.state() == TimerState::signalled && !timer.stalled)) return 0;
+        if (timer.timer.state() != TimerState::armed || timer.timer.quiet()) continue;
+        if (timer.realtime) return 0;
+        if (timer.timer.expiry() < next) next = timer.timer.expiry();
+    }
+    return next;
+}
+// Publishes the entry's next service time as its process key: the entry at
+// index i is key 512 + i (an entry sits at its process's slot).
+void schedule_timers(const ProcessTimers &timers)
+{
+    if (!runtime_kernel) return;
+    const auto index = static_cast<usize>(&timers - process_timers.data());
+    runtime_kernel->scheduler().set_process_deadline(index, timers_next(timers));
+}
+void schedule_timers(sched::ProcessId pid)
+{
+    if (const auto *timers = find_timers(pid)) schedule_timers(*timers);
+}
+// One process's pass; false when the process is gone (its entry cleared).
+bool service_timers(Kernel &kernel, ProcessTimers &timers, u64 now)
+{
+    auto *process = kernel.scheduler().find(timers.pid);
+    if (!process || process->state() == sched::ProcessState::zombie ||
+        process->state() == sched::ProcessState::exited)
+    {
+        timers = {};
+        schedule_timers(timers);
+        return false;
+    }
+    service_real(kernel, *process, timers, now);
+    for (auto &timer : timers.posix)
+    {
+        if (!timer.used) continue;
+        auto base = base_now(timer, now);
+        if (!base) continue; // A realtime timer waits for the wall clock.
+        service_posix(kernel, *process, timer, base.value());
+    }
+    schedule_timers(timers);
+    return true;
+}
 i64 timer_failure(Status status)
 {
     return -static_cast<i64>(syscall::ErrnoMapper::errno_for(status));
@@ -234,7 +303,7 @@ bool copy_timer_id(hw::AddressSpace &space, u64 address, i32 id)
     std::array<u8, 4> bytes{};
     for (usize i = 0; i < 4; ++i)
         bytes[i] = static_cast<u8>(static_cast<u32>(id) >> (8 * (TimerCodec::Abi::profile.big_endian ? 3 - i : i)));
-    return hw::copy_to_user(space, address, bytes.data(), bytes.size()).ok();
+    return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()).ok();
 }
 // The default sigevent carries the timer id as sival_int, the union's first int.
 constexpr u64 default_value(i32 id)
@@ -251,7 +320,7 @@ i64 create_timer(Kernel &kernel, sched::ProcessControlBlock &process, const std:
     if (a[1])
     {
         std::array<u8, TimerCodec::sigevent_bytes> bytes{};
-        if (!hw::copy_from_user(space, bytes.data(), a[1], bytes.size())) return -14;
+        if (!uaccess::copy_from_user(space, bytes.data(), a[1], bytes.size())) return -14;
         event = TimerCodec::decode_sigevent(bytes);
     }
     // clock_gettime serves these two clocks only; CPU-time clocks are absent.
@@ -298,7 +367,7 @@ i64 set_timer(Kernel &kernel, sched::ProcessControlBlock &process, const std::ar
     if (!a[2]) return -22;
     const auto size = TimerCodec::itimerspec_bytes(format);
     std::array<u8, 32> bytes{};
-    if (!hw::copy_from_user(space, bytes.data(), a[2], size)) return -14;
+    if (!uaccess::copy_from_user(space, bytes.data(), a[2], size)) return -14;
     auto next = TimerCodec::decode_itimerspec({bytes.data(), size}, format);
     if (!next) return -22;
     auto *timer = find_posix(find_timers(process.pid()), static_cast<i32>(static_cast<u32>(a[0])));
@@ -329,7 +398,7 @@ i64 set_timer(Kernel &kernel, sched::ProcessControlBlock &process, const std::ar
     {
         if (auto status = TimerCodec::encode_itimerspec({bytes.data(), size}, format, old); !status)
             return timer_failure(status);
-        if (!hw::copy_to_user(space, a[3], bytes.data(), size)) return -14;
+        if (!uaccess::copy_to_user(space, a[3], bytes.data(), size)) return -14;
     }
     return 0;
 }
@@ -347,7 +416,7 @@ i64 get_timer(Kernel &kernel, sched::ProcessControlBlock &process, const std::ar
     std::array<u8, 32> bytes{};
     if (auto status = TimerCodec::encode_itimerspec({bytes.data(), size}, format, {setting.interval, setting.value}); !status)
         return timer_failure(status);
-    return hw::copy_to_user(process.resources().native_space, a[1], bytes.data(), size) ? 0 : -14;
+    return uaccess::copy_to_user(process.resources().native_space, a[1], bytes.data(), size) ? 0 : -14;
 }
 
 i64 set_itimer(sched::ProcessControlBlock &process, const std::array<u64, 6> &a, u64 now)
@@ -357,7 +426,7 @@ i64 set_itimer(sched::ProcessControlBlock &process, const std::array<u64, 6> &a,
     std::array<u8, TimerCodec::itimerval_bytes> bytes{};
     if (a[1])
     {
-        if (!hw::copy_from_user(space, bytes.data(), a[1], bytes.size())) return -14;
+        if (!uaccess::copy_from_user(space, bytes.data(), a[1], bytes.size())) return -14;
         auto decoded = TimerCodec::decode_itimerval(bytes);
         if (!decoded) return -22;
         next = decoded.value();
@@ -372,7 +441,7 @@ i64 set_itimer(sched::ProcessControlBlock &process, const std::array<u64, 6> &a,
     if (next.value) ++timer_counters.armed;
     if (!a[2]) return 0;
     TimerCodec::encode_itimerval(bytes, {old.interval, old.value});
-    return hw::copy_to_user(space, a[2], bytes.data(), bytes.size()) ? 0 : -14;
+    return uaccess::copy_to_user(space, a[2], bytes.data(), bytes.size()) ? 0 : -14;
 }
 
 i64 get_itimer(sched::ProcessControlBlock &process, const std::array<u64, 6> &a, u64 now)
@@ -383,7 +452,7 @@ i64 get_itimer(sched::ProcessControlBlock &process, const std::array<u64, 6> &a,
     const auto setting = timers ? timers->real.itimer(now) : time::TimerSetting{};
     std::array<u8, TimerCodec::itimerval_bytes> bytes{};
     TimerCodec::encode_itimerval(bytes, {setting.interval, setting.value});
-    return hw::copy_to_user(process.resources().native_space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
+    return uaccess::copy_to_user(process.resources().native_space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
 }
 
 // alarm_setitimer: rounds the old remainder up to whole seconds.
@@ -444,41 +513,46 @@ bool private_timer_call(Kernel &kernel, sched::ProcessControlBlock &process,
             result = 0;
         }
     }
+    // Whatever the call changed, the process key follows (spec 4.6).
+    schedule_timers(process.pid());
     return true;
 }
 
 bool private_timer_service(Kernel &kernel, u64 now)
 {
+    const SignalHold signal_hold; // Signal state (WP7b).
     bool pending = false;
     for (auto &timers : process_timers)
     {
-        if (!timers.pid) continue;
-        auto *process = kernel.scheduler().find(timers.pid);
-        if (!process || process->state() == sched::ProcessState::zombie ||
-            process->state() == sched::ProcessState::exited)
-        {
-            timers = {};
-            continue;
-        }
-        service_real(kernel, *process, timers, now);
+        if (!timers.pid || !service_timers(kernel, timers, now)) continue;
         pending |= timers.real.state() != TimerState::disarmed || timers.real_owed;
-        for (auto &timer : timers.posix)
-        {
-            if (!timer.used) continue;
-            auto base = base_now(timer, now);
-            if (!base) continue; // A realtime timer waits for the wall clock.
-            service_posix(kernel, *process, timer, base.value());
-            pending |= timer.timer.state() != TimerState::disarmed || timer.owed;
-        }
+        for (const auto &timer : timers.posix)
+            if (timer.used) pending |= timer.timer.state() != TimerState::disarmed || timer.owed;
         if (!runtime_failure) return pending;
     }
     return pending;
 }
 
+void private_timer_service_due(Kernel &kernel, u64 now, std::span<const u16> slots)
+{
+    const SignalHold signal_hold; // Signal state (WP7b).
+    for (const auto slot : slots)
+    {
+        if (slot >= process_timers.size()) continue;
+        auto &timers = process_timers[slot];
+        if (!timers.pid) continue;
+        static_cast<void>(service_timers(kernel, timers, now));
+        if (!runtime_failure) return;
+    }
+}
+
 void private_timer_exec(sched::ProcessId pid)
 {
     if (auto *timers = find_timers(pid))
+    {
         for (auto &timer : timers->posix) timer = {};
+        schedule_timers(*timers);
+    }
 }
 
 // sigaction made `signal` ignored and is about to discard its pending records.
@@ -511,6 +585,7 @@ void private_timer_discard(Kernel &kernel, sched::ProcessId pid, u32 signal)
         else if (timer.timer.state() == TimerState::signalled && record_queued(kernel, pid, timer))
             timer.parked = true;
     }
+    schedule_timers(*timers);
 }
 
 // Like a queued record flushed by the opposite CONT/stop: an interval timer
@@ -518,8 +593,11 @@ void private_timer_discard(Kernel &kernel, sched::ProcessId pid, u32 signal)
 void private_timer_discard_owed(sched::ProcessId pid, u32 signal)
 {
     if (auto *timers = find_timers(pid))
+    {
         for (auto &timer : timers->posix)
             if (timer.used && timer.owed && timer.signal == signal) timer.owed = timer.replay = false;
+        schedule_timers(*timers);
+    }
 }
 
 // A SIGEV_THREAD_ID target is exiting and its queue can still be read: a record
@@ -542,11 +620,16 @@ void private_timer_thread_exit(sched::ProcessId pid, sched::ThreadId tid, const 
             ++timer_counters.dequeued;
         }
     }
+    schedule_timers(*timers);
 }
 
 void private_timer_retire(sched::ProcessId pid)
 {
-    if (auto *timers = find_timers(pid)) *timers = {};
+    if (auto *timers = find_timers(pid))
+    {
+        *timers = {};
+        schedule_timers(*timers);
+    }
 }
 
 PrivateTimerCounters private_timer_counters()

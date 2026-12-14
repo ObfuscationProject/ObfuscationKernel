@@ -8,7 +8,7 @@
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_lock.hpp"
-#include "ok/smp/kernel_section.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "execution_table_pages.hpp"
 #include "../../src/arch/tlb_tags.hpp"
 
@@ -438,8 +438,8 @@ constexpr usize wake_attempts = 8;
 // CPU 1's device share after its user entries above, by phase: EL0 entries
 // during which it makes the SPI routed to it pending from its kernel side;
 // idle waits; a device wait holding the kernel lock, as a driver inside a
-// syscall makes one; a retirement, as a hotplug path makes one; a kernel
-// section polling a device.
+// syscall makes one; a retirement, as a hotplug path makes one; a free
+// syscall polling a device.
 enum DevicePhase : u32
 {
     device_none,
@@ -450,12 +450,12 @@ enum DevicePhase : u32
     device_woken,
     device_retire,
     device_retired,
-    device_section,
-    device_section_stop,
-    device_section_done,
+    device_free,
+    device_free_stop,
+    device_free_done,
 };
 constinit std::atomic<u32> device_phase{};
-constinit std::atomic<bool> raise_request{}, accepted{}, section_wait{};
+constinit std::atomic<bool> raise_request{}, accepted{};
 constinit std::atomic<u32> device_traps{}, device_other{}, device_syscalls{};
 constinit std::atomic<usize> device_drained{}, device_moved{};
 constexpr memory::KernelEntryStackOwner device_owner{1, 1};
@@ -531,31 +531,25 @@ void secondary_devices()
             device_moved.store(interrupt::retarget_platform_irqs_away(1), std::memory_order_relaxed);
             device_phase.store(device_retired, std::memory_order_release);
         }
-        else if (now == device_section)
+        else if (now == device_free)
         {
-            // A kernel section whose driver polls, as an ext4 fsync section
-            // polls virtio-blk: no kernel lock and no bottom halves, but every
-            // pass serves this CPU's controller, through the interrupt wait
-            // (which refuses inside a section) or the poll loop's
+            // A free syscall whose driver polls with interrupts masked, as an
+            // ext4 fsync polls virtio-blk: no kernel lock, but every pass of
+            // the poll loop serves this CPU's controller through
             // serve_while_polling. The SPI is raised from here once the boot
             // CPU halted in its wait.
-            ok::smp::bkl_lock();
-            ok::smp::enter_section(1, 1);
-            while (device_phase.load(std::memory_order_acquire) == device_section)
+            ok::smp::set_cpu_mode(1, ok::smp::cpu_mode_kernel_free);
+            while (device_phase.load(std::memory_order_acquire) == device_free)
             {
                 if (raise_request.exchange(false, std::memory_order_acq_rel))
                 {
                     static_cast<void>(wait_for([] { return false; }, 2));
                     raise_spi();
                 }
-                if (!section_wait.load(std::memory_order_relaxed))
-                    ok::smp::serve_while_polling();
-                else if (interrupt::wait_for_interrupt())
-                    device_other.fetch_add(1, std::memory_order_relaxed);
+                ok::smp::serve_while_polling();
             }
-            ok::smp::leave_section(0);
-            ok::smp::bkl_unlock();
-            device_phase.store(device_section_done, std::memory_order_release);
+            ok::smp::clear_cpu_mode(1, ok::smp::cpu_mode_kernel_free);
+            device_phase.store(device_free_done, std::memory_order_release);
         }
         else
             ok::arch::smp::wait_local();
@@ -699,46 +693,41 @@ void check_device_interrupts()
           "kernel_lock_wait=pass spin_serve=pass retarget_away=pass\n");
 
     // The boot CPU holds the kernel lock across a device wait for the SPI
-    // routed to CPU 1, while CPU 1 polls a device inside a kernel section
-    // with interrupts masked. The section's poll runs the top half (first
-    // through its refused interrupt wait, then through serve_while_polling),
+    // routed to CPU 1, while CPU 1 polls a device in a free syscall with
+    // interrupts masked. The poll runs the top half (serve_while_polling),
     // whose IPI ends the boot CPU's wait; the boot CPU drains under the lock.
-    ok::smp::section_commit_handler = [](ok::smp::SectionRecord &) noexcept {};
     ok::smp::spin_service = interrupt::serve_local_interrupts;
     require(interrupt::retarget_platform_irq(spi_line, 1).ok() && interrupt::platform_irq_target(spi_line) == 1,
-            "route the SPI to CPU 1 for its section");
-    for (u32 mode = 0; mode < 2; ++mode)
-        for (u32 attempt = 1;; ++attempt)
-        {
-            const auto boot_delivered = delivered_on(0), secondary_delivered = delivered_on(1);
-            const auto boot_ipis = boot.ipis_received.load();
-            const auto sent = record.ipis_sent.load();
-            section_wait.store(mode == 0, std::memory_order_relaxed);
-            device_phase.store(device_section, std::memory_order_release);
-            require(wait_for([] { return ok::smp::in_section(1); }),
-                    "CPU 1 polls inside a kernel section");
-            ok::smp::bkl_lock();
-            raise_request.store(true, std::memory_order_release);
-            require(wait_for([] {
-                        if (!interrupt::platform_irq_pending())
-                            static_cast<void>(interrupt::wait_for_interrupt());
-                        return interrupt::platform_irq_pending();
-                    }),
-                    "a polling section serves the line a kernel-lock holder waits for");
-            require(delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == boot_delivered &&
-                        interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced,
-                    "CPU 1's section runs the top half; the lock holder drains");
-            const auto woken = wake_ipi(boot, boot_ipis, record, sent, [] { interrupt::serve_local_interrupts(); });
-            ok::smp::bkl_unlock();
-            device_phase.store(device_section_stop, std::memory_order_release);
-            require(wait_for([] { return device_phase.load(std::memory_order_acquire) == device_section_done; }) &&
-                        !ok::smp::in_section(1) && device_other.load() == 0,
-                    "CPU 1 leaves its section");
-            if (woken == WakeIpi::received)
-                break;
-            require(attempt < wake_attempts, "the section's top half wakes the lock holder with an IPI");
-        }
-    print("OK_NATIVE_GIC scope=hardware cpus=2 section_wait_serve=pass section_poll_serve=pass\n");
+            "route the SPI to CPU 1 for its free poll");
+    for (u32 attempt = 1;; ++attempt)
+    {
+        const auto boot_delivered = delivered_on(0), secondary_delivered = delivered_on(1);
+        const auto boot_ipis = boot.ipis_received.load();
+        const auto sent = record.ipis_sent.load();
+        device_phase.store(device_free, std::memory_order_release);
+        require(wait_for([] { return ok::smp::in_kernel_free(1); }), "CPU 1 polls in a free syscall");
+        ok::smp::bkl_lock();
+        raise_request.store(true, std::memory_order_release);
+        require(wait_for([] {
+                    if (!interrupt::platform_irq_pending())
+                        static_cast<void>(interrupt::wait_for_interrupt());
+                    return interrupt::platform_irq_pending();
+                }),
+                "a free poll serves the line a kernel-lock holder waits for");
+        require(delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == boot_delivered &&
+                    interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced,
+                "CPU 1's free poll runs the top half; the lock holder drains");
+        const auto woken = wake_ipi(boot, boot_ipis, record, sent, [] { interrupt::serve_local_interrupts(); });
+        ok::smp::bkl_unlock();
+        device_phase.store(device_free_stop, std::memory_order_release);
+        require(wait_for([] { return device_phase.load(std::memory_order_acquire) == device_free_done; }) &&
+                    !ok::smp::in_kernel_free(1) && device_other.load() == 0,
+                "CPU 1 ends its free poll");
+        if (woken == WakeIpi::received)
+            break;
+        require(attempt < wake_attempts, "the free poll's top half wakes the lock holder with an IPI");
+    }
+    print("OK_NATIVE_GIC scope=hardware cpus=2 free_poll_serve=pass\n");
 }
 
 void check_fault(native::AddressSpace &space, const u8 *entry, native::TrapKind kind, uptr address, uptr error_class)

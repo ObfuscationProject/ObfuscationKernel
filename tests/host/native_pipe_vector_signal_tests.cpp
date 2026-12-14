@@ -22,9 +22,9 @@ Group create(Kernel &kernel)
     auto *p = kernel.scheduler().find(made.value()); p->resources().personality = sched::UserPersonality::linux;
     p->resources().native_space = {0x100000 + made.value()*4096, static_cast<u32>(made.value()%16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    auto peer = kernel.scheduler().create_thread(p->pid(), p->threads()[0].context); CHECK(peer);
-    for (auto &thread : p->threads()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
-    p->threads()[0].native_active = false; CHECK(kernel.scheduler().set_runnable(p->pid()));
+    auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context); CHECK(peer);
+    for (auto &thread : p->thread_records()) { CHECK(native::prepare_native_thread(thread)); thread.native_active = true; }
+    p->leader().native_active = false; CHECK(kernel.scheduler().set_runnable(p->pid()));
     CHECK(kernel.scheduler().activate_thread(p->pid(), p->pid())); CHECK(kernel.posix().activate(p->pid()));
     native::runtime_kernel = &kernel; native::started = true; return {p->pid(), peer.value()};
 }
@@ -84,7 +84,7 @@ template <bool Writing> void arm(Kernel &kernel, Group group, i32 fd)
     const auto fp = native::X86SignalFrame::reset_fp(); for (usize i = 0; i < fp.size(); ++i) f.fp_state[i] = static_cast<u8>(fp[i]);
     f.registers[9] = fd; f.registers[10] = array_address; f.registers[11] = 4; f.registers[14] = Writing ? 20 : 19;
     mock::memory[site-hw::user_begin] = std::byte{0x0f}; mock::memory[site-hw::user_begin+1] = std::byte{0x05};
-    mock::entry_trap = {hw::TrapKind::syscall, 256}; native::last_pid = native::last_tid = 0;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
     expect(native::step(kernel)); expect(thread->syscall_pending && object<Writing>(group).pool);
     expect(native::syscall_origins.live(native::syscall_origins.identity(*kernel.scheduler().find(group.pid), *thread)));
 }
@@ -124,7 +124,7 @@ template <bool Writing> void publication(Kernel &kernel, bool restart, unsigned 
     {
         // Reexecute the restored call frame after sigreturn. The new request
         // admits the peer's changed array, without reusing the retired snapshot.
-        thread->native_frame.pc += 2; native::last_pid = native::last_tid = 0; expect(native::step(kernel));
+        thread->native_frame.pc += 2; expect(native::step(kernel));
         auto next = wait<Writing>(group);
         expect(next.request > saved.request && next.vectors.entries[0].base == payload+64);
         expect(next.vectors != saved.vectors && next.vectors.count == saved.vectors.count);

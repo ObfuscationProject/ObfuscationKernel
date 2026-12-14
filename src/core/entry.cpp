@@ -503,7 +503,7 @@ Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundar
 }
 bool ok_step_userland()
 {
-    return user::native::step(kernel_instance());
+    return user::native::step_from_kernel_loop(kernel_instance());
 }
 Status ok_poll_network()
 {

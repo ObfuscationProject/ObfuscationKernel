@@ -477,23 +477,27 @@ Kernel f69c5c5 (fixes 2f36c93 to e11bb54) with the paired OS changes, QEMU
 
 ## Limits
 
-- Kernel work outside kernel sections is serialized by one lock. Only the
-  Linux identity and clock calls and ext4 regular-file I/O run as sections;
-  thread selection and entry, every blocking call, the VFS namespace, pipes,
-  sockets, PTYs, fork/exec/exit/wait, signals, timers, futex queues, memory
-  mapping and copy-on-write faults, networking, module load, power, device
-  bottom halves and interrupt binding stay under the lock
-  (`docs/modules/smp.md`, "What stays serialized").
-- `O_APPEND` writes and nodes other than ext4 stay under the lock. ext4 runs
-  one operation at a time per filesystem, so file sections never do disk work
-  in parallel; each description serializes its own offset I/O; a process's
-  other syscalls, every reap and every `O_APPEND` change wait for sections.
-- A driver waiting for its device under the kernel lock keeps the lock while
-  it halts; inside a section it polls, serving its own controller's top
-  halves on every pass. Bottom halves run only under the lock.
-- The futex queues stay under the kernel lock; file-backed keys,
-  cross-process `CLONE_VM`, PI, realtime priority and lock-free queues remain
-  gaps.
+These are the bring-up limits as they stand after `feat/smp-scaling`
+(WP0a-WP7c), which lifted most of the serialization this branch left; the
+lock order is in `docs/modules/locking.md` and what still takes the big
+kernel lock in `docs/modules/smp.md`, "What stays serialized".
+
+- The process lifetime calls (fork, clone, vfork, execve, exit, exit_group,
+  wait4, waitid), setpgid, setsid, the credential setters, the timer family,
+  `clock_settime`, module, mount and power calls still dispatch under the big
+  kernel lock, and so do the bail-outs: I/O and address-space calls of a
+  caller with sibling threads, file mappings, a call in progress, a console
+  descriptor and a signal mask for ppoll or pselect6.
+- All signal state is under one global gate, so free signal calls of
+  different processes run one at a time. The UDP and TCP services are under
+  one network service gate.
+- Each filesystem runs one operation at a time (its provider gate) and each
+  description serializes its own offset-dependent I/O.
+- A driver waiting for its device keeps whatever its caller holds while it
+  halts; a free syscall's driver that polls serves its own controller's top
+  halves on every pass.
+- File-backed futex keys, cross-process `CLONE_VM`, PI and realtime priority
+  remain gaps.
 - x86_64 PCIDs are implemented but not exercised: QEMU TCG offers no PCID and
   KVM was not available, so x86_64 runs untagged. TCG drops its TLB on ASID
   and satp changes, so QEMU runs exercise the tagged paths and encodings but
@@ -502,13 +506,14 @@ Kernel f69c5c5 (fixes 2f36c93 to e11bb54) with the paired OS changes, QEMU
 - The `IA32_TSC_ADJUST` correction path has model coverage only: under TCG
   every vCPU reads one counter, and the skew knob's rewind goes through the
   software offset.
-- Hotplug has no user-facing interface; only the debug test point and the
-  `smp_hotplug_test` knob request it. Device lines are not rebalanced onto a
-  restarted CPU. A stop holds the kernel lock during its bounded wait for the
-  user window, and an x86 restart holds it across INIT and the TSC handshake.
-  No stop timed out in any run, so the timeout path is unexercised.
-- No guest run shows an exec evicting a sibling on another CPU
-  (`OK_NATIVE_EXEC_EVICT`); the exec ordering has model evidence only.
+- Userland requests hotplug through `/sys/devices/system/cpu/cpuN/online`
+  (`docs/modules/sysfs.md`). Device lines are not rebalanced onto a restarted
+  CPU. A stop can occupy CPU 0 for up to 2 s. No stop timed out in any run, so
+  the timeout path (a wedged CPU that reads `0` and refuses writes with
+  `EBUSY`) is unexercised.
+- Exec and exit quiesce a group's siblings on other CPUs; the group
+  transition orders have model evidence (`test_group_transition.py`,
+  `test_native_exec_eviction.py`) and the OS stress probe's exec workers.
 - The global tick, `ok_interrupt_tick()`, the timer latency histogram and the
   device event sources stay on CPU 0. An x86_64 boot left on the 8259
   fallback polls device waits on secondaries. i386, arm32, rv32, loongarch64,

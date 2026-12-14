@@ -18,14 +18,17 @@ inline abi::linux_user::UnixPathCall native_unix_path_call(const arch::execution
     using C = abi::linux_user::UnixPathCall;
     using N = syscall::Number;
     if (call.number == static_cast<uptr>(N::socket)) return call.arguments[0] == 1 ? C::socket : C::none;
-    if (!unix_path_fd(scheduler, process, call.arguments[0])) return C::none;
-    if (call.number == static_cast<uptr>(N::bind)) return C::bind;
-    if (call.number == static_cast<uptr>(N::connect)) return C::connect;
-    if (call.number == static_cast<uptr>(N::listen)) return C::listen;
-    if (call.number == static_cast<uptr>(N::accept)) return C::accept;
-    if (call.number == static_cast<uptr>(N::accept4)) return C::accept4;
-    if (call.number == static_cast<uptr>(N::getsockopt)) return C::getsockopt;
-    return C::none;
+    // Only a socket call reads the descriptor table (no other call does,
+    // so one dispatched without the kernel lock never touches it here).
+    C selected = C::none;
+    if (call.number == static_cast<uptr>(N::bind)) selected = C::bind;
+    else if (call.number == static_cast<uptr>(N::connect)) selected = C::connect;
+    else if (call.number == static_cast<uptr>(N::listen)) selected = C::listen;
+    else if (call.number == static_cast<uptr>(N::accept)) selected = C::accept;
+    else if (call.number == static_cast<uptr>(N::accept4)) selected = C::accept4;
+    else if (call.number == static_cast<uptr>(N::getsockopt)) selected = C::getsockopt;
+    if (selected == C::none || !unix_path_fd(scheduler, process, call.arguments[0])) return C::none;
+    return selected;
 }
 template <abi::linux_user::Profile Selected> requires abi::linux_user::SupportedProfile<Selected>
 abi::linux_user::UnixPathCall linux_unix_path_call(const arch::execution::UserFrame &frame,
@@ -38,16 +41,18 @@ abi::linux_user::UnixPathCall linux_unix_path_call(const arch::execution::UserFr
     const auto &call = saved.value();
     const auto operation = lu::tcp_call<Selected>(call.number);
     if (operation == T::socket) return call.arguments[0] == 1 ? C::socket : C::none;
-    if (!unix_path_fd(scheduler, process, call.arguments[0])) return C::none;
+    C selected = C::none;
     switch (operation)
     {
-    case T::bind: return C::bind;
-    case T::connect: return C::connect;
-    case T::listen: return C::listen;
-    case T::accept: return C::accept;
-    case T::accept4: return C::accept4;
-    case T::getsockopt: return C::getsockopt;
+    case T::bind: selected = C::bind; break;
+    case T::connect: selected = C::connect; break;
+    case T::listen: selected = C::listen; break;
+    case T::accept: selected = C::accept; break;
+    case T::accept4: selected = C::accept4; break;
+    case T::getsockopt: selected = C::getsockopt; break;
     default: return C::none;
     }
+    // Only a socket call reads the descriptor table.
+    return unix_path_fd(scheduler, process, call.arguments[0]) ? selected : C::none;
 }
 }

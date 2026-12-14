@@ -15,7 +15,7 @@ void activate(Kernel &kernel, Pid pid)
 {
     auto *process = kernel.scheduler().find(pid); CHECK(process);
     if (process->state() == sched::ProcessState::created) CHECK(kernel.scheduler().set_runnable(pid));
-    process->threads()[0].native_active = true;
+    process->leader().native_active = true;
     CHECK(kernel.posix().activate(pid));
 }
 
@@ -71,7 +71,7 @@ void disposition(Kernel &kernel, Pid pid, u32 signal, u64 handler)
 void stopped_by(Kernel &kernel, Pid parent, Pid pid, u32 signal)
 {
     const auto *process = kernel.scheduler().find(pid);
-    const auto &thread = process->threads()[0];
+    const auto &thread = process->leader();
     CHECK(process->job_control().stopped && process->job_control().stop_signal == signal);
     CHECK(thread.state == sched::ProcessState::blocked && thread.wait_reason == sched::ThreadWaitReason::job_control &&
           thread.wait_key == 0);
@@ -309,8 +309,17 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
 {
     auto &scheduler = kernel.scheduler();
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    for (const bool select : {false, true})
+    // Rounds 2 to 4 are the poll audit (spec 4.10): the poll's channel entry
+    // is dropped before the input, as a missing wake site would leave it. In
+    // round 2 the wake is lost and the audit counts it. In rounds 3 and 4 a
+    // producer owes the channel its wake (its mark, as between its commit and
+    // its wake_waiters): audits that find the readiness then defer and the
+    // poll stays parked. In round 3 the mark settles with no wake (lost after
+    // all) and the next audit counts it; in round 4 the wake completes the
+    // poll and nothing is counted.
+    for (const int round : {0, 1, 2, 3, 4})
     {
+        const bool select = round == 1, audited = round >= 2, owing = round >= 3, woken = round == 4;
         store_pid(static_cast<i32>(login)); CHECK(ioctl(kernel, login, OK_TIOCSPGRP, output) == 0);
         activate(kernel, login);
         const auto tid = scheduler.current_thread()->tid;
@@ -340,8 +349,8 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
         CHECK(waiter->wait_registration.pending(ticket) && native::poll_objects.resolve(object));
         CHECK(native::poll_objects.accounting().live_objects == live_objects + 1);
         CHECK(scheduler.open_description(description)->references == references + 1);
-        // Direct admission above models the saved syscall; completion itself is
-        // performed by the actual runtime scan, followed by one synthetic timer.
+        // Direct admission above models the saved syscall; the result is
+        // produced by the owner's runtime step, followed by one synthetic timer.
         const auto original_frame = waiter->native_frame;
         waiter->native_frame = hw::initial_frame(hw::user_begin + 1024, hw::user_begin + 4096);
         waiter->native_frame.registers[0] = 99;
@@ -351,15 +360,38 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
         store_pid(static_cast<i32>(peer)); CHECK(ioctl(kernel, peer, OK_TIOCSPGRP, output) == 0);
         CHECK(waiter->state == sched::ProcessState::blocked && waiter->syscall_pending);
         CHECK(waiter->wait_registration.pending(ticket) && mock::outputs == outputs);
-        const char nonce = select ? 'S' : 'P';
+        const char nonce = select ? 'S' : woken ? 'W' : owing ? 'O' : audited ? 'A' : 'P';
+        if (audited) scheduler.release_wait_links(*scheduler.find(login), *waiter);
+        std::optional<sched::OwedWakeBatch> owed;
+        sched::WaitTicket poll_ticket{};
+        if (owing)
+        {
+            auto resolved_wait = native::poll_objects.resolve(object); CHECK(resolved_wait);
+            poll_ticket = resolved_wait.value()->ticket;
+            owed.emplace(scheduler.owed_wakes());
+            owed->owe(static_cast<u8>(sched::ThreadWaitReason::console_read), resolved_wait.value()->console_epoch);
+            CHECK(scheduler.wake_owed(sched::ThreadWaitReason::console_read, resolved_wait.value()->console_epoch));
+        }
         native::input(nonce);
-        CHECK(waiter->state == sched::ProcessState::blocked && waiter->syscall_pending);
-        CHECK(waiter->wait_registration.pending(ticket) && mock::outputs == outputs);
+        if (audited)
+        {
+            // No wake reached it: still blocked, with readable input.
+            CHECK(waiter->state == sched::ProcessState::blocked && waiter->syscall_pending);
+            CHECK(waiter->wait_registration.pending(ticket) && mock::outputs == outputs);
+        }
+        else
+        {
+            // The console wake completes the poll through its channel entry
+            // (spec 4.3); the owner's step produces the result (spec 4.4).
+            CHECK(waiter->state == sched::ProcessState::runnable && waiter->syscall_pending);
+            CHECK(!waiter->wait_registration.pending(ticket) && mock::outputs == outputs);
+            CHECK(waiter->wait_registration.completion() == sched::WaitCompletion::ready);
+        }
         struct ActiveThread { Pid pid{}; sched::ThreadId tid{}; bool active{}; };
         std::array<ActiveThread, sched::max_processes * sched::max_threads_per_process> saved{};
         usize saved_count{};
         for (auto &process : scheduler.processes())
-            for (auto &thread : process.threads())
+            for (auto &thread : process.thread_records())
                 if (process.pid() != login || thread.tid != tid)
                 {
                     CHECK(saved_count < saved.size());
@@ -367,11 +399,43 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
                     thread.native_active = false;
                 }
         const auto started = native::started;
-        const auto last_pid = native::last_pid;
-        const auto last_tid = native::last_tid;
         const auto entries = mock::entries;
-        native::started = true; native::last_pid = 0; native::last_tid = 0;
-        CHECK(native::step(kernel));
+        native::started = true;
+        const auto audit_ready = smp::check_total(smp::KernelCheck::poll_audit_ready);
+        if (audited)
+        {
+            // Every 4th audit (each 256th CPU 0 step) probes the parked poll.
+            // Its probed pick finds the readiness although no signal
+            // interrupts the wait, counts it once and completes the poll.
+            usize passes = 0;
+            if (owing)
+            {
+                // Two probed picks find the readiness while the wake is owed:
+                // both defer, the poll stays parked and nothing is counted.
+                const auto probes = smp::evidence_total(&smp::EvidenceCpu::probes);
+                for (; passes <= 12 * 256 && smp::evidence_total(&smp::EvidenceCpu::probes) < probes + 2; ++passes)
+                    static_cast<void>(native::step(kernel));
+                CHECK(smp::evidence_total(&smp::EvidenceCpu::probes) >= probes + 2);
+                const auto *parked = scheduler.find_thread(login, tid); CHECK(parked);
+                CHECK(parked->syscall_pending && parked->state == sched::ProcessState::blocked);
+                CHECK(parked->wait_registration.pending(ticket));
+                CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready);
+                // Round 4: the producer's wake arrives (its entry was dropped,
+                // so it completes the ticket directly), then its mark settles.
+                if (woken)
+                    CHECK(scheduler.complete_wait(poll_ticket, sched::WaitCompletion::ready, sched::WakeSource::thread));
+                owed.reset();
+                CHECK(scheduler.owed_wakes().outstanding() == 0);
+            }
+            for (; passes <= 16 * 256 && scheduler.find_thread(login, tid)->syscall_pending; ++passes)
+                static_cast<void>(native::step(kernel));
+            CHECK(passes > 1 && smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready + (woken ? 0 : 1));
+        }
+        else
+        {
+            CHECK(native::step(kernel));
+            CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == audit_ready);
+        }
         CHECK(native::runtime_status() && mock::entries == entries + 1);
         waiter = scheduler.find_thread(login, tid); CHECK(waiter);
         CHECK(!waiter->syscall_pending && !waiter->wait_registration.pending(ticket));
@@ -401,14 +465,14 @@ void readiness_handoff(Kernel &kernel, Pid login, Pid peer)
             auto *thread = scheduler.find_thread(saved[index].pid, saved[index].tid); CHECK(thread);
             thread->native_active = saved[index].active;
         }
-        native::started = started; native::last_pid = last_pid; native::last_tid = last_tid;
+        native::started = started;
         CHECK(call(kernel, login, N::read, {0, output, 1}) == -5);
         CHECK(call(kernel, peer, N::read, {0, output, 1}) == 1 && mock::memory[128] == static_cast<std::byte>(nonce));
         CHECK(invoke(kernel, peer, N::read, {0, output, 1}) == std::pair(i64{-11}, false));
         store_pid(static_cast<i32>(login)); CHECK(ioctl(kernel, login, OK_TIOCSPGRP, output) == 0);
         // A reader already blocked keeps its wait across a foreground change
         // (Linux checks at entry) and takes the next input.
-        const auto &blocked = scheduler.find(peer)->threads()[0];
+        const auto &blocked = scheduler.find(peer)->leader();
         CHECK(blocked.state == sched::ProcessState::blocked && blocked.wait_reason == sched::ThreadWaitReason::console_read);
         native::input('k');
         CHECK(invoke(kernel, peer, N::read, {0, output, 1}) == std::pair(i64{1}, true) && mock::memory[128] == std::byte{'k'});
@@ -517,7 +581,7 @@ void lifecycle(Kernel &kernel)
     CHECK(scheduler.console_authorized(login) && scheduler.console_authorized(peer));
     // The login shell's blocked read keeps its wait (Linux checks at entry and
     // never re-checks a sleeping reader) and takes the next input.
-    const auto &reader = scheduler.find(login)->threads()[0];
+    const auto &reader = scheduler.find(login)->leader();
     CHECK(reader.state == sched::ProcessState::blocked && reader.wait_reason == sched::ThreadWaitReason::console_read);
     native::input('b');
     CHECK(scheduler.console_authorized(peer)); // Ingress never revokes a background shell.
@@ -540,7 +604,7 @@ void lifecycle(Kernel &kernel)
     CHECK(invoke(kernel, peer, N::readv, {0, vectors, 2}) == std::pair(i64{-11}, false));
     store_pid(static_cast<i32>(login));
     CHECK(ioctl(kernel, login, OK_TIOCSPGRP, output) == 0);
-    CHECK(scheduler.find(peer)->threads()[0].wait_reason == sched::ThreadWaitReason::console_read);
+    CHECK(scheduler.find(peer)->leader().wait_reason == sched::ThreadWaitReason::console_read);
     native::input('e');
     CHECK(invoke(kernel, peer, N::readv, {0, vectors, 2}) == std::pair(i64{1}, true) && mock::memory[128] == std::byte{'e'});
     // A new background readv is checked (EIO under SIG_IGN).

@@ -1434,13 +1434,13 @@ def validate_uapi_version(header: Path) -> None:
 
 def validate_bios_extent(boot: bytes, image_size: int) -> int:
     """Match the fixed disk image to the code-visible BIOS transfer extent."""
-    capacity = 512 * 32 * 512
+    capacity = 1024 * 32 * 512
     if image_size != 512 + capacity:
-        raise ValueError("BIOS image does not match the exported 8 MiB loader extent")
+        raise ValueError("BIOS image does not match the exported 16 MiB loader extent")
     if (len(boot) != 512 or boot[0x1f0:0x1f4] != b"OKB2" or
             int.from_bytes(boot[0x1f4:0x1f8], "little") != capacity or
             boot[-2:] != b"\x55\xaa"):
-        raise ValueError("BIOS boot sector does not declare the exported 8 MiB loader extent")
+        raise ValueError("BIOS boot sector does not declare the exported 16 MiB loader extent")
     return capacity
 
 
