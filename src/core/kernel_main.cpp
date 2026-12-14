@@ -120,9 +120,10 @@ namespace ok::detail
         static_cast<void>(ok::interrupt::drain_platform_irqs());
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
-        if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
-        static_cast<void>(ok::ok_step_userland());
-        // Storage housekeeping: the root provider's batch commits by age.
+        // Storage housekeeping: the root provider's batch commits by age. The
+        // provider serializes itself with its fs_provider gate, and only this
+        // CPU's loop touches the hook state, so it runs outside the BKL too
+        // (inside it on the forced arm and before native userland starts).
         if (auto now = ok::arch::monotonic_nanoseconds(); now)
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
             {
@@ -130,6 +131,8 @@ namespace ok::detail
                 platform_write(status.message());
                 platform_write("\n");
             }
+        if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
+        static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
         // User CPU hotplug: one request from /sys/devices/system/cpu per pass.
         if (native_userland_started)

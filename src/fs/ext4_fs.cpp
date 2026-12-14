@@ -655,9 +655,13 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
         return data_flush();
     });
 }
+// Every node operation, write-back through the per-node FilePageCache
+// included, runs inside the filesystem's fs_provider gate; the cache's frames
+// and slab entries come from the kernel allocators under their own frame and
+// slab locks. So a free syscall may call read, write and sync without the BKL.
 bool Ext4Node::concurrent_io() const
 {
-    return !fs_ || !fs_->write_back();
+    return true;
 }
 Status Ext4FileSystem::validate_times(const Inode &record) const
 {

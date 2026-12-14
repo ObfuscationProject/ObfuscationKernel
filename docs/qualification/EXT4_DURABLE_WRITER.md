@@ -124,9 +124,19 @@ crash never pairs new data with metadata older than the write that produced
 it. With nothing staged, sync and fsync write pages home directly. Page
 account exhaustion commits and evicts clean pages; a truncation commits before
 it drops pages. Without `page_memory` data is written through; an overwrite of
-a committed block then commits the batch first, for the same guarantee. With
-write-back the provider stays under the big kernel lock (`concurrent_io()` is
-false) because the page cache uses the kernel allocators.
+a committed block then commits the batch first, for the same guarantee.
+
+Locking (smp-scaling, `docs/modules/locking.md`): every node operation of
+the durable writer, the batch, the undo record, the journal, the page caches
+and their account, runs inside the filesystem's `fs_provider` gate (rank 18,
+class B, so a holder may wait for the disk). The caches' frames and slab
+entries come from the kernel allocators under their `frame` and `slab` locks
+(class A, taken after the gate). So `concurrent_io()` is true with
+write-back as well, and free file I/O reaches the writer without the BKL.
+The storage housekeeping driver runs in CPU 0's main loop outside the BKL
+(inside it on the `smp_unlocked=n` arm) and enters the gate through
+`commit_due()`. `freeze_clean()` runs in the shutdown seal under the BKL with
+every other CPU stopped, and takes the gate after it.
 
 A failed write-back is an I/O error: the mount is quarantined, the call that
 triggered it (a commit at the end of an operation, sync, fsync, freeze) and
