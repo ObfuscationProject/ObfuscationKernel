@@ -89,8 +89,8 @@ class FutexRequeueSdkContract(unittest.TestCase):
 
     def test_predecessor_future_and_broadened_contracts_are_refused(self):
         for before, after in (
-                ('module_abi = 85', 'module_abi = 66'),
-                ('module_abi = 85', 'module_abi = 86'),
+                ('module_abi = 86', 'module_abi = 66'),
+                ('module_abi = 86', 'module_abi = 87'),
                 ('native_futex_requeue_word_bits = 32', 'native_futex_requeue_word_bits = 33'),
                 ('native_futex_requeue_operation_count = 2', 'native_futex_requeue_operation_count = 3'),
                 ('native_futex_requeue_linux_operation = 3', 'native_futex_requeue_linux_operation = 4'),
@@ -159,8 +159,8 @@ class FutexRequeueSdkContract(unittest.TestCase):
         fixture = self.full_fixture()
         name = 'include/' + PRODUCER.FUTEX_REQUEUE_PROFILE_HEADER
         path = fixture.sdk / name
-        for source in (DECLARATIONS.replace('module_abi = 85', 'module_abi = 66'),
-                       DECLARATIONS.replace('module_abi = 85', 'module_abi = 86'),
+        for source in (DECLARATIONS.replace('module_abi = 86', 'module_abi = 66'),
+                       DECLARATIONS.replace('module_abi = 86', 'module_abi = 87'),
                        DECLARATIONS.replace('native_futex_requeue_smp_atomic = 1', 'native_futex_requeue_smp_atomic = 0'),
                        DECLARATIONS.replace('native_futex_requeue_transfer_pin_owners_retained = 1', 'native_futex_requeue_transfer_pin_owners_retained = 0'),
                        DECLARATIONS + DECLARATIONS):
@@ -177,7 +177,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
         args = types.SimpleNamespace(headers=fixture.sdk / 'include', mode='debug', arch='x86_64',
                                      define=['OK_NATIVE_SIGNAL_RUNTIME'], asflag=[], cxxflag=[])
         marker = args.headers / PRODUCER.FUTEX_REQUEUE_PROFILE_HEADER
-        for source in (None, '', DECLARATIONS.replace('module_abi = 85', 'module_abi = 66')):
+        for source in (None, '', DECLARATIONS.replace('module_abi = 86', 'module_abi = 66')):
             if source is None:
                 marker.unlink()
             else:

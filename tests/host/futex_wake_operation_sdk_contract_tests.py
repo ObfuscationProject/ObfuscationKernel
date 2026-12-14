@@ -87,8 +87,8 @@ class FutexWakeOperationSdkContract(unittest.TestCase):
         self.accepted()
 
     def test_predecessor_future_and_broadened_contracts_are_refused(self):
-        for before, after in (('module_abi = 85', 'module_abi = 65'),
-                              ('module_abi = 85', 'module_abi = 86'),
+        for before, after in (('module_abi = 86', 'module_abi = 65'),
+                              ('module_abi = 86', 'module_abi = 87'),
                               ('word_bits = 32', 'word_bits = 64'),
                               ('operand_bits = 12', 'operand_bits = 16'),
                               ('shift_bits = 5', 'shift_bits = 6'),
@@ -120,7 +120,7 @@ class FutexWakeOperationSdkContract(unittest.TestCase):
         args = types.SimpleNamespace(headers=fixture.sdk / 'include', mode='debug', arch='x86_64',
                                      define=['OK_NATIVE_SIGNAL_RUNTIME'], asflag=[], cxxflag=[])
         marker = args.headers / PRODUCER.FUTEX_WAKE_OPERATION_PROFILE_HEADER
-        for source in (None, '', DECLARATIONS.replace('module_abi = 85', 'module_abi = 65')):
+        for source in (None, '', DECLARATIONS.replace('module_abi = 86', 'module_abi = 65')):
             if source is None:
                 marker.unlink()
             else:

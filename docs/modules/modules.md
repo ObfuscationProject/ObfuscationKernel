@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 85`;
+- `abi_version`, currently `kernel_module_abi_version == 86`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 85 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -127,8 +127,8 @@ onto 86. Module-loader moves to 87 and display-input to 88.
   and `batch_seconds`; `Ext4DurableReport` gains batching, write-back, staged
   and frozen fields; `Ext4FileSystem` gains `commit_due()`, `retain_root()`
   and `freeze_clean()` and a mounted-root retention domain (layout change);
-  `Ext4Node` holds a `FilePageCache` and its `concurrent_io()` is false with
-  write-back. `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
+  `Ext4Node` holds a `FilePageCache` (touched only under the filesystem's
+  `fs_provider` gate). `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
   `storage_page_memory()`; `ok/fs/mount_retention.hpp` lets `Ext4FileSystem`
   issue mounted-root references.
   Later in the same generation: `commit_due(u64 now_ns)` replaces

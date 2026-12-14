@@ -477,9 +477,8 @@ cache, extent tree growth, htree directories, ext4 symbolic links,
 power-cut replay matrix on ten profiles, Linux round trip with `e2fsck -fn`
 clean. Depends on WT1.1, WT1.3.
 
-Status on `feat/storage-durable` (module ABI 85 over net-config's 84;
-`feat/smp-scaling` also claims 85, so whichever merges second moves to 86;
-paired OS `fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
+Status on `feat/storage-durable` (module ABI 86 over smp-scaling's 85 and
+net-config's 84; paired OS `fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
 [EXT4_DURABLE_WRITER](qualification/EXT4_DURABLE_WRITER.md).
 - Landed: a volume with an internal journal selects the durable profile of
   `Ext4FileSystem` (the legacy writer is unchanged for volumes without one):
@@ -503,17 +502,24 @@ paired OS `fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
   overwrites after it), D10 batched transactions with in-batch undo (commit on
   sync/fsync, 32 operations, 5 s of age at operation boundaries, pressure) and
   the clean seal (`retain_root`, `freeze_clean`) used by the OS shutdown.
-- Open: D11 format breadth (64-bit descriptors, `uninit_bg` crc16,
-  `largedir`, more than 32 groups, EA blocks, inline data, `orphan_file`) and
-  D12 a periodic `commit_due()` caller.
+- Later on the same branch: D12, idle batches commit by age from the kernel
+  main loop's storage housekeeping; the guest halt seals the durable root
+  clean on ten profiles (the fixed address-space slot table is released at
+  retirement, HALT is admitted on every profile); D11 format breadth
+  (64-bit descriptors, more than 32 groups, `uninit_bg` crc16, EA blocks,
+  `orphan_file`, `largedir`, `inline_data`) with a Linux round-trip gate.
 
 ### WT2.5 `feat/module-loader` (L)
+
+Planned module ABI 87 (86 is storage-durable).
 
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
 
 ### WT2.6 `feat/display-input-uapi` (L)
+
+Planned module ABI 88 (87 is module-loader).
 
 `include/ok/uapi/display.h` and `input.h`: dumb buffer allocation, scanout,
 vsync events, input event queue, seat lease. Move ramfb, virtio-gpu, PS/2 and

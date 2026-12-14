@@ -328,7 +328,7 @@ std::array<std::byte, 1024> make_fake_linux_ko()
 
 Status test_module_abi_contract()
 {
-    static_assert(kernel_module_abi_version == 85,
+    static_assert(kernel_module_abi_version == 86,
                   "the retired ABI controls require the coherent ABI85 header");
     // This exercises compiled ModuleManifest admission by the real manager.
     // It does not load a binary module or parse an external metadata record.
