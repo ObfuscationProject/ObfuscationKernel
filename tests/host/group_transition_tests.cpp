@@ -14,10 +14,13 @@
 
 #include <array>
 #include <atomic>
+#include <utility>
+#include <string_view>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -469,25 +472,53 @@ void housekeeping_token_exclusion()
         threads.emplace_back([&, cpu] {
             const smp::ScopedHostedCpu hosted{cpu};
             usize spin = cpu * 31;
-            // Each CPU's own budget; the extension ends once both outcomes
-            // occurred. A host with fewer CPUs than these threads runs the
-            // secondaries mostly while CPU 0 yields, inside its released
-            // windows, where the token refuses them: they can spend their
-            // whole budget before CPU 0 reaches its nudged passes, the only
-            // ones that leave the turn free. So a secondary whose budget is
-            // spent stays, yielding each pass, while no secondary has won a
-            // turn and CPU 0 still runs (CPU 0's own bound ends that).
+            // Each CPU's own budget; the extension ends once every outcome the
+            // final check needs occurred: a turn of CPU 0, a turn of a
+            // secondary and a released turn. A host with fewer CPUs than these
+            // threads can replay one ordering for a whole budget, either way:
+            // - the secondaries run mostly while CPU 0 yields, inside its
+            //   released windows, where the token refuses them;
+            // - CPU 0, which waits for the lock, gets it just as a secondary's
+            //   turn releases it for its window, where the token refuses CPU 0.
+            // So past its minimum each side holds off while the other's
+            // outcome is missing: the secondaries sleep while CPU 0 has no
+            // turn (until it has one or ends), and CPU 0 sleeps while no
+            // secondary has one (until one has, or a bound passes). CPU 0's
+            // turn goes first when both are missing, so neither waits on the
+            // other. A held-off CPU makes no pass. The minimum budget is the
+            // race itself, unchanged. CPU 0's refused passes are short, so it
+            // can spend its whole budget before the secondaries reach their
+            // minimum and hold off: past its budget CPU 0 goes on while it has
+            // no turn, for at most a minute (a CPU 0 that never gets a turn
+            // still fails the check). A secondary whose budget is spent stays,
+            // yielding each pass, while an outcome is missing and CPU 0 still
+            // runs.
             test::CoverageRounds budget{min_passes, max_passes};
-            const auto covered = [&] { return released_turns.load() > 0 && secondary_turns.load() > 0; };
+            const auto covered = [&] {
+                return released_turns.load() > 0 && secondary_turns.load() > 0 && turns[0].load() > 0;
+            };
+            std::optional<std::chrono::steady_clock::time_point> overtime;
             for (;;)
             {
+                if (budget.rounds() >= budget.minimum())
+                {
+                    if (cpu != 0)
+                        while (turns[0].load() == 0 && !cpu0_done.load(std::memory_order_acquire)) test::nudge();
+                    else
+                        for (usize waited = 0; turns[0].load() > 0 && secondary_turns.load() == 0 && waited < 100000;
+                             ++waited)
+                            test::nudge();
+                }
                 const bool budgeted = budget.next(covered());
-                if (!budgeted && (cpu == 0 || covered() || cpu0_done.load(std::memory_order_acquire))) break;
-                if (!budgeted) std::this_thread::yield();
+                if (!budgeted && cpu == 0)
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!overtime) overtime = now + std::chrono::minutes(1);
+                    if (turns[0].load() > 0 || now > *overtime) break;
+                }
+                if (!budgeted && cpu != 0 && (covered() || cpu0_done.load(std::memory_order_acquire))) break;
                 ++passes[cpu];
-                // A nudged extension pass of CPU 0 leaves the lock to the
-                // secondaries' tries while none of them won a turn.
-                if (cpu == 0 && budget.nudged() && secondary_turns.load() == 0) test::nudge();
+                if (!budgeted) std::this_thread::yield();
                 spin = (spin * 1103515245u + 12345u) % 256;
                 {
                     ModelStepLock lock;
@@ -916,16 +947,36 @@ void stop_continue_versus_wake()
 }
 } // namespace
 
-int main()
+// With no argument every model runs (the runner); naming models runs only
+// those, for repeating one under a pinned or loaded host.
+int main(int argc, char **argv)
 {
-    exec_quiesces_user_siblings();
-    exec_quiesces_free_siblings();
-    housekeeping_token_exclusion();
-    exit_beats_exec();
-    kill_all_parked();
-    sigcont_with_probe();
-    fork_versus_group_kill();
-    stop_continue_versus_wake();
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 8> models{{
+        {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
+        {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},
+        {"housekeeping_token_exclusion", housekeeping_token_exclusion},
+        {"exit_beats_exec", exit_beats_exec},
+        {"kill_all_parked", kill_all_parked},
+        {"sigcont_with_probe", sigcont_with_probe},
+        {"fork_versus_group_kill", fork_versus_group_kill},
+        {"stop_continue_versus_wake", stop_continue_versus_wake},
+    }};
+    for (const auto &[name, model] : models)
+    {
+        bool selected = argc < 2;
+        for (int i = 1; i < argc; ++i) selected = selected || name == argv[i];
+        if (selected) model();
+    }
+    for (int i = 1; i < argc; ++i)
+    {
+        bool known = false;
+        for (const auto &[name, model] : models) known = known || name == argv[i];
+        if (!known)
+        {
+            std::fprintf(stderr, "unknown model %s\n", argv[i]);
+            return 2;
+        }
+    }
     std::printf("OK_GROUP_TRANSITION scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n", checks.load(),
                 cpus);
 }
