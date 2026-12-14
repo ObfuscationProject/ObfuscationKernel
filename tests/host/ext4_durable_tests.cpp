@@ -870,6 +870,65 @@ int main(int argc, char **argv)
         save(argv[1], disk.image());
         return 0;
     }
+    if (mode == "interleave")
+    {
+        // The OS SMP stress probe's file cycle (create, two writes, fsync,
+        // close, rename, reopen, read back, unlink), six workers interleaved
+        // one step at a time, each with its own directory plus a shared one.
+        constexpr usize workers = 6, rounds = 40;
+        auto *root = filesystem.root();
+        CHECK(root->create_child("shared", {fs::NodeType::directory, 0755, 0, 0}));
+        for (usize w = 0; w < workers; ++w)
+            CHECK(root->create_child("w" + std::to_string(w), {fs::NodeType::directory, 0755, 0, 0}));
+        struct Cycle
+        {
+            Held dir, target_dir, file;
+            std::string from, to, data;
+            usize step{};
+        };
+        std::array<Cycle, workers> cycles{};
+        const auto name = [](char c, usize round, usize w) {
+            return std::string(1, c) + std::to_string(round) + "-" + std::to_string(w);
+        };
+        usize completed = 0;
+        for (usize round = 0; round < rounds; ++round)
+            for (int half = 0; half < 2; ++half)
+            {
+                for (usize w = 0; w < workers; ++w)
+                {
+                    auto &c = cycles[w];
+                    c.dir = find(*root, "w" + std::to_string(w));
+                    c.target_dir = half ? find(*root, "shared") : find(*root, "w" + std::to_string(w));
+                    const u32 seed = u32(w * 1000003u + round * 7919u + half);
+                    c.from = name(half ? 'x' : 'a', round, w);
+                    c.to = half ? name('w', round, w) : name('b', round, w);
+                    c.data = pattern(half ? 64 + seed % 2000 : 512 + seed % (6144 - 512), seed);
+                    c.step = 0;
+                }
+                for (usize step = 0; step < 9; ++step)
+                    for (usize w = 0; w < workers; ++w)
+                    {
+                        auto &c = cycles[w];
+                        const usize mid = c.data.size() / 2;
+                        switch (step)
+                        {
+                        case 0: c.file = make(*c.dir.node, c.from); break;
+                        case 1: CHECK_OK(c.file->write(0, bytes(std::string_view(c.data).substr(0, mid)))); break;
+                        case 2: CHECK_OK(c.file->write(mid, bytes(std::string_view(c.data).substr(mid)))); break;
+                        case 3: CHECK_OK(c.file->sync()); break;
+                        case 4: c.file = Held(); break;
+                        case 5: CHECK_OK(c.dir->rename(c.from, *c.target_dir.node, c.to)); break;
+                        case 6: c.file = find(*c.target_dir.node, c.to); CHECK(c.file); break;
+                        case 7: CHECK(read_all(*c.file.node) == c.data); c.file = Held(); break;
+                        case 8: CHECK_OK(c.target_dir->remove(c.to, false)); ++completed; break;
+                        }
+                    }
+            }
+        CHECK_OK(filesystem.sync());
+        std::printf("PASS durable interleave: %zu file cycles from %zu interleaved workers\n", completed, workers);
+        save(argv[1], disk.image());
+        return 0;
+    }
     if (mode == "inline")
     {
         // D11 inline_data, on a mke2fs -d tree (scripts/test_ext4_durable.py

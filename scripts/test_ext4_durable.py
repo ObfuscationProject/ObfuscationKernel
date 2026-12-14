@@ -393,6 +393,16 @@ def inline_data(app, tmp, block_size):
           'e2fsck -fn clean', flush=True)
 
 
+def interleave(app, tmp, mode):
+    # The OS SMP stress probe's file cycle, six workers interleaved one step
+    # at a time (the order a busy multi-process guest produces).
+    image = tmp / f'interleave-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '64M', 4096)
+    out = run([app, image, 'interleave'], mode=mode).stdout.strip()
+    fsck_clean(image, f'interleave {mode}')
+    print(f'{out} [{mode}]; e2fsck -fn clean', flush=True)
+
+
 def defaults(app, tmp):
     # mke2fs -t ext4 with this host's defaults (64bit, metadata_csum,
     # flex_bg, ...) plus orphan_file, as the pinned e2fsprogs 1.47.2 makes it.
@@ -478,6 +488,8 @@ def main():
         largedir(app, tmp, profile)
     for block_size in ('4096', '1024'):
         inline_data(app, tmp, block_size)
+    for mode in ('batched', 'nocache', 'per-op'):
+        interleave(app, tmp, mode)
     defaults(app, tmp)
     refusals(app, tmp)
     print('PASS hosted durable ext4 lanes (scope=model; no guest or hardware)', flush=True)
