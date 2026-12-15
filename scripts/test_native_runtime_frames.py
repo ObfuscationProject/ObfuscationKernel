@@ -12,7 +12,16 @@ supported=firmware.supported
 digest=firmware.digest
 qemu_command=firmware.qemu_command
 
-def loaded_elf_extents(data):
+def kseg0_physical(address):
+    physical=firmware.kseg0(address)
+    if physical is None:raise ValueError('MIPS load segment outside KSEG0')
+    return physical
+
+def loaded_elf_extents(data,alias=None):
+    """Loaded virtual/physical extents. identity: every load segment's virtual
+    and load addresses name the same physical bytes, compared through alias
+    (Malta's KSEG0 mapping, where a mips64 image links at the sign-extended
+    address and loads at its 32-bit form) or literally without one."""
     if len(data)<16 or data[:4]!=b'\x7fELF' or data[4] not in (1,2) or data[5] not in (1,2):raise ValueError('invalid ELF identity')
     endian='<' if data[5]==1 else '>'
     header=struct.Struct(endian+('HHIIIIIHHHHHH' if data[4]==1 else 'HHIQQQIHHHHHH'))
@@ -29,10 +38,11 @@ def loaded_elf_extents(data):
         if not memsize or memsize<filesize or fileoff+filesize>len(data) or physical+memsize>0xffffffffffffffff or virtual+memsize>0xffffffffffffffff:raise ValueError('invalid ELF load extent')
         virtual_ranges.append((virtual,virtual+memsize));physical_ranges.append((physical,physical+memsize))
     if not virtual_ranges:raise ValueError('ELF has no load segments')
+    def same(ranges):return [(alias(a),alias(a)+b-a) for a,b in ranges] if alias else ranges
     def extent(ranges):
         first=min(a for a,b in ranges);last=max(b for a,b in ranges)
         return first,last-first
-    return {'virtual':extent(virtual_ranges),'physical':extent(physical_ranges),'identity':virtual_ranges==physical_ranges}
+    return {'virtual':extent(virtual_ranges),'physical':extent(physical_ranges),'identity':same(virtual_ranges)==same(physical_ranges)}
 
 def union(ranges):
     result=[]
@@ -102,6 +112,16 @@ def acceptance(arch,data,header_only=False,high=False,legacy_arm32=False):
         expected_loaded=[(0,0x100000,0),(image[0],max(image[0]+image[1],0x500000)-image[0],1)]
         raw=union([(a,a+n) for a,n,t,f in facts['e820_records'] if n and t==1 and f&1])
         reserved=[(a,a+n) for a,n,t,f in facts['e820_records'] if n and (t!=1 or not f&1)]
+    elif arch in ('mips','mips64'):
+        # Malta: KSEG0 reaches the low 512 MiB; the image is linked in KSEG0
+        # and reserved at its physical address. The board table supplies RAM,
+        # its reserved page zero and the device window.
+        physical=firmware.kseg0(image[0])
+        if physical is None:raise ValueError('MIPS image is not linked in KSEG0')
+        expected_policy=(0,0x20000000,0x100000000)
+        expected_loaded=[(physical,image[1],1)]
+        raw=union([(a,a+n) for a,n in facts['board_ram']])
+        reserved=[(a,a+n) for a,n in facts['board_reserved']+facts['board_devices']]
     else:
         expected_policy=(0, min(int(facts['raw'][2],16),0x10000000),0x100000000) if arch=='ppc' else (0x40000000 if arch in ('aarch64','arm32') else 0x80000000,0x10000000 if arch=='arm32' else 0x20000000,0x100000000)
         expected_loaded=([(0,0x1000000,0)] if arch=='ppc' else [(0x40000000,0x80000,0)] if arch=='aarch64' else [(0x40000000,0x10000,0)] if arch=='arm32' else [])+[(image[0],image[1],1)]
@@ -142,7 +162,7 @@ def acceptance(arch,data,header_only=False,high=False,legacy_arm32=False):
     return facts
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-root',type=Path,default=stage);p.add_argument('--output',type=Path,required=True);p.add_argument('--arch',choices=list(profiles),action='append');p.add_argument('--header-only',action='store_true');p.add_argument('--x86-high',action='store_true');p.add_argument('--aarch64-el2',action='store_true');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-root',type=Path,default=stage);p.add_argument('--output',type=Path,required=True);p.add_argument('--arch',choices=list(profiles),action='append');p.add_argument('--header-only',action='store_true');p.add_argument('--x86-high',action='store_true');p.add_argument('--aarch64-el2',action='store_true');p.add_argument('--toolchain-dir',type=Path,help='directory holding <triple>/bin (default: KERNEL_ROOT/toolchains)');p.add_argument('--qemu-dir',type=Path,help='directory holding qemu-system-* (default: /usr/bin)');a=p.parse_args()
     root=a.kernel_root.resolve();output=a.output.resolve();output.mkdir(parents=True,exist_ok=False);rows=[]
     selected=a.arch or list(profiles)
     if a.x86_high and any(arch not in ('i386','x86_64') for arch in selected):p.error('--x86-high requires x86-only selection')
@@ -151,22 +171,19 @@ def main():
         def freeze(path,name):
             dest=snap/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(path.read_bytes());hashes[name]=digest(dest);return dest
         freeze(Path(__file__),'run_native.py');freeze(stage/'scripts/test_native_firmware_handoff.py','test_native_firmware_handoff.py');freeze(stage/'scripts/native_firmware_profiles.json','build-profiles.json')
-        for name in ['include/ok/arch/types.hpp','include/ok/core/types.hpp','include/ok/core/fixed.hpp','include/ok/boot/e820.hpp','include/ok/boot/fdt.hpp','include/ok/boot/cpu_topology.hpp','include/ok/smp/smp.hpp','include/ok/boot/raw_handoff.hpp','src/boot/raw_handoff.cpp','src/boot/fdt.cpp',f'src/arch/{arch}/boot.S',f'src/arch/{arch}/linker.ld']:
-            freeze(root/name,name)
+        # Interrupt routing and every backend's entry path read the per-CPU
+        # block through NativeInstructions (cpu_index, interrupt masking), and
+        # their trap paths report timer latency against clock_frequency(). The
+        # probe never starts the clock, so that frequency reads as zero.
+        linked_units=[('ops',f'src/arch/{arch}/ops.cpp'),('clock','src/arch/clock.cpp')]
+        units=['src/boot/raw_handoff.cpp','src/boot/fdt.cpp','src/memory/memory.cpp',f'src/arch/{arch}/execution.cpp','src/interrupt/platform_irq.cpp',*(path for _,path in linked_units),f'src/arch/{arch}/boot.S',f'src/arch/{arch}/execution.S']
+        for name in [*units,f'src/arch/{arch}/linker.ld']:freeze(root/name,name)
         freeze(stage/'include/ok/boot/firmware_handoff.hpp','include/ok/boot/firmware_handoff.hpp');freeze(stage/'tests/native/runtime_frame_probe.cpp','probe.cpp');freeze(stage/'include/ok/boot/qualified_memory.hpp','include/ok/boot/qualified_memory.hpp');freeze(stage/'include/ok/boot/qemu_entry_memory.hpp','include/ok/boot/qemu_entry_memory.hpp')
-        for header in (root/'include').rglob('*.hpp'):
-            relative=str(header.relative_to(root))
-            if relative not in hashes:freeze(header,relative)
-        if arch in ('mips','mips64'):
-            for dependency in (root/'src/arch/mips_common').iterdir():
-                if dependency.is_file():freeze(dependency,str(dependency.relative_to(root)))
         freeze(stage/'include/ok/boot/qemu_runtime_frames.hpp','include/ok/boot/qemu_runtime_frames.hpp')
-        freeze(stage/'tests/native/runtime_frame_user.S','user.S')
-        # Backends whose entry path reads the per-CPU block through cpu_index().
-        per_cpu_ops=[('ops',f'src/arch/{arch}/ops.cpp')] if arch in ('rv64',) else []
-        for relative in ['src/memory/memory.cpp',f'src/arch/{arch}/execution.cpp',f'src/arch/{arch}/execution.S','src/interrupt/platform_irq.cpp','src/interrupt/pic8259.hpp','src/arch/arm_common/gicv2.hpp','src/arch/riscv_common/plic.hpp','src/arch/riscv_common/clint.hpp','src/arch/loongarch64/eiointc.hpp','src/arch/ppc/mpic.hpp',*(['src/arch/ops_private.hpp'] if per_cpu_ops else []),*(path for _,path in per_cpu_ops)]:
-            freeze(root/relative,relative)
-        prefix=root/'toolchains'/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
+        freeze(stage/'tests/native/runtime_frame_user.S','user.S');freeze(stage/'tests/native/execution_table_pages.hpp','execution_table_pages.hpp')
+        for name in firmware.kernel_headers(root,[snap/'probe.cpp',snap/'user.S',*units]):
+            if name not in hashes:freeze(root/name,name)
+        prefix=(a.toolchain_dir.resolve() if a.toolchain_dir else root/'toolchains')/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
         if subprocess.check_output([str(tools['gcc']),'-dumpmachine'],text=True).strip()!=cfg['triple'] or subprocess.check_output([str(tools['gcc']),'-dumpfullversion'],text=True).strip()!=cfg['compiler']['version']:raise ValueError('compiler identity mismatch')
         window=windows.get(arch,(0,0));defines=cfg['defines']+[f'OK_PROBE_ARCH={arch}',f'OK_PROBE_PROTOCOL={protocols[arch]}',f'OK_PROBE_WINDOW_START={window[0]}ULL',f'OK_PROBE_WINDOW_END={window[1]}ULL']
         if a.header_only:defines+=['OK_PROBE_HEADER_ONLY']
@@ -174,12 +191,12 @@ def main():
         def run(cmd,log):
             cmd=list(map(str,cmd));commands.append(cmd);subprocess.run(cmd,check=True,stdout=log,stderr=subprocess.STDOUT)
         with (out/'build.log').open('w') as log:
-            run([tools['gcc'],*cfg['asflags'],'-c',snap/f'src/arch/{arch}/boot.S','-o',out/'boot.o'],log)
+            run([tools['gcc'],*cfg['asflags'],'-I'+str(snap/'include'),'-c',snap/f'src/arch/{arch}/boot.S','-o',out/'boot.o'],log)
             objects=[out/'boot.o']
-            for name,path in [('probe','probe.cpp'),('capture','src/boot/raw_handoff.cpp'),('fdt','src/boot/fdt.cpp'),('memory','src/memory/memory.cpp'),('execution',f'src/arch/{arch}/execution.cpp'),('irq','src/interrupt/platform_irq.cpp'),*per_cpu_ops]:
+            for name,path in [('probe','probe.cpp'),('capture','src/boot/raw_handoff.cpp'),('fdt','src/boot/fdt.cpp'),('memory','src/memory/memory.cpp'),('execution',f'src/arch/{arch}/execution.cpp'),('irq','src/interrupt/platform_irq.cpp'),*linked_units]:
                 obj=out/(name+'.o');run([tools['g++'],'-std=c++23',*cfg['cxxflags'],'-fno-builtin','-Werror','-fstack-usage','-ffunction-sections','-fdata-sections','-I'+str(snap/'include'),*['-D'+d for d in defines],'-c',snap/path,'-o',obj],log);objects.append(obj)
             for name,path in [('native-entry',f'src/arch/{arch}/execution.S'),('user','user.S')]:
-                obj=out/(name+'.o');run([tools['gcc'],*cfg['asflags'],*['-D'+d for d in defines],'-c',snap/path,'-o',obj],log);objects.append(obj)
+                obj=out/(name+'.o');run([tools['gcc'],*cfg['asflags'],'-I'+str(snap/'include'),*['-D'+d for d in defines],'-c',snap/path,'-o',obj],log);objects.append(obj)
             run([tools['g++'],*cfg['ldflags'],'-Wl,--gc-sections','-nostdlib','-static','-Wl,--build-id=none','-Wl,-T,'+str(snap/f'src/arch/{arch}/linker.ld'),*objects,'-lgcc','-o',out/'probe.elf'],log)
             if cfg['image_format']=='elf':data=(out/'probe.elf').read_bytes()
             else:
@@ -187,10 +204,10 @@ def main():
                 if arch in ('i386','x86_64'):
                     boot=freeze(root/'src/arch/x86_64/boot16.S','src/arch/x86_64/boot16.S');run([tools['gcc'],'-m32','-c',boot,'-o',out/'boot16.o'],log);run([tools['ld'],'-m','elf_i386','-Ttext','0x7c00','--oformat','binary',out/'boot16.o','-o',out/'boot16.bin'],log)
                     sector=(out/'boot16.bin').read_bytes()
-                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>8*1024*1024:raise ValueError('invalid BIOS image size')
-                    data=sector+data+bytes(8*1024*1024-len(data))
+                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>16*1024*1024:raise ValueError('invalid BIOS image size')
+                    data=sector+data+bytes(16*1024*1024-len(data))
             (out/'kernel.bin').write_bytes(data)
-        qemu=Path('/usr/bin/qemu-system-'+{'rv64':'riscv64','rv32':'riscv32','arm32':'arm'}.get(arch,arch));command=qemu_command(qemu,arch,out/'kernel.bin')
+        qemu=(a.qemu_dir.resolve() if a.qemu_dir else Path('/usr/bin'))/('qemu-system-'+{'rv64':'riscv64','rv32':'riscv32','arm32':'arm'}.get(arch,arch));command=qemu_command(qemu,arch,out/'kernel.bin')
         if a.x86_high:command+=['-m','5G']
         if a.aarch64_el2 and arch=='aarch64':command[command.index('-M')+1]='virt,virtualization=on'
         child=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);data=bytearray();deadline=time.monotonic()+20
@@ -208,7 +225,7 @@ def main():
         row={'arch':arch,'status':'pass','scope':'actual-QEMU qualified frames, native userspace store, retirement and reclamation; process allocator unchanged','commands':commands,'qemu':command,'source_sha256':hashes,'tools_sha256':{str(path):digest(path) for path in tools.values()},'qemu_sha256':digest(qemu),'qemu_version':subprocess.check_output([str(qemu),'--version'],text=True).splitlines()[0],'artifact_sha256':{name:digest(out/name) for name in ['probe.elf','kernel.bin','serial.log','build.log']}}
         try:
             row['facts']=acceptance(arch,data,a.header_only,a.x86_high)
-            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes())
+            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes(),kseg0_physical if arch in ('mips','mips64') else None)
             match=re.search(rb'MEMORY_IMAGE base=(0x[0-9a-f]{16}) size=(0x[0-9a-f]{16})\n',data)
             if not match or tuple(int(value,16) for value in match.groups())!=row['elf_load_extents']['virtual']:raise ValueError('linker image omits ELF loaded/NOLOAD extent')
             if arch in supported and not row['elf_load_extents']['identity']:raise ValueError('qualified entry image is not identity-linked')

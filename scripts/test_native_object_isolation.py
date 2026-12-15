@@ -17,8 +17,14 @@ import test_native_firmware_handoff as firmware
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = firmware.profiles
 FALLBACK = {'mips', 'mips64', 'loongarch64'}
-# Backends whose entry path reads the per-CPU block through cpu_index().
-PER_CPU_OPS = {'rv64'}
+# Units every profile links beside the probe. Interrupt routing and every
+# backend's entry path read the per-CPU block through NativeInstructions
+# (ops.cpp), and their trap paths report timer latency against
+# clock_frequency() (clock.cpp); the probe never starts the clock.
+def kernel_units(arch):
+    return ['src/boot/raw_handoff.cpp', 'src/boot/fdt.cpp', 'src/memory/memory.cpp', f'src/arch/{arch}/boot.S',
+            f'src/arch/{arch}/execution.cpp', 'src/interrupt/platform_irq.cpp', f'src/arch/{arch}/execution.S',
+            f'src/arch/{arch}/ops.cpp', 'src/arch/clock.cpp']
 DONE = b' scope=actual-user-load-supervisor-object\n'
 
 def digest(path):
@@ -139,8 +145,7 @@ def project(snap, arch, cfg, tools):
     flags = cfg['cxxflags'] + ['-fno-builtin', '-Werror', '-ffunction-sections', '-fdata-sections']
     window = firmware.windows.get(arch, (0,0))
     defines = cfg['defines'] + [f'OK_PROBE_ARCH={arch}', f'OK_PROBE_PROTOCOL={firmware.protocols[arch]}', f'OK_PROBE_WINDOW_START={window[0]}ULL', f'OK_PROBE_WINDOW_END={window[1]}ULL']
-    sources = ['probe.cpp', 'user.S', 'src/boot/raw_handoff.cpp', 'src/boot/fdt.cpp', 'src/memory/memory.cpp', f'src/arch/{arch}/boot.S', f'src/arch/{arch}/execution.cpp', 'src/interrupt/platform_irq.cpp', f'src/arch/{arch}/execution.S']
-    if arch in PER_CPU_OPS: sources.append(f'src/arch/{arch}/ops.cpp')
+    sources = ['probe.cpp', 'user.S', *kernel_units(arch)]
     code = '\n'.join([
         'set_project("object-isolation")', 'set_languages("c++23")',
         'toolchain("probe-cross")', '    set_kind("standalone")',
@@ -184,17 +189,16 @@ def main():
         rows.append(row);directory=out/arch;directory.mkdir();snap=directory/'sources';snap.mkdir()
         cfg=PROFILES[arch];prefix=args.toolchains.resolve()/cfg['triple']/'bin'/cfg['triple']
         tools={name:Path(str(prefix)+'-'+name) for name in ['gcc','g++','ld','objcopy','nm']}
-        sources=['tests/native/object_isolation_probe.cpp','tests/native/object_isolation_user.S','src/boot/raw_handoff.cpp','src/boot/fdt.cpp','src/memory/memory.cpp',f'src/arch/{arch}/boot.S',f'src/arch/{arch}/linker.ld',f'src/arch/{arch}/execution.cpp','src/interrupt/platform_irq.cpp','src/interrupt/pic8259.hpp','src/arch/arm_common/gicv2.hpp','src/arch/riscv_common/plic.hpp','src/arch/riscv_common/clint.hpp','src/arch/loongarch64/eiointc.hpp','src/arch/ppc/mpic.hpp',f'src/arch/{arch}/execution.S']
-        if arch in PER_CPU_OPS: sources += ['src/arch/ops_private.hpp',f'src/arch/{arch}/ops.cpp']
-        sources += [str(path.relative_to(root)) for path in (root/'include').rglob('*.hpp')]
-        if arch in ('mips','mips64'):
-            sources += [str(path.relative_to(root)) for path in (root/'src/arch/mips_common').iterdir() if path.is_file()]
+        probe=['tests/native/object_isolation_probe.cpp','tests/native/object_isolation_user.S']
+        sources=[*probe,*kernel_units(arch),f'src/arch/{arch}/linker.ld',*firmware.kernel_headers(root,[*probe,*kernel_units(arch)])]
         if arch in ('i386','x86_64'): sources += ['src/arch/x86_64/boot16.S']
         sources += ['scripts/test_native_object_isolation.py','scripts/test_native_firmware_handoff.py','scripts/native_firmware_profiles.json']
         for relative in sources:
             target=snap/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(root/relative,target)
         shutil.copyfile(snap/'tests/native/object_isolation_probe.cpp',snap/'probe.cpp')
         shutil.copyfile(snap/'tests/native/object_isolation_user.S',snap/'user.S')
+        # probe.cpp's relative include resolves beside it.
+        shutil.copyfile(snap/'tests/native/execution_table_pages.hpp',snap/'execution_table_pages.hpp')
         (snap/'xmake.lua').write_text(project(snap,arch,cfg,tools))
         row['source_sha256']={str(p.relative_to(snap)):digest(p) for p in sorted(snap.rglob('*')) if p.is_file()}
         row['tools_sha256']={str(path):digest(path) for path in [*tools.values(),xmake]}
@@ -210,8 +214,8 @@ def main():
             artifacts=snap/'artifacts'
             if arch in ('i386','x86_64'):
                 boot=(artifacts/'boot16.bin').read_bytes();payload=(artifacts/'payload.bin').read_bytes()
-                if len(boot)!=512 or boot[-2:]!=b'\x55\xaa' or len(payload)>8*1024*1024:raise ValueError('BIOS image extent invalid')
-                (artifacts/'kernel.bin').write_bytes(boot+payload+bytes(8*1024*1024-len(payload)))
+                if len(boot)!=512 or boot[-2:]!=b'\x55\xaa' or len(payload)>16*1024*1024:raise ValueError('BIOS image extent invalid')
+                (artifacts/'kernel.bin').write_bytes(boot+payload+bytes(16*1024*1024-len(payload)))
             qemu=args.qemu_dir.resolve()/('qemu-system-'+{'arm32':'arm','rv64':'riscv64','rv32':'riscv32'}.get(arch,arch))
             command=firmware.qemu_command(qemu,arch,artifacts/'kernel.bin');row['qemu']=command;row['qemu_sha256']=digest(qemu)
             child=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

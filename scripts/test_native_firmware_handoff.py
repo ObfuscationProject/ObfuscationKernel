@@ -159,19 +159,37 @@ def qemu_command(qemu,arch,image):
     return [str(qemu),'-M','virt','-m','2G','-kernel',str(image),*common]
 
 def kernel_headers(root,sources):
-    """Every kernel header the frozen sources reach through quoted ok/ includes.
+    """Every kernel file the frozen sources reach through ok/ and quoted includes.
 
     A fixed list went stale whenever a header gained an include (smp.hpp now
-    pulls ok/arch/arch.hpp). Conditional includes are followed too: freezing a
-    header no profile uses is harmless, missing one fails the build.
+    pulls ok/arch/arch.hpp, platform_irq.cpp now pulls isa_irq.hpp). Conditional
+    includes are followed too: freezing a header no profile uses is harmless,
+    missing one fails the build.
+
+    A source is either a root-relative name (str) or a path outside the kernel
+    tree, such as a frozen probe. A quoted include that is not under ok/
+    resolves as the compiler resolves it: against the including file's kernel
+    directory first, then include/. A path outside the tree has no kernel
+    directory: its relative includes must already be frozen beside it, are
+    scanned there, and are not returned. Results are root-relative names, sorted.
     """
-    include=re.compile(r'^\s*#\s*include\s*[<"](ok/[^>"]+)[>"]',re.M);seen=set();pending=[Path(s) for s in sources]
+    include=re.compile(r'^\s*#\s*include\s*(?:<(ok/[^>]+)>|"([^"]+)")',re.M);seen=set();local=set()
+    pending=[(root/s,os.path.dirname(s)) if isinstance(s,str) else (Path(s),None) for s in sources]
     while pending:
-        for name in include.findall(pending.pop().read_text()):
-            name='include/'+name
-            if name in seen:continue
-            if not (root/name).is_file():raise ValueError('kernel header not found: '+name)
-            seen.add(name);pending.append(root/name)
+        path,anchor=pending.pop()
+        for angled,quoted in include.findall(path.read_text()):
+            name=angled or quoted
+            if name.startswith('ok/'):candidates=['include/'+name]
+            elif anchor is None:
+                beside=path.parent/name
+                if not beside.is_file():raise ValueError(f'relative include {name!r} of {path} is not frozen beside it')
+                if beside not in local:local.add(beside);pending.append((beside,None))
+                continue
+            else:candidates=[os.path.normpath(os.path.join(anchor,name)),'include/'+name]
+            found=next((c for c in candidates if not c.startswith('..') and (root/c).is_file()),None)
+            if found is None:raise ValueError(f'kernel header not found: {name} (from {path})')
+            if found in seen:continue
+            seen.add(found);pending.append((root/found,os.path.dirname(found)))
     return sorted(seen)
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-root',type=Path,default=stage);p.add_argument('--output',type=Path,required=True);p.add_argument('--arch',choices=list(profiles),action='append');p.add_argument('--arm32-direct-elf',action='store_true');p.add_argument('--header-only',action='store_true');p.add_argument('--x86-high',action='store_true');p.add_argument('--aarch64-el2',action='store_true');p.add_argument('--toolchain-dir',type=Path,help='directory holding <triple>/bin (default: KERNEL_ROOT/toolchains)');p.add_argument('--qemu-dir',type=Path,help='directory holding qemu-system-* (default: /usr/bin)');a=p.parse_args()
@@ -188,7 +206,7 @@ def main():
         for name in ['src/boot/raw_handoff.cpp','src/boot/fdt.cpp',f'src/arch/{arch}/boot.S',f'src/arch/{arch}/linker.ld']:
             freeze(root/name,name)
         freeze(stage/'include/ok/boot/firmware_handoff.hpp','include/ok/boot/firmware_handoff.hpp');freeze(stage/'tests/native/firmware_handoff_probe.cpp','probe.cpp')
-        for name in kernel_headers(root,[snap/'probe.cpp',snap/'src/boot/raw_handoff.cpp',snap/'src/boot/fdt.cpp',snap/f'src/arch/{arch}/boot.S',snap/'include/ok/boot/firmware_handoff.hpp']):
+        for name in kernel_headers(root,[snap/'probe.cpp','src/boot/raw_handoff.cpp','src/boot/fdt.cpp',f'src/arch/{arch}/boot.S',snap/'include/ok/boot/firmware_handoff.hpp']):
             if name not in hashes:freeze(root/name,name)
         prefix=(a.toolchain_dir.resolve() if a.toolchain_dir else root/'toolchains')/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
         if subprocess.check_output([str(tools['gcc']),'-dumpmachine'],text=True).strip()!=cfg['triple'] or subprocess.check_output([str(tools['gcc']),'-dumpfullversion'],text=True).strip()!=cfg['compiler']['version']:raise ValueError('compiler identity mismatch')
