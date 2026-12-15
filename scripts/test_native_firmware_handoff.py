@@ -158,6 +158,21 @@ def qemu_command(qemu,arch,image):
         return [str(qemu),'-M','ppce500' if arch=='ppc' else 'malta',*cpu,'-m','256M','-kernel',str(image),*common]
     return [str(qemu),'-M','virt','-m','2G','-kernel',str(image),*common]
 
+def kernel_headers(root,sources):
+    """Every kernel header the frozen sources reach through quoted ok/ includes.
+
+    A fixed list went stale whenever a header gained an include (smp.hpp now
+    pulls ok/arch/arch.hpp). Conditional includes are followed too: freezing a
+    header no profile uses is harmless, missing one fails the build.
+    """
+    include=re.compile(r'^\s*#\s*include\s*[<"](ok/[^>"]+)[>"]',re.M);seen=set();pending=[Path(s) for s in sources]
+    while pending:
+        for name in include.findall(pending.pop().read_text()):
+            name='include/'+name
+            if name in seen:continue
+            if not (root/name).is_file():raise ValueError('kernel header not found: '+name)
+            seen.add(name);pending.append(root/name)
+    return sorted(seen)
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-root',type=Path,default=stage);p.add_argument('--output',type=Path,required=True);p.add_argument('--arch',choices=list(profiles),action='append');p.add_argument('--arm32-direct-elf',action='store_true');p.add_argument('--header-only',action='store_true');p.add_argument('--x86-high',action='store_true');p.add_argument('--aarch64-el2',action='store_true');p.add_argument('--toolchain-dir',type=Path,help='directory holding <triple>/bin (default: KERNEL_ROOT/toolchains)');p.add_argument('--qemu-dir',type=Path,help='directory holding qemu-system-* (default: /usr/bin)');a=p.parse_args()
     root=a.kernel_root.resolve();output=a.output.resolve();output.mkdir(parents=True,exist_ok=False);rows=[]
@@ -170,9 +185,11 @@ def main():
         def freeze(path,name):
             dest=snap/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(path.read_bytes());hashes[name]=digest(dest);return dest
         freeze(Path(__file__),'run_native.py');freeze(stage/'scripts/native_firmware_profiles.json','build-profiles.json')
-        for name in ['include/ok/arch/types.hpp','include/ok/core/types.hpp','include/ok/boot/e820.hpp','include/ok/boot/fdt.hpp','include/ok/boot/cpu_topology.hpp','include/ok/smp/smp.hpp','include/ok/boot/loader_tables.hpp','include/ok/boot/raw_handoff.hpp','include/ok/user/native_signal_config.hpp','src/boot/raw_handoff.cpp','src/boot/fdt.cpp',f'src/arch/{arch}/boot.S',f'src/arch/{arch}/linker.ld']:
+        for name in ['src/boot/raw_handoff.cpp','src/boot/fdt.cpp',f'src/arch/{arch}/boot.S',f'src/arch/{arch}/linker.ld']:
             freeze(root/name,name)
         freeze(stage/'include/ok/boot/firmware_handoff.hpp','include/ok/boot/firmware_handoff.hpp');freeze(stage/'tests/native/firmware_handoff_probe.cpp','probe.cpp')
+        for name in kernel_headers(root,[snap/'probe.cpp',snap/'src/boot/raw_handoff.cpp',snap/'src/boot/fdt.cpp',snap/f'src/arch/{arch}/boot.S',snap/'include/ok/boot/firmware_handoff.hpp']):
+            if name not in hashes:freeze(root/name,name)
         prefix=(a.toolchain_dir.resolve() if a.toolchain_dir else root/'toolchains')/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
         if subprocess.check_output([str(tools['gcc']),'-dumpmachine'],text=True).strip()!=cfg['triple'] or subprocess.check_output([str(tools['gcc']),'-dumpfullversion'],text=True).strip()!=cfg['compiler']['version']:raise ValueError('compiler identity mismatch')
         window=windows.get(arch,(0,0));defines=cfg['defines']+[f'OK_PROBE_ARCH={arch}',f'OK_PROBE_PROTOCOL={protocols[arch]}',f'OK_PROBE_WINDOW_START={window[0]}ULL',f'OK_PROBE_WINDOW_END={window[1]}ULL']
@@ -192,8 +209,8 @@ def main():
                 if arch in ('i386','x86_64'):
                     boot=freeze(root/'src/arch/x86_64/boot16.S','src/arch/x86_64/boot16.S');run([tools['gcc'],'-m32','-c',boot,'-o',out/'boot16.o'],log);run([tools['ld'],'-m','elf_i386','-Ttext','0x7c00','--oformat','binary',out/'boot16.o','-o',out/'boot16.bin'],log)
                     sector=(out/'boot16.bin').read_bytes()
-                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>8*1024*1024:raise ValueError('invalid BIOS image size')
-                    data=sector+data+bytes(8*1024*1024-len(data))
+                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>16*1024*1024:raise ValueError('invalid BIOS image size')
+                    data=sector+data+bytes(16*1024*1024-len(data))
             (out/'kernel.bin').write_bytes(data)
         qemu=(a.qemu_dir.resolve() if a.qemu_dir else Path('/usr/bin'))/('qemu-system-'+{'rv64':'riscv64','rv32':'riscv32','arm32':'arm'}.get(arch,arch));command=qemu_command(qemu,arch,out/('probe.elf' if a.arm32_direct_elf else 'kernel.bin'))
         if a.x86_high:command+=['-m','5G']
