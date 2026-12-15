@@ -85,23 +85,55 @@ class ElfPrefix final : private NonCopyable
     usize pages_{}, size_{};
     bool buffered_{};
 };
+// Whether an image declares dynamic linkage: ET_DYN, or a PT_INTERP or
+// PT_DYNAMIC record in a program table inside the prefix. The private
+// architecture admissions take the role explicitly; the dynamic admission
+// still decides whether the image is usable.
+[[nodiscard]] bool declares_dynamic_linkage(std::span<const std::byte> bytes)
+{
+    constexpr bool big = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
+    constexpr bool wide = sizeof(uptr) == 8;
+    auto read = [&](usize at, usize width) {
+        u64 value = 0;
+        for (usize i = 0; i < width; ++i)
+            value |= static_cast<u64>(std::to_integer<u8>(bytes[at + i])) << ((big ? width - 1 - i : i) * 8);
+        return value;
+    };
+    if (bytes.size() < (wide ? 64u : 52u)) return false;
+    if (read(16, 2) == 3) return true;
+    const u64 table = read(wide ? 32 : 28, wide ? 8 : 4), entry = read(wide ? 54 : 42, 2);
+    const u64 count = read(wide ? 56 : 44, 2);
+    if (entry < 4 || table > bytes.size() || count > (bytes.size() - table) / entry) return false;
+    for (u64 i = 0; i < count; ++i)
+        if (const u64 type = read(static_cast<usize>(table + i * entry), 4); type == 2 || type == 3)
+            return true;
+    return false;
+}
+
 // The prefix the configured architecture's admission still needs, if more.
 usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[maybe_unused]] usize file_bytes)
 {
     usize required = 0;
     [[maybe_unused]] auto need = [&](usize bytes_needed) { if (bytes_needed > required) required = bytes_needed; };
+    [[maybe_unused]] const bool dynamic = declares_dynamic_linkage(bytes);
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-    need(::ok::user::mips64_n64_elf_admission::admit(bytes, file_bytes).required_prefix_bytes);
+    need(::ok::user::mips64_n64_elf_admission::admit(bytes, file_bytes,
+        dynamic ? ::ok::user::mips64_n64_elf_admission::Linkage::dynamic_executable
+                : ::ok::user::mips64_n64_elf_admission::Linkage::static_executable).required_prefix_bytes);
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
-    need(::ok::user::mips_o32_elf_admission::admit(bytes, file_bytes).required_prefix_bytes);
+    need(::ok::user::mips_o32_elf_admission::admit(bytes, file_bytes,
+        dynamic ? ::ok::user::mips_o32_elf_admission::Linkage::dynamic_executable
+                : ::ok::user::mips_o32_elf_admission::Linkage::static_executable).required_prefix_bytes);
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     if (bytes.size() > 7)
         need(ppc32_elf_admission::admit(bytes, file_bytes,
             std::to_integer<u8>(bytes[7]) == 3 ? ppc32_elf_admission::Personality::linux_user
                                                : ppc32_elf_admission::Personality::native_os,
-            ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float).required_prefix_bytes);
+            ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float,
+            dynamic ? ppc32_elf_admission::Linkage::dynamic_executable
+                    : ppc32_elf_admission::Linkage::static_executable).required_prefix_bytes);
 #endif
     return required;
 }
@@ -389,14 +421,19 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
     if (metadata.size < 16 || std::to_integer<u8>(image_bytes[4]) != (sizeof(uptr) == 8 ? 2 : 1) ||
         std::to_integer<u8>(image_bytes[5]) != native_encoding)
         return Status::invalid_argument("ELF class or byte order does not match the native ABI");
+    [[maybe_unused]] const bool dynamic_linkage = declares_dynamic_linkage({image_bytes, prefix_size});
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
     // A required prefix beyond the explicit 128 KiB bound is unsupported. The
     // serialized file read above and ordinary loader still own mapping checks.
-    if (!::ok::user::mips64_n64_elf_admission::admit({image_bytes, prefix_size}, metadata.size))
+    if (!::ok::user::mips64_n64_elf_admission::admit({image_bytes, prefix_size}, metadata.size,
+            dynamic_linkage ? ::ok::user::mips64_n64_elf_admission::Linkage::dynamic_executable
+                            : ::ok::user::mips64_n64_elf_admission::Linkage::static_executable))
         return Status::unsupported("private n64 signal ELF profile is not admitted");
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
-    if (!::ok::user::mips_o32_elf_admission::admit({image_bytes, prefix_size}, metadata.size).ok())
+    if (!::ok::user::mips_o32_elf_admission::admit({image_bytes, prefix_size}, metadata.size,
+            dynamic_linkage ? ::ok::user::mips_o32_elf_admission::Linkage::dynamic_executable
+                            : ::ok::user::mips_o32_elf_admission::Linkage::static_executable).ok())
         return Status::unsupported("private MIPS signal ELF profile is not admitted");
 #endif
     auto elf = sched::ElfLoader{}.load_prefix({image_bytes, prefix_size}, metadata.size, kernel.arch().architecture());
@@ -406,12 +443,16 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
     if (!retained) return retained.status();
     Image image{std::move(retained.value())};
     lu::ExecMetadata linux_metadata{};
-    bool dynamic_x86 = false;
+    // A dynamic Linux image runs its PT_INTERP loader, mapped at its own
+    // bias; an ET_DYN main program is mapped at a second one. Both are fixed
+    // qualification addresses inside every profile's user window, clear of
+    // the stack and of the first-fit mmap area's start (no ASLR claim).
+    constexpr uptr dynamic_main_bias = hw::user_begin + 0x02000000;
+    constexpr uptr dynamic_interpreter_bias = hw::user_begin + 0x20000000;
+    bool dynamic = false;
     uptr interpreter_entry = 0;
-#if defined(__x86_64__)
-    constexpr std::string_view x86_interpreter_path = "/lib/ld-musl-x86_64.so.1";
-    uptr entry_bias = 0;
-#endif
+    uptr main_bias = 0;
+    FixedString<LinuxDynamicExec::max_interpreter_bytes> interpreter_path;
     const auto osabi = std::to_integer<u8>(image_bytes[7]);
     if (osabi == 3)
     {
@@ -429,31 +470,22 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         }
         else
         {
-#if defined(__x86_64__)
-            auto inspected = lu::X86DynamicExec::inspect({image_bytes, linux_prefix}, metadata.size, false);
+            auto inspected = LinuxDynamicExec::inspect({image_bytes, linux_prefix}, metadata.size,
+                                                       lu::DynamicRole::main);
             if (!inspected)
                 return inspected.status();
-            const auto path_offset = inspected.value().interpreter_offset;
-            const auto path_size = inspected.value().interpreter_size;
-            if (path_size != x86_interpreter_path.size() + 1 ||
-                path_offset > linux_prefix || path_size > linux_prefix - path_offset)
-                return Status::unsupported("x86-64 dynamic ELF interpreter path differs from pinned musl loader");
-            for (usize i = 0; i < x86_interpreter_path.size(); ++i)
-                if (std::to_integer<u8>(image_bytes[path_offset + i]) != static_cast<u8>(x86_interpreter_path[i]))
-                    return Status::unsupported("x86-64 dynamic ELF interpreter path differs from pinned musl loader");
-            if (image_bytes[path_offset + x86_interpreter_path.size()] != std::byte{})
-                return Status::invalid_argument("x86-64 dynamic ELF interpreter path is not terminated");
-            dynamic_x86 = true;
-            entry_bias = 0x42000000;
+            if (auto status = interpreter_path.assign(
+                    LinuxDynamicExec::interpreter_path({image_bytes, linux_prefix}, inspected.value()));
+                !status.ok() || interpreter_path.view().empty())
+                return Status::invalid_argument("dynamic ELF interpreter path is unusable");
+            dynamic = true;
+            main_bias = inspected.value().position_independent ? dynamic_main_bias : 0;
             linux_metadata = inspected.value().metadata;
-            if (linux_metadata.program_headers > ~uptr{0} - entry_bias ||
-                linux_metadata.entry > ~uptr{0} - entry_bias)
-                return Status::overflow("x86-64 dynamic main metadata relocation wraps");
-            linux_metadata.program_headers += entry_bias;
-            linux_metadata.entry += entry_bias;
-#else
-            return Status::unsupported("dynamic Linux images require an architecture-qualified loader");
-#endif
+            if (linux_metadata.program_headers > ~uptr{0} - main_bias ||
+                linux_metadata.entry > ~uptr{0} - main_bias)
+                return Status::overflow("dynamic main metadata relocation wraps");
+            linux_metadata.program_headers += main_bias;
+            linux_metadata.entry += main_bias;
         }
         image.personality = Personality::linux;
     }
@@ -466,7 +498,9 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         {image_bytes, prefix_size}, metadata.size,
         image.personality == Personality::linux ? ppc32_elf_admission::Personality::linux_user :
             ppc32_elf_admission::Personality::native_os,
-        ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float);
+        ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float,
+        dynamic_linkage ? ppc32_elf_admission::Linkage::dynamic_executable
+                        : ppc32_elf_admission::Linkage::static_executable);
     if (!image.signal_image.valid(private_ppc_backend::capability()))
         return Status::unsupported("private PPC ELF profile is not admitted");
 #endif
@@ -479,7 +513,6 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
     const usize argument_bytes = args.string_bytes() + (args.argc() + args.envc() + 3) * sizeof(uptr);
     const usize stack_size = 16 * hw::page_size +
         (argument_bytes > 4 * hw::page_size ? (argument_bytes + hw::page_size - 1) & ~(hw::page_size - 1) : 0);
-    const uptr main_bias = dynamic_x86 ? uptr{0x42000000} : uptr{0};
     auto map_loaded = [&](const sched::LoadedElf &loaded, fs::Node *source,
                           usize file_size, uptr bias, bool main_program) -> Status {
         bool entry_executable = false;
@@ -535,10 +568,9 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
     };
     if (auto status = map_loaded(elf.value(), node, metadata.size, main_bias, true); !status.ok())
         return fail(status);
-#if defined(__x86_64__)
-    if (dynamic_x86)
+    if (dynamic)
     {
-        auto interpreter = kernel.posix().resolve_node(posix::at_FDCWD, x86_interpreter_path);
+        auto interpreter = kernel.posix().resolve_node(posix::at_FDCWD, interpreter_path.view());
         if (!interpreter)
             return fail(interpreter.status());
         auto *interpreter_node = interpreter.value().node();
@@ -551,8 +583,8 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         if (auto status = fs::require_access(interpreter_metadata,
                 {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute); !status.ok())
             return fail(status);
-        const usize interpreter_prefix = interpreter_metadata.size < lu::X86DynamicExec::max_prefix_bytes ?
-            interpreter_metadata.size : lu::X86DynamicExec::max_prefix_bytes;
+        const usize interpreter_prefix = interpreter_metadata.size < LinuxDynamicExec::max_prefix_bytes ?
+            interpreter_metadata.size : LinuxDynamicExec::max_prefix_bytes;
         // The image's own prefix is read no more; its storage (usually the
         // static buffer) takes the interpreter's.
         prefix.release();
@@ -560,10 +592,24 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         if (auto status = interpreter_bytes.read(*interpreter_node, interpreter_prefix); !status.ok())
             return fail(status.code() == StatusCode::invalid_argument
                             ? Status::invalid_argument("truncated musl interpreter prefix") : status);
-        auto inspected = lu::X86DynamicExec::inspect(interpreter_bytes.bytes(), interpreter_metadata.size, true);
+        auto inspected = LinuxDynamicExec::inspect(interpreter_bytes.bytes(), interpreter_metadata.size,
+                                                   lu::DynamicRole::interpreter);
         if (!inspected)
             return fail(inspected.status());
-        constexpr uptr interpreter_bias = 0x60000000;
+        // The interpreter's ABI-flags record must match the private MIPS
+        // profile too. (The PPC attribute proof covers the main program only:
+        // a shared libc's section table lies past any bounded prefix.)
+#ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
+        if (!::ok::user::mips64_n64_elf_admission::admit(interpreter_bytes.bytes(), interpreter_metadata.size,
+                ::ok::user::mips64_n64_elf_admission::Linkage::interpreter))
+            return fail(Status::unsupported("private n64 signal profile does not admit the interpreter"));
+#endif
+#ifdef OK_PRIVATE_MIPS_O32_SIGNAL
+        if (!::ok::user::mips_o32_elf_admission::admit(interpreter_bytes.bytes(), interpreter_metadata.size,
+                ::ok::user::mips_o32_elf_admission::Linkage::interpreter).ok())
+            return fail(Status::unsupported("private MIPS signal profile does not admit the interpreter"));
+#endif
+        constexpr uptr interpreter_bias = dynamic_interpreter_bias;
         if (auto status = map_loaded(inspected.value().loaded, interpreter_node,
                                       interpreter_metadata.size, interpreter_bias, false); !status.ok())
             return fail(status);
@@ -572,7 +618,6 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
         if (auto status = interpreter.value().release(); !status.ok())
             return fail(status);
     }
-#endif
     // Neither source identity is released until both unpublished images are complete.
     if (auto status = resolved.value().release(); !status.ok())
         return fail(status);
@@ -686,7 +731,7 @@ Result<Image> load(Kernel &kernel, std::string_view path, const Arguments &args)
     if (!space)
         return fail(space.status());
     image.space = space.value();
-    image.frame = hw::initial_frame(dynamic_x86 ? interpreter_entry : elf.value().entry, sp);
+    image.frame = hw::initial_frame(dynamic ? interpreter_entry : elf.value().entry, sp);
     return image;
 }
 } // namespace
