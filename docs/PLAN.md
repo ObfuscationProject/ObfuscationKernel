@@ -543,6 +543,18 @@ futex/thread completeness, `SCM_RIGHTS` breadth). P4 covers M10 ext4 feature
 breadth, M11 physical reference machines and M12 release qualification; each
 opens its own worktree from this plan.
 
+### `feat/shared-loader-support` (paired with OS WT3.1 `feat/shared-musl-loader`)
+
+Dynamic Linux images on all ten profiles: `DynamicExec<Profile>` admits a
+`PT_INTERP` main program and its ET_DYN interpreter (path read from the
+image), the MIPS/PPC private ELF admissions take a dynamic linkage role, and
+Linux processes may map and protect pages `PROT_READ | PROT_EXEC` (W^X kept)
+with private file mappings that extend past EOF, which musl's `dlopen` needs
+([LINUX_DYNAMIC_LOADER](qualification/LINUX_DYNAMIC_LOADER.md)). Exported
+headers change, so the branch takes module ABI 89 at merge, restacked after
+display-input (88); UAPI stays 0.17.0. Still open: ASLR, more than 16 VM areas
+per process, SIGBUS for past-EOF pages.
+
 ## Appendix A: proposed ext4 header consolidation (`refactor/ext4-layout`)
 
 Generated from the current `include/ok/fs/` listing by name pattern; the worktree

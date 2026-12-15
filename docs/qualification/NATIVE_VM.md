@@ -30,18 +30,32 @@ virtual interface.
   the unchanged break; the native operation retains its explicit error.
 - `mprotect`: page-aligned address, nonzero page-rounded length and a completely
   allocated range. Supported protection values are `PROT_NONE`, `PROT_READ` and
-  `PROT_READ | PROT_WRITE`. A range containing a hole fails with `ENOMEM` without
-  partially changing existing pages.
+  `PROT_READ | PROT_WRITE`; Linux-personality processes may also use
+  `PROT_EXEC` and `PROT_READ | PROT_EXEC` (see below). A range containing a
+  hole fails with `ENOMEM` without partially changing existing pages.
 - `munmap`: page-aligned address and nonzero page-rounded length in the user
   window. Partial unmap splits existing mapped ranges. Already-unmapped pages
   are harmless, including a range spanning both mapped pages and holes.
 
-Unknown flags, ambiguous private/shared selection, invalid anonymous fd/offset,
-write-only and executable protection requests fail with `EINVAL`. Shared file
-mappings are explicitly unsupported because there is no coherent page cache.
-Private file mappings reject a complete page beyond EOF until a file-fault path
-can deliver `SIGBUS`. Executable ELF mappings continue through the existing
-loader. This interface does not add JIT execution or claim hardware NX on the
+Unknown flags, ambiguous private/shared selection, invalid anonymous fd/offset
+and write-only requests fail with `EINVAL`. Shared file mappings are explicitly
+unsupported because there is no coherent page cache.
+
+Executable protection (shared-loader-support): a Linux-personality process
+may map or protect pages `PROT_EXEC` or `PROT_READ | PROT_EXEC`, which musl's
+dynamic loader needs to map shared objects; they become read/execute pages.
+`PROT_WRITE | PROT_EXEC` fails with `EACCES` (W^X). Native processes keep
+`EINVAL`, as the native UAPI defines no executable protection. Each
+architecture's space rebuild already publishes executable pages to
+instruction fetch (data-cache clean and instruction-cache invalidate where the
+architecture needs them).
+
+Past EOF: a private file mapping must start inside the file (`ENOTSUP`
+otherwise), but its pages wholly beyond EOF are staged inaccessible instead
+of refusing the call. musl reserves a library's whole span with one such
+mapping and maps every segment over it with `MAP_FIXED`. A touch of such a
+page faults with `SIGSEGV`, where Linux would raise `SIGBUS`; an `mprotect`
+makes it an ordinary zero page. This interface does not add JIT execution or claim hardware NX on the
 preserved MIPS profiles, whose CPUs lack execute-inhibit support.
 
 ## Ownership and replacement
