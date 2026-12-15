@@ -188,7 +188,7 @@ class NativeTtySdkContract(unittest.TestCase):
         uapi = self.headers / 'ok/uapi/syscall.h'
         good_module, good_uapi = module.read_text(), uapi.read_text()
         for _, _, _, _, validator, _ in CONTRACTS:
-            for version in (86, 88):
+            for version in (84, 85, 86, 88):
                 module.write_text(good_module.replace('= 87;', f'= {version};'))
                 with self.subTest(validator=validator, module_abi=version):
                     self.refused(validator, 'ABI87')

@@ -186,6 +186,12 @@ bool supported() noexcept
 {
     return true;
 }
+// A growable table already went back with its last space.
+Status release_idle_tables() noexcept
+{
+    return spaces.release_idle();
+}
+
 OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};

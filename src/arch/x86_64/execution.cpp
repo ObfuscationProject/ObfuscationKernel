@@ -391,6 +391,13 @@ TlbTagReport tlb_tag_report(u32 online_mask) noexcept
                               [](u32 cpu) -> const auto & { return x86::ok_x86_cpu_locals[cpu].tlb_tags; });
 }
 
+Status release_idle_tables() noexcept
+{
+    if (ownership_report().executing) return Status::busy("native backend still executing");
+    const SpacesGuard guard(spaces_lock);
+    return spaces.release_idle();
+}
+
 OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};

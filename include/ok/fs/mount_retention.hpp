@@ -11,6 +11,7 @@ namespace ok::fs
 class Node;
 class VirtualFileSystem;
 template <usize> class Ext4MountedMetadata;
+class Ext4FileSystem;
 class MountedRootRetentionDomain;
 
 // The issuer and its external transport storage must outlive every reference.
@@ -56,6 +57,7 @@ class MountedRootReference final
 class MountedRootRetentionDomain final
 {
     template <usize> friend class Ext4MountedMetadata;
+    friend class Ext4FileSystem;
     friend class MountedRootReference;
   public:
     static constexpr usize capacity = 32;

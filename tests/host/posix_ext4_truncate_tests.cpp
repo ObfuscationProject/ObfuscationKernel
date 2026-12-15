@@ -155,7 +155,7 @@ void open_cleanup_sweep(const Bytes &baseline) {
                 flags, trace.size(), trace.size());
   }
   // Creation may have visible filesystem effects before final metadata
-  // inspection reports an error. Neither final metadata read may publish a fd.
+  // inspection reports an error. The final metadata read may not publish a fd.
   // Counted path release itself no longer reads the inode.
   auto *clean = new Fixture(baseline);
   clean->disk.arm();
@@ -166,9 +166,10 @@ void open_cleanup_sweep(const Bytes &baseline) {
   clean->disk.disarm();
   CHECK(clean->service.close(opened.value()));
   delete clean;
-  CHECK(trace.size() >= 2 && trace[trace.size() - 2].kind == 'r' &&
-        trace.back().kind == 'r');
-  for (usize failure = trace.size() - 1; failure <= trace.size(); ++failure) {
+  // The final metadata inspection reads the new inode's table block (the
+  // group descriptor comes from the mount's cached layout).
+  CHECK(!trace.empty() && trace.back().kind == 'r');
+  for (usize failure = trace.size(); failure <= trace.size(); ++failure) {
     auto *f = new Fixture(baseline);
     f->disk.arm(failure, true);
     const auto result =

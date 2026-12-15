@@ -9,7 +9,7 @@ for name in ('include','src','tests/host'):
  shutil.copytree(kernel/name,source/name,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
 shutil.copy2(__file__,source/'test_linux_chmod_service.py')
 shared=['src/sched/scheduler.cpp', 'src/sched/descriptions.cpp','src/sched/process.cpp','src/posix/posix.cpp','src/posix/fd.cpp','src/posix/path.cpp','src/posix/process.cpp','src/fs/vfs.cpp','src/driver/driver.cpp','src/smp/smp.cpp','src/arch/arch.cpp', 'src/arch/terminal_power.cpp','src/syscall/linux.cpp','src/arch/x86_64/ops.cpp']
-suites={'service':['tests/host/chmod_service_tests.cpp','src/fs/ext4_fs.cpp','tests/host/ext4_realtime_model.cpp',*shared], 'initial':['tests/host/initial_child_tests.cpp',*shared], 'checked':['tests/host/checked_vfs_tests.cpp',*shared]}
+suites={'service':['tests/host/chmod_service_tests.cpp','src/fs/ext4_fs.cpp','src/fs/ext4_journal.cpp','src/fs/ext4_extent_tree.cpp','src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp','tests/host/ext4_realtime_model.cpp',*shared], 'initial':['tests/host/initial_child_tests.cpp',*shared], 'checked':['tests/host/checked_vfs_tests.cpp',*shared]}
 project=['set_project("chmod-service-hosted")','set_languages("cxx23")']
 for name,files in suites.items():
  project += [f'target("chmod-{name}")','set_kind("binary")','add_includedirs("include")','add_defines("OK_ARCH_TARGET_X86_64")','add_cxxflags("-O1","-g","-frtti","-Wall","-Wextra","-Wpedantic","-Werror","-ffunction-sections","-fdata-sections",{force=true})','add_ldflags("-Wl,--gc-sections",{force=true})']
