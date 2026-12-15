@@ -1,6 +1,7 @@
 #include "ok/boot/qemu_runtime_frames.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/boot/raw_handoff.hpp"
+#include "execution_table_pages.hpp"
 #include "ok/user/native_page_pool.hpp"
 #include "ok/memory/object_pool.hpp"
 using word=__UINTPTR_TYPE__;

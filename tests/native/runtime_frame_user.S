@@ -52,5 +52,25 @@ ok_frame_user_begin:
     li 0, 65
     sc
 1:  b 1b
+#elif defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
+    .set noreorder
+    lui $8, 0x4000
+    ori $8, $8, 0x1000
+    lui $9, 0x1234
+    ori $9, $9, 0x5678
+    sw $9, 0($8)
+    addiu $2, $0, 65
+    syscall
+1:  b 1b
+    nop
+#elif defined(OK_ARCH_TARGET_LOONGARCH64)
+    li.w $t0, 0x40001000
+    li.w $t1, 0x12345678
+    st.w $t1, $t0, 0
+    addi.w $a7, $zero, 65
+    syscall 0
+1:  b 1b
+#else
+#error Unsupported architecture
 #endif
 ok_frame_user_end:
