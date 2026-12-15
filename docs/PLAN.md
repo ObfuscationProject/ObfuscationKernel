@@ -587,8 +587,8 @@ Next: kernel display mechanism (`ok::display` buffer objects over the general
 allocator), `/dev/display0` and `/dev/input/eventN` descriptors, seat lease owner.
 
 Status on `feat/display-input-uapi` (module ABI 88 over `feat/module-loader`'s
-87, which sits on main's 85 with smp-scaling; `feat/storage-durable` holds 86
-and both merge first; behavior in `docs/modules/display-input.md`):
+87, which sits on main's 86 with storage-durable and merges first; behavior in
+`docs/modules/display-input.md`):
 
 - Landed: UAPI version 1 (display, input, seat records; per-header versions,
   public UAPI stays 0.17.0); seat0 (`include/ok/display/seat.hpp`: lease, dumb
