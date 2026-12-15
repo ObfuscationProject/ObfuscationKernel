@@ -110,6 +110,10 @@ struct OwnershipReport
 };
 
 [[nodiscard]] OwnershipReport ownership_report() noexcept;
+// Shutdown retirement, after the last space was destroyed: returns the
+// backend's address-space slot table storage (a fixed table is otherwise
+// kept for lock-free lookups). Busy while a space or a native entry remains.
+[[nodiscard]] Status release_idle_tables() noexcept;
 
 // Register slots are architecture-private; use syscall()/set_return_value().
 // A complete copy preserves a suspended user thread, including FP/SIMD and TLS.

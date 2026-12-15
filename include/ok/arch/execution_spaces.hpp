@@ -142,6 +142,19 @@ template <typename Space, usize FixedSlots = 0> class SpaceTable
         capacity_ = pages_ = 0;
         return release_table_pages(address, pages);
     }
+    // Returns an idle table's storage, fixed or not, to table storage (the
+    // shutdown retirement: the fixed table otherwise outlives every space).
+    // A later acquire() allocates it afresh; generations continue.
+    Status release_idle()
+    {
+        if (live_) return Status::busy("native address-space slots still hold a space");
+        if (!entries_) return Status::success();
+        const auto pages = pages_;
+        const auto address = reinterpret_cast<uptr>(entries_);
+        capacity_ = pages_ = 0;
+        entries_ = nullptr;
+        return release_table_pages(address, pages);
+    }
     template <typename F> void each(F &&visit) const
     {
         auto *entries = this->entries();

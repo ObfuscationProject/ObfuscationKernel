@@ -477,13 +477,49 @@ cache, extent tree growth, htree directories, ext4 symbolic links,
 power-cut replay matrix on ten profiles, Linux round trip with `e2fsck -fn`
 clean. Depends on WT1.1, WT1.3.
 
+Status on `feat/storage-durable` (module ABI 86 over smp-scaling's 85 and
+net-config's 84; paired OS `fix/mkfs-e2fsprogs`). Slice plan, protocol and evidence:
+[EXT4_DURABLE_WRITER](qualification/EXT4_DURABLE_WRITER.md).
+- Landed: a volume with an internal journal selects the durable profile of
+  `Ext4FileSystem` (the legacy writer is unchanged for volumes without one):
+  one JBD2 ordered-mode transaction per operation with synchronous
+  checkpoint; mount-time recovery of any committed log (checksum v3 or none,
+  revoke, 32/64-bit tags) and of the orphan list; `metadata_csum` read and
+  write; extent tree growth to depth 3 with collapsing truncation; htree
+  directories (conversion, hashed insert, leaf and node split, index-node
+  level, hashed lookup); symlinks; uninitialised groups, `flex_bg`,
+  `resize_inode`.
+- Evidence: hosted round trip on 1/2/4 KiB × three feature profiles with
+  `e2fsck -fn` silent, foreign (debugfs) journal replay equal to e2fsck's,
+  e2fsck recovering this writer's committed logs to the same tree, and a
+  hosted power-cut matrix (four survival policies, every recovery checked by
+  e2fsck); the `ext4/durable-power-cut-matrix` debug test point runs the
+  recovery matrix inside the kernel on all ten profiles and matches the
+  hosted, e2fsck-checked final image; the OS boots the journalled root on
+  QEMU and survives kill/replay rounds.
+- Follow-up on the same branch: D9 write-back of file data through
+  `fs::FilePageCache` (blocks a batch allocated go home before its commit,
+  overwrites after it), D10 batched transactions with in-batch undo (commit on
+  sync/fsync, 32 operations, 5 s of age at operation boundaries, pressure) and
+  the clean seal (`retain_root`, `freeze_clean`) used by the OS shutdown.
+- Later on the same branch: D12, idle batches commit by age from the kernel
+  main loop's storage housekeeping; the guest halt seals the durable root
+  clean on ten profiles (the fixed address-space slot table is released at
+  retirement, HALT is admitted on every profile); D11 format breadth
+  (64-bit descriptors, more than 32 groups, `uninit_bg` crc16, EA blocks,
+  `orphan_file`, `largedir`, `inline_data`) with a Linux round-trip gate.
+
 ### WT2.5 `feat/module-loader` (L)
+
+Planned module ABI 87 (86 is storage-durable).
 
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
 
 ### WT2.6 `feat/display-input-uapi` (L)
+
+Planned module ABI 88 (87 is module-loader).
 
 `include/ok/uapi/display.h` and `input.h`: dumb buffer allocation, scanout,
 vsync events, input event queue, seat lease. Move ramfb, virtio-gpu, PS/2 and

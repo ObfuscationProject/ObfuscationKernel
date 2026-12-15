@@ -1,6 +1,7 @@
 #include "ok/arch/terminal_power.hpp"
 #include "ok/arch/pc8042_reset.hpp"
 #include "ok/arch/piix4_pm_poweroff.hpp"
+#include "ok/arch/native.hpp"
 
 #if defined(OK_NATIVE_PC8042_REBOOT)
 #if OK_NATIVE_PC8042_REBOOT != 1 || !defined(OK_ARCH_TARGET_X86_64) || !defined(__x86_64__)
@@ -145,6 +146,31 @@ template <> struct TerminalBackend<Architecture::x86_64>
     {
         asm volatile("hlt" ::: "memory");
     }
+};
+#endif
+
+// HALT on the other profiles, compiled for the real target only (a hosted
+// build of another profile keeps the unsupported default): interrupts masked,
+// then the CPU's wait instruction (a spin where the profile has none) for
+// ever. No reboot or poweroff backend is selected.
+template <Architecture A> struct CpuHoldBackend
+{
+    static constexpr bool halt_supported = true;
+    static constexpr bool reboot_supported = false;
+    static constexpr bool poweroff_supported = false;
+    static Status preflight_poweroff() noexcept { return Status::unsupported("no poweroff backend"); }
+    static Status request_poweroff() noexcept { return Status::unsupported("no poweroff backend"); }
+    static Status preflight_reboot() noexcept { return Status::unsupported("no reboot backend"); }
+    static Status request_reboot() noexcept { return Status::unsupported("no reboot backend"); }
+    static void disable_interrupts() noexcept { detail::NativeInstructions<A>::disable_interrupts(); }
+    static void hold_once() noexcept { detail::NativeInstructions<A>::halt(); }
+    [[noreturn]] static void hold_forever() noexcept { detail::terminal_hold<CpuHoldBackend>(); }
+};
+
+#if !defined(__x86_64__) && (defined(__i386__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || \
+                             defined(__loongarch__) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+template <> struct TerminalBackend<configured_architecture()> : CpuHoldBackend<configured_architecture()>
+{
 };
 #endif
 

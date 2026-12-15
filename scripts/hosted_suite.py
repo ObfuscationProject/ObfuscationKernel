@@ -82,6 +82,7 @@ INPUTS = {
        for name in ('native_futex_origin', 'native_pipe_vector_publication', 'native_syscall_restart_publication')},
     **{name: 'hash-pinned PPC model ELF source (--ppc-model-elf-source) built by ObfuscationOS'
        for name in ('linux_udp_restart', 'native_restart_regressions')},
+    'ext4_linux_roundtrip': 'pinned Linux kernel package and x86_64 QEMU (--qemu, --linux-dir); runs as its own gate',
     'ext4_completion': 'recovery fixture directory (--fixture) from the completion slice receipt',
     'persistent_sync': 'persistent sync fixture (--fixture) from ObfuscationOS',
     'ext4_first_data': 'created empty ext4 image (--created-empty-image) from test_ext4_mounted_create',

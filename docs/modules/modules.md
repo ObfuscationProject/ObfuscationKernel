@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 84`;
+- `abi_version`, currently `kernel_module_abi_version == 86`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 84 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -107,6 +107,45 @@ Roadmap tests cover:
 - the built-in module graph used by the kernel debug suite.
 
 ## ABI history
+
+ABI86 (`storage-durable`, WT2.4) changes exported declarations against ABI85
+(`smp-scaling`; `git diff 65fe7cc.. -- include/`); UAPI stays 0.17.0 (no
+define, record or number changes). It was planned as 85 alongside
+`feat/smp-scaling`, which merged first and holds 85; this branch restacked
+onto 86. Module-loader moves to 87 and display-input to 88.
+
+- ext4 writer. `ok/fs/ext4/layout.hpp`: `Ext4FileSystem` gains the durable
+  (journalled) profile: the public `durable_report()` and the
+  `Ext4WriterProfile`/`Ext4DurableReport` types; private journal, transaction
+  (64 staged blocks), checksum-seed, hash-seed and feature state change the
+  object's size and layout; `finish_operation` takes the action's outcome, so
+  the inline `operation` template commits or aborts the transaction; `map`
+  takes an optional owner for extent-block checksum verification; the private
+  directory helpers take the directory's inode number.
+  The same generation also carries the write-back, batching and seal work:
+  `Ext4MountOptions` gains `page_memory`, `cache_pages`, `batch_operations`
+  and `batch_seconds`; `Ext4DurableReport` gains batching, write-back, staged
+  and frozen fields; `Ext4FileSystem` gains `commit_due()`, `retain_root()`
+  and `freeze_clean()` and a mounted-root retention domain (layout change);
+  `Ext4Node` holds a `FilePageCache` (touched only under the filesystem's
+  `fs_provider` gate). `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
+  `storage_page_memory()`; `ok/fs/mount_retention.hpp` lets `Ext4FileSystem`
+  issue mounted-root references.
+  Later in the same generation: `commit_due(u64 now_ns)` replaces
+  `commit_due()`; `ok/fs/page_cache.hpp` adds `StorageHousekeeping`,
+  `set_storage_housekeeping()` and `run_storage_housekeeping()`;
+  `ok/arch/execution.hpp` adds `release_idle_tables()` and
+  `ok/arch/execution_spaces.hpp` `SpaceTable::release_idle()`; the D11
+  format work changes the private layout of `Ext4FileSystem` (1024-group
+  layout table, descriptor size, orphan file, largedir). No new number.
+- Behaviour. A volume with an internal journal is now mounted by the durable
+  writer (JBD2 ordered mode, recovery, orphan list, `metadata_csum`, extent tree
+  growth, htree directories); volumes without one keep the legacy writer.
+  Journalled disks previously refused by `Ext4FileSystem` are accepted.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 86, refuse 84, 85
+and 87, and keep refusing the older values they listed.
 
 ABI85 (`smp-scaling`, the P2 follow-up to WT2.1) changes exported
 declarations against ABI84 (`git diff 788ada8.. -- include/`); UAPI stays
