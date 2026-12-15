@@ -56,8 +56,9 @@ be supplied as additional loaded reservations; the isolated probe loads none.
 | aarch64 | Linux Image entry at EL1, MMU off; qualified QEMU RAM window 0x40000000–0x60000000 | Prefix before image at 0x40080000 |
 | rv64/rv32 | `-bios none`, bare `satp`, MPRV clear; qualified QEMU RAM window 0x80000000–0xa0000000 | Complete loaded image |
 | ppc | Captured ePAPR `r7` initial mapping extent | Prefix before image at 0x01000000 |
-| arm32/loongarch64 | Direct ELF has no discovered firmware map | No qualification or RAM writes |
-| mips/mips64 | Malta PROM is not a complete decoded firmware map | No qualification or RAM writes |
+| arm32 | ARM Linux-header entry, MMU off; qualified QEMU RAM window 0x40000000–0x60000000 | Prefix before image at 0x40010000 |
+| mips/mips64 | Malta PROM board table; KSEG0 reaches the low 512 MiB, so the probe reads and writes physical RAM through that alias | Complete image at its physical address; board page zero and device window |
+| loongarch64 | QEMU before 9.0 passes no EFI system table | No qualification or RAM writes |
 
 All profiles reserve `_kernel_start.._kernel_end`, including linked text/data,
 BSS, bootstrap tables, and the NOLOAD boot stack. The x86 padded BIOS reservation
@@ -95,8 +96,10 @@ Its fixtures are regression data, not new native executions.
 The native probe executes the real architecture entry assembly, decodes the
 captured firmware, reserves the full linker image, and writes/reads/restores the
 first and last word of each of 1,024 qualified pages. It checks x86/AArch64/RISC-V
-entry control state before writes. Four unavailable contracts and shortened
-source windows publish zero managed pages and perform zero RAM writes. This
+entry control state before writes. LoongArch without an EFI system table and
+shortened source windows publish zero managed pages and perform zero RAM writes.
+The runners do not yet model LoongArch's EFI/FDT qualification (QEMU 9.0 and
+later), whose entry policy differs from their RISC-V-shaped expectation. This
 proves actual entry RAM access for the exercised subset. It does not prove
 allocator ownership, general mappings, process isolation, DMA, concurrency, or
 support for hardware beyond the named QEMU recipes.

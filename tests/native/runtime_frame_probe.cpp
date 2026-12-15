@@ -1,6 +1,7 @@
 #include "ok/boot/qemu_runtime_frames.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/boot/raw_handoff.hpp"
+#include "execution_table_pages.hpp"
 using word=__UINTPTR_TYPE__;
 static void put(char c) {
 #if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_I386)
@@ -36,6 +37,13 @@ extern "C" void *memset(void *destination,int value,ok::usize n){auto *d=static_
 extern "C" int memcmp(const void *first,const void *second,ok::usize n){const auto *a=static_cast<const unsigned char *>(first),*b=static_cast<const unsigned char *>(second);for(ok::usize i=0;i<n;++i)if(a[i]!=b[i])return a[i]<b[i]?-1:1;return 0;}
 extern "C" ok::usize strlen(const char *s){ok::usize n=0;while(s[n])++n;return n;}
 extern "C" void *memchr(const void *source,int value,ok::usize n){const auto *s=static_cast<const unsigned char *>(source);for(ok::usize i=0;i<n;++i)if(s[i]==static_cast<unsigned char>(value))return const_cast<unsigned char *>(s+i);return nullptr;}
+// Malta reaches physical RAM through its KSEG0 alias; elsewhere identity. The
+// kernel's boot path applies the same entry direct offset (boot_memory.cpp).
+#if defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
+constexpr ok::uptr direct_offset=static_cast<ok::uptr>(static_cast<__INTPTR_TYPE__>(-2147483648LL));
+#else
+constexpr ok::uptr direct_offset=0;
+#endif
 struct ProbeReader
 {
     ok::usize calls{};
@@ -53,7 +61,7 @@ struct ProbeReader
 #ifdef OK_PROBE_HEADER_ONLY
         if(count>40)return ok::Status::fault("injected shortened firmware mapping");
 #endif
-        return std::span<const std::byte>{reinterpret_cast<const std::byte *>(static_cast<ok::uptr>(address)),count};
+        return std::span<const std::byte>{reinterpret_cast<const std::byte *>(static_cast<ok::uptr>(address)+direct_offset),count};
     }
 };
 static const char *reason(ok::boot::DiscoveryFailure value)
@@ -84,6 +92,28 @@ static bool entry_mode()
     return true; // ePAPR initial mapping is checked through the captured contract.
 #endif
 }
+// Frames are supervisor addresses: physical plus the entry direct offset, as
+// MemoryManager::initialize builds them for the kernel. The backend maps them
+// as user backing and the probe stores through them.
+static ok::Status initialize_frames(const ok::boot::QualifiedBootMemory &memory, ok::memory::FrameAllocator &frames,
+                                    std::span<std::byte> metadata)
+{
+    using namespace ok;
+    if constexpr (direct_offset == 0) return boot::initialize_qualified_frames(memory, frames, metadata);
+    if (!memory.valid() || memory.policy().page_size != memory::vm_test_page_size || memory.managed().empty())
+        return Status::invalid_argument("qualified memory exceeds frame allocator contract");
+    static StaticVector<memory::MemoryRegion, boot::max_qualified_ranges> regions;
+    regions.clear();
+    for (const auto range : memory.managed())
+    {
+        if (range.address > ~uptr{0} - direct_offset || range.size > ~uptr{0} - direct_offset - range.address)
+            return Status::overflow("direct-map address of qualified RAM wraps");
+        if (auto status = regions.push_back({static_cast<uptr>(range.address) + direct_offset, static_cast<usize>(range.size),
+                                            memory::RegionType::usable}); !status)
+            return status;
+    }
+    return frames.initialize({regions.begin(), regions.size()}, memory::vm_test_page_size, metadata);
+}
 static void memory_probe(const ok::boot::FirmwareMemory &source, bool discovered)
 {
     using namespace ok;using namespace ok::boot;
@@ -91,7 +121,9 @@ static void memory_probe(const ok::boot::FirmwareMemory &source, bool discovered
     text("MEMORY_IMAGE base=");hex64(first);text(" size=");hex64(last-first);put('\n');
     QemuEntryMemoryPlan plan;
     static QualifiedBootMemory workspace, memory;
-    auto status = discovered ? qemu_runtime_memory_plan<arch::Architecture::OK_PROBE_ARCH>(source,{first,last-first},{},1024,plan)
+    // The plan takes physical bounds; MEMORY_IMAGE stays the linked extent.
+    const u64 physical = first - direct_offset;
+    auto status = discovered ? qemu_runtime_memory_plan<arch::Architecture::OK_PROBE_ARCH>(source,{physical,last-first},{},1024,plan)
                              : Status::unsupported("no firmware map");
     if (status && !entry_mode()) status=Status::fault("unexpected entry translation state");
     if (status) status=qualify_boot_memory(source,{plan.reservations.begin(),plan.reservations.size()},plan.policy,workspace,memory);
@@ -102,7 +134,7 @@ static void memory_probe(const ok::boot::FirmwareMemory &source, bool discovered
     if (status)
     {
         status = arch::execution::initialize();
-        if (status) status = initialize_qualified_frames(memory, frames, frame_metadata.bytes);
+        if (status) status = initialize_frames(memory, frames, frame_metadata.bytes);
         if (status && frames.total_frames() != 1024) status = Status::invalid_argument("frame count differs");
         usize allocated = 0;
         for (; status && allocated < handles.size(); ++allocated)
@@ -172,8 +204,8 @@ static void memory_probe(const ok::boot::FirmwareMemory &source, bool discovered
             {
                 // Qualification is exercised with reversible actual RAM writes;
                 // this is not an allocator, user mapping, DMA or SMP test.
-                auto *begin=reinterpret_cast<volatile u32 *>(static_cast<uptr>(address));
-                auto *end=reinterpret_cast<volatile u32 *>(static_cast<uptr>(address+4092));
+                auto *begin=reinterpret_cast<volatile u32 *>(static_cast<uptr>(address)+direct_offset);
+                auto *end=reinterpret_cast<volatile u32 *>(static_cast<uptr>(address+4092)+direct_offset);
                 const u32 old_begin=*begin, old_end=*end;
                 const u32 pattern=0xa5190000u ^ static_cast<u32>(address>>12);
                 *begin=pattern;*end=~pattern;
@@ -203,7 +235,16 @@ extern "C" void kernel_main()
     if(result)
     {
         text("FIRMWARE_STORAGE base=");hex64(output.source_storage.address);text(" size=");hex64(output.source_storage.size);text(" decoded=");hex64(output.decoded_bytes);put('\n');
-        if(output.source.format==FirmwareFormat::e820)
+        for(usize i=0;i<output.loader_storage_count;++i){text("FIRMWARE_LOADER base=");hex64(output.loader_storage[i].address);text(" size=");hex64(output.loader_storage[i].size);put('\n');}
+        if(output.source.format==FirmwareFormat::board)
+        {
+            const auto&b=output.board;
+            text("BOARD_MAP ram=");hex64(b.ram_count);text(" reserved=");hex64(b.reserved_count);text(" devices=");hex64(b.device_count);text(" reported_low=");hex64(b.reported_low);text(" reported_total=");hex64(b.reported_total);put('\n');
+            for(usize i=0;i<b.ram_count;++i){text("BOARD_RAM base=");hex64(b.ram[i].address);text(" size=");hex64(b.ram[i].size);put('\n');}
+            for(usize i=0;i<b.reserved_count;++i){text("BOARD_RESERVED base=");hex64(b.reserved[i].address);text(" size=");hex64(b.reserved[i].size);put('\n');}
+            for(usize i=0;i<b.device_count;++i){text("BOARD_DEVICE base=");hex64(b.devices[i].address);text(" size=");hex64(b.devices[i].size);put('\n');}
+        }
+        else if(output.source.format==FirmwareFormat::e820)
         {
             text("E820_MAP count=");hex64(output.e820.count);put('\n');
             for(usize i=0;i<output.e820.count;++i){const auto&r=output.e820.records[i];text("E820_RECORD base=");hex64(r.address);text(" size=");hex64(r.size);text(" type=");hex64(r.type);text(" attributes=");hex64(r.attributes);put('\n');}

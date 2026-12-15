@@ -1,8 +1,10 @@
 # Qualified entry memory serial fixtures
 
-Archived from the isolated native runner on 2026-09-21. These fixtures exercise
-its acceptance parser only; replaying text does not prove a fresh native run.
-Four profiles explicitly have no qualified map and perform no page writes.
+Archived from the isolated native runner on 2026-09-21; mips and mips64 were
+re-archived on 2026-12-15 (host QEMU 8.2), after Malta PROM discovery made
+their maps qualifiable. These fixtures exercise its acceptance parser only;
+replaying text does not prove a fresh native run. The loongarch64 and legacy
+arm32 samples have no qualified map and perform no page writes.
 Complete per-run receipts, ELF images and sources are retained separately.
 
 ```json
@@ -44,13 +46,13 @@ Complete per-run receipts, ELF images and sources are retained separately.
   },
   {
     "architecture": "mips",
-    "sha256": "927e154c0f6ca80a9ac445181f02d7943baf8730a9ee2333942b4416ab4abe94",
-    "result_sha256": "e41ef3bcc2c59c57b4bbbe9b225039c5e31ab3f94c5d78547b5fdee903d4219d"
+    "sha256": "d971d7cd4a7ab6de45e03403b53135994b0e386264be4707b8f6d0aaf1dc9d91",
+    "result_sha256": "5a1e1be784082c3d34d5031d18045e9cb8b51aa4d1d0bc7ac4e323a01abad447"
   },
   {
     "architecture": "mips64",
-    "sha256": "2bbee52272964e1b2e91f69cf8c963309f0570b63e7f07830dca9aa0a2ef5684",
-    "result_sha256": "624a1ef1120a76161e7e6ba2a2438743a59194d9cce069dab953f1359c9e0c76"
+    "sha256": "820f282d03d4005f057eede75c6e453b3395507ce397e63f7cd6f4120b8b9140",
+    "result_sha256": "ffe123ac27d0f1b253fa1a192e3378115d6b5825ff80979dcb14afb734f64fe2"
   },
   {
     "architecture": "ppc",
