@@ -46,11 +46,17 @@ holds the gap survey and the guest results).
 
 | Test | Scope | Result |
 | --- | --- | --- |
-| `scripts/test_linux_dynamic_exec.py` | model: synthesized PIE/ET_EXEC/interpreter images per profile, 30 negative controls each; optional real musl PIE and `libc.so` | ten profiles pass; the x86_64 musl fixtures pass |
+| `scripts/test_linux_dynamic_exec.py` | model: synthesized PIE/ET_EXEC/interpreter images per profile with negative controls; optional real musl PIE and `libc.so` | ten profiles pass; the 30 OS-built programs (three per profile) pass with their `libc.so` |
 | `scripts/test_native_vm.py` | model: `check_linux_executable_and_eof_mappings` (musl's map_library sequence, W^X, native refusal) and the changed past-EOF case | ten profiles, both fork variants |
 | `scripts/test_native_signal_mips_o32.py`, `scripts/test_native_signal_mips64_n64.py` | model: linkage roles; o32 also admits the real mips `dyn-hello` and `libc.so` | pass |
 | `scripts/test_ppc32_elf_linkage.py` | model: PPC linkage roles | 14 checks pass |
-| OS `xmake shared-musl-test` | QEMU guest execution | OS `SHARED_MUSL_LOADER.md` |
+| `xmake -b okernel`, `xmake -b kernel-sdk` | build and SDK export | ten profiles |
+| `xmake test` | QEMU boot (fast lane) | x86_64, arm32, ppc: 2/2 each |
+| OS `xmake shared-musl-test` against these SDKs | QEMU guest execution: ld.so startup, `dlopen` with dynamic TLS, threads with deferred cancellation, missing-interpreter rollback | ten profiles, 60/60 checks (OS `SHARED_MUSL_LOADER.md`) |
+
+Kernel `52fa35d` (code identical to the branch head), SysToolchain 0.1.0,
+QEMU 10.2.0. Receipts: ObfuscationEvidence
+`receipts/ObfuscationKernel@52fa35d/feat/shared-loader-support/`.
 
 ## Limits
 
