@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Hosted durable-ext4 lanes (scope=model): Linux round trip, JBD2 replay and a
+power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
+
+  test_ext4_durable.py [--cxx g++] [--sanitize] [--output DIR] [--quick]
+
+1. Round trip, per block size and feature profile: mke2fs makes the image, the
+   durable writer mutates it (files, extent-tree growth to depth 2, htree with
+   an index-node level, symlinks, links, renames, orphans, uninitialised
+   groups), `e2fsck -fn` must exit 0, debugfs confirms the htree and extent
+   shapes and the clean journal, the writer reads it back read-only without a
+   write, debugfs writes into it, `e2fsck -fyD` re-indexes every directory and
+   the writer reads and extends the e2fsprogs-built indexes, `e2fsck -fn` again.
+2. Foreign journal replay: debugfs (jo/jw/jc) commits transactions with and
+   without checksum v3 and a revoke record; the writer refuses a read-only
+   mount, replays on a writable one, and must match e2fsck's own replay.
+3. Own journal, independent recovery: images cut right after commit FLUSHes
+   (before checkpoint) are recovered by this writer and by e2fsck; both trees
+   must agree and both images must be clean.
+4. Power-cut matrix: every device operation of a 76/209-step workload is a cut
+   point with four survival policies (flushed only, all issued, a reordered
+   subset, a torn newest write); each recovery must match a step boundary no
+   older than the last batch committed before the cut, and pass e2fsck -fn.
+   Policies (OK_EXT4_MODE): batched with page-cache write-back (the default),
+   batched write-through, and one transaction per operation.
+5. Refusals: 64bit/orphan_file default ext4 and a bad superblock checksum are
+   rejected without a single write.
+"""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ['tests/host/ext4_durable_tests.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp',
+           'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp',
+           'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp',
+           'tests/host/ext4_realtime_model.cpp']
+BASE = 'none,has_journal,extent,filetype,sparse_super,large_file'
+PROFILES = {
+    'csum-htree': BASE + ',metadata_csum,dir_index',
+    'plain-journal': BASE + ',dir_index',
+    'linux-like': BASE + ',metadata_csum,dir_index,flex_bg,resize_inode,dir_nlink,extra_isize,huge_file',
+    # D11: 64-byte descriptors (64bit feature).
+    'wide': BASE + ',metadata_csum,dir_index,flex_bg,resize_inode,dir_nlink,extra_isize,huge_file,64bit',
+    # D11: uninit_bg crc16 descriptors without metadata_csum.
+    'uninit': BASE + ',uninit_bg,dir_index,flex_bg,resize_inode,dir_nlink,extra_isize,huge_file',
+    # D11: the mke2fs 1.47 ext4 default set, with orphan_file and EA blocks.
+    'modern': BASE + ',ext_attr,resize_inode,dir_index,orphan_file,64bit,flex_bg,huge_file,dir_nlink,extra_isize,'
+                     'metadata_csum',
+    # D11: inline data on top of the default set.
+    'inline': BASE + ',ext_attr,resize_inode,dir_index,orphan_file,64bit,flex_bg,huge_file,dir_nlink,extra_isize,'
+                     'metadata_csum,inline_data',
+}
+
+
+def run(argv, check=True, mode=None, **kw):
+    env = dict(os.environ)
+    if mode:
+        env['OK_EXT4_MODE'] = mode
+    result = subprocess.run([str(a) for a in argv], text=True, capture_output=True, env=env, **kw)
+    if check and result.returncode:
+        sys.stderr.write(f'$ {" ".join(map(str, argv))}\n{result.stdout}{result.stderr}')
+        raise SystemExit(f'FAIL: {argv[0]} exited {result.returncode}')
+    return result
+
+
+def fsck_clean(image, label):
+    # Clean means exit 0 and no message at all, optimisation prompts included.
+    result = run(['e2fsck', '-fn', image], check=False)
+    body = [line for line in result.stdout.splitlines()[1:]
+            if not line.startswith('Pass ') and line.strip() and not re.match(r'^\S+: \d+/\d+ files', line)]
+    if result.returncode or body:
+        raise SystemExit(f'FAIL {label}: e2fsck -fn exit {result.returncode}\n{result.stdout}{result.stderr}')
+
+
+def debugfs(image, command, write=False):
+    return run(['debugfs', *(['-w'] if write else []), '-R', command, image]).stdout + ''
+
+
+def mkfs(image, block_size, features, size, inodes=None):
+    argv = ['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-I', '256', '-O', features,
+            '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-m', '0']
+    if inodes:
+        argv += ['-N', inodes]
+    run([*argv, image, size])
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def round_trip(app, tmp, block_size, profile, features, mode='batched', size='64M'):
+    label = f'{profile}/{block_size}/{mode}' + ('' if size == '64M' else f'/{size}')
+    image = tmp / f'rt-{profile}-{block_size}-{mode}-{size}.img'
+    mkfs(image, block_size, features, size, 16384)
+    out = run([app, image, 'write'], mode=mode).stdout.strip()
+    fsck_clean(image, label + ' after write')
+    header = run(['dumpe2fs', '-h', image]).stdout
+    assert 'needs_recovery' not in header and re.search(r'Filesystem state:\s+clean', header), header
+    assert re.search(r'Journal start:\s+0\b', header), header
+    if 'metadata_csum' in features:
+        assert 'journal_checksum_v3' in header, header
+    if 'dir_index' in features:
+        htree = debugfs(image, 'htree many')
+        assert 'Root node dump' in htree, htree
+        if block_size == 1024:
+            assert re.search(r'Indirect levels: 1', htree), htree
+    extents = debugfs(image, 'ex sparse.bin')
+    assert re.search(r'^\s*1/\s*2\s', extents, re.M), extents
+    run([app, image, 'verify'])
+    before = sha(image)
+    run([app, image, 'readonly'])
+    assert sha(image) == before, 'read-only mount changed the image'
+    # Linux tools write into the image; the writer reads it and keeps going.
+    debugfs(image, 'mkdir lx-dir', write=True)
+    debugfs(image, f'write {ROOT / "README.md"} lx-dir/readme', write=True)
+    fsck_clean(image, label + ' after debugfs')
+    run([app, image, 'verify'])
+    run(['e2fsck', '-fyD', image], check=False)
+    fsck_clean(image, label + ' after e2fsck -D')
+    run([app, image, 'verify'])
+    run([app, image, 'extend'])
+    fsck_clean(image, label + ' after extend')
+    print(f'PASS round trip {label}: {out}; e2fsck -fn clean after write, debugfs, -D and extend', flush=True)
+
+
+def foreign_replay(app, tmp, checksum):
+    label = 'csum-v3' if checksum else 'no-checksum'
+    image = tmp / f'replay-{label}.img'
+    mkfs(image, '1024', BASE + (',metadata_csum' if checksum else ''), '8M')
+    data = tmp / 'payload.bin'
+    data.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3 * 1024)))
+    script = tmp / 'journal.cmd'
+    script.write_text(f'jo{" -c" if checksum else ""}\njw -b 6000,6001,6002 {data}\njw -r 6001\njc\n')
+    run(['debugfs', '-w', '-f', script, image])
+    assert 'needs_recovery' in run(['dumpe2fs', '-h', image]).stdout
+    run([app, image, 'reject-ro'])
+    theirs = tmp / f'replay-{label}-e2fsck.img'
+    shutil.copy(image, theirs)
+    result = run(['e2fsck', '-fy', theirs], check=False)
+    assert result.returncode in (0, 1), result.stdout
+    report = run([app, image, 'replay']).stdout
+    assert 'replayed=2 blocks=2 revoked=1' in report, report
+    fsck_clean(image, label + ' replay')
+    ours, reference = image.read_bytes(), theirs.read_bytes()
+    for block in (6000, 6001, 6002):
+        assert ours[block * 1024:(block + 1) * 1024] == reference[block * 1024:(block + 1) * 1024], block
+    assert ours[6000 * 1024:6001 * 1024] == data.read_bytes()[:1024]
+    assert ours[6001 * 1024:6002 * 1024] == bytes(1024)
+    print(f'PASS foreign JBD2 replay ({label}): read-only refused, 2 transactions, revoke honoured, '
+          'blocks equal to e2fsck replay', flush=True)
+
+
+def own_recovery(app, tmp, block_size, features, stride, mode):
+    label = f'own-recovery/{block_size}/{mode}'
+    image = tmp / f'own-{block_size}-{mode}.img'
+    mkfs(image, block_size, features, '8M')
+    cuts = tmp / f'cuts-{block_size}-{mode}'
+    cuts.mkdir()
+    print(run([app, image, 'commit-cuts', cuts, stride], mode=mode).stdout.strip(), flush=True)
+    count = 0
+    for cut in sorted(cuts.glob('commit-*.img')):
+        assert 'needs_recovery' in run(['dumpe2fs', '-h', cut]).stdout
+        theirs = cut.with_suffix('.e2fsck.img')
+        shutil.copy(cut, theirs)
+        result = run(['e2fsck', '-fy', theirs], check=False)
+        assert result.returncode in (0, 1), result.stdout
+        fsck_clean(theirs, f'{label} {cut.name} e2fsck-recovered')
+        mine = run([app, cut, 'tree']).stdout
+        fsck_clean(cut, f'{label} {cut.name} writer-recovered')
+        reference = run([app, theirs, 'tree']).stdout
+        if mine != reference:
+            raise SystemExit(f'FAIL {label} {cut.name}: recovered trees differ')
+        count += 1
+        cut.unlink()
+        theirs.unlink()
+    print(f'PASS {label}: {count} committed-not-checkpointed images; writer and e2fsck recover the same tree',
+          flush=True)
+
+
+def crash(app, tmp, block_size, features, size, mode, tag=''):
+    image = tmp / f'crash-{block_size}-{mode}{tag}.img'
+    mkfs(image, block_size, features, size)
+    work = tmp / f'crash-{block_size}-{mode}{tag}'
+    work.mkdir()
+    out = run([app, image, 'crash', work], mode=mode).stdout.strip().splitlines()
+    print(f'{out[-1]} [{block_size}-byte blocks{" " + tag if tag else ""}; {out[0]}; {out[1]}]', flush=True)
+
+
+def enospc(app, tmp, block_size, mode):
+    image = tmp / f'enospc-{block_size}-{mode}.img'
+    mkfs(image, block_size, PROFILES['csum-htree'], '8M')
+    out = run([app, image, 'enospc'], mode=mode).stdout.strip()
+    fsck_clean(image, f'enospc {block_size} {mode}')
+    check = run([app, image, 'enospc-verify'], mode=mode).stdout.strip()
+    print(f'{out} [{block_size}/{mode}]; {check}; e2fsck -fn clean', flush=True)
+
+
+def freeze(app, tmp, mode):
+    image = tmp / f'freeze-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'freeze'], mode=mode).stdout.strip()
+    header = run(['dumpe2fs', '-h', image]).stdout
+    assert 'needs_recovery' not in header and re.search(r'Journal start:\s+0\b', header), header
+    fsck_clean(image, f'freeze {mode}')
+    dumped = run(['debugfs', '-R', 'stat /sealed.txt', image]).stdout
+    assert re.search(r'Size: 12299\b', dumped), dumped
+    print(f'{out} [{mode}]; e2fsck -fn clean, journal empty', flush=True)
+
+
+def age(app, tmp, mode):
+    image = tmp / f'age-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'age'], mode=mode).stdout.strip()
+    fsck_clean(image, f'age {mode}')
+    print(f'{out} [{mode}]; e2fsck -fn clean', flush=True)
+
+
+def attributes(app, tmp, block_size, profile):
+    # Extended-attribute blocks (values too large for the inode) on a file,
+    # a hard-linked file, a sparse file and a block symlink; the writer
+    # mutates and releases them, e2fsck must stay silent and the kept
+    # attribute must read back.
+    label = f'attributes {profile}/{block_size}'
+    image = tmp / f'ea-{profile}-{block_size}.img'
+    mkfs(image, block_size, PROFILES[profile] + ',ext_attr', '64M', 16384)
+    run([app, image, 'write'])
+    value = tmp / 'ea-value.txt'
+    value.write_text(''.join(chr(97 + (i * 7) % 26) for i in range(900)))
+    for path in ('/big.bin', '/small.txt', '/sparse.bin', '/slow', '/many'):
+        debugfs(image, f'ea_set -f {value} {path} user.blob', write=True)
+    acl = re.search(r'File ACL: (\d+)', debugfs(image, 'stat /sparse.bin'))
+    assert acl and int(acl[1]), 'debugfs did not place an EA block'
+    fsck_clean(image, f'{label} after debugfs ea_set')
+    run([app, image, 'verify'])
+    out = run([app, image, 'attributes']).stdout.strip()
+    fsck_clean(image, f'{label} after writer mutations')
+    for path in ('/sparse-renamed.bin', '/many'):
+        got = run(['debugfs', '-R', f'ea_get {path} user.blob', image]).stdout
+        assert value.read_text() in got.replace('\n', ''), f'{label}: {path} lost its attribute'
+    print(f'{out} [{profile}/{block_size}]; attributes kept, e2fsck -fn clean', flush=True)
+
+
+def crc32c(crc, data):
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc
+
+
+def orphan_file(app, tmp, block_size):
+    # orphan_file (mke2fs 1.47): Linux's orphans live in the orphan file's
+    # blocks. A file is unlinked by debugfs with its inode left at link count
+    # zero and recorded in the orphan file (block checksum recomputed) with
+    # orphan_present set, as a crash would leave it. The writer must reclaim
+    # it like e2fsck -fy does and clear orphan_present.
+    label = f'orphan-file/{block_size}'
+    image = tmp / f'orphan-file-{block_size}.img'
+    argv = ['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-I', '256', '-O', 'orphan_file',
+            '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-m', '0', '-N', '16384', image, '64M']
+    run(argv)
+    run([app, image, 'write'])
+    fsck_clean(image, f'{label} after write')
+    ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /big.bin'))[1])
+    debugfs(image, 'unlink /big.bin', write=True)
+    debugfs(image, f'sif <{ino}> links_count 0', write=True)
+    debugfs(image, 'feature orphan_present', write=True)
+    stat = debugfs(image, 'stat <12>')
+    generation = int(re.search(r'Generation: (\d+)', stat)[1])
+    physical = int(run(['debugfs', '-R', 'bmap <12> 0', image]).stdout.split()[0])
+    size = int(block_size)
+    raw = bytearray(Path(image).read_bytes())
+    super_block = raw[1024:2048]
+    seed = crc32c(0xffffffff, bytes(super_block[0x68:0x78]))
+    seed = crc32c(crc32c(seed, (12).to_bytes(4, 'little')), generation.to_bytes(4, 'little'))
+    block = bytearray(raw[physical * size:(physical + 1) * size])
+    assert int.from_bytes(block[size - 8:size - 4], 'little') == 0x0b10ca04, 'orphan file block magic'
+    block[0:4] = ino.to_bytes(4, 'little')
+    entries = (size - 8) // 4 * 4
+    checksum = crc32c(crc32c(seed, physical.to_bytes(8, 'little')), bytes(block[:entries]))
+    block[size - 4:size] = checksum.to_bytes(4, 'little')
+    raw[physical * size:(physical + 1) * size] = block
+    Path(image).write_bytes(bytes(raw))
+    theirs = tmp / f'orphan-file-{block_size}.e2fsck.img'
+    shutil.copy(image, theirs)
+    result = run(['e2fsck', '-fy', theirs], check=False)
+    assert result.returncode in (0, 1), result.stdout
+    fsck_clean(theirs, f'{label} e2fsck-reclaimed')
+    mine = run([app, image, 'tree']).stdout
+    fsck_clean(image, f'{label} writer-reclaimed')
+    assert 'orphan_present' not in run(['dumpe2fs', '-h', image]).stdout, 'orphan_present still set'
+    if mine != run([app, theirs, 'tree']).stdout:
+        raise SystemExit(f'FAIL {label}: writer and e2fsck reclaim different trees')
+    print(f'PASS {label}: an orphan-file entry reclaimed like e2fsck -fy, orphan_present cleared, '
+          'e2fsck -fn clean', flush=True)
+
+
+def largedir(app, tmp, profile):
+    # large_dir: 350000 31-byte names in one directory on 1 KiB blocks need a
+    # second htree node level (debugfs: indirect levels 2).
+    image = tmp / f'largedir-{profile}.img'
+    mkfs(image, '1024', PROFILES[profile] + ',large_dir', '128M', 4096)
+    out = run([app, image, 'largedir', '350000']).stdout.strip()
+    levels = re.search(r'Indirect levels: (\d+)', debugfs(image, 'htree /huge'))
+    assert levels and levels[1] == '2', f'largedir {profile}: no second node level'
+    fsck_clean(image, f'largedir {profile}')
+    print(f'{out} [{profile}/1024; indirect levels 2]; e2fsck -fn clean', flush=True)
+
+
+def host_tree(top):
+    # The writer's `tree` lines for a host directory (lost+found added).
+    lines = ['d /lost+found links=2']
+
+    def fnv(data):
+        value = 1469598103934665603
+        for byte in data:
+            value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+        return value
+
+    for path in sorted(Path(top).rglob('*')):
+        name = '/' + str(path.relative_to(top))
+        if path.is_symlink():
+            target = os.readlink(path).encode()
+            lines.append(f'l {name} size={len(target)} links=1 hash={fnv(target):016x}')
+        elif path.is_dir():
+            links = 2 + sum(1 for child in path.iterdir() if child.is_dir() and not child.is_symlink())
+            lines.append(f'd {name} links={links}')
+        else:
+            data = path.read_bytes()
+            lines.append(f'f {name} size={len(data)} links={os.stat(path).st_nlink} hash={fnv(data):016x}')
+    return sorted(lines)
+
+
+def inline_data(app, tmp, block_size):
+    # inline_data: mke2fs -d lays small files and directories out inline (in
+    # i_block and system.data). The writer must read them exactly, then
+    # convert each one it changes; the same steps applied to the host tree
+    # give the expected result.
+    label = f'inline-data/{block_size}'
+    top = tmp / f'inline-tree-{block_size}'
+    for d in ('sub/deeper', 'empty', 'mixed', 'gone'):
+        (top / d).mkdir(parents=True)
+    (top / 'a.txt').write_text('tiny')
+    (top / 'b.txt').write_text('m' * 100)
+    (top / 'sub/c.txt').write_text('c' * 59)
+    (top / 'big.bin').write_text('B' * 5000)
+    (top / 'sub/deeper/d').write_text('x')
+    for i in (1, 2, 3):
+        (top / f'mixed/f{i}').write_text(f'f{i}')
+    os.symlink('a.txt', top / 'link')
+    # A second in-inode attribute beside system.data must survive conversion.
+    try:
+        os.setxattr(top / 'a.txt', 'user.keep', b'kept-value')
+        kept = True
+    except OSError:
+        kept = False
+    image = tmp / f'inline-{block_size}.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-I', '256', '-O', 'inline_data,orphan_file',
+         '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-N', '1024', '-d', top, image, '32M'])
+    inline = re.search(r'Flags: (0x[0-9a-f]+)', debugfs(image, 'stat /mixed'))
+    assert inline and int(inline[1], 16) & 0x10000000, f'{label}: mke2fs made no inline directory'
+    fsck_clean(image, f'{label} as made')
+    mine = sorted(l for l in run([app, image, 'tree']).stdout.splitlines() if l[:2] in ('d ', 'f ', 'l '))
+    if mine != host_tree(top):
+        raise SystemExit(f'FAIL {label}: the writer reads a different tree than mke2fs -d stored')
+    after = sorted(l for l in run([app, image, 'inline']).stdout.splitlines() if l[:2] in ('d ', 'f ', 'l '))
+    fsck_clean(image, f'{label} after conversions')
+    if kept:
+        got = run(['debugfs', '-R', 'ea_get /a.txt user.keep', image]).stdout
+        assert 'kept-value' in got, f'{label}: an in-inode attribute was lost in conversion'
+    with open(top / 'a.txt', 'a') as stream:
+        stream.write('+more')
+    data = bytearray((top / 'b.txt').read_bytes())
+    data[10:11] = b'X'
+    (top / 'b.txt').write_bytes(bytes(data))
+    with open(top / 'sub/c.txt', 'r+') as stream:
+        stream.truncate(10)
+    (top / 'mixed/f4').write_text('four')
+    (top / 'mixed/f1').unlink()
+    (top / 'mixed/f2').unlink()
+    os.rename(top / 'sub/deeper', top / 'empty/deeper')
+    (top / 'gone').rmdir()
+    if after != host_tree(top):
+        raise SystemExit(f'FAIL {label}: converted tree differs from the host steps')
+    print(f'PASS {label}: {len(mine)} nodes read inline, files and directories converted on change, '
+          'e2fsck -fn clean', flush=True)
+
+
+def interleave(app, tmp, mode):
+    # The OS SMP stress probe's file cycle, six workers interleaved one step
+    # at a time (the order a busy multi-process guest produces).
+    image = tmp / f'interleave-{mode}.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '64M', 4096)
+    out = run([app, image, 'interleave'], mode=mode).stdout.strip()
+    fsck_clean(image, f'interleave {mode}')
+    print(f'{out} [{mode}]; e2fsck -fn clean', flush=True)
+
+
+def defaults(app, tmp):
+    # mke2fs -t ext4 with this host's defaults (64bit, metadata_csum,
+    # flex_bg, ...) plus orphan_file, as the pinned e2fsprogs 1.47.2 makes it.
+    image = tmp / 'defaults.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-O', 'orphan_file', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+         '-N', '16384', image, '64M'])
+    out = run([app, image, 'write']).stdout.strip().splitlines()[-1]
+    fsck_clean(image, 'mke2fs defaults after write')
+    run([app, image, 'verify'])
+    features = re.search(r'Filesystem features:\s+(.*)', run(['dumpe2fs', '-h', image]).stdout)[1]
+    print(f'PASS mke2fs defaults round trip: {out}; e2fsck -fn clean [{features}]', flush=True)
+
+
+def refusals(app, tmp):
+    unsupported = tmp / 'bigalloc.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-O', 'bigalloc', '-C', '16384', unsupported, '64M'])
+    print(run([app, unsupported, 'reject']).stdout.strip() + ' [bigalloc]', flush=True)
+    bad = tmp / 'bad-csum.img'
+    mkfs(bad, '1024', PROFILES['csum-htree'], '8M')
+    raw = bytearray(bad.read_bytes())
+    raw[1024 + 0x78] ^= 0x5a  # s_volume_name, outside the checksum field
+    bad.write_bytes(raw)
+    print(run([app, bad, 'reject']).stdout.strip() + ' [corrupt superblock checksum]', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
+    parser.add_argument('--sanitize', action='store_true')
+    parser.add_argument('--output', type=Path, help='keep the binary and images in this new directory')
+    parser.add_argument('--quick', action='store_true', help='one block size per lane, smaller matrix')
+    args = parser.parse_args()
+    for tool in ('mke2fs', 'e2fsck', 'debugfs', 'dumpe2fs'):
+        if not shutil.which(tool):
+            raise SystemExit(f'missing tool: {tool}')
+    context = tempfile.TemporaryDirectory(prefix='ok-ext4-durable-') if not args.output else None
+    tmp = Path(context.name) if context else args.output.resolve()
+    if not context:
+        tmp.mkdir(parents=True, exist_ok=False)
+    app = tmp / 'ext4-durable-test'
+    flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
+             '-DOK_ARCH_TARGET_X86_64', '-I' + str(ROOT / 'include')]
+    if args.sanitize:
+        flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+    run([args.cxx, *flags, *(ROOT / s for s in SOURCES), '-o', app])
+    print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    sizes = ['1024', '4096'] if args.quick else ['1024', '2048', '4096']
+    for block_size in sizes:
+        for profile, features in PROFILES.items():
+            if args.quick and profile == 'plain-journal' and block_size != '1024':
+                continue
+            round_trip(app, tmp, block_size, profile, features)
+    # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a
+    # multi-block descriptor table), with 32- and 64-byte descriptors.
+    for profile in ('linux-like', 'wide', 'uninit'):
+        round_trip(app, tmp, '1024', profile, PROFILES[profile], size='300M')
+    # The write-through and per-operation policies keep their own round trip.
+    for mode in ('nocache', 'per-op'):
+        round_trip(app, tmp, '4096', 'csum-htree', PROFILES['csum-htree'], mode)
+    for checksum in (True, False):
+        foreign_replay(app, tmp, checksum)
+    own_recovery(app, tmp, '1024', PROFILES['csum-htree'], 3, 'per-op')
+    own_recovery(app, tmp, '1024', PROFILES['csum-htree'], 1, 'batched')
+    own_recovery(app, tmp, '4096', PROFILES['plain-journal'], 9, 'per-op')
+    for mode in ('batched', 'nocache', 'per-op'):
+        crash(app, tmp, '1024', PROFILES['csum-htree'], '4M', mode)
+    crash(app, tmp, '1024', PROFILES['wide'], '4M', 'batched', 'wide')
+    crash(app, tmp, '1024', PROFILES['uninit'], '4M', 'batched', 'uninit')
+    if not args.quick:
+        for mode in ('batched', 'per-op'):
+            crash(app, tmp, '4096', PROFILES['linux-like'], '8M', mode)
+    for mode in ('batched', 'nocache', 'per-op'):
+        enospc(app, tmp, '1024', mode)
+    for mode in ('batched', 'per-op'):
+        freeze(app, tmp, mode)
+    for mode in ('batched', 'nocache'):
+        age(app, tmp, mode)
+    for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
+        attributes(app, tmp, block_size, profile)
+    for block_size in ('4096', '1024'):
+        orphan_file(app, tmp, block_size)
+    for profile in ('csum-htree', 'plain-journal'):
+        largedir(app, tmp, profile)
+    for block_size in ('4096', '1024'):
+        inline_data(app, tmp, block_size)
+    for mode in ('batched', 'nocache', 'per-op'):
+        interleave(app, tmp, mode)
+    defaults(app, tmp)
+    refusals(app, tmp)
+    print('PASS hosted durable ext4 lanes (scope=model; no guest or hardware)', flush=True)
+
+
+if __name__ == '__main__':
+    main()

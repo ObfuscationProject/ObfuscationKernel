@@ -116,9 +116,9 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 ## ABI history
 
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
-ABI87 (`git diff 355d0be.. -- include/`, feat/module-loader over main's
-smp-scaling at ABI85). ABI86 is `feat/storage-durable` and ABI87
-`feat/module-loader`, which merge first; this branch sits on them as 88:
+ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
+storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
+`feat/module-loader`, which merges first; this branch sits on them as 88:
 
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
@@ -165,11 +165,11 @@ compile-time assertions and the SDK contract tests move to 88, refuse 84,
 85, 86, 87 and 89, and keep refusing the older values they listed. The OS
 requires 88.
 
-ABI87 (`module-loader`, WT2.5) changes exported declarations against ABI85
-(`git diff 65fe7cc.. -- include/`, main with smp-scaling); UAPI stays 0.17.0
-(no define, record or number changes). ABI86 is taken by `feat/storage-durable`,
-which merges first; this branch sits on it as 87, and `feat/display-input-*`
-moves to 88:
+ABI87 (`module-loader`, WT2.5) changes exported declarations against ABI86
+(`git diff 608d891.. -- include/`, main with storage-durable); UAPI stays
+0.17.0 (no define, record or number changes). It was restacked onto 87 while
+`feat/storage-durable` held 86 and merged first; `feat/display-input-*` moves
+to 88:
 
 - Native modules. New `ok/core/module_abi.hpp` (the module descriptor,
   `OK_NATIVE_MODULE`, `OK_MODULE_EXPORT`, `ModuleDeviceClass`,
@@ -199,6 +199,45 @@ moves to 88:
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 87, refuse 84, 85,
 86 and 88, and keep refusing the older values they listed. The OS requires 87.
+
+ABI86 (`storage-durable`, WT2.4) changes exported declarations against ABI85
+(`smp-scaling`; `git diff 65fe7cc.. -- include/`); UAPI stays 0.17.0 (no
+define, record or number changes). It was planned as 85 alongside
+`feat/smp-scaling`, which merged first and holds 85; this branch restacked
+onto 86. Module-loader moves to 87 and display-input to 88.
+
+- ext4 writer. `ok/fs/ext4/layout.hpp`: `Ext4FileSystem` gains the durable
+  (journalled) profile: the public `durable_report()` and the
+  `Ext4WriterProfile`/`Ext4DurableReport` types; private journal, transaction
+  (64 staged blocks), checksum-seed, hash-seed and feature state change the
+  object's size and layout; `finish_operation` takes the action's outcome, so
+  the inline `operation` template commits or aborts the transaction; `map`
+  takes an optional owner for extent-block checksum verification; the private
+  directory helpers take the directory's inode number.
+  The same generation also carries the write-back, batching and seal work:
+  `Ext4MountOptions` gains `page_memory`, `cache_pages`, `batch_operations`
+  and `batch_seconds`; `Ext4DurableReport` gains batching, write-back, staged
+  and frozen fields; `Ext4FileSystem` gains `commit_due()`, `retain_root()`
+  and `freeze_clean()` and a mounted-root retention domain (layout change);
+  `Ext4Node` holds a `FilePageCache` (touched only under the filesystem's
+  `fs_provider` gate). `ok/fs/page_cache.hpp` adds `set_storage_page_memory()` and
+  `storage_page_memory()`; `ok/fs/mount_retention.hpp` lets `Ext4FileSystem`
+  issue mounted-root references.
+  Later in the same generation: `commit_due(u64 now_ns)` replaces
+  `commit_due()`; `ok/fs/page_cache.hpp` adds `StorageHousekeeping`,
+  `set_storage_housekeeping()` and `run_storage_housekeeping()`;
+  `ok/arch/execution.hpp` adds `release_idle_tables()` and
+  `ok/arch/execution_spaces.hpp` `SpaceTable::release_idle()`; the D11
+  format work changes the private layout of `Ext4FileSystem` (1024-group
+  layout table, descriptor size, orphan file, largedir). No new number.
+- Behaviour. A volume with an internal journal is now mounted by the durable
+  writer (JBD2 ordered mode, recovery, orphan list, `metadata_csum`, extent tree
+  growth, htree directories); volumes without one keep the legacy writer.
+  Journalled disks previously refused by `Ext4FileSystem` are accepted.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 86, refuse 84, 85
+and 87, and keep refusing the older values they listed.
 
 ABI85 (`smp-scaling`, the P2 follow-up to WT2.1) changes exported
 declarations against ABI84 (`git diff 788ada8.. -- include/`); UAPI stays

@@ -24,7 +24,7 @@ def main():
     source = out / 'source'
     files = {path for path in (root / 'include').rglob('*') if path.is_file()}
     files.update(root / name for name in (
-        'src/fs/ext4.cpp', 'src/fs/ext4_fs.cpp', 'tests/host/filesystem_parser_bounds.cpp',
+        'src/fs/ext4.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'src/fs/ext4/checksum.hpp', 'src/fs/ext4/dirent.hpp', 'src/fs/ext4/htree_hash.hpp', 'tests/host/filesystem_parser_bounds.cpp',
         'tests/host/filesystem_parser_bounds_xmake.lua', 'tests/host/ext4_realtime_model.cpp',
         'tests/host/ext4_realtime_model.hpp', 'scripts/test_ext4_bounds.py'))
     record = dict(status='running', scope='Hosted parser and directory I/O rejection; no guest or crash-recovery evidence',

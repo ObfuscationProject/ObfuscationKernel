@@ -22,7 +22,7 @@ TESTS = (
     ("vfs-ext4-release-integration", "tests/host/vfs_ext4_release_integration_tests.cpp"),
     ("simplefs-provider-gate", "tests/host/provider_gate_tests.cpp"),
 )
-SOURCES = ("src/fs/ext4_fs.cpp", "src/fs/vfs.cpp", "src/fs/simplefs.cpp", "tests/host/ext4_realtime_model.cpp")
+SOURCES = ("src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp", "src/fs/ext4_extent_tree.cpp", "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp", "src/fs/ext4_inline.cpp", "src/fs/page_cache.cpp", "src/memory/memory.cpp", "src/memory/slab.cpp", "src/memory/physical_map.cpp", "src/fs/vfs.cpp", "src/fs/simplefs.cpp", "tests/host/ext4_realtime_model.cpp")
 
 
 def main():

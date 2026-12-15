@@ -11,7 +11,18 @@ The ext4 and JBD2 mechanisms are declared in eight layered module headers under
 [`include/ok/fs/ext4/README.md`](../../include/ok/fs/ext4/README.md) lists the
 modules, their layering and the private partials.
 
-## Supported on-disk format
+## Writer profiles
+
+A volume with an internal journal selects the **durable** profile: JBD2
+ordered-mode transactions, mount-time recovery and the orphan list,
+`metadata_csum`, extent tree growth, htree directories, `flex_bg`,
+`resize_inode` and uninitialised groups. Its admission rules, transaction
+protocol, slice plan and evidence are in
+[EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). The rest of
+this page describes the **legacy** profile, which a volume without a journal
+keeps unchanged.
+
+## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 
@@ -24,10 +35,11 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 - Regular files, symbolic links and ordinary linear directories; Linux-layout 32-bit uid/gid updates; other creator OS layouts are rejected.
 - 128 cached nodes, 31-byte component names, 64-entry directory listing buffers.
 
-Journal/JBD2 replay, metadata checksums, 64-bit group descriptors, indexed
-directories, bigalloc and inline data are not implemented. Unsupported feature bits are rejected before any
-write. The default modern `mke2fs -t ext4` feature set is therefore not writable
-by this implementation. ObfuscationOS `tools/mkext4.py` produces the supported
+In this profile journal replay, metadata checksums, indexed directories,
+64-bit group descriptors, bigalloc and inline data are not implemented (the
+durable profile adds the first three). Unsupported feature bits are rejected
+before any write. The default modern `mke2fs -t ext4` feature set (`64bit`,
+`orphan_file`) is not writable by either profile. ObfuscationOS `tools/mkext4.py` produces the supported
 format explicitly, with initialized inode tables and no journal.
 
 ## Symbolic links

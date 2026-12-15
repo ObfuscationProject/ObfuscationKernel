@@ -65,7 +65,7 @@ has them all.
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per RAM filesystem | Parent links and child arrays; create, unlink, rename and link |
-| 40 | `page_cache` | A | per cache | Reserved: `FilePageCache` has no users yet |
+| 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
@@ -116,6 +116,19 @@ own, and the transmit backlog (`net_stack`, 38) is not touched.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
+
+**ext4 durable writer (storage-durable).** The batch, undo record, journal,
+write-back page caches and their charge account are filesystem state under
+`fs_provider` (18). Write-back allocates frames and slab entries under
+`frame` (74) and `slab` (72) while holding the gate. The storage
+housekeeping hook (`fs::run_storage_housekeeping`) runs in CPU 0's main loop
+in the window where the loop has released the BKL, and enters the gate
+through `commit_due()`; its hook pointer and last-run time are touched only
+by that loop. The shutdown seal's `freeze_clean()` takes the gate under the
+BKL after every other CPU stopped. The fixed address-space slot tables
+(x86_64, aarch64, rv64) are released at shutdown retirement under
+`arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
+CPU executes user code.
 
 **Unranked.** These are outside the order and the lock-debug record:
 

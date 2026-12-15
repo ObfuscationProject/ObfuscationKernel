@@ -11,7 +11,10 @@ sibling threads, token possession and a process name never grant authority.
 
 Wire actions are HALT1, REBOOT2 and POWEROFF3, independent of the private C++
 enum ordering. Unknown actions and malformed words return EINVAL. Defined but
-unqualified actions return EOPNOTSUPP. HALT retains the x86_64 backend. The
+unqualified actions return EOPNOTSUPP. HALT retains the x86_64 backend; the
+other nine profiles select a CPU hold backend when compiled for their target
+(interrupts masked, then the profile's wait instruction, a spin on mips and
+ppc, for ever), so HALT is admitted on all ten. The
 optional reboot backend requires an explicit x86_64 PC/8042 build policy, and
 the optional poweroff backend requires an explicit x86_64 QEMU PIIX4 PM policy.
 The ABI remains available on all ten Kernel profiles.

@@ -45,6 +45,7 @@ bool supported() noexcept
     return false;
 }
 OwnershipReport ownership_report() noexcept { return {}; }
+Status release_idle_tables() noexcept { return {}; }
 Status initialize()
 {
     return Status::unsupported();
