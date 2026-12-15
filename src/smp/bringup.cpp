@@ -291,6 +291,24 @@ void boot_hotplug_check(Kernel &kernel)
     console(verdict(delivered));
     console("\n");
 }
+
+// Debug test point with every secondary online: a code publication (the
+// module loader's, ok/arch/code_publication.hpp) reaches every other online
+// CPU through its IPI, and each synchronizes its instruction fetch with it.
+void code_sync_check()
+{
+    // Republishing a range of existing kernel text changes nothing it holds.
+    arch::publish_kernel_code(reinterpret_cast<uptr>(&code_sync_check), 64);
+    const auto online = online_cpus();
+    const bool synchronized = wait_for([] { return arch::published_code_pending() == 0; }, ping_timeout_ns);
+    console("OK_SMP_CODE_SYNC scope=hardware cpus=");
+    console_number(online);
+    console(" pending=");
+    console_number(arch::published_code_pending());
+    console(" code_sync=");
+    console(synchronized ? std::string_view{"pass"} : std::string_view{"fail"});
+    console("\n");
+}
 #endif
 
 } // namespace
@@ -402,6 +420,7 @@ Status start_secondary_cpus(Kernel &kernel)
     hotplug_attach(kernel);
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START)
     boot_hotplug_check(kernel);
+    code_sync_check();
 #endif
     return Status::success();
 }

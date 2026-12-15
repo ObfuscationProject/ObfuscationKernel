@@ -516,6 +516,56 @@ Planned module ABI 87 (86 is storage-durable).
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
+Module ABI 87 on the branch over main's 86 (storage-durable, merged after
+smp-scaling's 85); `feat/display-input-uapi` moves to 88. The loader stays under the big kernel lock (see
+`docs/modules/locking.md`, Modules). Design and
+behavior: `docs/modules/native-module-loader.md`.
+
+Slices (status as of the branch head):
+
+- S1 engine (landed): `src/core/module_elf.hpp`, header-only ELF ET_REL parser,
+  page-classed layout (text | rodata | data | bss, stubs ending text, GOT
+  ending data) and the per-profile relocation rules, selected statically by
+  `arch::configured_architecture()`: i386 REL, x86_64 RELA, AArch64 RELA, Arm
+  A32 REL, RV32/RV64 RELA (PCREL_HI20/LO12 pairing), LoongArch64 RELA, MIPS o32
+  REL (HI16/LO16 pairing) and n64 RELA, PowerPC RELA. Out-of-range branches to
+  imports go through per-profile stubs (x86_64, AArch64, Arm, LoongArch, MIPS,
+  PowerPC). Model test `scripts/test_module_loader.py`: relocation numbers
+  against `<elf.h>`, and the fixture modules relocated on all ten profiles
+  byte-identical to GNU ld placing the same sections, plus stub decoding for
+  far imports.
+- S2 loader (landed): `ok::NativeModuleLoader` (`ok/core/module_loader.hpp`):
+  descriptor and ABI check from the file bytes before any allocation, frames
+  from the kernel allocator under a 16 MiB budget, kernel export table
+  (`src/core/module_exports.cpp`, `OK_MODULE_EXPORT`) plus live-module exports
+  as the symbol registry, dependency reference counts from resolved imports,
+  constructor tables, published devices with consumer references, unload
+  refused while a dependent module, a device reference or a bound interrupt
+  handler reaches the module, per-profile instruction-cache publication
+  (`ok/arch/code_publication.hpp`), and loading by VFS path through the
+  existing `load_external_kernel_module`.
+- S3 guest evidence (landed): the debug kernel embeds two fixture modules
+  built with the SDK module flags; the `module-loader` test point loads,
+  relocates and executes them, checks every refusal and the frame balance and
+  prints `OK_MODULE_LOADER scope=hardware`; `scripts/qemu_test.py` requires it
+  on all ten profiles.
+- S4 SDK contract (landed): manifest `module_profile` `okmod-elf-rel-v1`,
+  `module_cxxflags`, `module_ldflags` and `module/exports.txt` read from the
+  shipped kernel ELF; ABI 87 markers, exporter and contract tests.
+- S5 OS consumer (paired OS worktree): drivers built as modules against the
+  SDK, loaded through the kernel loader from the boot archive.
+- Pre-PR (landed): code publication reaches every CPU on the SMP profiles
+  (x86_64, aarch64, rv64): a generation, an IPI, and cpuid, isb or fence.i on
+  each CPU before it can next reach module code (kernel-lock acquisition, the
+  return from user mode, IPIs, interrupt handler calls, device acquisition).
+  The debug SMP boot checks it (`OK_SMP_CODE_SYNC`).
+- Remaining (not on this branch): W^X module mappings (the classes are already
+  page-separated, but no profile has a per-page kernel mapping layer yet; see
+  the loader document), module signatures, module parameters, an unload
+  request path from user space,
+  Linux `.ko` adaptation (OS-owned, on top of this loader), and address-range
+  liveness checks for kernel registries other than interrupt lines (timers,
+  wait queues, kernel processes) once modules use them.
 
 ### WT2.6 `feat/display-input-uapi` (L)
 

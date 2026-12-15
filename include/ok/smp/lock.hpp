@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/arch/arch.hpp"
+#include "ok/core/kernel_state.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/smp.hpp"
 
@@ -109,7 +110,7 @@ struct LockViolation
 
 using LockViolationHandler = void (*)(const LockViolation &) noexcept;
 // Null only counts violations; a diagnostic hook may log or panic instead.
-inline constinit LockViolationHandler lock_violation_handler{};
+OK_KERNEL_STATE LockViolationHandler lock_violation_handler OK_KERNEL_STATE_INIT({});
 
 inline constexpr usize lock_debug_capacity = 12;
 
@@ -135,7 +136,7 @@ struct alignas(64) CpuMode
     // Times this CPU started a wait (SpinningScope that set the bit).
     std::atomic<uptr> spins{};
 };
-inline constinit std::array<CpuMode, max_cpus> cpu_modes{};
+OK_KERNEL_STATE std::array<CpuMode, max_cpus> cpu_modes OK_KERNEL_STATE_INIT({});
 
 [[nodiscard]] inline u32 cpu_mode(CpuId cpu) noexcept
 {
@@ -162,7 +163,7 @@ inline void clear_cpu_mode(CpuId cpu, u32 bits) noexcept
 // line routed here is not stalled behind the spin. Installed once by the
 // runtime where device lines reach secondary CPUs; unset, it does nothing.
 using SpinService = void (*)();
-inline constinit SpinService spin_service{};
+OK_KERNEL_STATE SpinService spin_service OK_KERNEL_STATE_INIT({});
 
 inline void serve_while_spinning() noexcept
 {
@@ -318,7 +319,7 @@ struct alignas(64) LockStatCpu
     std::array<std::atomic<uptr>, lock_stat_count> acquired{};
     std::array<std::atomic<uptr>, lock_stat_count> contended{};
 };
-inline constinit std::array<LockStatCpu, max_cpus> lock_stat_cpus{};
+OK_KERNEL_STATE std::array<LockStatCpu, max_cpus> lock_stat_cpus OK_KERNEL_STATE_INIT({});
 
 inline void count_lock_contended(LockRank rank, CpuId cpu) noexcept
 {
@@ -368,7 +369,7 @@ struct alignas(64) CheckCpu
     // The first failed check's site on this CPU, for the report.
     std::atomic<const char *> first_site{};
 };
-inline constinit std::array<CheckCpu, max_cpus> check_cpus{};
+OK_KERNEL_STATE std::array<CheckCpu, max_cpus> check_cpus OK_KERNEL_STATE_INIT({});
 
 inline void count_check(KernelCheck check, const char *site) noexcept
 {
@@ -409,7 +410,7 @@ struct LockDebugCpu
 inline constexpr bool lock_debug_enabled = true;
 // Each record is touched only by its own CPU, with interrupts masked by the
 // caller or by RankedSpinGuard.
-inline constinit std::array<LockDebugCpu, max_cpus> lock_debug_cpus{};
+OK_KERNEL_STATE std::array<LockDebugCpu, max_cpus> lock_debug_cpus OK_KERNEL_STATE_INIT({});
 #else
 inline constexpr bool lock_debug_enabled = false;
 #endif

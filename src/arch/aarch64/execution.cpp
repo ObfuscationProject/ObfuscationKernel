@@ -1,3 +1,4 @@
+#include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
@@ -668,6 +669,8 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     ok_arm_execution_enter(&frame);
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     select_kernel_root();
+    // Records this CPU's synchronization with module code published meanwhile.
+    arch::synchronize_published_code();
     cpu.executing = false;
     cpu.active_frame = nullptr;
     cpu.resume_sp = 0;

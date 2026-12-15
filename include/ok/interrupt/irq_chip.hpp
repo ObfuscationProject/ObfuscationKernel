@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/code_publication.hpp"
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
 #include "ok/interrupt/interrupt.hpp"
@@ -330,6 +331,22 @@ template <IrqChip Chip> class IrqRouter final : private NonCopyable
     {
         return line < max_irq_lines && lines_[line].count != 0;
     }
+    // Handlers whose function or context lies in [begin, begin + size): the
+    // module loader refuses to free memory a bound line can still enter.
+    [[nodiscard]] usize handlers_within(uptr begin, usize size)
+    {
+        Guard guard(lock_);
+        usize found = 0;
+        for (const auto &entry : lines_)
+            for (usize i = 0; i < entry.count; ++i)
+            {
+                const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
+                const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
+                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size))
+                    ++found;
+            }
+        return found;
+    }
     // The CPU a bound line is delivered to.
     [[nodiscard]] smp::CpuId target(IrqLine line) const
     {
@@ -411,6 +428,9 @@ template <IrqChip Chip> class IrqRouter final : private NonCopyable
                     handlers = entry.handlers;
                     count = entry.count;
                 }
+                // A handler may be module code bound since this CPU last
+                // synchronized (ok/arch/code_publication.hpp).
+                arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                     handlers[i].handler(handlers[i].context, line);
                 Guard guard(lock_);

@@ -1,3 +1,4 @@
+#include "ok/arch/code_publication.hpp"
 #include "ok/arch/smp.hpp"
 
 #include "ok/boot/fdt.hpp"

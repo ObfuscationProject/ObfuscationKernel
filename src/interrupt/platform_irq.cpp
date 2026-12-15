@@ -702,6 +702,11 @@ bool platform_irq_bound(IrqLine line)
     return router.bound(line);
 }
 
+usize platform_irq_handlers_within(uptr begin, usize size)
+{
+    return router.handlers_within(begin, size);
+}
+
 Result<PlatformLine> virtio_mmio_line(usize slot)
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))

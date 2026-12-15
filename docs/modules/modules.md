@@ -19,7 +19,7 @@ Each module exposes a `ModuleManifest` with:
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 87 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -106,7 +106,49 @@ Roadmap tests cover:
   restart;
 - the built-in module graph used by the kernel debug suite.
 
+## Executable native modules
+
+Built-in modules above are linked into the image. Executable modules (ELF
+relocatable objects placed, relocated and initialized at run time, with
+dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
+`native-module-loader.md`.
+
 ## ABI history
+
+ABI87 (`module-loader`, WT2.5) changes exported declarations against ABI86
+(`git diff 608d891.. -- include/`, main with storage-durable); UAPI stays
+0.17.0 (no define, record or number changes). It was restacked onto 87 while
+`feat/storage-durable` held 86 and merged first; `feat/display-input-*` moves
+to 88:
+
+- Native modules. New `ok/core/module_abi.hpp` (the module descriptor,
+  `OK_NATIVE_MODULE`, `OK_MODULE_EXPORT`, `ModuleDeviceClass`,
+  `NativeModuleContext` and the publish, withdraw and log calls) and
+  `ok/core/module_loader.hpp` (`NativeModuleLoader`, `ModuleExportRecord`,
+  `kernel_module_exports`, `ModuleDeviceRef`, `NativeModuleInfo`, loading by
+  VFS path).
+- Code publication. New `ok/arch/code_publication.hpp`
+  (`arch::publish_kernel_code`, `published_code_pending` and the inline
+  `synchronize_published_code` with its generation counters).
+  `ok/smp/kernel_lock.hpp` (`bkl_lock`, `bkl_try_lock`), `ok/smp/bringup.hpp`
+  (`receive_ipi`) and `ok/interrupt/irq_chip.hpp` (`IrqRouter::drain`, before
+  handler calls) call it; on x86_64, aarch64 and rv64 it synchronizes
+  instruction fetch with code published since the CPU last did.
+- Interrupts. `ok/interrupt/irq_chip.hpp` gains
+  `IrqRouter::handlers_within` (no layout change) and
+  `ok/interrupt/platform.hpp` `platform_irq_handlers_within`.
+- SDK manifest. `module_profile` (`okmod-elf-rel-v1`), `module_cxxflags`,
+  `module_ldflags` and `module_exports` (`module/exports.txt`, the kernel
+  export table's linkage names). Adding an export widens the module ABI. The
+  table includes `interrupt::wait_for_line` and the lock machinery's shared
+  state (`smp::lock_violation_handler`, `cpu_modes`, `spin_service`,
+  `lock_stat_cpus`, `check_cpus`, `lock_debug_cpus` in debug builds), which the
+  new `ok/core/kernel_state.hpp` (`OK_KERNEL_STATE`) declares extern in module
+  builds (`-DOK_NATIVE_MODULE_BUILD` in `module_cxxflags`).
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 87, refuse 84, 85,
+86 and 88, and keep refusing the older values they listed. The OS requires 87.
 
 ABI86 (`storage-durable`, WT2.4) changes exported declarations against ABI85
 (`smp-scaling`; `git diff 65fe7cc.. -- include/`); UAPI stays 0.17.0 (no

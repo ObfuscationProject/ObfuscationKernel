@@ -1,3 +1,4 @@
+#include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
@@ -484,6 +485,7 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     }
     ok_rv64_enter_native(&frame, satp, &trap, stack_top, fence);
     cpu.executing.store(false, std::memory_order_release);
+    arch::synchronize_published_code();
     complete_irq(trap, cpu);
     // The assembly restored the masked status; re-enable only on the service stack.
     asm volatile("csrs mstatus, %0" : : "r"(saved_status & uptr{8}) : "memory");
