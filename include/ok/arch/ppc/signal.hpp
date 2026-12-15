@@ -512,10 +512,11 @@ class Ppc32ImageAdmission final
   public:
     [[nodiscard]] static Ppc32ImageAdmission inspect(
         arch::execution::ppc32_private::Capability cpu,std::span<const std::byte> prefix,u64 file_bytes,
-        ppc32_elf_admission::Personality personality,ppc32_elf_admission::RuntimeProfile profile) noexcept
+        ppc32_elf_admission::Personality personality,ppc32_elf_admission::RuntimeProfile profile,
+        ppc32_elf_admission::Linkage linkage=ppc32_elf_admission::Linkage::static_executable) noexcept
     {
         Ppc32ImageAdmission out;
-        if(!cpu.current() || !ppc32_elf_admission::admit(prefix,file_bytes,personality,profile).ok()) return out;
+        if(!cpu.current() || !ppc32_elf_admission::admit(prefix,file_bytes,personality,profile,linkage).ok()) return out;
         out.cpu_=cpu;out.personality_=personality;out.admitted_=true;return out;
     }
     [[nodiscard]] bool valid(arch::execution::ppc32_private::Capability cpu) const noexcept
