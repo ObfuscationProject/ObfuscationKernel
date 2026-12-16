@@ -25,9 +25,40 @@ void advance(Kernel &kernel)
     boundary_kernel = &kernel;
     if (setjmp(boundary_escape) == 0) ok::detail::desktop_loop(false);
 }
-void setup(Kernel &kernel)
+// A distribution whose NIC retirement is qualified: it admits shutdown and
+// stops its producers once. The kernel's own network owners stay the subject.
+class NetworkExtension final : public KernelExtension
 {
-    CHECK(kernel.boot({}));
+  public:
+    static constexpr net::NativeUdpLink link{{2, 0x11, 0x22, 0x33, 0x44, 0x55},
+        {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
+    Result<net::NativeUdpLink> network_link(Kernel &) override { ++links; return link; }
+    Status network_try_transmit(Kernel &, std::span<const std::byte>) override
+    { ++submissions; return transmit; }
+    Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel &, usize) override
+    {
+        if (poll_failure != StatusCode::ok) return Status{poll_failure, "hosted NIC failure"};
+        return net::NativeUdpTransmitState{0, 8};
+    }
+    Result<usize> network_receive(Kernel &kernel, std::span<std::byte>) override
+    {
+        // The poller is active here: its own pass is never shutdown-qualified.
+        if (probe_during_poll) during_poll = kernel.shutdown_preflight_producers();
+        return Status::would_block();
+    }
+    Status shutdown_preflight(Kernel &) override { ++preflights; return {}; }
+    Status shutdown_stop_producers(Kernel &) override { ++stops; return {}; }
+    usize links{}, submissions{}, preflights{}, stops{};
+    Status transmit{}, during_poll{};
+    StatusCode poll_failure{StatusCode::ok};
+    bool probe_during_poll{};
+};
+NetworkExtension network;
+
+void setup(Kernel &kernel, KernelExtension *extension = nullptr)
+{
+    KernelConfig config{}; config.extension = extension;
+    CHECK(kernel.boot(config));
     CHECK(native::activate_pool());
     CHECK(native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
@@ -300,6 +331,94 @@ void reboot_preflight(Kernel &kernel)
     advance(kernel);
     CHECK(boundary_status.code() == StatusCode::busy && arch::hosted_power::preflights == before);
 }
+i64 call(Kernel &kernel, syscall::Number number, std::array<uptr, 6> arguments)
+{
+    hw::Syscall request{static_cast<uptr>(number), arguments};
+    bool complete = true;
+    const auto result = native::dispatch(kernel, kernel.scheduler().current_pid(), request, complete);
+    CHECK(complete);
+    return result;
+}
+i32 udp_socket(Kernel &kernel)
+{
+    const auto fd = call(kernel, syscall::Number::socket, {OK_AF_INET, OK_SOCK_DGRAM, 0, 0, 0, 0});
+    CHECK(fd >= 3 && kernel.native_udp().configured() && network.links == 1);
+    return static_cast<i32>(fd);
+}
+// Halt after the preflight admitted the kernel's network state: the whole
+// coordinator runs, the extension is stopped once and storage is sealed.
+void network_halt(Kernel &kernel)
+{
+    CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
+    advance(kernel);
+    CHECK(boundary_status && boundary_action == SystemPowerAction::halt);
+    CHECK(storage_seals == 1 && sealed_action == SystemPowerAction::halt && network.stops == 1);
+    CHECK(native::shutdown_report(kernel).retirement_completed && kernel.native_udp().active_sockets() == 0);
+}
+// The reported case: a program used a UDP socket (libuuid's MAC lookup) and
+// closed it. The configured link alone must not refuse the halt.
+void udp_closed(Kernel &kernel)
+{
+    const auto fd = udp_socket(kernel);
+    CHECK(kernel.native_udp().active_sockets() == 1);
+    CHECK(kernel.posix().close(fd) && kernel.native_udp().active_sockets() == 0);
+    CHECK(kernel.poll_network() && kernel.native_udp_executor().activated());
+    CHECK(kernel.shutdown_preflight_producers());
+    CHECK(prepare(kernel) == 1 && network.preflights == 2);
+    network_halt(kernel);
+}
+// An idle endpoint of the original init is closed by native retirement and
+// the resource drain, which the producer check verifies after the drain.
+void udp_open(Kernel &kernel)
+{
+    static_cast<void>(udp_socket(kernel));
+    CHECK(kernel.poll_network());
+    CHECK(prepare(kernel) == 1 && kernel.native_udp().active_sockets() == 1);
+    network_halt(kernel);
+}
+// Accepted frames the NIC has not taken yet, and the poller's own pass, are
+// in-flight work: PREPARE is refused (EBUSY) until the backlog drained.
+void udp_inflight(Kernel &kernel)
+{
+    const auto fd = udp_socket(kernel);
+    network.probe_during_poll = true;
+    CHECK(kernel.poll_network() && network.during_poll.code() == StatusCode::busy);
+    network.probe_during_poll = false;
+    network.transmit = Status::would_block("hosted NIC ring is full");
+    const std::array<std::byte, 64> frame{};
+    CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().size() == 1);
+    CHECK(kernel.posix().close(fd));
+    CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::busy);
+    CHECK(prepare(kernel) == -16 && commit(kernel) == -22);
+    unchanged(kernel, 0);
+    network.transmit = {};
+    CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    CHECK(prepare(kernel) == 1);
+    network_halt(kernel);
+}
+// TCP owners stay refused; a closed stream leaves only the network clock,
+// which is not an owner.
+void tcp_owner(Kernel &kernel)
+{
+    CHECK(kernel.activate_native_tcp());
+    auto stream = kernel.native_tcp_operations().open(1); CHECK(stream);
+    CHECK(kernel.native_tcp().active_streams() == 1);
+    CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
+    unchanged(kernel, 0);
+    CHECK(kernel.posix().close(stream.value()) && kernel.native_tcp().active_streams() == 0);
+    CHECK(prepare(kernel) == 1);
+    network_halt(kernel);
+}
+// A retired link keeps refusing: its NIC owner is in an unknown state.
+void link_retired(Kernel &kernel)
+{
+    const auto fd = udp_socket(kernel);
+    CHECK(kernel.posix().close(fd));
+    network.poll_failure = StatusCode::fault;
+    CHECK(!kernel.poll_network() && kernel.native_ethernet_executor().state().retired);
+    CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
+    unchanged(kernel, 0);
+}
 } // namespace
 
 namespace ok::detail
@@ -330,8 +449,9 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 2);
     static Kernel kernel;
-    setup(kernel);
     const std::string_view mode{argv[1]};
+    const bool networked = mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
+    setup(kernel, networked ? &network : nullptr);
     if (mode == "wire") wire(kernel);
     else if (mode == "policy") policy(kernel);
     else if (mode == "preflight") preflight(kernel);
@@ -342,6 +462,11 @@ int main(int argc, char **argv)
     else if (mode == "reboot") clean_action(kernel, OK_POWER_REBOOT);
     else if (mode == "halt") clean_action(kernel, OK_POWER_HALT);
     else if (mode == "reboot-preflight") reboot_preflight(kernel);
+    else if (mode == "udp-closed") udp_closed(kernel);
+    else if (mode == "udp-open") udp_open(kernel);
+    else if (mode == "udp-inflight") udp_inflight(kernel);
+    else if (mode == "tcp-owner") tcp_owner(kernel);
+    else if (mode == "link-retired") link_retired(kernel);
     else CHECK(false);
     std::printf("NATIVE_POWER_DISPATCH_PASS mode=%s hosted=1 backend_mock=1 guest=0 isolation=0\n", argv[1]);
 }
