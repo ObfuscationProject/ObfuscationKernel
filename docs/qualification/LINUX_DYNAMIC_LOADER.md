@@ -64,8 +64,10 @@ QEMU 10.2.0. Receipts: ObfuscationEvidence
 - No ASLR, no `PT_GNU_RELRO` enforcement by the kernel (musl seals RELRO
   itself with `mprotect`), no `DT_TEXTREL` support: W^X stays, so musl fails
   `dlopen` of a text-relocated object cleanly.
-- A process has at most 16 VM areas (`max_memory_areas`); a few more
-  `dlopen`ed objects than the guest programs use will exhaust them (`ENOMEM`).
+- A process has at most 64 VM areas (`max_memory_areas`, 16 before this
+  branch: a C++ program on dynamic musl ran out at its fourth `std::thread`,
+  each thread holding a stack and a guard page); beyond that `mmap` fails
+  with `ENOMEM`.
 - Past-EOF pages fault with `SIGSEGV`, not `SIGBUS`.
 - Module ABI: these changes touch exported headers (`include/ok/abi`,
   `include/ok/user`), so the branch takes module ABI 89 over display-input's

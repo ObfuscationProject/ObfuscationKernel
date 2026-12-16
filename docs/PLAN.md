@@ -639,8 +639,8 @@ Linux processes may map and protect pages `PROT_READ | PROT_EXEC` (W^X kept)
 with private file mappings that extend past EOF, which musl's `dlopen` needs
 ([LINUX_DYNAMIC_LOADER](qualification/LINUX_DYNAMIC_LOADER.md)). Exported
 headers change, so the branch takes module ABI 89, restacked over
-display-input (88); UAPI stays 0.17.0. Still open: ASLR, more than 16 VM areas
-per process, SIGBUS for past-EOF pages.
+display-input (88); UAPI stays 0.17.0. A process may hold 64 VM areas (16
+before). Still open: ASLR, SIGBUS for past-EOF pages.
 
 ## Appendix A: proposed ext4 header consolidation (`refactor/ext4-layout`)
 
