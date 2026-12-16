@@ -67,5 +67,5 @@ QEMU 10.2.0. Receipts: ObfuscationEvidence
   `dlopen`ed objects than the guest programs use will exhaust them (`ENOMEM`).
 - Past-EOF pages fault with `SIGSEGV`, not `SIGBUS`.
 - Module ABI: these changes touch exported headers (`include/ok/abi`,
-  `include/ok/user`), so the branch takes module ABI 89 at merge, restacked
-  after display-input (88). UAPI stays 0.17.0: no UAPI header changes.
+  `include/ok/user`), so the branch takes module ABI 89 over display-input's
+  88 (`modules.md`). UAPI stays 0.17.0: no UAPI header changes.

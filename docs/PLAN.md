@@ -638,7 +638,7 @@ image), the MIPS/PPC private ELF admissions take a dynamic linkage role, and
 Linux processes may map and protect pages `PROT_READ | PROT_EXEC` (W^X kept)
 with private file mappings that extend past EOF, which musl's `dlopen` needs
 ([LINUX_DYNAMIC_LOADER](qualification/LINUX_DYNAMIC_LOADER.md)). Exported
-headers change, so the branch takes module ABI 89 at merge, restacked after
+headers change, so the branch takes module ABI 89, restacked over
 display-input (88); UAPI stays 0.17.0. Still open: ASLR, more than 16 VM areas
 per process, SIGBUS for past-EOF pages.
 

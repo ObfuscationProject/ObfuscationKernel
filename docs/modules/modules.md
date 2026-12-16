@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 87`;
+- `abi_version`, currently `kernel_module_abi_version == 89`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 87 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 89 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,27 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI89 (`shared-loader-support`, paired with OS WT3.1 `feat/shared-musl-loader`)
+changes exported declarations against ABI88 (`git diff 92d4885.. -- include/`,
+main with display-input); UAPI stays 0.17.0 (no UAPI header changes):
+
+- Linux dynamic images. New `ok/abi/linux_dynamic_exec.hpp`
+  (`DynamicExec<Profile>`, `DynamicImage`, `DynamicRole`) replaces
+  `ok/abi/linux_dynamic_exec_x86_64.hpp` (`X86DynamicExec`,
+  `X86DynamicImage`), which is removed.
+- Private ELF admissions. `ok/user/native_mips_o32_elf_admission.hpp`,
+  `ok/user/native_mips64_n64_elf_admission.hpp` and
+  `ok/user/native_ppc32_elf_admission.hpp` gain `Linkage` and a defaulted
+  `admit` parameter; `ok/arch/ppc/signal.hpp`'s
+  `Ppc32ImageAdmission::inspect` passes it.
+- Behaviour visible to native code: Linux-personality `mmap`/`mprotect` admit
+  `PROT_EXEC` (never with `PROT_WRITE`), and private file mappings may extend
+  past EOF with inaccessible pages (`qualification/LINUX_DYNAMIC_LOADER.md`).
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 89, refuse 84 to
+88 and 90, and keep refusing the older values they listed. The OS requires 89.
 
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
