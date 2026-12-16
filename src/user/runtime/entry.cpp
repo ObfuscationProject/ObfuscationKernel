@@ -678,6 +678,12 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         static_cast<void>(display_read(kernel, *process, a, complete, result));
         return result;
     }
+    if ((number == N::read || number == N::write) && description && description->desktop)
+    {
+        i64 result{};
+        static_cast<void>(desktop_io(kernel, *process, a, number == N::write, complete, result));
+        return result;
+    }
     if ((number == N::read || number == N::write) && description && description->pty_endpoint)
     {
         const bool writing = number == N::write;
@@ -1475,7 +1481,8 @@ bool console_descriptor(Kernel &kernel, const sched::ProcessControlBlock &proces
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds)) return false;
     const auto *slot = process.fd_table().entry(static_cast<i32>(fd));
     const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    return open && (open->console || open->input_console ||
+    // Desktop descriptors (eventfd, epoll) stay under the lock as well.
+    return open && (open->console || open->input_console || (process.live_count() == 1 && open->desktop) ||
                     (process.live_count() == 1 && open->node &&
                      open->node->display_node().kind != fs::DisplayNodeKind::none));
 }

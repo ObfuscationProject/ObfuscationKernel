@@ -15,6 +15,8 @@
 #include "ok/user/unix_pathname.hpp"
 #include "ok/user/unix_pathname_operation.hpp"
 #include "ok/abi/linux_memfd.hpp"
+#include "ok/abi/linux_desktop.hpp"
+#include "ok/user/linux_desktop.hpp"
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_poll.hpp"
 #include "ok/abi/linux_select.hpp"
@@ -307,7 +309,25 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         if (!caller || caller->owner != pid || caller->state != sched::ProcessState::running) return -22;
         const auto first = Bridge::decode_call(frame, 4);
         if (!first) return -14;
-        const usize count = unix_operation == lu::UnixPathCall::getsockopt ? 5 : 4;
+        const bool transfer = unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
+        const usize count = unix_operation == lu::UnixPathCall::getsockopt ? 5 : transfer ? 6 : 4;
+        if (transfer)
+        {
+            // send/recv without flags or address are a stream's write and read
+            // (blocking, SIGPIPE): the shared descriptor path runs them.
+            auto all = Bridge::decode_call_copying_stack(frame, 6,
+                [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
+            if (!all) return -14;
+            const auto &t = all.value().arguments;
+            if (!(t[3] & Codec::word_mask) && !(t[4] & Codec::word_mask))
+            {
+                hw::Syscall call{static_cast<uptr>(unix_operation == lu::UnixPathCall::sendto ? syscall::Number::write
+                                                                                               : syscall::Number::read),
+                                 {static_cast<uptr>(t[0]), static_cast<uptr>(t[1] & Codec::word_mask),
+                                  static_cast<uptr>(t[2] & Codec::word_mask), 0, 0, 0}};
+                return native(call, complete);
+            }
+        }
         return native::unix_pathname<Profile>(kernel.posix(), kernel.scheduler(), *process,
             unix_operation, first.value().arguments,
             [&](std::array<u64, 6>) -> Result<std::array<u64, 6>> {
@@ -334,6 +354,116 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         const auto expected = Codec::syscall_number(operation);
         return expected && number == *expected;
     };
+    // The desktop ABI (ok/abi/linux_desktop.hpp, docs/modules/desktop-abi.md).
+    {
+        using D = lu::DesktopCodec<Profile>;
+        auto named = [&](u32 call) { return D::available(call) && number == call; };
+        if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait) ||
+            named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap))
+        {
+            const auto *thread = kernel.scheduler().current_thread();
+            if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running) return -22;
+            const usize arguments = named(D::epoll_pwait) ? 6 : named(D::mremap) ? 5 :
+                (named(D::epoll_ctl) || named(D::epoll_wait)) ? 4 : (named(D::flock) || named(D::eventfd2)) ? 2 : 1;
+            auto decoded_desktop = Bridge::decode_call_copying_stack(frame, arguments,
+                [&](uptr address, std::span<u8> destination) {
+                    return uaccess::copy_from_user(space, destination.data(), address, destination.size());
+                });
+            if (!decoded_desktop) return -14;
+            const auto &d = decoded_desktop.value().arguments;
+            const auto int_argument = [&](usize index) { return static_cast<i32>(static_cast<u32>(d[index])); };
+            const auto load = [&](std::span<const u8> bytes) {
+                u64 value{};
+                for (usize i = 0; i < bytes.size(); ++i)
+                    value |= u64{bytes[i]} << (8 * (Codec::profile.big_endian ? bytes.size() - 1 - i : i));
+                return value;
+            };
+            if (named(D::epoll_create))
+                return int_argument(0) <= 0 ? -22 : native::desktop_epoll_create(kernel, pid, false);
+            if (named(D::epoll_create1))
+            {
+                const auto flags = static_cast<u32>(d[0]);
+                if (flags & ~D::cloexec) return -22;
+                return native::desktop_epoll_create(kernel, pid, (flags & D::cloexec) != 0);
+            }
+            if (named(D::epoll_ctl))
+            {
+                const auto operation = static_cast<u32>(d[1]);
+                if (operation != D::epoll_ctl_add && operation != D::epoll_ctl_del && operation != D::epoll_ctl_mod)
+                    return -22;
+                u32 events{};
+                u64 data{};
+                if (operation != D::epoll_ctl_del)
+                {
+                    std::array<u8, 16> record{};
+                    if (!uaccess::copy_from_user(space, record.data(), static_cast<uptr>(d[3] & Codec::word_mask),
+                                                 D::event_bytes))
+                        return -14;
+                    events = static_cast<u32>(load(std::span<const u8>{record}.first(4)));
+                    data = load(std::span<const u8>{record}.subspan(D::data_offset, 8));
+                }
+                return native::desktop_epoll_control(kernel, pid, int_argument(0), operation, int_argument(2), events, data);
+            }
+            if (named(D::epoll_wait) || named(D::epoll_pwait))
+            {
+                const auto capacity = int_argument(2);
+                if (capacity <= 0) return -22;
+                native::PollRequest request{};
+                request.output = static_cast<uptr>(d[1] & Codec::word_mask);
+                request.big_endian = Codec::profile.big_endian;
+                const auto milliseconds = int_argument(3);
+                request.immediate = milliseconds == 0;
+                request.timed = milliseconds > 0;
+                if (request.timed)
+                {
+                    using Poll = lu::PollCodec<Profile>;
+                    auto now = arch::monotonic_nanoseconds();
+                    if (!now) return -syscall::ErrnoMapper::errno_for(now.status());
+                    const auto end = Poll::end_time(now.value(), {milliseconds / 1000, (milliseconds % 1000) * 1000000});
+                    const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
+                    request.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
+                    request.absolute = true;
+                }
+                native::PollSignalMaskScope mask_scope{kernel, pid, complete};
+                if (named(D::epoll_pwait) && (d[4] & Codec::word_mask))
+                {
+                    using Mask = native::SignalMaskCodec<Profile>;
+                    if ((d[5] & Codec::word_mask) != Mask::bytes) return -22;
+                    std::array<std::byte, Mask::bytes> mask{};
+                    if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(d[4] & Codec::word_mask), mask.size()))
+                        return -14;
+                    if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result) return result;
+                }
+                native::EpollOutput layout{};
+                layout.capacity = static_cast<u32>(capacity);
+                layout.record_bytes = static_cast<u8>(D::event_bytes);
+                layout.data_offset = static_cast<u8>(D::data_offset);
+                return native::desktop_epoll_wait(kernel, pid, int_argument(0), request, layout, complete);
+            }
+            if (named(D::eventfd))
+                return native::desktop_eventfd(kernel, pid, static_cast<u32>(d[0]), false, false, false);
+            if (named(D::eventfd2))
+            {
+                const auto flags = static_cast<u32>(d[1]);
+                if (flags & ~(D::cloexec | D::nonblock | D::efd_semaphore)) return -22;
+                return native::desktop_eventfd(kernel, pid, static_cast<u32>(d[0]), (flags & D::cloexec) != 0,
+                                               (flags & D::nonblock) != 0, (flags & D::efd_semaphore) != 0);
+            }
+            if (named(D::flock))
+            {
+                const auto operation = static_cast<u32>(d[1]);
+                const u32 kind = operation & ~D::lock_nb;
+                if (kind != D::lock_sh && kind != D::lock_ex && kind != D::lock_un) return -22;
+                return native::desktop_flock(kernel, pid, int_argument(0), kind, (operation & D::lock_nb) != 0, complete);
+            }
+            // mremap: MREMAP_MAYMOVE only (FIXED and DONTUNMAP are refused).
+            const auto flags = static_cast<u32>(d[3]);
+            if (flags & ~D::mremap_maymove) return -22;
+            return native::desktop_mremap(kernel, pid, static_cast<uptr>(d[0] & Codec::word_mask),
+                                          static_cast<usize>(d[1] & Codec::word_mask),
+                                          static_cast<usize>(d[2] & Codec::word_mask), (flags & D::mremap_maymove) != 0);
+        }
+    }
     std::optional<lu::StatCall> stat_call;
     if (is(Operation::statx)) stat_call = lu::StatCall::statx;
     if constexpr (lu::StatCodec<Profile>::has_kernel_stat)
@@ -494,6 +624,19 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     const auto &a = decoded.value().arguments;
     if (is(Operation::ioctl))
     {
+        // Display, input and seat nodes (docs/modules/display-input.md): the
+        // UAPI records are fixed-width and its request numbers are its own,
+        // the same for both personalities; the native route answers.
+        if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0])));
+            slot && slot->used)
+            if (const auto *open = kernel.scheduler().open_description(slot->description);
+                open && open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)
+            {
+                hw::Syscall call{static_cast<uptr>(syscall::Number::ioctl),
+                                 {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(static_cast<u32>(a[1])),
+                                  static_cast<uptr>(a[2] & Codec::word_mask), 0, 0, 0}};
+                return native(call, complete);
+            }
         using Ioctl = lu::TtyIoctlCodec<Profile>;
         using TerminalOperation = sched::ConsoleControlOperation;
         // Interface and routing requests on a UDP or TCP socket; on any other

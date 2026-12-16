@@ -115,6 +115,19 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI90 (`linux-desktop-abi`, the kernel side of OS WT3.2's second
+increment; planned) changes exported declarations against ABI88 (`git diff
+92d4885.. -- include/`): `OpenFileDescription` gains `desktop`
+(`ok/sched/desktop_objects.hpp`, new), `SchedulerState` gains the desktop
+object table and its calls, `PollRequest` gains `EpollOutput`,
+`SharedMemoryFiles` gains `resize` and `file_page` (sizes become bytes,
+mappings need no seals), `UnixPathCall` gains `sendto` and `recvfrom`, and
+new `ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`
+(`desktop-abi.md`). ABI89 is claimed by `feat/shared-loader-support`, which
+merges first, so this branch takes 90 at merge; until then it keeps main's
+88 in every marker and validates there. No UAPI header changes; UAPI stays
+0.17.0.
+
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
 storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87

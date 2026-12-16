@@ -182,6 +182,14 @@ usize poll_channels(Kernel &kernel, const PollWait &wait, PollChannels &channels
             if (output) add_channel(channels, count, unwatched, Reason::pty_write, key);
         }
         else if (description->native_shared_file) {}
+        else if (description->desktop)
+        {
+            // An eventfd's counter changes on its channel; an epoll instance
+            // polled as a descriptor has none and re-evaluates on the timer.
+            if (description->desktop.kind == sched::DesktopKind::eventfd)
+                add_channel(channels, count, unwatched, Reason::device_read, sched::eventfd_wait_key(description->desktop));
+            else unwatched = true;
+        }
         else if (scheduler.is_unix_socket(id) && description->pipe == sched::invalid_description)
             add_channel(channels, count, unwatched, Reason::pipe_read, sched::SchedulerState::unix_listener_wait_key(id));
         else if (description->pipe != sched::invalid_description)
@@ -292,6 +300,24 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
             u16 canonical{};
             if (requested & (OK_POLLIN | wait.read_normal)) canonical |= OK_POLLIN;
             if (requested & (OK_POLLOUT | wait.write_normal)) canonical |= OK_POLLOUT;
+            if (u16 desktop_events{}; desktop_poll_events(kernel, wait.descriptions[i], desktop_events))
+            {
+                // An eventfd counter or an epoll instance (desktop.cpp).
+                u16 result = desktop_events & (OK_POLLERR | OK_POLLHUP);
+                if (desktop_events & OK_POLLIN) result |= requested & (OK_POLLIN | wait.read_normal);
+                if (desktop_events & OK_POLLOUT) result |= requested & (OK_POLLOUT | wait.write_normal);
+                entry.revents = static_cast<i16>(result);
+                if (wait.select_sets)
+                {
+                    const auto bit = u32{1} << entry.fd;
+                    if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
+                    { wait.ready_sets[0] |= bit; ++count; }
+                    if ((result & (OK_POLLOUT | OK_POLLERR)) && (wait.sets.interests[1] & bit))
+                    { wait.ready_sets[1] |= bit; ++count; }
+                }
+                else count += entry.revents != 0;
+                continue;
+            }
             if (u16 device_events{}; display_poll_events(kernel, wait.pid, wait.descriptions[i], canonical, device_events))
             {
                 // Display, input and seat nodes: seat0 answers (display.cpp).
@@ -356,8 +382,60 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
     return count;
 }
 
+namespace
+{
+// Linux ep_item_poll reports the requested events plus EPOLLERR and EPOLLHUP;
+// EPOLLRDHUP (0x2000) follows a hangup here (the peer closed its end).
+u32 epoll_events(const PollWait &wait, usize index)
+{
+    const auto revents = static_cast<u16>(wait.fds[index].revents);
+    u32 events = revents & ~u32{OK_POLLNVAL};
+    if ((revents & OK_POLLHUP) && (wait.epoll_events[index] & 0x2000u)) events |= 0x2000u;
+    return events;
+}
+} // namespace
+i64 poll_result(const PollWait &wait, usize ready)
+{
+    if (!wait.epoll) return static_cast<i64>(ready);
+    usize written = 0;
+    for (usize i = 0; i < wait.count && written < wait.epoll_capacity; ++i)
+        written += epoll_events(wait, i) != 0;
+    return static_cast<i64>(written);
+}
+void epoll_reported(Kernel &kernel, const PollWait &wait)
+{
+    if (!wait.epoll) return;
+    usize written = 0;
+    for (usize i = 0; i < wait.count && written < wait.epoll_capacity; ++i)
+        if (epoll_events(wait, i))
+        {
+            ++written;
+            if (wait.epoll_events[i] & 0x40000000u) // EPOLLONESHOT
+                kernel.scheduler().epoll_disable(wait.epoll_description, wait.descriptions[i], wait.fds[i].fd);
+        }
+}
 bool poll_output(const hw::AddressSpace &space, const PollWait &wait)
 {
+    if (wait.epoll)
+    {
+        usize written = 0;
+        for (usize i = 0; i < wait.count && written < wait.epoll_capacity; ++i)
+        {
+            const auto events = epoll_events(wait, i);
+            if (!events) continue;
+            std::array<u8, 16> record{};
+            const auto store = [&](usize at, u64 value, usize width) {
+                for (usize byte = 0; byte < width; ++byte)
+                    record[at + byte] = static_cast<u8>(value >> (8 * (wait.big_endian ? width - 1 - byte : byte)));
+            };
+            store(0, events, 4);
+            store(wait.epoll_data_offset, wait.epoll_data[i], 8);
+            if (!uaccess::copy_to_user(space, wait.output + written * wait.epoll_record, record.data(), wait.epoll_record))
+                return false;
+            ++written;
+        }
+        return true;
+    }
     if (wait.select_sets)
     {
         if (!wait.sets.count) return true;
@@ -690,6 +768,12 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
     };
     if (request.descriptors.size() > sched::max_process_fds)
         return finish(-22);
+    if (request.epoll.epoll != sched::invalid_description &&
+        (request.epoll.descriptions.size() != request.descriptors.size() ||
+         request.epoll.data.size() != request.descriptors.size() ||
+         request.epoll.events.size() != request.descriptors.size() || !request.epoll.capacity ||
+         request.epoll.record_bytes > 16 || request.epoll.data_offset + 8u > request.epoll.record_bytes))
+        return finish(-22);
     for (const auto &candidate : poll_waits)
         if (candidate.pid == pid && candidate.tid == current->tid) return finish(-22);
     // The console's readiness reads the console lease leader's process
@@ -733,22 +817,44 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
     wait->linux_events = request.linux_events;
     wait->select_sets = sets != nullptr;
     if (sets) wait->sets = *sets;
+    const bool epoll = request.epoll.epoll != sched::invalid_description;
+    if (epoll)
+    {
+        wait->epoll = true;
+        wait->epoll_description = request.epoll.epoll;
+        wait->epoll_capacity = request.epoll.capacity;
+        wait->epoll_record = request.epoll.record_bytes;
+        wait->epoll_data_offset = request.epoll.data_offset;
+    }
     auto done = [&](i64 result) { cancel_poll(kernel, object); return finish(result); };
     for (usize i = 0; i < wait->count; ++i)
     {
         wait->fds[i] = request.descriptors[i];
-        const auto *slot = process->fd_table().entry(wait->fds[i].fd);
-        if (slot && slot->used)
+        u16 description = sched::invalid_description;
+        if (epoll)
         {
-            if (auto status = kernel.scheduler().retain_description(slot->description); !status)
+            description = request.epoll.descriptions[i];
+            wait->epoll_data[i] = request.epoll.data[i];
+            wait->epoll_events[i] = request.epoll.events[i];
+        }
+        else if (const auto *slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
+            description = slot->description;
+        if (description != sched::invalid_description)
+        {
+            if (auto status = kernel.scheduler().retain_description(description); !status)
                 return done(error(status));
-            wait->descriptions[i] = slot->description;
+            wait->descriptions[i] = description;
         }
     }
     auto ready = poll_ready(kernel, *wait);
     if (!ready) return done(error(ready.status()));
+    auto output = [&](i64 failure_free) {
+        if (!poll_output(space, *wait)) return i64{-14};
+        epoll_reported(kernel, *wait);
+        return failure_free;
+    };
     if (ready.value() || request.immediate)
-        return done(poll_output(space, *wait) ? static_cast<i64>(ready.value()) : -14);
+        return done(output(poll_result(*wait, ready.value())));
     if (request.timed)
     {
         auto now = arch::monotonic_nanoseconds();
@@ -757,12 +863,12 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
                                       request.timeout.nanoseconds, request.absolute);
         if (!armed) return done(error(armed.status()));
         if (wait->timeout.complete(now.value(), armed.value()))
-            return done(poll_output(space, *wait) ? 0 : -14);
+            return done(output(0));
     }
     auto armed = arm_poll(kernel, *current, object, *wait, false);
     if (!armed) return done(armed.status().code() == StatusCode::invalid_argument ? -22 : error(armed.status()));
     // Ready between the first check and the links: complete now.
-    if (armed.value()) return done(poll_output(space, *wait) ? static_cast<i64>(armed.value()) : -14);
+    if (armed.value()) return done(output(poll_result(*wait, armed.value())));
     if (process->resources().personality == Personality::linux && (wait->select_sets || wait->linux_events))
     {
         wait->syscall = poll_syscall_number(current->native_frame, wait->select_sets);
@@ -875,8 +981,9 @@ std::optional<i64> resume_poll(Kernel &kernel, sched::ProcessControlBlock &proce
         }
         ready = armed.value();
     }
-    i64 result = ready ? static_cast<i64>(ready.value()) : error(ready.status());
+    i64 result = ready ? poll_result(wait, ready.value()) : error(ready.status());
     if (ready && !poll_output(space, wait)) result = -14;
+    else if (ready) epoll_reported(kernel, wait);
     finish_poll_timeout(space, wait.timeout_output, now.value());
     cancel_poll(kernel, object, ready && !ready.value() ? "timeout" : "ready", result);
     return result;

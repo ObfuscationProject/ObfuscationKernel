@@ -795,6 +795,30 @@ class SchedulerState
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
+    // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),
+    // table state under ofd_table. A parking call registers the caller's wait
+    // on the object's channel in the same hold as its check, so a producer's
+    // wake (owed from before its commit) cannot fall between them.
+    Result<DesktopHandle> create_desktop_object(DesktopKind kind, u64 initial = 0, bool semaphore = false);
+    void discard_desktop_object(DesktopHandle handle);
+    // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
+    Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
+    // The enabled registrations of an epoll description, in order.
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    // EPOLLONESHOT: the registration reported; disabled until EPOLL_CTL_MOD.
+    void epoll_disable(u16 epoll, u16 target, i32 fd);
+    // eventfd read and write (Linux eventfd_read/eventfd_write): would_block
+    // when the counter is zero (read) or would pass its maximum (write); with
+    // `park` the caller's wait is registered on the counter's channel instead.
+    Result<u64> eventfd_read(u16 description, bool park);
+    Status eventfd_write(u16 description, u64 value, bool park);
+    struct EventfdReadiness { bool readable{}, writable{}; };
+    [[nodiscard]] Result<EventfdReadiness> eventfd_readiness(u16 description) const;
+    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
+    // would_block on a conflict; with `park` the caller waits for its key.
+    Status flock(u64 key, u16 owner, u32 operation, bool park);
+    [[nodiscard]] usize desktop_live_objects() const;
+    [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
     Result<PreparedPtyPair> prepare_pty_pair(u64 pid, u32 flags = 0);
     using PreparedPtyRead = private_pty::RawPtyTable<>::PreparedRead;
@@ -1599,6 +1623,7 @@ class SchedulerState
     std::array<OpenFileDescription, max_open_descriptions> descriptions_{};
     std::array<DescriptionPositionLock, max_open_descriptions> positions_{};
     mutable OfdTableLock ofd_table_{};
+    DesktopObjects desktop_objects_{}; // Under ofd_table.
     // A description's contribution to its pipes' endpoint counts, under
     // ofd_table and the pipe locks: `delta` +1 at its first reference, -1 at
     // its last release.

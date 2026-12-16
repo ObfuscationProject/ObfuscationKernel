@@ -44,6 +44,11 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
             description.console || description.input_console)
             return Status::invalid_argument("shared file description cannot combine providers");
     }
+    if (description.desktop &&
+        (description.node || description.native_udp_handle || description.native_tcp_handle ||
+         description.native_shared_file || description.unix_endpoint || description.pipe != invalid_description ||
+         description.unix_write_pipe != invalid_description || description.console || description.input_console))
+        return Status::invalid_argument("desktop description cannot combine providers");
     if (description.native_tcp_handle)
     {
         const net::ServiceScope net;
@@ -255,6 +260,9 @@ Status SchedulerState::release_description(u16 id)
     OpenFileDescription retired{};
     bool last{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
+    // flock keys this release unlocked; their waiters are woken below.
+    std::array<u64, max_flock_entries> unlocked_keys{};
+    usize unlocked = 0;
     // The peers' wakes (pipe ends, PTY endpoints), owed from the change they
     // report until wake_waiters returned (spec 4.10).
     OwedWakeBatch owed{owed_wakes_};
@@ -285,8 +293,16 @@ Status SchedulerState::release_description(u16 id)
             retired = *open;
             last = true;
             *open = {};
+            // Linux drops a released file from every epoll set and releases
+            // its flock locks; its own epoll instance or eventfd goes too.
+            unlocked = desktop_objects_.purge_description(id, unlocked_keys);
+            for (usize index = 0; index < unlocked; ++index)
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), flock_wait_key(unlocked_keys[index]));
+            desktop_objects_.release(retired.desktop);
         }
     }
+    for (usize index = 0; index < unlocked; ++index)
+        wake_waiters(ThreadWaitReason::device_read, flock_wait_key(unlocked_keys[index]));
     Status result = Status::success();
     if (last)
     {
@@ -855,5 +871,6 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
 #include "descriptor_reservation.inc"
 #include "pty_pair.inc"
 #include "terminal_open.inc"
+#include "desktop.inc"
 
 } // namespace ok::sched

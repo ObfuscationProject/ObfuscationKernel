@@ -60,7 +60,7 @@ has them all.
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
-| 32 | `ofd_table` | A | 1 | Description allocation and references, AF_UNIX endpoints, rights records and their garbage collection marks |
+| 32 | `ofd_table` | A | 1 | Description allocation and references, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold |
 | 34 | `pipe` | A | per pipe | Ring, reader and writer counts, revision |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |

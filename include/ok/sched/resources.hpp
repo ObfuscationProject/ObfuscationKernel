@@ -3,6 +3,7 @@
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
+#include "ok/sched/desktop_objects.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/memory/memory.hpp"
@@ -99,6 +100,7 @@ struct OpenFileDescription
     u32 native_udp_handle{0}; // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
+    DesktopHandle desktop{}; // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
     fs::Node *node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};
