@@ -7,7 +7,8 @@ holds the gap survey and the guest results).
 ## What changed
 
 - `include/ok/abi/linux_dynamic_exec.hpp`: `DynamicExec<Profile>` admits a
-  Linux dynamic main program (ET_EXEC or ET_DYN, one `PT_INTERP`, a `PT_PHDR`)
+  Linux dynamic main program (ET_EXEC or ET_DYN with one `PT_INTERP`; an ET_DYN
+  also needs the `PT_PHDR` musl derives its load bias from)
   and its interpreter (ET_DYN, no `PT_INTERP`) for each of the ten profiles,
   selected at compile time. It replaces the x86-64-only `X86DynamicExec`.
   Every image keeps W^X loads, page-disjoint `PT_LOAD` segments, a

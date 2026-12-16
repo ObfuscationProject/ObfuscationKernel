@@ -191,6 +191,9 @@ template <Profile Selected> void check_profile(std::string_view name)
             name, "ET_EXEC main with PT_INTERP is admitted at its link address");
     require(!accepts(B{Shape{.type = 2, .interp = false, .phdr = false}}, DynamicRole::interpreter), name,
             "an ET_EXEC interpreter is rejected");
+    const auto no_table = B{Shape{.type = 2, .phdr = false}}.inspect(DynamicRole::main);
+    require(no_table.ok() && no_table.value().metadata.program_headers == 0x400000 + B::ehdr, name,
+            "ET_EXEC main without PT_PHDR is admitted; AT_PHDR comes from its load mapping");
 
     auto reject = [&](const Shape &shape, const char *message, DynamicRole role = DynamicRole::main) {
         require(!accepts(B{shape}, role), name, message);

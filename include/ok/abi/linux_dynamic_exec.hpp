@@ -24,7 +24,7 @@ struct DynamicImage
 
 enum class DynamicRole : u8
 {
-    main,        // ET_EXEC or ET_DYN with exactly one PT_INTERP and a PT_PHDR
+    main,        // ET_EXEC or ET_DYN with exactly one PT_INTERP; ET_DYN also needs a PT_PHDR
     interpreter, // ET_DYN without PT_INTERP
 };
 
@@ -188,7 +188,10 @@ class DynamicExec final
                 image.metadata.tls = TlsTemplate{offset, address, files, memory, alignment ? alignment : 1};
             }
         }
-        if (!saw_dynamic || !saw_stack || (role == DynamicRole::main && (!saw_interp || !saw_phdr)))
+        // musl derives an ET_DYN main program's load bias from PT_PHDR; an
+        // ET_EXEC needs none (linkers omit it for non-PIE images).
+        if (!saw_dynamic || !saw_stack ||
+            (role == DynamicRole::main && (!saw_interp || (image.position_independent && !saw_phdr))))
             return Status::unsupported("dynamic ELF lacks required musl program metadata");
         return image;
     }
