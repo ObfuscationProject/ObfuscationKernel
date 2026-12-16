@@ -120,9 +120,11 @@ class DynamicExec final
             // Notes and processor records describe file bytes, not memory.
             if (informational(kind))
                 continue;
+            // Address/offset congruence binds only file bytes: a PT_TLS with
+            // nothing but zero fill (.tbss) has no meaningful offset.
             if (files > memory || !target_range(address, memory) ||
                 (alignment > 1 && ((alignment & (alignment - 1)) ||
-                  (address & (alignment - 1)) != (offset & (alignment - 1)))))
+                  (files && (address & (alignment - 1)) != (offset & (alignment - 1))))))
                 return Status::invalid_argument("dynamic ELF program range or alignment");
             if (kind == pt_gnu_stack)
             {

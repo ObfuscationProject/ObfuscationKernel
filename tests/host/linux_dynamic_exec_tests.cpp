@@ -264,6 +264,15 @@ template <Profile Selected> void check_profile(std::string_view name)
                 name, "contained PT_TLS template is admitted");
         tls.program_field(7, 40, 20, 0x3000);
         require(!tls.inspect(DynamicRole::main).ok(), name, "PT_TLS zero fill cannot escape every load");
+        // A zero-fill-only PT_TLS (.tbss) may carry an offset that is not
+        // congruent with its address; one with file bytes may not.
+        tls.program_field(7, 40, 20, 0x80);
+        tls.program_field(7, 32, 16, 0);
+        tls.program_field(7, 8, 4, 0x2004);
+        tls.program_field(0x7, 48, 28, 8);
+        require(tls.inspect(DynamicRole::main).ok(), name, "zero-fill-only PT_TLS ignores offset congruence");
+        tls.program_field(7, 32, 16, 0x10);
+        require(!tls.inspect(DynamicRole::main).ok(), name, "PT_TLS with file bytes keeps offset congruence");
     }
     std::cout << "PASS model dynamic ELF admission " << name << '\n';
 }
