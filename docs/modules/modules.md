@@ -130,7 +130,8 @@ main with display-input); UAPI stays 0.17.0 (no UAPI header changes):
   `Ppc32ImageAdmission::inspect` passes it.
 - Later in the same generation (the branch is unmerged): `DynamicExec`
   admits an ET_EXEC main program without `PT_PHDR` (non-PIE C++ programs
-  over musl), and `sched::max_memory_areas` grows from 16 to 64, which
+  over musl) and a zero-fill-only `PT_TLS` whose offset is not congruent with
+  its address, and `sched::max_memory_areas` grows from 16 to 64, which
   changes `MemoryMap` and with it `ProcessResources`.
 - Behaviour visible to native code: Linux-personality `mmap`/`mprotect` admit
   `PROT_EXEC` (never with `PROT_WRITE`), and private file mappings may extend

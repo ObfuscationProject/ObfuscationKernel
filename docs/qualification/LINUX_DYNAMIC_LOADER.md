@@ -14,7 +14,8 @@ holds the gap survey and the guest results).
   Every image keeps W^X loads, page-disjoint `PT_LOAD` segments, a
   nonexecutable `PT_GNU_STACK` and exact readable mappings for `PT_PHDR`,
   `PT_DYNAMIC`, `PT_INTERP` and `PT_TLS` (a TLS zero fill may not escape the
-  loads). `PT_NOTE`, `PT_GNU_EH_FRAME`, `PT_GNU_PROPERTY` and the processor
+  loads; a `PT_TLS` without file bytes needs no offset/address congruence, as
+  the RISC-V linker emits for `.tbss`-only programs). `PT_NOTE`, `PT_GNU_EH_FRAME`, `PT_GNU_PROPERTY` and the processor
   records each profile's linker emits (ARM `EXIDX`, RISC-V attributes, MIPS
   `REGINFO`/`OPTIONS`/`ABIFLAGS`) are admitted as file metadata; anything else
   is refused.
