@@ -1,5 +1,6 @@
 #pragma once
 #include "ok/abi/linux_unix_pathname.hpp"
+#include "ok/abi/linux_unix_rights.hpp"
 #include "ok/user/unix_original_ofd.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/syscall/linux.hpp"
@@ -99,6 +100,66 @@ i64 unix_pathname(posix::PosixService &posix, sched::SchedulerState &scheduler,
         }
         const auto result = prepared.value().commit();
         return result ? static_cast<i64>(result.value()) : failure(result.status());
+    }
+    if (operation == Call::sendto || operation == Call::recvfrom)
+    {
+        // The flagged or addressed forms (plain send/recv are the write and
+        // read the Linux bootstrap forwards): one immediate transfer of up to
+        // a pipe's capacity, which never parks (EAGAIN when it would).
+        using M = abi::linux_user::UnixMessageCodec<Selected, Native>;
+        const bool receive = operation == Call::recvfrom;
+        const u64 flags = arguments[3];
+        const u64 allowed = receive ? M::dontwait | M::peek | 0x100u /* MSG_WAITALL */
+                                    : M::dontwait | M::nosignal | 0x8000u /* MSG_MORE */;
+        if (flags & ~allowed) return -95;
+        if (!receive && arguments[4] && arguments[5]) return -106; // EISCONN: a stream takes no address.
+        std::array<std::byte, sched::pipe_capacity> payload{};
+        const usize length = static_cast<usize>(arguments[2] < payload.size() ? arguments[2] : payload.size());
+        if (length && !C::range(arguments[1], length)) return -14;
+        if (!receive)
+        {
+            if (length)
+                if (auto copied = copy_in(arguments[1], std::span<u8>{reinterpret_cast<u8 *>(payload.data()), length}); !copied)
+                    return failure(copied);
+            if (!original.live()) return -9;
+            const auto sent = posix.send_unix_rights(static_cast<i32>(arguments[0]), {payload.data(), length}, {},
+                                                     (flags & M::dontwait) != 0);
+            return sent ? static_cast<i64>(sent.value()) : failure(sent.status());
+        }
+        u32 capacity{};
+        if (arguments[4] && arguments[5])
+        {
+            if (!C::range(arguments[5], 4)) return -14;
+            std::array<u8, 4> bytes{};
+            if (auto copied = copy_in(arguments[5], std::span<u8>{bytes}); !copied) return failure(copied);
+            capacity = static_cast<u32>(C::load(bytes));
+            const usize stored = capacity < 2 ? capacity : 2;
+            if (!writable(arguments[5], 4) || (stored && (!C::range(arguments[4], stored) || !writable(arguments[4], stored))))
+                return -14;
+        }
+        if (length && !writable(arguments[1], length)) return -14;
+        if (!original.live()) return -9;
+        auto prepared = posix.prepare_unix_receive(static_cast<i32>(arguments[0]), {payload.data(), length}, 0,
+                                                   (flags & M::peek) != 0, false, (flags & M::dontwait) != 0);
+        if (!prepared) return failure(prepared.status());
+        auto &operation_state = prepared.value();
+        if (operation_state.bytes())
+            if (auto output = copy_out(arguments[1], std::span<const u8>{reinterpret_cast<const u8 *>(payload.data()),
+                                                                          operation_state.bytes()}); !output)
+                return failure(output);
+        if (arguments[4] && arguments[5])
+        {
+            // An unnamed peer, as accept reports it.
+            std::array<u8, 2> address{}; C::store(address, 1);
+            const usize stored = capacity < address.size() ? capacity : address.size();
+            if (stored)
+                if (auto output = copy_out(arguments[4], std::span<const u8>{address.data(), stored}); !output)
+                    return failure(output);
+            std::array<u8, 4> size{}; C::store(size, address.size());
+            if (auto output = copy_out(arguments[5], std::span<const u8>{size}); !output) return failure(output);
+        }
+        const auto received = operation_state.commit();
+        return received ? static_cast<i64>(received.value()) : failure(received.status());
     }
     if (operation == Call::getsockopt)
     {

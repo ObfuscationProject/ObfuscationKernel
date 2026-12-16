@@ -50,6 +50,9 @@ abi::linux_user::UnixPathCall linux_unix_path_call(const arch::execution::UserFr
     case T::accept: selected = C::accept; break;
     case T::accept4: selected = C::accept4; break;
     case T::getsockopt: selected = C::getsockopt; break;
+    // A stream socket's sendto/recvfrom (musl's send/recv): before UDP capture.
+    case T::sendto: selected = C::sendto; break;
+    case T::recvfrom: selected = C::recvfrom; break;
     default: return C::none;
     }
     // Only a socket call reads the descriptor table.
