@@ -174,7 +174,12 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if (number == N::sched_getaffinity) return sched_affinity_get(kernel, pid, a[0], a[1], a[2]);
     if (number == N::sched_setaffinity) return sched_affinity_set(kernel, pid, a[0], a[1], a[2]);
     if (number == N::getcpu) return cpu_number(kernel, pid, a[0], a[1]);
-    if (number == N::ioctl) return tty_terminal_control(kernel, *process, a, complete);
+    if (number == N::ioctl)
+    {
+        i64 result{};
+        if (display_ioctl(kernel, *process, a, complete, result)) return result;
+        return tty_terminal_control(kernel, *process, a, complete);
+    }
     if (!free && caller->console_wait_epoch && !kernel.scheduler().console_authorized(pid, caller->console_wait_epoch))
     {
         caller->console_wait_epoch = 0;
@@ -407,6 +412,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     }
     if (number == N::mmap)
     {
+        if (i64 result{}; display_mmap(kernel, *process, a, result)) return result;
         fs::Node *source = nullptr;
         usize file_size = 0;
         if ((a[3] & posix::map_ANONYMOUS) == 0)
@@ -665,6 +671,13 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if ((number == N::write || number == N::pwrite64) && description && description->writable &&
         description->control.kind == fs::ControlNodeKind::cpu_online)
         return cpu_control_write(kernel, pid, description->control.index, a[1], a[2], complete);
+    if (number == N::read && description && description->node &&
+        description->node->display_node().kind != fs::DisplayNodeKind::none)
+    {
+        i64 result{};
+        static_cast<void>(display_read(kernel, *process, a, complete, result));
+        return result;
+    }
     if ((number == N::read || number == N::write) && description && description->pty_endpoint)
     {
         const bool writing = number == N::write;
@@ -1207,6 +1220,8 @@ bool housekeeping(Kernel &kernel, StepLock &lock, smp::CpuId cpu, u64 now)
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
+    // Seat0: input, the rescue chord, vblank and the device_read wakes.
+    static_cast<void>(display_service(kernel, now));
     if (!runtime_failure) { started = false; return false; }
     // Due deadlines (spec 4.6): thread keys time out, retry or probe their
     // wait here; due process keys run their timers below. Poll timeouts,
@@ -1294,7 +1309,8 @@ struct SyscallRoute
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
-    // The descriptor names the console (route_io keeps it under the lock).
+    // The descriptor names the console or a seat0 node (route_io keeps it
+    // under the lock).
     bool console{};
 };
 
@@ -1449,14 +1465,19 @@ template <lu::Profile Profile> bool linux_wait_mask(const hw::UserFrame &frame, 
 // their services run under the network gate.
 //
 // The console stays under the lock (a bail-out): its lease checks read the
-// lease leader's process record. `fd`: a descriptor argument to check for it
-// (fd-family calls name their descriptor first).
+// lease leader's process record. So do the display, input and seat nodes:
+// seat0's state is kernel lock state (docs/modules/display-input.md). `fd`:
+// a descriptor argument to check for them (fd-family calls name their
+// descriptor first). Only a caller without siblings reads the node: its
+// table cannot change meanwhile, and any other caller bails out anyway.
 bool console_descriptor(Kernel &kernel, const sched::ProcessControlBlock &process, i64 fd)
 {
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds)) return false;
     const auto *slot = process.fd_table().entry(static_cast<i32>(fd));
     const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    return open && (open->console || open->input_console);
+    return open && (open->console || open->input_console ||
+                    (process.live_count() == 1 && open->node &&
+                     open->node->display_node().kind != fs::DisplayNodeKind::none));
 }
 void route_io(const sched::ProcessControlBlock &process, const sched::ThreadControlBlock &thread,
               SyscallRoute &route)
@@ -1861,7 +1882,8 @@ bool step(Kernel &kernel)
         return false;
     }
     if (!housekeeping(kernel, lock, cpu, now.value())) return false;
-    bool waiting_deadline = kernel.scheduler().earliest_deadline() != sched::DeadlineHeap<sched::deadline_keys>::never;
+    bool waiting_deadline = kernel.scheduler().earliest_deadline() != sched::DeadlineHeap<sched::deadline_keys>::never ||
+                            (cpu == 0 && display_service_due());
 #ifdef OK_PRIVATE_POLL_MASK
     if (lock.held()) waiting_deadline |= private_signal_wait_pending(kernel);
 #endif

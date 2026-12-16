@@ -586,6 +586,43 @@ Scaffold (merged to main from `feat/display-input-uapi`):
 Next: kernel display mechanism (`ok::display` buffer objects over the general
 allocator), `/dev/display0` and `/dev/input/eventN` descriptors, seat lease owner.
 
+Status on `feat/display-input-uapi` (module ABI 88 over `feat/module-loader`'s
+87, which sits on main's 86 with storage-durable and merges first; behavior in
+`docs/modules/display-input.md`):
+
+- Landed: UAPI version 1 (display, input, seat records; per-header versions,
+  public UAPI stays 0.17.0); seat0 (`include/ok/display/seat.hpp`: lease, dumb
+  buffers as sealed shared-memory files of the native page pool over the
+  kernel frame allocator, present, software vblank and flip events, bounded
+  input queues); the module driver interfaces `ok.display.scanout.v1` and
+  `ok.input.device.v1` and their attachment; `/dev/displayN`,
+  `/dev/input/eventN`, `/dev/seat0`; native ioctl/read/mmap routing and
+  process retirement; the ramfb rescue console reclaiming the scanout after a
+  lease and the PC rescue keyboard lent to a module during one. Model:
+  `scripts/test_display_seat.py`. Guests: the paired OS worktree runs
+  `seatprobe` through its display and input modules on all ten profiles.
+- The kernel keeps its text rescue GUI (ramfb console, VGA text) and rescue
+  keyboards (PC i8042, first Virtio keyboard/mouse of the virt boards); the
+  product drivers (virtio-gpu, ramfb, virtio-input, PS/2) are OS modules.
+- Also landed: poll/select readiness and blocking reads on display and input
+  descriptors (`ThreadWaitReason::device_read`, a channel per node woken by
+  the housekeeping service pass, which drains input devices while a lease is
+  held), lease revocation by the rescue
+  chord Ctrl+Alt+Backspace (`LEASE_REVOKED`, ramfb and the lent i8042 back to
+  the rescue console), mode lists and mode setting, eight input nodes. The OS
+  worktree adds the PS/2 mouse, xHCI and USB HID modules and virtio-gpu modes.
+- SMP (restack onto smp-scaling): seat0's state stays big kernel lock state
+  (docs/modules/locking.md, path 8 bail-outs). Display, input and seat
+  descriptors bail out of the free ioctl and poll paths (read and file mmap
+  already did); the service pass runs in housekeeping; every runtime entry
+  checks the lock (`check_bkl("display.*")`); each wake carries an owed-wake
+  mark for the exact poll audit. Devices attach only through the module
+  loader's BKL paths.
+- Remaining: mapping a PCIe window on the Arm and RISC-V virt boards so OS
+  PCI drivers (xHCI) reach their devices; zero-copy scanout; device detach;
+  retiring the `src/driver` model drivers (virtio-gpu, PS/2, USB HID) once
+  the debug suite's coverage fields move to the module evidence.
+
 ## P3 and later
 
 Kernel work in P3 is support for the OS compositor and loader (shared mappings,

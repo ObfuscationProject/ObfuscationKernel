@@ -803,6 +803,8 @@ Status discharge_quarantine(QuarantinedSpace &saved, bool all = false, uptr begi
 Status finish_quarantine(QuarantinedSpace &saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
 void release(hw::AddressSpace &space, Pages &pages);
+// Teardown of an exiting process's memory: release() plus its seat0 retirement.
+void release_process_memory(sched::ProcessControlBlock &process);
 Status allocate(Pages &pages, uptr address, u8 flags, bool shared = false);
 // Native VM retains allocation handles in the canonical registry. Backends only
 // receive accessible mappings; PROT_NONE retains backing without a user PTE.
@@ -892,6 +894,28 @@ i64 tty_console_write(Kernel &kernel, sched::ProcessControlBlock &process, sched
 i64 tty_console_read(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &caller,
                      const sched::OpenFileDescription &description, std::span<const PipeVector> vectors,
                      bool &complete, const std::array<uptr, 6> &arguments, bool vectored);
+// Display, input and seat descriptors (display.cpp, docs/modules/display-input.md).
+// Each returns false when the descriptor is not a display, input or seat node.
+bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                   bool &complete, i64 &result);
+bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                  bool &complete, i64 &result);
+// The service pass (housekeeping, under the kernel lock): drains seat0's
+// input devices, acts on the rescue chord and wakes the readers and polls of
+// readable nodes on their device_read channel. True while a lease is held:
+// display_service_due() then keeps the step's pass going.
+bool display_service(Kernel &kernel, u64 now);
+[[nodiscard]] bool display_service_due();
+// The device_read channel a poll of a display or input node watches; 0 for
+// any other node.
+[[nodiscard]] u64 display_node_wait_key(fs::DisplayNode node);
+// Poll readiness of a display, input or seat description for `pid`; false when
+// the description is none of them.
+bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description, u16 requested, u16 &events);
+bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                  i64 &result);
+// An exiting process's seat lease ends and its dumb buffers are destroyed.
+Status retire_display_owner(sched::ProcessId pid);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                          bool &complete);

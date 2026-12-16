@@ -11,6 +11,7 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
+#include "ok/display/device.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -156,6 +157,9 @@ namespace
 #if defined(OK_LOCK_DEBUG)
     OK_MODULE_EXPORT(smp::lock_debug_cpus);
 #endif
+
+    // Display and input drivers: borrowing the rescue console's keyboard controller.
+    OK_MODULE_EXPORT(display::lend_rescue_input);
 
 #if defined(OK_ENABLE_TEST_POINTS)
     OK_MODULE_EXPORT(test::module_fixture_kernel_mix);

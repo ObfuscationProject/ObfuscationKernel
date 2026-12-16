@@ -194,6 +194,8 @@ usize poll_channels(Kernel &kernel, const PollWait &wait, PollChannels &channels
         }
         else if (description->input_console)
             add_channel(channels, count, unwatched, Reason::console_read, wait.console_epoch);
+        else if (const auto key = description->node ? display_node_wait_key(description->node->display_node()) : 0)
+            add_channel(channels, count, unwatched, Reason::device_read, key);
         else if (description->console || description->node) {}
         else unwatched = true;
     }
@@ -290,6 +292,24 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
             u16 canonical{};
             if (requested & (OK_POLLIN | wait.read_normal)) canonical |= OK_POLLIN;
             if (requested & (OK_POLLOUT | wait.write_normal)) canonical |= OK_POLLOUT;
+            if (u16 device_events{}; display_poll_events(kernel, wait.pid, wait.descriptions[i], canonical, device_events))
+            {
+                // Display, input and seat nodes: seat0 answers (display.cpp).
+                if (device_events & OK_POLLIN) device_ready(interrupt::EventSource::input);
+                u16 result = device_events & (OK_POLLERR | OK_POLLHUP);
+                if (device_events & OK_POLLIN) result |= requested & (OK_POLLIN | wait.read_normal);
+                entry.revents = static_cast<i16>(result);
+                if (wait.select_sets)
+                {
+                    const auto bit = u32{1} << entry.fd;
+                    if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
+                    { wait.ready_sets[0] |= bit; ++count; }
+                    if ((result & OK_POLLERR) && (wait.sets.interests[1] & bit))
+                    { wait.ready_sets[1] |= bit; ++count; }
+                }
+                else count += entry.revents != 0;
+                continue;
+            }
             auto ready = wait.linux_events
                 ? retained_description_readiness<posix::ReadinessPolicy::linux>(kernel, wait.descriptions[i], static_cast<posix::ReadyEvents>(canonical))
                 : retained_description_readiness<posix::ReadinessPolicy::native>(kernel, wait.descriptions[i], static_cast<posix::ReadyEvents>(canonical));
@@ -673,13 +693,16 @@ static i64 begin_readiness_wait(Kernel &kernel, sched::ProcessId pid, const Poll
     for (const auto &candidate : poll_waits)
         if (candidate.pid == pid && candidate.tid == current->tid) return finish(-22);
     // The console's readiness reads the console lease leader's process
-    // record (another process): a free poll of a console runs again under
+    // record (another process), and seat0's is kernel lock state: a free
+    // poll of a console or a display, input or seat node runs again under
     // the kernel lock, before anything changed (WP7a).
     if (smp::in_kernel_free())
         for (const auto &descriptor : request.descriptors)
             if (const auto *slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
                 if (const auto *open = kernel.scheduler().open_description(slot->description);
-                    open && (open->console || open->input_console) && smp::request_locked_retry())
+                    open && (open->console || open->input_console ||
+                             (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)) &&
+                    smp::request_locked_retry())
                     return 0;
     PollWaitIndex *entry = lease_wait_slot(poll_waits, *current);
     if (!entry) return finish(-12);

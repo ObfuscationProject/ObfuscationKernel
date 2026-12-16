@@ -12,7 +12,7 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 86`;
+- `abi_version`, currently `kernel_module_abi_version == 87`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
@@ -114,6 +114,56 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
+ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
+storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
+`feat/module-loader`, which merges first; this branch sits on them as 88:
+
+- Display and input mechanism. New `ok/display/device.hpp`
+  (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
+  `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
+  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
+  `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
+  `PresentResult`, `seat()`, `attach_module_scanout`,
+  `attach_module_input`, `reclaim_rescue_console`).
+- Filesystem nodes. New `ok/fs/display_node.hpp`; `fs::Node` gains the
+  virtual `display_node()` (every node class's vtable changes);
+  `DeviceFileSystem` gains the display, seat and input nodes and the input
+  directory (its layout changes) and `max_root_entry_count`.
+- Kernel exports. `display::lend_rescue_input` joins the module export
+  table.
+- Scheduler. `ThreadWaitReason` gains `device_read` (17, after
+  smp-scaling's `cpu_hotplug`): a blocking display or input read, linked on
+  the channel keyed by its node, which `SchedulerState::channel_reason` now
+  lists; polls of display and input nodes watch the same channel.
+- Later in the same generation (the branch is unmerged, so the number is not
+  bumped again): `Seat` gains the service pass, `revoke`,
+  `take_revocation`, `revoked`, the readiness queries and
+  `next_display_deadline`, plus the rescue chord constants;
+  `OK_INPUT_MAX_DEVICES` and `fs::input_node_capacity` grow from 4 to 8
+  (`/dev/input/event0..7`), which changes `DeviceFileSystem`'s layout;
+  `ScanoutDevice` gains the virtual `mode_count`, `mode_at`, `active_mode`
+  and `set_mode` (vtable change) and `Seat::set_mode` takes the caller and
+  the clock. `OK_DISPLAY_IOC_SET_MODE` keeps its number and record and now
+  accepts every listed mode.
+- UAPI. `ok/uapi/display.h` and `ok/uapi/input.h` move from draft version 0
+  to version 1 (`OK_DISPLAY_UAPI_VERSION`, `OK_INPUT_UAPI_VERSION`,
+  `OK_SEAT_UAPI_VERSION`): `ok_display_info` grows (name, buffer count),
+  `ok_display_vblank`, `OK_DISPLAY_IOC_WAIT_VBLANK`,
+  `OK_DISPLAY_PRESENT_EVENT`, `OK_DISPLAY_MODE_SOFTWARE_VBLANK`, the device
+  counts and input codes, and `ok_input_device_info.queued`. `syscall.h`
+  gains `OK_EBUSY` and `OK_ENODEV`. The public UAPI stays 0.17.0: the two
+  headers were already part of it as drafts with their own versions, which
+  now carry the change (every record is size-prefixed and the kernel refuses
+  a mismatched size), and the rest are compatible defines, as with ABI79 and
+  ABI83.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 88, refuse 84,
+85, 86, 87 and 89, and keep refusing the older values they listed. The OS
+requires 88.
 
 ABI87 (`module-loader`, WT2.5) changes exported declarations against ABI86
 (`git diff 608d891.. -- include/`, main with storage-durable); UAPI stays

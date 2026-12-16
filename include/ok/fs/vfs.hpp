@@ -10,6 +10,7 @@
 #include "ok/fs/mount_retention.hpp"
 #include "ok/fs/mount_snapshot.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
+#include "ok/fs/display_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 
 #include "ok/core/fixed.hpp"
@@ -254,6 +255,12 @@ class Node
     // A kernel control attribute (/sys). open() records it in the open file
     // description; writes to a cpu_online node go to the CPU hotplug service.
     [[nodiscard]] virtual ControlNode control_node() const
+    {
+        return {};
+    }
+    // A display, input or seat device node (/dev/displayN, /dev/input/eventN,
+    // /dev/seat0); the native runtime routes its descriptors to seat0.
+    [[nodiscard]] virtual DisplayNode display_node() const
     {
         return {};
     }

@@ -597,6 +597,15 @@ void release(hw::AddressSpace &space, Pages &pages)
     }
     runtime_failure = Status::no_memory("native frame retirement bookkeeping is full");
 }
+// Process teardown: the address space and its pages (release_address_space,
+// under the mm gate), then the dumb buffers
+// the process owns in seat0 (sealed page-pool files whose last aliases the
+// address space just dropped); seat0's lease ends with them.
+void release_process_memory(sched::ProcessControlBlock &process)
+{
+    release_address_space(process.resources());
+    if (auto status = retire_display_owner(process.pid()); !status && runtime_failure) runtime_failure = status;
+}
 Status allocate(Pages &pages, uptr address, u8 flags, bool shared)
 {
     for (const auto &page : pages)

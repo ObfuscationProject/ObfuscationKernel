@@ -2,31 +2,52 @@
 #define OK_UAPI_DISPLAY_H
 
 /*
- * Display UAPI, draft 1 (feat/display-input-uapi). Fixed-width records with a
- * size/version prefix; no pointers, no C++ types. A user-space compositor opens
- * /dev/display0, queries modes, allocates dumb buffers, maps them with mmap and
- * presents them. Scanout and buffer ownership belong to the seat lease holder.
- * No kernel handler accepts these requests yet; OK_DISPLAY_UAPI_VERSION stays 0
- * until the first native implementation lands.
+ * Display UAPI, version 1 (docs/modules/display-input.md). Fixed-width records
+ * with a size prefix; no pointers, no C++ types, the same layout on every
+ * profile.
+ *
+ * A seat lease holder (ok/uapi/input.h, /dev/seat0) opens /dev/displayN,
+ * queries the mode, allocates dumb buffers, maps them with mmap(MAP_SHARED) at
+ * the returned offset on the same descriptor, draws, and presents them. The
+ * kernel copies a presented buffer into the scanout of the display driver (an
+ * ObfuscationOS driver module) and reports the vblank sequence on which the
+ * flip is latched.
+ *
+ * Ownership: a buffer belongs to the process that created it; only that
+ * process can map or destroy it. Presenting and reading events require the
+ * seat lease. A process's buffers are destroyed and its lease is released
+ * when it exits; mappings already made keep their pages until unmapped.
+ *
+ * Pixels: OK_DISPLAY_FORMAT_XRGB8888 is one native-endian 32-bit word per
+ * pixel, 0x00RRGGBB, rows `pitch` bytes apart.
+ *
+ * Vblank: backends without a hardware vblank (ramfb, 2D virtio-gpu) report
+ * OK_DISPLAY_MODE_SOFTWARE_VBLANK; their sequence counts refresh periods of
+ * CLOCK_MONOTONIC (sequence N starts at N * 10^12 / refresh_mhz ns).
  */
 
 #include <stdint.h>
 
-#define OK_DISPLAY_UAPI_VERSION 0
+#define OK_DISPLAY_UAPI_VERSION 1
 
 #define OK_DISPLAY_FORMAT_XRGB8888 1U
-#define OK_DISPLAY_FORMAT_ARGB8888 2U
+#define OK_DISPLAY_FORMAT_ARGB8888 2U /* reserved; no backend scans out alpha */
 
+#define OK_DISPLAY_MAX_DEVICES 4U  /* /dev/display0 .. /dev/display3 */
 #define OK_DISPLAY_MAX_MODES 8U
-#define OK_DISPLAY_MAX_BUFFERS 16U
+#define OK_DISPLAY_MAX_BUFFERS 16U /* dumb buffers in the whole system */
+#define OK_DISPLAY_NAME_CAPACITY 32U
+
+#define OK_DISPLAY_MODE_SOFTWARE_VBLANK 1U
 
 struct ok_display_mode {
     uint32_t size;        /* sizeof(struct ok_display_mode) */
     uint32_t width;
     uint32_t height;
-    uint32_t refresh_mhz; /* 60000 = 60 Hz; 0 when the backend has no vblank */
+    uint32_t refresh_mhz; /* 60000 = 60 Hz */
     uint32_t format;      /* OK_DISPLAY_FORMAT_* */
-    uint32_t reserved[3];
+    uint32_t flags;       /* OK_DISPLAY_MODE_* */
+    uint32_t reserved[2];
 };
 
 struct ok_display_info {
@@ -35,20 +56,22 @@ struct ok_display_info {
     uint32_t mode_count;
     uint32_t active_mode;
     uint32_t max_buffers;
-    uint32_t reserved[3];
+    uint32_t buffers;     /* buffers allocated on this display */
+    uint32_t reserved[2];
+    char name[OK_DISPLAY_NAME_CAPACITY]; /* the driver's device, e.g. "virtio-gpu0" */
     struct ok_display_mode modes[OK_DISPLAY_MAX_MODES];
 };
 
 struct ok_display_buffer_request {
     uint32_t size;        /* sizeof(struct ok_display_buffer_request) */
-    uint32_t width;
-    uint32_t height;
-    uint32_t format;
+    uint32_t width;       /* 1 .. active mode width */
+    uint32_t height;      /* 1 .. active mode height */
+    uint32_t format;      /* OK_DISPLAY_FORMAT_XRGB8888 */
     uint32_t flags;       /* reserved, must be 0 */
     uint32_t handle;      /* out: buffer handle, nonzero */
     uint32_t pitch;       /* out: bytes per row */
     uint32_t reserved;
-    uint64_t length;      /* out: mmap length in bytes */
+    uint64_t length;      /* out: mmap length in bytes, whole pages */
     uint64_t offset;      /* out: mmap offset on the display descriptor */
 };
 
@@ -57,29 +80,43 @@ struct ok_display_present {
     uint32_t handle;      /* buffer to scan out */
     uint32_t flags;       /* OK_DISPLAY_PRESENT_* */
     uint32_t reserved;
-    uint64_t sequence;    /* out: vblank sequence the flip completes on */
+    uint64_t sequence;    /* out: vblank sequence the flip is latched on */
 };
 
-#define OK_DISPLAY_PRESENT_WAIT_VBLANK 1U
+#define OK_DISPLAY_PRESENT_WAIT_VBLANK 1U /* block until the flip's vblank */
+#define OK_DISPLAY_PRESENT_EVENT 2U       /* queue an OK_DISPLAY_EVENT_VBLANK for it */
+
+struct ok_display_vblank {
+    uint32_t size;        /* sizeof(struct ok_display_vblank) */
+    uint32_t flags;       /* reserved, must be 0 */
+    uint64_t sequence;    /* in: target sequence, 0 = the next one; out: the one waited for */
+    uint64_t timestamp_ns; /* out: CLOCK_MONOTONIC start of that sequence */
+};
 
 #define OK_DISPLAY_EVENT_VBLANK 1U
 #define OK_DISPLAY_EVENT_LEASE_REVOKED 2U
 #define OK_DISPLAY_EVENT_MODE_CHANGED 3U
 
+/* read() on a display descriptor returns whole events; EAGAIN when none is due. */
 struct ok_display_event {
     uint32_t size;        /* sizeof(struct ok_display_event) */
     uint32_t type;        /* OK_DISPLAY_EVENT_* */
     uint64_t sequence;
     uint64_t timestamp_ns; /* CLOCK_MONOTONIC */
-    uint32_t data;
+    uint32_t data;        /* VBLANK: the presented buffer handle */
     uint32_t reserved;
 };
 
-/* ioctl numbers reserved in the 'oD' group; the handlers do not exist yet. */
-#define OK_DISPLAY_IOC_GET_INFO      0x6f440001U
-#define OK_DISPLAY_IOC_CREATE_BUFFER 0x6f440002U
+/* ioctl requests in the 'oD' group. DESTROY_BUFFER and SET_MODE take their
+ * argument by value (SET_MODE: an index into ok_display_info.modes, lease
+ * holder only; it queues OK_DISPLAY_EVENT_MODE_CHANGED); the others take a
+ * pointer to the record. Display descriptors are readable for poll/select
+ * when an event is due; a read without O_NONBLOCK blocks until one is. */
+#define OK_DISPLAY_IOC_GET_INFO       0x6f440001U
+#define OK_DISPLAY_IOC_CREATE_BUFFER  0x6f440002U
 #define OK_DISPLAY_IOC_DESTROY_BUFFER 0x6f440003U
-#define OK_DISPLAY_IOC_PRESENT       0x6f440004U
-#define OK_DISPLAY_IOC_SET_MODE      0x6f440005U
+#define OK_DISPLAY_IOC_PRESENT        0x6f440004U
+#define OK_DISPLAY_IOC_SET_MODE       0x6f440005U
+#define OK_DISPLAY_IOC_WAIT_VBLANK    0x6f440006U
 
 #endif
