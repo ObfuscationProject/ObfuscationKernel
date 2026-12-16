@@ -73,6 +73,8 @@ bool idle_until_interrupt();
 // Interrupts delivered to `line` so far (top halves run).
 [[nodiscard]] usize platform_irq_delivered(IrqLine line);
 [[nodiscard]] bool platform_irq_bound(IrqLine line);
+// Bound handlers whose function or context lies in [begin, begin + size).
+[[nodiscard]] usize platform_irq_handlers_within(uptr begin, usize size);
 // The CPU a bound line is delivered to.
 [[nodiscard]] smp::CpuId platform_irq_target(IrqLine line);
 // Moves a bound line to `cpu` (an online CPU), on controllers that route, and

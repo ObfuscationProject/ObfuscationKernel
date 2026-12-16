@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/fs/display_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/fs/vfs.hpp"
 
@@ -18,7 +19,12 @@ namespace ok::fs
 //   console  the serial console terminal
 //   ptmx     allocates a PTY pair and opens its master
 //   pts/N    the slave of PTY pair N, listed while its master is open
+//   displayN the display seat0 attached as N (docs/modules/display-input.md)
+//   seat0    the seat lease, listed once seat0 has any device
+//   input/eventN the input device seat0 attached as N
 //
+// The display, input and seat nodes are listed and looked up only while seat0
+// has the device; their descriptors are served by the native runtime.
 // The terminal nodes and pts entries are names only: open() converts them
 // through the scheduler (docs/modules/tty.md sections 2 and 3). /dev/pts lists
 // nothing until attach_terminals links the scheduler's terminal namespace.
@@ -28,6 +34,8 @@ class DeviceFileSystem final
     enum class Kind : u8 { null, zero, full, controlling, console, multiplexer };
     static constexpr usize device_count = 6;
     static constexpr usize root_entry_count = device_count + 1; // The devices and pts.
+    // With every seat0 device attached: displays, seat0 and the input directory.
+    static constexpr usize max_root_entry_count = root_entry_count + display_node_capacity + 2;
 
     // Constant-initialized: kernel images run no dynamic initializers, so a
     // global instance must not need one.
@@ -48,12 +56,20 @@ class DeviceFileSystem final
   private:
     template <usize... Index>
     constexpr explicit DeviceFileSystem(std::index_sequence<Index...>)
-        : root_(*this), pts_root_(*this),
+        : root_(*this), pts_root_(*this), input_root_(*this),
           devices_{Device{*this, Kind::null}, Device{*this, Kind::zero}, Device{*this, Kind::full},
                    Device{*this, Kind::controlling}, Device{*this, Kind::console}, Device{*this, Kind::multiplexer}},
-          pts_{PtsDevice{*this, static_cast<u16>(Index)}...}
+          pts_{PtsDevice{*this, static_cast<u16>(Index)}...},
+          displays_{SeatDevice{*this, {DisplayNodeKind::display, 0}}, SeatDevice{*this, {DisplayNodeKind::display, 1}},
+                    SeatDevice{*this, {DisplayNodeKind::display, 2}}, SeatDevice{*this, {DisplayNodeKind::display, 3}}},
+          inputs_{SeatDevice{*this, {DisplayNodeKind::input, 0}}, SeatDevice{*this, {DisplayNodeKind::input, 1}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 2}}, SeatDevice{*this, {DisplayNodeKind::input, 3}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 4}}, SeatDevice{*this, {DisplayNodeKind::input, 5}},
+                  SeatDevice{*this, {DisplayNodeKind::input, 6}}, SeatDevice{*this, {DisplayNodeKind::input, 7}}},
+          seat_{*this, {DisplayNodeKind::seat, 0}}
     {
     }
+    static_assert(display_node_capacity == 4 && input_node_capacity == 8, "the constructor names four displays and eight inputs");
 
     class Device final : public Node
     {
@@ -140,10 +156,65 @@ class DeviceFileSystem final
         u16 index_;
     };
 
+    // /dev/displayN, /dev/seat0 and /dev/input/eventN: names for seat0's
+    // devices; present() asks seat0 whether the device is attached.
+    class SeatDevice final : public Node
+    {
+      public:
+        constexpr SeatDevice(const DeviceFileSystem &owner, DisplayNode node) : owner_(owner), node_(node) {}
+        std::string_view name() const override;
+        Metadata metadata() const override;
+        Result<FileBuffer> read(usize, usize) const override
+        {
+            return Status::unsupported("display nodes are served by the native runtime");
+        }
+        Status write(usize, std::span<const std::byte>) override
+        {
+            return Status::unsupported("display nodes are served by the native runtime");
+        }
+        Status truncate(usize) override { return Status::success(); }
+        const void *filesystem_identity() const override { return &owner_; }
+        DisplayNode display_node() const override { return node_; }
+        Node *lookup(std::string_view) override { return nullptr; }
+        Status create(std::string_view, NodeType) override { return Status::not_directory("device node"); }
+        Status chmod(u32) override { return Status::permission("device nodes are fixed"); }
+        Status chown(u32, u32) override { return Status::permission("device nodes are fixed"); }
+        [[nodiscard]] bool present() const;
+
+      private:
+        const DeviceFileSystem &owner_;
+        DisplayNode node_;
+    };
+    // /dev/input: one entry per attached input device.
+    class InputDirectory final : public Node
+    {
+      public:
+        constexpr explicit InputDirectory(DeviceFileSystem &owner) : owner_(owner) {}
+        std::string_view name() const override { return "input"; }
+        Metadata metadata() const override;
+        Result<FileBuffer> read(usize, usize) const override { return Status::is_directory("input directory"); }
+        Status write(usize, std::span<const std::byte>) override { return Status::is_directory("input directory"); }
+        Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
+        const void *filesystem_identity() const override { return &owner_; }
+        Result<FixedString<96>> directory_path(const Node &root) const override;
+        Node *lookup(std::string_view child) override;
+        Status create(std::string_view, NodeType) override { return Status::permission("input directory is fixed"); }
+        Status chmod(u32) override { return Status::permission("input directory is fixed"); }
+        Status chown(u32, u32) override { return Status::permission("input directory is fixed"); }
+        [[nodiscard]] bool present() const;
+
+      private:
+        DeviceFileSystem &owner_;
+    };
+
     Directory root_;
     PtsDirectory pts_root_;
+    InputDirectory input_root_;
     std::array<Device, device_count> devices_;
     std::array<PtsDevice, pts_capacity> pts_;
+    std::array<SeatDevice, display_node_capacity> displays_;
+    std::array<SeatDevice, input_node_capacity> inputs_;
+    SeatDevice seat_;
     TerminalNamespace *terminals_{};
 };
 } // namespace ok::fs

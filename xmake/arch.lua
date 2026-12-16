@@ -17,6 +17,16 @@ OK_PROFILE_CAPABILITIES = {
     "serial_console", "network_loopback"
 }
 
+-- Native module objects (ELF ET_REL, ok/core/module_abi.hpp) compile with the
+-- SDK cxxflags plus these. No common symbols, no unwind tables and, where the
+-- assembler would otherwise emit linker-relaxation sequences, no relaxation:
+-- the loader applies relocations exactly and never relaxes. MIPS stays
+-- non-PIC (no GOT/abicalls), PowerPC keeps small data off (-msdata=none).
+-- OK_NATIVE_MODULE_BUILD makes header-inline kernel state extern, imported
+-- from the kernel (ok/core/kernel_state.hpp).
+OK_MODULE_CXXFLAGS = {"-fno-pic", "-fno-pie", "-fno-common", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+                      "-DOK_NATIVE_MODULE_BUILD"}
+
 OK_ARCH_SPECS = {
     i386 = {
         define = "OK_ARCH_TARGET_I386",
@@ -80,6 +90,7 @@ OK_ARCH_SPECS = {
         image_format = "elf",
         freestanding_cxxflags = {"-mcmodel=medany"},
         freestanding_asflags = {"-mcmodel=medany"},
+        module_cxxflags = {"-mno-relax"},
         capabilities = OK_BOOTABLE_QEMU_CAPABILITIES
     },
     rv32 = {
@@ -93,6 +104,7 @@ OK_ARCH_SPECS = {
         image_format = "elf",
         freestanding_cxxflags = {"-mcmodel=medany"},
         freestanding_asflags = {"-mcmodel=medany"},
+        module_cxxflags = {"-mno-relax"},
         capabilities = OK_BOOTABLE_QEMU_CAPABILITIES
     },
     loongarch64 = {
@@ -107,6 +119,7 @@ OK_ARCH_SPECS = {
         freestanding_cxxflags = {"-msimd=none"},
         freestanding_asflags = {"-msimd=none"},
         freestanding_ldflags = {"-msimd=none"},
+        module_cxxflags = {"-mno-relax"},
         capabilities = OK_BOOTABLE_QEMU_CAPABILITIES
     },
     mips = {
@@ -121,6 +134,7 @@ OK_ARCH_SPECS = {
         freestanding_cxxflags = {"-march=mips32r2", "-G0"},
         freestanding_asflags = {"-march=mips32r2", "-G0"},
         freestanding_ldflags = {"-march=mips32r2", "-G0"},
+        module_cxxflags = {"-mno-abicalls"},
         capabilities = OK_SERIAL_WINDOW_QEMU_CAPABILITIES
     },
     mips64 = {
@@ -135,6 +149,9 @@ OK_ARCH_SPECS = {
         freestanding_cxxflags = {"-march=mips64r2", "-mabi=64", "-G0"},
         freestanding_asflags = {"-march=mips64r2", "-mabi=64", "-G0"},
         freestanding_ldflags = {"-march=mips64r2", "-mabi=64", "-G0"},
+        -- `ld -r` defaults to the o32 emulation on this toolchain.
+        module_ldflags = {"--oformat=elf64-bigmips"},
+        module_cxxflags = {"-mno-abicalls"},
         capabilities = OK_SERIAL_WINDOW_QEMU_CAPABILITIES
     },
     ppc = {
@@ -208,6 +225,7 @@ end
 function add_ok_arch_files()
     local _, spec = ok_require_arch(ok_current_arch())
     add_files(path.join(os.projectdir(), "src/arch/arch.cpp"))
+    add_files(path.join(os.projectdir(), "src/arch/code_publication.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/clock.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/realtime.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/terminal_power.cpp"))
@@ -279,6 +297,21 @@ function add_ok_freestanding_arch_flags()
             add_ldflags(flag, {force = true})
         end
     end
+end
+
+-- `ld -r` flags that merge a module's objects into one relocatable object.
+function ok_module_ldflags(arch)
+    local spec = ok_arch_spec(arch)
+    return spec and spec.module_ldflags or {}
+end
+
+-- The module flags for one profile: the shared set, then the profile's own.
+function ok_module_cxxflags(arch)
+    local flags = {}
+    for _, flag in ipairs(OK_MODULE_CXXFLAGS) do table.insert(flags, flag) end
+    local spec = ok_arch_spec(arch)
+    for _, flag in ipairs(spec and spec.module_cxxflags or {}) do table.insert(flags, flag) end
+    return flags
 end
 
 function add_ok_debug_test_points()

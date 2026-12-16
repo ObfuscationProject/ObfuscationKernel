@@ -176,6 +176,8 @@ def main():
         # their trap paths report timer latency against clock_frequency(). The
         # probe never starts the clock, so that frequency reads as zero.
         linked_units=[('ops',f'src/arch/{arch}/ops.cpp'),('clock','src/arch/clock.cpp')]
+        # The rv64 backend fences published module code on its entry paths.
+        if arch=='rv64':linked_units.append(('code','src/arch/code_publication.cpp'))
         units=['src/boot/raw_handoff.cpp','src/boot/fdt.cpp','src/memory/memory.cpp',f'src/arch/{arch}/execution.cpp','src/interrupt/platform_irq.cpp',*(path for _,path in linked_units),f'src/arch/{arch}/boot.S',f'src/arch/{arch}/execution.S']
         for name in [*units,f'src/arch/{arch}/linker.ld']:freeze(root/name,name)
         freeze(stage/'include/ok/boot/firmware_handoff.hpp','include/ok/boot/firmware_handoff.hpp');freeze(stage/'tests/native/runtime_frame_probe.cpp','probe.cpp');freeze(stage/'include/ok/boot/qualified_memory.hpp','include/ok/boot/qualified_memory.hpp');freeze(stage/'include/ok/boot/qemu_entry_memory.hpp','include/ok/boot/qemu_entry_memory.hpp')

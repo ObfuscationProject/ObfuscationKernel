@@ -516,6 +516,56 @@ Planned module ABI 87 (86 is storage-durable).
 ELF relocation for native modules on ten profiles (RELA/REL per architecture),
 symbol registry resolution, dependency reference counts, unload refusal while
 objects are live. Paired OS worktree `feat/drivers-as-modules`. Depends on WT1.1.
+Module ABI 87 on the branch over main's 86 (storage-durable, merged after
+smp-scaling's 85); `feat/display-input-uapi` moves to 88. The loader stays under the big kernel lock (see
+`docs/modules/locking.md`, Modules). Design and
+behavior: `docs/modules/native-module-loader.md`.
+
+Slices (status as of the branch head):
+
+- S1 engine (landed): `src/core/module_elf.hpp`, header-only ELF ET_REL parser,
+  page-classed layout (text | rodata | data | bss, stubs ending text, GOT
+  ending data) and the per-profile relocation rules, selected statically by
+  `arch::configured_architecture()`: i386 REL, x86_64 RELA, AArch64 RELA, Arm
+  A32 REL, RV32/RV64 RELA (PCREL_HI20/LO12 pairing), LoongArch64 RELA, MIPS o32
+  REL (HI16/LO16 pairing) and n64 RELA, PowerPC RELA. Out-of-range branches to
+  imports go through per-profile stubs (x86_64, AArch64, Arm, LoongArch, MIPS,
+  PowerPC). Model test `scripts/test_module_loader.py`: relocation numbers
+  against `<elf.h>`, and the fixture modules relocated on all ten profiles
+  byte-identical to GNU ld placing the same sections, plus stub decoding for
+  far imports.
+- S2 loader (landed): `ok::NativeModuleLoader` (`ok/core/module_loader.hpp`):
+  descriptor and ABI check from the file bytes before any allocation, frames
+  from the kernel allocator under a 16 MiB budget, kernel export table
+  (`src/core/module_exports.cpp`, `OK_MODULE_EXPORT`) plus live-module exports
+  as the symbol registry, dependency reference counts from resolved imports,
+  constructor tables, published devices with consumer references, unload
+  refused while a dependent module, a device reference or a bound interrupt
+  handler reaches the module, per-profile instruction-cache publication
+  (`ok/arch/code_publication.hpp`), and loading by VFS path through the
+  existing `load_external_kernel_module`.
+- S3 guest evidence (landed): the debug kernel embeds two fixture modules
+  built with the SDK module flags; the `module-loader` test point loads,
+  relocates and executes them, checks every refusal and the frame balance and
+  prints `OK_MODULE_LOADER scope=hardware`; `scripts/qemu_test.py` requires it
+  on all ten profiles.
+- S4 SDK contract (landed): manifest `module_profile` `okmod-elf-rel-v1`,
+  `module_cxxflags`, `module_ldflags` and `module/exports.txt` read from the
+  shipped kernel ELF; ABI 87 markers, exporter and contract tests.
+- S5 OS consumer (paired OS worktree): drivers built as modules against the
+  SDK, loaded through the kernel loader from the boot archive.
+- Pre-PR (landed): code publication reaches every CPU on the SMP profiles
+  (x86_64, aarch64, rv64): a generation, an IPI, and cpuid, isb or fence.i on
+  each CPU before it can next reach module code (kernel-lock acquisition, the
+  return from user mode, IPIs, interrupt handler calls, device acquisition).
+  The debug SMP boot checks it (`OK_SMP_CODE_SYNC`).
+- Remaining (not on this branch): W^X module mappings (the classes are already
+  page-separated, but no profile has a per-page kernel mapping layer yet; see
+  the loader document), module signatures, module parameters, an unload
+  request path from user space,
+  Linux `.ko` adaptation (OS-owned, on top of this loader), and address-range
+  liveness checks for kernel registries other than interrupt lines (timers,
+  wait queues, kernel processes) once modules use them.
 
 ### WT2.6 `feat/display-input-uapi` (L)
 
@@ -535,6 +585,43 @@ Scaffold (merged to main from `feat/display-input-uapi`):
   `tests/host/display_input_uapi_tests.cpp`, `scripts/test_display_input_uapi.py`.
 Next: kernel display mechanism (`ok::display` buffer objects over the general
 allocator), `/dev/display0` and `/dev/input/eventN` descriptors, seat lease owner.
+
+Status on `feat/display-input-uapi` (module ABI 88 over `feat/module-loader`'s
+87, which sits on main's 86 with storage-durable and merges first; behavior in
+`docs/modules/display-input.md`):
+
+- Landed: UAPI version 1 (display, input, seat records; per-header versions,
+  public UAPI stays 0.17.0); seat0 (`include/ok/display/seat.hpp`: lease, dumb
+  buffers as sealed shared-memory files of the native page pool over the
+  kernel frame allocator, present, software vblank and flip events, bounded
+  input queues); the module driver interfaces `ok.display.scanout.v1` and
+  `ok.input.device.v1` and their attachment; `/dev/displayN`,
+  `/dev/input/eventN`, `/dev/seat0`; native ioctl/read/mmap routing and
+  process retirement; the ramfb rescue console reclaiming the scanout after a
+  lease and the PC rescue keyboard lent to a module during one. Model:
+  `scripts/test_display_seat.py`. Guests: the paired OS worktree runs
+  `seatprobe` through its display and input modules on all ten profiles.
+- The kernel keeps its text rescue GUI (ramfb console, VGA text) and rescue
+  keyboards (PC i8042, first Virtio keyboard/mouse of the virt boards); the
+  product drivers (virtio-gpu, ramfb, virtio-input, PS/2) are OS modules.
+- Also landed: poll/select readiness and blocking reads on display and input
+  descriptors (`ThreadWaitReason::device_read`, a channel per node woken by
+  the housekeeping service pass, which drains input devices while a lease is
+  held), lease revocation by the rescue
+  chord Ctrl+Alt+Backspace (`LEASE_REVOKED`, ramfb and the lent i8042 back to
+  the rescue console), mode lists and mode setting, eight input nodes. The OS
+  worktree adds the PS/2 mouse, xHCI and USB HID modules and virtio-gpu modes.
+- SMP (restack onto smp-scaling): seat0's state stays big kernel lock state
+  (docs/modules/locking.md, path 8 bail-outs). Display, input and seat
+  descriptors bail out of the free ioctl and poll paths (read and file mmap
+  already did); the service pass runs in housekeeping; every runtime entry
+  checks the lock (`check_bkl("display.*")`); each wake carries an owed-wake
+  mark for the exact poll audit. Devices attach only through the module
+  loader's BKL paths.
+- Remaining: mapping a PCIe window on the Arm and RISC-V virt boards so OS
+  PCI drivers (xHCI) reach their devices; zero-copy scanout; device detach;
+  retiring the `src/driver` model drivers (virtio-gpu, PS/2, USB HID) once
+  the debug suite's coverage fields move to the module evidence.
 
 ## P3 and later
 

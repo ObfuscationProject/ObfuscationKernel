@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Layout check for the draft display/input/seat UAPI headers: the C contract is
+"""Layout check for the display/input/seat UAPI headers (version 1): the C contract is
 compiled freestanding for LP64 and ILP32 (-m32), and the C++ runner executes on
 the host. Header contract only; no device executes."""
 import os

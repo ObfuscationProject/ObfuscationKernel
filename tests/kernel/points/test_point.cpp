@@ -31,6 +31,7 @@
 #include "mount_snapshot_checks.hpp"
 #include "n_tty_checks.hpp"
 #include "smp_lock_checks.hpp"
+#include "module_loader_checks.hpp"
 #include "ext4_durable_checks.hpp"
 #include <array>
 #include <span>
@@ -584,6 +585,11 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
         return status;
     }
     if (auto status = runner.check_status("memory", "discovered-ram-frames-and-objects", check_kernel_memory(kernel.memory()));
+        !status.ok())
+    {
+        return status;
+    }
+    if (auto status = runner.check_status("module-loader", "relocate-execute-unload", check_native_module_loader(kernel));
         !status.ok())
     {
         return status;

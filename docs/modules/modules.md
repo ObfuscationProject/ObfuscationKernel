@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 86`;
+- `abi_version`, currently `kernel_module_abi_version == 87`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 86 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 87 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -106,7 +106,99 @@ Roadmap tests cover:
   restart;
 - the built-in module graph used by the kernel debug suite.
 
+## Executable native modules
+
+Built-in modules above are linked into the image. Executable modules (ELF
+relocatable objects placed, relocated and initialized at run time, with
+dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
+`native-module-loader.md`.
+
 ## ABI history
+
+ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
+ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
+storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
+`feat/module-loader`, which merges first; this branch sits on them as 88:
+
+- Display and input mechanism. New `ok/display/device.hpp`
+  (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
+  `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
+  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
+  `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
+  `PresentResult`, `seat()`, `attach_module_scanout`,
+  `attach_module_input`, `reclaim_rescue_console`).
+- Filesystem nodes. New `ok/fs/display_node.hpp`; `fs::Node` gains the
+  virtual `display_node()` (every node class's vtable changes);
+  `DeviceFileSystem` gains the display, seat and input nodes and the input
+  directory (its layout changes) and `max_root_entry_count`.
+- Kernel exports. `display::lend_rescue_input` joins the module export
+  table.
+- Scheduler. `ThreadWaitReason` gains `device_read` (17, after
+  smp-scaling's `cpu_hotplug`): a blocking display or input read, linked on
+  the channel keyed by its node, which `SchedulerState::channel_reason` now
+  lists; polls of display and input nodes watch the same channel.
+- Later in the same generation (the branch is unmerged, so the number is not
+  bumped again): `Seat` gains the service pass, `revoke`,
+  `take_revocation`, `revoked`, the readiness queries and
+  `next_display_deadline`, plus the rescue chord constants;
+  `OK_INPUT_MAX_DEVICES` and `fs::input_node_capacity` grow from 4 to 8
+  (`/dev/input/event0..7`), which changes `DeviceFileSystem`'s layout;
+  `ScanoutDevice` gains the virtual `mode_count`, `mode_at`, `active_mode`
+  and `set_mode` (vtable change) and `Seat::set_mode` takes the caller and
+  the clock. `OK_DISPLAY_IOC_SET_MODE` keeps its number and record and now
+  accepts every listed mode.
+- UAPI. `ok/uapi/display.h` and `ok/uapi/input.h` move from draft version 0
+  to version 1 (`OK_DISPLAY_UAPI_VERSION`, `OK_INPUT_UAPI_VERSION`,
+  `OK_SEAT_UAPI_VERSION`): `ok_display_info` grows (name, buffer count),
+  `ok_display_vblank`, `OK_DISPLAY_IOC_WAIT_VBLANK`,
+  `OK_DISPLAY_PRESENT_EVENT`, `OK_DISPLAY_MODE_SOFTWARE_VBLANK`, the device
+  counts and input codes, and `ok_input_device_info.queued`. `syscall.h`
+  gains `OK_EBUSY` and `OK_ENODEV`. The public UAPI stays 0.17.0: the two
+  headers were already part of it as drafts with their own versions, which
+  now carry the change (every record is size-prefixed and the kernel refuses
+  a mismatched size), and the rest are compatible defines, as with ABI79 and
+  ABI83.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 88, refuse 84,
+85, 86, 87 and 89, and keep refusing the older values they listed. The OS
+requires 88.
+
+ABI87 (`module-loader`, WT2.5) changes exported declarations against ABI86
+(`git diff 608d891.. -- include/`, main with storage-durable); UAPI stays
+0.17.0 (no define, record or number changes). It was restacked onto 87 while
+`feat/storage-durable` held 86 and merged first; `feat/display-input-*` moves
+to 88:
+
+- Native modules. New `ok/core/module_abi.hpp` (the module descriptor,
+  `OK_NATIVE_MODULE`, `OK_MODULE_EXPORT`, `ModuleDeviceClass`,
+  `NativeModuleContext` and the publish, withdraw and log calls) and
+  `ok/core/module_loader.hpp` (`NativeModuleLoader`, `ModuleExportRecord`,
+  `kernel_module_exports`, `ModuleDeviceRef`, `NativeModuleInfo`, loading by
+  VFS path).
+- Code publication. New `ok/arch/code_publication.hpp`
+  (`arch::publish_kernel_code`, `published_code_pending` and the inline
+  `synchronize_published_code` with its generation counters).
+  `ok/smp/kernel_lock.hpp` (`bkl_lock`, `bkl_try_lock`), `ok/smp/bringup.hpp`
+  (`receive_ipi`) and `ok/interrupt/irq_chip.hpp` (`IrqRouter::drain`, before
+  handler calls) call it; on x86_64, aarch64 and rv64 it synchronizes
+  instruction fetch with code published since the CPU last did.
+- Interrupts. `ok/interrupt/irq_chip.hpp` gains
+  `IrqRouter::handlers_within` (no layout change) and
+  `ok/interrupt/platform.hpp` `platform_irq_handlers_within`.
+- SDK manifest. `module_profile` (`okmod-elf-rel-v1`), `module_cxxflags`,
+  `module_ldflags` and `module_exports` (`module/exports.txt`, the kernel
+  export table's linkage names). Adding an export widens the module ABI. The
+  table includes `interrupt::wait_for_line` and the lock machinery's shared
+  state (`smp::lock_violation_handler`, `cpu_modes`, `spin_service`,
+  `lock_stat_cpus`, `check_cpus`, `lock_debug_cpus` in debug builds), which the
+  new `ok/core/kernel_state.hpp` (`OK_KERNEL_STATE`) declares extern in module
+  builds (`-DOK_NATIVE_MODULE_BUILD` in `module_cxxflags`).
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 87, refuse 84, 85,
+86 and 88, and keep refusing the older values they listed. The OS requires 87.
 
 ABI86 (`storage-durable`, WT2.4) changes exported declarations against ABI85
 (`smp-scaling`; `git diff 65fe7cc.. -- include/`); UAPI stays 0.17.0 (no

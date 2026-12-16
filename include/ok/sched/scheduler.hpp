@@ -992,14 +992,15 @@ class SchedulerState
     // TCB address.
     Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key);
     // The reasons whose waits wake_waiters completes, so their waits are
-    // linked on their own channel when armed: child, pipe, console, PTY and
-    // job-control waits. Every other wait completes by its ticket.
+    // linked on their own channel when armed: child, pipe, console, PTY,
+    // job-control and display/input device reads. Every other wait completes
+    // by its ticket.
     [[nodiscard]] static constexpr bool channel_reason(ThreadWaitReason reason)
     {
         return reason == ThreadWaitReason::child || reason == ThreadWaitReason::pipe_read ||
                reason == ThreadWaitReason::pipe_write || reason == ThreadWaitReason::console_read ||
                reason == ThreadWaitReason::pty_read || reason == ThreadWaitReason::pty_write ||
-               reason == ThreadWaitReason::job_control;
+               reason == ThreadWaitReason::job_control || reason == ThreadWaitReason::device_read;
     }
     // Links the caller's pending wait on one more channel (spec 4.3 A3: a
     // poll links every watched channel, then checks readiness). False when

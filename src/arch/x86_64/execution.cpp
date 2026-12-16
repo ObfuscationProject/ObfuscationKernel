@@ -1,3 +1,4 @@
+#include "ok/arch/code_publication.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
@@ -817,6 +818,8 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
         write_cr3(space.root);
     ok_x86_execution_enter(&frame);
     write_cr3(tagged ? old_root | cr3_keep : old_root);
+    // Module code published while this CPU ran user code (SYSCALL does not serialize).
+    arch::synchronize_published_code();
     if (!routed)
     {
         outb(0x21, old_master);

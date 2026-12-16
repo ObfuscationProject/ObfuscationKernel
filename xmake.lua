@@ -289,6 +289,46 @@ local function build_kernel_image(target)
         os.execv("dd", {"if=" .. payload_bin, "of=" .. kernel_bin, "bs=512", "seek=1", "conv=notrunc", "status=none"})
 end
 
+-- Debug builds embed two fixture modules for the in-guest loader check
+-- (tests/kernel/points/module_loader_checks.hpp). They compile exactly as an
+-- SDK consumer compiles a module: this target's flags plus the profile's
+-- module flags, then `ld -r` into one relocatable object.
+local module_fixture_dir = path.join(os.projectdir(), "build", "module-fixtures", ok_current_arch(), configured_mode)
+local module_fixture_flags = ok_module_cxxflags(ok_current_arch())
+local module_fixture_ldflags = ok_module_ldflags(ok_current_arch())
+
+local function build_module_fixtures(target)
+    local arch = target:values("ok.arch")
+    local cxx = assert(target:tool("cxx"), "systoolchain C++ compiler is unavailable for %s", arch)
+    local ld = path.join(path.directory(cxx), configured_arch_spec.triple .. "-ld")
+    local flags = {"-std=c++23"}
+    for _, flag in ipairs(table.wrap(target:get("cxxflags"))) do table.insert(flags, flag) end
+    for _, flag in ipairs(module_fixture_flags) do table.insert(flags, flag) end
+    for _, define in ipairs(table.wrap(target:get("defines"))) do table.insert(flags, "-D" .. define) end
+    table.insert(flags, "-I" .. path.join(os.projectdir(), "include"))
+    os.mkdir(module_fixture_dir)
+    local include = {}
+    for _, name in ipairs({"provider", "consumer"}) do
+        local object = path.join(module_fixture_dir, name .. ".o")
+        local staged = path.join(module_fixture_dir, name .. ".okmod.new")
+        local final = path.join(module_fixture_dir, name .. ".okmod")
+        local argv = table.join(flags, {"-c", path.join(os.projectdir(), "tests/kernel/modules", name .. ".cpp"), "-o", object})
+        os.vrunv(cxx, argv)
+        os.vrunv(ld, table.join({"-r"}, module_fixture_ldflags, {"-o", staged, object}))
+        os.mv(staged, final)
+        table.insert(include, string.format(
+            "// %s sha256=%s\n    .balign 16\n    .globl ok_module_fixture_%s_begin\nok_module_fixture_%s_begin:\n" ..
+            "    .incbin \"%s\"\n    .globl ok_module_fixture_%s_end\nok_module_fixture_%s_end:\n",
+            name, hash.sha256(final), name, name, final, name, name))
+    end
+    -- The image hashes make a changed image a changed preprocessed source.
+    local text = table.concat(include)
+    local generated = path.join(module_fixture_dir, "fixtures.inc")
+    if not os.isfile(generated) or io.readfile(generated) ~= text then
+        io.writefile(generated, text)
+    end
+end
+
 target("okernel")
     set_kind("static")
     set_languages("c++23")
@@ -339,6 +379,12 @@ target("okernel")
         end
     end
     add_ok_kernel_gui_option()
+    if is_mode("debug") then
+        add_files("tests/kernel/modules/fixtures.S")
+        add_asflags('-DOK_MODULE_FIXTURE_INCLUDE="' .. path.join(module_fixture_dir, "fixtures.inc") .. '"',
+                    {force = true})
+        before_build(build_module_fixtures)
+    end
     add_tests("profile")
     on_test(function (target)
         print("freestanding profile compiled for " .. target:values("ok.arch"))
@@ -479,6 +525,12 @@ target("kernel-sdk")
         end
         for _, define in ipairs(image:get("defines") or {}) do
             table.insert(argv, "--define=" .. define)
+        end
+        for _, flag in ipairs(module_fixture_flags) do
+            table.insert(argv, "--module-cxxflag=" .. flag)
+        end
+        for _, flag in ipairs(module_fixture_ldflags) do
+            table.insert(argv, "--module-ldflag=" .. flag)
         end
         os.execv("python3", argv)
     end)

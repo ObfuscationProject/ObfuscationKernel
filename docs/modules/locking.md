@@ -150,7 +150,11 @@ So does every syscall whose `bkl_required` row is `unlocked`
    `configure_cpus` and `start_secondary_cpus`.
 2. **Modules and extensions.** Module load and unload, driver attach,
    `bind_platform_irq`, and rebinding of the UDP, TCP and shared-memory
-   services.
+   services. The native module loader (`NativeModuleLoader`: load, load by
+   VFS path, unload, device publication, acquisition and release) checks it
+   at every entry (`check_bkl("module.*")`); its code publication reaches
+   the CPUs that run without the lock through the code generation
+   (`docs/modules/native-module-loader.md`).
 3. **Mount topology.** Mount, detach, archive import and read-only file
    creation, which also take `vfs_namespace` exclusive.
 4. **Power and shutdown.** Shutdown admission, the native shutdown coordinator
@@ -178,6 +182,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;
    - a call in progress or a console descriptor;
+   - a display, input or seat descriptor (seat0's lease, buffers, present
+     and input queues are BKL state; `docs/modules/display-input.md`);
    - a signal mask for ppoll or pselect6;
    - another thread's affinity.
 

@@ -14,7 +14,7 @@ lock helpers.
 | `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), the pool and entry-stack reports, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
 | `runtime/diagnostics.cpp` | Diagnostics output: `emit`, `emit_line`, `emit_number`, `emit_hex` and `flush_emit`, each CPU's line staging and the console writes, a whole line per console hold |
 | `runtime/loader.cpp` | ELF admission, the initial stack (argv/envp/auxv), image installation, `/init` installation and `execve` |
-| `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, mmap/mprotect/munmap/brk, fork page sharing and copies |
+| `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, an exiting process's memory teardown (with its seat0 retirement), mmap/mprotect/munmap/brk, fork page sharing and copies |
 | `runtime/wait.cpp` | poll/select readiness waits and wait4 child waits |
 | `runtime/futex.cpp` | futex wait/wake/requeue/wake-op, shared futex keys, robust lists and `clear_child_tid` |
 | `runtime/pipe.cpp` | Blocking pipe read/write continuations, including vectored I/O |
@@ -25,6 +25,7 @@ lock helpers.
 | `runtime/jobctl.cpp` | Job control: the signal generation core of every sender, kernel-originated signals and their owed retries, native SIG_DFL/SIG_IGN dispositions, parent notification, the orphaned-group pass, default stops and the settle pass, the background-terminal decision (docs/modules/tty.md section 9) |
 | `runtime/timers.cpp` | Linux interval timers: `ITIMER_REAL`, `alarm` and the `timer_create` family, their expiry service and signal records |
 | `runtime/interrupts.cpp` | The interrupt report (`OK_IRQ_PLATFORM`, `OK_IRQ_EVENTS`, `OK_IRQ_COMPLETIONS`, `OK_TIMER_LATENCY`, `OK_TIMERS`, `OK_SMP_CPUS`, `OK_SMP_IRQS`, `OK_NET_WAITS`, the `OK_SMP_KERNEL` lines, `OK_SMP_HOTPLUG` and `OK_SMP_HOTPLUG_FAILURE` with the `smp_hotplug_test` knob), the lock-violation recorder and the arming of the kernel lock checks |
+| `runtime/display.cpp` | Display, input and seat descriptors: seat lease ioctls, display ioctls (info, dumb buffers, present, vblank waits), event reads, dumb buffer mappings and the seat0 retirement of an exiting process (docs/modules/display-input.md) |
 | `runtime/entry.cpp` | `start`/`step`, user entry through entry-stack leases, syscall dispatch: the free path (`free_call`, `free_file_call`) and the kernel-lock path |
 | `runtime/smp.cpp` | Secondary CPUs' share of the runtime: the unlocked user entry, group transitions (`quiesce_group` with the kernel lock released, the frozen check, `request_group_exit`, finish's `quiesce_for_exit`, the owed and pending exit a pick delivers, the rescue kill's exit claim), the secondary step and the hotplug leave hook (`ok_smp_cpu_leaving`) |
 | `runtime/hotplug.cpp` | User CPU hotplug and affinity: the `cpuN/online` write route, `sched_getaffinity`, `sched_setaffinity`, `getcpu` and the `OK_SMP_HOTPLUG_USER`/`OK_SMP_AFFINITY_BROKEN` reports (`docs/modules/sysfs.md`) |

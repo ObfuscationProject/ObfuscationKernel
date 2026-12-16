@@ -426,7 +426,11 @@ enum class ThreadWaitReason : u8
     job_control = 15,
     // A write to /sys/devices/system/cpu/cpuN/online waiting for CPU 0's
     // hotplug service; uninterruptible, keyed 0 (docs/modules/sysfs.md).
-    cpu_hotplug = 16
+    cpu_hotplug = 16,
+    // A blocking read on a display or input descriptor, linked on the
+    // channel keyed by its node (docs/modules/display-input.md); it
+    // re-dispatches when the wait completes.
+    device_read = 17
 };
 
 struct ThreadLocalState

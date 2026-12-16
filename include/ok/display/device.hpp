@@ -1,0 +1,97 @@
+#pragma once
+
+// Native driver interfaces of the display and input mechanism
+// (docs/modules/display-input.md). Display and input drivers are
+// distribution driver modules (ObfuscationOS drivers/display, drivers/input):
+// they implement these interfaces and publish the object through
+// native_module_publish_device with ModuleDeviceClass::display or ::input and
+// the interface name below. The kernel acquires the device, keeps the counted
+// reference for as long as it is attached, and calls it only under the kernel
+// lock. A device is chosen at run time from whatever modules loaded, so these
+// are virtual: a runtime device boundary.
+
+#include "ok/core/types.hpp"
+
+#include <span>
+#include <string_view>
+
+namespace ok::display
+{
+
+// Names compared by content, not shared state: internal linkage, so a module
+// build that uses one keeps no vague-linkage copy of a kernel object (the OS
+// packaging step refuses unexported ones, ok/core/kernel_state.hpp).
+constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
+constexpr std::string_view input_interface{"ok.input.device.v1"};
+
+struct ScanoutMode
+{
+    u32 width{0};
+    u32 height{0};
+    u32 pitch{0};       // bytes between rows of framebuffer()
+    u32 refresh_mhz{0}; // 60000 = 60 Hz
+    bool hardware_vblank{false};
+};
+
+class ScanoutDevice
+{
+  public:
+    [[nodiscard]] virtual ScanoutMode mode() const = 0;
+    // The device's own scanout memory: mode().pitch * mode().height bytes of
+    // native-endian 0x00RRGGBB words, valid while the device is published.
+    [[nodiscard]] virtual u32 *framebuffer() = 0;
+    // The seat lease holder starts presenting: make framebuffer() the visible
+    // image (ramfb points the firmware at it; virtio-gpu sets the scanout).
+    virtual Status activate() = 0;
+    // The rectangle of framebuffer() changed; push it to the display.
+    virtual Status flush(u32 x, u32 y, u32 width, u32 height) = 0;
+    // The lease ended. The kernel then lets its rescue console take the
+    // display back (ok_platform_display_reclaim).
+    virtual Status deactivate() = 0;
+    // Modes the device can switch to; mode() is the active one. A device with
+    // one mode keeps the defaults. set_mode may move framebuffer().
+    [[nodiscard]] virtual usize mode_count() const { return 1; }
+    [[nodiscard]] virtual ScanoutMode mode_at(usize index) const { return index ? ScanoutMode{} : mode(); }
+    [[nodiscard]] virtual usize active_mode() const { return 0; }
+    virtual Status set_mode(usize index)
+    {
+        return index ? Status::invalid_argument("the device has one mode") : Status::success();
+    }
+
+  protected:
+    ~ScanoutDevice() = default;
+};
+
+// One event as a driver reports it; the kernel adds the timestamp. Types and
+// codes are the ok/uapi/input.h numbering (Linux evdev values).
+struct InputRecord
+{
+    u16 type{0};
+    u16 code{0};
+    i32 value{0};
+};
+
+class InputDevice
+{
+  public:
+    // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
+    [[nodiscard]] virtual u32 capabilities() const = 0;
+    // Moves the events the hardware has delivered since the last call into
+    // `events` (never more than its size) and returns how many it wrote.
+    virtual usize poll(std::span<InputRecord> events) = 0;
+    // A lease starts or ends. A device that shares hardware with the kernel
+    // rescue console takes it here and gives it back (lend_rescue_input).
+    virtual Status activate() { return Status::success(); }
+    virtual Status deactivate() { return Status::success(); }
+
+  protected:
+    ~InputDevice() = default;
+};
+
+// The platform's rescue keyboard controller (the PC's i8042) is lent to a
+// driver module while a lease holder reads it: the kernel rescue console then
+// leaves the controller alone. Exported to modules.
+void lend_rescue_input(bool lent);
+[[nodiscard]] bool rescue_input_lent();
+
+} // namespace ok::display

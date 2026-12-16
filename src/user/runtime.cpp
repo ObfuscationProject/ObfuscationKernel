@@ -268,7 +268,7 @@ void finish(Kernel &kernel, sched::ProcessId pid, i32 code, u8 signal)
 #endif
         clear_group_tids(kernel, *process);
         if (!runtime_failure) return runtime_failure;
-        release_address_space(process->resources());
+        release_process_memory(*process);
         if (!runtime_failure) return runtime_failure;
         emit_pool_stats();
         emit_entry_stack_stats();
@@ -653,7 +653,7 @@ void release_process(Kernel &kernel, u64 pid)
         private_signal_retire(pid);
 #endif
         clear_group_tids(kernel, *process);
-        release_address_space(process->resources());
+        release_process_memory(*process);
         emit_entry_stack_stats();
         for (auto &thread : process->thread_records())
         {
