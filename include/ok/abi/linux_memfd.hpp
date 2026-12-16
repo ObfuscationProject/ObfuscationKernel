@@ -22,13 +22,13 @@ class MemfdCodec final
     static constexpr u32 f_seal_grow = 4u;
     static constexpr u32 f_seal_write = 8u;
     static constexpr u32 f_seal_future_write = 16u;
+    // Without MFD_ALLOW_SEALING the file starts with F_SEAL_SEAL (Linux memfd_create).
     static Result<u32> decode_flags(u32 flags)
     {
         if (flags & ~(mfd_cloexec | mfd_allow_sealing))
             return Status::invalid_argument("unsupported Linux memfd creation flag");
-        if (!(flags & mfd_allow_sealing))
-            return Status::unsupported("bounded Linux memfd requires sealing permission");
-        return ((flags & mfd_cloexec) ? posix::mfd_CLOEXEC : 0u) | posix::mfd_ALLOW_SEALING;
+        return ((flags & mfd_cloexec) ? posix::mfd_CLOEXEC : 0u) |
+               ((flags & mfd_allow_sealing) ? posix::mfd_ALLOW_SEALING : 0u);
     }
     static Result<u32> decode_seals(u32 seals)
     {
