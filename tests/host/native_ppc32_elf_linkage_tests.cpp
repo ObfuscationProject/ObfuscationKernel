@@ -2,7 +2,7 @@
 // executable (Linux only) may be ET_DYN and carry PT_INTERP/PT_DYNAMIC and
 // SHT_DYNAMIC; an interpreter is an ET_DYN shared object (SYSV or Linux
 // OSABI, EF_PPC_RELOCATABLE_LIB allowed) without PT_INTERP. Static images
-// keep every earlier refusal. Metadata parsing only.
+// keep every earlier refusal. Also the struct-return attribute. Metadata parsing only.
 #include <ok/user/native_ppc32_elf_admission.hpp>
 
 #include <cstdio>
@@ -43,8 +43,36 @@ static A::Error admit(const Bytes &b, A::Personality personality, A::Linkage lin
     return A::admit(b, b.size(), personality, A::RuntimeProfile::e500v2_scalar_soft_float, linkage).error;
 }
 
+// A .gnu.attributes payload: format 'A', one "gnu" vendor, one file record.
+static Bytes attributes(std::initializer_list<u8> pairs)
+{
+    const u32 file = 1 + 4 + static_cast<u32>(pairs.size()), vendor = 4 + 4 + file;
+    Bytes b(1 + vendor);
+    b[0] = std::byte{'A'};
+    put(b, 1, vendor, 4);
+    b[5] = std::byte{'g'}; b[6] = std::byte{'n'}; b[7] = std::byte{'u'}; b[8] = std::byte{0};
+    b[9] = std::byte{1};
+    put(b, 10, file, 4);
+    usize at = 14;
+    for (u8 value : pairs) b[at++] = std::byte{value};
+    return b;
+}
+
+static void struct_return()
+{
+    using A::detail::attributes;
+    check(attributes(::attributes({4, 10})).ok(), "soft-float FP ABI record");
+    check(attributes(::attributes({4, 10, 12, 1})).ok(), "struct return in r3/r4 is admitted");
+    check(attributes(::attributes({4, 10, 12, 2})).ok(), "struct return in memory is admitted");
+    check(attributes(::attributes({4, 10, 12, 3})).error == A::Error::unknown_attribute, "unknown struct return value");
+    check(attributes(::attributes({12, 1, 12, 1})).error == A::Error::duplicate_attribute, "duplicate struct return");
+    check(attributes(::attributes({4, 1})).error == A::Error::unsupported_fp_abi, "hard-float still refused");
+    check(attributes(::attributes({6, 1})).error == A::Error::unknown_attribute, "other tags still unknown");
+}
+
 int main()
 {
+    struct_return();
     using L = A::Linkage;
     const auto linux_user = A::Personality::linux_user, native = A::Personality::native_os;
     check(admit(image(3, 2, 0, 4, 1), linux_user, L::static_executable) == A::Error::none, "static baseline");

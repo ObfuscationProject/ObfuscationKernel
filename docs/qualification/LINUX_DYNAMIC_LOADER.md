@@ -38,7 +38,9 @@ holds the gap survey and the guest results).
   first). See [NATIVE_VM](NATIVE_VM.md).
 - MIPS o32/n64 and PPC e500v2 private ELF admissions take a linkage role
   (static executable, dynamic executable, interpreter); the default role keeps
-  every earlier refusal. The loader derives the role from the image and also
+  every earlier refusal; the PPC attribute record may also name the
+  struct-return convention (r3/r4 or memory), which libstdc++ and musl built
+  by powerpc-eabi GCC carry. The loader derives the role from the image and also
   admits the MIPS interpreter's ABI-flags record. The PPC soft-float attribute
   proof covers the main program only: a shared libc's section table lies
   beyond any bounded prefix. `dlopen`ed objects are mapped by user space and

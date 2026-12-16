@@ -125,14 +125,23 @@ namespace detail
             if (file_seen) return {Error::duplicate_file_record};
             file_seen = true;
             const usize record_end = record_start + record_bytes;
-            bool fp_seen = false, vector_seen = false;
+            bool fp_seen = false, vector_seen = false, struct_seen = false;
             while (at < record_end)
             {
                 u32 tag = 0, value = 0;
                 if (!uleb(data, at, record_end, tag)) return {Error::invalid_uleb};
-                if (tag != 4 && tag != 8) return {Error::unknown_attribute};
+                if (tag != 4 && tag != 8 && tag != 12) return {Error::unknown_attribute};
                 if (!uleb(data, at, record_end, value)) return {Error::invalid_uleb};
-                if (tag == 4)
+                if (tag == 12)
+                {
+                    // Tag_GNU_Power_ABI_Struct_Return (r3/r4 or memory) is a
+                    // calling convention between user objects; it names no
+                    // register state the signal profile saves or restores.
+                    if (struct_seen) return {Error::duplicate_attribute};
+                    struct_seen = true;
+                    if (value != 1 && value != 2) return {Error::unknown_attribute};
+                }
+                else if (tag == 4)
                 {
                     if (fp_seen) return {Error::duplicate_attribute};
                     fp_seen = true;
