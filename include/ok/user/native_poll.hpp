@@ -39,12 +39,12 @@ struct PollRequest
 {
     uptr output{};
     std::span<const ok_pollfd> descriptors{};
-    EpollOutput epoll{};
     posix::ClockTime timeout{};
     PollTimeoutOutput timeout_output{};
     bool timed{}, immediate{}, absolute{}, linux_events{};
     bool big_endian{std::endian::native == std::endian::big};
     u16 read_normal{}, write_normal{};
+    EpollOutput epoll{}; // Last: positional initializers of the fields above stay valid.
 };
 
 // Private mask admission; ordinary builds explicitly return ENOSYS. These
