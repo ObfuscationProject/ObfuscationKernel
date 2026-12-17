@@ -147,7 +147,9 @@ static void walk(const char *root, const char *relative)
         }
         uint64_t hash = 1469598103934665603ull;
         char kind = 'f';
-        if (S_ISLNK(status.st_mode))
+        if (S_ISSOCK(status.st_mode))
+            kind = 's'; /* a socket inode: no contents to hash */
+        else if (S_ISLNK(status.st_mode))
         {
             char target[8192];
             ssize_t size = readlink(full, target, sizeof(target));
@@ -206,6 +208,17 @@ static void write_file(const char *path, size_t size, unsigned seed)
         done += chunk;
     }
     must(close(fd) == 0, "close");
+}
+
+/* "<directory>long-<length>-" followed by letters, <length> bytes in all
+ * after the directory (the durable writer's long_name() uses its own letters). */
+static void long_name(char *out, const char *directory, int length, unsigned seed)
+{
+    int used = snprintf(out, 512, "%slong-%d-", directory, length);
+    const int prefix = used - (int)strlen(directory);
+    for (int i = prefix; i < length; ++i)
+        out[used++] = (char)('a' + (i * 5 + seed * 3) % 26);
+    out[used] = 0;
 }
 
 static int exists(const char *path)
@@ -276,6 +289,29 @@ static void linux_workload(void)
     }
     if (exists("/mnt/shrink.bin"))
         must(unlink("/mnt/shrink.bin") == 0, "unlink durable shrink");
+    /* Long names up to 255 bytes and socket inodes (mknod S_IFSOCK), for the
+     * durable writer to read back; Linux also renames and unlinks names the
+     * durable writer made. */
+    {
+        char name[512], other[512];
+        for (int length = 40; length <= 255; length += 43)
+        {
+            long_name(name, "/mnt/linux/", length, (unsigned)length);
+            write_file(name, (size_t)length, (unsigned)length);
+        }
+        long_name(name, "/mnt/linux/", 255, 40);
+        write_file(name, 255, 40);
+        must(mknod("/mnt/linux/linux-sock", S_IFSOCK | 0644, 0) == 0, "mknod socket");
+        long_name(name, "/mnt/linux/", 250, 42);
+        must(mknod(name, S_IFSOCK | 0600, 0) == 0, "mknod long socket");
+        long_name(name, "/mnt/linux/", 220, 43);
+        must(mkdir(name, 0755) == 0, "mkdir long");
+        long_name(other, "", 230, 44);
+        snprintf(name + strlen(name), sizeof(name) - strlen(name), "/%s", other);
+        write_file(name, 99, 44);
+        if (exists("/mnt/names/sock"))
+            must(unlink("/mnt/names/sock") == 0, "unlink durable socket");
+    }
     /* Two files with the same large attribute: ext4 shares one EA block
      * (h_refcount 2) between them. */
     unsigned char blob[1000];

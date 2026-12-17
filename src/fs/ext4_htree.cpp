@@ -37,7 +37,7 @@ bool is_dx_root(const std::byte *block, usize block_size)
 
 u8 directory_type(NodeType type)
 {
-    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : 1;
+    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : type == NodeType::socket ? 6 : 1;
 }
 
 struct Record

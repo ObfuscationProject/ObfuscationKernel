@@ -26,6 +26,7 @@ class FatNode final : public Node
         return fs_;
     }
     Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
+    Result<DirectoryListing> list_from(usize start, DirectoryReadIntent = DirectoryReadIntent::access) const override;
     Node *lookup(std::string_view name) override;
     Result<Node *> lookup_child(std::string_view name) override;
     Result<Node *> lookup_child_retained(std::string_view name) override;
@@ -44,6 +45,7 @@ class FatNode final : public Node
     Result<FixedString<96>> directory_path(const Node &root) const override;
 
   private:
+    Result<DirectoryListing> list_entries(usize start, bool paged) const;
     friend class FatFileSystem;
     FatFileSystem *fs_{};
     FixedString<max_path_segment> name_{};

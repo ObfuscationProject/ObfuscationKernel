@@ -177,8 +177,16 @@ namespace
 {
 bool valid_component(std::string_view name)
 {
-    return !name.empty() && name != "." && name != ".." && name.size() < max_path_segment &&
+    return !name.empty() && name != "." && name != ".." && name.size() < name_capacity &&
            name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+// RAM node names keep the tree's 31-byte capacity: a longer valid component
+// is ENAMETOOLONG there, as on any filesystem with a shorter NAME_MAX.
+Status ram_component(std::string_view name, const char *invalid)
+{
+    if (!valid_component(name)) return Status::invalid_argument(invalid);
+    if (name.size() >= max_path_segment) return Status::name_too_long("RAM name exceeds 31 bytes");
+    return {};
 }
 } // namespace
 
@@ -259,8 +267,10 @@ Status RamNode::attach_child(RamNode &child, std::string_view name)
         return Status::not_directory("parent is not a directory");
     if (name.empty())
         name = child.name();
-    if (!valid_component(name) || &child == this)
+    if (&child == this)
         return Status::invalid_argument("invalid directory entry");
+    if (auto status = ram_component(name, "invalid directory entry"); !status)
+        return status;
     if (child_index(name) != child_count_)
         return Status::already_exists("directory entry exists");
     if (child_count_ == children_.size())
@@ -307,8 +317,8 @@ Status RamNode::link(std::string_view name, Node &target)
     auto &inode = static_cast<RamNode &>(target);
     if (&inode == this || inode.type() == NodeType::directory)
         return Status::permission("directories cannot be hard linked");
-    if (!valid_component(name))
-        return Status::invalid_argument("invalid hard link name");
+    if (auto status = ram_component(name, "invalid hard link name"); !status)
+        return status;
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     smp::ScopedSpinLock inode_guard(inode.lock_);
@@ -331,8 +341,10 @@ Status RamNode::rename(std::string_view old_name, Node &destination, std::string
 {
     if (!owner_ || destination.filesystem_identity() != owner_)
         return Status::cross_device("rename crosses filesystems");
-    if (!valid_component(old_name) || !valid_component(new_name))
-        return Status::invalid_argument("invalid rename component");
+    if (auto status = ram_component(old_name, "invalid rename component"); !status)
+        return status;
+    if (auto status = ram_component(new_name, "invalid rename component"); !status)
+        return status;
     auto &new_parent = static_cast<RamNode &>(destination);
     // One ram_topology hold makes the rename atomic against every lookup and
     // entry change of this filesystem. Keep both directory locks ordered for
@@ -658,7 +670,19 @@ Status RamNode::chown(u32 uid, u32 gid)
     return Status::success();
 }
 
-Result<DirectoryListing> RamNode::list(DirectoryReadIntent) const
+Result<DirectoryListing> RamNode::list(DirectoryReadIntent intent) const
+{
+    auto listing = list_from(0, intent);
+    if (listing && listing.value().count == listing.value().entries.size())
+    {
+        smp::ScopedSpinLock guard(lock_);
+        if (child_count_ > listing.value().entries.size())
+            return Status::overflow("directory listing capacity exceeded");
+    }
+    return listing;
+}
+
+Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent) const
 {
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -667,7 +691,7 @@ Result<DirectoryListing> RamNode::list(DirectoryReadIntent) const
     }
     Result<DirectoryListing> result{std::in_place};
     auto &listing = result.value();
-    for (usize i = 0; i < child_count_; ++i)
+    for (usize i = start; i < child_count_ && listing.count < listing.entries.size(); ++i)
     {
         auto &entry = listing.entries[listing.count++];
         if (auto status = entry.name.assign(children_[i].name.view()); !status.ok())
@@ -1346,8 +1370,9 @@ void VirtualFileSystem::add_socket_reference(PathHandle handle)
 
 Status VirtualFileSystem::release_socket_reference(PathHandle handle)
 {
+    if (!handle.node) return Status::fault("socket path names no node");
     auto *node = ram_node(handle.node);
-    if (!node) return Status::fault("socket path does not name this VFS's RAM node");
+    {
     smp::ScopedSpinLock guard(lock_);
     if (!socket_path_references_ ||
         (handle.mount_id && (handle.mount_id > mounts_.size() ||
@@ -1356,9 +1381,12 @@ Status VirtualFileSystem::release_socket_reference(PathHandle handle)
         return Status::fault("socket path attachment reference is unavailable");
     --socket_path_references_;
     if (handle.mount_id) --mounts_[handle.mount_id - 1].socket_references;
-    // This token admits only pool-owned RAM nodes. Release is memory-only and
-    // cannot reenter namespace operations through an external provider.
-    return node->RamNode::release();
+    }
+    // A RAM socket release is memory-only. A provider's socket inode (ext4)
+    // is released like any retained path: the caller holds no VFS or
+    // scheduler lock here (release_unix_endpoint releases the binding after
+    // it leaves ofd_table, as descriptions release their nodes).
+    return node ? node->RamNode::release() : handle.node->release();
 }
 
 Result<SocketPathReference> VirtualFileSystem::create_socket(
@@ -1388,8 +1416,6 @@ Result<SocketPathReference> VirtualFileSystem::resolve_socket(
     auto status = [&]() -> Status {
         if (metadata.value().type != NodeType::socket)
             return Status::invalid_argument("pathname is not a socket");
-        if (!ram_node(handle.node))
-            return Status::unsupported("socket paths require this VFS's RAM namespace");
         if (auto allowed = require_access(metadata.value(), context.credentials, access_write); !allowed)
             return allowed;
         return admit_socket_reference(handle);
@@ -1451,8 +1477,9 @@ Result<PathReference> VirtualFileSystem::create_unlocked(const ResolveContext &c
             mode |= 02000u;
     }
     auto *ram_parent = ram_node(parent);
-    if (type == NodeType::socket && !ram_parent)
-        return Status::unsupported("socket creation requires this VFS's RAM namespace");
+    if (ram_parent)
+        if (auto status = ram_component(resolved.leaf.view(), "invalid RAM name"); !status)
+            return status;
     if (socket_reference)
         if (auto status = admit_socket_reference(resolved.object); !status) return status;
     if (!ram_parent)
@@ -1466,12 +1493,17 @@ Result<PathReference> VirtualFileSystem::create_unlocked(const ResolveContext &c
                 return node.status();
             return PathReference({node.value(), resolved.object.mount_id});
         }
+        // A provider that stores socket inodes (ext4) creates the node; the
+        // retained creation reference becomes the binding's reference.
         auto found = parent->create_child_retained(resolved.leaf.view(), {type, mode, uid, gid});
         if (!found)
             return found.status();
         if (!found.value())
             return Status::io_error("creation provider returned no child");
-        return PathReference({found.value(), resolved.object.mount_id});
+        PathReference held({found.value(), resolved.object.mount_id});
+        if (socket_reference)
+            add_socket_reference(held.handle());
+        return held;
     }
     auto *node = allocate_node(resolved.leaf.view(), type);
     if (!node)
@@ -1521,8 +1553,8 @@ Status VirtualFileSystem::import_archive_directory(std::string_view path, u32 mo
     usize validation_cursor = 0;
     std::string_view segment;
     while (next_segment(path, validation_cursor, segment))
-        if (!valid_component(segment))
-            return Status::invalid_argument("invalid archive directory component");
+        if (auto status = ram_component(segment, "invalid archive directory component"); !status)
+            return status;
 
     auto inspect = [&](RamNode *node) -> Result<Metadata> {
         if (!node || node->owner_ != this)
@@ -1777,7 +1809,8 @@ Status VirtualFileSystem::remove(const ResolveContext &context, std::string_view
         return Status::busy("directory is a mount point");
     if (directory)
     {
-        auto listing = node->list(DirectoryReadIntent::inspection);
+        // The first page decides emptiness for directories of any size.
+        auto listing = node->list_from(0, DirectoryReadIntent::inspection);
         if (!listing)
             return listing.status();
         if (listing.value().count)
@@ -1855,7 +1888,9 @@ Result<DirectoryListing> VirtualFileSystem::list(std::string_view path)
         return resolved.status();
     return with_retained(resolved.value(), [&]() -> Result<DirectoryListing> {
     auto *node = resolved.value().object.node;
-    return node->list();
+    // The first page (directory_listing_capacity entries): rescue and boot
+    // callers list small directories; getdents pages through list_from.
+    return node->list_from(0);
     });
 }
 
@@ -2060,7 +2095,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         if (final && (policy == FinalComponent::parent ||
                       (policy == FinalComponent::create_directory && segment != "." && segment != "..")))
         {
-            if (segment.size() >= max_path_segment)
+            if (segment.size() >= name_capacity)
                 return Status::name_too_long("pathname component exceeds capacity");
             if (!valid_component(segment))
                 return Status::invalid_argument("invalid final pathname component");
@@ -2082,7 +2117,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             current = next;
             continue;
         }
-        if (segment.size() >= max_path_segment)
+        if (segment.size() >= name_capacity)
             return Status::name_too_long("pathname component exceeds capacity");
         auto found = current.node->lookup_child_retained(segment);
         if (!found)
@@ -2325,7 +2360,7 @@ void VirtualFileSystem::release_file_buffer(FileBuffer *buffer)
     }
 }
 
-Node *VirtualFileSystem::parent_for(std::string_view path, FixedString<max_path_segment> &leaf, usize *mount_id)
+Node *VirtualFileSystem::parent_for(std::string_view path, FixedString<name_capacity> &leaf, usize *mount_id)
 {
     auto result = resolve_unlocked({}, path, FinalComponent::parent);
     if (!result)

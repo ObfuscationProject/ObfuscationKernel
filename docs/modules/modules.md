@@ -115,6 +115,18 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI92 (`fix/ext4-names-and-sockets`; planned) changes exported declarations
+against ABI88 (`git diff 92d4885.. -- include/`): `DirectoryEntry::name`,
+`VirtualFileSystem::Resolution::leaf`, `parent_for` and `Ext4Node`'s name
+grow to 256 bytes (`name_capacity`), `DirectoryListing` holds
+`directory_listing_capacity` (32) entries instead of 64, `RamNode` and
+`FatNode` gain `list_from`, `Ext4FileSystem` gains `socket_inode`, and the
+Linux directory codec's record capacity follows `name_capacity`
+(`filesystem.md`). ABI89-91 are claimed by `feat/shared-loader-support`,
+`feat/linux-desktop-abi` and a branch in progress, so this branch takes 92 at
+merge; until then it keeps main's 88 in every marker and validates there. No
+UAPI header changes; UAPI stays 0.17.0.
+
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
 storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87

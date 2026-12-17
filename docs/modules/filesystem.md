@@ -41,7 +41,41 @@ allocated block count. The POSIX service checks effective uid/gid permissions;
 create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM tree has 128 nodes, 32 writable payload buffers of 4096 bytes, and at
-most 64 children per directory. Component names are limited to 31 bytes.
+most 64 children per directory. RAM, SimpleFS, boot-archive and FAT names
+are limited to 31 bytes (`max_path_segment`); a longer valid component is
+ENAMETOOLONG there.
+
+## Names, directory pages and sockets
+
+Pathname components and directory entries hold up to 255 bytes
+(`max_name_length`, Linux `NAME_MAX`); each filesystem refuses names beyond
+its own limit with ENAMETOOLONG, and ext4 stores the full 255 bytes (lookup,
+create, rename, link, unlink, readdir, htree and the durable writer's
+directory entries; statfs reports `name_max` 255). Before
+`fix/ext4-names-and-sockets` the single constant `max_path_segment = 32`
+(`include/ok/fs/vfs.hpp`) capped every component at 31 bytes in the VFS
+parser and the ext4 provider.
+
+`DirectoryListing` is one page of `directory_listing_capacity` (32) entries
+of 255-byte names, 12.6 KiB, near the old 64-entry, 31-byte page (10.5 KiB),
+because getdents and the providers keep a page on the 64 KiB kernel entry
+stacks. Larger directories are read in pages through `Node::list_from`
+(getdents does); RAM, FAT and ext4 directories page, devfs and sysfs
+directories fit one page (static assertions), and `Node::list()` of a larger
+directory fails with overflow. `VirtualFileSystem::list(path)` returns the
+first page: the rescue shell, the rescue file manager and the OS system GUI
+show at most 32 entries of a directory.
+
+AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
+ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory
+entry type 6, no blocks, no extent tree and no flags, as Linux and e2fsck
+expect of a special inode), the binding retains the ext4 node (stable while
+retained, so `connect` finds the listener by identity), and the binding's
+release releases it like any retained path, outside the scheduler's
+`ofd_table` lock. `unlink` removes the inode like a blockless file. The
+read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
+socket creation (EOPNOTSUPP); the mounted-metadata lane also keeps its own
+31-byte namespace planner limit (`include/ok/fs/ext4/dir.hpp`).
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.

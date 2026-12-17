@@ -28,7 +28,19 @@
 namespace ok::fs
 {
 
+// Component capacity of the RAM tree, SimpleFS, the boot archive and FAT
+// names: 31 bytes. Those filesystems keep this limit.
 inline constexpr usize max_path_segment = 32;
+// Pathname components and directory entries otherwise hold up to 255 bytes,
+// ext4's (and Linux's NAME_MAX) limit; each filesystem refuses names beyond
+// its own capacity with ENAMETOOLONG.
+inline constexpr usize max_name_length = 255;
+inline constexpr usize name_capacity = max_name_length + 1;
+// Entries per DirectoryListing page. A directory with more entries is read in
+// pages through Node::list_from; list() of such a directory fails with
+// overflow. 32 entries of 255-byte names keep a page (12.6 KiB) near the old
+// 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
+inline constexpr usize directory_listing_capacity = 32;
 inline constexpr usize max_ram_nodes = 128;
 inline constexpr usize max_ram_file_buffers = 32;
 inline constexpr usize max_child_nodes = 64;
@@ -151,13 +163,13 @@ struct FilesystemStatistics
 
 struct DirectoryEntry
 {
-    FixedString<max_path_segment> name{};
+    FixedString<name_capacity> name{};
     Metadata metadata{};
 };
 
 struct DirectoryListing
 {
-    std::array<DirectoryEntry, max_child_nodes> entries{};
+    std::array<DirectoryEntry, directory_listing_capacity> entries{};
     usize count{0};
 };
 
@@ -510,6 +522,8 @@ class RamNode final : public Node
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
     [[nodiscard]] Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
+    [[nodiscard]] Result<DirectoryListing> list_from(usize start,
+        DirectoryReadIntent = DirectoryReadIntent::access) const override;
     [[nodiscard]] FileBuffer *writable_storage() const
     {
         return data_;
@@ -732,7 +746,7 @@ class VirtualFileSystem final
     struct Resolution
     {
         PathHandle object{};
-        FixedString<max_path_segment> leaf{};
+        FixedString<name_capacity> leaf{};
         bool trailing_slash{false};
         std::optional<PathReference> retained{};
     };
@@ -755,7 +769,7 @@ class VirtualFileSystem final
     [[nodiscard]] RamNode *allocate_node(std::string_view name, NodeType type, bool readonly = false);
     [[nodiscard]] FileBuffer *allocate_file_buffer(NodeType type);
     void release_file_buffer(FileBuffer *buffer);
-    [[nodiscard]] Node *parent_for(std::string_view path, FixedString<max_path_segment> &leaf,
+    [[nodiscard]] Node *parent_for(std::string_view path, FixedString<name_capacity> &leaf,
                                    usize *mount_id = nullptr);
     [[nodiscard]] static bool next_segment(std::string_view path, usize &cursor, std::string_view &segment);
 

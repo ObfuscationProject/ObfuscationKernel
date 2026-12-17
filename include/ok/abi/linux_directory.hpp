@@ -17,7 +17,7 @@ struct DirectoryCodec final
         }
     }
     static constexpr usize record_size(usize name_size) { return (20 + name_size + 7) & ~usize{7}; }
-    static constexpr usize capacity = record_size(fs::max_path_segment);
+    static constexpr usize capacity = record_size(fs::name_capacity);
     static constexpr u8 type(fs::NodeType type)
     {
         switch (type)
