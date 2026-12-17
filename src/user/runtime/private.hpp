@@ -495,6 +495,12 @@ struct PollWait
     u8 epoll_record{}, epoll_data_offset{};
     std::array<u64, sched::max_process_fds> epoll_data{};
     std::array<u32, sched::max_process_fds> epoll_events{};
+    // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+    // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
+    std::array<u64, sched::max_process_fds> epoll_edge{};
+    std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+    // An epoll instance's registrations evaluated as a descriptor: depth.
+    u8 nesting{};
     SelectSets sets{};
     std::array<u32, 3> ready_sets{};
     // Set by poll_ready(): the device source of a ready console or socket.
@@ -927,10 +933,20 @@ bool display_service(Kernel &kernel, u64 now);
 // Poll readiness of a display, input or seat description for `pid`; false when
 // the description is none of them.
 bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description, u16 requested, u16 &events);
-// desktop.cpp: eventfd and epoll descriptors (docs/modules/desktop-abi.md).
-bool desktop_poll_events(Kernel &kernel, u16 description, u16 &events);
+// desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
+// (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
+// instances, whose readiness wait.cpp evaluates from their registrations.
+bool desktop_poll_events(Kernel &kernel, const PollWait &wait, u16 description, u16 &events);
 bool desktop_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a, bool writing,
                 bool &complete, i64 &result);
+// readv and writev of a desktop descriptor: the vectors gathered into (or
+// scattered from) one transfer, as Linux loops a file without read_iter.
+i64 desktop_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, i32 fd, std::span<const PipeVector> vectors,
+                      bool writing, bool &complete);
+// signals.cpp: signalfd's view of the calling thread's pending signals.
+i64 signalfd_take(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
+                  sched::SignalMask mask, std::span<std::byte> output);
+bool signalfd_pending(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask);
 bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                   i64 &result);
 // An exiting process's seat lease ends and its dumb buffers are destroyed.

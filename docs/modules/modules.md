@@ -126,7 +126,11 @@ new `ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`
 (`desktop-abi.md`). ABI89 is claimed by `feat/shared-loader-support`, which
 merges first, so this branch takes 90 at merge; until then it keeps main's
 88 in every marker and validates there. No UAPI header changes; UAPI stays
-0.17.0.
+0.17.0. `feat/linux-desktop-abi-2`, stacked on it (timerfd, signalfd,
+edge-triggered and nested epoll), changes `desktop_objects.hpp`,
+`SchedulerState` (timerfd/signalfd calls, wake-sequence counters),
+`EpollOutput` (`edges`) and both desktop headers again inside the same
+unmerged generation 90, so it takes no number of its own.
 
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's

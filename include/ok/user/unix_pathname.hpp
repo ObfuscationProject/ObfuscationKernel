@@ -105,7 +105,8 @@ i64 unix_pathname(posix::PosixService &posix, sched::SchedulerState &scheduler,
     {
         // The flagged or addressed forms (plain send/recv are the write and
         // read the Linux bootstrap forwards): one immediate transfer of up to
-        // a pipe's capacity, which never parks (EAGAIN when it would).
+        // a pipe's capacity (EAGAIN when it would wait). The Linux bootstrap
+        // parks a blocking caller on the stream's channel and retries.
         using M = abi::linux_user::UnixMessageCodec<Selected, Native>;
         const bool receive = operation == Call::recvfrom;
         const u64 flags = arguments[3];
