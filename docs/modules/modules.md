@@ -129,8 +129,9 @@ merges first, so this branch takes 90 at merge; until then it keeps main's
 0.17.0. `feat/linux-desktop-abi-2`, stacked on it (timerfd, signalfd,
 edge-triggered and nested epoll), changes `desktop_objects.hpp`,
 `SchedulerState` (timerfd/signalfd calls, wake-sequence counters),
-`EpollOutput` (`edges`) and both desktop headers again inside the same
-unmerged generation 90, so it takes no number of its own.
+`EpollOutput` (`edges`), both desktop headers and `max_memory_areas` (16 to
+128, so `ProcessResources`) again inside the same unmerged generation 90, so
+it takes no number of its own.
 
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's

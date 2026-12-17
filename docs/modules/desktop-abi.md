@@ -100,6 +100,10 @@ forever).
   none (programs that only need a directory test can `open` it with
   `O_DIRECTORY`). A private memfd mapping does not follow later writes to the
   file (POSIX leaves that unspecified; Linux would until the first write).
+- A process holds at most 128 VM areas (contiguous runs of mapped pages with
+  one access and sharing; `sched::max_memory_areas`, 16 before this branch,
+  which the compositor's heap, scene, dumb buffer, keymaps and client pools
+  exceeded on the 32-bit profiles: mmap failed with `ENOMEM`).
 - Regular files, directories and memfds cannot be registered (`EPERM`, as
   Linux refuses files without poll).
 - `EPOLLEXCLUSIVE` wakes every waiter (each re-evaluates); Linux wakes one.
@@ -157,5 +161,6 @@ and `signalfd` and `DesktopObjects` their tables, `EpollEntry` gains the
 edge stamp, `SchedulerState` gains the timerfd, signalfd and epoll-loop
 calls and the wake-sequence counters (its layout changes), `EpollOutput`
 gains `edges`, `ok/user/linux_desktop.hpp` the timerfd and signalfd calls
-and `ok/abi/linux_desktop.hpp` their numbers. No new bump: both branches
-merge as 90. UAPI stays 0.17.0.
+and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
+grows from 16 to 128 (`ProcessResources`' layout changes). No new bump:
+both branches merge as 90. UAPI stays 0.17.0.
