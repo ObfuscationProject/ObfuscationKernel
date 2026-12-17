@@ -688,6 +688,23 @@ NATIVE_POWER_DEFINES = {
 }
 
 
+# The platform backends of src/arch/terminal_power.cpp: compiled in on every
+# profile, active when boot discovery (src/arch/platform_power.cpp) finds the
+# firmware-described control, refused by PREPARE otherwise.
+PLATFORM_POWEROFF_BACKENDS = {
+    "i386": "x86-acpi-pm1-s5-v1", "x86_64": "x86-acpi-pm1-s5-v1",
+    "aarch64": "arm-psci-system-off-v1", "arm32": "arm-psci-system-off-v1",
+    "rv64": "fdt-syscon-poweroff-v1", "rv32": "fdt-syscon-poweroff-v1", "loongarch64": "fdt-syscon-poweroff-v1",
+    "mips": "malta-piix4-pm-s5-v1", "mips64": "malta-piix4-pm-s5-v1", "ppc": "e500-gpio-poweroff-v1",
+}
+PLATFORM_REBOOT_BACKENDS = {
+    "i386": "x86-acpi-reset-8042-v1", "x86_64": "x86-acpi-reset-8042-v1",
+    "aarch64": "arm-psci-system-reset-v1", "arm32": "arm-psci-system-reset-v1",
+    "rv64": "fdt-syscon-reboot-v1", "rv32": "fdt-syscon-reboot-v1", "loongarch64": "fdt-syscon-reboot-v1",
+    "mips": "malta-fpga-softres-v1", "mips64": "malta-fpga-softres-v1", "ppc": "e500-guts-rstcr-v1",
+}
+
+
 def terminal_reboot_backend(arch: str, defines: list[str], cxxflags: list[str] = (),
                             asflags: list[str] = ()) -> str:
     """Admit an explicit machine policy; controller readiness is not discovery."""
@@ -704,7 +721,7 @@ def terminal_reboot_backend(arch: str, defines: list[str], cxxflags: list[str] =
             value = tokens[index + 1] if token in ("-D", "-U") and index + 1 < len(tokens) else token[2:] if token.startswith(("-D", "-U")) else ""
             if re.match(r"\s*" + name + r"(?:\s|=|\(|$)", value):
                 raise ValueError("PC/8042 reboot compiler overrides must use canonical defines")
-    return "x86_64-pc-8042-v1" if selected else "unsupported"
+    return "x86_64-pc-8042-v1" if selected else PLATFORM_REBOOT_BACKENDS.get(arch, "unsupported")
 
 
 def terminal_poweroff_backend(arch: str, defines: list[str], cxxflags: list[str] = (),
@@ -726,7 +743,7 @@ def terminal_poweroff_backend(arch: str, defines: list[str], cxxflags: list[str]
             value = tokens[index + 1] if token in ("-D", "-U") and index + 1 < len(tokens) else token[2:] if token.startswith(("-D", "-U")) else ""
             if names_backend(value):
                 raise ValueError("QEMU PIIX4 PM poweroff compiler overrides must use canonical defines")
-    return "x86_64-qemu-piix4-pm-v1" if selected else "unsupported"
+    return "x86_64-qemu-piix4-pm-v1" if selected else PLATFORM_POWEROFF_BACKENDS.get(arch, "unsupported")
 
 
 def validate_native_power_profile(headers: Path) -> None:

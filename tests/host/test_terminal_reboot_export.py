@@ -14,11 +14,20 @@ POLICY = 'OK_NATIVE_PC8042_REBOOT'
 
 
 class TerminalRebootExportTests(unittest.TestCase):
+    def test_platform_backend_names(self):
+        # Every profile names its discovered platform backend; the names are stable SDK metadata.
+        expected = {'i386': 'x86-acpi-reset-8042-v1', 'x86_64': 'x86-acpi-reset-8042-v1',
+                    'aarch64': 'arm-psci-system-reset-v1', 'arm32': 'arm-psci-system-reset-v1',
+                    'rv64': 'fdt-syscon-reboot-v1', 'rv32': 'fdt-syscon-reboot-v1',
+                    'loongarch64': 'fdt-syscon-reboot-v1', 'mips': 'malta-fpga-softres-v1',
+                    'mips64': 'malta-fpga-softres-v1', 'ppc': 'e500-guts-rstcr-v1'}
+        self.assertEqual({arch: exporter.terminal_reboot_backend(arch, []) for arch in ARCHES}, expected)
+
     def test_all_twenty_default_tuples_and_only_explicit_x86_64_enable(self):
         for arch in ARCHES:
             for mode in ('debug', 'release'):
                 with self.subTest(arch=arch, mode=mode):
-                    self.assertEqual(exporter.terminal_reboot_backend(arch, []), 'unsupported')
+                    self.assertEqual(exporter.terminal_reboot_backend(arch, []), exporter.PLATFORM_REBOOT_BACKENDS[arch])
                     if arch == 'x86_64':
                         self.assertEqual(exporter.terminal_reboot_backend(arch, [POLICY + '=1']), 'x86_64-pc-8042-v1')
                     else:

@@ -102,4 +102,42 @@ Status find_acpi_rsdp(PhysicalReader reader, u64 &rsdp);
 // outputs unchanged; no table length is trusted beyond the reader's window.
 Status parse_acpi_madt(PhysicalReader reader, u64 rsdp, CpuTopologyMap &output, MadtInterrupts *interrupts = nullptr);
 
+// The ACPI controls of a soft power-off and a reset (src/arch/terminal_power.cpp).
+enum class AcpiSpace : u8
+{
+    memory = 0,
+    io = 1,
+};
+
+struct AcpiRegister
+{
+    bool present{};
+    AcpiSpace space{AcpiSpace::io};
+    u64 address{};
+    u8 width{}; // access bytes: 1, 2 or 4
+};
+
+struct AcpiPowerControl
+{
+    // Fixed hardware: PM1a/PM1b control blocks (16-bit I/O); hardware-reduced:
+    // the sleep control register. Each takes SLP_TYP | SLP_EN.
+    AcpiRegister pm1a_control{};
+    AcpiRegister pm1b_control{};
+    AcpiRegister sleep_control{};
+    bool hardware_reduced{};
+    bool s5{};    // DSDT \_S5_ found
+    u8 s5_a{};    // SLP_TYPa
+    u8 s5_b{};    // SLP_TYPb
+    AcpiRegister reset{}; // FADT RESET_REG with RESET_REG_SUP set
+    u8 reset_value{};
+};
+
+// Follow the XSDT or RSDT to the FADT, take its PM1 control blocks (64-bit X_
+// fields first), sleep control register, reset register (only with the
+// RESET_REG_SUP flag) and the DSDT's \_S5_ package. Registers outside system
+// memory and system I/O, and widths other than 1, 2 or 4 bytes, are left
+// absent. Failure leaves output unchanged; no length is trusted beyond the
+// reader's window.
+Status parse_acpi_power(PhysicalReader reader, u64 rsdp, AcpiPowerControl &output);
+
 } // namespace ok::boot

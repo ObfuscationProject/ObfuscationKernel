@@ -707,6 +707,315 @@ class CpuVisitor final
     bool boot_recorded_{};
 };
 
+// Platform power controls (parse_fdt_power): a flat table of every node with
+// the properties the controls need, resolved once the walk is complete.
+constexpr usize max_power_nodes = 512;
+
+struct PowerNode
+{
+    i32 parent{-1};
+    u32 address_cells{2};
+    u32 size_cells{1};
+    usize ranges_offset{}, ranges_size{};
+    usize reg_offset{}, reg_size{};
+    usize gpios_offset{}, gpios_size{};
+    u32 phandle{};
+    u32 regmap{}, offset{}, value{}, mask{};
+    u32 io_width{4};
+    FdtPsciConduit method{FdtPsciConduit::none};
+    bool address_seen{}, size_seen{}, ranges_seen{}, reg_seen{}, gpios_seen{}, phandle_seen{};
+    bool regmap_seen{}, offset_seen{}, value_seen{}, mask_seen{}, width_seen{}, method_seen{}, status_seen{};
+    bool compatible_seen{}, enabled{true};
+    bool psci_02{}, syscon_poweroff{}, syscon_reboot{}, gpio_poweroff{}, gpio_controller{}, guts{}, has_rstcr{};
+};
+
+// Any string of a well-formed NUL-separated list for which `match` holds.
+template <typename Match> bool list_any(std::span<const std::byte> value, Match &&match)
+{
+    std::string_view rest{reinterpret_cast<const char *>(value.data()), value.size()};
+    while (!rest.empty())
+    {
+        const auto length = rest.find('\0');
+        if (match(rest.substr(0, length)))
+            return true;
+        rest.remove_prefix(length + 1);
+    }
+    return false;
+}
+
+class PowerVisitor final
+{
+  public:
+    // One static instance (the table is too large for a kernel stack);
+    // parse_fdt_power runs at boot, before any other CPU or thread.
+    void reset(const Layout &layout)
+    {
+        blob_ = layout.blob;
+        count_ = 0;
+        map_ = {};
+    }
+
+    Status begin(usize level, std::string_view)
+    {
+        if (count_ == nodes_.size())
+            return Status::overflow("FDT node capacity exceeded for power discovery");
+        PowerNode node;
+        node.parent = level ? static_cast<i32>(stack_[level - 1]) : -1;
+        stack_[level] = count_;
+        nodes_[count_++] = node;
+        return Status::success();
+    }
+    Status end(usize)
+    {
+        return Status::success();
+    }
+
+    Status property(usize level, std::string_view name, usize offset, usize size)
+    {
+        auto &node = nodes_[stack_[level]];
+        const auto value = blob_.subspan(offset, size);
+        const auto cell = [&](bool &seen, u32 &out) -> Status {
+            if (auto status = set_once(seen); !status.ok())
+                return status;
+            if (size != 4)
+                return malformed();
+            out = be32(value.data());
+            return Status::success();
+        };
+        if (name == "#address-cells")
+            return cell(node.address_seen, node.address_cells);
+        if (name == "#size-cells")
+            return cell(node.size_seen, node.size_cells);
+        if (name == "phandle" || name == "linux,phandle")
+        {
+            if (size != 4)
+                return malformed();
+            const u32 handle = be32(value.data());
+            if (node.phandle_seen && node.phandle != handle)
+                return malformed();
+            node.phandle = handle;
+            node.phandle_seen = true;
+            return Status::success();
+        }
+        if (name == "regmap")
+            return cell(node.regmap_seen, node.regmap);
+        if (name == "offset")
+            return cell(node.offset_seen, node.offset);
+        if (name == "value")
+            return cell(node.value_seen, node.value);
+        if (name == "mask")
+            return cell(node.mask_seen, node.mask);
+        if (name == "reg-io-width")
+            return cell(node.width_seen, node.io_width);
+        if (name == "reg" || name == "ranges" || name == "gpios")
+        {
+            bool &seen = name == "reg" ? node.reg_seen : name == "ranges" ? node.ranges_seen : node.gpios_seen;
+            if (auto status = set_once(seen); !status.ok())
+                return status;
+            if (size & 3)
+                return malformed();
+            (name == "reg" ? node.reg_offset : name == "ranges" ? node.ranges_offset : node.gpios_offset) = offset;
+            (name == "reg" ? node.reg_size : name == "ranges" ? node.ranges_size : node.gpios_size) = size;
+            return Status::success();
+        }
+        if (name == "fsl,has-rstcr")
+        {
+            node.has_rstcr = true;
+            return Status::success();
+        }
+        if (name == "status")
+        {
+            if (auto status = set_once(node.status_seen); !status.ok())
+                return status;
+            auto text = string_value(value);
+            if (!text)
+                return text.status();
+            node.enabled = text.value() == "ok" || text.value() == "okay";
+            return Status::success();
+        }
+        if (name == "method")
+        {
+            if (auto status = set_once(node.method_seen); !status.ok())
+                return status;
+            auto text = string_value(value);
+            if (!text)
+                return text.status();
+            node.method = text.value() == "hvc" ? FdtPsciConduit::hvc
+                        : text.value() == "smc" ? FdtPsciConduit::smc : FdtPsciConduit::none;
+            return Status::success();
+        }
+        if (name == "compatible")
+        {
+            if (auto status = set_once(node.compatible_seen); !status.ok())
+                return status;
+            if (auto well_formed = list_contains(value, ""); !well_formed)
+                return well_formed.status();
+            node.psci_02 = list_any(value, [](std::string_view s) { return s == "arm,psci-0.2" || s == "arm,psci-1.0"; });
+            node.syscon_poweroff = list_any(value, [](std::string_view s) { return s == "syscon-poweroff"; });
+            node.syscon_reboot = list_any(value, [](std::string_view s) { return s == "syscon-reboot"; });
+            node.gpio_poweroff = list_any(value, [](std::string_view s) { return s == "gpio-poweroff"; });
+            node.gpio_controller = list_any(value, [](std::string_view s) {
+                return s == "fsl,qoriq-gpio" || s == "fsl,mpc8xxx-gpio" || s == "fsl,mpc8572-gpio";
+            });
+            node.guts = list_any(value, [](std::string_view s) { return s.starts_with("fsl,") && s.ends_with("-guts"); });
+        }
+        return Status::success();
+    }
+
+    Status complete()
+    {
+        FdtPowerMap map{};
+        for (usize index = 0; index < count_; ++index)
+        {
+            const auto &node = nodes_[index];
+            if (!node.enabled)
+                continue;
+            if (node.psci_02 && node.method != FdtPsciConduit::none && map.psci == FdtPsciConduit::none)
+                map.psci = node.method;
+            if ((node.syscon_poweroff && !map.syscon_poweroff.present) ||
+                (node.syscon_reboot && !map.syscon_reboot.present))
+            {
+                auto &out = node.syscon_poweroff ? map.syscon_poweroff : map.syscon_reboot;
+                if (auto status = syscon(node, out); !status.ok())
+                    return status;
+            }
+            if (node.gpio_poweroff && !map.gpio_poweroff)
+                if (auto status = gpio(node, map); !status.ok())
+                    return status;
+            if (node.guts && node.has_rstcr && !map.guts_rstcr)
+            {
+                auto address = register_address(index);
+                if (!address)
+                    return address.status();
+                map.guts_rstcr = true;
+                map.guts = address.value();
+            }
+        }
+        map_ = map;
+        return Status::success();
+    }
+
+    [[nodiscard]] const FdtPowerMap &map() const
+    {
+        return map_;
+    }
+
+  private:
+    Result<u64> cells(usize offset, u32 count) const
+    {
+        if (count == 1)
+            return u64{be32(blob_.data() + offset)};
+        if (count == 2)
+            return be64(blob_.data() + offset);
+        return Status::unsupported("FDT address with more than two cells");
+    }
+
+    // The first reg address of a node, translated to the root's address space.
+    Result<u64> register_address(usize index) const
+    {
+        const auto &node = nodes_[index];
+        if (!node.reg_seen || node.parent < 0)
+            return Status::invalid_argument("FDT power register node has no reg");
+        const auto &parent = nodes_[static_cast<usize>(node.parent)];
+        if (node.reg_size < 4 * usize{parent.address_cells})
+            return malformed();
+        auto address = cells(node.reg_offset, parent.address_cells);
+        if (!address)
+            return address;
+        u64 value = address.value();
+        for (i32 at = node.parent; at > 0; at = nodes_[static_cast<usize>(at)].parent)
+        {
+            const auto &bus = nodes_[static_cast<usize>(at)];
+            const auto &above = nodes_[static_cast<usize>(bus.parent)];
+            if (!bus.ranges_seen)
+                return Status::unsupported("FDT bus without ranges cannot be translated");
+            if (!bus.ranges_size)
+                continue; // identity
+            const usize entry = 4 * (usize{bus.address_cells} + above.address_cells + bus.size_cells);
+            if (!entry || bus.ranges_size % entry)
+                return malformed();
+            bool found = false;
+            for (usize at_range = 0; at_range < bus.ranges_size && !found; at_range += entry)
+            {
+                const usize base = bus.ranges_offset + at_range;
+                auto child = cells(base, bus.address_cells);
+                auto host = cells(base + 4 * bus.address_cells, above.address_cells);
+                auto length = cells(base + 4 * (bus.address_cells + above.address_cells), bus.size_cells);
+                if (!child || !host || !length)
+                    return Status::unsupported("FDT range with more than two cells");
+                if (value >= child.value() && value - child.value() < length.value())
+                {
+                    value = host.value() + (value - child.value());
+                    found = true;
+                }
+            }
+            if (!found)
+                return Status::invalid_argument("FDT power register lies outside its bus ranges");
+        }
+        return value;
+    }
+
+    Result<usize> by_phandle(u32 handle) const
+    {
+        for (usize index = 0; index < count_; ++index)
+            if (nodes_[index].phandle_seen && nodes_[index].phandle == handle)
+                return index;
+        return Status::invalid_argument("FDT phandle does not name a node");
+    }
+
+    Status syscon(const PowerNode &node, FdtRegisterWrite &out) const
+    {
+        if (!node.regmap_seen || (!node.value_seen && !node.mask_seen))
+            return Status::invalid_argument("FDT syscon power node lacks regmap or value");
+        auto target = by_phandle(node.regmap);
+        if (!target)
+            return target.status();
+        auto address = register_address(target.value());
+        if (!address)
+            return address.status();
+        const u32 width = nodes_[target.value()].io_width;
+        if (width != 1 && width != 2 && width != 4)
+            return Status::unsupported("FDT syscon register width is not 1, 2 or 4 bytes");
+        if (node.offset % width || address.value() > ~u64{0} - node.offset)
+            return malformed();
+        out.present = true;
+        out.address = address.value() + node.offset;
+        // The syscon bindings: value under mask; a lone legacy mask is the value.
+        out.value = node.value_seen ? node.value : node.mask;
+        out.mask = node.mask_seen ? node.mask : ~u32{0};
+        out.width = static_cast<u8>(width);
+        return Status::success();
+    }
+
+    Status gpio(const PowerNode &node, FdtPowerMap &map) const
+    {
+        if (!node.gpios_seen || node.gpios_size < 12)
+            return Status::invalid_argument("FDT gpio-poweroff lacks a controller, pin and flags");
+        auto controller = by_phandle(be32(blob_.data() + node.gpios_offset));
+        if (!controller)
+            return controller.status();
+        if (!nodes_[controller.value()].gpio_controller)
+            return Status::unsupported("FDT gpio-poweroff controller is not a Freescale GPIO block");
+        auto address = register_address(controller.value());
+        if (!address)
+            return address.status();
+        const u32 pin = be32(blob_.data() + node.gpios_offset + 4);
+        if (pin >= 32)
+            return Status::invalid_argument("FDT gpio-poweroff pin is outside the 32-line block");
+        map.gpio_poweroff = true;
+        map.gpio_controller = address.value();
+        map.gpio_pin = pin;
+        map.gpio_active_low = (be32(blob_.data() + node.gpios_offset + 8) & 1) != 0;
+        return Status::success();
+    }
+
+    std::span<const std::byte> blob_;
+    std::array<PowerNode, max_power_nodes> nodes_{};
+    std::array<usize, max_fdt_depth> stack_{};
+    usize count_{};
+    FdtPowerMap map_{};
+};
+
 } // namespace
 
 Status parse_fdt_memory(std::span<const std::byte> blob, FdtMemoryMap &output)
@@ -732,6 +1041,21 @@ Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuT
     if (auto status = walk_reservations(layout, [](PhysicalRange) { return Status::success(); }); !status.ok())
         return status;
     CpuVisitor visitor(layout, flavor);
+    if (auto status = walk(layout, visitor); !status.ok())
+        return status;
+    output = visitor.map();
+    return Status::success();
+}
+
+Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap &output)
+{
+    Layout layout;
+    if (auto status = read_layout(blob, layout); !status.ok())
+        return status;
+    if (auto status = walk_reservations(layout, [](PhysicalRange) { return Status::success(); }); !status.ok())
+        return status;
+    static constinit PowerVisitor visitor{};
+    visitor.reset(layout);
     if (auto status = walk(layout, visitor); !status.ok())
         return status;
     output = visitor.map();

@@ -45,8 +45,10 @@ returns unsupported for every valid action. The desktop loop has no enum-to-
 platform consumer. Diagnostic boot/test/runtime-failure exits remain separate.
 The typed internal handoff consumes the coordinator action once. The currently
 supported x86_64 halt disables interrupts and permanently holds with `cli; hlt`.
-Other nine profiles explicitly refuse admission; reboot and poweroff remain
-unsupported. Debug-exit is never a clean platform action.
+HALT holds the CPU on every profile; REBOOT and POWEROFF use the platform
+control discovered at boot on all ten (`docs/modules/platform-power.md`) and
+are refused at PREPARE where discovery found none. Debug-exit is never a
+clean platform action.
 
 ## Mount admission
 
