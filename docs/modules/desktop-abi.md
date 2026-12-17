@@ -18,7 +18,7 @@ nested epoll, eventfd vectors and blocking flagged AF_UNIX transfers.
 | flock | `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, `LOCK_NB`; blocking requests park; locks belong to the open description and go with its last close | same |
 | mremap | `MREMAP_MAYMOVE`: shrink in place, grow in place or move | `src/user/runtime/vm.cpp` (`native_mremap`) |
 | AF_UNIX | `bind`/`connect` take a pathname that ends at its first NUL or at the address length (Linux `unix_mkname_bsd`); `sendto`/`recvfrom` (musl's `send`/`recv`) on a stream socket, flagged forms included, which block unless `MSG_DONTWAIT` or `O_NONBLOCK` | `ok/abi/linux_unix_pathname.hpp`, `ok/user/unix_pathname.hpp`, `ok/user/unix_pathname_operation.hpp` |
-| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; `mmap` without seals | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
+| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; `mmap` without seals; `MAP_PRIVATE` maps a snapshot (private frames with the file's bytes at mmap, as Wayland clients map a keymap) | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
 
 The syscall numbers, the EPOLL/EFD/LOCK/MREMAP constants and `struct
 epoll_event`'s layout (packed 12 bytes on x86_64, 12 on i386 with its 4-byte
@@ -95,6 +95,11 @@ forever).
 
 ## Not implemented
 
+- Linux `stat`/`fstat` of boot-archive (RAM) nodes is `EOPNOTSUPP`: they
+  carry no timestamps or inode the Linux record needs and the kernel invents
+  none (programs that only need a directory test can `open` it with
+  `O_DIRECTORY`). A private memfd mapping does not follow later writes to the
+  file (POSIX leaves that unspecified; Linux would until the first write).
 - Regular files, directories and memfds cannot be registered (`EPERM`, as
   Linux refuses files without poll).
 - `EPOLLEXCLUSIVE` wakes every waiter (each re-evaluates); Linux wakes one.

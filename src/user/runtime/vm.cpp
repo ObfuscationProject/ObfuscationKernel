@@ -718,8 +718,10 @@ Status page_memory_map(const Pages &pages, sched::MemoryMap &map)
 }
 
 // One mmap's frames, staged before mm (stage then build): fresh zeroed frames
-// (marked shared for MAP_SHARED) or aliases of a sealed shared file's pages,
-// with a private file's bytes read in. Records are keyed by their offset in
+// (marked shared for MAP_SHARED) or aliases of a shared file's pages, with a
+// private file's bytes read in. A MAP_PRIVATE mapping of a shared file is a
+// snapshot: private frames holding the file's bytes at mmap (POSIX leaves
+// whether later changes of the file show through unspecified). Records are keyed by their offset in
 // the range; transfer() moves them into the candidate at their final address.
 // Whatever was not moved goes back when this goes, after mm was released.
 class StagedRange final : private NonCopyable
@@ -744,7 +746,7 @@ class StagedRange final : private NonCopyable
         for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
         {
             Status status{};
-            if (shared_file)
+            if (shared_file && shared)
             {
                 auto frame = shared_files.page(shared_file, (offset + mapping_offset) / hw::page_size);
                 if (!frame) status = frame.status();
@@ -757,6 +759,18 @@ class StagedRange final : private NonCopyable
             }
             else status = allocate(pages_, mapping_offset, flags, shared);
             if (!status) return status;
+        }
+        if (shared_file && !shared)
+        {
+            std::array<std::byte, hw::page_size> page{};
+            for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
+            {
+                auto read = shared_files.read(shared_file, offset + mapping_offset, page);
+                if (!read) return read.status();
+                if (read.value())
+                    if (auto status = store(pages_, mapping_offset, page.data(), read.value()); !status) return status;
+            }
+            return {};
         }
         if (!source) return {};
         const usize remaining = file_size - offset;
@@ -913,8 +927,6 @@ Result<uptr> native_mmap(sched::ProcessResources &resources, uptr hint, usize le
     }
     else
     {
-        if (shared_file && private_mapping)
-            return Status::unsupported("shared file private snapshots are not admitted");
         if (static_cast<__INTPTR_TYPE__>(fd) < 0 || (!source && !shared_file))
             return Status::bad_descriptor("private file mapping requires a readable regular file");
         if (offset % hw::page_size || offset > ~usize{0} - length)
@@ -933,10 +945,10 @@ Result<uptr> native_mmap(sched::ProcessResources &resources, uptr hint, usize le
     auto rounded = native_page_length(length);
     if (!rounded)
         return rounded.status();
-    auto page_flags = native_page_flags(protection, static_cast<bool>(shared_file));
+    auto page_flags = native_page_flags(protection, shared && static_cast<bool>(shared_file));
     if (!page_flags)
         return page_flags.status();
-    if (shared_file && (protection & posix::prot_WRITE))
+    if (shared && shared_file && (protection & posix::prot_WRITE))
         if (auto status = shared_files.check_write(shared_file, 1); !status) return status;
     const usize size = rounded.value();
     if (fixed && ((hint & (hw::page_size - 1)) || !valid_native_range(hint, size)))
@@ -1281,7 +1293,9 @@ Result<uptr> native_mremap(sched::ProcessResources &resources, uptr address, usi
     if (!retirement_result) return retirement_result.status();
     auto retirement = std::move(retirement_result.value());
     StagedRange staged;
-    if (auto status = staged.stage(added, kind.flags, kind.shared_anonymous, kind.file, kind.next_page * hw::page_size,
+    // A file kind grows with the shared file's next pages (a MAP_SHARED mapping).
+    if (auto status = staged.stage(added, kind.flags, kind.shared_anonymous || static_cast<bool>(kind.file), kind.file,
+                                   kind.next_page * hw::page_size,
                                    nullptr, kind.file_size); !status)
         return status;
     const sched::AddressSpaceGate::Hold hold(resources.mm);
