@@ -2218,6 +2218,18 @@ Status Ext4Node::sync()
     if (!fs_) return Status::not_found("ext4 node has no owner");
     return fs_->operation(this, [&] { return fs_->sync_active(); });
 }
+Status Ext4Node::sync_persistent()
+{
+    if (!fs_) return Status::not_found("ext4 node has no owner");
+    // A non-journalled or read-only volume must never turn its ordinary sync
+    // into persistent-storage admission (fs::Node::sync_persistent).
+    if (!fs_->durable() || !fs_->writable_)
+        return Status::unsupported("persistent sync requires a writable durable ext4 volume");
+    // The durable sync_active is journal_quiesce: ordered data written back,
+    // the open batch committed, the log checkpointed and emptied,
+    // needs_recovery cleared and a final device FLUSH, all of it checked.
+    return fs_->operation(this, [&] { return fs_->sync_active(); });
+}
 Status Ext4Node::retain_locked()
 {
     if (phase_ != Phase::linked && !(phase_ == Phase::detached && references_))

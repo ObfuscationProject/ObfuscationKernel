@@ -25,6 +25,11 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
    batched write-through, and one transaction per operation.
 5. Refusals: 64bit/orphan_file default ext4 and a bad superblock checksum are
    rejected without a single write.
+6. Persistent sync (OK_SYS_SYNC_PERSISTENT): with a batch open, the call on a
+   file and its directory commits, checkpoints and flushes; the image taken
+   right after it (no unmount, no seal) is clean, has an empty journal and
+   holds the data. Read-only durable and non-journalled volumes refuse it
+   without a write.
 """
 import argparse
 import hashlib
@@ -212,6 +217,28 @@ def freeze(app, tmp, mode):
     dumped = run(['debugfs', '-R', 'stat /sealed.txt', image]).stdout
     assert re.search(r'Size: 12299\b', dumped), dumped
     print(f'{out} [{mode}]; e2fsck -fn clean, journal empty', flush=True)
+
+
+def persistent(app, tmp, block_size, mode):
+    # OK_SYS_SYNC_PERSISTENT on the durable writer: the image saved right
+    # after the call, without an unmount or seal, must be clean and complete.
+    image = tmp / f'persistent-{block_size}-{mode}.img'
+    mkfs(image, block_size, PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'persistent'], mode=mode).stdout.strip()
+    header = run(['dumpe2fs', '-h', image]).stdout
+    assert 'needs_recovery' not in header and re.search(r'Journal start:\s+0\b', header), header
+    fsck_clean(image, f'persistent {block_size} {mode}')
+    dumped = run(['debugfs', '-R', 'stat /logs/current', image]).stdout
+    assert re.search(r'Size: %d\b' % (int(block_size) * 2 + 77), dumped), dumped
+    refusals = []
+    for variant, features in (('persistent-ro', PROFILES['csum-htree']),
+                              ('persistent-legacy', 'none,extent,filetype,sparse_super,large_file')):
+        other = tmp / f'{variant}-{block_size}-{mode}.img'
+        mkfs(other, block_size, features, '16M')
+        before = sha(other)
+        refusals.append(run([app, other, variant], mode=mode).stdout.strip())
+        assert sha(other) == before, f'{variant} changed the image'
+    print(f'{out} [{block_size} {mode}]; e2fsck -fn clean, journal empty; ' + '; '.join(refusals), flush=True)
 
 
 def age(app, tmp, mode):
@@ -480,6 +507,9 @@ def main():
         freeze(app, tmp, mode)
     for mode in ('batched', 'nocache'):
         age(app, tmp, mode)
+    for block_size in ('1024', '4096'):
+        for mode in ('batched', 'nocache', 'per-op'):
+            persistent(app, tmp, block_size, mode)
     for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
         attributes(app, tmp, block_size, profile)
     for block_size in ('4096', '1024'):
