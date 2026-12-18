@@ -215,6 +215,94 @@ void present_and_vblank(display::Seat &seat, FakeScanout &scanout)
     CHECK(seat.read_display_events(10, 0, now * 2, events).status().code() == StatusCode::denied);
 }
 
+// Key events as the OS burst gate sends them: event n presses (even n) or
+// releases (odd n) letter n / 2, each followed by its SYN report.
+void send_keys(FakeInput &input, usize first, usize count)
+{
+    static constexpr std::array<u16, 26> letters{30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+                                                 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
+    for (usize n = first; n < first + count; ++n)
+        input.key(letters[(n / 2) % letters.size()], n % 2 ? OK_INPUT_KEY_RELEASED : OK_INPUT_KEY_PRESSED);
+}
+
+// Reads the lease holder's queue dry in 64-record chunks, as the runtime's
+// read path copies it out.
+std::vector<ok_input_event> read_all(display::Seat &seat, display::SeatPid pid, u64 now)
+{
+    std::vector<ok_input_event> got;
+    std::array<ok_input_event, 64> chunk{};
+    for (;;)
+    {
+        auto read = seat.read_input(pid, 0, now, chunk);
+        if (!read)
+        {
+            CHECK(read.status().code() == StatusCode::would_block);
+            return got;
+        }
+        got.insert(got.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(read.value()));
+    }
+}
+
+// The records read equal the records the device produced from `from` on.
+bool in_order(const std::vector<ok_input_event> &got, const FakeInput &input, usize from)
+{
+    if (from + got.size() != input.pending.size()) return false;
+    for (usize index = 0; index < got.size(); ++index)
+    {
+        const auto &sent = input.pending[from + index];
+        if (got[index].type != sent.type || got[index].code != sent.code || got[index].value != sent.value)
+            return false;
+    }
+    return true;
+}
+
+void input_burst_and_overflow(display::Seat &seat, FakeInput &input)
+{
+    constexpr usize pass_records = display::input_drain_rounds * display::input_drain_batch;
+    CHECK(seat.holds(20) && seat.input_dropped(0) == 0);
+    // A 100-key burst (200 records) taken by service passes before the holder
+    // reads is kept whole and in order.
+    auto start = input.pending.size();
+    send_keys(input, 0, 100);
+    CHECK(input.pending.size() - start == 200 && 200 <= pass_records);
+    CHECK(seat.service(100) == 0 && seat.service(101) == 0);
+    auto info = seat.input_info(0);
+    CHECK(info && info.value().queued == 200 && info.value().dropped == 0);
+    auto got = read_all(seat, 20, 102);
+    CHECK(got.size() == 200 && in_order(got, input, start) && seat.input_dropped(0) == 0);
+    // Two bursts back to back still fit: the queue holds two full passes.
+    start = input.pending.size();
+    send_keys(input, 0, 200);
+    CHECK(seat.service(110) == 0 && seat.service(111) == 0);
+    got = read_all(seat, 20, 112);
+    CHECK(got.size() == 400 && in_order(got, input, start) && seat.input_dropped(0) == 0);
+    // Overflow past the capacity drops the oldest records first and counts
+    // them; a pass takes at most pass_records from the device.
+    constexpr usize extra = 20;
+    start = input.pending.size();
+    send_keys(input, 0, (display::input_queue_capacity + extra) / 2);
+    CHECK(seat.service(120) == 0);
+    info = seat.input_info(0);
+    CHECK(info && info.value().queued == pass_records && info.value().dropped == 0);
+    CHECK(seat.service(121) == 0);
+    info = seat.input_info(0);
+    CHECK(info && info.value().queued == display::input_queue_capacity && info.value().dropped == 0);
+    CHECK(seat.service(122) == 0 && input.next == input.pending.size());
+    info = seat.input_info(0);
+    CHECK(info && info.value().queued == display::input_queue_capacity && info.value().dropped == extra);
+    got = read_all(seat, 20, 123);
+    CHECK(got.size() == display::input_queue_capacity && in_order(got, input, start + extra));
+    CHECK(seat.input_dropped(0) == extra);
+    // A read drains what the passes left in the device, dropping the oldest.
+    start = input.pending.size();
+    send_keys(input, 0, display::input_queue_capacity / 2 + 1);
+    CHECK(seat.service(130) == 0 && seat.service(131) == 0);
+    CHECK(seat.input_dropped(0) == extra);
+    got = read_all(seat, 20, 132);
+    CHECK(got.size() == display::input_queue_capacity && seat.input_dropped(0) == extra + 2 &&
+          in_order(got, input, start + 2));
+}
+
 void input_queues(display::Seat &seat, FakeInput &input)
 {
     std::array<ok_input_event, 8> events{};
@@ -231,14 +319,10 @@ void input_queues(display::Seat &seat, FakeInput &input)
     CHECK(events[0].type == OK_INPUT_TYPE_KEY && events[0].code == OK_INPUT_KEY_A && events[0].value == 1);
     CHECK(events[1].type == OK_INPUT_TYPE_SYN && events[2].value == 0 && events[3].timestamp_ns == 77);
     CHECK(seat.read_input(20, 1, 5, events).status().code() == StatusCode::no_device);
-    // Overflow drops the oldest and counts them.
-    for (usize index = 0; index < display::input_queue_capacity; ++index) input.key(static_cast<u16>(2 + index % 50), 1);
-    read = seat.read_input(20, 0, 90, std::span<ok_input_event>{events.data(), 2});
-    CHECK(read && read.value() == 2 && seat.input_dropped(0) == display::input_queue_capacity);
+    input_burst_and_overflow(seat, input);
     auto info = seat.input_info(0);
-    CHECK(info && info.value().dropped == display::input_queue_capacity &&
-          info.value().queued == display::input_queue_capacity - 2);
-    CHECK(info.value().queue_capacity == display::input_queue_capacity && info.value().version == OK_INPUT_UAPI_VERSION);
+    CHECK(info && info.value().queue_capacity == display::input_queue_capacity &&
+          info.value().version == OK_INPUT_UAPI_VERSION);
     CHECK(info.value().capabilities == ((1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY)));
     CHECK(std::string_view{info.value().name} == "virtio-input0");
     // Retirement ends the lease and destroys the holder's buffers only.

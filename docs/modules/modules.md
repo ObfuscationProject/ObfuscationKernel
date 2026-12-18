@@ -115,6 +115,19 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI93 (`fix/seat-input-queue`; planned) changes exported declarations
+against ABI88 (`git diff 92d4885.. -- include/`): in `ok/display/seat.hpp`
+`display::input_queue_capacity` grows from 64 to 512 records, so
+`Seat::InputSlot` and `Seat` grow (8 KiB of queue per input slot, 64 KiB for
+the eight; seat0 is the kernel's `constinit` instance, not a module object),
+and the new `input_drain_batch` and `input_drain_rounds` name the service
+pass's existing bound of 16 batches of 16 records (`display-input.md`).
+`ok_input_device_info.queue_capacity` reports the new value; no UAPI define,
+record or number changes, so UAPI stays 0.17.0. ABI89-92 are claimed by open
+branches (`feat/shared-loader-support`, `feat/linux-desktop-abi`, a branch in
+progress and `fix/ext4-names-and-sockets`), so this branch takes 93 at merge;
+until then it keeps main's 88 in every marker and validates there.
+
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
 storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
