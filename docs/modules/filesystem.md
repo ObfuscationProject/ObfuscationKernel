@@ -43,7 +43,7 @@ is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM tree has 128 nodes, 32 writable payload buffers of 4096 bytes, and at
 most 64 children per directory. RAM, SimpleFS, boot-archive and FAT names
 are limited to 31 bytes (`max_path_segment`); a longer valid component is
-ENAMETOOLONG there.
+ENAMETOOLONG there, for lookups as for creations.
 
 ## Names, directory pages and sockets
 

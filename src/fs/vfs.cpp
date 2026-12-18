@@ -629,6 +629,10 @@ Node *RamNode::lookup(std::string_view child)
 }
 Result<Node *> RamNode::lookup_child_retained(std::string_view child)
 {
+    // The RAM tree holds names of at most 31 bytes: a longer one is
+    // ENAMETOOLONG here, as on any filesystem with a shorter NAME_MAX.
+    if (child.size() >= max_path_segment && child != "." && child != "..")
+        return Status::name_too_long("RAM name exceeds 31 bytes");
     return with_child_identity(child, [](RamNode &node) -> Result<Node *> {
         if (!node.used_ || (!node.metadata_.link_count && !node.references_))
             return Status::not_found("RAM node is unlinked and closed");
