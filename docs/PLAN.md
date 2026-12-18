@@ -630,6 +630,10 @@ futex/thread completeness, `SCM_RIGHTS` breadth). P4 covers M10 ext4 feature
 breadth, M11 physical reference machines and M12 release qualification; each
 opens its own worktree from this plan.
 
+Next, planned only: [GPU plan](plans/GPU.md), the native driver interfaces,
+DRM uAPI routing, virtio-gpu 3D and the Intel Xe hardware lane that the OS's
+Linux DRM driver port needs (decisions requested at its top).
+
 ## Appendix A: proposed ext4 header consolidation (`refactor/ext4-layout`)
 
 Generated from the current `include/ok/fs/` listing by name pattern; the worktree
