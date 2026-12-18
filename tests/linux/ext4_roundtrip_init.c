@@ -51,9 +51,10 @@ static void halt_now(int code)
     say("OK_LINUX_EXIT code=%d\n", code);
     sync();
     /* Let the console's UART drain before power-off: a slow host otherwise
-     * loses the last lines when QEMU exits. */
+     * loses the last lines when QEMU exits (the trees with 255-byte names
+     * are long, and a loaded host drains them slowly). */
     tcdrain(STDOUT_FILENO);
-    struct timespec settle = {0, 300 * 1000 * 1000};
+    struct timespec settle = {1, 0};
     nanosleep(&settle, NULL);
     reboot(RB_POWER_OFF);
     for (;;)
