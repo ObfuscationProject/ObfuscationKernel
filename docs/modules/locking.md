@@ -114,6 +114,16 @@ memory under the gate, which a class B gate allows. It takes no other lock:
 the interface's address, routes and neighbour table have no lock of their
 own, and the transmit backlog (`net_stack`, 38) is not touched.
 
+**Module memory (GPU plan K1).** `ModuleMemory` has no lock of its own
+(`module-services.md`):
+
+- a module's heap account is charged only under `slab` (72), and its page
+  account only under `frame` (74);
+- a page run's reference count is an atomic word, and its last release
+  returns the run under `frame`.
+
+Module code may call these from any CPU, outside interrupt top halves.
+
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
 

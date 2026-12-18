@@ -34,6 +34,7 @@ jobs:
           - physical_map
           - frame_allocator
           - slab
+          - module_memory
           - page_cache
           - native_page_pool
           - native_mapping_pages

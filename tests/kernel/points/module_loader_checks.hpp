@@ -15,6 +15,7 @@
 // and embedded by tests/kernel/modules/fixtures.S (debug builds).
 extern "C" const std::byte ok_module_fixture_provider_begin[], ok_module_fixture_provider_end[];
 extern "C" const std::byte ok_module_fixture_consumer_begin[], ok_module_fixture_consumer_end[];
+extern "C" const std::byte ok_module_fixture_undeclared_begin[], ok_module_fixture_undeclared_end[];
 extern "C" void ok_platform_console_write_char(char) __attribute__((weak));
 
 namespace ok::test
@@ -106,13 +107,19 @@ inline Status check_native_module_loader(Kernel &kernel)
         return Status::not_initialized("native module loader is not bound to the frame allocator");
     const auto provider_image = image(ok_module_fixture_provider_begin, ok_module_fixture_provider_end);
     const auto consumer_image = image(ok_module_fixture_consumer_begin, ok_module_fixture_consumer_end);
-    if (provider_image.size() < 64 || consumer_image.size() < 64)
+    const auto undeclared_image = image(ok_module_fixture_undeclared_begin, ok_module_fixture_undeclared_end);
+    if (provider_image.size() < 64 || consumer_image.size() < 64 || undeclared_image.size() < 64)
         return Status::not_found("module fixture images are not embedded");
     const usize free_before = kernel.memory().frames().free_frames();
     const usize modules_before = loader.module_count();
 
-    // The consumer alone cannot resolve the provider's exports.
+    // The consumer requires the provider (OK_MODULE_REQUIRES): refused while
+    // it is not loaded, before anything is allocated.
     if (auto orphan = loader.load(consumer_image); orphan || orphan.status().code() != StatusCode::not_found)
+        return Status::fault("module whose required module is not loaded was not refused");
+    // Without the provider nobody exports what it imports.
+    if (auto unresolved = loader.load(undeclared_image);
+        unresolved || unresolved.status().code() != StatusCode::not_found)
         return Status::fault("module with an unresolved import was not refused");
     if (kernel.memory().frames().free_frames() != free_before || loader.module_count() != modules_before)
         return Status::fault("refused module load leaked frames or a table slot");
@@ -134,13 +141,24 @@ inline Status check_native_module_loader(Kernel &kernel)
         arch::ArchOperations::spin_pause();
         code_pending = arch::published_code_pending();
     }
+    // The same imports without the requirement: refused although the provider
+    // is live, and nothing is left behind.
+    const usize free_with_provider = kernel.memory().frames().free_frames();
+    if (auto undeclared = loader.load(undeclared_image);
+        undeclared || undeclared.status().code() != StatusCode::denied)
+        return Status::fault("module importing from a module it does not require was not refused");
+    auto provider_users = loader.info("ok-fixture-provider");
+    if (kernel.memory().frames().free_frames() != free_with_provider || !provider_users ||
+        provider_users.value().users != 0)
+        return Status::fault("refused undeclared import leaked frames or a dependency");
     auto consumer = loader.load(consumer_image);
     if (!consumer)
         return consumer.status();
     auto provider_info = loader.info("ok-fixture-provider");
     auto consumer_info = loader.info("ok-fixture-consumer");
     if (!provider_info || !consumer_info || provider_info.value().users != 1 ||
-        consumer_info.value().dependencies != 1 || provider_info.value().exports != 3 ||
+        consumer_info.value().dependencies != 1 || consumer_info.value().requirements != 1 ||
+        provider_info.value().exports != 3 ||
         provider_info.value().state != NativeModuleState::live)
         return Status::fault("module dependency reference was not recorded");
     if (!loader.resolve("module_fixture_provider_add"))
@@ -257,7 +275,8 @@ inline Status check_native_module_loader(Kernel &kernel)
     emit(code_pending == 0 ? "pass" : "pending");
     emit(" online_cpus=");
     emit_number(smp::cpu_count(smp::online_mask()));
-    emit(" execute=pass dependency_refusal=pass live_refusal=pass unresolved_refusal=pass abi_refusal=pass unload=pass "
+    emit(" execute=pass dependency_refusal=pass live_refusal=pass unresolved_refusal=pass abi_refusal=pass "
+         "requires_refusal=pass undeclared_refusal=pass unload=pass "
          "reload=pass file=pass "
          "frames=balanced\n");
     return Status::success();

@@ -289,10 +289,12 @@ local function build_kernel_image(target)
         os.execv("dd", {"if=" .. payload_bin, "of=" .. kernel_bin, "bs=512", "seek=1", "conv=notrunc", "status=none"})
 end
 
--- Debug builds embed two fixture modules for the in-guest loader check
--- (tests/kernel/points/module_loader_checks.hpp). They compile exactly as an
--- SDK consumer compiles a module: this target's flags plus the profile's
--- module flags, then `ld -r` into one relocatable object.
+-- Debug builds embed fixture modules for the in-guest loader and module
+-- services checks (tests/kernel/points/module_loader_checks.hpp,
+-- module_services_checks.hpp). They compile exactly as an SDK consumer
+-- compiles a module: this target's flags plus the profile's module flags, then
+-- `ld -r` into one relocatable object. "undeclared" is the consumer built
+-- without its OK_MODULE_REQUIRES line.
 local module_fixture_dir = path.join(os.projectdir(), "build", "module-fixtures", ok_current_arch(), configured_mode)
 local module_fixture_flags = ok_module_cxxflags(ok_current_arch())
 local module_fixture_ldflags = ok_module_ldflags(ok_current_arch())
@@ -308,11 +310,19 @@ local function build_module_fixtures(target)
     table.insert(flags, "-I" .. path.join(os.projectdir(), "include"))
     os.mkdir(module_fixture_dir)
     local include = {}
-    for _, name in ipairs({"provider", "consumer"}) do
+    local fixtures = {
+        {name = "provider", source = "provider.cpp"},
+        {name = "consumer", source = "consumer.cpp"},
+        {name = "undeclared", source = "consumer.cpp", defines = {"-DOK_MODULE_FIXTURE_UNDECLARED"}},
+        {name = "memory", source = "memory.cpp"},
+    }
+    for _, fixture in ipairs(fixtures) do
+        local name = fixture.name
         local object = path.join(module_fixture_dir, name .. ".o")
         local staged = path.join(module_fixture_dir, name .. ".okmod.new")
         local final = path.join(module_fixture_dir, name .. ".okmod")
-        local argv = table.join(flags, {"-c", path.join(os.projectdir(), "tests/kernel/modules", name .. ".cpp"), "-o", object})
+        local argv = table.join(flags, fixture.defines or {},
+            {"-c", path.join(os.projectdir(), "tests/kernel/modules", fixture.source), "-o", object})
         os.vrunv(cxx, argv)
         os.vrunv(ld, table.join({"-r"}, module_fixture_ldflags, {"-o", staged, object}))
         os.mv(staged, final)

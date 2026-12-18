@@ -237,7 +237,7 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
-    native_module_loader().bind(memory_.frames(), &vfs_);
+    native_module_loader().bind(memory_.frames(), &vfs_, &memory_.objects(), config_.direct_map_offset);
 
     if (auto status = drivers_.add(console_driver_); !status.ok())
     {

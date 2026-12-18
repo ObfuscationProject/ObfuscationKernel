@@ -1434,6 +1434,113 @@ def validate_uapi_version(header: Path) -> None:
 
 
 NATIVE_MODULE_PROFILE = "okmod-elf-rel-v1"
+# Module-to-module imports (manifest "module_import_profile"): a module lists the
+# modules it requires as NUL-terminated names in the non-loaded section
+# .ok_module_requires (OK_MODULE_REQUIRES); its exports' linkage names are the
+# NUL-terminated strings of .rodata.ok_module_export_names (OK_MODULE_EXPORT).
+# An undefined symbol must be in module/exports.txt or exported by a module the
+# importer requires; importing from a module it does not require is refused,
+# as the kernel loader refuses it.
+NATIVE_MODULE_IMPORT_PROFILE = "okmod-requires-v1"
+MODULE_REQUIRES_SECTION = ".ok_module_requires"
+MODULE_EXPORT_NAMES_SECTION = ".rodata.ok_module_export_names"
+MODULE_NAME_CAPACITY = 48
+
+
+def module_object_sections(data: bytes) -> dict[str, tuple[int, int, bytes]]:
+    """{name: (type, flags, contents)} of one ELF relocatable module object (either class and byte order)."""
+    if data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        raise ValueError("module object is not ELF")
+    wide, order = data[4] == 2, "<" if data[5] == 1 else ">"
+    if struct.unpack_from(order + "H", data, 16)[0] != 1:
+        raise ValueError("module object is not an ELF relocatable object")
+    shoff = struct.unpack_from(order + ("Q" if wide else "I"), data, 40 if wide else 32)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from(order + "HHH", data, 58 if wide else 46)
+    if shnum == 0 or shstrndx >= shnum or shoff + shnum * shentsize > len(data):
+        raise ValueError("module object section table is invalid")
+    headers = []
+    for index in range(shnum):
+        at = shoff + index * shentsize
+        if wide:
+            name, kind, flags, _, offset, size = struct.unpack_from(order + "IIQQQQ", data, at)
+        else:
+            name, kind, flags, _, offset, size = struct.unpack_from(order + "IIIIII", data, at)
+        if kind != 8 and offset + size > len(data):
+            raise ValueError("module object section exceeds the file")
+        headers.append((name, kind, flags, offset, size))
+    names = headers[shstrndx]
+    sections: dict[str, tuple[int, int, bytes]] = {}
+    for name, kind, flags, offset, size in headers[1:]:
+        start = names[3] + name
+        text = data[start:data.index(b"\0", start)].decode()
+        # COMDAT groups repeat names; the contract's sections are unique.
+        if text in sections and text in (MODULE_REQUIRES_SECTION, MODULE_EXPORT_NAMES_SECTION):
+            raise ValueError(f"module object has two {text} sections")
+        sections.setdefault(text, (kind, flags, b"" if kind == 8 else data[offset:offset + size]))
+    return sections
+
+
+def nul_separated(contents: bytes, what: str) -> list[str]:
+    if not contents:
+        return []
+    if not contents.endswith(b"\0"):
+        raise ValueError(f"module {what} list is unterminated")
+    names = contents[:-1].split(b"\0")
+    if any(not name for name in names):
+        raise ValueError(f"module {what} list has an empty name")
+    return [name.decode() for name in names]
+
+
+def module_requirements(data: bytes) -> list[str]:
+    """The module names a module object requires (.ok_module_requires), checked as the kernel loader checks them."""
+    found = module_object_sections(data).get(MODULE_REQUIRES_SECTION)
+    if found is None:
+        return []
+    kind, flags, contents = found
+    if kind != 1 or flags & 0x2 or not contents:
+        raise ValueError("module requirement section must be non-empty PROGBITS without SHF_ALLOC")
+    names = nul_separated(contents, "requirement")
+    if any(len(name) >= MODULE_NAME_CAPACITY for name in names) or len(names) != len(set(names)):
+        raise ValueError("module requirement names are too long or repeated")
+    if len(names) > 8:
+        raise ValueError("module requires more modules than the loader bound (8)")
+    return names
+
+
+def module_export_names(data: bytes) -> list[str]:
+    """The linkage names a module object exports to later modules (OK_MODULE_EXPORT)."""
+    found = module_object_sections(data).get(MODULE_EXPORT_NAMES_SECTION)
+    names = nul_separated(found[2], "export") if found else []
+    if len(names) != len(set(names)):
+        raise ValueError("module exports a name twice")
+    return names
+
+
+def check_module_imports(name: str, imports: set[str], kernel_exports: set[str], requirements: list[str],
+                         modules: dict[str, set[str]]) -> None:
+    """Refuse a module whose imports the kernel and the modules it requires do not satisfy.
+
+    `modules` maps each module name the packager knows to its export names; every
+    requirement must be among them. An import only another, unrequired module
+    exports is refused like an unresolved one, naming that module.
+    """
+    if name in requirements:
+        raise ValueError(f"module {name} requires itself")
+    missing_modules = sorted(set(requirements) - modules.keys())
+    if missing_modules:
+        raise ValueError(f"module {name} requires modules that are not supplied: {', '.join(missing_modules)}")
+    provided = set(kernel_exports)
+    for required in requirements:
+        provided |= modules[required]
+    unresolved = sorted(imports - provided)
+    undeclared = {symbol: other for other, exports in modules.items() if other not in requirements and other != name
+                  for symbol in unresolved if symbol in exports}
+    if undeclared:
+        raise ValueError(f"module {name} imports from modules it does not require: " +
+                         ", ".join(f"{symbol} ({other})" for symbol, other in sorted(undeclared.items())))
+    if unresolved:
+        raise ValueError(f"module {name} imports symbols neither the kernel nor its required modules export: "
+                         + ", ".join(unresolved))
 
 
 def kernel_module_exports(kernel_elf: Path) -> list[str]:
@@ -1608,9 +1715,11 @@ def export(args: argparse.Namespace) -> None:
             "image_format": args.image_format, "kernel_gui": "OK_ENABLE_KERNEL_GUI" in args.define, "compiler": {"family": "gcc", "version": compiler_version},
             "cxxflags": args.cxxflag, "asflags": args.asflag, "ldflags": args.ldflag, "defines": args.define,
             # Native modules: compile with cxxflags + module_cxxflags, merge with
-            # `<triple>-ld -r` + module_ldflags; imports must be in module_exports.
+            # `<triple>-ld -r` + module_ldflags; imports must be in module_exports or
+            # exported by a module the importer requires (module_import_profile).
             "module_profile": NATIVE_MODULE_PROFILE, "module_cxxflags": getattr(args, "module_cxxflag", []),
             "module_ldflags": getattr(args, "module_ldflag", []), "module_exports": "module/exports.txt",
+            "module_import_profile": NATIVE_MODULE_IMPORT_PROFILE,
             "files": {},
         }
         if args.image_format == "bios-disk":

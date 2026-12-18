@@ -529,7 +529,27 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
 # The debug kernel's module-loader test point: fixture module images placed,
 # relocated and executed in this guest, then every refusal and unload checked.
 MODULE_LOADER_PASS_FIELDS = ("shared_state", "code_sync", "execute", "dependency_refusal", "live_refusal", "unresolved_refusal",
-                             "abi_refusal", "unload", "reload", "file")
+                             "abi_refusal", "requires_refusal", "undeclared_refusal", "unload", "reload", "file")
+# The module-services test point (GPU plan K1 rows 1, 2 and 6): kernel memory
+# exports called from a relocated module image in this guest.
+MODULE_SERVICES_PASS_FIELDS = ("heap", "pages", "shared_reference", "dma")
+# Profiles whose QEMU board does not snoop the CPU caches (ok/arch/dma.hpp).
+NONCOHERENT_DMA = ("mips", "mips64")
+
+
+def module_services_problem(arch: str, lines: list[str]) -> str | None:
+    found = [line for line in lines if line.startswith("OK_MODULE_SERVICES ")]
+    if not found:
+        return "did not report OK_MODULE_SERVICES"
+    fields = parse_fields(found[-1])
+    if fields.get("scope") != "hardware" or fields.get("arch") != arch:
+        return f"reported OK_MODULE_SERVICES for scope={fields.get('scope')} arch={fields.get('arch')}"
+    failed = [name for name in MODULE_SERVICES_PASS_FIELDS if fields.get(name) != "pass"]
+    coherent = "no" if arch in NONCOHERENT_DMA else "yes"
+    lines_ok = (int(fields.get("cache_lines", "0")) > 0) == (coherent == "no")
+    if failed or fields.get("frames") != "balanced" or fields.get("coherent") != coherent or not lines_ok:
+        return "module services check did not pass: " + ",".join(failed or ["frames/coherence/cache_lines"])
+    return None
 
 
 def module_loader_problem(arch: str, lines: list[str]) -> str | None:
@@ -593,7 +613,7 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
         print("debug kernel did not run debug test points", file=sys.stderr)
         return 7
 
-    problem = module_loader_problem(arch, lines)
+    problem = module_loader_problem(arch, lines) or module_services_problem(arch, lines)
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
@@ -647,6 +667,7 @@ def write_summary(
         "OK_GUI",
         "OK_MODULE_METADATA",
         "OK_MODULE_LOADER",
+        "OK_MODULE_SERVICES",
         "OK_NETDEV",
         "OK_SOCK",
         "OK_BLOCK",
@@ -701,7 +722,8 @@ def write_summary(
         for key in sorted(smp_tlb or {}):
             handle.write(f"smp.tlb.{key}={smp_tlb[key]}\n")
         for marker, prefix in (("OK_SMP_HOTPLUG_BOOT", "smp.hotplug_boot"), ("OK_SMP_HOTPLUG", "smp.hotplug"),
-                               ("OK_SMP_CODE_SYNC", "smp.code_sync"), ("OK_MODULE_LOADER", "module_loader")):
+                               ("OK_SMP_CODE_SYNC", "smp.code_sync"), ("OK_MODULE_LOADER", "module_loader"),
+                               ("OK_MODULE_SERVICES", "module_services")):
             fields = next((parse_fields(line) for line in reversed(lines) if line.startswith(marker + " ")), {})
             for key in sorted(fields):
                 handle.write(f"{prefix}.{key}={fields[key]}\n")

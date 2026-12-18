@@ -115,6 +115,41 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2 and 6 and the module
+import contract; planned) changes exported declarations against ABI88
+(`git diff 92d4885.. -- include/`). UAPI stays 0.17.0: no UAPI header
+changes.
+
+- Kernel memory for modules. New `ok/core/module_services.hpp`: 16 new
+  kernel exports, `native_module_allocate` through `native_module_dma_coherent`
+  (`module-services.md`). New `ok/memory/module_memory.hpp`: `ModuleMemory`,
+  `ModuleMemoryUsage`, `DmaDirection`, `DmaHandoff`, `CacheOperation`,
+  `DmaCachePolicy`, `DmaCoherentBuffer`. New `ok/arch/dma.hpp`: `DmaTraits`,
+  `DmaCache`, `dma_maintain`, `dma_barrier`. `memory::PageKind` gains
+  `module_page` (6).
+- Module loader. `NativeModuleLoader` changes:
+  - it gains a `ModuleMemory` member (its layout changes), `module_memory()`
+    and `memory_slot()`;
+  - `bind` takes the slab and the direct-map offset;
+  - `NativeModuleInfo` gains `requirements` and `memory`.
+
+  A module that unloads holding kernel memory becomes `defunct`.
+- Module imports. `ok/core/module_abi.hpp` gains `OK_MODULE_REQUIRES`,
+  `native_module_requires_section` and `native_module_export_name_section`.
+  The loader resolves a module's imports only from the kernel and the modules
+  it requires, so a module ABI88 accepted that imports from another module
+  without naming it is refused. The SDK manifest gains `module_import_profile`
+  (`okmod-requires-v1`), and `tools/export_sdk.py` its readers and check
+  (`native-module-loader.md`).
+
+ABI89-93 are claimed by open branches (`feat/shared-loader-support`,
+`feat/linux-desktop-abi` and `-2`, `fix/ext4-names-and-sockets`,
+`fix/seat-input-queue`), so this branch takes 94 at merge. Until then it
+keeps main's 88 in every marker and validates there. The paired
+ObfuscationOS change adopts `check_module_imports` in `tools/kernel_sdk.py
+module`. Until it does, the OS still refuses every module-to-module import,
+which is stricter, and none of its modules makes one.
+
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's
 storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87

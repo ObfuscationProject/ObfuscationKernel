@@ -210,13 +210,23 @@ def tsc_lines(secondaries: int) -> str:
 def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
               "imports": "13", "base": "0x4883000", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
-              "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
+              "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass",
+              "requires_refusal": "pass", "undeclared_refusal": "pass", "unload": "pass",
               "reload": "pass", "file": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
+def module_services_line(arch: str, **overrides: str) -> str:
+    coherent = arch not in ("mips", "mips64")
+    fields = {"scope": "hardware", "arch": arch, "heap": "pass", "heap_objects": "9", "pages": "pass",
+              "page_runs": "4", "shared_reference": "pass", "dma": "pass", "dma_maps": "3",
+              "coherent": "yes" if coherent else "no", "cache_lines": "0" if coherent else "416",
+              "refusals": "26", "frames": "balanced", **overrides}
+    return "OK_MODULE_SERVICES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
-                module_loader: str | None = None) -> str:
+                module_loader: str | None = None, module_services: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -250,6 +260,8 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     ]
     if module_loader != "":
         lines.append(module_loader if module_loader is not None else module_loader_line(arch))
+    if module_services != "":
+        lines.append(module_services if module_services is not None else module_services_line(arch))
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -272,6 +284,38 @@ class QemuRunnerValidationTests(unittest.TestCase):
                      module_loader_line("rv64", relocations="0")):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_services_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("rv64", make_output("rv64", module_services=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_SERVICES", stderr.getvalue())
+
+    def test_module_services_marker_must_pass_and_match_the_profile_coherence(self) -> None:
+        for arch in ("rv64", "mips"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(qemu_test.validate_output(arch, make_output(arch), 0, False), 0, arch)
+        for arch, line in (("rv64", module_services_line("rv64", dma="fail")),
+                           ("rv64", module_services_line("rv64", frames="leaked")),
+                           ("rv64", module_services_line("rv64", shared_reference="")),
+                           ("rv64", module_services_line("rv64", scope="model")),
+                           ("rv64", module_services_line("aarch64")),
+                           ("rv64", module_services_line("rv64", coherent="no")),
+                           ("rv64", module_services_line("rv64", cache_lines="8")),
+                           ("mips", module_services_line("mips", cache_lines="0")),
+                           ("mips64", module_services_line("mips64", coherent="yes"))):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output(arch, make_output(arch, module_services=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_loader_marker_requires_the_import_contract_refusals(self) -> None:
+        for line in (module_loader_line("rv64", requires_refusal=""),
+                     module_loader_line("rv64", undeclared_refusal="fail")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
             self.assertEqual(code, 14, line)
 

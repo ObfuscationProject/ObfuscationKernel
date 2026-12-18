@@ -8,6 +8,7 @@
 // references they make pull each exported definition into the image.
 
 #include "ok/core/module_loader.hpp"
+#include "ok/core/module_services.hpp"
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
@@ -86,6 +87,25 @@ namespace
     OK_MODULE_EXPORT(native_module_publish_device);
     OK_MODULE_EXPORT(native_module_withdraw_device);
     OK_MODULE_EXPORT(native_module_log);
+
+    // Kernel memory for modules (GPU plan K1, ok/core/module_services.hpp):
+    // the heap (row 1), page runs (row 2) and identity-domain DMA (row 6).
+    OK_MODULE_EXPORT(native_module_allocate);
+    OK_MODULE_EXPORT(native_module_free);
+    OK_MODULE_EXPORT(native_module_allocate_pages);
+    OK_MODULE_EXPORT(native_module_get_pages);
+    OK_MODULE_EXPORT(native_module_put_pages);
+    OK_MODULE_EXPORT(native_module_page_references);
+    OK_MODULE_EXPORT(native_module_page_of);
+    OK_MODULE_EXPORT(native_module_page_head);
+    OK_MODULE_EXPORT(native_module_physical_address);
+    OK_MODULE_EXPORT(native_module_dma_map);
+    OK_MODULE_EXPORT(native_module_dma_unmap);
+    OK_MODULE_EXPORT(native_module_dma_sync_for_device);
+    OK_MODULE_EXPORT(native_module_dma_sync_for_cpu);
+    OK_MODULE_EXPORT(native_module_dma_allocate_coherent);
+    OK_MODULE_EXPORT(native_module_dma_free_coherent);
+    OK_MODULE_EXPORT(native_module_dma_coherent);
 
     // Freestanding C and C++ runtime support.
     OK_MODULE_EXPORT(memcpy);

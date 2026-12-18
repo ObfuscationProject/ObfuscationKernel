@@ -21,8 +21,8 @@ exported SDK:
   LoongArch add `-mno-relax`, MIPS `-mno-abicalls`);
 - merge the objects with `<triple>-ld -r` plus `module_ldflags` (MIPS64 adds
   `--oformat=elf64-bigmips`; this toolchain's `ld -r` defaults to o32);
-- every undefined symbol must be listed in the SDK's `module/exports.txt`
-  (or exported by another module loaded first).
+- every undefined symbol must be listed in the SDK's `module/exports.txt`,
+  or exported by a module this one requires (below).
 
 The module includes `ok/core/module_abi.hpp` and declares exactly one
 descriptor:
@@ -45,6 +45,45 @@ which emits `{address, linkage name}` records into
 (`src/core/module_exports.cpp`) is built the same way, so importers match
 the exact C++ linkage name, including the profile's `usize` spelling.
 
+### Imports from other modules
+
+A module that imports another module's exports names that module:
+
+```cpp
+OK_MODULE_REQUIRES("linux-compat");   // once per required module
+```
+
+The macro appends the NUL-terminated name to `.ok_module_requires`, a
+section without `SHF_ALLOC` that is never loaded. The contract is the same in
+the loader and in the SDK packaging step (manifest `module_import_profile`
+`okmod-requires-v1`):
+
+- every required module must be live, or the load is refused (`not_found`,
+  `OK_MODULE_REFUSED reason=requires module=<name>`) before anything is
+  allocated;
+- the list is checked when the file is read: at most 8 distinct names, each
+  shorter than the descriptor's 48-byte name field, and not the module's own
+  name;
+- each required module gets a dependency reference for as long as the
+  importer is loaded, whether or not a symbol binds to it, so the required
+  module cannot unload first;
+- an undefined symbol resolves against the kernel export table, then against
+  the exports of the required modules only. A symbol that only a live module
+  outside that list exports is refused (`denied`,
+  `OK_MODULE_REFUSED reason=undeclared symbol=<name>`), and so is one nobody
+  exports (`not_found`, `reason=unresolved`).
+
+For the packager, a module object's export names are the NUL-terminated
+strings of `.rodata.ok_module_export_names`, one per export record.
+`tools/export_sdk.py` provides the reference readers (`module_requirements`,
+`module_export_names`) and the check (`check_module_imports`) that the
+ObfuscationOS packaging step adopts. Given the export names of the modules
+it ships, the check refuses:
+
+- a requirement that is not supplied;
+- an import that only an unrequired module provides;
+- an import nobody provides.
+
 ## Loading
 
 `load(image)` (or `load_file(path)` through the bound VFS, which stages the
@@ -64,9 +103,11 @@ file in frames and releases them afterwards):
    symbol may resolve to zero), and apply each relocation;
 5. publish the text to instruction fetch (`arch::publish_kernel_code`);
 6. validate the export table (names inside the image, unique against the
-   kernel and every live module), take a dependency reference on each module
-   an import resolved to, run the constructor tables (`.init_array`, or
+   kernel and every live module), take a dependency reference on each
+   required module, run the constructor tables (`.init_array`, or
    `.ctors` from bare-metal toolchains) and call `init`.
+
+The required modules are checked in step 2, from the file bytes.
 
 Any failure before `init` releases the frames and leaves no table entry. A
 failed `init` unwinds the module (devices it published are withdrawn,
@@ -121,21 +162,33 @@ type check. `unload(name)` is refused (`busy`) while:
   (`IrqRouter::handlers_within`).
 
 Otherwise it calls `exit` (absent: `denied`, the module stays loaded). An
-`exit` that fails leaves the module live; one that leaves devices published
-makes it `defunct`: its memory is never released and the name is never
-reused, because something may still reach it. A clean exit is followed by the
-destructor tables, the release of its dependency references and its frames.
+`exit` that fails leaves the module live. Something may still reach the
+module's memory, and so the module becomes `defunct` (its memory is never
+released and its name is never reused) when either of these is left after
+`exit` and its destructors:
+
+- a published device;
+- kernel memory charged to it (`module-services.md`).
+
+A clean exit is followed by the destructor tables, the release of its
+dependency references and its frames.
 
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.
 
 ## Kernel exports
 
-`src/core/module_exports.cpp` is the whole import surface: the module
-lifecycle calls, the freestanding C/C++ runtime (`mem*`, `strlen`, `atexit`,
-`operator delete`, the `__cxxabiv1` type-info vtables for `-frtti` objects),
-libgcc helpers on the 32-bit profiles, the clock, the CPU index (inline on
-AArch64), and the platform interrupt service drivers use. Debug builds add the
+`src/core/module_exports.cpp` is the whole import surface:
+
+- the module lifecycle calls;
+- the kernel memory services of GPU plan K1: heap, page runs and
+  identity-domain DMA (`module-services.md`);
+- the freestanding C/C++ runtime: `mem*`, `strlen`, `atexit`,
+  `operator delete`, and the `__cxxabiv1` type-info vtables for `-frtti`
+  objects;
+- libgcc helpers on the 32-bit profiles;
+- the clock and the CPU index (inline on AArch64);
+- the platform interrupt service that drivers use. Debug builds add the
 in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
@@ -235,19 +288,31 @@ needed:
 
 ## Evidence
 
-- Model: `scripts/test_module_loader.py --toolchain-root <tc>` builds the two
-  fixture modules (`tests/kernel/modules/`) with every cross compiler,
+- Model: `scripts/test_module_loader.py --toolchain-root <tc>` builds the
+  fixture modules (`tests/kernel/modules/`: provider, consumer, the consumer
+  without its requirement, memory) with every cross compiler,
   relocates them with the host-built engine and requires byte-identical
   sections from GNU ld placing the same sections at the same addresses
   (imports defined by the linker script), plus stub decoding for far imports;
-  relocation numbers are checked against `<elf.h>`.
-  `scripts/test_module_exports.py` covers the SDK export-list reader.
+  relocation numbers are checked against `<elf.h>`. On every profile it
+  also reads the import contract from the same objects with the SDK readers:
+
+  - the consumer requires the provider;
+  - the provider exports three names;
+  - the consumer's imports pass `check_module_imports`;
+  - the undeclared variant's imports are refused.
+
+  `scripts/test_module_exports.py` covers the SDK export-list reader and the
+  import-contract readers and check on synthesized objects of both classes
+  and byte orders.
 - QEMU guest (scope=hardware): the debug kernel embeds the fixture modules;
   the `module-loader` test point loads, relocates and runs them (virtual
   calls from the kernel into module code, jump tables, constructors, calls
   back into kernel exports and from one module into the other), checks the
-  unresolved-import, ABI, dependency and live-object refusals, unload, reload
-  and loading by VFS path, and requires every frame back. It prints
+  requires, unresolved-import, undeclared-import, ABI, dependency and
+  live-object refusals, unload, reload and loading by VFS path, and requires
+  every frame back. The `module-services` test point loads a third fixture
+  that exercises the kernel memory exports (`module-services.md`). It prints
   `OK_MODULE_LOADER scope=hardware ...`, which `scripts/qemu_test.py` requires
   on all ten profiles. This is emulated hardware, not a physical machine.
 - OS consumer: ObfuscationOS `feat/drivers-as-modules` builds its Virtio

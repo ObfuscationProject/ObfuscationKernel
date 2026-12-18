@@ -154,14 +154,60 @@ Result<DescriptorFields> read_descriptor(const Object &object)
     return fields;
 }
 
+struct Requirements
+{
+    std::array<std::string_view, max_native_module_dependencies> names{};
+    usize count{0};
+};
+
+// The module names in .ok_module_requires (OK_MODULE_REQUIRES), read from the
+// file bytes: a non-loaded section of NUL-terminated, distinct, non-empty
+// names that fit the descriptor's name field.
+Result<Requirements> read_requirements(const Object &object, std::string_view self)
+{
+    Requirements requirements{};
+    auto section = object.find_section(native_module_requires_section);
+    if (!section)
+        return requirements;
+    const auto header = object.section(section.value());
+    if (header.type != module_elf::sht_progbits || (header.flags & module_elf::shf_alloc) != 0 || header.size == 0)
+        return Status::exec_format("native module requirement section is invalid");
+    const auto *bytes = reinterpret_cast<const char *>(object.file().data() + header.offset);
+    if (bytes[header.size - 1] != '\0')
+        return Status::exec_format("native module requirement list is unterminated");
+    for (usize at = 0; at < header.size;)
+    {
+        const auto name = bounded_string(bytes + at, static_cast<usize>(header.size - at));
+        if (name.empty() || name.size() >= native_module_name_capacity)
+            return Status::exec_format("native module requirement name is empty or too long");
+        if (name == self)
+            return Status::exec_format("native module requires itself");
+        for (usize i = 0; i < requirements.count; ++i)
+            if (requirements.names[i] == name)
+                return Status::exec_format("native module names a requirement twice");
+        if (requirements.count == requirements.names.size())
+            return Status::overflow("native module requires more modules than the loader bound");
+        requirements.names[requirements.count++] = name;
+        at += name.size() + 1;
+    }
+    return requirements;
+}
+
 } // namespace
 
 // Resolves a module's undefined symbols and records the live modules it binds to.
 class NativeModuleLoader::Resolver
 {
   public:
-    Resolver(const NativeModuleLoader &loader, usize self) : loader_(loader), self_(self)
+    // The required modules are dependencies whether or not a symbol binds to them.
+    Resolver(const NativeModuleLoader &loader, usize self, std::span<const u8> required)
+        : loader_(loader), self_(self)
     {
+        for (const auto provider : required)
+        {
+            required_[required_count_++] = provider;
+            static_cast<void>(depend(provider));
+        }
     }
     Result<module_elf::Address> resolve(std::string_view name, bool weak)
     {
@@ -174,6 +220,12 @@ class NativeModuleLoader::Resolver
         {
             if (provider == self_)
                 return Status::exec_format("native module imports its own export");
+            if (!required(provider))
+            {
+                missing_ = name;
+                undeclared_ = true;
+                return Status::denied("native module imports from a module it does not require");
+            }
             if (auto status = depend(provider); !status)
                 return status;
             return static_cast<module_elf::Address>(address.value());
@@ -191,8 +243,20 @@ class NativeModuleLoader::Resolver
     {
         return missing_;
     }
+    [[nodiscard]] bool undeclared() const
+    {
+        return undeclared_;
+    }
 
   private:
+    [[nodiscard]] bool required(usize provider) const
+    {
+        for (usize i = 0; i < required_count_; ++i)
+            if (required_[i] == provider)
+                return true;
+        return false;
+    }
+
     Status depend(usize provider)
     {
         for (usize i = 0; i < count_; ++i)
@@ -208,13 +272,29 @@ class NativeModuleLoader::Resolver
     usize self_;
     std::array<u8, max_native_module_dependencies> dependencies_{};
     usize count_{0};
+    std::array<u8, max_native_module_dependencies> required_{};
+    usize required_count_{0};
     std::string_view missing_{};
+    bool undeclared_{false};
 };
 
-void NativeModuleLoader::bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs)
+void NativeModuleLoader::bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs,
+                              memory::SlabAllocator *objects, uptr direct_offset)
 {
     frames_ = &frames;
     vfs_ = vfs;
+    // Without initialized frames (hosted kernel models) the module services
+    // stay unbound and report not_initialized.
+    static_cast<void>(memory_.bind(frames, objects, direct_offset));
+}
+
+Result<usize> NativeModuleLoader::memory_slot(const NativeModuleContext &context) const
+{
+    const auto *entry = record(context);
+    if (entry == nullptr || (entry->state != NativeModuleState::initializing && entry->state != NativeModuleState::live &&
+                             entry->state != NativeModuleState::exiting))
+        return Status::denied("module context is not a loading, live or exiting module");
+    return static_cast<usize>(context.slot);
 }
 
 NativeModuleLoader::Record *NativeModuleLoader::record(const NativeModuleContext &context)
@@ -300,6 +380,24 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record &entry
         return descriptor.status();
     if (find(descriptor.value().name) != nullptr)
         return Status::already_exists("a native module with this name is loaded");
+    // Every required module is live before anything is allocated.
+    auto requirements = read_requirements(object, descriptor.value().name);
+    if (!requirements)
+        return requirements.status();
+    std::array<u8, max_native_module_dependencies> required{};
+    for (usize i = 0; i < requirements.value().count; ++i)
+    {
+        const auto *provider = find(requirements.value().names[i]);
+        if (provider == nullptr || provider->state != NativeModuleState::live)
+        {
+            console("OK_MODULE_REFUSED reason=requires module=");
+            console(requirements.value().names[i]);
+            console("\n");
+            return Status::not_found("native module requires a module that is not live");
+        }
+        required[i] = static_cast<u8>(provider - modules_.data());
+    }
+    entry.requirement_count = requirements.value().count;
     if (auto status = entry.name.assign(descriptor.value().name); !status)
         return status;
     if (auto status = entry.version.assign(descriptor.value().version); !status)
@@ -319,13 +417,14 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record &entry
     auto &relocator = scratch_relocator;
     relocator.reset(object, layout, memory, entry.base);
     relocator.populate();
-    Resolver resolver(*this, slot);
+    Resolver resolver(*this, slot, {required.data(), entry.requirement_count});
     module_elf::RelocationStats stats{};
     if (auto status = relocator.relocate(resolver, stats); !status)
     {
         if (!resolver.missing().empty())
         {
-            console("OK_MODULE_REFUSED reason=unresolved symbol=");
+            console(resolver.undeclared() ? "OK_MODULE_REFUSED reason=undeclared symbol="
+                                          : "OK_MODULE_REFUSED reason=unresolved symbol=");
             console(resolver.missing());
             console("\n");
         }
@@ -453,6 +552,16 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
         for (usize table = entry.fini_sections; table != 0; --table)
             run_table(entry.base + entry.fini_offsets[table - 1], entry.fini_counts[table - 1],
                       entry.fini_reverse[table - 1]);
+    // Kernel memory the module still holds may be reached through its code
+    // (a page run's last reference, a DMA buffer a device still writes).
+    if (!memory_.clean(slot) && memory_.bound())
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=memory module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module left kernel memory allocated");
+    }
     for (usize i = 0; i < entry.dependency_count; ++i)
         --modules_[entry.dependencies[i]].users;
     release_memory(entry);
@@ -476,6 +585,9 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         return Status::overflow("native module table is full");
     auto &entry = modules_[slot];
     entry = {};
+    if (memory_.bound())
+        if (auto status = memory_.open(slot); !status)
+            return status;
     entry.state = NativeModuleState::initializing;
     entry.generation = next_generation_++;
     if (next_generation_ == 0)
@@ -636,6 +748,8 @@ Result<NativeModuleInfo> NativeModuleLoader::info(std::string_view name) const
     out.base = entry->base;
     out.bytes = entry->bytes;
     out.dependencies = entry->dependency_count;
+    out.requirements = entry->requirement_count;
+    out.memory = memory_.usage(static_cast<usize>(entry - modules_.data()));
     out.users = entry->users;
     out.devices = entry->devices;
     out.references = entry->references;

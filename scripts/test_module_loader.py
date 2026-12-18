@@ -3,13 +3,17 @@
 
 Host model only: no module code executes here (the debug kernel's
 module-loader test point does that in QEMU guests). Per profile this compiles
-the fixture modules tests/kernel/modules/{provider,consumer}.cpp with the
-profile's cross compiler and the SDK module flags, relocates each with the
+the fixture modules tests/kernel/modules/{provider,consumer,memory}.cpp (and
+the consumer without its requirement) with the profile's cross compiler and
+the SDK module flags, relocates each with the
 host-built engine (tests/host/module_loader_tests.cpp) at a chosen base with
 chosen import addresses, links the same object with that toolchain's ld at
 the same section addresses, and requires byte-identical sections. A second
 placement with far imports must route branches through stubs that decode to
-the import addresses on the profiles that have stubs.
+the import addresses on the profiles that have stubs. The module-to-module
+import contract (tools/export_sdk.py, module_import_profile) is read from the
+same objects: the consumer requires the provider and its provider imports are
+the provider's exports; the undeclared variant's are refused.
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import importlib.util
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +46,46 @@ STUB_BYTES = {'x86_64': 16, 'aarch64': 16, 'arm32': 8, 'loongarch64': 20, 'mips'
 LD_FLAGS = {'rv64': ['--no-relax'], 'rv32': ['--no-relax'], 'loongarch64': ['--no-relax']}
 KERNEL_FLAGS = ['-std=c++23', '-ffreestanding', '-fno-exceptions', '-fno-stack-protector', '-fno-use-cxa-atexit',
                 '-fno-threadsafe-statics', '-frtti', '-O2', '-Wall', '-Wextra', '-Wpedantic', '-Werror']
-FIXTURES = ('provider', 'consumer')
+# (name, source, extra flags): the debug kernel's embedded fixtures (xmake.lua).
+FIXTURES = (('provider', 'provider.cpp', []), ('consumer', 'consumer.cpp', []),
+            ('undeclared', 'consumer.cpp', ['-DOK_MODULE_FIXTURE_UNDECLARED']), ('memory', 'memory.cpp', []))
+
+
+def load_exporter():
+    spec = importlib.util.spec_from_file_location('module_loader_exporter', ROOT / 'tools/export_sdk.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def import_contract(work: Path, imports: dict[str, list[str]]) -> tuple[dict, list]:
+    """The import contract over one profile's fixture objects."""
+    exporter = load_exporter()
+    objects = {name: (work / f'{name}.okmod').read_bytes() for name, _, _ in FIXTURES}
+    provided = exporter.module_export_names(objects['provider'])
+    requirements = {name: exporter.module_requirements(data) for name, data in objects.items()}
+    problems = []
+    if requirements != {'provider': [], 'consumer': ['ok-fixture-provider'], 'undeclared': [], 'memory': []}:
+        problems.append({'requirements': requirements})
+    if len(provided) != 3:
+        problems.append({'provider_exports': provided})
+    modules = {'ok-fixture-provider': set(provided)}
+    consumer = set(imports['consumer'])
+    kernel = consumer - set(provided)  # The rest of the consumer's imports are kernel exports.
+    try:
+        exporter.check_module_imports('ok-fixture-consumer', consumer, kernel, requirements['consumer'], modules)
+    except ValueError as error:
+        problems.append({'consumer': str(error)})
+    try:
+        exporter.check_module_imports('ok-fixture-undeclared', set(imports['undeclared']), kernel,
+                                      requirements['undeclared'], modules)
+        problems.append({'undeclared': 'accepted'})
+    except ValueError as error:
+        if 'does not require' not in str(error):
+            problems.append({'undeclared': str(error)})
+    if not consumer & set(provided):
+        problems.append({'consumer_imports': sorted(consumer)})
+    return {'requirements': requirements['consumer'], 'provider_exports': len(provided)}, problems
 
 
 def lua_list(text: str) -> list[str]:
@@ -189,15 +233,17 @@ def main() -> int:
         work.mkdir()
         row = report['profiles'].setdefault(arch, {'fixtures': {}})
         base = BASES[arch]
-        for name in FIXTURES:
+        fixture_imports = {}
+        for name, source, extra in FIXTURES:
             obj, module = work / f'{name}.o', work / f'{name}.okmod'
-            subprocess.run([str(bindir / f'{triple}-g++'), *KERNEL_FLAGS, *profiles[arch], *shared,
+            subprocess.run([str(bindir / f'{triple}-g++'), *KERNEL_FLAGS, *profiles[arch], *shared, *extra,
                             f'-DOK_ARCH_TARGET_{DEFINES[arch]}', '-DOK_KERNEL_FREESTANDING',
-                            f'-I{ROOT / "include"}', '-c', str(ROOT / 'tests/kernel/modules' / f'{name}.cpp'),
+                            f'-I{ROOT / "include"}', '-c', str(ROOT / 'tests/kernel/modules' / source),
                             '-o', str(obj)], check=True)
             subprocess.run([str(bindir / f'{triple}-ld'), '-r', *linking[arch], '-o', str(module), str(obj)],
                            check=True)
             imports = undefined_symbols(bindir / f'{triple}-nm', module)
+            fixture_imports[name] = imports
             near = {symbol: base + 0x100000 + 0x40 * i for i, symbol in enumerate(imports)}
             image, layout = work / f'{name}.image', work / f'{name}.layout'
             subprocess.run([str(tool), 'relocate', arch, str(module), hex(base), str(image), str(layout),
@@ -277,6 +323,12 @@ def main() -> int:
             print(f'{arch} {name}: relocations={summary["applied"]} imports={len(imports)} '
                   f'bytes_compared={compared} skipped={len(skipped)} '
                   f'far_stubs={far_row["stubs"] if far_row else "n/a"} {status}', flush=True)
+        contract, problems = import_contract(work, fixture_imports)
+        row['import_contract'] = {**contract, 'problems': problems}
+        failures += bool(problems)
+        print(f'{arch} import contract: requires={contract["requirements"]} '
+              f'provider_exports={contract["provider_exports"]} {"FAIL " + str(problems) if problems else "pass"}',
+              flush=True)
     report['failures'] = failures
     (out / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'module loader model: {"pass" if failures == 0 else "FAIL"} ({failures} failures)')

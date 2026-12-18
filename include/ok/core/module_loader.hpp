@@ -15,6 +15,7 @@
 #include "ok/core/module_abi.hpp"
 #include "ok/memory/charges.hpp"
 #include "ok/memory/frames.hpp"
+#include "ok/memory/module_memory.hpp"
 
 #include <array>
 #include <span>
@@ -30,6 +31,7 @@ class VirtualFileSystem;
 inline constexpr usize max_native_modules = 16;
 inline constexpr usize max_native_module_devices = 32;
 inline constexpr usize max_native_module_dependencies = 8;
+static_assert(max_native_modules == memory::module_memory_slots);
 // Frames all live modules may hold together (16 MiB of 4 KiB pages).
 inline constexpr usize native_module_page_budget = 4096;
 
@@ -69,9 +71,11 @@ struct NativeModuleInfo
     usize imports{0};
     usize exports{0};
     usize dependencies{0};
+    usize requirements{0}; // Modules named by OK_MODULE_REQUIRES.
     usize users{0};
     usize devices{0};
     usize references{0};
+    memory::ModuleMemoryUsage memory{}; // Kernel memory charged to the module.
 };
 
 // A consumer's counted reference to a published device. Release it exactly once.
@@ -90,9 +94,12 @@ struct ModuleDeviceRef
 class NativeModuleLoader final : private NonCopyable
 {
   public:
-    // Binds the frame allocator modules are placed in and the filesystem
-    // load_file reads from (kernel boot).
-    void bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs = nullptr);
+    // Binds the frame allocator modules are placed in, the filesystem
+    // load_file reads from, and the kernel memory modules allocate at run
+    // time (the slab, and the direct-map offset of frame addresses) at
+    // kernel boot.
+    void bind(memory::FrameAllocator &frames, fs::VirtualFileSystem *vfs = nullptr,
+              memory::SlabAllocator *objects = nullptr, uptr direct_offset = 0);
     [[nodiscard]] bool bound() const
     {
         return frames_ != nullptr;
@@ -130,6 +137,13 @@ class NativeModuleLoader final : private NonCopyable
     {
         return charges_.used();
     }
+    // Kernel memory of loaded modules (ok/core/module_services.hpp).
+    [[nodiscard]] memory::ModuleMemory &module_memory()
+    {
+        return memory_;
+    }
+    // The memory slot of a loading, live or exiting module's context.
+    [[nodiscard]] Result<usize> memory_slot(const NativeModuleContext &context) const;
 
   private:
     struct Record
@@ -152,6 +166,7 @@ class NativeModuleLoader final : private NonCopyable
         usize fini_sections{0};
         std::array<u8, max_native_module_dependencies> dependencies{};
         usize dependency_count{0};
+        usize requirement_count{0};
         usize users{0};
         usize devices{0};
         usize references{0};
@@ -183,6 +198,7 @@ class NativeModuleLoader final : private NonCopyable
     memory::FrameAllocator *frames_{nullptr};
     fs::VirtualFileSystem *vfs_{nullptr};
     memory::ChargeAccount charges_{native_module_page_budget};
+    memory::ModuleMemory memory_{};
     std::array<Record, max_native_modules> modules_{};
     std::array<Device, max_native_module_devices> devices_{};
     u32 next_generation_{1};
