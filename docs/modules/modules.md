@@ -126,7 +126,7 @@ changes.
   `ModuleMemoryUsage`, `DmaDirection`, `DmaHandoff`, `CacheOperation`,
   `DmaCachePolicy`, `DmaCoherentBuffer`. New `ok/arch/dma.hpp`: `DmaTraits`,
   `DmaCache`, `dma_maintain`, `dma_barrier`. `memory::PageKind` gains
-  `module_page` (6).
+  `module_page` (6), and `smp::LockRank` gains `module_pages` (71).
 - Module loader. `NativeModuleLoader` changes:
   - it gains a `ModuleMemory` member (its layout changes), `module_memory()`
     and `memory_slot()`;

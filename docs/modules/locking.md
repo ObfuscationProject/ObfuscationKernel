@@ -82,6 +82,7 @@ has them all.
 | 66 | `shared_files` | A | 1 | memfd tables and ledgers |
 | 68 | `object_pool` | A | per pool | Pages and bitmap |
 | 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
+| 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
 | 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
 | 80 | `irq_router` | A | 1 | Platform interrupt router; the lowest rank a top half takes |
@@ -114,13 +115,13 @@ memory under the gate, which a class B gate allows. It takes no other lock:
 the interface's address, routes and neighbour table have no lock of their
 own, and the transmit backlog (`net_stack`, 38) is not touched.
 
-**Module memory (GPU plan K1).** `ModuleMemory` has no lock of its own
-(`module-services.md`):
+**Module memory (GPU plan K1).** `ModuleMemory` (`module-services.md`):
 
 - a module's heap account is charged only under `slab` (72), and its page
   account only under `frame` (74);
-- a page run's reference count is an atomic word, and its last release
-  returns the run under `frame`.
+- a page run's reference count changes under `module_pages` (71), whose
+  last release returns the run under `frame` (74) inside it. It is a lock,
+  not a compare-exchange, for i386.
 
 Module code may call these from any CPU, outside interrupt top halves.
 

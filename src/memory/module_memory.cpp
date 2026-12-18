@@ -153,53 +153,48 @@ PageDescriptor *ModuleMemory::head_descriptor(const PhysicalFrame &head) const
 
 Status ModuleMemory::get_pages(const PhysicalFrame &head)
 {
+    const PagesGuard guard(pages_lock_);
     auto *descriptor = head_descriptor(head);
     if (descriptor == nullptr)
         return Status::invalid_argument("not the head of a live module page run");
-    std::atomic_ref<u32> references(descriptor->references);
-    u32 value = references.load(std::memory_order_relaxed);
-    do
-    {
-        if (value == 0)
-            return Status::invalid_argument("module page run is being released");
-        if (value == ~u32{0})
-            return Status::overflow("module page run reference count is saturated");
-    } while (!references.compare_exchange_weak(value, value + 1, std::memory_order_acquire,
-                                               std::memory_order_relaxed));
+    if (descriptor->references == 0)
+        return Status::invalid_argument("module page run is being released");
+    if (descriptor->references == ~u32{0})
+        return Status::overflow("module page run reference count is saturated");
+    ++descriptor->references;
     return Status::success();
 }
 
 Status ModuleMemory::put_pages(const PhysicalFrame &head)
 {
+    const PagesGuard guard(pages_lock_);
     auto *descriptor = head_descriptor(head);
     if (descriptor == nullptr)
         return Status::invalid_argument("not the head of a live module page run");
-    std::atomic_ref<u32> references(descriptor->references);
-    u32 value = references.load(std::memory_order_relaxed);
-    do
-    {
-        if (value == 0)
-            return Status::invalid_argument("module page run has no reference to drop");
-    } while (!references.compare_exchange_weak(value, value - 1, std::memory_order_acq_rel,
-                                               std::memory_order_relaxed));
-    if (value != 1)
+    if (descriptor->references == 0)
+        return Status::invalid_argument("module page run has no reference to drop");
+    if (--descriptor->references != 0)
         return Status::success();
-    // The last reference: the owner fields are stable now (no get succeeds on zero).
+    // The last reference returns the run (frame lock inside this one).
     const usize slot = descriptor->pins - 1u;
     const usize count = usize{1} << (descriptor->flags & module_page_order_mask);
     auto &account = accounts_[slot];
     if (auto status = frames_->release_contiguous(head, count, account.pages); !status)
+    {
+        descriptor->references = 1;
         return status;
+    }
     account.runs.fetch_sub(1, std::memory_order_relaxed);
     return Status::success();
 }
 
 Result<u32> ModuleMemory::page_references(const PhysicalFrame &head) const
 {
+    const PagesGuard guard(pages_lock_);
     auto *descriptor = head_descriptor(head);
     if (descriptor == nullptr)
         return Status::invalid_argument("not the head of a live module page run");
-    return std::atomic_ref<u32>(descriptor->references).load(std::memory_order_acquire);
+    return descriptor->references;
 }
 
 Result<PhysicalFrame> ModuleMemory::page_of(uptr address) const

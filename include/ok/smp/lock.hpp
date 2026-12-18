@@ -53,6 +53,7 @@ enum class LockRank : u8
     shared_files = 66,
     object_pool = 68,
     page_pool = 70,
+    module_pages = 71, // Native modules' page-run reference counts (ok/memory/module_memory.hpp).
     slab = 72,
     frame = 74,
     irq_router = 80, // The lowest rank a top half takes.

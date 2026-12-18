@@ -16,11 +16,12 @@
 // reserve); nothing waits yet, so the two differ only in the reserve. `boot`
 // belongs to the kernel itself and is refused.
 //
-// Locking: no lock of its own. A heap account is charged only under the slab
-// lock and a page account only under the frame lock, so each account has one
-// serializing lock whichever CPU the module calls from. A run's reference
-// count is an atomic word in its head frame's descriptor; the release of the
-// last reference returns the run under the frame lock.
+// Locking: a heap account is charged only under the slab lock and a page
+// account only under the frame lock, so each account has one serializing
+// lock whichever CPU the module calls from. A run's reference count (the head
+// descriptor's `references`) changes under the module_pages lock (rank 71,
+// class A), which nests the frame lock for the last reference's release. A
+// lock, not a compare-and-swap: i386 has no CMPXCHG and no libatomic.
 
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
@@ -199,7 +200,7 @@ class ModuleMemory final : private NonCopyable
     {
         ChargeAccount heap{};
         ChargeAccount pages{};
-        std::atomic<usize> objects{};
+        std::atomic<usize> objects{}; // Statistics only (relaxed adds).
         std::atomic<usize> runs{};
     };
 
@@ -209,6 +210,10 @@ class ModuleMemory final : private NonCopyable
     template <DmaCachePolicy Cache>
     Result<uptr> dma_range(u64 bus, usize size, DmaDirection direction) const;
 
+    using PagesLock = smp::FineLock<smp::LockRank::module_pages>;
+    using PagesGuard = PagesLock::Guard;
+
+    mutable PagesLock pages_lock_{};
     FrameAllocator *frames_{nullptr};
     SlabAllocator *objects_{nullptr};
     uptr direct_offset_{0};

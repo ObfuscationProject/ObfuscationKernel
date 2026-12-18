@@ -96,7 +96,7 @@ Each frame's `PageDescriptor` has kind `module_page` (6):
 Other calls:
 
 - `native_module_get_pages` and `native_module_put_pages` take and drop
-  references on the head, with an atomic compare-and-swap on that word. Any
+  references on the head, under the `module_pages` lock (rank 71). Any
   module, or the kernel, may hold references. The last put returns the run
   under the frame lock and uncharges the module that allocated it, whoever
   drops it.
@@ -164,14 +164,17 @@ Coherent buffers work as follows:
 
 ## Locking
 
-No new lock rank:
+One new lock rank, `module_pages` (71, class A, one lock):
 
 - A heap account is charged only under the slab lock (`slab`, 72).
 - A page account is charged only under the frame lock (`frame`, 74), so each
   account has one serializing lock whichever CPU calls.
-- A run's reference count is an atomic word in its head descriptor.
+- A run's reference count (`references` of its head descriptor) changes
+  under `module_pages`. The last put releases the run under `frame`, nested
+  inside. A compare-exchange would not link on i386 (no CMPXCHG, no
+  libatomic).
 - Descriptor owner fields are written before the run is handed out, and read
-  after the last reference is dropped, when no `get` can succeed.
+  under `module_pages` at the last put.
 - `memory_slot` reads the loader's table by slot and generation without the
   big kernel lock. That is sound because a module calls only with its own
   context while it is loaded.
