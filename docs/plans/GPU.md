@@ -1,11 +1,12 @@
 # GPU plan: DRM uAPI, virtio-gpu 3D and Intel Xe
 
-Status: design and feasibility, 2026-12-18; decisions 1–5 taken the same
-day (6 and 7 open). Stage K1 is being implemented on `feat/gpu-k1`.
+Status: design and feasibility, 2026-12-18. All seven decisions were taken
+the same day; 马良 is deferred (decision 7). Stage K1 is being implemented on
+`feat/gpu-k1`.
 This plan covers the kernel side. The userland side (the Mesa port, EGL,
 Vulkan, the stage gates and the ten-profile story) is in ObfuscationOS
-`docs/plans/GRAPHICS.md`. The project's own graphics API, 马良, is designed in
-ObfuscationOS `docs/design/MALIANG.md`.
+`docs/plans/GRAPHICS.md`. The project's own graphics API, 马良, exists only as
+a design in ObfuscationOS `docs/design/MALIANG.md` for now (decision 7).
 
 Base: kernel main `92d4885` (module ABI 88, public UAPI 0.17.0). Module ABI
 89–93 are claimed by open branches, so stage K1 takes ABI 94 at merge and
@@ -16,8 +17,8 @@ scan of file headers. The project owner decides.
 
 ## Decisions
 
-The owner decided items 1–5 on 2026-12-18. Items 6 and 7 are still open;
-nothing that depends on them is implemented.
+The owner decided all seven items on 2026-12-18: items 1–5 first, and
+items 6 and 7 later the same day.
 
 1. **Linux driver route: decided.** Port Linux's own DRM drivers through a
    Linux kernel-API compatibility layer, LinuxKPI style
@@ -72,24 +73,25 @@ nothing that depends on them is implemented.
    xmake package in ObfuscationRepo that downloads upstream linux-firmware
    files with pinned SHA-256 hashes, with `LICENSE.i915` beside them. The
    package is set up later, before stage K4 needs it.
-6. **Display node major: open.** Linux DRM nodes are character major 226,
-   and libdrm checks that major. Today `/dev/displayN` uses 226:N. Two
-   options are before the owner:
-   - move the seat0 display nodes to another major, which is a display UAPI
-     change (version 2) in stage K2;
-   - keep `/dev/displayN` on 226 and patch the DRM side (libdrm's major
-     check, or the minor ranges the two share) instead.
+6. **Display node major: decided, move `/dev/displayN`.** Linux DRM nodes
+   are character major 226, and libdrm checks that major. Today
+   `/dev/displayN` uses 226:N. Stage K2 moves the seat0 display nodes to
+   another major, so the DRM nodes use 226 the way libdrm and other Linux
+   programs expect. That is a display UAPI change (version 2) and public UAPI
+   0.18.0.
 
-   Stage K2's node work waits for this decision.
-7. **马良's shape: open** (ObfuscationOS `docs/design/MALIANG.md`). The owner
-   wants a native 马良 and a DXVK-style library that implements 马良 on
-   Vulkan so 马良 programs run on any Vulkan driver, in the OS or on Linux and
-   Windows hosts. Whether native 马良 is a Mesa Gallium frontend (iris on Xe,
-   virgl on virtio-gpu, softpipe on the CPU) or takes another form is open.
-   A freestanding level-0 software backend runs on all ten profiles either
-   way, and one conformance suite keeps the implementations in step. This
-   plan's kernel work serves the native path; the layer and the software
-   backend need no kernel change.
+   Patching libdrm instead was rejected: other Linux programs in the Linux
+   personality also hard-code 226. This is K2 work; K1 does not touch the
+   display nodes.
+7. **马良: deferred, design document only.** 马良 stays the design in
+   ObfuscationOS `docs/design/MALIANG.md`, with nothing built for now. Two
+   pieces are deferred:
+   - native 马良, including the question of whether it is a Mesa Gallium
+     frontend;
+   - the DXVK-style layer that implements 马良 on Vulkan.
+
+   No kernel stage has an item that exists only for 马良. The kernel work
+   here serves the Linux DRM drivers, Mesa and Vulkan.
 
 ## Host iGPU identification
 
@@ -298,11 +300,27 @@ architecture (AGENTS.md).
 | Stage | Content | Module ABI | UAPI |
 | --- | --- | --- | --- |
 | K1 | Rows 1, 2, 3 (vmap and WC on x86_64 first, then all ten), 6 (identity), 8–11, 13; the module-to-module import contract in the SDK | +1 at merge (exports, SDK manifest) | none |
-| K2 | Rows 12, 14, 15, 16; `/dev/dri` nodes; Linux and native routing; the 226 major resolved as decision 6 settles it (move `/dev/displayN`, or patch the DRM side) | +1 | display UAPI version 2 and public UAPI 0.18.0 if the display nodes move; none otherwise |
+| K2 | Rows 12, 14, 15, 16; `/dev/dri` nodes on major 226; Linux and native routing; `/dev/displayN` moves off major 226 (decision 6) | +1 | display UAPI version 2 (node major); public UAPI 0.18.0 |
 | K3 | Row 4 (kernel PCI service, 64-bit BARs, PCIe window on the Arm/RISC-V virt boards), virtio shared-memory regions (the hostmem BAR, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, virtio-mmio SHM registers), row 5 on x86 (MSI-X) | +1 | none |
 | K4 (deferred, decision 4) | Bare metal x86_64: UEFI boot path and GOP framebuffer handoff, ACPI MCFG/DMAR/VBT access (row 18), row 7, PAT, x2APIC if firmware hands over in that mode | +1 | none |
 | K5 | VT-d DMA remapping domains (row 6 complete), MSI on the other boards | +1 | none |
 | K6 | seat0 zero-copy: present a dma-buf as a scanout buffer (import by descriptor) | +1 | display UAPI version 3 |
+
+**K1 progress** (`feat/gpu-k1`, kernel `docs/modules/module-services.md`):
+
+- Done: row 1 (heap), row 2 (page runs), row 6 (identity-domain DMA with the
+  per-profile cache policy; Malta's mips and mips64 are the non-coherent
+  profiles) and the module-to-module import contract (`OK_MODULE_REQUIRES`,
+  manifest `module_import_profile` `okmod-requires-v1`). Each has a hosted
+  model and an in-guest fixture module on all ten profiles.
+- Remaining:
+  - row 3 needs a kernel mapping layer, x86_64 first (a vmap window with
+    4 KiB entries, PAT for write-combining, lazy TLB shootdown);
+  - rows 8–11 need kernel contexts that can block;
+  - row 13 needs a calling process, which K2's module character devices
+    supply, so it moves to K2.
+- The paired ObfuscationOS change adopts `check_module_imports` in its
+  packaging step.
 
 The existing OS drivers move to the K1/K3 interfaces in their own
 worktrees: virtio block, net, rng and input, and xHCI. That retires the
