@@ -1,87 +1,95 @@
 # GPU plan: DRM uAPI, virtio-gpu 3D and Intel Xe
 
-Status: design and feasibility, 2026-12-18. Nothing here is implemented.
+Status: design and feasibility, 2026-12-18; decisions 1–5 taken the same
+day (6 and 7 open). Stage K1 is being implemented on `feat/gpu-k1`.
 This plan covers the kernel side. The userland side (the Mesa port, EGL,
 Vulkan, the stage gates and the ten-profile story) is in ObfuscationOS
 `docs/plans/GRAPHICS.md`. The project's own graphics API, 马良, is designed in
 ObfuscationOS `docs/design/MALIANG.md`.
 
-Base: kernel main `92d4885` (module ABI 88, public UAPI 0.17.0). Two branches
-are open but not merged: ABI 89 (`feat/shared-loader-support`) and ABI 90
-(`feat/linux-desktop-abi`, `-2`). Every graphics stage below therefore lands
-at ABI 91 or later.
+Base: kernel main `92d4885` (module ABI 88, public UAPI 0.17.0). Module ABI
+89–93 are claimed by open branches, so stage K1 takes ABI 94 at merge and
+every later graphics stage lands above it.
 
 None of this is legal advice. The licensing facts below come from a scripted
 scan of file headers. The project owner decides.
 
-## Decisions requested
+## Decisions
 
-1. **Linux driver route.** Port Linux's own DRM drivers through a Linux
-   kernel-API compatibility layer, LinuxKPI style, as the primary route
-   ([Route](#route-port-the-linux-drivers-through-a-compatibility-layer)).
-   Sub-decisions:
+The owner decided items 1–5 on 2026-12-18. Items 6 and 7 are still open;
+nothing that depends on them is implemented.
+
+1. **Linux driver route: decided.** Port Linux's own DRM drivers through a
+   Linux kernel-API compatibility layer, LinuxKPI style
+   ([Route](#route-port-the-linux-drivers-through-a-compatibility-layer)):
+   virtio-gpu first, then Intel xe. Sub-decisions:
    - **a.** Import only files whose header says MIT, permissive
-     (X11/HPND-style) or dual "GPL-2.0 OR MIT". Default: yes.
-   - **b.** Also import the 14 files under **GPL-2.0-or-later**, about 3,700
-     lines. GPL-2.0-or-later code may be used under GPL-3.0, but the
-     direction of 2026-12-18 was MIT or dual only. Default: no; they are
-     reimplemented instead.
+     (X11/HPND-style) or dual "GPL-2.0 OR MIT". The default stands.
+   - **b.** The 14 files under **GPL-2.0-or-later**, about 3,700 lines, are
+     not imported; they are reimplemented. The default stands, in line with
+     the direction of 2026-12-18 (MIT or dual only).
    - **c.** The 42 GPL-2.0-only, GPL-2.0 or unlabelled files, about 12,100
      lines (dma-buf, dma-fence, sync_file, `drm_device.h`, `drm_managed`,
-     `xe_pt_walk`, `xe_vsec`, the trace headers, `intel_acpi.c`), can be
-     handled two ways:
-     - reimplement them from documented behaviour (clean room);
-     - for dma-buf, dma-fence and sync_file, import FreeBSD drm-kmod's
+     `xe_pt_walk`, `xe_vsec`, the trace headers, `intel_acpi.c`), are
+     handled one of two ways:
+     - reimplemented from documented behaviour (clean room);
+     - for dma-buf, dma-fence and sync_file, FreeBSD drm-kmod's
        BSD-2-Clause reimplementations
        ([drm-kmod `drivers/dma-buf`](https://github.com/freebsd/drm-kmod/tree/master/drivers/dma-buf)).
 
-     Recommendation: drm-kmod's files where they exist (after a provenance
-     review), clean room for the rest.
-   - **d.** Imported Linux code stays C (GNU C11), compiled freestanding
-     inside the OS driver modules. AGENTS.md asks for C++23 kernel
-     extensions. This would be a stated exception for imported upstream
-     code; the compatibility layer itself is C++23 behind C headers.
+     The recommendation stands: drm-kmod's files where they exist (after a
+     provenance review), clean room for the rest.
+   - **d. Decided: imported Linux code stays C** (GNU C11), compiled
+     freestanding inside the OS driver modules. This is a stated exception
+     to the C++23 rule of AGENTS.md for imported upstream code only; the
+     compatibility layer itself is C++23 behind C headers, and kernel code
+     stays C++23.
    - **e.** Pin Linux **6.18 LTS** (6.18.68 today). Rebase on each LTS point
      release we need, and jump to the next LTS once it is declared.
-2. **xe or i915 for the Arrow Lake iGPU.** Linux 6.18 to 7.4 marks Arrow
-   Lake in `xe` as `require_force_probe` ("experimental support for Xe
-   series"); `i915` drives it by default
-   ([iGPU](#host-igpu-identification)). Three choices:
-   - **xe** (recommended): what the owner asked for; about 134k imported
-     lines for rendering and 317k with display; the driver Intel develops
-     for Xe2 and later;
-   - **i915**: production-quality on this chip; about 365k lines with
-     display;
-   - both, later.
-3. **SysToolchain QEMU rebuild.** Add OpenGL (libepoxy), virglrenderer
-   (≥ 1.0 with Venus, ≥ 1.3 for DRM native contexts) and a GL display, as a
-   requirement on SysToolchain ([QEMU requirement](#systoolchain-qemu-requirement)).
-   Without it, virtio-gpu 3D can be tested only on the host's Ubuntu QEMU 8.2.
-   That QEMU does virgl (probe below) but not Venus.
-4. **Bare-metal lane.** Real Xe execution needs ObfuscationOS booted on
-   the owner's Arrow Lake desktop: UEFI boot for x86_64, ACPI MCFG/DMAR, MSI-X,
-   write-combined mappings and firmware files. The lane is M11-class work,
-   and M11 is deferred today. Decide whether to open it now, after the
-   virtio-gpu stages, or not at all
-   ([Hardware lane](#hardware-execution-lane-bare-metal)).
-5. **Firmware distribution.** GuC, HuC, GSC and DMC blobs are under
-   LICENSE.i915: binary redistribution without modification is allowed, and
-   so is use with an OSI-licensed OS. They are not GPL. Ship them in a
-   separate firmware package, not in the GPL rootfs. Default: separate
-   package.
-6. **Display node major.** Linux DRM nodes are character major 226. libdrm
-   checks that major. Today `/dev/displayN` uses 226:N. Moving the seat0
-   display nodes to another major is a display UAPI change (version 2),
-   required by stage K2.
-7. **马良's shape** (ObfuscationOS `docs/design/MALIANG.md`, "please
-   confirm"). Native 马良 runs on the DRM uAPI through a Mesa Gallium
-   frontend: iris on Xe, virgl on virtio-gpu, softpipe on the CPU. A
-   separate DXVK-style library implements 马良 on Vulkan, so 马良 programs
-   run on any Vulkan driver, in the OS or on Linux and Windows hosts. A
-   freestanding level-0 software backend runs on all ten profiles. One
-   conformance suite keeps all of them in step. This plan's kernel work
-   serves the native path; the layer and the software backend need no
-   kernel change.
+2. **Driver for the Arrow Lake iGPU: decided, xe.** Linux 6.18 to 7.4 marks
+   Arrow Lake in `xe` as `require_force_probe` ("experimental support for Xe
+   series"), so the port enables force-probe for 0x7D67; `i915`, which
+   drives it by default upstream, is not ported
+   ([iGPU](#host-igpu-identification)). xe is about 134k imported lines for
+   rendering and 317k with display.
+3. **SysToolchain QEMU: decided, rebuild.** SysToolchain rebuilds QEMU with
+   OpenGL (libepoxy), virglrenderer (≥ 1.0 with Venus, ≥ 1.3 for DRM native
+   contexts) and a GL display
+   ([QEMU requirement](#systoolchain-qemu-requirement)). That work happens
+   in SysToolchain, not in this plan. Until it lands, virtio-gpu 3D is
+   tested only on the host's Ubuntu QEMU 8.2, which does virgl (probe below)
+   but not Venus.
+4. **Bare-metal lane: deferred.** Real Xe execution needs ObfuscationOS
+   booted on the owner's Arrow Lake desktop: UEFI boot for x86_64, ACPI
+   MCFG/DMAR, MSI-X, write-combined mappings and firmware files
+   ([Hardware lane](#hardware-execution-lane-bare-metal)). Stage K4 does not
+   start until the owner opens the lane; stages K1–K3 and the virtio-gpu
+   stages proceed without it.
+5. **Firmware distribution: decided, separate package.** GuC, HuC, GSC and
+   DMC blobs are under LICENSE.i915: binary redistribution without
+   modification is allowed, and so is use with an OSI-licensed OS. They are
+   not GPL and are not shipped in the GPL rootfs. The likely home is an
+   xmake package in ObfuscationRepo that downloads upstream linux-firmware
+   files with pinned SHA-256 hashes, with `LICENSE.i915` beside them. The
+   package is set up later, before stage K4 needs it.
+6. **Display node major: open.** Linux DRM nodes are character major 226,
+   and libdrm checks that major. Today `/dev/displayN` uses 226:N. Two
+   options are before the owner:
+   - move the seat0 display nodes to another major, which is a display UAPI
+     change (version 2) in stage K2;
+   - keep `/dev/displayN` on 226 and patch the DRM side (libdrm's major
+     check, or the minor ranges the two share) instead.
+
+   Stage K2's node work waits for this decision.
+7. **马良's shape: open** (ObfuscationOS `docs/design/MALIANG.md`). The owner
+   wants a native 马良 and a DXVK-style library that implements 马良 on
+   Vulkan so 马良 programs run on any Vulkan driver, in the OS or on Linux and
+   Windows hosts. Whether native 马良 is a Mesa Gallium frontend (iris on Xe,
+   virgl on virtio-gpu, softpipe on the CPU) or takes another form is open.
+   A freestanding level-0 software backend runs on all ten profiles either
+   way, and one conformance suite keeps the implementations in step. This
+   plan's kernel work serves the native path; the layer and the software
+   backend need no kernel change.
 
 ## Host iGPU identification
 
@@ -290,9 +298,9 @@ architecture (AGENTS.md).
 | Stage | Content | Module ABI | UAPI |
 | --- | --- | --- | --- |
 | K1 | Rows 1, 2, 3 (vmap and WC on x86_64 first, then all ten), 6 (identity), 8–11, 13; the module-to-module import contract in the SDK | +1 at merge (exports, SDK manifest) | none |
-| K2 | Rows 12, 14, 15, 16; `/dev/dri` nodes; Linux and native routing; `/dev/displayN` moves off major 226 | +1 | display UAPI version 2 (node major); public UAPI 0.18.0 |
+| K2 | Rows 12, 14, 15, 16; `/dev/dri` nodes; Linux and native routing; the 226 major resolved as decision 6 settles it (move `/dev/displayN`, or patch the DRM side) | +1 | display UAPI version 2 and public UAPI 0.18.0 if the display nodes move; none otherwise |
 | K3 | Row 4 (kernel PCI service, 64-bit BARs, PCIe window on the Arm/RISC-V virt boards), virtio shared-memory regions (the hostmem BAR, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, virtio-mmio SHM registers), row 5 on x86 (MSI-X) | +1 | none |
-| K4 | Bare metal x86_64: UEFI boot path and GOP framebuffer handoff, ACPI MCFG/DMAR/VBT access (row 18), row 7, PAT, x2APIC if firmware hands over in that mode | +1 | none |
+| K4 (deferred, decision 4) | Bare metal x86_64: UEFI boot path and GOP framebuffer handoff, ACPI MCFG/DMAR/VBT access (row 18), row 7, PAT, x2APIC if firmware hands over in that mode | +1 | none |
 | K5 | VT-d DMA remapping domains (row 6 complete), MSI on the other boards | +1 | none |
 | K6 | seat0 zero-copy: present a dma-buf as a scanout buffer (import by descriptor) | +1 | display UAPI version 3 |
 
@@ -422,7 +430,7 @@ the GPU stack. A device has one driver.
   - no reverse engineering;
   - the patent licence is limited to use with an OSI-licensed OS;
   - not GPL-compatible as source, which is irrelevant for a blob loaded by
-    DMA. It still belongs in a separate package (decision 5).
+    DMA. It still belongs in a separate package (decision 5, decided).
 - Loading: xe's `xe_uc_fw.c` calls `request_firmware`, the compatibility
   layer maps that to row 7, and xe performs the GuC DMA load and
   authentication itself. Missing GuC firmware fails the probe. That is the
