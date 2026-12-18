@@ -307,8 +307,9 @@ static void linux_workload(void)
         long_name(name, "/mnt/linux/", 220, 43);
         must(mkdir(name, 0755) == 0, "mkdir long");
         long_name(other, "", 230, 44);
-        snprintf(name + strlen(name), sizeof(name) - strlen(name), "/%s", other);
-        write_file(name, 99, 44);
+        char nested[1100];
+        snprintf(nested, sizeof(nested), "%s/%s", name, other);
+        write_file(nested, 99, 44);
         if (exists("/mnt/names/sock"))
             must(unlink("/mnt/names/sock") == 0, "unlink durable socket");
     }
