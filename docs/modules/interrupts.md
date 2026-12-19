@@ -102,6 +102,11 @@ idle wait's tick and the tick that preempts user code
 report prints both as `OK_IRQ_COMPLETIONS` and `OK_TIMER_LATENCY`. With
 secondary CPUs started (a CPU parked by hotplug still counts) it ends with `OK_SMP_IRQS scope=hardware
 cpuK=<top halves run>:<lines drained>:<interrupt waits> ... routes=<line>@<cpu>,...`.
+The report opens with `OK_EXT4_LATCH scope=hardware site=... reason="..."`
+once, on its first pass after an ext4 mount latched its sticky failure: the
+site and Status message the filesystem recorded (see
+[ext4 storage](ext4-storage.md)); the runtime reads the record, the fs code
+does not emit.
 
 ### x86_64: the I/O APIC
 
