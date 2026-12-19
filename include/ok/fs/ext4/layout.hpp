@@ -223,6 +223,10 @@ class Ext4Node final : public Node
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
     Status sync() override;
+    // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
+    // barrier is the clean-seal path (journal commit, checkpoint, empty log,
+    // device FLUSH); other ext4 profiles keep the VFS refusal.
+    Status sync_persistent() override;
     // Every provider call takes the filesystem's operation gate; the
     // write-back page cache allocates under the frame and slab locks.
     [[nodiscard]] bool concurrent_io() const override;
