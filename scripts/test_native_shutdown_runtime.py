@@ -51,7 +51,7 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','native-shutdown-runtime-'+arch],arch+'-build')
    binary=source/'bin'/('native-shutdown-runtime-'+arch)
-   for mode in (('wire','policy','preflight','pending','console','control','reservations','halt','reboot','reboot-preflight') if args.power else ('clean','shared','borrow','table-failure','orphan')):
+   for mode in (('wire','policy','preflight','pending','console','control','reservations','halt','reboot','reboot-preflight','udp-closed','udp-open','udp-inflight','tcp-owner','link-retired') if args.power else ('clean','shared','borrow','table-failure','orphan')):
     output=run([binary,mode],arch+'-'+mode+'-run')
     expected=('NATIVE_POWER_DISPATCH_PASS' if args.power else 'NATIVE_SHUTDOWN_RUNTIME_PASS')+' mode='+mode+' hosted=1 backend_mock=1 guest=0 isolation=0'
     if expected not in output:raise ValueError('missing exact shutdown runtime marker')

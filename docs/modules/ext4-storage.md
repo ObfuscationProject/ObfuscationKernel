@@ -110,6 +110,22 @@ clean marker fails, the filesystem attempts to persist the dirty marker again;
 a permanently failed device cannot guarantee that recovery write. No probe or
 mount formats a disk, and errors do not trigger automatic repair.
 
+The quarantine answers every later write, create and fsync with a generic EIO,
+so the first latch's cause is kept apart. Each site that sets `failed_` notes
+its name and the Status message into `ext4_detail::latch_record`
+(`src/fs/ext4/latch.hpp`, private, so the SDK headers and module ABI are
+unchanged) on the transition only, and the first note since boot wins:
+`io_status` (a device or metadata status, e.g. "Virtio block completion timed
+out"), `drain_detached`, `restore_dirty_marker`, `node` (an inode number out of
+range), `undo_abort` and `journal_commit` (durable writer), and
+`namespace_mutation` (named in `finish_operation`, since `NamespaceMutation`'s
+destructor is an inline in the exported `layout.hpp`). The fs code prints
+nothing: the native runtime's interrupt report prints the cause once, on its
+first pass after the latch, as
+`OK_EXT4_LATCH scope=hardware site=<site> reason="<message>"` (quotes and
+control characters in the message are replaced, 96 bytes at most). A
+remount clears `failed_` but not the record.
+
 ## Validation
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,
@@ -124,7 +140,11 @@ model injects read, partial-write and flush failures across the three block
 sizes, including symlink creation, link, unlink, rename, replacement and capacity
 rollback. Logical extent-capacity
 failures also verify quarantine after a partial namespace change. It also checks malformed metadata, pinned/unlinked node lifetime and
-32-bit owner IDs. These are failure models, not physical power-loss tests.
+32-bit owner IDs. Its first case drives a device timeout through a write and
+checks the latch record's site and message, that the EIO answers after it do
+not repeat the message, that the report claims it once and that a later
+latch keeps it; a second run (`namespace-latch`) checks the
+`namespace_mutation` site in a fresh process. These are failure models, not physical power-loss tests.
 
 `python3 scripts/test_ext4_gate_concurrency.py` is a model test of the operation
 gate with host threads standing in for CPUs: concurrent read, write and fsync

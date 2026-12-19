@@ -211,7 +211,7 @@ def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
               "imports": "13", "base": "0x4883000", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
               "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
-              "reload": "pass", "file": "pass", "frames": "balanced", **overrides}
+              "reload": "pass", "file": "pass", "credentials": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
@@ -267,7 +267,8 @@ class QemuRunnerValidationTests(unittest.TestCase):
 
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
-                     module_loader_line("rv64", shared_state=""),
+                     module_loader_line("rv64", shared_state=""), module_loader_line("rv64", credentials=""),
+                     module_loader_line("rv64", credentials="fail"),
                      module_loader_line("rv64", scope="model"), module_loader_line("aarch64"),
                      module_loader_line("rv64", relocations="0")):
             stderr = io.StringIO()

@@ -87,6 +87,7 @@ def main():
             subprocess.run([str(app), str(disk), 'verify'], check=True)
             verify_symlink_format(disk, size)
             subprocess.run([str(faults), str(disk)], check=True)
+            subprocess.run([str(faults), str(disk), 'namespace-latch'], check=True)
             before = hashlib.sha256(disk.read_bytes()).digest()
             subprocess.run([str(app), str(disk), 'readonly'], check=True)
             assert hashlib.sha256(disk.read_bytes()).digest() == before

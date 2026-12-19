@@ -4,6 +4,7 @@
 #include "ok/smp/lock.hpp"
 #include "ext4/checksum.hpp"
 #include "ext4/dirent.hpp"
+#include "ext4/latch.hpp"
 
 namespace ok::fs
 {
@@ -119,6 +120,7 @@ Status Ext4FileSystem::drain_detached()
         if (!status)
         {
             smp::ScopedSpinLock guard(identity_lock_);
+            if (!failed_) ext4_detail::latch_record.note(ext4_detail::latch_site::drain_detached, status.message());
             failed_ = true;
             return status;
         }
@@ -133,6 +135,12 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
     // and the batch policy then run for the operation's successful part.
     if (durable() && !succeeded)
         undo_abort();
+    // NamespaceMutation's destructor (an inline in the exported layout.hpp)
+    // latches a legacy mount without a Status; name it here, where every
+    // operation ends. note() keeps an earlier cause.
+    if (failed_ && !durable())
+        ext4_detail::latch_record.note(ext4_detail::latch_site::namespace_mutation,
+                                       "uncommitted namespace mutation");
     for (;;)
     {
         auto status = drain_detached();
@@ -833,6 +841,7 @@ Status Ext4FileSystem::io_status(Status status) const
 {
     if (!status.ok())
     {
+        if (!failed_) ext4_detail::latch_record.note(ext4_detail::latch_site::io_status, status.message());
         failed_ = true;
         return Status::io_error(status.message());
     }
@@ -879,6 +888,9 @@ void Ext4FileSystem::restore_dirty_marker(std::array<std::byte, 1024> &super)
     // A failed clean-marker write/flush may have reached the device partially.
     // Quarantine the mount and make a best-effort durable dirty-marker repair.
     // A permanently failed medium cannot promise persistence of this repair.
+    // Its callers latched through io_status first; this only backs that up.
+    if (!failed_)
+        ext4_detail::latch_record.note(ext4_detail::latch_site::clean_marker, "ext4 clean marker write failed");
     failed_ = true;
     dirty_ = true;
     w16(super.data() + 58, 0);
@@ -1926,6 +1938,7 @@ Ext4Node *Ext4FileSystem::node(u32 ino, std::string_view name)
     smp::ScopedSpinLock guard(identity_lock_);
     if (!ino || ino > inodes_)
     {
+        if (!failed_) ext4_detail::latch_record.note(ext4_detail::latch_site::node, "ext4 inode number out of range");
         failed_ = true;
         return nullptr;
     }
@@ -2216,6 +2229,18 @@ Status Ext4Node::truncate_active(usize size)
 Status Ext4Node::sync()
 {
     if (!fs_) return Status::not_found("ext4 node has no owner");
+    return fs_->operation(this, [&] { return fs_->sync_active(); });
+}
+Status Ext4Node::sync_persistent()
+{
+    if (!fs_) return Status::not_found("ext4 node has no owner");
+    // A non-journalled or read-only volume must never turn its ordinary sync
+    // into persistent-storage admission (fs::Node::sync_persistent).
+    if (!fs_->durable() || !fs_->writable_)
+        return Status::unsupported("persistent sync requires a writable durable ext4 volume");
+    // The durable sync_active is journal_quiesce: ordered data written back,
+    // the open batch committed, the log checkpointed and emptied,
+    // needs_recovery cleared and a final device FLUSH, all of it checked.
     return fs_->operation(this, [&] { return fs_->sync_active(); });
 }
 Status Ext4Node::retain_locked()

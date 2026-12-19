@@ -1,5 +1,6 @@
 // Private signal delivery, frames, waits and per-architecture signal state.
 #include "private.hpp"
+#include "../resources_owner.hpp"
 
 namespace ok::user::native
 {
@@ -170,25 +171,26 @@ bool private_n64_space_update(sched::ProcessResources &resources, hw::AddressSpa
                               hw::AddressSpace next, bool commit)
 {
     if (!runtime_kernel) return false;
-    for (const auto &process : runtime_kernel->scheduler().processes())
-        if (&process.resources() == &resources)
+    // A free mmap, munmap, mprotect or brk replaces the caller's own space
+    // without the kernel lock: resolve its process through this CPU's slot
+    // (resources_owner), never by an unlocked scan of the process slots.
+    const auto *owner = resources_owner(runtime_kernel->scheduler(), resources);
+    if (!owner) return false;
+    const auto &process = *owner;
+    for (const auto &thread : process.thread_records())
+        if (thread.native_active)
         {
-            for (const auto &thread : process.thread_records())
-                if (thread.native_active)
-                {
-                    if (!validate_entry_stack(entry_stacks, thread)) return false;
-                    auto before = private_n64_identity(process, thread);
-                    before.space = previous;
-                    if (!before.valid()) return false;
-                    auto &state = private_n64_states[before.slot].readiness;
-                    auto after = before; after.space = next;
-                    if (commit ? !state.publish_space(before, after, thread.native_frame, private_n64_backend::capability())
-                               : !state.can_publish_space(before, thread.native_frame, next, private_n64_backend::capability()))
-                        return false;
-                }
-            return true;
+            if (!validate_entry_stack(entry_stacks, thread)) return false;
+            auto before = private_n64_identity(process, thread);
+            before.space = previous;
+            if (!before.valid()) return false;
+            auto &state = private_n64_states[before.slot].readiness;
+            auto after = before; after.space = next;
+            if (commit ? !state.publish_space(before, after, thread.native_frame, private_n64_backend::capability())
+                       : !state.can_publish_space(before, thread.native_frame, next, private_n64_backend::capability()))
+                return false;
         }
-    return false;
+    return true;
 }
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
@@ -355,38 +357,39 @@ bool private_ppc_space_update(sched::ProcessResources &resources, hw::AddressSpa
 {
     if (resources.personality != Personality::linux) return true;
     if (!runtime_kernel) return false;
-    for (const auto &process : runtime_kernel->scheduler().processes())
-        if (&process.resources() == &resources)
+    // A free mmap, munmap, mprotect or brk replaces the caller's own space
+    // without the kernel lock: resolve its process through this CPU's slot
+    // (resources_owner), never by an unlocked scan of the process slots.
+    const auto *owner = resources_owner(runtime_kernel->scheduler(), resources);
+    if (!owner) return false;
+    const auto &process = *owner;
+    for (const auto &thread : process.thread_records())
+        if (thread.native_active)
         {
-            for (const auto &thread : process.thread_records())
-                if (thread.native_active)
+            if (!validate_entry_stack(entry_stacks, thread) || thread.entry_stack.slot >= private_ppc_states.size()) return false;
+            auto before = private_ppc_identity(process, thread); before.space = previous;
+            auto after = before; after.space = next;
+            auto &record = private_ppc_states[thread.entry_stack.slot];
+            if (!(record.readiness.identity() == before)) return false;
+            if (record.initial)
+            {
+                if (commit)
                 {
-                    if (!validate_entry_stack(entry_stacks, thread) || thread.entry_stack.slot >= private_ppc_states.size()) return false;
-                    auto before = private_ppc_identity(process, thread); before.space = previous;
-                    auto after = before; after.space = next;
-                    auto &record = private_ppc_states[thread.entry_stack.slot];
-                    if (!(record.readiness.identity() == before)) return false;
-                    if (record.initial)
-                    {
-                        if (commit)
-                        {
-                            if (!record.initial_space || !private_ppc_backend::same_space(record.staged_space, next) ||
-                                !private_ppc_backend::same_frame(record.initial_frame, thread.native_frame) ||
-                                !record.readiness.reset(after, record.image, record.lease, private_ppc_backend::capability())) return false;
-                            record.initial_space = false; record.staged_space = {};
-                        }
-                        else
-                        {
-                            if (!private_ppc_initial_valid(process, thread)) return false;
-                            record.initial_space = true; record.staged_space = next;
-                        }
-                    }
-                    else if (commit ? !record.readiness.commit_space(before, after, thread.native_frame, private_ppc_backend::capability()) :
-                        !record.readiness.stage_space(before, thread.native_frame, next, private_ppc_backend::capability())) return false;
+                    if (!record.initial_space || !private_ppc_backend::same_space(record.staged_space, next) ||
+                        !private_ppc_backend::same_frame(record.initial_frame, thread.native_frame) ||
+                        !record.readiness.reset(after, record.image, record.lease, private_ppc_backend::capability())) return false;
+                    record.initial_space = false; record.staged_space = {};
                 }
-            return true;
+                else
+                {
+                    if (!private_ppc_initial_valid(process, thread)) return false;
+                    record.initial_space = true; record.staged_space = next;
+                }
+            }
+            else if (commit ? !record.readiness.commit_space(before, after, thread.native_frame, private_ppc_backend::capability()) :
+                !record.readiness.stage_space(before, thread.native_frame, next, private_ppc_backend::capability())) return false;
         }
-    return false;
+    return true;
 }
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
