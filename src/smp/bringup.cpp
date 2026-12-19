@@ -1,3 +1,4 @@
+#include "ok/sched/kernel_task_loop.hpp"
 #include "ok/smp/bringup.hpp"
 
 #include "ok/arch/arch.hpp"
@@ -421,6 +422,7 @@ Status start_secondary_cpus(Kernel &kernel)
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START)
     boot_hotplug_check(kernel);
     code_sync_check();
+    ok::test::module_services_smp_check();
 #endif
     return Status::success();
 }
@@ -650,9 +652,14 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         if (admitted && record.state.load(std::memory_order_acquire) == static_cast<ok::u8>(CpuState::stopping))
             leave(cpu);
 #endif
+        // Each pass is a quiescent state for module RCU (no module code runs
+        // here), and the idle wait an extended one.
+        ok::sched::kernel_tasks_quiescent();
         if (admitted && (online_mask() & (ok::u32{1} << cpu)) != 0 && ok_smp_secondary_step != nullptr &&
             ok_smp_secondary_step(cpu))
             continue;
+        ok::sched::kernel_tasks_idle(true);
         ok::arch::smp::wait_local();
+        ok::sched::kernel_tasks_idle(false);
     }
 }

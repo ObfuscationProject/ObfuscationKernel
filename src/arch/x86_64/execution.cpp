@@ -1,3 +1,4 @@
+#include "ok/arch/kernel_mappings.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
@@ -377,6 +378,9 @@ void load_cpu(smp::CpuId id)
     if (pcid && (cr4 & cr4_pcide) == 0)
         asm volatile("mov %0, %%cr4" : : "r"(cr4 | cr4_pcide) : "memory");
     cpu.tlb_tags.configure(pcid ? 12 : 0);
+    // Global kernel window entries and the write-combining PAT entry
+    // (ok/arch/kernel_mappings.hpp), on every CPU.
+    prepare_cpu_kernel_mappings();
 }
 } // namespace x86
 

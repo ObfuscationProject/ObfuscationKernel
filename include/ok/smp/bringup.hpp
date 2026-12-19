@@ -2,6 +2,7 @@
 
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
+#include "ok/arch/kernel_mapping_sync.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -190,8 +191,10 @@ inline u32 receive_ipi() noexcept
     auto &record = cpu_record(cpu);
     const auto reasons = record.ipi_pending.exchange(0, std::memory_order_acquire);
     record.ipis_received.fetch_add(1, std::memory_order_release);
-    // A publication's IPI (ok/arch/code_publication.hpp).
+    // A publication's IPI (ok/arch/code_publication.hpp) and a kernel window
+    // shootdown's (ok/arch/kernel_mappings.hpp).
     arch::synchronize_published_code();
+    arch::synchronize_kernel_mappings();
     if (detail::ipi_wake != nullptr)
         detail::ipi_wake();
     return reasons;

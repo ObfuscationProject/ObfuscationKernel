@@ -8,6 +8,7 @@
 // references they make pull each exported definition into the image.
 
 #include "ok/core/module_loader.hpp"
+#include "ok/core/module_services.hpp"
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
@@ -86,6 +87,71 @@ namespace
     OK_MODULE_EXPORT(native_module_publish_device);
     OK_MODULE_EXPORT(native_module_withdraw_device);
     OK_MODULE_EXPORT(native_module_log);
+
+    // Kernel memory for modules (GPU plan K1, ok/core/module_services.hpp):
+    // the heap (row 1), page runs (row 2), kernel virtual mappings (row 3)
+    // and identity-domain DMA (row 6).
+    OK_MODULE_EXPORT(native_module_allocate);
+    OK_MODULE_EXPORT(native_module_free);
+    OK_MODULE_EXPORT(native_module_allocate_pages);
+    OK_MODULE_EXPORT(native_module_get_pages);
+    OK_MODULE_EXPORT(native_module_put_pages);
+    OK_MODULE_EXPORT(native_module_page_references);
+    OK_MODULE_EXPORT(native_module_page_of);
+    OK_MODULE_EXPORT(native_module_page_head);
+    OK_MODULE_EXPORT(native_module_physical_address);
+    // Kernel virtual mappings (row 3).
+    OK_MODULE_EXPORT(native_module_vmap);
+    OK_MODULE_EXPORT(native_module_vunmap);
+    OK_MODULE_EXPORT(native_module_ioremap);
+    OK_MODULE_EXPORT(native_module_iounmap);
+    OK_MODULE_EXPORT(native_module_mapping_grant);
+    OK_MODULE_EXPORT(native_module_kernel_translation);
+    OK_MODULE_EXPORT(native_module_dma_map);
+    OK_MODULE_EXPORT(native_module_dma_unmap);
+    OK_MODULE_EXPORT(native_module_dma_sync_for_device);
+    OK_MODULE_EXPORT(native_module_dma_sync_for_cpu);
+    OK_MODULE_EXPORT(native_module_dma_allocate_coherent);
+    OK_MODULE_EXPORT(native_module_dma_free_coherent);
+    OK_MODULE_EXPORT(native_module_dma_coherent);
+    // Blocking contexts (rows 8 to 11): kernel tasks, work queues, timers
+    // and sleeps, wait queues, completions, mutexes, RCU.
+    OK_MODULE_EXPORT(native_module_task_create);
+    OK_MODULE_EXPORT(native_module_task_wake);
+    OK_MODULE_EXPORT(native_module_task_stop);
+    OK_MODULE_EXPORT(native_module_task_should_stop);
+    OK_MODULE_EXPORT(native_module_task_current);
+    OK_MODULE_EXPORT(native_module_task_yield);
+    OK_MODULE_EXPORT(native_module_may_wait);
+    OK_MODULE_EXPORT(native_module_workqueue_create);
+    OK_MODULE_EXPORT(native_module_workqueue_destroy);
+    OK_MODULE_EXPORT(native_module_queue_work);
+    OK_MODULE_EXPORT(native_module_queue_delayed_work);
+    OK_MODULE_EXPORT(native_module_mod_delayed_work);
+    OK_MODULE_EXPORT(native_module_flush_workqueue);
+    OK_MODULE_EXPORT(native_module_flush_work);
+    OK_MODULE_EXPORT(native_module_cancel_work_sync);
+    OK_MODULE_EXPORT(native_module_cancel_delayed_work);
+    OK_MODULE_EXPORT(native_module_cancel_delayed_work_sync);
+    OK_MODULE_EXPORT(native_module_timer_arm);
+    OK_MODULE_EXPORT(native_module_timer_cancel);
+    OK_MODULE_EXPORT(native_module_timer_cancel_sync);
+    OK_MODULE_EXPORT(native_module_msleep);
+    OK_MODULE_EXPORT(native_module_usleep_range);
+    OK_MODULE_EXPORT(native_module_wait_event);
+    OK_MODULE_EXPORT(native_module_wake_up);
+    OK_MODULE_EXPORT(native_module_complete);
+    OK_MODULE_EXPORT(native_module_complete_all);
+    OK_MODULE_EXPORT(native_module_wait_for_completion);
+    OK_MODULE_EXPORT(native_module_try_wait_for_completion);
+    OK_MODULE_EXPORT(native_module_mutex_lock);
+    OK_MODULE_EXPORT(native_module_mutex_trylock);
+    OK_MODULE_EXPORT(native_module_mutex_unlock);
+    OK_MODULE_EXPORT(native_module_rcu_read_lock);
+    OK_MODULE_EXPORT(native_module_rcu_read_unlock);
+    OK_MODULE_EXPORT(native_module_synchronize_rcu);
+    OK_MODULE_EXPORT(native_module_call_rcu);
+    OK_MODULE_EXPORT(native_module_rcu_barrier);
 
     // Freestanding C and C++ runtime support.
     OK_MODULE_EXPORT(memcpy);

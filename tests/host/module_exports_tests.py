@@ -1,7 +1,12 @@
-"""The SDK exporter's kernel module export-table reader over synthesized ELF images.
+"""The SDK exporter's kernel module export-table reader over synthesized ELF images,
+and the module-to-module import contract (module_import_profile okmod-requires-v1):
+the readers of a module object's requirement and export-name sections and the
+import check a packager applies.
 
-Model only: the bytes imitate a linked kernel's .rodata table; the real table
-is read from every exported SDK's kernel.elf by tools/export_sdk.py.
+Model only: the bytes imitate a linked kernel's .rodata table and module
+objects' sections; the real table is read from every exported SDK's kernel.elf
+by tools/export_sdk.py, and scripts/test_module_loader.py reads the real
+fixture objects of all ten profiles.
 """
 from pathlib import Path
 import importlib.util
@@ -68,6 +73,99 @@ def synthesize(wide: bool, big: bool, names: list[str], *, begin_label=True, tar
         struct.pack_into(order + 'I', blob, 32, shoff)
         struct.pack_into(order + 'HHH', blob, 46, entsize, len(sections), 4)
     return bytes(blob)
+
+
+def module_object(wide: bool, big: bool, sections: list[tuple[str, int, int, bytes]], kind: int = 1) -> bytes:
+    """An ELF relocatable object (e_type `kind`) holding the given (name, type, flags, contents) sections."""
+    order = '>' if big else '<'
+    names = b'\0' + b''.join(name.encode() + b'\0' for name, *_ in sections) + b'.shstrtab\0'
+    header = 64 if wide else 52
+    blob = bytearray(header)
+    placed = []
+    cursor = 1
+    for name, kind_, flags, contents in sections:
+        placed.append((cursor, kind_, flags, len(blob), len(contents)))
+        cursor += len(name) + 1
+        blob += contents + bytes(-len(contents) % 8)
+    placed.append((cursor, 3, 0, len(blob), len(names)))
+    blob += names + bytes(-len(names) % 8)
+    shoff = len(blob)
+    entsize = 64 if wide else 40
+    blob += bytes(entsize)
+    for name, kind_, flags, offset, size in placed:
+        if wide:
+            blob += struct.pack(order + 'IIQQQQIIQQ', name, kind_, flags, 0, offset, size, 0, 0, 1, 0)
+        else:
+            blob += struct.pack(order + 'IIIIIIIIII', name, kind_, flags, 0, offset, size, 0, 0, 1, 0)
+    blob[:16] = b'\x7fELF' + bytes([2 if wide else 1, 2 if big else 1, 1]) + bytes(9)
+    struct.pack_into(order + 'H', blob, 16, kind)
+    if wide:
+        struct.pack_into(order + 'Q', blob, 40, shoff)
+        struct.pack_into(order + 'HHH', blob, 58, entsize, len(placed) + 1, len(placed))
+    else:
+        struct.pack_into(order + 'I', blob, 32, shoff)
+        struct.pack_into(order + 'HHH', blob, 46, entsize, len(placed) + 1, len(placed))
+    return bytes(blob)
+
+
+def requires(*names: str, flags: int = 0) -> tuple[str, int, int, bytes]:
+    return ('.ok_module_requires', 1, flags, b''.join(name.encode() + b'\0' for name in names))
+
+
+def export_names(*names: str) -> tuple[str, int, int, bytes]:
+    return ('.rodata.ok_module_export_names', 1, 2, b''.join(name.encode() + b'\0' for name in names))
+
+
+class ModuleImportContract(unittest.TestCase):
+    def test_profile_is_in_the_manifest(self):
+        self.assertEqual(EXPORTER.NATIVE_MODULE_IMPORT_PROFILE, 'okmod-requires-v1')
+        source = (ROOT / 'tools/export_sdk.py').read_text()
+        self.assertIn('"module_import_profile": NATIVE_MODULE_IMPORT_PROFILE', source)
+
+    def test_requirements_and_exports_in_every_class_and_byte_order(self):
+        for wide in (False, True):
+            for big in (False, True):
+                data = module_object(wide, big, [('.text', 1, 6, b'\0' * 16), requires('drm-core', 'linux-compat'),
+                                                 export_names('drm_dev_alloc', '_ZN2ok4test1fEv')])
+                self.assertEqual(EXPORTER.module_requirements(data), ['drm-core', 'linux-compat'], (wide, big))
+                self.assertEqual(EXPORTER.module_export_names(data), ['drm_dev_alloc', '_ZN2ok4test1fEv'])
+                bare = module_object(wide, big, [('.text', 1, 6, b'\0' * 4)])
+                self.assertEqual(EXPORTER.module_requirements(bare), [])
+                self.assertEqual(EXPORTER.module_export_names(bare), [])
+
+    def test_requirement_section_refusals(self):
+        for sections, pattern in (
+                ([requires('a', flags=2)], 'SHF_ALLOC'),
+                ([('.ok_module_requires', 8, 0, b'')], 'PROGBITS'),
+                ([('.ok_module_requires', 1, 0, b'a')], 'unterminated'),
+                ([('.ok_module_requires', 1, 0, b'a\0\0')], 'empty'),
+                ([requires('a', 'a')], 'repeated'),
+                ([requires('x' * 48)], 'too long'),
+                ([requires(*[f'm{i}' for i in range(9)])], 'bound'),
+                ([requires('a'), requires('b')], 'two')):
+            with self.assertRaisesRegex(ValueError, pattern):
+                EXPORTER.module_requirements(module_object(True, False, sections))
+        with self.assertRaisesRegex(ValueError, 'not an ELF relocatable'):
+            EXPORTER.module_requirements(module_object(True, False, [requires('a')], kind=2))
+        with self.assertRaisesRegex(ValueError, 'not ELF'):
+            EXPORTER.module_requirements(b'nope')
+        with self.assertRaisesRegex(ValueError, 'twice'):
+            EXPORTER.module_export_names(module_object(False, True, [export_names('f', 'f')]))
+
+    def test_import_check(self):
+        kernel = {'memcpy', 'native_module_allocate'}
+        modules = {'linux-compat': {'kmalloc', 'kfree'}, 'drm-core': {'drm_dev_alloc'}, 'other': {'secret'}}
+        EXPORTER.check_module_imports('virtio-gpu', {'memcpy', 'kmalloc', 'drm_dev_alloc'}, kernel,
+                                      ['linux-compat', 'drm-core'], modules)
+        EXPORTER.check_module_imports('linux-compat', {'native_module_allocate'}, kernel, [], modules)
+        with self.assertRaisesRegex(ValueError, 'does not require: drm_dev_alloc \\(drm-core\\)'):
+            EXPORTER.check_module_imports('virtio-gpu', {'kmalloc', 'drm_dev_alloc'}, kernel, ['linux-compat'], modules)
+        with self.assertRaisesRegex(ValueError, 'neither the kernel nor its required modules export: missing'):
+            EXPORTER.check_module_imports('virtio-gpu', {'kmalloc', 'missing'}, kernel, ['linux-compat'], modules)
+        with self.assertRaisesRegex(ValueError, 'not supplied: absent'):
+            EXPORTER.check_module_imports('virtio-gpu', set(), kernel, ['absent'], modules)
+        with self.assertRaisesRegex(ValueError, 'requires itself'):
+            EXPORTER.check_module_imports('drm-core', set(), kernel, ['drm-core'], modules)
 
 
 class ModuleExportTableReader(unittest.TestCase):

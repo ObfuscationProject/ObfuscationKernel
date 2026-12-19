@@ -70,10 +70,15 @@ has them all.
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
+| 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity |
+| 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
 | 54 | `deadline` | A | 1 | Indexed deadline heap and its earliest mirror |
+| 55 | `module_tasks` | A | 1 | Kernel task states, the task registry and the task run queue |
 | 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
+| 57 | `module_timers` | A | 1 | Native module one-shot timers (a deadline-ordered list) |
 | 58 | `ipi` | A | | Reserved |
 | 60 | `entry_stack` | A | 1 | Kernel entry-stack lease records |
 | 62 | `mm_retire` | A | 1 | Address-space quarantine; entries are popped here and destroyed after unlocking |
@@ -81,7 +86,9 @@ has them all.
 | 64 | `arch_spaces` | A | per backend | Address-space slots, space ids, TLB generations (x86_64, aarch64, rv64) |
 | 66 | `shared_files` | A | 1 | memfd tables and ledgers |
 | 68 | `object_pool` | A | per pool | Pages and bitmap |
+| 69 | `kernel_mappings` | A | 1 | Native modules' kernel mapping window bitmap and records |
 | 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
+| 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
 | 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
 | 80 | `irq_router` | A | 1 | Platform interrupt router; the lowest rank a top half takes |
@@ -113,6 +120,31 @@ The request copies `ifreq`, `ifconf` and `rtentry` records from and to user
 memory under the gate, which a class B gate allows. It takes no other lock:
 the interface's address, routes and neighbour table have no lock of their
 own, and the transmit backlog (`net_stack`, 38) is not touched.
+
+**Module memory (GPU plan K1).** `ModuleMemory` (`module-services.md`):
+
+- a module's heap account is charged only under `slab` (72), and its page
+  account only under `frame` (74);
+- a page run's reference count changes under `module_pages` (71), whose
+  last release returns the run under `frame` (74) inside it. It is a lock,
+  not a compare-exchange, for i386.
+
+Module code may call these from any CPU, outside interrupt top halves.
+
+**Module mappings (GPU plan K1 row 3).** `KernelMappings` takes
+`kernel_mappings` (69) alone, for the window bitmap and the records; it
+writes window entries and invalidates TLBs outside it, and a shootdown's
+wait for other CPUs holds no lock.
+
+**Blocking contexts (GPU plan K1 rows 8 to 11).** The objects a module
+embeds (wait queues, completions, mutexes, work queues) carry a word lock
+that `WordLock<rank>` takes with an atomic exchange and records under its
+rank in lock-debug builds, so their layout does not depend on the build.
+A wake takes `module_wait` (53) and inside it `module_tasks` (55); a work
+queue's `module_workqueue` (51) and the timer list's `module_timers` (57)
+are never held across a wake; timer and RCU callbacks run with no lock held;
+IPIs to the task CPU are sent after every lock is dropped; no lock is held
+across a task switch.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.

@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -181,7 +182,20 @@ def make_smp_output(arch: str, smp_line: str | None, tlb_line: "str | None | obj
     if tlb_line is _DEFAULT_TLB:
         tlb_line = QEMU_TLB_LINES.get(arch)
     output = make_output(arch) + "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
-    return output + "".join(line + "\n" for line in (smp_line, tlb_line) if line)
+    return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line)) if line)
+
+
+SMP_MODULE_SHOOTDOWN = {"x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
+
+
+def smp_module_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
+    """The OK_SMP_MODULE_SERVICES line an SMP profile prints after bring-up, for the CPU count of `smp_line`."""
+    match = re.search(r"\bcpus=(\d+)", smp_line or "")
+    if arch not in SMP_MODULE_SHOOTDOWN or not match:
+        return None
+    fields = {"scope": "hardware", "cpus": match.group(1), "grace_period": "pass",
+              "shootdown": SMP_MODULE_SHOOTDOWN[arch], "flushed": "pass", "pending": "0", **overrides}
+    return "OK_SMP_MODULE_SERVICES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
 # The TLB line each SMP profile prints under its QEMU CPU model.
@@ -210,9 +224,39 @@ def tsc_lines(secondaries: int) -> str:
 def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
               "imports": "13", "base": "0x4883000", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
-              "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
+              "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass",
+              "requires_refusal": "pass", "undeclared_refusal": "pass", "unload": "pass",
               "reload": "pass", "file": "pass", "credentials": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
+def module_services_line(arch: str, **overrides: str) -> str:
+    coherent = arch not in ("mips", "mips64")
+    fields = {"scope": "hardware", "arch": arch, "heap": "pass", "heap_objects": "9", "pages": "pass",
+              "page_runs": "4", "shared_reference": "pass", "dma": "pass", "dma_maps": "3",
+              "coherent": "yes" if coherent else "no", "cache_lines": "0" if coherent else "416",
+              "refusals": "26", "frames": "balanced", **overrides}
+    return "OK_MODULE_SERVICES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
+def module_mappings_line(arch: str, **overrides: str) -> str:
+    window = {"x86_64": "ipi", "aarch64": "broadcast", "ppc": "local"}
+    fields = {"scope": "hardware", "arch": arch, "translation": "window" if arch in window else "direct",
+              "vmap": "pass", "vmaps": "5" if arch in window else "4",
+              "discontiguous": "mapped" if arch in window else "refused", "ioremap": "pass", "ioremaps": "3",
+              "wc": "wc" if arch in window else "uncached", "uc": "uncached", "vmap_wc": "wc",
+              "shootdown": window.get(arch, "none"), "pat": "wc" if arch == "x86_64" else "",
+              "window_pages": "16384", "refusals": "14", "unmapped": "cleared", "frames": "balanced", **overrides}
+    return "OK_MODULE_MAPPINGS " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
+def module_tasks_line(arch: str, **overrides: str) -> str:
+    fields = {"scope": "hardware", "arch": arch, "tasks": "pass", "created": "9", "switches": "179",
+              "sleep": "pass", "sleep_ms": "20", "timed_wait": "pass", "interruptible": "pass", "mutex": "pass",
+              "contentions": "1", "completion": "pass", "workqueue": "pass", "ordered": "pass",
+              "unbound_overlap": "pass", "delayed": "pass", "timer": "pass", "rcu": "pass", "grace_periods": "3",
+              "refusals": "9", "canary": "intact", "frames": "balanced", **overrides}
+    return "OK_MODULE_TASKS " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
 def power_platform_line(arch: str) -> str:
@@ -223,7 +267,9 @@ def power_platform_line(arch: str) -> str:
 
 
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
-                module_loader: str | None = None, power_platform: str | None = None) -> str:
+                module_loader: str | None = None, module_services: str | None = None,
+                module_mappings: str | None = None, module_tasks: str | None = None,
+                power_platform: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -257,6 +303,12 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     ]
     if module_loader != "":
         lines.append(module_loader if module_loader is not None else module_loader_line(arch))
+    if module_services != "":
+        lines.append(module_services if module_services is not None else module_services_line(arch))
+    if module_mappings != "":
+        lines.append(module_mappings if module_mappings is not None else module_mappings_line(arch))
+    if module_tasks != "":
+        lines.append(module_tasks if module_tasks is not None else module_tasks_line(arch))
     power_platform = power_platform if power_platform is not None else power_platform_line(arch)
     if power_platform != "":
         lines.append(power_platform)
@@ -295,6 +347,81 @@ class QemuRunnerValidationTests(unittest.TestCase):
                      module_loader_line("rv64", relocations="0")):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_services_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("rv64", make_output("rv64", module_services=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_SERVICES", stderr.getvalue())
+
+    def test_module_services_marker_must_pass_and_match_the_profile_coherence(self) -> None:
+        for arch in ("rv64", "mips"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(qemu_test.validate_output(arch, make_output(arch), 0, False), 0, arch)
+        for arch, line in (("rv64", module_services_line("rv64", dma="fail")),
+                           ("rv64", module_services_line("rv64", frames="leaked")),
+                           ("rv64", module_services_line("rv64", shared_reference="")),
+                           ("rv64", module_services_line("rv64", scope="model")),
+                           ("rv64", module_services_line("aarch64")),
+                           ("rv64", module_services_line("rv64", coherent="no")),
+                           ("rv64", module_services_line("rv64", cache_lines="8")),
+                           ("mips", module_services_line("mips", cache_lines="0")),
+                           ("mips64", module_services_line("mips64", coherent="yes"))):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output(arch, make_output(arch, module_services=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_mappings_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("rv64", make_output("rv64", module_mappings=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_MAPPINGS", stderr.getvalue())
+
+    def test_module_mappings_marker_must_match_the_profile_translation(self) -> None:
+        for arch in ("x86_64", "aarch64", "ppc", "rv64", "mips"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(qemu_test.validate_output(arch, make_output(arch), 0, False), 0, arch)
+        for arch, line in (("x86_64", module_mappings_line("x86_64", vmap="fail")),
+                           ("x86_64", module_mappings_line("x86_64", pat="")),
+                           ("x86_64", module_mappings_line("x86_64", shootdown="local")),
+                           ("aarch64", module_mappings_line("aarch64", wc="uncached")),
+                           ("ppc", module_mappings_line("ppc", translation="direct")),
+                           ("rv64", module_mappings_line("rv64", discontiguous="mapped")),
+                           ("rv64", module_mappings_line("rv64", frames="leaked")),
+                           ("rv64", module_mappings_line("rv64", unmapped="")),
+                           ("rv64", module_mappings_line("rv64", scope="model")),
+                           ("rv64", module_mappings_line("mips"))):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output(arch, make_output(arch, module_mappings=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_tasks_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("mips", make_output("mips", module_tasks=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_TASKS", stderr.getvalue())
+
+    def test_module_tasks_marker_must_pass_every_check(self) -> None:
+        for line in (module_tasks_line("ppc", rcu="fail"), module_tasks_line("ppc", canary="smashed"),
+                     module_tasks_line("ppc", timer=""), module_tasks_line("ppc", switches="12"),
+                     module_tasks_line("ppc", grace_periods="1"), module_tasks_line("ppc", refusals="8"),
+                     module_tasks_line("ppc", scope="model"), module_tasks_line("mips")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("ppc", make_output("ppc", module_tasks=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_loader_marker_requires_the_import_contract_refusals(self) -> None:
+        for line in (module_loader_line("rv64", requires_refusal=""),
+                     module_loader_line("rv64", undeclared_refusal="fail")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = qemu_test.validate_output("rv64", make_output("rv64", module_loader=line), 0, False)
             self.assertEqual(code, 14, line)
 
@@ -444,6 +571,21 @@ class QemuRunnerValidationTests(unittest.TestCase):
                 code, stdout, stderr = self.validate_smp(arch, make_smp_output(arch, None), 1)
                 self.assertEqual(code, 0, stderr)
                 self.assertNotIn("OK_QEMU_SMP_TEST", stdout)
+
+    def test_smp_profiles_require_the_module_grace_period_and_shootdown(self) -> None:
+        for arch in qemu_test.SMP_QEMU_ARCHES:
+            line = "OK_SMP scope=hardware cpus=2 online=2 ap_start=psci ipi=pass"
+            if arch in qemu_test.TSC_SYNC_QEMU_ARCHES:
+                line = tsc_lines(1) + line + " tsc=sync"
+            good = make_smp_output(arch, line, QEMU_TLB_LINES[arch])
+            for broken in ("", smp_module_line(arch, line, grace_period="fail"),
+                           smp_module_line(arch, line, pending="2"), smp_module_line(arch, line, flushed="fail"),
+                           smp_module_line(arch, line, shootdown="local"), smp_module_line(arch, line, cpus="1")):
+                with self.subTest(arch=arch, broken=broken):
+                    output = good.replace(smp_module_line(arch, line) + "\n", broken + "\n" if broken else "")
+                    code, _, stderr = self.validate_smp(arch, output, 2)
+                    self.assertEqual(code, 14, stderr)
+                    self.assertIn("OK_SMP_MODULE_SERVICES", stderr)
 
     def test_smp_profiles_require_every_cpu_online_with_ipi(self) -> None:
         for arch in qemu_test.SMP_QEMU_ARCHES:

@@ -25,6 +25,11 @@ inline constexpr usize native_module_name_capacity = 48;
 inline constexpr usize native_module_version_capacity = 16;
 inline constexpr std::string_view native_module_descriptor_section{".ok_module"};
 inline constexpr std::string_view native_module_export_section{".rodata.ok_module_exports"};
+// The NUL-terminated linkage names of a module's exports, one per record.
+inline constexpr std::string_view native_module_export_name_section{".rodata.ok_module_export_names"};
+// NUL-terminated names of the modules a module requires; not loaded (no
+// SHF_ALLOC), read from the file bytes before anything is allocated.
+inline constexpr std::string_view native_module_requires_section{".ok_module_requires"};
 
 // Device classes a module can publish. The kernel and the consumer agree on the
 // interface type through the interface name, never through the class alone.
@@ -115,6 +120,14 @@ void native_module_log(const NativeModuleContext &context, std::string_view text
 
 // The function whose body lists a module's exports. It is never called.
 #define OK_MODULE_EXPORTS() [[gnu::used]] static void ok_module_export_list()
+
+// Declares that this module requires the module named `module_name` (a
+// string literal) to be live and may import its exports. Use once per
+// required module, at namespace scope.
+#define OK_MODULE_REQUIRES(module_name)                                                                                \
+    asm(".pushsection .ok_module_requires,\"\",%progbits\n\t"                                                          \
+        ".asciz \"" module_name "\"\n\t"                                                                             \
+        ".popsection")
 
 // The module descriptor. `init` and `exit` are `ok::Status (ok::NativeModuleContext &)`
 // functions; exit may be nullptr for a module that can never be unloaded.

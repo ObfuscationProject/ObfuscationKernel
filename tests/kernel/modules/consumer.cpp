@@ -1,6 +1,9 @@
-// Fixture module "ok-fixture-consumer": imports the provider's exports (a C
-// and a C++ linkage name), so loading it takes a dependency reference on the
-// provider; publishes a device whose code calls into the provider.
+// Fixture module "ok-fixture-consumer": requires the provider and imports its
+// exports (a C and a C++ linkage name), so loading it takes a dependency
+// reference on the provider; publishes a device whose code calls into the
+// provider. Built a second time with OK_MODULE_FIXTURE_UNDECLARED as
+// "ok-fixture-undeclared", which imports the same symbols without requiring
+// the provider and must be refused.
 
 #include "fixture_interface.hpp"
 
@@ -42,4 +45,9 @@ Status exit(NativeModuleContext &context)
 }
 } // namespace
 
+#if defined(OK_MODULE_FIXTURE_UNDECLARED)
+OK_NATIVE_MODULE("ok-fixture-undeclared", "1", init, exit);
+#else
+OK_MODULE_REQUIRES("ok-fixture-provider");
 OK_NATIVE_MODULE("ok-fixture-consumer", "1", init, exit);
+#endif

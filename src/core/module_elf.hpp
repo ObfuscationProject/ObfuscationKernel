@@ -35,6 +35,7 @@ inline constexpr u32 not_loaded = 0xffffffffu;
 
 // ELF numbers used below.
 inline constexpr u16 et_rel = 1;
+inline constexpr u32 sht_progbits = 1;
 inline constexpr u32 sht_symtab = 2;
 inline constexpr u32 sht_strtab = 3;
 inline constexpr u32 sht_rela = 4;

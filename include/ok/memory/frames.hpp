@@ -64,6 +64,10 @@ enum class PageKind : u8
     kernel_slab = 3,
     kernel_large = 4,
     page_cache = 5,
+    // A native module's page run (ok/memory/module_memory.hpp): flags hold the
+    // order and the head bit, pins the owning module slot + 1, and the head's
+    // references the run's reference count (under the module_pages lock).
+    module_page = 6,
 };
 
 // Physical frame ownership over runtime-sized metadata. The caller supplies the
