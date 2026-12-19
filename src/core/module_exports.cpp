@@ -89,7 +89,8 @@ namespace
     OK_MODULE_EXPORT(native_module_log);
 
     // Kernel memory for modules (GPU plan K1, ok/core/module_services.hpp):
-    // the heap (row 1), page runs (row 2) and identity-domain DMA (row 6).
+    // the heap (row 1), page runs (row 2), kernel virtual mappings (row 3)
+    // and identity-domain DMA (row 6).
     OK_MODULE_EXPORT(native_module_allocate);
     OK_MODULE_EXPORT(native_module_free);
     OK_MODULE_EXPORT(native_module_allocate_pages);
@@ -99,6 +100,13 @@ namespace
     OK_MODULE_EXPORT(native_module_page_of);
     OK_MODULE_EXPORT(native_module_page_head);
     OK_MODULE_EXPORT(native_module_physical_address);
+    // Kernel virtual mappings (row 3).
+    OK_MODULE_EXPORT(native_module_vmap);
+    OK_MODULE_EXPORT(native_module_vunmap);
+    OK_MODULE_EXPORT(native_module_ioremap);
+    OK_MODULE_EXPORT(native_module_iounmap);
+    OK_MODULE_EXPORT(native_module_mapping_grant);
+    OK_MODULE_EXPORT(native_module_kernel_translation);
     OK_MODULE_EXPORT(native_module_dma_map);
     OK_MODULE_EXPORT(native_module_dma_unmap);
     OK_MODULE_EXPORT(native_module_dma_sync_for_device);

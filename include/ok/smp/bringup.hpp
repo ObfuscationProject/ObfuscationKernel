@@ -14,6 +14,12 @@
 
 namespace ok { class Kernel; }
 
+namespace ok::arch
+{
+// Completes this CPU's share of a kernel window shootdown (src/arch/kernel_mappings.cpp).
+void synchronize_kernel_mappings() noexcept;
+} // namespace ok::arch
+
 namespace ok::smp
 {
 
@@ -190,8 +196,12 @@ inline u32 receive_ipi() noexcept
     auto &record = cpu_record(cpu);
     const auto reasons = record.ipi_pending.exchange(0, std::memory_order_acquire);
     record.ipis_received.fetch_add(1, std::memory_order_release);
-    // A publication's IPI (ok/arch/code_publication.hpp).
+    // A publication's IPI (ok/arch/code_publication.hpp) and a kernel window
+    // shootdown's (ok/arch/kernel_mappings.hpp).
     arch::synchronize_published_code();
+#if defined(OK_KERNEL_FREESTANDING)
+    arch::synchronize_kernel_mappings();
+#endif
     if (detail::ipi_wake != nullptr)
         detail::ipi_wake();
     return reasons;

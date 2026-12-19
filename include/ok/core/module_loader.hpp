@@ -15,6 +15,7 @@
 #include "ok/core/module_abi.hpp"
 #include "ok/memory/charges.hpp"
 #include "ok/memory/frames.hpp"
+#include "ok/memory/kernel_mappings.hpp"
 #include "ok/memory/module_memory.hpp"
 
 #include <array>
@@ -76,6 +77,7 @@ struct NativeModuleInfo
     usize devices{0};
     usize references{0};
     memory::ModuleMemoryUsage memory{}; // Kernel memory charged to the module.
+    memory::KernelMappingUsage mappings{}; // Its live kernel mappings (vmap, ioremap).
 };
 
 // A consumer's counted reference to a published device. Release it exactly once.
@@ -142,6 +144,11 @@ class NativeModuleLoader final : private NonCopyable
     {
         return memory_;
     }
+    // Kernel virtual mappings of loaded modules (ok/memory/kernel_mappings.hpp).
+    [[nodiscard]] memory::KernelMappings &kernel_mappings()
+    {
+        return mappings_;
+    }
     // The memory slot of a loading, live or exiting module's context.
     [[nodiscard]] Result<usize> memory_slot(const NativeModuleContext &context) const;
 
@@ -199,6 +206,7 @@ class NativeModuleLoader final : private NonCopyable
     fs::VirtualFileSystem *vfs_{nullptr};
     memory::ChargeAccount charges_{native_module_page_budget};
     memory::ModuleMemory memory_{};
+    memory::KernelMappings mappings_{};
     std::array<Record, max_native_modules> modules_{};
     std::array<Device, max_native_module_devices> devices_{};
     u32 next_generation_{1};

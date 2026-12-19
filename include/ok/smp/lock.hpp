@@ -41,10 +41,15 @@ enum class LockRank : u8
     futex_bucket_second = 43, // The higher bucket of a pair, through lock_as.
     task_table = 46,
     device = 48, // A driver's rings; the lowest rank a bottom half takes.
+    module_rcu = 49,       // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).
     wait_hash = 50,
+    module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,
+    module_wait = 53,      // A module wait queue, completion or mutex (a word lock).
     deadline = 54,
+    module_tasks = 55,     // Kernel task states and the task run queue.
     run_queue = 56,
+    module_timers = 57,    // Native module one-shot timers.
     ipi = 58,
     entry_stack = 60,
     mm_retire = 62,
@@ -52,6 +57,7 @@ enum class LockRank : u8
     arch_spaces = 64, // A backend's address-space slots, space ids and TLB generations.
     shared_files = 66,
     object_pool = 68,
+    kernel_mappings = 69, // Native modules' kernel mapping window and records (ok/memory/kernel_mappings.hpp).
     page_pool = 70,
     module_pages = 71, // Native modules' page-run reference counts (ok/memory/module_memory.hpp).
     slab = 72,

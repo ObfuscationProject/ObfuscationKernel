@@ -115,8 +115,8 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
-ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2 and 6 and the module
-import contract; planned) changes exported declarations against ABI88
+ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2, 3 and 6, the module
+import contract and the blocking contexts of rows 8 to 11; planned) changes exported declarations against ABI88
 (`git diff 92d4885.. -- include/`). UAPI stays 0.17.0: no UAPI header
 changes.
 
@@ -141,6 +141,22 @@ changes.
   without naming it is refused. The SDK manifest gains `module_import_profile`
   (`okmod-requires-v1`), and `tools/export_sdk.py` its readers and check
   (`native-module-loader.md`).
+
+- Kernel virtual mappings (row 3). New `ok/memory/kernel_mappings.hpp`
+  (`KernelMappings`, `KernelMapping`, `MappingAttribute`, `MappingKind`,
+  `KernelWindow`, `KernelMappingBackend`, `KernelMappingUsage`,
+  `KernelWindowState`) and `ok/arch/kernel_mappings.hpp`
+  (`KernelMappingTraits`, `KernelMappingOps`, `KernelWindowEntry`, the
+  x86_64 PAT helpers). Six new kernel exports, `native_module_vmap`
+  through `native_module_kernel_translation`. `NativeModuleLoader` gains a
+  `KernelMappings` member and `kernel_mappings()`; `NativeModuleInfo` gains
+  `mappings`; a module that unloads with a live mapping becomes `defunct`.
+  `smp::LockRank` gains `kernel_mappings` (69). On aarch64 the kernel's MAIR
+  gains Normal non-cacheable (index 2) and Device-nGnRE (index 3), and every
+  root links the window at entry 2.
+- Blocking contexts (rows 8 to 11). `smp::LockRank` gains `module_rcu` (49),
+  `module_workqueue` (51), `module_wait` (53), `module_tasks` (55) and
+  `module_timers` (57).
 
 ABI89-93 are claimed by open branches (`feat/shared-loader-support`,
 `feat/linux-desktop-abi` and `-2`, `fix/ext4-names-and-sockets`,

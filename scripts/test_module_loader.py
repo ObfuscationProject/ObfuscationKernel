@@ -3,7 +3,7 @@
 
 Host model only: no module code executes here (the debug kernel's
 module-loader test point does that in QEMU guests). Per profile this compiles
-the fixture modules tests/kernel/modules/{provider,consumer,memory}.cpp (and
+the fixture modules tests/kernel/modules/{provider,consumer,memory,mappings}.cpp (and
 the consumer without its requirement) with the profile's cross compiler and
 the SDK module flags, relocates each with the
 host-built engine (tests/host/module_loader_tests.cpp) at a chosen base with
@@ -48,7 +48,8 @@ KERNEL_FLAGS = ['-std=c++23', '-ffreestanding', '-fno-exceptions', '-fno-stack-p
                 '-fno-threadsafe-statics', '-frtti', '-O2', '-Wall', '-Wextra', '-Wpedantic', '-Werror']
 # (name, source, extra flags): the debug kernel's embedded fixtures (xmake.lua).
 FIXTURES = (('provider', 'provider.cpp', []), ('consumer', 'consumer.cpp', []),
-            ('undeclared', 'consumer.cpp', ['-DOK_MODULE_FIXTURE_UNDECLARED']), ('memory', 'memory.cpp', []))
+            ('undeclared', 'consumer.cpp', ['-DOK_MODULE_FIXTURE_UNDECLARED']), ('memory', 'memory.cpp', []),
+            ('mappings', 'mappings.cpp', []))
 
 
 def load_exporter():
@@ -65,7 +66,8 @@ def import_contract(work: Path, imports: dict[str, list[str]]) -> tuple[dict, li
     provided = exporter.module_export_names(objects['provider'])
     requirements = {name: exporter.module_requirements(data) for name, data in objects.items()}
     problems = []
-    if requirements != {'provider': [], 'consumer': ['ok-fixture-provider'], 'undeclared': [], 'memory': []}:
+    if requirements != {'provider': [], 'consumer': ['ok-fixture-provider'], 'undeclared': [], 'memory': [],
+                        'mappings': []}:
         problems.append({'requirements': requirements})
     if len(provided) != 3:
         problems.append({'provider_exports': provided})

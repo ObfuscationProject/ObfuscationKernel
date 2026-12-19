@@ -286,6 +286,8 @@ void NativeModuleLoader::bind(memory::FrameAllocator &frames, fs::VirtualFileSys
     // Without initialized frames (hosted kernel models) the module services
     // stay unbound and report not_initialized.
     static_cast<void>(memory_.bind(frames, objects, direct_offset));
+    if (memory_.bound())
+        static_cast<void>(mappings_.bind(memory_));
 }
 
 Result<usize> NativeModuleLoader::memory_slot(const NativeModuleContext &context) const
@@ -562,6 +564,15 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
         console("\n");
         return Status::busy("native module left kernel memory allocated");
     }
+    // A live kernel mapping may still be reached through its code.
+    if (mappings_.bound() && !mappings_.clean(slot))
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=mappings module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module left kernel mappings in place");
+    }
     for (usize i = 0; i < entry.dependency_count; ++i)
         --modules_[entry.dependencies[i]].users;
     release_memory(entry);
@@ -587,6 +598,9 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
     entry = {};
     if (memory_.bound())
         if (auto status = memory_.open(slot); !status)
+            return status;
+    if (mappings_.bound())
+        if (auto status = mappings_.open(slot); !status)
             return status;
     entry.state = NativeModuleState::initializing;
     entry.generation = next_generation_++;
@@ -750,6 +764,7 @@ Result<NativeModuleInfo> NativeModuleLoader::info(std::string_view name) const
     out.dependencies = entry->dependency_count;
     out.requirements = entry->requirement_count;
     out.memory = memory_.usage(static_cast<usize>(entry - modules_.data()));
+    out.mappings = mappings_.usage(static_cast<usize>(entry - modules_.data()));
     out.users = entry->users;
     out.devices = entry->devices;
     out.references = entry->references;

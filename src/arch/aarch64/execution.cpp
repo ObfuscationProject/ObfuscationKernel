@@ -64,7 +64,10 @@ constexpr u32 timer_irq = arm::GicV2::timer_ppi;
 constexpr u64 tcr = 25 | (u64{1} << 8) | (u64{1} << 10) | (u64{3} << 12) | (u64{1} << 23) | (u64{2} << 32);
 constexpr u64 tcr_asid16 = u64{1} << 36;
 constexpr unsigned ttbr_asid_shift = 48;
-constexpr u64 mair = 0xff00;
+// Attr0 Device-nGnRnE (kernel MMIO blocks), Attr1 Normal WBWA (RAM and user
+// pages), Attr2 Normal non-cacheable and Attr3 Device-nGnRE (the kernel
+// mapping window's write-combining and uncached pages, ok/arch/kernel_mappings.hpp).
+constexpr u64 mair = 0x0444ff00;
 constexpr u64 fp_control = u64{3} << 20;
 // A secondary CPU's SCTLR_EL1 is UNKNOWN at reset, so it is written whole: the
 // MMU and both caches, stack alignment checks, EL0 WFI/WFE untrapped as the
@@ -98,7 +101,14 @@ constinit detail::TlbSpaceIds space_ids{};
 // The kernel translation is ASID 0 and maps only global entries.
 Table kernel_root{};
 Table kernel_directory{};
+// The kernel mapping window (ok/arch/kernel_mappings.hpp): root entry 2,
+// shared by the kernel root and every space, 64 MiB of 4 KiB pages.
+constexpr usize window_tables = 32;
+Table window_directory{};
+Table window_tables_storage[window_tables]{};
 bool initialized = false;
+// The kernel's own translation (kernel_root, MMU and caches on) is enabled.
+bool kernel_translation = false;
 u64 timer_period = 0;
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 
@@ -169,6 +179,10 @@ void populate_kernel(Table &root, Table &directory)
     // directory is exclusively user space and starts completely unmapped.
     for (usize i = 0; i < user_begin / (2 * 1024 * 1024); ++i)
         directory.entries[i] = i * 2 * 1024 * 1024 | valid | accessed | privileged_xn | user_xn;
+    // The kernel mapping window's shared directory, in every root.
+    for (usize i = 0; i < window_tables; ++i)
+        window_directory.entries[i] = reinterpret_cast<uptr>(&window_tables_storage[i]) | table_or_page;
+    root.entries[2] = reinterpret_cast<uptr>(&window_directory) | table_or_page;
 }
 Space *storage(const AddressSpace &space)
 {
@@ -302,7 +316,9 @@ Status initialize()
     asm volatile("mrs %0, CurrentEL; mrs %1, sctlr_el1" : "=r"(current_el), "=r"(control));
     if (current_el != 4)
         return Status::unsupported("AArch64 native execution requires an EL1 kernel");
-    if ((control & 1) != 0)
+    // Translation on is refused unless this kernel turned it on itself for
+    // its mapping window (aarch64::enable_kernel_translation).
+    if ((control & 1) != 0 && !kernel_translation)
         return Status::unsupported("AArch64 native setup requires the boot identity environment");
     u64 saved_mask;
     asm volatile("mrs %0, daif; msr daifset, #0xf" : "=r"(saved_mask) : : "memory");
@@ -323,6 +339,7 @@ Status initialize()
     boot_cpu.tlb_tags.configure(bits);
     control |= (u64{1} << 0) | (u64{1} << 2) | (u64{1} << 12); // MMU, data cache, instruction cache.
     asm volatile("ic iallu; dsb sy; isb; msr sctlr_el1, %0; isb" : : "r"(control) : "memory");
+    kernel_translation = true;
 
     // QEMU virt's GICv2 private physical timer interrupt and the IPI SGI. Other
     // device IRQs stay masked until a driver explicitly establishes its own
@@ -768,6 +785,41 @@ extern "C" [[noreturn]] void ok_arm_execution_kernel_fault(u64 vector)
 
 namespace ok::arch::aarch64
 {
+u64 *kernel_window_entry(usize index) noexcept
+{
+    using namespace execution;
+    return &window_tables_storage[index / 512].entries[index % 512];
+}
+
+// The boot CPU's kernel translation for the kernel mapping window before the
+// native backend starts (debug kernels map from their test points first):
+// kernel_root with the RAM, MMIO and window entries, the MAIR and TCR the
+// backend uses, then the MMU and both caches. initialize() later accepts
+// this state. Runs with interrupts masked; secondary CPUs start only after
+// initialize() and enable their own.
+Status enable_kernel_translation()
+{
+    using namespace execution;
+    if (kernel_translation)
+        return Status::success();
+    u64 current_el, control, saved_mask;
+    asm volatile("mrs %0, CurrentEL; mrs %1, sctlr_el1" : "=r"(current_el), "=r"(control));
+    if (current_el != 4)
+        return Status::unsupported("AArch64 kernel translation requires an EL1 kernel");
+    if ((control & 1) != 0)
+        return Status::unsupported("AArch64 translation is already on under another table");
+    asm volatile("mrs %0, daif; msr daifset, #0xf" : "=r"(saved_mask) : : "memory");
+    populate_kernel(kernel_root, kernel_directory);
+    const auto bits = asid_bits();
+    asm volatile("msr mair_el1, %0; msr tcr_el1, %1; isb" : : "r"(mair), "r"(translation_control(bits)) : "memory");
+    select_root(reinterpret_cast<uptr>(&kernel_root));
+    control |= (u64{1} << 0) | (u64{1} << 2) | (u64{1} << 12); // MMU, data cache, instruction cache.
+    asm volatile("ic iallu; dsb sy; isb; msr sctlr_el1, %0; isb" : : "r"(control) : "memory");
+    kernel_translation = true;
+    asm volatile("msr daif, %0" : : "r"(saved_mask) : "memory");
+    return Status::success();
+}
+
 // A secondary CPU shares the boot CPU's translation and vectors; its block
 // has no unowned entry stack. It starts with 8-bit ASIDs (only the kernel's
 // ASID 0 is used before its first user entry) and widens them itself.

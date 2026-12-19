@@ -552,6 +552,38 @@ def module_services_problem(arch: str, lines: list[str]) -> str | None:
     return None
 
 
+# The module-mappings test point (GPU plan K1 row 3): vmap and ioremap from a
+# relocated module image. Window profiles map through 4 KiB kernel pages
+# (ok/arch/kernel_mappings.hpp); the rest give direct aliases and refuse a
+# discontiguous page array.
+MODULE_MAPPINGS_PASS_FIELDS = ("vmap", "ioremap")
+WINDOW_MAPPINGS = {"x86_64": ("wc", "ipi"), "aarch64": ("wc", "broadcast"), "ppc": ("wc", "local")}
+
+
+def module_mappings_problem(arch: str, lines: list[str]) -> str | None:
+    found = [line for line in lines if line.startswith("OK_MODULE_MAPPINGS ")]
+    if not found:
+        return "did not report OK_MODULE_MAPPINGS"
+    fields = parse_fields(found[-1])
+    if fields.get("scope") != "hardware" or fields.get("arch") != arch:
+        return f"reported OK_MODULE_MAPPINGS for scope={fields.get('scope')} arch={fields.get('arch')}"
+    failed = [name for name in MODULE_MAPPINGS_PASS_FIELDS if fields.get(name) != "pass"]
+    window = arch in WINDOW_MAPPINGS
+    expected = {"translation": "window" if window else "direct",
+                "discontiguous": "mapped" if window else "refused",
+                "uc": "uncached", "unmapped": "cleared", "frames": "balanced"}
+    if window:
+        expected["wc"], expected["shootdown"] = WINDOW_MAPPINGS[arch]
+    else:
+        expected["wc"], expected["shootdown"] = "uncached", "none"
+    if arch == "x86_64":
+        expected["pat"] = "wc"
+    wrong = [key for key, value in expected.items() if fields.get(key) != value]
+    if failed or wrong:
+        return "module mappings check did not pass: " + ",".join(failed + wrong)
+    return None
+
+
 def module_loader_problem(arch: str, lines: list[str]) -> str | None:
     found = [line for line in lines if line.startswith("OK_MODULE_LOADER ")]
     if not found:
@@ -613,7 +645,8 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
         print("debug kernel did not run debug test points", file=sys.stderr)
         return 7
 
-    problem = module_loader_problem(arch, lines) or module_services_problem(arch, lines)
+    problem = (module_loader_problem(arch, lines) or module_services_problem(arch, lines) or
+               module_mappings_problem(arch, lines))
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
@@ -668,6 +701,7 @@ def write_summary(
         "OK_MODULE_METADATA",
         "OK_MODULE_LOADER",
         "OK_MODULE_SERVICES",
+        "OK_MODULE_MAPPINGS",
         "OK_NETDEV",
         "OK_SOCK",
         "OK_BLOCK",
@@ -723,7 +757,8 @@ def write_summary(
             handle.write(f"smp.tlb.{key}={smp_tlb[key]}\n")
         for marker, prefix in (("OK_SMP_HOTPLUG_BOOT", "smp.hotplug_boot"), ("OK_SMP_HOTPLUG", "smp.hotplug"),
                                ("OK_SMP_CODE_SYNC", "smp.code_sync"), ("OK_MODULE_LOADER", "module_loader"),
-                               ("OK_MODULE_SERVICES", "module_services")):
+                               ("OK_MODULE_SERVICES", "module_services"),
+                               ("OK_MODULE_MAPPINGS", "module_mappings")):
             fields = next((parse_fields(line) for line in reversed(lines) if line.startswith(marker + " ")), {})
             for key in sorted(fields):
                 handle.write(f"{prefix}.{key}={fields[key]}\n")

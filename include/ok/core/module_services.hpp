@@ -10,10 +10,13 @@
 //   row 1  kernel heap: native_module_allocate / native_module_free
 //   row 2  page runs:   native_module_allocate_pages, get/put, references,
 //                       page_of, physical_address
+//   row 3  kernel virtual mappings: vmap of page arrays, ioremap of device
+//                       ranges (uncached or write-combining), unmap
 //   row 6  DMA, identity domain: map, unmap, sync for device and CPU,
 //                       coherent allocations
 
 #include "ok/core/module_abi.hpp"
+#include "ok/memory/kernel_mappings.hpp"
 #include "ok/memory/module_memory.hpp"
 
 namespace ok
@@ -22,6 +25,9 @@ namespace ok
 using memory::AllocationContext;
 using memory::DmaCoherentBuffer;
 using memory::DmaDirection;
+using memory::KernelMapping;
+using memory::MappingAttribute;
+using memory::MappingKind;
 
 // ---- Row 1: kernel heap ----------------------------------------------------
 
@@ -53,6 +59,29 @@ Status native_module_put_pages(const memory::PhysicalFrame &head);
 [[nodiscard]] Result<memory::PhysicalFrame> native_module_page_head(const memory::PhysicalFrame &page);
 // CPU physical address of an allocated range of kernel RAM (any owner).
 [[nodiscard]] Result<u64> native_module_physical_address(uptr address, usize size);
+
+// ---- Row 3: kernel virtual mappings ----------------------------------------
+
+// vmap: `count` page frames of allocated kernel RAM (any owner; the caller
+// keeps them allocated while mapped) at one kernel virtual range, in order.
+// On a profile without kernel translation only a physically contiguous array
+// maps (to its direct alias); a discontiguous one is refused (unsupported).
+// `granted` reports the attribute the profile gave.
+Result<KernelMapping> native_module_vmap(const NativeModuleContext &context, const memory::PhysicalFrame *pages,
+                                         usize count, MappingAttribute attribute = MappingAttribute::cached);
+Status native_module_vunmap(const NativeModuleContext &context, const KernelMapping &mapping);
+// ioremap (uncached) and ioremap_wc (write_combining) of a device range that
+// does not overlap managed RAM. The address keeps the offset of `physical`
+// inside its page.
+Result<KernelMapping> native_module_ioremap(const NativeModuleContext &context, u64 physical, usize size,
+                                            MappingAttribute attribute = MappingAttribute::uncached);
+Status native_module_iounmap(const NativeModuleContext &context, const KernelMapping &mapping);
+// The attribute this profile gives a request of `kind`
+// (ok/arch/kernel_mappings.hpp): write-combining falls back where the
+// profile cannot express it.
+[[nodiscard]] MappingAttribute native_module_mapping_grant(MappingAttribute requested, MappingKind kind);
+// Whether this profile maps through a kernel window (any page array maps).
+[[nodiscard]] bool native_module_kernel_translation();
 
 // ---- Row 6: DMA through an identity domain ---------------------------------
 

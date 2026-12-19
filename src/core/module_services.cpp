@@ -10,6 +10,7 @@
 #if defined(OK_KERNEL_FREESTANDING)
 #include "ok/arch/arch.hpp"
 #include "ok/arch/dma.hpp"
+#include "ok/arch/kernel_mappings.hpp"
 #endif
 
 #include <atomic>
@@ -67,6 +68,58 @@ struct Cache
 #endif
 static_assert(memory::DmaCachePolicy<Cache>);
 
+#if defined(OK_KERNEL_FREESTANDING)
+using Mappings = arch::KernelMappingOps;
+#else
+// Hosted kernel models: identity aliases, no window.
+struct Mappings
+{
+    static constexpr bool window = false;
+    static memory::MappingAttribute grant(memory::MappingAttribute requested, memory::MappingKind)
+    {
+        return requested;
+    }
+    static Result<memory::KernelWindow> prepare()
+    {
+        return Status::unsupported("hosted models have no kernel window");
+    }
+    static void install(uptr, u64, memory::MappingAttribute)
+    {
+    }
+    static void clear(uptr)
+    {
+    }
+    static void flush_local(uptr, usize)
+    {
+    }
+    static u64 shootdown()
+    {
+        return 1;
+    }
+    static bool flushed(u64)
+    {
+        return true;
+    }
+    static void kick(u64)
+    {
+    }
+    static u64 now_ns()
+    {
+        return 0;
+    }
+    static Result<uptr> direct(u64 pa, usize, memory::MappingAttribute, memory::MappingKind)
+    {
+        return static_cast<uptr>(pa);
+    }
+};
+#endif
+static_assert(memory::KernelMappingBackend<Mappings>);
+
+memory::KernelMappings &mappings()
+{
+    return native_module_loader().kernel_mappings();
+}
+
 memory::ModuleMemory &services()
 {
     return native_module_loader().module_memory();
@@ -88,6 +141,11 @@ usize module_dma_maintained_lines()
 #else
     return 0;
 #endif
+}
+// Frees retired window pages, waiting for other CPUs' flushes (debug checks).
+Status module_mappings_purge()
+{
+    return mappings().purge<Mappings>(true);
 }
 } // namespace test
 
@@ -144,6 +202,56 @@ Result<memory::PhysicalFrame> native_module_page_head(const memory::PhysicalFram
 Result<u64> native_module_physical_address(uptr address, usize size)
 {
     return services().physical(address, size);
+}
+
+Result<KernelMapping> native_module_vmap(const NativeModuleContext &context, const memory::PhysicalFrame *pages,
+                                         usize count, MappingAttribute attribute)
+{
+    auto slot = slot_of(context);
+    if (!slot)
+        return slot.status();
+    if (pages == nullptr)
+        return Status::invalid_argument("vmap needs a page array");
+    return mappings().map_pages<Mappings>(slot.value(), {pages, count}, attribute);
+}
+
+Status native_module_vunmap(const NativeModuleContext &context, const KernelMapping &mapping)
+{
+    auto slot = slot_of(context);
+    if (!slot)
+        return slot.status();
+    if (mapping.kind != MappingKind::pages)
+        return Status::invalid_argument("vunmap takes a vmap mapping");
+    return mappings().unmap<Mappings>(slot.value(), mapping);
+}
+
+Result<KernelMapping> native_module_ioremap(const NativeModuleContext &context, u64 physical, usize size,
+                                            MappingAttribute attribute)
+{
+    auto slot = slot_of(context);
+    if (!slot)
+        return slot.status();
+    return mappings().map_device<Mappings>(slot.value(), physical, size, attribute);
+}
+
+Status native_module_iounmap(const NativeModuleContext &context, const KernelMapping &mapping)
+{
+    auto slot = slot_of(context);
+    if (!slot)
+        return slot.status();
+    if (mapping.kind != MappingKind::device)
+        return Status::invalid_argument("iounmap takes an ioremap mapping");
+    return mappings().unmap<Mappings>(slot.value(), mapping);
+}
+
+MappingAttribute native_module_mapping_grant(MappingAttribute requested, MappingKind kind)
+{
+    return Mappings::grant(requested, kind);
+}
+
+bool native_module_kernel_translation()
+{
+    return Mappings::window;
 }
 
 Result<u64> native_module_dma_map(uptr address, usize size, DmaDirection direction, u64 mask)

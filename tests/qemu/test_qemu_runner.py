@@ -225,8 +225,20 @@ def module_services_line(arch: str, **overrides: str) -> str:
     return "OK_MODULE_SERVICES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
+def module_mappings_line(arch: str, **overrides: str) -> str:
+    window = {"x86_64": "ipi", "aarch64": "broadcast", "ppc": "local"}
+    fields = {"scope": "hardware", "arch": arch, "translation": "window" if arch in window else "direct",
+              "vmap": "pass", "vmaps": "5" if arch in window else "4",
+              "discontiguous": "mapped" if arch in window else "refused", "ioremap": "pass", "ioremaps": "3",
+              "wc": "wc" if arch in window else "uncached", "uc": "uncached", "vmap_wc": "wc",
+              "shootdown": window.get(arch, "none"), "pat": "wc" if arch == "x86_64" else "",
+              "window_pages": "16384", "refusals": "14", "unmapped": "cleared", "frames": "balanced", **overrides}
+    return "OK_MODULE_MAPPINGS " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
-                module_loader: str | None = None, module_services: str | None = None) -> str:
+                module_loader: str | None = None, module_services: str | None = None,
+                module_mappings: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -262,6 +274,8 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
         lines.append(module_loader if module_loader is not None else module_loader_line(arch))
     if module_services != "":
         lines.append(module_services if module_services is not None else module_services_line(arch))
+    if module_mappings != "":
+        lines.append(module_mappings if module_mappings is not None else module_mappings_line(arch))
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -310,6 +324,32 @@ class QemuRunnerValidationTests(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 code = qemu_test.validate_output(arch, make_output(arch, module_services=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_mappings_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("rv64", make_output("rv64", module_mappings=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_MAPPINGS", stderr.getvalue())
+
+    def test_module_mappings_marker_must_match_the_profile_translation(self) -> None:
+        for arch in ("x86_64", "aarch64", "ppc", "rv64", "mips"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(qemu_test.validate_output(arch, make_output(arch), 0, False), 0, arch)
+        for arch, line in (("x86_64", module_mappings_line("x86_64", vmap="fail")),
+                           ("x86_64", module_mappings_line("x86_64", pat="")),
+                           ("x86_64", module_mappings_line("x86_64", shootdown="local")),
+                           ("aarch64", module_mappings_line("aarch64", wc="uncached")),
+                           ("ppc", module_mappings_line("ppc", translation="direct")),
+                           ("rv64", module_mappings_line("rv64", discontiguous="mapped")),
+                           ("rv64", module_mappings_line("rv64", frames="leaked")),
+                           ("rv64", module_mappings_line("rv64", unmapped="")),
+                           ("rv64", module_mappings_line("rv64", scope="model")),
+                           ("rv64", module_mappings_line("mips"))):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output(arch, make_output(arch, module_mappings=line), 0, False)
             self.assertEqual(code, 14, line)
 
     def test_module_loader_marker_requires_the_import_contract_refusals(self) -> None:
