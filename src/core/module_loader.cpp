@@ -1,4 +1,5 @@
 #include "ok/core/module_loader.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
 
 #include "module_elf.hpp"
 #include "ok/arch/arch.hpp"
@@ -563,6 +564,15 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
         console(entry.name.view());
         console("\n");
         return Status::busy("native module left kernel memory allocated");
+    }
+    // An armed timer or a pending RCU callback would run its code.
+    if (!sched::kernel_tasks_clean(slot))
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=callbacks module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module left a timer armed or an RCU callback pending");
     }
     // A live kernel mapping may still be reached through its code.
     if (mappings_.bound() && !mappings_.clean(slot))

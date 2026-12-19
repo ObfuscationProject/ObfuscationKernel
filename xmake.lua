@@ -316,6 +316,7 @@ local function build_module_fixtures(target)
         {name = "undeclared", source = "consumer.cpp", defines = {"-DOK_MODULE_FIXTURE_UNDECLARED"}},
         {name = "memory", source = "memory.cpp"},
         {name = "mappings", source = "mappings.cpp"},
+        {name = "tasks", source = "tasks.cpp"},
     }
     for _, fixture in ipairs(fixtures) do
         local name = fixture.name

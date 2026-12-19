@@ -14,10 +14,14 @@
 //                       ranges (uncached or write-combining), unmap
 //   row 6  DMA, identity domain: map, unmap, sync for device and CPU,
 //                       coherent allocations
+//   rows 8-11  blocking contexts: kernel tasks, wait queues, completions,
+//                       mutexes, timers and sleeps, work queues, RCU
+//                       (ok/sched/kernel_tasks.hpp)
 
 #include "ok/core/module_abi.hpp"
 #include "ok/memory/kernel_mappings.hpp"
 #include "ok/memory/module_memory.hpp"
+#include "ok/sched/kernel_tasks.hpp"
 
 namespace ok
 {
@@ -28,6 +32,19 @@ using memory::DmaDirection;
 using memory::KernelMapping;
 using memory::MappingAttribute;
 using memory::MappingKind;
+using sched::Completion;
+using sched::DelayedWork;
+using sched::KernelMutex;
+using sched::KernelTask;
+using sched::KernelTaskEntry;
+using sched::KernelTimer;
+using sched::ModuleWorkQueue;
+using sched::RcuHead;
+using sched::WaitCondition;
+using sched::WaitMode;
+using sched::TaskWaitQueue;
+using sched::WorkItem;
+using sched::WorkQueueKind;
 
 // ---- Row 1: kernel heap ----------------------------------------------------
 
@@ -107,5 +124,81 @@ Status native_module_dma_free_coherent(const DmaCoherentBuffer &buffer);
 {
     return bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
 }
+
+// ---- Rows 8 to 11: blocking contexts ----------------------------------------
+//
+// Waits block a kernel task, drive CPU 0's tasks and timers outside a task
+// on CPU 0, and spin elsewhere; timer and RCU callbacks may not wait
+// (denied). A timeout passing reports would_block, an interruptible wait
+// ended by a stop request interrupted (docs/modules/module-services.md).
+
+// Row 8: kernel tasks. A created task runs after native_module_task_wake;
+// native_module_task_stop asks it to stop, wakes it, waits for its entry to
+// return, frees it and returns the entry's result (-4 for a task that never
+// ran). A task's record and 16 KiB stack are charged to the module.
+Result<KernelTask *> native_module_task_create(const NativeModuleContext &context, KernelTaskEntry entry,
+                                               void *argument, std::string_view name);
+Status native_module_task_wake(KernelTask *task);
+Result<int> native_module_task_stop(const NativeModuleContext &context, KernelTask *task);
+[[nodiscard]] bool native_module_task_should_stop();
+[[nodiscard]] KernelTask *native_module_task_current();
+// Lets every other ready task run once (cond_resched).
+void native_module_task_yield();
+// Whether the caller may wait (false in timer and RCU callbacks).
+[[nodiscard]] bool native_module_may_wait();
+
+// Row 8: work queues. An ordered queue has one worker; an unbound queue up
+// to `max_active` (at most 8). Destroying drains the queue and stops its
+// workers.
+Result<ModuleWorkQueue *> native_module_workqueue_create(const NativeModuleContext &context, std::string_view name,
+                                                         WorkQueueKind kind, usize max_active);
+Status native_module_workqueue_destroy(const NativeModuleContext &context, ModuleWorkQueue *queue);
+// False when the item was pending already.
+bool native_module_queue_work(ModuleWorkQueue *queue, WorkItem &item);
+bool native_module_queue_delayed_work(const NativeModuleContext &context, ModuleWorkQueue *queue, DelayedWork &work,
+                                      u64 delay_ns);
+// Re-arms pending delayed work (true) or queues it as above (false).
+bool native_module_mod_delayed_work(const NativeModuleContext &context, ModuleWorkQueue *queue, DelayedWork &work,
+                                    u64 delay_ns);
+Status native_module_flush_workqueue(ModuleWorkQueue *queue);
+// True when the item had been pending or running.
+Result<bool> native_module_flush_work(WorkItem &item);
+// True when a pending item was removed; false after waiting for a running one.
+Result<bool> native_module_cancel_work_sync(WorkItem &item);
+bool native_module_cancel_delayed_work(DelayedWork &work);
+Result<bool> native_module_cancel_delayed_work_sync(DelayedWork &work);
+
+// Row 9: one-shot timers and sleeps. `deadline_ns` is absolute monotonic
+// time (arch::monotonic_nanoseconds); callbacks run on CPU 0 within a tick
+// of it, in atomic context. True when the timer was armed before.
+bool native_module_timer_arm(const NativeModuleContext &context, KernelTimer &timer, u64 deadline_ns);
+// True when it was armed and will not run now; _sync also waits for a
+// running callback.
+bool native_module_timer_cancel(KernelTimer &timer);
+Result<bool> native_module_timer_cancel_sync(KernelTimer &timer);
+Status native_module_msleep(u64 milliseconds);
+// Sleeps at least `min_us` (the upper bound is a hint).
+Status native_module_usleep_range(u64 min_us, u64 max_us);
+
+// Row 10: sleeping synchronization.
+Status native_module_wait_event(TaskWaitQueue &queue, WaitCondition condition, void *data, WaitMode mode,
+                                u64 timeout_ns = sched::wait_forever);
+// Wakes up to `count` waiting tasks (0: all); returns how many.
+usize native_module_wake_up(TaskWaitQueue &queue, usize count = 0);
+void native_module_complete(Completion &completion);
+void native_module_complete_all(Completion &completion);
+Status native_module_wait_for_completion(Completion &completion, WaitMode mode = WaitMode::uninterruptible,
+                                         u64 timeout_ns = sched::wait_forever);
+bool native_module_try_wait_for_completion(Completion &completion);
+Status native_module_mutex_lock(KernelMutex &mutex, WaitMode mode = WaitMode::uninterruptible);
+bool native_module_mutex_trylock(KernelMutex &mutex);
+Status native_module_mutex_unlock(KernelMutex &mutex);
+
+// Row 11: RCU. Read-side sections may not block or wait.
+void native_module_rcu_read_lock();
+void native_module_rcu_read_unlock();
+Status native_module_synchronize_rcu();
+void native_module_call_rcu(const NativeModuleContext &context, RcuHead &head, void (*function)(RcuHead *));
+Status native_module_rcu_barrier();
 
 } // namespace ok

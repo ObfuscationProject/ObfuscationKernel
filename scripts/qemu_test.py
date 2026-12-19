@@ -478,6 +478,23 @@ def hotplug_problem(arch: str, lines: list[str], cpus: int) -> tuple[str | None,
     return None, summary
 
 
+# With every secondary online: a module RCU grace period across all CPUs and
+# a kernel window shootdown (IPIs on x86_64, the broadcast invalidation on
+# aarch64; rv64 has no window).
+SMP_MODULE_SHOOTDOWN = {"x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
+
+
+def smp_module_services_problem(arch: str, lines: list[str], cpus: int) -> str | None:
+    found = [line for line in lines if line.startswith("OK_SMP_MODULE_SERVICES ")]
+    if not found:
+        return "did not report OK_SMP_MODULE_SERVICES"
+    fields = parse_fields(found[-1])
+    expected = {"scope": "hardware", "cpus": str(cpus), "grace_period": "pass",
+                "shootdown": SMP_MODULE_SHOOTDOWN.get(arch, "none"), "flushed": "pass", "pending": "0"}
+    wrong = [key for key, value in expected.items() if fields.get(key) != value]
+    return "OK_SMP_MODULE_SERVICES did not pass: " + ",".join(wrong) if wrong else None
+
+
 def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = False) -> int:
     fields = hardware_smp_fields(lines)
     if fields is None:
@@ -492,6 +509,11 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
         wanted = " ".join(f"{key}={value}" for key, value in expected.items())
         print(f"debug kernel SMP report mismatch for -smp {cpus}: expected {wanted}, got {reported}", file=sys.stderr)
         return 14
+    if arch in SMP_QEMU_ARCHES:
+        problem = smp_module_services_problem(arch, lines, cpus)
+        if problem:
+            print(f"debug kernel module services for -smp {cpus}: {problem}", file=sys.stderr)
+            return 14
     # How the started CPUs' TSCs agree with the boot CPU's; x86_64 reports it
     # once a secondary started, other profiles read one shared counter.
     tsc = fields.get("tsc")
@@ -584,6 +606,30 @@ def module_mappings_problem(arch: str, lines: list[str]) -> str | None:
     return None
 
 
+# The module-tasks test point (GPU plan K1 rows 8 to 11): kernel tasks on
+# their own stacks through the profile's context switch, waits, timers, work
+# queues and RCU, from a relocated module image.
+MODULE_TASKS_PASS_FIELDS = ("tasks", "sleep", "timed_wait", "interruptible", "mutex", "completion", "workqueue",
+                            "ordered", "unbound_overlap", "delayed", "timer", "rcu")
+
+
+def module_tasks_problem(arch: str, lines: list[str]) -> str | None:
+    found = [line for line in lines if line.startswith("OK_MODULE_TASKS ")]
+    if not found:
+        return "did not report OK_MODULE_TASKS"
+    fields = parse_fields(found[-1])
+    if fields.get("scope") != "hardware" or fields.get("arch") != arch:
+        return f"reported OK_MODULE_TASKS for scope={fields.get('scope')} arch={fields.get('arch')}"
+    failed = [name for name in MODULE_TASKS_PASS_FIELDS if fields.get(name) != "pass"]
+    wrong = [key for key, value in (("canary", "intact"), ("frames", "balanced"), ("refusals", "9"))
+             if fields.get(key) != value]
+    if int(fields.get("switches", "0")) < 100 or int(fields.get("grace_periods", "0")) < 3:
+        wrong.append("switches/grace_periods")
+    if failed or wrong:
+        return "module tasks check did not pass: " + ",".join(failed + wrong)
+    return None
+
+
 def module_loader_problem(arch: str, lines: list[str]) -> str | None:
     found = [line for line in lines if line.startswith("OK_MODULE_LOADER ")]
     if not found:
@@ -646,7 +692,7 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
         return 7
 
     problem = (module_loader_problem(arch, lines) or module_services_problem(arch, lines) or
-               module_mappings_problem(arch, lines))
+               module_mappings_problem(arch, lines) or module_tasks_problem(arch, lines))
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
@@ -702,6 +748,7 @@ def write_summary(
         "OK_MODULE_LOADER",
         "OK_MODULE_SERVICES",
         "OK_MODULE_MAPPINGS",
+        "OK_MODULE_TASKS",
         "OK_NETDEV",
         "OK_SOCK",
         "OK_BLOCK",
@@ -758,7 +805,8 @@ def write_summary(
         for marker, prefix in (("OK_SMP_HOTPLUG_BOOT", "smp.hotplug_boot"), ("OK_SMP_HOTPLUG", "smp.hotplug"),
                                ("OK_SMP_CODE_SYNC", "smp.code_sync"), ("OK_MODULE_LOADER", "module_loader"),
                                ("OK_MODULE_SERVICES", "module_services"),
-                               ("OK_MODULE_MAPPINGS", "module_mappings")):
+                               ("OK_MODULE_MAPPINGS", "module_mappings"),
+                               ("OK_MODULE_TASKS", "module_tasks")):
             fields = next((parse_fields(line) for line in reversed(lines) if line.startswith(marker + " ")), {})
             for key in sorted(fields):
                 handle.write(f"{prefix}.{key}={fields[key]}\n")

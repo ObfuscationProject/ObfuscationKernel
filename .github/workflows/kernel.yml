@@ -36,6 +36,7 @@ jobs:
           - slab
           - module_memory
           - kernel_mappings
+          - kernel_tasks
           - page_cache
           - native_page_pool
           - native_mapping_pages

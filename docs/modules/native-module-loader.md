@@ -327,7 +327,9 @@ needed:
   RAM with 2 MiB identity blocks shared with the kernel image, MIPS runs in
   unmapped KSEG0/CKSEG0, LoongArch through direct-map windows, RISC-V in
   M-mode without translation and PowerPC through a few large TLB1 entries.
-  Protecting module pages needs a kernel mapping layer first.
+  Protecting module pages needs a kernel mapping layer first. GPU stage K1
+  added one for module mappings on x86_64, aarch64 and ppc
+  (`module-services.md`, row 3); module images are not placed through it yet.
 - Module signatures, module parameters and an unload request from user space
   (the `load_module` system call reaches `load_file`; there is no unload call).
 - Liveness checks for kernel registries other than interrupt lines (timers,

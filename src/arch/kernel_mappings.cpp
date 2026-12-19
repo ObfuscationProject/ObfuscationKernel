@@ -126,9 +126,12 @@ Result<KernelWindow> Ops::prepare()
     for (usize i = 0; i < window_tables; ++i)
     {
         const u64 table = reinterpret_cast<uptr>(&window_storage[i][0]) | present | writable;
-        if (directory[directory_first + i] != 0 && directory[directory_first + i] != table)
+        // The walker sets the accessed bit in an entry it used: compare the table.
+        const u64 current = directory[directory_first + i];
+        if (current == 0)
+            store_entry(directory[directory_first + i], table);
+        else if ((current & (address_mask | present | large)) != (table & (address_mask | present)))
             return Status::busy("the kernel mapping window's directory entries are in use");
-        store_entry(directory[directory_first + i], table);
     }
     flush_all_local();
     return KernelWindow{Traits::window_base, Traits::window_pages};

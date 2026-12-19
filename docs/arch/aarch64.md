@@ -38,6 +38,12 @@ slot table is fixed (`fixed_space_slots`) and its storage never moves, so the
 entry path looks a space up under `spaces_lock` without the kernel lock.
 Application backing pages belong to the caller; the backend owns page tables
 only.
+Every root also links the kernel mapping window (`0x80000000`, 64 MiB of
+4 KiB pages, `docs/modules/module-services.md`) at entry 2. The MAIR adds
+Normal non-cacheable (index 2) and Device-nGnRE (index 3) for it. The window's
+first mapping turns the kernel's own translation (`kernel_root`, MMU and both
+caches) on when `initialize()` has not run yet, as in debug kernels whose test
+points map before the runtime starts; `initialize()` then accepts that state.
 The initial identity layout assumes QEMU virt RAM in `[0x40000000, 0x80000000)`
 and MMIO below `0x10000000`; it does not discover memory from a device tree.
 GICv3, SVE and general physical-page allocation remain future work. This is a native mechanism, not a claim of complete POSIX conformance.

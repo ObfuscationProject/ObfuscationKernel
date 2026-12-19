@@ -1,0 +1,638 @@
+// Blocking kernel contexts for native modules (ok/sched/kernel_tasks.hpp, GPU
+// plan K1 rows 8 to 11) on the host: tasks on ucontext stacks behind the
+// TaskSwitch concept, the host clock behind TaskPlatform. The main thread is
+// the task CPU (CPU 0) outside any task; in the race build, host threads are
+// further CPUs that wake tasks, contend for mutexes and read RCU-protected
+// data while tasks update it. scope=model: no kernel stack switch, timer
+// interrupt or IPI runs here; the in-guest module-tasks test point is the
+// execution check.
+
+#include "ok/sched/kernel_tasks.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <ucontext.h>
+#include <vector>
+#if defined(OK_HOSTED_LOCK_MODEL)
+#include "hosted_race.hpp"
+#endif
+
+using namespace ok;
+using namespace ok::sched;
+
+#define CHECK(condition)                                                                                   \
+    do                                                                                                     \
+    {                                                                                                      \
+        if (!static_cast<bool>(condition))                                                                 \
+        {                                                                                                  \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
+            std::abort();                                                                                  \
+        }                                                                                                  \
+    } while (false)
+
+namespace
+{
+
+constexpr usize stack_size = 256 * 1024;
+
+// A context is a ucontext_t the TaskContext's sp points to.
+struct HostedSwitch
+{
+    static ucontext_t *context_of(TaskContext &context)
+    {
+        if (context.sp == 0)
+            context.sp = reinterpret_cast<uptr>(new ucontext_t{});
+        return reinterpret_cast<ucontext_t *>(context.sp);
+    }
+    static void entry(unsigned high, unsigned low, unsigned fhigh, unsigned flow)
+    {
+        auto *argument = reinterpret_cast<void *>((std::uintptr_t{high} << 32) | low);
+        auto *start = reinterpret_cast<void (*)(void *)>((std::uintptr_t{fhigh} << 32) | flow);
+        start(argument);
+        std::abort();
+    }
+    static void prepare(TaskContext &to, uptr top, void (*start)(void *), void *argument)
+    {
+        auto *context = context_of(to);
+        CHECK(getcontext(context) == 0);
+        context->uc_stack.ss_sp = reinterpret_cast<void *>(top - stack_size + 64);
+        context->uc_stack.ss_size = stack_size - 64;
+        context->uc_link = nullptr;
+        const auto a = reinterpret_cast<std::uintptr_t>(argument);
+        const auto f = reinterpret_cast<std::uintptr_t>(start);
+        makecontext(context, reinterpret_cast<void (*)()>(&entry), 4, static_cast<unsigned>(a >> 32),
+                    static_cast<unsigned>(a), static_cast<unsigned>(f >> 32), static_cast<unsigned>(f));
+    }
+    static void switch_to(TaskContext &from, TaskContext &to)
+    {
+        CHECK(swapcontext(context_of(from), context_of(to)) == 0);
+    }
+};
+static_assert(TaskSwitch<HostedSwitch>);
+
+struct ModelPlatform
+{
+    static inline std::atomic<u32> online{1};
+    static inline std::atomic<u64> kicks{0};
+    static u64 now_ns()
+    {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count());
+    }
+    static smp::CpuId cpu()
+    {
+        return smp::current_cpu();
+    }
+    static u32 online_mask()
+    {
+        return online.load();
+    }
+    static void kick(smp::CpuId)
+    {
+        kicks.fetch_add(1);
+    }
+    static void relax()
+    {
+        std::this_thread::yield();
+    }
+    static void synchronize_code()
+    {
+    }
+};
+static_assert(TaskPlatform<ModelPlatform>);
+
+using Tasks = BasicKernelTasks<FifoTaskPolicy, HostedSwitch, ModelPlatform>;
+Tasks tasks;
+
+struct Owned
+{
+    KernelTask task{};
+    void *stack{nullptr};
+};
+
+KernelTask &spawn(KernelTaskEntry entry, void *argument, std::string_view name = "model")
+{
+    auto *owned = new Owned{};
+    owned->stack = std::aligned_alloc(64, stack_size);
+    CHECK(owned->stack != nullptr);
+    CHECK(tasks.create(owned->task, reinterpret_cast<uptr>(owned->stack), stack_size, entry, argument, name, 1, owned));
+    return owned->task;
+}
+
+int finish(KernelTask &task)
+{
+    auto code = tasks.stop(task);
+    CHECK(code);
+    CHECK(tasks.release(task));
+    auto *owned = static_cast<Owned *>(task.storage);
+    delete reinterpret_cast<ucontext_t *>(task.context.sp);
+    std::free(owned->stack);
+    delete owned;
+    return code.value();
+}
+
+u64 now()
+{
+    return ModelPlatform::now_ns();
+}
+constexpr u64 ms = 1'000'000;
+
+// Drives the task CPU until `condition` holds.
+template <typename Condition> void drive(Condition condition)
+{
+    while (!condition())
+        if (!tasks.run_pending())
+            std::this_thread::yield();
+}
+
+// ---- Tasks and wait queues ----------------------------------------------------
+
+void lifecycle()
+{
+    auto &returns = spawn([](void *) { return 7; }, nullptr, "returns");
+    CHECK(tasks.known(&returns) && returns.state == KernelTaskState::created);
+    CHECK(tasks.wake(returns) && returns.state == KernelTaskState::ready);
+    drive([&] { return returns.state == KernelTaskState::exited; });
+    CHECK(finish(returns) == 7);
+    // A task stopped before it ran never runs.
+    static bool ran = false;
+    auto &never = spawn([](void *) {
+        ran = true;
+        return 1;
+    }, nullptr);
+    CHECK(finish(never) == -4 && !ran);
+    CHECK(tasks.statistics().live == 0 && tasks.statistics().canary_failures == 0);
+}
+
+struct Flag
+{
+    TaskWaitQueue queue{};
+    std::atomic<bool> set{false};
+    Status result{};
+    u64 waited{0};
+};
+
+void wait_queues()
+{
+    static Flag flag;
+    auto &waiter = spawn([](void *) {
+        flag.result = tasks.wait(flag.queue, [](void *) { return flag.set.load(); }, nullptr,
+                                 WaitMode::uninterruptible, wait_forever);
+        return 3;
+    }, nullptr);
+    tasks.wake(waiter);
+    drive([&] { return flag.queue.head != nullptr; });
+    CHECK(waiter.state == KernelTaskState::blocked);
+    // A wake without the condition puts it back to sleep.
+    CHECK(tasks.wake_up(flag.queue, 0) == 1);
+    drive([&] { return flag.queue.head != nullptr && waiter.state == KernelTaskState::blocked; });
+    flag.set = true;
+    CHECK(tasks.wake_up(flag.queue, 0) == 1);
+    drive([&] { return waiter.state == KernelTaskState::exited; });
+    CHECK(flag.result && finish(waiter) == 3);
+
+    // Timed wait from a task: at least the timeout.
+    static Flag timed;
+    auto &sleeper = spawn([](void *) {
+        const u64 start = now();
+        timed.result = tasks.wait(timed.queue, [](void *) { return false; }, nullptr, WaitMode::uninterruptible,
+                                  20 * ms);
+        timed.waited = now() - start;
+        return 0;
+    }, nullptr);
+    tasks.wake(sleeper);
+    drive([&] { return sleeper.state == KernelTaskState::exited; });
+    CHECK(timed.result.code() == StatusCode::would_block && timed.waited >= 20 * ms);
+    CHECK(timed.queue.head == nullptr);
+    finish(sleeper);
+
+    // Interruptible wait ended by stop.
+    static Flag interrupted;
+    auto &stoppable = spawn([](void *) {
+        interrupted.result = tasks.wait(interrupted.queue, [](void *) { return false; }, nullptr,
+                                        WaitMode::interruptible, wait_forever);
+        return tasks.should_stop() ? 11 : 12;
+    }, nullptr);
+    tasks.wake(stoppable);
+    drive([&] { return stoppable.state == KernelTaskState::blocked; });
+    CHECK(finish(stoppable) == 11 && interrupted.result.code() == StatusCode::interrupted);
+
+    // A non-task wait on the task CPU drives the tasks it waits for.
+    static Flag driven;
+    auto &setter = spawn([](void *) {
+        CHECK(tasks.sleep(5 * ms));
+        driven.set = true;
+        tasks.wake_up(driven.queue, 0);
+        return 0;
+    }, nullptr);
+    tasks.wake(setter);
+    const u64 start = now();
+    CHECK(tasks.wait(driven.queue, [](void *) { return driven.set.load(); }, nullptr, WaitMode::uninterruptible,
+                     wait_forever));
+    CHECK(now() - start >= 5 * ms && tasks.statistics().drives > 0);
+    drive([&] { return setter.state == KernelTaskState::exited; });
+    finish(setter);
+    // Timeout outside a task.
+    CHECK(tasks.wait(driven.queue, [](void *) { return false; }, nullptr, WaitMode::uninterruptible, 3 * ms).code() ==
+          StatusCode::would_block);
+    CHECK(tasks.wait(driven.queue, nullptr, nullptr, WaitMode::uninterruptible, 0).code() ==
+          StatusCode::invalid_argument);
+}
+
+// ---- Mutexes and completions -----------------------------------------------------
+
+KernelMutex shared_mutex;
+u32 shared_counter = 0;
+
+int increment(void *)
+{
+    for (int i = 0; i < 100; ++i)
+    {
+        CHECK(tasks.lock(shared_mutex, WaitMode::uninterruptible));
+        const u32 seen = shared_counter;
+        tasks.yield(); // The other task runs while this one holds the mutex.
+        shared_counter = seen + 1;
+        CHECK(tasks.unlock(shared_mutex));
+    }
+    return 0;
+}
+
+void mutexes()
+{
+    auto &a = spawn(&increment, nullptr);
+    auto &b = spawn(&increment, nullptr);
+    tasks.wake(a);
+    tasks.wake(b);
+    drive([&] { return a.state == KernelTaskState::exited && b.state == KernelTaskState::exited; });
+    CHECK(shared_counter == 200 && shared_mutex.contentions > 0 && shared_mutex.owner == nullptr);
+    finish(a);
+    finish(b);
+    // Ownership: unlock by a non-owner is refused; relocking is refused.
+    CHECK(tasks.try_lock(shared_mutex) && !tasks.try_lock(shared_mutex));
+    CHECK(tasks.lock(shared_mutex, WaitMode::uninterruptible).code() == StatusCode::busy);
+    static KernelMutex held;
+    auto &holder = spawn([](void *) {
+        CHECK(tasks.lock(held, WaitMode::uninterruptible));
+        CHECK(tasks.sleep(2 * ms));
+        CHECK(tasks.unlock(held));
+        return 0;
+    }, nullptr);
+    tasks.wake(holder);
+    drive([&] { return held.owner != nullptr; });
+    CHECK(tasks.unlock(held).code() == StatusCode::denied);
+    // A non-task lock on the task CPU drives the holder until it unlocks.
+    CHECK(tasks.lock(held, WaitMode::uninterruptible) && tasks.unlock(held));
+    finish(holder);
+    CHECK(tasks.unlock(shared_mutex));
+}
+
+void completions()
+{
+    static Completion done;
+    static std::atomic<int> woke{0};
+    KernelTaskEntry waiter = [](void *) {
+        CHECK(tasks.wait_for(done, WaitMode::uninterruptible, wait_forever));
+        woke.fetch_add(1);
+        return 0;
+    };
+    auto &a = spawn(waiter, nullptr);
+    auto &b = spawn(waiter, nullptr);
+    tasks.wake(a);
+    tasks.wake(b);
+    drive([&] { return a.state == KernelTaskState::blocked && b.state == KernelTaskState::blocked; });
+    tasks.complete(done, false);
+    drive([&] { return woke.load() == 1; });
+    CHECK(tasks.run_pending() || true);
+    CHECK(woke.load() == 1);
+    tasks.complete(done, true);
+    drive([&] { return woke.load() == 2; });
+    finish(a);
+    finish(b);
+    CHECK(tasks.try_wait(done) && tasks.try_wait(done)); // complete_all stays done.
+    static Completion never;
+    CHECK(tasks.wait_for(never, WaitMode::uninterruptible, 2 * ms).code() == StatusCode::would_block);
+    CHECK(!tasks.try_wait(never));
+}
+
+// ---- Timers ---------------------------------------------------------------------------
+
+void timers()
+{
+    static std::vector<int> order;
+    static std::array<KernelTimer, 3> timer{};
+    for (int i = 0; i < 3; ++i)
+    {
+        timer[i].callback = [](KernelTimer *t) { order.push_back(static_cast<int>(reinterpret_cast<intptr_t>(t->data))); };
+        timer[i].data = reinterpret_cast<void *>(static_cast<intptr_t>(i));
+    }
+    const u64 base = now();
+    CHECK(!tasks.arm_timer(timer[0], base + 6 * ms, 2));
+    CHECK(!tasks.arm_timer(timer[1], base + 2 * ms, 2));
+    CHECK(!tasks.arm_timer(timer[2], base + 4 * ms, 2));
+    CHECK(tasks.armed_timers(2) == 3);
+    CHECK(tasks.arm_timer(timer[2], base + 3 * ms, 2)); // Re-armed.
+    CHECK(tasks.cancel_timer(timer[0]) && !tasks.cancel_timer(timer[0]));
+    drive([&] { return order.size() == 2; });
+    CHECK(order[0] == 1 && order[1] == 2 && now() - base >= 3 * ms);
+    CHECK(tasks.armed_timers(2) == 0 && timer[1].state == TimerState::idle);
+    CHECK(tasks.cancel_timer_sync(timer[1]) && !tasks.cancel_timer_sync(timer[1]).value());
+    // A callback may not wait.
+    static Status inside{};
+    static KernelTimer waits{};
+    waits.callback = [](KernelTimer *) { inside = tasks.sleep(1 * ms); };
+    tasks.arm_timer(waits, now(), 2);
+    drive([&] { return waits.state == TimerState::idle && tasks.statistics().timers_fired >= 3; });
+    CHECK(inside.code() == StatusCode::denied);
+    // Sleeping outside a task, on the task CPU.
+    const u64 start = now();
+    CHECK(tasks.sleep(4 * ms) && now() - start >= 4 * ms);
+}
+
+// ---- Work queues -----------------------------------------------------------------------
+
+struct Worker
+{
+    ModuleWorkQueue *queue;
+    usize index;
+};
+
+ModuleWorkQueue *make_queue(WorkQueueKind kind, usize workers)
+{
+    auto *queue = new ModuleWorkQueue{};
+    std::array<KernelTask *, work_queue_max_active> created{};
+    for (usize i = 0; i < workers; ++i)
+    {
+        auto *argument = new Worker{queue, i};
+        created[i] = &spawn([](void *data) {
+            auto *worker = static_cast<Worker *>(data);
+            return tasks.run_worker(*worker->queue, worker->index);
+        }, argument, "worker");
+    }
+    CHECK(tasks.start_work_queue(*queue, kind, {created.data(), workers}, 3));
+    return queue;
+}
+
+void destroy_queue(ModuleWorkQueue *queue)
+{
+    CHECK(tasks.stop_work_queue(*queue));
+    for (usize i = 0; i < queue->workers; ++i)
+    {
+        CHECK(tasks.release(*queue->worker[i]));
+        auto *owned = static_cast<Owned *>(queue->worker[i]->storage);
+        delete static_cast<Worker *>(owned->task.argument);
+        delete reinterpret_cast<ucontext_t *>(owned->task.context.sp);
+        std::free(owned->stack);
+        delete owned;
+    }
+    delete queue;
+}
+
+std::vector<int> ran_items;
+void record(WorkItem *item)
+{
+    CHECK(tasks.sleep(1 * ms)); // Items may sleep.
+    ran_items.push_back(static_cast<int>(reinterpret_cast<intptr_t>(item->data)));
+}
+
+void work_queues()
+{
+    // Ordered: one at a time, in queueing order.
+    auto *ordered = make_queue(WorkQueueKind::ordered, 1);
+    std::array<WorkItem, 6> items{};
+    for (int i = 0; i < 6; ++i)
+    {
+        items[i].function = &record;
+        items[i].data = reinterpret_cast<void *>(static_cast<intptr_t>(i));
+        CHECK(tasks.queue_work(*ordered, items[i]));
+    }
+    CHECK(!tasks.queue_work(*ordered, items[0])); // Pending already.
+    CHECK(tasks.flush(*ordered));
+    CHECK(ran_items.size() == 6);
+    for (int i = 0; i < 6; ++i)
+        CHECK(ran_items[i] == i);
+    // cancel_work_sync of a pending item.
+    ran_items.clear();
+    WorkItem blocker{}, victim{};
+    static Completion gate;
+    blocker.function = [](WorkItem *) { CHECK(tasks.wait_for(gate, WaitMode::uninterruptible, wait_forever)); };
+    victim.function = &record;
+    CHECK(tasks.queue_work(*ordered, blocker) && tasks.queue_work(*ordered, victim));
+    drive([&] { return ordered->running[0] == &blocker; });
+    CHECK(tasks.cancel_work_sync(victim).value() == true);
+    tasks.complete(gate, false);
+    CHECK(tasks.flush_work(blocker));
+    CHECK(ran_items.empty());
+
+    // Unbound: two items overlap (one waits for what the other completes).
+    auto *unbound = make_queue(WorkQueueKind::unbound, 2);
+    static Completion handoff;
+    static std::atomic<int> both{0};
+    WorkItem first{}, second{};
+    first.function = [](WorkItem *) {
+        CHECK(tasks.wait_for(handoff, WaitMode::uninterruptible, wait_forever));
+        both.fetch_add(1);
+    };
+    second.function = [](WorkItem *) {
+        tasks.complete(handoff, false);
+        both.fetch_add(1);
+    };
+    CHECK(tasks.queue_work(*unbound, first) && tasks.queue_work(*unbound, second));
+    CHECK(tasks.flush(*unbound) && both.load() == 2);
+
+    // Delayed work: runs after its delay; a cancelled one never runs.
+    static u64 ran_at = 0;
+    DelayedWork later{}, cancelled{};
+    later.work.function = [](WorkItem *) { ran_at = now(); };
+    cancelled.work.function = &record;
+    const u64 start = now();
+    CHECK(tasks.queue_delayed(*unbound, later, 10 * ms, 3));
+    CHECK(tasks.queue_delayed(*unbound, cancelled, 5 * ms, 3));
+    CHECK(!tasks.queue_delayed(*unbound, cancelled, 5 * ms, 3));
+    CHECK(tasks.cancel_delayed_sync(cancelled).value());
+    CHECK(tasks.modify_delayed(*unbound, later, 12 * ms, 3));
+    drive([&] { return ran_at != 0; });
+    CHECK(ran_at - start >= 12 * ms && ran_items.empty());
+    CHECK(tasks.flush(*unbound));
+    CHECK(!tasks.cancel_delayed_sync(later).value());
+
+    destroy_queue(ordered);
+    destroy_queue(unbound);
+    CHECK(tasks.statistics().live == 0);
+}
+
+// ---- RCU ---------------------------------------------------------------------------------
+
+void rcu()
+{
+    static std::atomic<int> callbacks{0};
+    static RcuHead head{};
+    const u64 periods = tasks.grace_periods();
+    tasks.call_rcu(head, [](RcuHead *) { callbacks.fetch_add(1); }, 4);
+    CHECK(tasks.pending_callbacks(4) == 1);
+    CHECK(tasks.rcu_barrier());
+    CHECK(callbacks.load() == 1 && tasks.pending_callbacks(4) == 0 && tasks.grace_periods() > periods);
+    // synchronize_rcu from a task and from outside.
+    auto &syncer = spawn([](void *) {
+        CHECK(tasks.synchronize_rcu());
+        return 0;
+    }, nullptr);
+    tasks.wake(syncer);
+    drive([&] { return syncer.state == KernelTaskState::exited; });
+    finish(syncer);
+    CHECK(tasks.synchronize_rcu());
+    // A second online CPU that never reports holds the period open; its
+    // idle state or a report ends it.
+    ModelPlatform::online = 3;
+    const u64 before = tasks.grace_periods();
+    static RcuHead held{};
+    tasks.call_rcu(held, [](RcuHead *) { callbacks.fetch_add(1); }, 4);
+    for (int i = 0; i < 50; ++i)
+        tasks.run_pending();
+    CHECK(callbacks.load() == 1);
+    {
+        const smp::ScopedHostedCpu other(1);
+        tasks.report_quiescent();
+    }
+    drive([&] { return callbacks.load() == 2; });
+    CHECK(tasks.grace_periods() > before);
+    {
+        const smp::ScopedHostedCpu other(1);
+        tasks.enter_idle();
+    }
+    CHECK(tasks.synchronize_rcu());
+    {
+        const smp::ScopedHostedCpu other(1);
+        tasks.leave_idle();
+    }
+    ModelPlatform::online = 1;
+    // A read-side section refuses to block.
+    tasks.read_lock();
+    CHECK(tasks.sleep(1 * ms).code() == StatusCode::denied);
+    tasks.read_unlock();
+    CHECK(tasks.statistics().read_side_blocks == 1);
+}
+
+#if defined(OK_HOSTED_LOCK_MODEL)
+// Three host CPUs and the task CPU at once: other CPUs complete what tasks
+// wait for, lock a mutex tasks hold, and read an RCU-protected object that a
+// task replaces and poisons after synchronize_rcu. No reader ever sees a
+// poisoned object, no increment is lost.
+struct Object
+{
+    std::atomic<u32> alive{0};
+};
+std::atomic<Object *> published{nullptr};
+std::atomic<bool> stop_readers{false};
+std::atomic<u64> poisoned_reads{0}, reads{0};
+KernelMutex race_mutex;
+u64 race_counter = 0;
+Completion race_ping;
+std::atomic<u32> pings{0};
+
+void concurrent()
+{
+    ModelPlatform::online = 0xf;
+    published = new Object{};
+    published.load()->alive = 1;
+    auto &updater = spawn([](void *) {
+        for (int round = 0; round < 200; ++round)
+        {
+            auto *fresh = new Object{};
+            fresh->alive = 1;
+            auto *old = published.exchange(fresh);
+            CHECK(tasks.synchronize_rcu());
+            old->alive = 0xdead; // Poison, then free: no reader may still hold it (ASan sees a late read).
+            delete old;
+            CHECK(tasks.lock(race_mutex, WaitMode::uninterruptible));
+            ++race_counter;
+            CHECK(tasks.unlock(race_mutex));
+            CHECK(tasks.wait_for(race_ping, WaitMode::uninterruptible, wait_forever));
+        }
+        return 0;
+    }, nullptr);
+    tasks.wake(updater);
+    std::atomic<bool> done{false};
+    std::thread cpu0([&] {
+        const smp::ScopedHostedCpu scoped(0);
+        while (!done.load())
+            if (!tasks.run_pending())
+                std::this_thread::yield();
+    });
+    test::race(3, [&](unsigned cpu) {
+        test::Sequence random{cpu * 7919u};
+        while (!stop_readers.load())
+        {
+            tasks.read_lock();
+            auto *object = published.load();
+            for (int i = 0; i < 8; ++i)
+                if (object->alive.load() != 1)
+                    poisoned_reads.fetch_add(1);
+            tasks.read_unlock();
+            reads.fetch_add(1);
+            tasks.report_quiescent();
+            tasks.poll_grace_period();
+            if (random.next() % 4 == 0)
+            {
+                CHECK(tasks.lock(race_mutex, WaitMode::uninterruptible));
+                ++race_counter;
+                CHECK(tasks.unlock(race_mutex));
+            }
+            if (cpu == 1)
+            {
+                tasks.complete(race_ping, false);
+                pings.fetch_add(1);
+            }
+            if (cpu == 2 && random.next() % 16 == 0)
+            {
+                tasks.enter_idle();
+                std::this_thread::yield();
+                tasks.leave_idle();
+            }
+            if (updater.state == KernelTaskState::exited)
+                stop_readers = true;
+        }
+    });
+    done = true;
+    cpu0.join();
+    CHECK(updater.state == KernelTaskState::exited);
+    {
+        const smp::ScopedHostedCpu scoped(0);
+        finish(updater);
+    }
+    CHECK(poisoned_reads.load() == 0 && reads.load() > 0);
+    delete published.exchange(nullptr);
+    CHECK(race_counter >= 200 && race_mutex.owner == nullptr);
+    CHECK(ModelPlatform::kicks.load() > 0); // Wakes from other CPUs kick the task CPU.
+    CHECK(test::lock_violations() == 0);
+    ModelPlatform::online = 1;
+    std::printf("race: reads=%llu grace_periods=%llu pings=%u\n", static_cast<unsigned long long>(reads.load()),
+                static_cast<unsigned long long>(tasks.grace_periods()), pings.load());
+}
+#endif
+
+} // namespace
+
+int main()
+{
+    lifecycle();
+    wait_queues();
+    mutexes();
+    completions();
+    timers();
+    work_queues();
+    rcu();
+    CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
+#if defined(OK_HOSTED_LOCK_MODEL)
+    concurrent();
+    std::puts("kernel tasks race model: pass");
+#else
+    std::puts("kernel tasks model: pass");
+#endif
+    return 0;
+}

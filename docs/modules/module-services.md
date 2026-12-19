@@ -1,10 +1,10 @@
 # Kernel services for native modules
 
 Native modules (`native-module-loader.md`) call these kernel exports at run
-time. They are the first part of stage K1 of the GPU plan
-(`docs/plans/GPU.md`, branch `docs/graphics-plan`). That plan's Linux kernel-API
-compatibility layer and the DRM modules it serves need kernel memory, page
-runs and DMA.
+time. They are stage K1 of the GPU plan (`docs/plans/GPU.md`, branch
+`docs/graphics-plan`). That plan's Linux kernel-API compatibility layer and
+the DRM modules it serves need kernel memory, page runs, kernel mappings,
+DMA and contexts that can sleep.
 
 | GPU plan row | Status here | Exports |
 | --- | --- | --- |
@@ -13,11 +13,11 @@ runs and DMA.
 | 6 DMA, identity domain | done | `native_module_dma_map`, `native_module_dma_unmap`, `native_module_dma_sync_for_device`, `native_module_dma_sync_for_cpu`, `native_module_dma_allocate_coherent`, `native_module_dma_free_coherent`, `native_module_dma_coherent` |
 | Module-to-module imports | done | `OK_MODULE_REQUIRES` (see `native-module-loader.md`) |
 | 3 vmap, `ioremap`, write-combining | done: a kernel window on x86_64, aarch64 and ppc; direct aliases (contiguous arrays only) on the other seven | `native_module_vmap`, `native_module_vunmap`, `native_module_ioremap`, `native_module_iounmap`, `native_module_mapping_grant`, `native_module_kernel_translation` |
-| 8 Kernel threads, work queues | not yet | needs sleeping kernel contexts |
-| 9 Timers, `msleep` | not yet | the same |
-| 10 Mutexes, wait queues, completions | not yet | the same |
-| 11 RCU support | not yet | needs per-CPU quiescent-state reports |
-| 13 User copies | not yet | needs a calling process, which K2's module character devices supply |
+| 8 Kernel threads, work queues | done (tasks on CPU 0) | `native_module_task_create`, `_task_wake`, `_task_stop`, `_task_should_stop`, `_task_current`, `_task_yield`, `_may_wait`; `native_module_workqueue_create`, `_workqueue_destroy`, `_queue_work`, `_queue_delayed_work`, `_mod_delayed_work`, `_flush_workqueue`, `_flush_work`, `_cancel_work_sync`, `_cancel_delayed_work`, `_cancel_delayed_work_sync` |
+| 9 Timers, `msleep` | done (tick resolution) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
+| 10 Mutexes, wait queues, completions | done | `native_module_wait_event`, `_wake_up`, `_complete`, `_complete_all`, `_wait_for_completion`, `_try_wait_for_completion`, `_mutex_lock`, `_mutex_trylock`, `_mutex_unlock` |
+| 11 RCU support | done | `native_module_rcu_read_lock`, `_rcu_read_unlock`, `_synchronize_rcu`, `_call_rcu`, `_rcu_barrier` |
+| 13 User copies | moved to K2 | needs a calling process, which K2's module character devices supply (below) |
 
 The declarations live in `ok/core/module_services.hpp`. The implementation
 is `ok::memory::ModuleMemory` (`ok/memory/module_memory.hpp`,
@@ -327,10 +327,14 @@ No device performs DMA in the services test. A leaked allocation leading to `def
 is covered by the loader's rule, not executed in the guest: it would leave the
 slot and the frames behind.
 
-## Rows 8 to 11: design of blocking kernel contexts
+## Rows 8 to 11: blocking kernel contexts
 
-This section is the design the implementation follows; the export tables
-below list what exists.
+This section is the design the implementation follows (written before it):
+`ok/sched/kernel_tasks.hpp` (the template, `BasicKernelTasks`),
+`ok/arch/task_switch.hpp` and `src/arch/task_switch.cpp` (the switch per
+profile), `src/core/module_tasks.cpp` (the kernel's instance, the glue that
+charges tasks and work queues to the module, the loop hooks of
+`ok/sched/kernel_task_loop.hpp` and the exports).
 
 ### What the kernel has
 
@@ -363,9 +367,8 @@ yields or exits:
   switch.
 - One task CPU in K1. Tasks run on CPU 0 (`interrupt::event_consumer`),
   from its kernel loop with the kernel lock released, after the bottom
-  halves (`run_kernel_tasks`). Placement is a static policy
-  (`TaskPlacement`), so a later stage can give each CPU a runner without
-  changing callers. Wakes may come from any CPU (a bottom half, another
+  halves (`run_kernel_tasks`). The task CPU is a constant of the template
+  (`task_cpu`); a runner per CPU is later work that changes no caller. Wakes may come from any CPU (a bottom half, another
   task, a timer) and are SMP-safe: a wake from another CPU sends CPU 0 an
   IPI, which ends its idle wait.
 - The switch is a per-profile assembly routine (`src/arch/task_switch.cpp`)
@@ -465,6 +468,48 @@ mutex), `module_tasks` (55, task states and the ready queue) and
 `module_timers` (57). A wake takes `module_wait` then `module_tasks`;
 callbacks run with no lock held; IPIs are sent after the locks are dropped.
 
+### Evidence
+
+Hosted model, `scripts/test_kernel_tasks.py --sanitize` (scope=model): the
+template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
+`TaskPlatform`, with the main thread as CPU 0 outside any task:
+
+- start, a task stopped before it ran (-4), a wake without the condition
+  (the task sleeps again), timed waits (at least the timeout),
+  interruptible waits ended by stop, non-task waits that drive the task CPU;
+- a mutex two tasks contend for across yields (no lost increment,
+  contention counted), non-owner unlock and relock refused, a non-task lock
+  that drives the holder;
+- completions (one wake, complete_all), timeouts;
+- timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
+  refused;
+- ordered queues in order, cancel of a pending item, an unbound queue whose
+  two items overlap, delayed work after its delay, cancel and modify;
+- RCU callbacks after a period, barriers, synchronize in and outside a task,
+  a second online CPU that holds a period open until it reports or idles, a
+  read-side section that refuses to block.
+
+The race build (`OK_HOSTED_LOCK_MODEL`, `OK_LOCK_DEBUG`) runs CPU 0's loop on
+one host thread and three more CPUs that complete what a task waits for,
+contend for its mutex and read an object the task replaces, poisons and
+frees after each `synchronize_rcu` (AddressSanitizer would see a late read);
+no reader saw a poisoned object and no increment was lost.
+
+In-guest (scope=hardware), the debug kernel's `module-tasks` test point
+loads `ok-fixture-tasks` (`tests/kernel/modules/tasks.cpp`,
+`tasks_fixture.hpp`) and calls it on CPU 0 outside any task, so the module's
+waits drive its tasks through the profile's switch. Nine tasks sleep, wait
+with a timeout, wait interruptibly until stopped, contend for a mutex across
+50 yields each, wait on a completion, run ordered and unbound work items and
+synchronize RCU; a timer fires and a cancelled one does not; delayed work
+runs after 30 ms and a cancelled item never runs; a callback's wait and a
+read-side wait are refused; nine more refusals. The kernel checks results,
+lower bounds on every sleep and timeout, at least 100 task switches, three
+grace periods, intact stack canaries, empty accounts, timers and callbacks,
+and every frame back after unload. It prints `OK_MODULE_TASKS
+scope=hardware ...`; `scripts/qemu_test.py` requires it on all ten
+profiles.
+
 ### Row 13: user copies move to K2
 
 Module code runs only from the loader (`init`, `exit`, at boot or from
@@ -488,13 +533,11 @@ K2 with the calls that supply the process.
   path for KSEG2/CKSEG2 on MIPS, MPRV or S-mode on RISC-V. Larger windows
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
-- **Rows 8 to 11.** Kernel threads, work queues, timers with callbacks,
-  `msleep`, sleeping mutexes, wait queues, completions and RCU grace periods
-  all need kernel contexts that can block. Today kernel "threads" are
-  scheduler records driven by the kernel tick
-  (`scheduler.md`), and every wait is a user thread's.
-- **Row 13: user copies.** The kernel's copies take an address space
-  (`ok/user/uaccess.hpp`). A module gets one only from a call made by a
-  process: a K2 character-device `ioctl`. The test point runs at boot, before
-  any user address space exists.
+- **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
+  scalability work, not needed for correctness. Timer
+  resolution is the tick. Waits from interrupt bottom halves are not
+  detected (they would drive like other non-task contexts on CPU 0; Linux
+  forbids them). Interruptible waits end only on a stop request until K2's
+  process-context calls bring pending signals. Task stacks have a canary,
+  not a guard page (the x86_64 and aarch64 windows could map one later).
 - Per-device IOMMU domains and bounce buffers (K5).

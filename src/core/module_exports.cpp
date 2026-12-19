@@ -114,6 +114,44 @@ namespace
     OK_MODULE_EXPORT(native_module_dma_allocate_coherent);
     OK_MODULE_EXPORT(native_module_dma_free_coherent);
     OK_MODULE_EXPORT(native_module_dma_coherent);
+    // Blocking contexts (rows 8 to 11): kernel tasks, work queues, timers
+    // and sleeps, wait queues, completions, mutexes, RCU.
+    OK_MODULE_EXPORT(native_module_task_create);
+    OK_MODULE_EXPORT(native_module_task_wake);
+    OK_MODULE_EXPORT(native_module_task_stop);
+    OK_MODULE_EXPORT(native_module_task_should_stop);
+    OK_MODULE_EXPORT(native_module_task_current);
+    OK_MODULE_EXPORT(native_module_task_yield);
+    OK_MODULE_EXPORT(native_module_may_wait);
+    OK_MODULE_EXPORT(native_module_workqueue_create);
+    OK_MODULE_EXPORT(native_module_workqueue_destroy);
+    OK_MODULE_EXPORT(native_module_queue_work);
+    OK_MODULE_EXPORT(native_module_queue_delayed_work);
+    OK_MODULE_EXPORT(native_module_mod_delayed_work);
+    OK_MODULE_EXPORT(native_module_flush_workqueue);
+    OK_MODULE_EXPORT(native_module_flush_work);
+    OK_MODULE_EXPORT(native_module_cancel_work_sync);
+    OK_MODULE_EXPORT(native_module_cancel_delayed_work);
+    OK_MODULE_EXPORT(native_module_cancel_delayed_work_sync);
+    OK_MODULE_EXPORT(native_module_timer_arm);
+    OK_MODULE_EXPORT(native_module_timer_cancel);
+    OK_MODULE_EXPORT(native_module_timer_cancel_sync);
+    OK_MODULE_EXPORT(native_module_msleep);
+    OK_MODULE_EXPORT(native_module_usleep_range);
+    OK_MODULE_EXPORT(native_module_wait_event);
+    OK_MODULE_EXPORT(native_module_wake_up);
+    OK_MODULE_EXPORT(native_module_complete);
+    OK_MODULE_EXPORT(native_module_complete_all);
+    OK_MODULE_EXPORT(native_module_wait_for_completion);
+    OK_MODULE_EXPORT(native_module_try_wait_for_completion);
+    OK_MODULE_EXPORT(native_module_mutex_lock);
+    OK_MODULE_EXPORT(native_module_mutex_trylock);
+    OK_MODULE_EXPORT(native_module_mutex_unlock);
+    OK_MODULE_EXPORT(native_module_rcu_read_lock);
+    OK_MODULE_EXPORT(native_module_rcu_read_unlock);
+    OK_MODULE_EXPORT(native_module_synchronize_rcu);
+    OK_MODULE_EXPORT(native_module_call_rcu);
+    OK_MODULE_EXPORT(native_module_rcu_barrier);
 
     // Freestanding C and C++ runtime support.
     OK_MODULE_EXPORT(memcpy);
