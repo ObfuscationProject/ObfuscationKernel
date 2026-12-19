@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 92`;
+- `abi_version`, currently `kernel_module_abi_version == 93`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 92 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 93 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -115,18 +115,20 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
-ABI93 (`fix/seat-input-queue`; planned) changes exported declarations
-against ABI88 (`git diff 92d4885.. -- include/`): in `ok/display/seat.hpp`
+ABI93 (`fix/seat-input-queue`, paired with OS `fix/virtio-input-queue`)
+changes exported declarations against ABI92 (`git diff 0ba8c64.. -- include/`,
+ext4-names-and-sockets over platform-power): in `ok/display/seat.hpp`
 `display::input_queue_capacity` grows from 64 to 512 records, so
 `Seat::InputSlot` and `Seat` grow (8 KiB of queue per input slot, 64 KiB for
 the eight; seat0 is the kernel's `constinit` instance, not a module object),
 and the new `input_drain_batch` and `input_drain_rounds` name the service
 pass's existing bound of 16 batches of 16 records (`display-input.md`).
 `ok_input_device_info.queue_capacity` reports the new value; no UAPI define,
-record or number changes, so UAPI stays 0.17.0. ABI89-92 are claimed by open
-branches (`feat/shared-loader-support`, `feat/linux-desktop-abi`, a branch in
-progress and `fix/ext4-names-and-sockets`), so this branch takes 93 at merge;
-until then it keeps main's 88 in every marker and validates there.
+record or number changes, so UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 93, refuse 84 to
+92 and 94, and keep refusing the older values they listed. The OS requires 93.
 
 ABI92 (`fix/ext4-names-and-sockets`) changes exported declarations against
 ABI91 (`git diff b58c04d.. -- include/`, platform-power over
