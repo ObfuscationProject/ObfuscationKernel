@@ -221,7 +221,11 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.
 - `SchedulerState::check_lookup` accepts the task table or the BKL for
-  `find` and `processes`.
+  `find` and `processes`. A free call that needs its own PCB from its
+  resources uses `user::resources_owner` (`src/user/resources_owner.hpp`):
+  the CPU slot answers the caller's own process, and only another process
+  takes the checked scan. The private PPC and MIPS64 n64 signal states use it
+  when a free mmap, munmap, mprotect or brk replaces the caller's space.
 - `count_bkl_violation(site)` counts a rule with its own condition:
   `PosixService` falling back to the boot resources during an armed dispatch
   for a user caller, or a CPU filling another CPU's slot.
