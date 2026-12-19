@@ -178,7 +178,12 @@ static void attributes()
     expect(fixture({4, 2, 4, 2}), p::Error::duplicate_attribute, "same FP duplicated");
     expect(fixture({8, 1, 8, 1}), p::Error::duplicate_attribute, "same vector duplicated");
     expect(fixture({4, 2, 4, 1}), p::Error::duplicate_attribute, "conflicting FP duplicate");
-    expect(fixture({12, 1}), p::Error::unknown_attribute, "unsupported struct return tag");
+    // The struct-return convention (r3/r4 or memory) is admitted: the
+    // powerpc-eabi compiler marks libstdc++ and musl with r3/r4.
+    require(bool(admit(fixture({12, 1}))), "struct return in r3/r4");
+    require(bool(admit(fixture({4, 10, 12, 2}))), "struct return in memory");
+    expect(fixture({12, 3}), p::Error::unknown_attribute, "unknown struct return value");
+    expect(fixture({12, 1, 12, 1}), p::Error::duplicate_attribute, "struct return duplicated");
     expect(fixture({5, 'x', 0}), p::Error::unknown_attribute, "unknown string attribute");
     expect(fixture({4}), p::Error::invalid_uleb, "missing attribute value");
     expect(fixture({0x84, 0, 2}), p::Error::invalid_uleb, "overlong tag");

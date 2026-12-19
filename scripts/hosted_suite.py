@@ -92,7 +92,6 @@ INPUTS = {
     'ext4_namespace_owner_regressions': 'clean, empty and first-block ext4 images with hashes',
     'ext4_rename_relocation': 'recorded relocation attempt (--attempt)',
     'fat_fs': 'mtools and dosfstools paths (--tools)',
-    'linux_dynamic_exec_x86_64': 'dynamic main and interpreter ELFs built by ObfuscationOS',
     'linux_runtime': 'static Linux ELF (--elf) built by ObfuscationOS',
     'native_object_isolation': 'toolchain root and one QEMU directory holding all ten qemu-system binaries',
     'native_process_memory_failure': 'per-architecture SDK matrix and toolchain root',

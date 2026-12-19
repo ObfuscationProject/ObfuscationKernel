@@ -66,8 +66,11 @@ and must remain sticky. Persistent sync alone does not clear recovery state.
 The block transport stays usable until the seal's final checked FLUSH, then
 closes request admission and performs a checked one-shot reset. Static DMA
 storage remains retained even after a failed reset. Entropy is revoked and its
-original singleton reset during producer retirement. Active external network
-owners and undeclared GUI/module/driver owners refuse before quiescence. The
+original singleton reset during producer retirement. Kernel network work in
+flight (the link poller's pass, datagrams still queued for the NIC, TCP owners,
+a retired link) and undeclared GUI/module/driver owners refuse before
+quiescence; a configured link with idle or closed UDP sockets does not, and the
+extension answers for its NIC (`docs/modules/network.md`). The
 initial product admission also requires application windows to be closed; their
 modeled user process records do not establish a native service quiescence proof.
 

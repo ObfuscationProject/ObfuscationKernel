@@ -20,8 +20,10 @@ namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
 inline constexpr usize max_process_children = 64;
-// Contiguous runs of mapped pages with one access and sharing (VmArea): a
-// program with a heap, a few mmaps and shared pools has dozens.
+// Distinct VM areas per process (contiguous runs of mapped pages with one
+// access and sharing). A dynamically linked program holds its image, the musl
+// loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
+// and its guard page; a compositor adds client pools and shared buffers.
 inline constexpr usize max_memory_areas = 128;
 inline constexpr usize max_process_fds = 32;
 inline constexpr usize max_elf_load_segments = 8;

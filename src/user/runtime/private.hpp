@@ -91,9 +91,7 @@
 #include "ok/memory/object_pool.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/abi/linux_exec.hpp"
-#if defined(__x86_64__)
-#include "ok/abi/linux_dynamic_exec_x86_64.hpp"
-#endif
+#include "ok/abi/linux_dynamic_exec.hpp"
 #include "ok/user/linux_bootstrap.hpp"
 #include "ok/user/native_credentials.hpp"
 #include "ok/user/native_mount_info.hpp"
@@ -123,6 +121,7 @@ inline namespace runtime_detail
 namespace hw = arch::execution;
 namespace lu = abi::linux_user;
 using LinuxExec = lu::ExecBootstrap<lu::configured_native_profile()>;
+using LinuxDynamicExec = lu::DynamicExec<lu::configured_native_profile()>;
 using Personality = sched::UserPersonality;
 // Job-control numbering of a personality; native numbers are Linux generic.
 [[nodiscard]] constexpr const job::Numbering &private_job_numbering(Personality personality)
