@@ -37,7 +37,8 @@ socket outside the RAM namespace.
 
 The exported headers change (`vfs.hpp`, `linux_directory.hpp`,
 `ext4/layout.hpp`, `fat_fs.hpp`). Validated at module ABI 88, the branch
-takes module ABI 92 at merge (docs/modules/modules.md). UAPI is unchanged
+takes module ABI 92, restacked over platform-power's 91
+(docs/modules/modules.md). UAPI is unchanged
 at 0.17.0, and Linux userland sees NAME_MAX 255 as on Linux.
 
 ## Results

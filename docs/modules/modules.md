@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 91`;
+- `abi_version`, currently `kernel_module_abi_version == 92`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 91 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 92 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -115,17 +115,19 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
-ABI92 (`fix/ext4-names-and-sockets`; planned) changes exported declarations
-against ABI88 (`git diff 92d4885.. -- include/`): `DirectoryEntry::name`,
+ABI92 (`fix/ext4-names-and-sockets`) changes exported declarations against
+ABI91 (`git diff b58c04d.. -- include/`, platform-power over
+linux-desktop-abi): `DirectoryEntry::name`,
 `VirtualFileSystem::Resolution::leaf`, `parent_for` and `Ext4Node`'s name
 grow to 256 bytes (`name_capacity`), `DirectoryListing` holds
 `directory_listing_capacity` (32) entries instead of 64, `RamNode` and
 `FatNode` gain `list_from`, `Ext4FileSystem` gains `socket_inode`, and the
 Linux directory codec's record capacity follows `name_capacity`
-(`filesystem.md`). ABI89-91 are claimed by `feat/shared-loader-support`,
-`feat/linux-desktop-abi` and a branch in progress, so this branch takes 92 at
-merge; until then it keeps main's 88 in every marker and validates there. No
-UAPI header changes; UAPI stays 0.17.0.
+(`filesystem.md`). No UAPI header changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 92, refuse 84 to
+91 and 93, and keep refusing the older values they listed.
 
 ABI91 (`platform-power`, paired with OS WT3.5 `feat/services-complete`)
 changes exported declarations against ABI90 (`git diff df87483.. -- include/`,
