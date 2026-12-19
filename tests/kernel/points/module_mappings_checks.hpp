@@ -15,6 +15,7 @@ namespace ok::test
 // Frees retired window pages, waiting for other CPUs (src/core/module_services.cpp).
 Status module_mappings_purge();
 
+#if defined(OK_KERNEL_FREESTANDING)
 namespace module_mappings_check
 {
 using namespace mappings_fixture;
@@ -94,6 +95,7 @@ struct BoardRegister
     }
 }
 } // namespace module_mappings_check
+#endif
 
 // The kernel mapping exports of GPU plan K1 row 3 called from a real module
 // image in this guest: vmap of a scattered page array (window profiles), of
@@ -103,8 +105,13 @@ struct BoardRegister
 // the window is empty after the purge, the direct aliases on the other
 // profiles, and that every frame returns. scope=hardware: QEMU executes the
 // module code and translates through the entries.
-inline Status check_native_module_mappings(Kernel &kernel)
+inline Status check_native_module_mappings([[maybe_unused]] Kernel &kernel)
 {
+#if !defined(OK_KERNEL_FREESTANDING)
+    // Hosted kernel models (the native_pty harness compiles the test points)
+    // have no mapping backend and load no module.
+    return Status::unsupported("hosted kernel models map nothing");
+#else
     using namespace module_mappings_check;
     using module_loader_check::emit;
     using module_loader_check::emit_number;
@@ -260,6 +267,7 @@ inline Status check_native_module_mappings(Kernel &kernel)
     emit_number(vmap.refusals + io.refusals);
     emit(" unmapped=cleared frames=balanced\n");
     return Status::success();
+#endif
 }
 
 } // namespace ok::test
