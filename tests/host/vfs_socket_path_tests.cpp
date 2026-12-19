@@ -1,4 +1,4 @@
-// Hosted RAM namespace and socket path ownership tests; no guest execution.
+// Hosted socket path ownership tests (RAM namespace and provider socket inodes); no guest execution.
 #include "ok/fs/vfs.hpp"
 
 #include <cstdio>
@@ -105,6 +105,7 @@ class ForeignNode final : public Node
     explicit ForeignNode(NodeType type = NodeType::directory) : type(type) {}
     NodeType type;
     ForeignNode *child{};
+    ForeignNode *created{}; // returned retained by create_child_retained when set
     usize pins{}, creates{}, writes{};
     mutable usize queries{};
     usize fail_query{};
@@ -122,32 +123,54 @@ class ForeignNode final : public Node
     Result<FileBuffer> read(usize, usize) const override { return Status::unsupported(); }
     Status write(usize, std::span<const std::byte>) override { ++writes; return {}; }
     Status create(std::string_view, NodeType) override { ++creates; return {}; }
-    Result<Node *> create_child_retained(std::string_view, const InitialNodeAttributes &) override
-    { ++creates; return Status::fault("foreign socket creation reached"); }
+    Result<Node *> create_child_retained(std::string_view, const InitialNodeAttributes &attributes) override
+    {
+        ++creates;
+        if (!created || attributes.type != NodeType::socket) return Status::fault("foreign socket creation failed");
+        ++created->pins;
+        child = created;
+        return static_cast<Node *>(created);
+    }
     Status chmod(u32) override { return {}; }
     Status chown(u32, u32) override { return {}; }
 };
 
-void unsupported_provider_has_no_creation_effects()
+// A provider that stores socket inodes (ext4) holds AF_UNIX bindings: the
+// binding retains the provider's node and releases it through the provider.
+void provider_socket_inodes()
 {
-    ForeignNode provider, socket(NodeType::socket);
+    ForeignNode provider, socket(NodeType::socket), made(NodeType::socket);
     provider.child = &socket;
     auto storage = std::make_unique<VirtualFileSystem>();
     auto &vfs = *storage;
     CHECK(vfs.create("/foreign", NodeType::directory));
     CHECK(vfs.mount_borrowed("/foreign", provider));
-    auto result = vfs.create_socket(ids(100, 100), "/foreign/new", 0600);
-    CHECK(!result && result.status().code() == StatusCode::unsupported);
-    CHECK(!provider.creates && !provider.writes && !provider.pins);
+    // A failed provider creation publishes nothing.
+    auto failed = vfs.create_socket(ids(100, 100), "/foreign/new", 0600);
+    CHECK(!failed && failed.status().code() == StatusCode::fault);
+    CHECK(provider.creates == 1 && !provider.writes && !provider.pins && !vfs.socket_path_reference_count());
+    // An existing provider socket inode resolves to a retained binding.
     auto resolved = vfs.resolve_socket(ids(100, 100), "/foreign/socket");
-    CHECK(!resolved && resolved.status().code() == StatusCode::unsupported);
+    CHECK(resolved && resolved.value().get() == &socket && socket.pins == 1);
+    CHECK(vfs.socket_path_reference_count() == 1);
+    auto again = vfs.resolve_socket(ids(100, 100), "/foreign/socket");
+    CHECK(again && again.value().same_identity(resolved.value()) && socket.pins == 2);
+    CHECK(again.value().release() && resolved.value().release());
     CHECK(!socket.pins && !vfs.socket_path_reference_count());
+    // A provider creation becomes the binding's reference.
+    provider.created = &made;
+    auto bound = vfs.create_socket(ids(100, 100), "/foreign/made", 0600);
+    CHECK(bound && bound.value().get() == &made && made.pins == 1 && vfs.socket_path_reference_count() == 1);
+    CHECK(bound.value().release() && !made.pins && !vfs.socket_path_reference_count());
+    // A RAM directory keeps its 31-byte names: a longer socket name is ENAMETOOLONG.
+    CHECK(vfs.create("/run", NodeType::directory));
+    auto long_ram = vfs.create_socket(ids(0, 0), "/run/socket-name-longer-than-thirty-one-bytes", 0600);
+    CHECK(!long_ram && long_ram.status().code() == StatusCode::name_too_long);
     provider.queries = 0;
     provider.fail_query = 1;
     auto ram = vfs.mount_ram_owned("/foreign");
     CHECK(!ram && ram.status().code() == StatusCode::io_error);
     CHECK(!provider.pins && !vfs.ram_mount_count() && !vfs.ram_detach_count());
-    CHECK(!provider.creates && !provider.writes);
 }
 
 void publication_cleanup_and_stale_mounts()
@@ -244,7 +267,7 @@ void exhausted_node_publication_has_no_namespace_effect()
 int main()
 {
     metadata_permissions_and_rebind();
-    unsupported_provider_has_no_creation_effects();
+    provider_socket_inodes();
     publication_cleanup_and_stale_mounts();
     sockets_do_not_use_file_buffers_and_failed_creation_reclaims();
     exhausted_node_publication_has_no_namespace_effect();

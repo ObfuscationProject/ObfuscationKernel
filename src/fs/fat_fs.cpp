@@ -1524,6 +1524,14 @@ Status FatNode::remove(std::string_view name, bool directory)
 }
 Result<DirectoryListing> FatNode::list(DirectoryReadIntent) const
 {
+    return list_entries(0, false);
+}
+Result<DirectoryListing> FatNode::list_from(usize start, DirectoryReadIntent) const
+{
+    return list_entries(start, true);
+}
+Result<DirectoryListing> FatNode::list_entries(usize start, bool paged) const
+{
     if (!fs_)
         return Status::not_found();
     FatFileSystem::Guard guard(*fs_);
@@ -1539,10 +1547,18 @@ Result<DirectoryListing> FatNode::list(DirectoryReadIntent) const
         const auto &child = fs_->nodes_[i];
         if (!child.live_ || child.parent_ != parent)
             continue;
+        if (start)
+        {
+            --start;
+            continue;
+        }
         if (out.count == out.entries.size())
+        {
+            if (paged) return checked;
             return Status::overflow("FAT directory listing capacity");
+        }
         auto &e = out.entries[out.count++];
-        e.name = child.name_;
+        static_cast<void>(e.name.assign(child.name_.view()));
         e.metadata = child.metadata();
     }
     return checked;

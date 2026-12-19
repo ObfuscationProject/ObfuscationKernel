@@ -148,6 +148,10 @@ Metadata DeviceFileSystem::Directory::metadata() const
     return directory_metadata(directory_inode, owner_.input_root_.present() ? 2 : 1); // pts and input.
 }
 
+// Every /dev directory fits one listing page.
+static_assert(DeviceFileSystem::max_root_entry_count <= directory_listing_capacity &&
+              pts_capacity <= directory_listing_capacity && input_node_capacity <= directory_listing_capacity);
+
 Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) const
 {
     Result<DirectoryListing> result{std::in_place};

@@ -38,7 +38,7 @@ constexpr u16 extent_magic = 0xf30a;
 constexpr usize fast_symlink_capacity = 60;
 u8 directory_type(NodeType type)
 {
-    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : 1;
+    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : type == NodeType::socket ? 6 : 1;
 }
 u16 aligned_entry(usize length)
 {
@@ -46,8 +46,14 @@ u16 aligned_entry(usize length)
 }
 bool valid_name(std::string_view name)
 {
-    return !name.empty() && name != "." && name != ".." && name.size() < max_path_segment &&
+    return !name.empty() && name != "." && name != ".." && name.size() <= max_name_length &&
            name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+// ext4 names are at most 255 bytes (EXT4_NAME_LEN): longer is ENAMETOOLONG.
+Status name_status(std::string_view name, const char *invalid)
+{
+    if (name.size() > max_name_length) return Status::name_too_long("ext4 name exceeds 255 bytes");
+    return valid_name(name) ? Status{} : Status::invalid_argument(invalid);
 }
 Status corrupt()
 {
@@ -299,7 +305,7 @@ Result<FilesystemStatistics> Ext4FileSystem::statistics() const
     const u64 reserved = r32(s + 8), free = r32(s + 12);
     return FilesystemStatistics{.type = 0xef53, .block_size = block_size_, .blocks = r32(s + 4),
                                 .free_blocks = free, .available_blocks = free > reserved ? free - reserved : 0,
-                                .files = r32(s), .free_files = r32(s + 16), .name_max = max_path_segment - 1,
+                                .files = r32(s), .free_files = r32(s + 16), .name_max = max_name_length,
                                 .read_only = !writable_};
 }
 Status Ext4Node::set_times(TimestampChange access, TimestampChange modification)
@@ -1222,6 +1228,15 @@ Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode &node, usize offset,
     result.size = count;
     return result;
 }
+bool Ext4FileSystem::socket_inode(const Inode &node)
+{
+    const auto *p = node.data();
+    if ((r16(p) & mode_type_mask) != mode_socket || r32(p + 4) || r32(p + 28) || r32(p + 32) || r32(p + 108))
+        return false;
+    for (usize offset = 40; offset < 100; ++offset)
+        if (p[offset] != std::byte{}) return false;
+    return true;
+}
 Status Ext4FileSystem::writable(const Inode &node) const
 {
     if (failed_)
@@ -1230,6 +1245,9 @@ Status Ext4FileSystem::writable(const Inode &node) const
         return Status::denied("ext4 mounted read-only");
     if ((r16(node.data()) & mode_type_mask) == mode_symlink)
         return symlink_block(node).status();
+    if ((r16(node.data()) & mode_type_mask) == mode_socket)
+        return socket_inode(node) ? Status::success()
+                                  : Status::unsupported("ext4 socket inode owns blocks or flags");
     if (durable())
     {
         // An inline inode: metadata may change; its data converts first
@@ -1893,8 +1911,9 @@ Status Ext4FileSystem::destroy(u32 ino)
             if (auto status = free_number(block.value(), false); !status.ok())
                 return status;
     }
-    else if (auto status = resize(ino, data.value(), 0); !status.ok())
-        return status;
+    else if ((r16(data.value().data()) & mode_type_mask) != mode_socket)
+        if (auto status = resize(ino, data.value(), 0); !status.ok())
+            return status;
     data.value() = {}; // Clear the released inode, including ext4 orphan linkage.
     if (auto status = save_inode(ino, data.value()); !status.ok())
         return status;
@@ -1962,7 +1981,8 @@ Metadata Ext4FileSystem::metadata(const Inode &node) const
     const auto *p = node.data();
     const auto mode = r16(p);
     return Metadata{.type = (mode & mode_type_mask) == mode_directory ? NodeType::directory
-                          : (mode & mode_type_mask) == mode_symlink ? NodeType::symlink : NodeType::regular,
+                          : (mode & mode_type_mask) == mode_symlink ? NodeType::symlink
+                          : (mode & mode_type_mask) == mode_socket ? NodeType::socket : NodeType::regular,
                     .size = file_size(p),
                     .mode = mode,
                     .uid = r16(p + 2) | (static_cast<u32>(r16(p + 120)) << 16),
@@ -2327,9 +2347,16 @@ Result<Node *> Ext4Node::create_active(std::string_view name, const InitialNodeA
     if (!fs_ || !ino_)
         return Status::not_found("ext4 node was removed");
     const auto type = attributes.type;
-    if (!valid_name(name) || (type != NodeType::regular && type != NodeType::directory) ||
+    if (auto status = name_status(name, "unsupported ext4 node"); !status)
+        return status;
+    // Socket inodes (AF_UNIX pathname bindings) are created by the durable
+    // writer only: a blockless special inode with no extent tree.
+    const bool socket = type == NodeType::socket;
+    if ((type != NodeType::regular && type != NodeType::directory && !socket) ||
         (attributes.mode & ~mode_permission_mask))
         return Status::invalid_argument("unsupported ext4 node");
+    if (socket && !fs_->durable())
+        return Status::unsupported("ext4 socket inodes need the durable writer");
     auto parent = fs_->inode(ino_);
     if (!parent)
         return parent.status();
@@ -2410,9 +2437,12 @@ Result<Node *> Ext4Node::create_active(std::string_view name, const InitialNodeA
     w16(data.data() + 120, static_cast<u16>(attributes.uid >> 16));
     w16(data.data() + 122, static_cast<u16>(attributes.gid >> 16));
     w16(data.data() + 26, directory ? 2 : 1);
-    w32(data.data() + 32, extents_flag);
-    w16(data.data() + 40, extent_magic);
-    w16(data.data() + 44, 4);
+    if (!socket)
+    {
+        w32(data.data() + 32, extents_flag);
+        w16(data.data() + 40, extent_magic);
+        w16(data.data() + 44, 4);
+    }
     if (fs_->durable())
     {
         if (fs_->inode_size_ == 256)
@@ -2779,7 +2809,7 @@ Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode &directory) co
     }
     return true;
 }
-Result<FixedString<max_path_segment>> Ext4FileSystem::child_name(u32 dir, const Inode &directory, u32 ino) const
+Result<FixedString<name_capacity>> Ext4FileSystem::child_name(u32 dir, const Inode &directory, u32 ino) const
 {
     const auto size = directory_size(directory);
     if ((r16(directory.data()) & mode_type_mask) != mode_directory || size % block_size_)
@@ -2790,13 +2820,13 @@ Result<FixedString<max_path_segment>> Ext4FileSystem::child_name(u32 dir, const 
         auto info = directory_block(dir, directory, logical, block);
         if (!info)
             return info.status();
-        Result<FixedString<max_path_segment>> result = Status::not_found("directory has no live parent entry");
+        Result<FixedString<name_capacity>> result = Status::not_found("directory has no live parent entry");
         bool found = false;
         if (!ext4_detail::walk_dirents(block.data(), info.value().skip ? 0 : info.value().end,
                                        [&](const ext4_detail::Dirent &entry) {
                                            if (entry.inode != ino || entry.name == "." || entry.name == "..")
                                                return true;
-                                           FixedString<max_path_segment> name;
+                                           FixedString<name_capacity> name;
                                            if (auto status = name.assign(entry.name); !status.ok())
                                                result = status;
                                            else
@@ -3274,7 +3304,9 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
         return data.status();
     if ((r16(data.value().data()) & mode_type_mask) != mode_directory)
         return Status::invalid_argument("not a directory");
-    DirectoryListing out{};
+    // Filled in the caller's result (one page on the stack, not two).
+    Result<DirectoryListing> listing{std::in_place};
+    auto &out = listing.value();
     const auto size = fs_->directory_size(data.value());
     if (size % fs_->block_size_)
         return fs_->io_status(corrupt());
@@ -3337,13 +3369,13 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
             return failure;
         if (full)
         {
-            if (paged) return out;
+            if (paged) return listing;
             return Status::overflow("directory listing capacity exceeded");
         }
     }
     if (intent == DirectoryReadIntent::access)
         if (auto status = fs_->access_event(ino_, data.value()); !status)
             return status;
-    return out;
+    return listing;
 }
 } // namespace ok::fs

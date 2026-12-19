@@ -1145,8 +1145,8 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode &record)
     {
         if (auto status = writable(record); !status.ok())
             return status;
-        // An inline inode owns no data blocks.
-        if (!is_inline(record))
+        // An inline inode and a socket inode own no data blocks.
+        if (!is_inline(record) && type != mode_socket)
             if (auto status = extent_truncate(ino, record, 0); !status)
                 return status;
     }
