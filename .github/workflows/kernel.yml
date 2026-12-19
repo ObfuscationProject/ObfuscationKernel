@@ -123,7 +123,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.xmake/packages/s/systoolchain
-          key: systoolchain-0.1.0-${{ runner.os }}-${{ matrix.arch }}
+          key: systoolchain-0.1.1-${{ runner.os }}-${{ matrix.arch }}
       - name: Configure architecture
         run: xmake f -c -y -m debug -a ${{ matrix.arch }}
       - name: Build okernel library

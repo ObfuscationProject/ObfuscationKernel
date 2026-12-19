@@ -223,6 +223,10 @@ class Ext4Node final : public Node
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
     Status sync() override;
+    // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
+    // barrier is the clean-seal path (journal commit, checkpoint, empty log,
+    // device FLUSH); other ext4 profiles keep the VFS refusal.
+    Status sync_persistent() override;
     // Every provider call takes the filesystem's operation gate; the
     // write-back page cache allocates under the frame and slab locks.
     [[nodiscard]] bool concurrent_io() const override;
@@ -278,7 +282,7 @@ class Ext4Node final : public Node
     u32 references_{0};
     Phase phase_{Phase::vacant};
     bool borrowed_identity_exposed_{false};
-    FixedString<max_path_segment> name_{};
+    FixedString<name_capacity> name_{};
     // Durable write-back: this node's file pages; dirty until written home.
     FilePageCache cache_{};
     bool cache_dirty_{false};
@@ -505,7 +509,7 @@ class Ext4FileSystem final
     Status replace_entry(u32 dir, Inode &directory, std::string_view name, u32 ino, NodeType type);
     Status erase_entry(u32 dir, Inode &directory, std::string_view name);
     Result<bool> empty_directory(u32 dir, const Inode &directory) const;
-    Result<FixedString<max_path_segment>> child_name(u32 dir, const Inode &directory, u32 ino) const;
+    Result<FixedString<name_capacity>> child_name(u32 dir, const Inode &directory, u32 ino) const;
     Status validate_move(u32 source, u32 destination_parent) const;
     struct NamespaceMutation
     {
@@ -533,6 +537,9 @@ class Ext4FileSystem final
     Ext4Node *node(u32 ino, std::string_view name);
     Metadata metadata(const Inode &inode) const;
     Status writable(const Inode &inode) const;
+    // A socket inode the durable writer accepts: no flags, size, blocks or
+    // block map (what Linux and e2fsck expect of a special inode).
+    [[nodiscard]] static bool socket_inode(const Inode &inode);
     driver::BlockDevice *device_{nullptr};
     u64 write_sequence_{0};
     bool mounted_{false};

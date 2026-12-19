@@ -19,6 +19,11 @@ namespace
 {
 using display::BufferStorage;
 
+// An input read copies through a stack chunk of this many events (1 KiB)
+// rather than a stack array as deep as the seat0 queue.
+constexpr usize input_read_chunk = 64;
+static_assert(display::input_queue_capacity % input_read_chunk == 0);
+
 // Dumb buffers are sealed shared-memory files of the native page pool, which
 // draws from the kernel frame allocator: mapped with the memfd mapping path,
 // retired by the file table once the last alias is unmapped.
@@ -388,34 +393,48 @@ bool display_read(Kernel &kernel, sched::ProcessControlBlock &process, const std
         return true;
     }
     auto &space = process.resources().native_space;
-    auto deliver = [&](auto &events, auto read) {
-        using Event = typename std::remove_reference_t<decltype(events)>::value_type;
-        const usize wanted = a[2] / sizeof(Event) < events.size() ? a[2] / sizeof(Event) : events.size();
+    // Copies up to `limit` events out through the `chunk` buffer, refilling
+    // it while the queue has more, so the stack holds one chunk however deep
+    // the queue is (seat0's input queue is 8 KiB). Only an empty first read
+    // parks or fails; a later empty or failed read ends the call with what
+    // was copied, and the next read reports it.
+    auto deliver = [&](auto &chunk, usize limit, auto read) {
+        using Event = typename std::remove_reference_t<decltype(chunk)>::value_type;
+        const usize wanted = a[2] / sizeof(Event) < limit ? a[2] / sizeof(Event) : limit;
         if (!wanted) return i64{-OK_EINVAL};
         if (!hw::user_range(space, a[1], wanted * sizeof(Event), true)) return i64{-OK_EFAULT};
-        auto count = read(std::span<Event>{events.data(), wanted});
-        report_revocation(display::seat().take_revocation());
-        if (!count && count.status().code() == StatusCode::would_block &&
-            !(target.description->flags & posix::o_NONBLOCK))
-            return park_read(kernel, target.node, complete);
-        if (!count) return error(count.status());
-        if (!hw::copy_to_user(space, a[1], events.data(), count.value() * sizeof(Event))) return i64{-OK_EFAULT};
-        return static_cast<i64>(count.value() * sizeof(Event));
+        usize copied = 0;
+        while (copied < wanted)
+        {
+            const usize step = wanted - copied < chunk.size() ? wanted - copied : chunk.size();
+            auto count = read(std::span<Event>{chunk.data(), step});
+            report_revocation(display::seat().take_revocation());
+            if (!count && copied) break;
+            if (!count && count.status().code() == StatusCode::would_block &&
+                !(target.description->flags & posix::o_NONBLOCK))
+                return park_read(kernel, target.node, complete);
+            if (!count) return error(count.status());
+            if (!hw::copy_to_user(space, a[1] + copied * sizeof(Event), chunk.data(), count.value() * sizeof(Event)))
+                return i64{-OK_EFAULT};
+            copied += count.value();
+            if (count.value() < step) break;
+        }
+        return static_cast<i64>(copied * sizeof(Event));
     };
     switch (target.node.kind)
     {
     case fs::DisplayNodeKind::display:
     {
         std::array<ok_display_event, display::display_event_capacity> events{};
-        result = deliver(events, [&](std::span<ok_display_event> out) {
+        result = deliver(events, events.size(), [&](std::span<ok_display_event> out) {
             return display::seat().read_display_events(process.pid(), target.node.index, now.value(), out);
         });
         return true;
     }
     case fs::DisplayNodeKind::input:
     {
-        std::array<ok_input_event, display::input_queue_capacity> events{};
-        result = deliver(events, [&](std::span<ok_input_event> out) {
+        std::array<ok_input_event, input_read_chunk> events{};
+        result = deliver(events, display::input_queue_capacity, [&](std::span<ok_input_event> out) {
             return display::seat().read_input(process.pid(), target.node.index, now.value(), out);
         });
         return true;

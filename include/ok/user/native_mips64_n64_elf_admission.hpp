@@ -44,6 +44,11 @@ enum class Error : u8
     unsupported_abi_flags2,
 };
 
+// The image's role. A dynamic executable (ET_EXEC or ET_DYN) may carry
+// PT_INTERP and PT_DYNAMIC; an interpreter is an ET_DYN with PT_DYNAMIC and no
+// PT_INTERP. The ABI-flags record is required in every role.
+enum class Linkage : u8 { static_executable, dynamic_executable, interpreter };
+
 struct Result final
 {
     Error error{Error::none};
@@ -83,7 +88,8 @@ namespace detail
 }
 } // namespace detail
 
-[[nodiscard]] constexpr Result admit(std::span<const std::byte> prefix, u64 file_bytes)
+[[nodiscard]] constexpr Result admit(std::span<const std::byte> prefix, u64 file_bytes,
+                                     Linkage linkage = Linkage::static_executable)
 {
     using namespace detail;
     constexpr u64 header_bytes = 64;
@@ -102,7 +108,10 @@ namespace detail
     const auto abi_version = byte(prefix, 8);
     if (!((osabi == 0 && abi_version == 0) || (osabi == 3 && abi_version == 1)))
         return {Error::unsupported_osabi};
-    if (be16(prefix, 16) != 2) return {Error::unsupported_type};
+    const u16 elf_type = be16(prefix, 16);
+    if (linkage == Linkage::interpreter ? elf_type != 3
+                                        : elf_type != 2 && !(linkage == Linkage::dynamic_executable && elf_type == 3))
+        return {Error::unsupported_type};
     if (be16(prefix, 18) != 8) return {Error::unsupported_machine};
     if (be32(prefix, 20) != 1) return {Error::unsupported_version};
     if (be16(prefix, 52) != header_bytes) return {Error::unsupported_header_size};
@@ -127,7 +136,9 @@ namespace detail
     {
         const auto ph = static_cast<usize>(table + index * program_bytes);
         const u32 type = be32(prefix, ph);
-        if (type == 2 || type == 3) return {Error::dynamic_image};
+        if ((type == 2 && linkage == Linkage::static_executable) ||
+            (type == 3 && linkage != Linkage::dynamic_executable))
+            return {Error::dynamic_image};
         if (type == 0) continue; // PT_NULL has no defined payload fields.
         const u64 offset = be64(prefix, ph + 8);
         const u64 bytes = be64(prefix, ph + 32);

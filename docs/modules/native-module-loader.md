@@ -268,6 +268,25 @@ pending=0 code_sync=pass`, which `scripts/qemu_test.py` requires when printed;
 the OS boot glue, which loads its driver modules with every CPU online,
 reports `OK_DRIVER_MODULE code_sync=pass online_cpus=N`.
 
+## Authority
+
+The `load_module` system call (`src/core/kernel_syscalls.cpp`) admits only
+an administrative caller before it reads the path or runs the loader:
+`core::check_module_control` (`src/core/module_control.hpp`) requires the
+caller's effective UID 0 or kernel credentials, the rule `clock_settime`
+uses, and refuses everyone else with `StatusCode::permission` (EPERM). The
+effective identity decides: a process whose real UID is 0 but effective UID
+is not is refused, a set-user-ID root program is admitted. Linux's
+`CAP_SYS_MODULE` has no counterpart because this kernel has no capability
+sets. In-kernel loads (the OS boot glue's `preload_driver_modules`, the
+loader's own `load`/`load_file`) do not pass through the system call. There is
+no unload system call; unload stays an in-kernel operation.
+
+The native user runtime does not route syscall 1025 today: its dispatcher
+returns ENOSYS for every number it does not marshal, `load_module` included,
+so the gate guards the kernel's syscall table (reached by in-kernel dispatch
+and by the hosted Linux ABI model) and any future native routing.
+
 ## Locking
 
 The loader runs under the big kernel lock: module load and unload (by image
@@ -304,15 +323,18 @@ needed:
 
   `scripts/test_module_exports.py` covers the SDK export-list reader and the
   import-contract readers and check on synthesized objects of both classes
-  and byte orders.
+  and byte orders, and `scripts/test_module_control.py` the credential gate.
 - QEMU guest (scope=hardware): the debug kernel embeds the fixture modules;
   the `module-loader` test point loads, relocates and runs them (virtual
   calls from the kernel into module code, jump tables, constructors, calls
   back into kernel exports and from one module into the other), checks the
   requires, unresolved-import, undeclared-import, ABI, dependency and
   live-object refusals, unload, reload and loading by VFS path, and requires
-  every frame back. The `module-services` test point loads a third fixture
-  that exercises the kernel memory exports (`module-services.md`). It prints
+  every frame back. It also dispatches the actual `load_module` table handler
+  with an ordinary user, a real-only root and a set-user-ID root: the first
+  two are refused with permission and load nothing, the third loads. The
+  `module-services` test point loads a third fixture that exercises the
+  kernel memory exports (`module-services.md`). It prints
   `OK_MODULE_LOADER scope=hardware ...`, which `scripts/qemu_test.py` requires
   on all ten profiles. This is emulated hardware, not a physical machine.
 - OS consumer: ObfuscationOS `feat/drivers-as-modules` builds its Virtio
@@ -330,8 +352,8 @@ needed:
   Protecting module pages needs a kernel mapping layer first. GPU stage K1
   added one for module mappings on x86_64, aarch64 and ppc
   (`module-services.md`, row 3); module images are not placed through it yet.
-- Module signatures, module parameters and an unload request from user space
-  (the `load_module` system call reaches `load_file`; there is no unload call).
+- Module signatures, module parameters, native routing of the `load_module`
+  system call and an unload request from user space.
 - Liveness checks for kernel registries other than interrupt lines (timers,
   wait queues, kernel processes) once modules use them.
 - Linux `.ko` images are still refused; adapting them is OS-owned work on top

@@ -14,6 +14,7 @@
 #include "../../src/user/runtime/signals.cpp"
 #include "../../src/user/runtime/tty.cpp"
 #include "../../src/user/runtime/display.cpp"
+#include "../../src/user/runtime/desktop.cpp"
 #include "../../src/user/runtime/jobctl.cpp"
 #include "../../src/user/runtime/timers.cpp"
 #include "../../src/user/runtime/interrupts.cpp"

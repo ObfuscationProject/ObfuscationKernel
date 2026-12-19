@@ -58,7 +58,7 @@ xmake qemu-test
 ## Cross Toolchains
 
 Freestanding GCC/binutils and the matching QEMU system emulator are provided by
-`systoolchain 0.1.0` from the project-owned `ObfuscationRepo`. The package
+`systoolchain 0.1.1` from the project-owned `ObfuscationRepo`. The package
 downloads the checksum-verified SysToolchain release archive (the packaged QEMU
 needs the host GLib, Pixman and SDL2 shared libraries), and its installation
 validates the compiler, binary utilities, and QEMU before the kernel build

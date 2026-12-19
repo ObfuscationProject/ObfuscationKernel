@@ -290,7 +290,7 @@ void snapshot(fs::Node &directory, const std::string &path, std::vector<std::str
         auto child = find(directory, name);
         CHECK(child);
         const auto metadata = child->metadata();
-        char line[512];
+        char line[1024];
         if (metadata.type == fs::NodeType::directory)
         {
             std::snprintf(line, sizeof(line), "d %s/%s links=%u", path.c_str(), name.c_str(), metadata.link_count);
@@ -298,9 +298,10 @@ void snapshot(fs::Node &directory, const std::string &path, std::vector<std::str
             snapshot(*child.node, path + "/" + name, out);
             continue;
         }
-        const auto contents = read_all(*child.node);
+        const auto contents = metadata.type == fs::NodeType::socket ? std::string() : read_all(*child.node);
+        const char kind = metadata.type == fs::NodeType::symlink ? 'l' : metadata.type == fs::NodeType::socket ? 's' : 'f';
         std::snprintf(line, sizeof(line), "%c %s/%s size=%llu links=%u hash=%016llx",
-                      metadata.type == fs::NodeType::symlink ? 'l' : 'f', path.c_str(), name.c_str(),
+                      kind, path.c_str(), name.c_str(),
                       static_cast<unsigned long long>(metadata.size), metadata.link_count,
                       static_cast<unsigned long long>(fnv(contents)));
         out.emplace_back(line);
@@ -322,6 +323,22 @@ std::string entry_name(usize index)
     char buffer[64];
     std::snprintf(buffer, sizeof(buffer), "entry-%04zu-%s", index, pattern(index % 17 + 1, u32(index)).c_str());
     return buffer;
+}
+
+// Names up to ext4's 255 bytes (EXT4_NAME_LEN).
+std::string long_name(usize length, u32 seed)
+{
+    std::string out = "long-" + std::to_string(length) + "-";
+    return out + pattern(length - out.size(), seed);
+}
+usize long_names = 120;
+// tests/linux/ext4_roundtrip_init.c's long_name() for names Linux made.
+std::string linux_long_name(usize length, u32 seed)
+{
+    std::string out = "long-" + std::to_string(length) + "-";
+    for (usize i = out.size(); i < length; ++i)
+        out += static_cast<char>('a' + (i * 5 + seed * 3) % 26);
+    return out;
 }
 
 // ---- write / verify ------------------------------------------------------
@@ -394,6 +411,31 @@ void workload(fs::Ext4FileSystem &filesystem, u32 block_size)
         auto moved = make(*root, "moved", fs::NodeType::directory);
         auto many = find(*root, "many");
         CHECK_OK(root->rename("moved", *many.node, "moved-here"));
+    }
+    // Long names: up to 255 bytes, an indexed directory of 200-byte names,
+    // a rename and a hard link between long names, and socket inodes.
+    {
+        auto names_dir = make(*root, "names", fs::NodeType::directory);
+        for (const usize length : {32u, 64u, 128u, 200u, 255u})
+            write_all(*make(*names_dir.node, long_name(length, 1)).node, 0, long_name(length, 2));
+        CHECK(!names_dir->create_child_retained(std::string(256, 'n'), {fs::NodeType::regular, 0644u, 0, 0}));
+        auto nested = make(*names_dir.node, long_name(240, 3), fs::NodeType::directory);
+        write_all(*make(*nested.node, long_name(250, 4)).node, 0, "nested long name");
+        CHECK_OK(names_dir->rename(long_name(128, 1), *names_dir.node, long_name(180, 5)));
+        auto linked = find(*names_dir.node, long_name(200, 1));
+        CHECK(linked);
+        CHECK_OK(names_dir->link(long_name(230, 6), *linked.node));
+        CHECK_OK(names_dir->remove(long_name(64, 1), false));
+        auto sock = make(*names_dir.node, "sock", fs::NodeType::socket);
+        CHECK(sock->metadata().type == fs::NodeType::socket && sock->metadata().size == 0);
+        make(*names_dir.node, long_name(255, 7), fs::NodeType::socket);
+        auto gone = make(*names_dir.node, "sock-gone", fs::NodeType::socket);
+        CHECK_OK(names_dir->remove("sock-gone", false));
+        auto indexed = make(*names_dir.node, "indexed", fs::NodeType::directory);
+        for (usize i = 0; i < long_names; ++i)
+            make(*indexed.node, long_name(200, u32(100 + i)));
+        for (usize i = 0; i < long_names; i += 5)
+            CHECK_OK(indexed->remove(long_name(200, u32(100 + i)), false));
     }
     // An unlinked file that stays open is reclaimed through the orphan list.
     {
@@ -477,6 +519,32 @@ void verify(fs::Ext4FileSystem &filesystem, u32 block_size)
     CHECK(victim && read_all(*victim.node) == "replacement");
     CHECK(!find(*root, "source.txt") && !find(*root, "gone") && !find(*root, "moved") &&
           !find(*root, "open-unlinked"));
+    auto names_dir = find(*root, "names");
+    CHECK(names_dir);
+    {
+        auto file = find(*names_dir.node, long_name(255, 1));
+        CHECK(file && read_all(*file.node) == long_name(255, 2));
+        CHECK(!find(*names_dir.node, long_name(64, 1)) && !find(*names_dir.node, long_name(128, 1)));
+        auto renamed = find(*names_dir.node, long_name(180, 5));
+        CHECK(renamed && read_all(*renamed.node) == long_name(128, 2));
+        auto alias = find(*names_dir.node, long_name(230, 6));
+        CHECK(alias && alias->metadata().link_count == 2 && read_all(*alias.node) == long_name(200, 2));
+        auto nested = find(*names_dir.node, long_name(240, 3));
+        CHECK(nested);
+        auto inner = find(*nested.node, long_name(250, 4));
+        CHECK(inner && read_all(*inner.node) == "nested long name");
+        auto sock = find(*names_dir.node, "sock");
+        CHECK(sock && sock->metadata().type == fs::NodeType::socket && sock->metadata().size == 0);
+        auto long_sock = find(*names_dir.node, long_name(255, 7));
+        CHECK(long_sock && long_sock->metadata().type == fs::NodeType::socket);
+        CHECK(!find(*names_dir.node, "sock-gone"));
+        auto indexed = find(*names_dir.node, "indexed");
+        CHECK(indexed);
+        const auto listed = names(*indexed.node);
+        CHECK(listed.size() == long_names - (long_names + 4) / 5);
+        for (usize i = 0; i < long_names; ++i)
+            CHECK(std::binary_search(listed.begin(), listed.end(), long_name(200, u32(100 + i))) == (i % 5 != 0));
+    }
 }
 
 // ---- power-cut matrix ----------------------------------------------------
@@ -763,6 +831,18 @@ int commit_cuts(const char *image_path, const char *outdir, usize stride)
 // e2fsck -D rebuilt every index with its own packing.
 void extend(fs::Ext4FileSystem &filesystem)
 {
+    // Linux's socket inode and long names, when its workload made them.
+    if (auto linux_dir = find(*filesystem.root(), "linux"))
+    {
+        if (auto sock = find(*linux_dir.node, "linux-sock"))
+        {
+            CHECK(sock->metadata().type == fs::NodeType::socket);
+            sock = Held();
+            CHECK_OK(linux_dir->remove("linux-sock", false));
+        }
+        if (find(*linux_dir.node, linux_long_name(255, 40)))
+            CHECK_OK(linux_dir->rename(linux_long_name(255, 40), *linux_dir.node, long_name(254, 41)));
+    }
     auto many = find(*filesystem.root(), "many");
     CHECK(many);
     for (usize i = 0; i < 400; ++i)
@@ -792,6 +872,61 @@ int main(int argc, char **argv)
     {
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
+    }
+    if (mode == "persistent" || mode == "persistent-ro" || mode == "persistent-legacy")
+    {
+        // OK_SYS_SYNC_PERSISTENT (fs::Node::sync_persistent): a writable
+        // durable volume completes its journal work and a final FLUSH before
+        // it returns, so the "flushed only" survivor of a power cut taken
+        // right after the call is the whole image; read-only durable and
+        // non-journalled volumes refuse without a write.
+        RecordingDevice disk(load(argv[1]), true);
+        fs::Ext4FileSystem filesystem;
+        auto mounted = filesystem.mount(disk, options(mode != "persistent-ro"));
+        if (!mounted)
+        {
+            auto message = mounted.message();
+            std::fprintf(stderr, "mount: %.*s\n", int(message.size()), message.data());
+            return 1;
+        }
+        auto *root = filesystem.root();
+        if (mode != "persistent")
+        {
+            const auto writes = disk.writes(), flushes = disk.flushes();
+            CHECK((mode == "persistent-legacy") == (filesystem.durable_report().profile != fs::Ext4WriterProfile::durable));
+            CHECK(root->sync_persistent().code() == StatusCode::unsupported);
+            CHECK(disk.writes() == writes && disk.flushes() == flushes);
+            std::printf("PASS persistent sync refused on a %s volume without a write\n",
+                        mode == "persistent-ro" ? "read-only durable" : "non-journalled");
+            return 0;
+        }
+        CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
+        const u32 block_size = root->metadata().block_size;
+        const auto contents = pattern(block_size * 2 + 77, 31);
+        auto directory = make(*root, "logs", fs::NodeType::directory);
+        {
+            auto file = make(*directory.node, "current", fs::NodeType::regular);
+            write_all(*file.node, 0, contents);
+            const auto staged = filesystem.durable_report();
+            // The batch is open, except with one transaction per operation.
+            CHECK(mode_name() == "per-op" || staged.staged_blocks || staged.dirty_pages);
+            const auto flushes = disk.flushes();
+            CHECK_OK(file.node->sync_persistent());
+            CHECK_OK(directory.node->sync_persistent());
+            const auto report = filesystem.durable_report();
+            CHECK(!report.staged_blocks && !report.dirty_pages && disk.flushes() > flushes);
+            // Nothing was written after the last FLUSH: a cut here loses nothing.
+            CHECK(!disk.log().empty() && disk.log().back().flush);
+            // A second call with nothing new still ends with a FLUSH.
+            const auto again = disk.flushes();
+            CHECK_OK(file.node->sync_persistent());
+            CHECK(disk.flushes() > again && disk.log().back().flush);
+        }
+        // The cut image: no unmount, no seal.
+        save(argv[1], disk.image());
+        std::printf("PASS persistent sync: open batch committed, checkpointed and flushed; the image after the call "
+                    "is the flushed survivor (%zu bytes in logs/current)\n", contents.size());
+        return 0;
     }
     RecordingDevice disk(load(argv[1]));
     if (mode == "reject-ro")

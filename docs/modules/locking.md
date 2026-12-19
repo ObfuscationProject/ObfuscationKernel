@@ -60,7 +60,7 @@ has them all.
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
-| 32 | `ofd_table` | A | 1 | Description allocation and references, AF_UNIX endpoints, rights records and their garbage collection marks |
+| 32 | `ofd_table` | A | 1 | Description allocation and references, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
 | 34 | `pipe` | A | per pipe | Ring, reader and writer counts, revision |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
@@ -71,7 +71,7 @@ has them all.
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
-| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists |
+| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -253,7 +253,11 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.
 - `SchedulerState::check_lookup` accepts the task table or the BKL for
-  `find` and `processes`.
+  `find` and `processes`. A free call that needs its own PCB from its
+  resources uses `user::resources_owner` (`src/user/resources_owner.hpp`):
+  the CPU slot answers the caller's own process, and only another process
+  takes the checked scan. The private PPC and MIPS64 n64 signal states use it
+  when a free mmap, munmap, mprotect or brk replaces the caller's space.
 - `count_bkl_violation(site)` counts a rule with its own condition:
   `PosixService` falling back to the boot resources during an armed dispatch
   for a user caller, or a CPU filling another CPU's slot.

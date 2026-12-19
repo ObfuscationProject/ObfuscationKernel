@@ -656,16 +656,27 @@ Result<usize> native_page_length(usize length)
     return (length + hw::page_size - 1) & ~(hw::page_size - 1);
 }
 
-Result<u8> native_page_flags(uptr protection, bool write_implies_read = false)
+// Linux PROT_EXEC. The native UAPI defines no executable protection, so only
+// Linux-personality processes (whose dynamic loader maps shared objects) may
+// request it.
+constexpr uptr linux_prot_EXEC = 0x4;
+
+Result<u8> native_page_flags(uptr protection, bool write_implies_read = false, bool executable = false)
 {
     // Every current architecture backend requires read permission on a
     // writable PTE. The sealed-file adapter admits PROT_WRITE with that
     // existing read/write representation, rather than promising write-only PTEs.
     if (write_implies_read && protection == posix::prot_WRITE)
         return static_cast<u8>(posix::prot_READ | posix::prot_WRITE);
+    // Executable pages are readable on every backend, as PROT_EXEC implies
+    // PROT_READ on Linux; writable executable pages stay forbidden (W^X).
+    if (executable && (protection == linux_prot_EXEC || protection == (posix::prot_READ | linux_prot_EXEC)))
+        return static_cast<u8>(hw::page_read | hw::page_execute);
     if (protection != posix::prot_NONE && protection != posix::prot_READ &&
         protection != (posix::prot_READ | posix::prot_WRITE))
-        return Status::invalid_argument("native anonymous VM supports none, read or read/write protection");
+        return (protection & linux_prot_EXEC) && (protection & posix::prot_WRITE) && executable
+            ? Result<u8>{Status::denied("writable executable pages are forbidden")}
+            : Result<u8>{Status::invalid_argument("native VM supports none, read, read/write or read/execute protection")};
     return static_cast<u8>(protection);
 }
 
@@ -718,8 +729,10 @@ Status page_memory_map(const Pages &pages, sched::MemoryMap &map)
 }
 
 // One mmap's frames, staged before mm (stage then build): fresh zeroed frames
-// (marked shared for MAP_SHARED) or aliases of a sealed shared file's pages,
-// with a private file's bytes read in. Records are keyed by their offset in
+// (marked shared for MAP_SHARED) or aliases of a shared file's pages, with a
+// private file's bytes read in. A MAP_PRIVATE mapping of a shared file is a
+// snapshot: private frames holding the file's bytes at mmap (POSIX leaves
+// whether later changes of the file show through unspecified). Records are keyed by their offset in
 // the range; transfer() moves them into the candidate at their final address.
 // Whatever was not moved goes back when this goes, after mm was released.
 class StagedRange final : private NonCopyable
@@ -744,7 +757,7 @@ class StagedRange final : private NonCopyable
         for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
         {
             Status status{};
-            if (shared_file)
+            if (shared_file && shared)
             {
                 auto frame = shared_files.page(shared_file, (offset + mapping_offset) / hw::page_size);
                 if (!frame) status = frame.status();
@@ -755,8 +768,25 @@ class StagedRange final : private NonCopyable
                     if (!status) static_cast<void>(shared_files.release_alias(frame.value()));
                 }
             }
-            else status = allocate(pages_, mapping_offset, flags, shared);
+            else
+            {
+                // Private file pages wholly beyond EOF stay inaccessible.
+                const bool beyond_eof = source && mapping_offset >= file_size - offset;
+                status = allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared);
+            }
             if (!status) return status;
+        }
+        if (shared_file && !shared)
+        {
+            std::array<std::byte, hw::page_size> page{};
+            for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
+            {
+                auto read = shared_files.read(shared_file, offset + mapping_offset, page);
+                if (!read) return read.status();
+                if (read.value())
+                    if (auto status = store(pages_, mapping_offset, page.data(), read.value()); !status) return status;
+            }
+            return {};
         }
         if (!source) return {};
         const usize remaining = file_size - offset;
@@ -913,27 +943,31 @@ Result<uptr> native_mmap(sched::ProcessResources &resources, uptr hint, usize le
     }
     else
     {
-        if (shared_file && private_mapping)
-            return Status::unsupported("shared file private snapshots are not admitted");
         if (static_cast<__INTPTR_TYPE__>(fd) < 0 || (!source && !shared_file))
             return Status::bad_descriptor("private file mapping requires a readable regular file");
         if (offset % hw::page_size || offset > ~usize{0} - length)
             return Status::invalid_argument("private file mapping offset is unaligned or wraps");
-        if (shared_file && (length % hw::page_size || offset > file_size || length > file_size - offset))
-            return Status::unsupported("shared file mapping requires complete pages inside sealed size");
+        // A shared file maps whole pages; its last page may extend past EOF
+        // (Linux), never a page the file does not have.
+        if (shared_file && (offset > file_size || ((length + hw::page_size - 1) & ~(hw::page_size - 1)) >
+                            ((file_size - offset + hw::page_size - 1) & ~(hw::page_size - 1))))
+            return Status::invalid_argument("shared file mapping extends beyond the file's pages");
         // Without a file-fault path, a complete page beyond EOF cannot deliver
-        // SIGBUS. Refuse it instead of silently exposing anonymous zero pages.
-        if (offset >= file_size || (length > hw::page_size &&
-            (length - 1) / hw::page_size * hw::page_size >= file_size - offset))
-            return Status::unsupported("private file mapping includes a page beyond EOF");
+        // SIGBUS. Such pages are staged inaccessible (a touch faults, SIGSEGV
+        // instead of Linux's SIGBUS) rather than silently exposing zero pages:
+        // a dynamic loader reserves a library's whole span this way before it
+        // maps each segment over it. A mapping must start inside the file.
+        if (offset >= file_size)
+            return Status::unsupported("private file mapping starts beyond EOF");
     }
     auto rounded = native_page_length(length);
     if (!rounded)
         return rounded.status();
-    auto page_flags = native_page_flags(protection, static_cast<bool>(shared_file));
+    auto page_flags = native_page_flags(protection, shared && static_cast<bool>(shared_file),
+                                        resources.personality == Personality::linux);
     if (!page_flags)
         return page_flags.status();
-    if (shared_file && (protection & posix::prot_WRITE))
+    if (shared && shared_file && (protection & posix::prot_WRITE))
         if (auto status = shared_files.check_write(shared_file, 1); !status) return status;
     const usize size = rounded.value();
     if (fixed && ((hint & (hw::page_size - 1)) || !valid_native_range(hint, size)))
@@ -1072,7 +1106,8 @@ Status native_mprotect(sched::ProcessResources &resources, uptr address, usize l
         return Status::invalid_argument("native protection range is invalid");
     if (private_signal_reserved_range(resources, address, rounded.value()))
         return Status::denied("private signal return page is reserved");
-    auto flags = native_page_flags(protection, protection == posix::prot_WRITE);
+    auto flags = native_page_flags(protection, protection == posix::prot_WRITE,
+                                   resources.personality == Personality::linux);
     if (!flags) return flags.status();
     // Complete authority/protection admission before staging any changed page
     // list or hardware table. A refusal preserves the entire original range.
@@ -1158,6 +1193,169 @@ Status native_munmap(sched::ProcessResources &resources, uptr address, usize len
         runtime_failure = status;
     if (auto status = candidate.clear(); !status) runtime_failure = status;
     return Status::success();
+}
+
+// mremap (MREMAP_MAYMOVE): a shrink unmaps the tail; a growth needs every
+// page of the old range mapped and of one kind -- private or shared
+// anonymous memory, or consecutive pages of one shared file -- and stages
+// the added pages like mmap (fresh zeroed frames, or the file's next pages
+// as aliases). The range grows in place when the pages after it are free,
+// else (with may_move) the same frames move to the first free range that
+// fits and the added pages follow them: the records change their virtual
+// addresses, no byte is copied and no frame changes owner.
+Result<uptr> native_mremap(sched::ProcessResources &resources, uptr address, usize old_length, usize new_length,
+                           bool may_move)
+{
+    if (address & (hw::page_size - 1)) return Status::invalid_argument("mremap address is unaligned");
+    auto old_rounded = native_page_length(old_length);
+    auto new_rounded = native_page_length(new_length);
+    if (!old_rounded || !new_rounded) return Status::invalid_argument("mremap length is invalid");
+    const usize old_size = old_rounded.value(), new_size = new_rounded.value();
+    if (!valid_native_range(address, old_size)) return Status::fault("mremap range is outside the user window");
+    if (private_signal_reserved_range(resources, address, old_size))
+        return Status::denied("private signal return page is reserved");
+    if (new_size < old_size)
+    {
+        if (auto status = native_munmap(resources, address + new_size, old_size - new_size); !status) return status;
+        return address;
+    }
+    if (new_size == old_size) return address;
+    const usize added = new_size - old_size;
+    // What the old range is, from the records now (mm held for the read).
+    struct Kind
+    {
+        bool shared_anonymous{};
+        SharedFileHandle file{};
+        usize next_page{}, file_size{};
+        u8 flags{};
+    } kind{};
+    {
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        if (resources.mm.dead) return Status::no_process("native address space was torn down");
+        usize found = 0;
+        const hw::PageMapping *last = nullptr;
+        bool first = true, file_backed = false;
+        usize base_page = 0;
+        for (usize offset = 0; offset < old_size; offset += hw::page_size)
+        {
+            const hw::PageMapping *page = nullptr;
+            for (const auto &candidate : resources.native_pages)
+                if (candidate.virtual_address == address + offset) page = &candidate;
+            if (!page) break;
+            const auto *frame = owned_frame(resources.native_pages, *page);
+            if (!frame) return Status::fault("mremap page lost exact frame authority");
+            auto located = shared_files.file_page(*frame);
+            if (first)
+            {
+                file_backed = static_cast<bool>(located);
+                if (located)
+                {
+                    kind.file = located.value().handle;
+                    kind.file_size = located.value().size;
+                    base_page = located.value().page;
+                }
+                kind.shared_anonymous = !located && shared_pool_page(resources.native_pages, *page);
+                first = false;
+            }
+            else if (file_backed != static_cast<bool>(located) ||
+                     (located && (located.value().handle != kind.file || located.value().page != base_page + offset / hw::page_size)) ||
+                     (!located && kind.shared_anonymous != shared_pool_page(resources.native_pages, *page)))
+                return Status::fault("mremap range spans more than one mapping");
+            last = page;
+            ++found;
+        }
+        if (found != old_size / hw::page_size) return Status::fault("mremap range is not mapped");
+        kind.flags = intended_access(*last);
+        kind.next_page = base_page + old_size / hw::page_size;
+    }
+    if (kind.file && (kind.next_page + added / hw::page_size) * hw::page_size >
+                     ((kind.file_size + hw::page_size - 1) & ~(hw::page_size - 1)))
+        return Status::invalid_argument("mremap would map pages beyond the end of the file");
+    // Where it goes (as native_mmap's plan): in place, else the first fit.
+    auto plan = [&]() -> Result<uptr> {
+        if (resources.mm.dead) return Status::no_process("native address space was torn down");
+        auto free_range = [&](uptr candidate_address, usize size, uptr ignore_begin, usize ignore_size) {
+            if (!valid_native_range(candidate_address, size)) return false;
+            if (private_signal_reserved_range(resources, candidate_address, size)) return false;
+            for (const auto &page : resources.native_pages)
+                if (page.virtual_address >= candidate_address && page.virtual_address - candidate_address < size &&
+                    !(page.virtual_address >= ignore_begin && page.virtual_address - ignore_begin < ignore_size))
+                    return false;
+            return true;
+        };
+        if (address <= hw::user_end - new_size && free_range(address + old_size, added, 0, 0)) return address;
+        if (!may_move) return Status::no_memory("mremap cannot grow in place");
+        uptr candidate = hw::user_begin + 16 * 1024 * 1024;
+        while (valid_native_range(candidate, new_size))
+        {
+            if (free_range(candidate, new_size, address, old_size) &&
+                (candidate + new_size <= address || candidate >= address + old_size))
+                return candidate;
+            uptr next = candidate + hw::page_size;
+            for (const auto &page : resources.native_pages)
+                if (page.virtual_address >= candidate && page.virtual_address - candidate < new_size &&
+                    page.virtual_address + hw::page_size > next)
+                    next = page.virtual_address + hw::page_size;
+            candidate = next;
+        }
+        return Status::no_memory("native virtual address window exhausted");
+    };
+    {
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        if (auto planned = plan(); !planned) return planned.status();
+        if (added / hw::page_size > Pages::capacity - resources.native_pages.size())
+            return Status::no_memory("native process page capacity exceeded");
+        if (auto status = resources.memory_limits.admit(resources.native_pages.size() + added / hw::page_size,
+                                                        hw::page_size); !status)
+            return status;
+    }
+    auto retirement_result = PageRetirementReservation::reserve();
+    if (!retirement_result) return retirement_result.status();
+    auto retirement = std::move(retirement_result.value());
+    StagedRange staged;
+    // A file kind grows with the shared file's next pages (a MAP_SHARED mapping).
+    if (auto status = staged.stage(added, kind.flags, kind.shared_anonymous || static_cast<bool>(kind.file), kind.file,
+                                   kind.next_page * hw::page_size,
+                                   nullptr, kind.file_size); !status)
+        return status;
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    auto planned = plan();
+    if (!planned) return planned.status();
+    const uptr target = planned.value();
+    Pages candidate;
+    if (auto status = candidate.reserve(page_pool, resources.native_pages.size() + added / hw::page_size, true); !status)
+        return status;
+    usize moved = 0;
+    for (const auto &page : resources.native_pages)
+    {
+        const auto *frame = owned_frame(resources.native_pages, page);
+        if (!frame) return Status::fault("mremap copy lost exact frame authority");
+        auto record = page;
+        if (page.virtual_address >= address && page.virtual_address - address < old_size)
+        {
+            record.virtual_address = target + (page.virtual_address - address);
+            ++moved;
+        }
+        if (auto status = candidate.push_back(record, *frame); !status) return status;
+    }
+    if (moved != old_size / hw::page_size) return Status::fault("mremap range changed while staged");
+    auto rollback = [&] {
+        if (auto released = retirement.release_range(candidate, target + old_size, added); !released)
+            runtime_failure = released;
+    };
+    if (auto status = staged.transfer(candidate, target + old_size); !status)
+    {
+        rollback();
+        return status;
+    }
+    bool can_release_staged = true;
+    if (auto status = replace_native_pages(resources, candidate, can_release_staged, target + old_size, added); !status)
+    {
+        if (can_release_staged || !candidate.empty()) rollback();
+        return status;
+    }
+    if (auto status = candidate.clear(); !status) runtime_failure = status;
+    return target;
 }
 
 // The whole call holds mm (the break and the records it checks); its mmap

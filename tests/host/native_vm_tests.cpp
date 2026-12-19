@@ -276,7 +276,13 @@ void check_private_file_mapping()
     CHECK(first[0] == 0xa5);
     CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, offset + 1,
                               &file, file.bytes.size()).status().code() == StatusCode::invalid_argument);
-    CHECK(native::native_mmap(resources, 0, 2 * hw::page_size, 3, 0x2, 4, 2 * hw::page_size,
+    // A page wholly beyond EOF is staged inaccessible; a mapping may not start there.
+    auto beyond = native::native_mmap(resources, 0, 2 * hw::page_size, 3, 0x2, 4, 2 * hw::page_size,
+                                      &file, file.bytes.size());
+    CHECK(beyond && mock::page(resources.native_space, beyond.value()) &&
+          !mock::page(resources.native_space, beyond.value() + hw::page_size));
+    CHECK(native::native_munmap(resources, beyond.value(), 2 * hw::page_size));
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, 3 * hw::page_size,
                               &file, file.bytes.size()).status().code() == StatusCode::unsupported);
     CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, 0,
                               nullptr, file.bytes.size()).status().code() == StatusCode::bad_descriptor);
@@ -318,6 +324,62 @@ void check_short_private_file_mapping()
     for (usize i = 0; i < 37; ++i)
         CHECK(tail[i] == static_cast<unsigned char>(file.bytes[2 * hw::page_size + i]));
     for (usize i = 37; i < hw::page_size; ++i) CHECK(tail[i] == 0);
+}
+
+// A Linux dynamic loader reserves a library's whole span with one private
+// file mapping (possibly past EOF), maps each segment over it with MAP_FIXED,
+// zero-fills the tail anonymously and seals RELRO with mprotect. Executable
+// protection exists for Linux-personality processes only and never with write.
+void check_linux_executable_and_eof_mappings()
+{
+    Fixture fixture;
+    auto &resources = fixture.resources;
+    FileNode file;
+    constexpr uptr prot_exec = 4;
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 1 | prot_exec, 0x2, 4, 0,
+                              &file, file.bytes.size()).status().code() == StatusCode::invalid_argument);
+    CHECK(native::native_mprotect(resources, hw::user_begin, hw::page_size, 1 | prot_exec).code() ==
+          StatusCode::invalid_argument);
+    resources.personality = sched::UserPersonality::linux;
+    const usize frames = mock::used_frames();
+    auto span = native::native_mmap(resources, 0, 5 * hw::page_size, 1 | prot_exec, 0x2, 4, 0,
+                                    &file, file.bytes.size());
+    CHECK(span);
+    const uptr base = span.value();
+    for (usize i = 0; i < 3; ++i)
+    {
+        const auto *mapped = mock::page(resources.native_space, base + i * hw::page_size);
+        CHECK(mapped && mapped->flags == (hw::page_read | hw::page_execute));
+        CHECK(reinterpret_cast<const unsigned char *>(mapped->physical_address)[5] ==
+              static_cast<unsigned char>(file.bytes[i * hw::page_size + 5]));
+    }
+    CHECK(!mock::page(resources.native_space, base + 3 * hw::page_size) &&
+          !mock::page(resources.native_space, base + 4 * hw::page_size));
+    CHECK(mock::used_frames() == frames + 5);
+    // The data segment: a fixed private remap read/write, then an anonymous tail.
+    auto data = native::native_mmap(resources, base + 2 * hw::page_size, 2 * hw::page_size, 3, 0x12, 4,
+                                    2 * hw::page_size, &file, file.bytes.size());
+    CHECK(data && data.value() == base + 2 * hw::page_size);
+    CHECK(mock::page(resources.native_space, base + 2 * hw::page_size)->flags == (hw::page_read | hw::page_write));
+    CHECK(!mock::page(resources.native_space, base + 3 * hw::page_size));
+    auto tail = native::native_mmap(resources, base + 3 * hw::page_size, 2 * hw::page_size, 3, 0x32,
+                                    ~uptr{0}, 0);
+    CHECK(tail && mock::page(resources.native_space, base + 4 * hw::page_size)->flags ==
+                      (hw::page_read | hw::page_write));
+    CHECK(mock::used_frames() == frames + 5);
+    // RELRO seal, then executable protections and W^X.
+    CHECK(native::native_mprotect(resources, base + 2 * hw::page_size, hw::page_size, 1));
+    CHECK(native::native_mprotect(resources, base + 3 * hw::page_size, hw::page_size, prot_exec));
+    CHECK(mock::page(resources.native_space, base + 3 * hw::page_size)->flags ==
+          (hw::page_read | hw::page_execute));
+    const auto before = resources.native_space;
+    CHECK(native::native_mprotect(resources, base, hw::page_size, 7).code() == StatusCode::denied);
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 7, 0x22, ~uptr{0}, 0).status().code() ==
+          StatusCode::denied);
+    CHECK(native::same_space(resources.native_space, before));
+    CHECK(mock::page(resources.native_space, base)->flags == (hw::page_read | hw::page_execute));
+    CHECK(native::native_munmap(resources, base, 5 * hw::page_size));
+    CHECK(mock::used_frames() == frames);
 }
 
 void check_map_protect_unmap()
@@ -1787,6 +1849,135 @@ void check_fault_resume_after_change()
 }
 #endif
 
+
+// mremap (desktop ABI): grow in place, move with the same frames, shrink,
+// refusals that change nothing.
+void check_mremap_anonymous()
+{
+    Fixture fixture;
+    auto &resources = fixture.resources;
+    auto mapped = fixture.map(2 * hw::page_size);
+    CHECK(mapped);
+    const uptr address = mapped.value();
+    const auto first = mock::page(resources.native_space, address)->physical_address;
+    const auto second = mock::page(resources.native_space, address + hw::page_size)->physical_address;
+    reinterpret_cast<unsigned char *>(first)[0] = 41;
+    // Unaligned, unmapped and over-the-edge requests refuse without a change.
+    CHECK(native::native_mremap(resources, address + 1, hw::page_size, 2 * hw::page_size, true).status().code() ==
+          StatusCode::invalid_argument);
+    CHECK(native::native_mremap(resources, address, 3 * hw::page_size, 4 * hw::page_size, true).status().code() ==
+          StatusCode::fault);
+    CHECK(resources.native_pages.size() == 4 && mock::used_frames() == 4);
+    // In place: the pages after the mapping are free.
+    auto grown = native::native_mremap(resources, address, 2 * hw::page_size, 4 * hw::page_size, false);
+    CHECK(grown && grown.value() == address);
+    CHECK(resources.native_pages.size() == 6 && mock::used_frames() == 6);
+    CHECK(mock::page(resources.native_space, address)->physical_address == first);
+    CHECK(mock::page(resources.native_space, address + 3 * hw::page_size)->flags == 3);
+    CHECK(reinterpret_cast<unsigned char *>(
+        mock::page(resources.native_space, address + 3 * hw::page_size)->physical_address)[0] == 0);
+    // A neighbour blocks growth in place: refused without may_move, moved with it.
+    auto neighbour = fixture.map(hw::page_size, address + 4 * hw::page_size);
+    CHECK(neighbour && neighbour.value() == address + 4 * hw::page_size);
+    CHECK(native::native_mremap(resources, address, 4 * hw::page_size, 6 * hw::page_size, false).status().code() ==
+          StatusCode::no_memory);
+    auto moved = native::native_mremap(resources, address, 4 * hw::page_size, 6 * hw::page_size, true);
+    CHECK(moved && moved.value() != address);
+    CHECK(mock::page(resources.native_space, address) == nullptr);
+    CHECK(mock::page(resources.native_space, moved.value())->physical_address == first);
+    CHECK(mock::page(resources.native_space, moved.value() + hw::page_size)->physical_address == second);
+    CHECK(reinterpret_cast<unsigned char *>(first)[0] == 41);
+    CHECK(mock::page(resources.native_space, moved.value() + 5 * hw::page_size) != nullptr);
+    CHECK(resources.native_pages.size() == 9 && mock::used_frames() == 9);
+    CHECK(resources.memory.allows_user_access(moved.value(), 6 * hw::page_size, memory::page_write));
+    // Shrink: the tail goes back.
+    auto shrunk = native::native_mremap(resources, moved.value(), 6 * hw::page_size, hw::page_size, false);
+    CHECK(shrunk && shrunk.value() == moved.value());
+    CHECK(resources.native_pages.size() == 4 && mock::used_frames() == 4);
+    CHECK(native::native_munmap(resources, moved.value(), hw::page_size));
+    CHECK(native::native_munmap(resources, address + 4 * hw::page_size, hw::page_size));
+}
+
+// memfd (desktop ABI): byte sizes, resizing, unsealed shared mappings, growth
+// of a mapped file and mremap over its pages, and the refused shrink.
+void check_resizable_unsealed_shared_file()
+{
+    Fixture fixture;
+    auto &resources = fixture.resources;
+    CHECK(native::shared_files.bind(native::page_pool));
+    auto reserved = native::shared_files.reserve("wl_shm pool");
+    CHECK(reserved);
+    auto published = reserved.value().publish();
+    CHECK(published);
+    const auto file = published.value();
+    CHECK(native::shared_files.resize(file, hw::page_size + 100));
+    CHECK(native::shared_files.info(file).value().size == hw::page_size + 100 &&
+          native::shared_files.info(file).value().pages == 2);
+    // Unsealed: mapped as is; a length past the last page is refused.
+    CHECK(native::native_mmap(resources, 0, 3 * hw::page_size, 3, posix::map_SHARED, 3, 0, nullptr,
+                              hw::page_size + 100, file).status().code() == StatusCode::invalid_argument);
+    auto mapped = native::native_mmap(resources, 0, hw::page_size + 100, 3, posix::map_SHARED, 3, 0, nullptr,
+                                      hw::page_size + 100, file);
+    CHECK(mapped);
+    const auto page0 = native::shared_files.page(file, 0).value();
+    CHECK(mock::page(resources.native_space, mapped.value())->physical_address == page0.address);
+    CHECK(native::shared_files.info(file).value().aliases == 2);
+    // Growth keeps the mapped pages and their aliases.
+    CHECK(native::shared_files.resize(file, 4 * hw::page_size));
+    CHECK(native::shared_files.info(file).value().pages == 4 && native::shared_files.info(file).value().aliases == 2);
+    CHECK(native::shared_files.page(file, 0).value().address == page0.address);
+    auto grown = native::native_mremap(resources, mapped.value(), 2 * hw::page_size, 4 * hw::page_size, true);
+    CHECK(grown);
+    for (usize index = 0; index < 4; ++index)
+    {
+        const auto *page = mock::page(resources.native_space, grown.value() + index * hw::page_size);
+        CHECK(page && page->physical_address == native::shared_files.page(file, index).value().address);
+    }
+    CHECK(native::shared_files.info(file).value().aliases == 4);
+    // mremap past the file's pages is refused.
+    CHECK(native::native_mremap(resources, grown.value(), 4 * hw::page_size, 5 * hw::page_size, true).status().code() ==
+          StatusCode::invalid_argument);
+    // A shrink that would drop a mapped page is refused; within the mapped pages it zeroes the cut bytes.
+    CHECK(native::shared_files.resize(file, hw::page_size).code() == StatusCode::busy);
+    const std::array<std::byte, 8> bytes{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4},
+                                         std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+    CHECK(native::shared_files.write(file, 3 * hw::page_size + 10, bytes).value() == bytes.size());
+    CHECK(native::shared_files.resize(file, 3 * hw::page_size + 12));
+    std::array<std::byte, 8> read{};
+    CHECK(native::shared_files.read(file, 3 * hw::page_size + 10, read).value() == 2);
+    CHECK(read[0] == std::byte{1} && read[1] == std::byte{2});
+    CHECK(native::shared_files.resize(file, 4 * hw::page_size));
+    CHECK(native::shared_files.read(file, 3 * hw::page_size + 10, read).value() == 8);
+    CHECK(read[0] == std::byte{1} && read[1] == std::byte{2} && read[2] == std::byte{} && read[7] == std::byte{});
+    // MAP_PRIVATE is a snapshot: private frames holding the file's bytes, no
+    // alias, writable without the file's write check, apart from the file.
+    auto snapshot = native::native_mmap(resources, 0, 4 * hw::page_size, 3, posix::map_PRIVATE, 3, 0, nullptr,
+                                        4 * hw::page_size, file);
+    CHECK(snapshot);
+    CHECK(native::shared_files.info(file).value().aliases == 4);
+    for (usize index = 0; index < 4; ++index)
+    {
+        const auto *page = mock::page(resources.native_space, snapshot.value() + index * hw::page_size);
+        CHECK(page && page->physical_address != native::shared_files.page(file, index).value().address);
+    }
+    const auto *copy = mock::page(resources.native_space, snapshot.value() + 3 * hw::page_size);
+    CHECK(reinterpret_cast<const std::byte *>(copy->physical_address)[10] == std::byte{1} &&
+          reinterpret_cast<const std::byte *>(copy->physical_address)[11] == std::byte{2});
+    reinterpret_cast<std::byte *>(copy->physical_address)[10] = std::byte{0x55};
+    CHECK(native::shared_files.read(file, 3 * hw::page_size + 10, read).value() == 8 && read[0] == std::byte{1});
+    CHECK(native::native_munmap(resources, snapshot.value(), 4 * hw::page_size));
+    CHECK(native::shared_files.info(file).value().aliases == 4);
+    CHECK(native::native_munmap(resources, grown.value(), 4 * hw::page_size));
+    CHECK(native::shared_files.info(file).value().aliases == 0);
+    CHECK(native::shared_files.resize(file, 0));
+    CHECK(native::shared_files.info(file).value().pages == 0);
+    // Seals still bind: a grow seal refuses growth.
+    CHECK(native::shared_files.add_seals(file, 4));
+    CHECK(native::shared_files.resize(file, hw::page_size).code() == StatusCode::permission);
+    CHECK(native::shared_files.release_description(file));
+    CHECK(!native::shared_files.valid(file) && native::shared_files.ledger().files == 0);
+}
+
 int main(int argc, char **)
 {
     if (argc > 1)
@@ -1831,6 +2022,7 @@ int main(int argc, char **)
     review_brk_prot_none_collision();
     check_private_file_mapping();
     check_short_private_file_mapping();
+    check_linux_executable_and_eof_mappings();
     check_map_protect_unmap();
     check_validation_and_capacity();
     check_transaction_rollback();
@@ -1838,6 +2030,8 @@ int main(int argc, char **)
     check_pool_failure_rolls_back_partial_allocation();
     check_fixed_replacement();
     check_program_break();
+    check_mremap_anonymous();
+    check_resizable_unsealed_shared_file();
 #ifdef OK_NATIVE_COW_FORK
     check_copy_on_write_fork();
     check_withheld_range_is_bounded();

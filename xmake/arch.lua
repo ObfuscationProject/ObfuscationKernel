@@ -231,6 +231,7 @@ function add_ok_arch_files()
     add_files(path.join(os.projectdir(), "src/arch/clock.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/realtime.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/terminal_power.cpp"))
+    add_files(path.join(os.projectdir(), "src/arch/platform_power.cpp"))
     add_files(path.join(os.projectdir(), "src/arch", spec.source, "ops.cpp"))
     if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "execution.cpp")) then
         add_files(path.join(os.projectdir(), "src/arch", spec.source, "execution.cpp"))

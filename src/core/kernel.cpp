@@ -2117,14 +2117,24 @@ Status Kernel::register_builtin_interrupts(driver::TimerDriver &timer)
 Status Kernel::shutdown_preflight_producers()
 {
     if (!booted_) return Status::not_initialized("shutdown kernel is not booted");
-    if (shutdown_admission_closed_ || network_poll_active_)
-        return Status::busy("kernel producer boundary is unavailable");
-    // The current qualified path has no live external network/DMA owner.
-    const auto tcp = native_tcp_.endpoints().pools();
-    if (native_udp_.configured() || native_udp_.active_sockets() || native_udp_executor_.activated() ||
-        native_tcp_clock_generation_ || native_tcp_.active_streams() || native_tcp_waits_.records() ||
-        tcp.connections || tcp.listeners || tcp.prepared || tcp.retired)
-        return Status::unsupported("active network producers are not shutdown-qualified");
+    if (shutdown_admission_closed_) return Status::busy("kernel producer boundary is unavailable");
+    {
+        const net::ServiceScope net_service;
+        if (network_poll_active_) return Status::busy("kernel producer boundary is unavailable");
+        // A configured link, an activated observer, the network clock and idle
+        // UDP endpoints are state, not work: closing admission stops the
+        // poller, native retirement and the resource drain close endpoints
+        // (shutdown_verify_producers_stopped), and the extension answers for
+        // its NIC in its own preflight.
+        if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
+            return Status::unsupported("a retired network link is not shutdown-qualified");
+        const auto tcp = native_tcp_.endpoints().pools();
+        if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners ||
+            tcp.prepared || tcp.retired)
+            return Status::unsupported("active TCP owners are not shutdown-qualified");
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        if (!transmit_backlog_.empty()) return Status::busy("accepted datagrams still wait for the NIC");
+    }
     driver::Driver *const expected[]{&console_driver_, &timer_driver_, &null_block_driver_,
         &ram_block_driver_, &virtio_block_driver_, &display_driver_, &virtio_gpu_driver_,
         &keyboard_driver_, &mouse_driver_, &pci_bus_driver_, &usb_xhci_driver_,
@@ -2163,6 +2173,10 @@ Status Kernel::shutdown_verify_producers_stopped() const
 {
     if (!shutdown_admission_closed_ || !shutdown_producers_stopped_ || network_poll_active_)
         return Status::busy("kernel producers have not retired");
+    {
+        const net::ServiceScope net_service;
+        if (native_udp_.active_sockets()) return Status::busy("UDP endpoints outlived resource drain");
+    }
     if (!scheduler_.shutdown_admission_closed())
         return Status::busy("scheduler admission remains open");
     return {};

@@ -82,6 +82,9 @@ Metadata CpuSysFileSystem::Directory::metadata() const
     return directory_metadata(cpu_directory_inode + index_, 0555, 0);
 }
 
+// /sys/devices/system/cpu (its attributes and one directory per CPU) fits one page.
+static_assert(CpuSysFileSystem::attribute_count + smp::max_cpus <= directory_listing_capacity);
+
 Result<DirectoryListing> CpuSysFileSystem::Directory::list(DirectoryReadIntent) const
 {
     Result<DirectoryListing> result{std::in_place};

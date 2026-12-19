@@ -26,7 +26,18 @@ namespace ok::display
 inline constexpr usize max_scanouts = OK_DISPLAY_MAX_DEVICES;
 inline constexpr usize max_inputs = OK_INPUT_MAX_DEVICES;
 inline constexpr usize max_buffers = OK_DISPLAY_MAX_BUFFERS;
-inline constexpr usize input_queue_capacity = 64;
+// One service pass (drain) pulls at most input_drain_rounds batches of
+// input_drain_batch records from a device. A device's queue holds two full
+// passes, so a burst of 100 key events (200 records: each key and its SYN
+// report) survives a client that reads only after the pass that took it all;
+// past that bound the oldest record is dropped and counted (`dropped`). The
+// queues cost 8 KiB per input slot, 64 KiB for seat0's eight slots.
+inline constexpr usize input_drain_batch = 16;
+inline constexpr usize input_drain_rounds = 16;
+inline constexpr usize input_queue_capacity = 512;
+static_assert((input_queue_capacity & (input_queue_capacity - 1)) == 0, "the input queue is a power of two");
+static_assert(input_queue_capacity >= 2 * input_drain_batch * input_drain_rounds,
+              "a device queue holds two full service passes");
 inline constexpr usize display_event_capacity = 16;
 inline constexpr usize buffer_page_size = 4096;
 // A dumb buffer covers at most 1920x1080 XRGB8888 (2025 pages).
@@ -595,8 +606,8 @@ class Seat final
     static bool drain(InputSlot &slot, u64 now_ns)
     {
         bool chord = false;
-        std::array<InputRecord, 16> records{};
-        for (usize round = 0; round < 16; ++round)
+        std::array<InputRecord, input_drain_batch> records{};
+        for (usize round = 0; round < input_drain_rounds; ++round)
         {
             const auto polled = slot.device->poll(records);
             const auto count = polled < records.size() ? polled : records.size();

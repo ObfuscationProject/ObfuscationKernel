@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 87`;
+- `abi_version`, currently `kernel_module_abi_version == 93`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 87 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 93 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -165,6 +165,97 @@ keeps main's 88 in every marker and validates there. The paired
 ObfuscationOS change adopts `check_module_imports` in `tools/kernel_sdk.py
 module`. Until it does, the OS still refuses every module-to-module import,
 which is stricter, and none of its modules makes one.
+
+ABI93 (`fix/seat-input-queue`, paired with OS `fix/virtio-input-queue`)
+changes exported declarations against ABI92 (`git diff 0ba8c64.. -- include/`,
+ext4-names-and-sockets over platform-power): in `ok/display/seat.hpp`
+`display::input_queue_capacity` grows from 64 to 512 records, so
+`Seat::InputSlot` and `Seat` grow (8 KiB of queue per input slot, 64 KiB for
+the eight; seat0 is the kernel's `constinit` instance, not a module object),
+and the new `input_drain_batch` and `input_drain_rounds` name the service
+pass's existing bound of 16 batches of 16 records (`display-input.md`).
+`ok_input_device_info.queue_capacity` reports the new value; no UAPI define,
+record or number changes, so UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 93, refuse 84 to
+92 and 94, and keep refusing the older values they listed. The OS requires 93.
+
+ABI92 (`fix/ext4-names-and-sockets`) changes exported declarations against
+ABI91 (`git diff b58c04d.. -- include/`, platform-power over
+linux-desktop-abi): `DirectoryEntry::name`,
+`VirtualFileSystem::Resolution::leaf`, `parent_for` and `Ext4Node`'s name
+grow to 256 bytes (`name_capacity`), `DirectoryListing` holds
+`directory_listing_capacity` (32) entries instead of 64, `RamNode` and
+`FatNode` gain `list_from`, `Ext4FileSystem` gains `socket_inode`, and the
+Linux directory codec's record capacity follows `name_capacity`
+(`filesystem.md`). No UAPI header changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 92, refuse 84 to
+91 and 93, and keep refusing the older values they listed.
+
+ABI91 (`platform-power`, paired with OS WT3.5 `feat/services-complete`)
+changes exported declarations against ABI90 (`git diff df87483.. -- include/`,
+linux-desktop-abi over shared-loader-support): `ok/arch/terminal_power.hpp`
+gains `PowerMechanism`, `PowerRegisterWrite`, `PlatformPowerControls`,
+`discover_terminal_power` and `install_platform_power`, `ok/boot/acpi.hpp`
+gains `AcpiRegister`, `AcpiPowerControl` and `parse_acpi_power` (FADT and
+`\_S5`), and `ok/boot/fdt.hpp` gains `FdtPsciConduit`, `FdtRegisterWrite`,
+`FdtPowerMap` and `parse_fdt_power` (PSCI, syscon and GPIO lookups;
+`platform-power.md`). The SDK manifest's terminal
+power-off and reboot backends name each profile's platform control instead of
+`unsupported`. No UAPI header changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 91, refuse 84 to
+90 and 92, and keep refusing the older values they listed. The OS requires 91.
+
+ABI90 (`linux-desktop-abi`, the kernel side of OS WT3.2's compositor)
+changes exported declarations against ABI89 (`git diff ad15455.. -- include/`,
+shared-loader-support over main): `OpenFileDescription` gains `desktop`
+(`ok/sched/desktop_objects.hpp`, new), `SchedulerState` gains the desktop
+object table and its calls, `PollRequest` gains `EpollOutput`,
+`SharedMemoryFiles` gains `resize` and `file_page` (sizes become bytes,
+mappings need no seals), `UnixPathCall` gains `sendto` and `recvfrom`, and
+new `ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`
+(`desktop-abi.md`). `feat/linux-desktop-abi-2`, merged into it within the
+same generation (timerfd, signalfd, edge-triggered and nested epoll), changes
+`desktop_objects.hpp`, `SchedulerState` (timerfd/signalfd calls,
+wake-sequence counters), `EpollOutput` (`edges`), both desktop headers and
+`max_memory_areas` (64 to 128, so `ProcessResources`) again. No UAPI header
+changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 90, refuse 84 to
+89 and 91, and keep refusing the older values they listed. The OS requires 90.
+
+ABI89 (`shared-loader-support`, paired with OS WT3.1 `feat/shared-musl-loader`)
+changes exported declarations against ABI88 (`git diff 92d4885.. -- include/`,
+main with display-input); UAPI stays 0.17.0 (no UAPI header changes):
+
+- Linux dynamic images. New `ok/abi/linux_dynamic_exec.hpp`
+  (`DynamicExec<Profile>`, `DynamicImage`, `DynamicRole`) replaces
+  `ok/abi/linux_dynamic_exec_x86_64.hpp` (`X86DynamicExec`,
+  `X86DynamicImage`), which is removed.
+- Private ELF admissions. `ok/user/native_mips_o32_elf_admission.hpp`,
+  `ok/user/native_mips64_n64_elf_admission.hpp` and
+  `ok/user/native_ppc32_elf_admission.hpp` gain `Linkage` and a defaulted
+  `admit` parameter; `ok/arch/ppc/signal.hpp`'s
+  `Ppc32ImageAdmission::inspect` passes it.
+- Later in the same generation (the branch is unmerged): `DynamicExec`
+  admits an ET_EXEC main program without `PT_PHDR` (non-PIE C++ programs
+  over musl) and a zero-fill-only `PT_TLS` whose offset is not congruent with
+  its address; the PPC admission accepts the struct-return attribute
+  (`Tag_GNU_Power_ABI_Struct_Return`); and `sched::max_memory_areas` grows
+  from 16 to 64, which changes `MemoryMap` and with it `ProcessResources`.
+- Behaviour visible to native code: Linux-personality `mmap`/`mprotect` admit
+  `PROT_EXEC` (never with `PROT_WRITE`), and private file mappings may extend
+  past EOF with inaccessible pages (`qualification/LINUX_DYNAMIC_LOADER.md`).
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 89, refuse 84 to
+88 and 90, and keep refusing the older values they listed. The OS requires 89.
 
 ABI88 (`display-input-uapi`, WT2.6) changes exported declarations against
 ABI87 (`git diff f97e3aa.. -- include/`, feat/module-loader over main's

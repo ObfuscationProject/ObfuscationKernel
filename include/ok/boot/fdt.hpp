@@ -68,4 +68,47 @@ enum class FdtCpuFlavor : u8
 // 0xC4000003; an AArch32 caller must use 0x84000003 instead.
 Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuTopologyMap &output);
 
+// Platform power controls described by a complete FDT v17 blob
+// (src/arch/terminal_power.cpp consumes them):
+// - /psci with "arm,psci-0.2" or "arm,psci-1.0" and method "hvc" or "smc";
+// - "syscon-poweroff" / "syscon-reboot" nodes whose regmap phandle names a
+//   node with reg: the physical register is that reg's address plus offset,
+//   written with value (and mask, default the value) at the regmap node's
+//   reg-io-width (default 4 bytes);
+// - Freescale e500 boards: a "gpio-poweroff" node on an "fsl,qoriq-gpio" or
+//   "fsl,mpc8xxx-gpio" controller, and "fsl,*-guts" with "fsl,has-rstcr".
+// Addresses are translated through every ancestor's ranges to the root's
+// physical space. A missing control is absent, not an error; a malformed one
+// fails the parse. Failure leaves output unchanged; no pointer is retained.
+enum class FdtPsciConduit : u8
+{
+    none,
+    hvc,
+    smc,
+};
+
+struct FdtRegisterWrite
+{
+    bool present{};
+    u64 address{};
+    u32 value{};
+    u32 mask{};
+    u8 width{4};
+};
+
+struct FdtPowerMap
+{
+    FdtPsciConduit psci{FdtPsciConduit::none};
+    FdtRegisterWrite syscon_poweroff{};
+    FdtRegisterWrite syscon_reboot{};
+    bool gpio_poweroff{};
+    u64 gpio_controller{};
+    u32 gpio_pin{};
+    bool gpio_active_low{};
+    bool guts_rstcr{};
+    u64 guts{};
+};
+
+Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap &output);
+
 } // namespace ok::boot

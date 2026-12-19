@@ -795,6 +795,51 @@ class SchedulerState
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
+    // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),
+    // table state under ofd_table. A parking call registers the caller's wait
+    // on the object's channel in the same hold as its check, so a producer's
+    // wake (owed from before its commit) cannot fall between them.
+    Result<DesktopHandle> create_desktop_object(DesktopKind kind, u64 initial = 0, bool semaphore = false);
+    void discard_desktop_object(DesktopHandle handle);
+    // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
+    Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
+    // The enabled registrations of an epoll description, in order.
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
+    // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
+    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
+    // Whether `target` is, or (four instances deep at most) watches, the
+    // epoll description `epoll`: Linux refuses such an EPOLL_CTL_ADD (ELOOP).
+    [[nodiscard]] bool epoll_reaches(u16 target, u16 epoll) const;
+    // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
+    // nanoseconds, `next` absolute (0 disarms). settime returns the previous
+    // setting as (remaining, interval). read takes the expirations, would_block
+    // with none; with `park` the caller's wait is registered on the timer's
+    // channel and `wake_at` is the deadline its owner arms.
+    struct TimerSetting { u64 remaining{}, interval{}; };
+    Result<TimerSetting> timerfd_settime(u16 description, u64 now, u64 next, u64 interval);
+    [[nodiscard]] Result<TimerSetting> timerfd_gettime(u16 description, u64 now);
+    Result<u64> timerfd_read(u16 description, u64 now, bool park, u64 &wake_at, WaitTicket &ticket);
+    struct TimerfdReadiness { bool readable{}; u64 next{}; u64 stamp{}; };
+    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, u64 now);
+    // signalfd: the mask a signalfd description selects (SIGKILL and SIGSTOP
+    // never; the caller sanitizes).
+    Status signalfd_set_mask(u16 description, SignalMask mask);
+    [[nodiscard]] Result<SignalMask> signalfd_mask(u16 description) const;
+    // A timerfd description's clock id; -1 for any other description.
+    [[nodiscard]] i32 desktop_timer_clock(u16 description) const;
+    // eventfd read and write (Linux eventfd_read/eventfd_write): would_block
+    // when the counter is zero (read) or would pass its maximum (write); with
+    // `park` the caller's wait is registered on the counter's channel instead.
+    Result<u64> eventfd_read(u16 description, bool park);
+    Status eventfd_write(u16 description, u64 value, bool park);
+    struct EventfdReadiness { bool readable{}, writable{}; };
+    [[nodiscard]] Result<EventfdReadiness> eventfd_readiness(u16 description) const;
+    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
+    // would_block on a conflict; with `park` the caller waits for its key.
+    Status flock(u64 key, u16 owner, u32 operation, bool park);
+    [[nodiscard]] usize desktop_live_objects() const;
+    [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
     Result<PreparedPtyPair> prepare_pty_pair(u64 pid, u32 flags = 0);
     using PreparedPtyRead = private_pty::RawPtyTable<>::PreparedRead;
@@ -1055,6 +1100,14 @@ class SchedulerState
     // the bucket holds no match. The caller holds the lock of the condition
     // it made true (today the kernel lock), never a task lock.
     void wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source = WakeSource::thread);
+    // A hashed count of wake_waiters calls per channel, bumped before the
+    // channel's waiters are taken. A reader that samples it before checking a
+    // readiness condition sees it move with every later commit of that
+    // condition's producer (EPOLLET; collisions only report early).
+    [[nodiscard]] u32 wake_sequence(ThreadWaitReason reason, u64 key) const
+    {
+        return wake_sequences_[wake_sequence_bucket(reason, key)].load(std::memory_order_acquire);
+    }
     // The wakes producers owe between their commit and their wake_waiters
     // (spec 4.10: the poll audit counts readiness only when none is owed).
     [[nodiscard]] OwedWakes &owed_wakes() { return owed_wakes_; }
@@ -1599,6 +1652,15 @@ class SchedulerState
     std::array<OpenFileDescription, max_open_descriptions> descriptions_{};
     std::array<DescriptionPositionLock, max_open_descriptions> positions_{};
     mutable OfdTableLock ofd_table_{};
+    DesktopObjects desktop_objects_{}; // Under ofd_table.
+    [[nodiscard]] bool epoll_reaches_locked(u16 from, u16 epoll, usize depth) const;
+    static constexpr usize wake_sequence_buckets = 256;
+    [[nodiscard]] static constexpr usize wake_sequence_bucket(ThreadWaitReason reason, u64 key)
+    {
+        u64 mixed = (key ^ (key >> 29) ^ (u64{static_cast<u8>(reason)} << 56)) * 0x9e3779b97f4a7c15ULL;
+        return static_cast<usize>(mixed >> 56) % wake_sequence_buckets;
+    }
+    std::array<std::atomic<u32>, wake_sequence_buckets> wake_sequences_{}; // Lock-free counters.
     // A description's contribution to its pipes' endpoint counts, under
     // ofd_table and the pipe locks: `delta` +1 at its first reference, -1 at
     // its last release.

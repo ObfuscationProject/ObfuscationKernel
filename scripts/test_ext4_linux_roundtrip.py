@@ -249,7 +249,7 @@ class Linux:
 
 def ours(app, image, mode='tree'):
     out = run([app, image, mode]).stdout
-    return sorted(line for line in out.splitlines() if line[:2] in ('d ', 'f ', 'l '))
+    return sorted(line for line in out.splitlines() if line[:2] in ('d ', 'f ', 'l ', 's '))
 
 
 def same(label, mine, theirs):

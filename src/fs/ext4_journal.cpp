@@ -16,6 +16,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ext4/checksum.hpp"
+#include "ext4/latch.hpp"
 
 namespace ok::fs
 {
@@ -616,6 +617,7 @@ void Ext4FileSystem::undo_abort()
         return;
     if (undo_overflow_)
     {
+        if (!failed_) ext4_detail::latch_record.note(ext4_detail::latch_site::undo_overflow, "ext4 undo log overflowed");
         failed_ = true;
         journal_abort();
         return;
@@ -706,6 +708,7 @@ Status Ext4FileSystem::journal_commit()
     if (!transaction_count_)
         return Status::success();
     const auto fail = [&](Status status) {
+        if (!failed_) ext4_detail::latch_record.note(ext4_detail::latch_site::journal_commit, status.message());
         failed_ = true;
         transaction_count_ = 0;
         return status.code() == StatusCode::io_error ? status : Status::io_error(status.message());
@@ -1142,8 +1145,8 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode &record)
     {
         if (auto status = writable(record); !status.ok())
             return status;
-        // An inline inode owns no data blocks.
-        if (!is_inline(record))
+        // An inline inode and a socket inode own no data blocks.
+        if (!is_inline(record) && type != mode_socket)
             if (auto status = extent_truncate(ino, record, 0); !status)
                 return status;
     }

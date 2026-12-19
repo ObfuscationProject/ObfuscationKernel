@@ -196,6 +196,15 @@ int main()
             if (!ok::arch::terminal_power_action_supported(action)) return 1;
             continue;
         }
+        // The platform backend is compiled in; before boot discovery installs
+        // a control its preflight refuses without touching hardware.
+        if (supported && (action == SystemPowerAction::poweroff || action == SystemPowerAction::reboot))
+        {
+            if (!ok::arch::terminal_power_action_supported(action) ||
+                ok::arch::preflight_terminal_power_action(action).code() != ok::StatusCode::unsupported)
+                return 1;
+            continue;
+        }
         const auto status = ok::arch::preflight_terminal_power_action(action);
         const bool valid = action == SystemPowerAction::halt || action == SystemPowerAction::poweroff ||
                            action == SystemPowerAction::reboot;
@@ -203,6 +212,25 @@ int main()
         if (status.ok() != accepted || ok::arch::terminal_power_action_supported(action) != accepted ||
             (!valid && status.code() != ok::StatusCode::invalid_argument) ||
             (valid && !accepted && status.code() != ok::StatusCode::unsupported)) return 1;
+    }
+    // Installed controls admit the actions (no register is read by these
+    // preflights); clearing them refuses again.
+    if constexpr (supported)
+    {
+        ok::arch::PlatformPowerControls controls{};
+        controls.poweroff = ok::arch::PowerMechanism::register_write;
+        controls.poweroff_count = 1;
+        controls.reboot = ok::arch::PowerMechanism::acpi_reset;
+        controls.reboot_count = 1;
+        ok::arch::install_platform_power(controls);
+#if !defined(OK_NATIVE_QEMU_PIIX4_POWEROFF)
+        if (!ok::arch::preflight_terminal_power_action(SystemPowerAction::poweroff)) return 1;
+#endif
+#if !defined(OK_NATIVE_PC8042_REBOOT)
+        if (!ok::arch::preflight_terminal_power_action(SystemPowerAction::reboot)) return 1;
+#endif
+        ok::arch::install_platform_power({});
+        if (ok::arch::platform_power().poweroff != ok::arch::PowerMechanism::none) return 1;
     }
     // The qualified x86_64 closure contains cli and must not run in a host process.
     if constexpr (!supported)
