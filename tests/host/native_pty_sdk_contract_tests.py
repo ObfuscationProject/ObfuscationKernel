@@ -55,7 +55,7 @@ class NativePtySdkContract(unittest.TestCase):
         PRODUCER.validate_native_pty_profile(self.headers)
         CONSUMER.validate_native_pty_profile(self.headers)
 
-    def refused(self, diagnostic='(?:native PTY|ABI94|UAPI 0.17.0)'):
+    def refused(self, diagnostic='(?:native PTY|ABI94|UAPI 0.18.0)'):
         for validator in (PRODUCER.validate_native_pty_profile,
                           CONSUMER.validate_native_pty_profile):
             with self.assertRaisesRegex(ValueError, diagnostic):
@@ -148,10 +148,10 @@ class NativePtySdkContract(unittest.TestCase):
             with self.subTest(module_abi=version):
                 self.refused('ABI94')
         self.module.write_text('inline constexpr u32 kernel_module_abi_version = 94;\n')
-        for version in (16, 18):
-            self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 17', f'MINOR {version}'))
+        for version in (17, 19):
+            self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 18', f'MINOR {version}'))
             with self.subTest(uapi_minor=version):
-                self.refused('UAPI 0.17.0')
+                self.refused('UAPI 0.18.0')
         self.uapi.write_text(FIXTURES.UAPI_HEADER)
         self.accepted()
 
@@ -200,7 +200,7 @@ class NativePtySdkContract(unittest.TestCase):
                 (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'module_abi = 94', 'module_abi = 73'),
                 (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'native_pty_termios = 1', 'native_pty_termios = 0'),
                 ('ok/uapi/syscall.h', 'OK_SYS_PTY_PAIR 1035ULL', 'OK_SYS_PTY_PAIR 1036ULL'),
-                ('ok/uapi/syscall.h', 'MINOR 17', 'MINOR 16'),
+                ('ok/uapi/syscall.h', 'MINOR 18', 'MINOR 16'),
                 ('ok/core/module.hpp', 'version = 94', 'version = 86'),
                 ('ok/user/native_sessions_profile.hpp', 'module_abi = 94', 'module_abi = 73'),
                 ('ok/user/native_console_control_profile.hpp', 'module_abi = 94', 'module_abi = 73')):

@@ -193,10 +193,10 @@ class NativeTtySdkContract(unittest.TestCase):
                 with self.subTest(validator=validator, module_abi=version):
                     self.refused(validator, 'ABI94')
             module.write_text(good_module)
-            for version in (16, 18):
-                uapi.write_text(good_uapi.replace('MINOR 17', f'MINOR {version}'))
+            for version in (17, 19):
+                uapi.write_text(good_uapi.replace('MINOR 18', f'MINOR {version}'))
                 with self.subTest(validator=validator, uapi_minor=version):
-                    self.refused(validator, 'UAPI 0.17.0')
+                    self.refused(validator, 'UAPI 0.18.0')
             uapi.write_text(good_uapi)
         # Each validator also re-checks the markers it builds on.
         for header, validators in (

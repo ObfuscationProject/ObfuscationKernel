@@ -14,6 +14,7 @@ constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inod
 constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
 constexpr std::string_view input_names[]{"event0", "event1", "event2", "event3", "event4", "event5", "event6", "event7"};
 static_assert(std::size(display_names) == display_node_capacity && std::size(input_names) == input_node_capacity);
+static_assert(display_major == OK_DISPLAY_NODE_MAJOR, "the display UAPI names the display node major");
 
 constexpr TerminalNodeKind terminal_kind(Kind kind)
 {

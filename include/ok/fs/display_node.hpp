@@ -10,10 +10,16 @@ namespace ok::fs
 // mmap on their descriptors to seat0 (ok/display/seat.hpp).
 inline constexpr usize display_node_capacity = 4; // /dev/display0..3, OK_DISPLAY_MAX_DEVICES
 inline constexpr usize input_node_capacity = 8;   // /dev/input/event0..7, OK_INPUT_MAX_DEVICES
-// Linux numbers where Linux has the device: DRM card (226), evdev (13, 64+N).
-// The seat node has no Linux counterpart; it takes a misc minor.
-inline constexpr u32 display_major = 226, input_major = 13, input_minor_base = 64;
+// Linux numbers where Linux has the device: evdev (13, 64+N). /dev/displayN
+// has no Linux counterpart, so it takes a major of Linux's local/experimental
+// range (240, display UAPI version 2, OK_DISPLAY_NODE_MAJOR); 226 belongs to
+// the DRM nodes (/dev/dri/cardN, renderD128+N), which libdrm and other Linux
+// programs check by major (GPU plan decision 6). The seat node has no Linux
+// counterpart either; it takes a misc minor.
+inline constexpr u32 display_major = 240, input_major = 13, input_minor_base = 64;
 inline constexpr u32 seat_major = 10, seat_minor = 242;
+inline constexpr u32 drm_major = 226; // Reserved for module character devices (DRM).
+static_assert(display_major != drm_major);
 
 enum class DisplayNodeKind : u8
 {
