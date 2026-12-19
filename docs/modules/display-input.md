@@ -50,8 +50,15 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
-| eventN | `GET_INFO` | Capabilities, queue capacity (64), queued and dropped counts, name. |
-| eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted); blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+| eventN | `GET_INFO` | Capabilities, queue capacity (512), queued and dropped counts, name. |
+| eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+
+Input queue: each input slot queues 512 records (8 KiB; 64 KiB for the
+eight slots). One service pass takes at most 16 batches of 16 records from a
+device, so the queue holds two full passes, and a burst of 100 key events
+(200 records, each key with its SYN report) reaches a client that reads only
+after the pass that took the burst. A read copies through a 64-record stack
+chunk, refilling it until the request or the queue is exhausted.
 
 Blocking and readiness: a blocking read with nothing to return parks the
 thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its
