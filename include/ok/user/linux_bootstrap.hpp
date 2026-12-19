@@ -16,6 +16,7 @@
 #include "ok/user/unix_pathname_operation.hpp"
 #include "ok/abi/linux_memfd.hpp"
 #include "ok/abi/linux_desktop.hpp"
+#include "ok/abi/linux_timer.hpp"
 #include "ok/user/linux_desktop.hpp"
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_poll.hpp"
@@ -328,17 +329,43 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 return native(call, complete);
             }
         }
-        return native::unix_pathname<Profile>(kernel.posix(), kernel.scheduler(), *process,
-            unix_operation, first.value().arguments,
-            [&](std::array<u64, 6>) -> Result<std::array<u64, 6>> {
-                auto copied = Bridge::decode_call_copying_stack(frame, count,
-                    [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
-                if (!copied) return copied.status();
-                return copied.value().arguments;
-            },
-            [&](u64 address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
-            [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
-            [&](u64 address, usize length) { return uaccess::user_range(space, static_cast<uptr>(address), length, true); });
+        const auto run = [&]() -> i64 {
+            return native::unix_pathname<Profile>(kernel.posix(), kernel.scheduler(), *process,
+                unix_operation, first.value().arguments,
+                [&](std::array<u64, 6>) -> Result<std::array<u64, 6>> {
+                    auto copied = Bridge::decode_call_copying_stack(frame, count,
+                        [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
+                    if (!copied) return copied.status();
+                    return copied.value().arguments;
+                },
+                [&](u64 address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+                [&](u64 address, usize length) { return uaccess::user_range(space, static_cast<uptr>(address), length, true); });
+        };
+        const auto result = run();
+        if (!transfer || result != -11) return result;
+        // A blocking flagged send or receive that found no data or no room
+        // waits on the stream's buffer channel: linked first, then tried once
+        // more, so a commit between the two still wakes it (spec 4.3 A3).
+        const auto t3 = Bridge::decode_call_copying_stack(frame, 4,
+            [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
+        if (!t3 || (t3.value().arguments[3] & lu::UnixMessageCodec<Profile>::dontwait)) return result;
+        const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(t3.value().arguments[0])));
+        const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        if (!open || (open->flags & posix::o_NONBLOCK) || open->pipe == sched::invalid_description) return result;
+        const bool sending = unix_operation == lu::UnixPathCall::sendto;
+        const u16 pipe = sending && open->unix_write_pipe != sched::invalid_description ? open->unix_write_pipe : open->pipe;
+        auto ticket = kernel.scheduler().register_current_wait(
+            sending ? sched::ThreadWaitReason::pipe_write : sched::ThreadWaitReason::pipe_read, pipe);
+        if (!ticket) return result;
+        const auto again = run();
+        if (again == -11)
+        {
+            complete = false; // Re-dispatched when the buffer changes.
+            return again;
+        }
+        static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+        return again;
     }
     const auto snapshot = Bridge::snapshot(frame);
     const u64 number = snapshot.integer[Codec::profile.number_register];
@@ -358,13 +385,21 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     {
         using D = lu::DesktopCodec<Profile>;
         auto named = [&](u32 call) { return D::available(call) && number == call; };
+        const bool timer_call = named(D::timerfd_create) || named(D::timerfd_settime) || named(D::timerfd_gettime) ||
+                                named(D::timerfd_settime64) || named(D::timerfd_gettime64);
+        const bool signal_call = named(D::signalfd) || named(D::signalfd4);
         if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait) ||
-            named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap))
+            named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap) ||
+            timer_call || signal_call)
         {
             const auto *thread = kernel.scheduler().current_thread();
             if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running) return -22;
             const usize arguments = named(D::epoll_pwait) ? 6 : named(D::mremap) ? 5 :
-                (named(D::epoll_ctl) || named(D::epoll_wait)) ? 4 : (named(D::flock) || named(D::eventfd2)) ? 2 : 1;
+                (named(D::epoll_ctl) || named(D::epoll_wait) || named(D::timerfd_settime) ||
+                 named(D::timerfd_settime64) || named(D::signalfd4)) ? 4 :
+                named(D::signalfd) ? 3 :
+                (named(D::flock) || named(D::eventfd2) || named(D::timerfd_create) || named(D::timerfd_gettime) ||
+                 named(D::timerfd_gettime64)) ? 2 : 1;
             auto decoded_desktop = Bridge::decode_call_copying_stack(frame, arguments,
                 [&](uptr address, std::span<u8> destination) {
                     return uaccess::copy_from_user(space, destination.data(), address, destination.size());
@@ -455,6 +490,63 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 const u32 kind = operation & ~D::lock_nb;
                 if (kind != D::lock_sh && kind != D::lock_ex && kind != D::lock_un) return -22;
                 return native::desktop_flock(kernel, pid, int_argument(0), kind, (operation & D::lock_nb) != 0, complete);
+            }
+            if (timer_call)
+            {
+                using Timer = lu::TimerCodec<Profile>;
+                const auto format = Codec::profile.word_bytes == 8 || named(D::timerfd_settime64) ||
+                        named(D::timerfd_gettime64)
+                    ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+                const usize record = Timer::itimerspec_bytes(format);
+                if (named(D::timerfd_create))
+                {
+                    const auto flags = static_cast<u32>(d[1]);
+                    if (flags & ~(D::cloexec | D::nonblock)) return -22;
+                    return native::desktop_timerfd_create(kernel, pid, int_argument(0), (flags & D::cloexec) != 0,
+                                                          (flags & D::nonblock) != 0);
+                }
+                std::array<u8, 32> bytes{};
+                u64 value_ns{}, interval_ns{};
+                i64 result{};
+                const auto output = static_cast<uptr>(d[named(D::timerfd_gettime) || named(D::timerfd_gettime64) ? 1 : 3] &
+                                                      Codec::word_mask);
+                if (named(D::timerfd_gettime) || named(D::timerfd_gettime64))
+                    result = native::desktop_timerfd_gettime(kernel, pid, int_argument(0), value_ns, interval_ns);
+                else
+                {
+                    const auto flags = static_cast<u32>(d[1]);
+                    if (flags & ~(D::tfd_timer_abstime | D::tfd_timer_cancel_on_set)) return -22;
+                    // TFD_TIMER_CANCEL_ON_SET needs an absolute CLOCK_REALTIME timer.
+                    if (flags & D::tfd_timer_cancel_on_set) return -22;
+                    if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(d[2] & Codec::word_mask), record))
+                        return -14;
+                    auto setting = Timer::decode_itimerspec(std::span<const u8>{bytes}.first(record), format);
+                    if (!setting) return -22;
+                    u64 old_value{}, old_interval{};
+                    result = native::desktop_timerfd_settime(kernel, pid, int_argument(0),
+                                                             (flags & D::tfd_timer_abstime) != 0, setting.value().value,
+                                                             setting.value().interval, old_value, old_interval);
+                    value_ns = old_value;
+                    interval_ns = old_interval;
+                    if (!output) return result;
+                }
+                if (result) return result;
+                bytes = {};
+                if (!Timer::encode_itimerspec(std::span<u8>{bytes}.first(record), format, {interval_ns, value_ns}))
+                    return -22;
+                return uaccess::copy_to_user(space, output, bytes.data(), record) ? 0 : -14;
+            }
+            if (signal_call)
+            {
+                using Mask = native::SignalMaskCodec<Profile>;
+                const auto flags = named(D::signalfd4) ? static_cast<u32>(d[3]) : 0u;
+                if (flags & ~(D::cloexec | D::nonblock)) return -22;
+                if ((d[2] & Codec::word_mask) != Mask::bytes) return -22;
+                std::array<std::byte, Mask::bytes> mask{};
+                if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(d[1] & Codec::word_mask), mask.size()))
+                    return -14;
+                return native::desktop_signalfd(kernel, pid, int_argument(0), Mask::sanitize(Mask::decode(mask)),
+                                                (flags & D::cloexec) != 0, (flags & D::nonblock) != 0);
             }
             // mremap: MREMAP_MAYMOVE only (FIXED and DONTUNMAP are refused).
             const auto flags = static_cast<u32>(d[3]);

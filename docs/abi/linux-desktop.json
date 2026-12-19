@@ -25,7 +25,9 @@
     "LOCK_UN": 8,
     "MREMAP_DONTUNMAP": 4,
     "MREMAP_FIXED": 2,
-    "MREMAP_MAYMOVE": 1
+    "MREMAP_MAYMOVE": 1,
+    "TFD_TIMER_ABSTIME": 1,
+    "TFD_TIMER_CANCEL_ON_SET": 2
   },
   "epoll_event_bytes": {
     "aarch64": 16,
@@ -66,7 +68,8 @@
     "ppc"
   ],
   "schema": 1,
-  "scope": "epoll-eventfd-flock-mremap-codec",
+  "scope": "epoll-eventfd-flock-mremap-timerfd-signalfd-codec",
+  "signalfd_info_bytes": 128,
   "source_file_sha256": {
     "arch/aarch64/bits/syscall.h.in": "7b20fe57bf92c6b3cf800d4f83998419e92e19a88ead2d57c89c5725e0cfb816",
     "arch/arm/bits/syscall.h.in": "efa3b140a8393cc7adbaabf8517a133ad510c9f6b94462353fdaa7c82816e3f2",
@@ -81,7 +84,9 @@
     "include/sys/epoll.h": "b0e888fca45a261f9a229e2ec16aec3fe3c411bb6cb0469ca37588f83d3994c5",
     "include/sys/eventfd.h": "bd12447de1421dff8465d0ee9287562179e39b6c9e3445a7acc261641195ee59",
     "include/sys/file.h": "f4a67f7000a8519b9ec76f781db389242ae2e03a3f3fe2abe38e55753d0c1fe2",
-    "include/sys/mman.h": "27f4c5212b237d94c869dbd1626b180a8b7793f48cf6462b5fb1d95df28b26ad"
+    "include/sys/mman.h": "27f4c5212b237d94c869dbd1626b180a8b7793f48cf6462b5fb1d95df28b26ad",
+    "include/sys/signalfd.h": "e28b65b3a5dabe0f41bec490fd139f35e3e7323f9c5260d20fc22e9f8d648308",
+    "include/sys/timerfd.h": "d9e9fdbc773309427ff460c7c2847aeeaa67616402fd0b56da196bfc9ac486d6"
   },
   "syscall_numbers": {
     "epoll_create": [
@@ -191,6 +196,90 @@
       4167,
       5024,
       163
+    ],
+    "signalfd": [
+      321,
+      282,
+      4294967295,
+      349,
+      4294967295,
+      4294967295,
+      4294967295,
+      4317,
+      5276,
+      305
+    ],
+    "signalfd4": [
+      327,
+      289,
+      74,
+      355,
+      74,
+      74,
+      74,
+      4324,
+      5283,
+      313
+    ],
+    "timerfd_create": [
+      322,
+      283,
+      85,
+      350,
+      85,
+      85,
+      85,
+      4321,
+      5280,
+      306
+    ],
+    "timerfd_gettime": [
+      326,
+      287,
+      87,
+      354,
+      87,
+      4294967295,
+      87,
+      4322,
+      5281,
+      312
+    ],
+    "timerfd_gettime64": [
+      410,
+      4294967295,
+      4294967295,
+      410,
+      4294967295,
+      410,
+      4294967295,
+      4410,
+      4294967295,
+      410
+    ],
+    "timerfd_settime": [
+      325,
+      286,
+      86,
+      353,
+      86,
+      4294967295,
+      86,
+      4323,
+      5282,
+      311
+    ],
+    "timerfd_settime64": [
+      411,
+      4294967295,
+      4294967295,
+      411,
+      4294967295,
+      411,
+      4294967295,
+      4411,
+      4294967295,
+      411
     ]
   },
   "unavailable": 4294967295

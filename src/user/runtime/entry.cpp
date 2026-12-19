@@ -564,6 +564,8 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
             return begin_pty_io(kernel, *process, calling_tid, static_cast<i32>(a[0]), slot->description,
                                 a[1], staged, writing, complete, request);
         }
+        if (description->desktop)
+            return desktop_vector_io(kernel, *process, static_cast<i32>(a[0]), {vectors.data(), a[2]}, writing, complete);
         if (!total) return 0;
         if (writing && description->native_shared_file)
             if (auto status = shared_files.check_write(description->native_shared_file, total); !status)

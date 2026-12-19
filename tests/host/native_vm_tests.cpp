@@ -1887,6 +1887,24 @@ void check_resizable_unsealed_shared_file()
     CHECK(native::shared_files.resize(file, 4 * hw::page_size));
     CHECK(native::shared_files.read(file, 3 * hw::page_size + 10, read).value() == 8);
     CHECK(read[0] == std::byte{1} && read[1] == std::byte{2} && read[2] == std::byte{} && read[7] == std::byte{});
+    // MAP_PRIVATE is a snapshot: private frames holding the file's bytes, no
+    // alias, writable without the file's write check, apart from the file.
+    auto snapshot = native::native_mmap(resources, 0, 4 * hw::page_size, 3, posix::map_PRIVATE, 3, 0, nullptr,
+                                        4 * hw::page_size, file);
+    CHECK(snapshot);
+    CHECK(native::shared_files.info(file).value().aliases == 4);
+    for (usize index = 0; index < 4; ++index)
+    {
+        const auto *page = mock::page(resources.native_space, snapshot.value() + index * hw::page_size);
+        CHECK(page && page->physical_address != native::shared_files.page(file, index).value().address);
+    }
+    const auto *copy = mock::page(resources.native_space, snapshot.value() + 3 * hw::page_size);
+    CHECK(reinterpret_cast<const std::byte *>(copy->physical_address)[10] == std::byte{1} &&
+          reinterpret_cast<const std::byte *>(copy->physical_address)[11] == std::byte{2});
+    reinterpret_cast<std::byte *>(copy->physical_address)[10] = std::byte{0x55};
+    CHECK(native::shared_files.read(file, 3 * hw::page_size + 10, read).value() == 8 && read[0] == std::byte{1});
+    CHECK(native::native_munmap(resources, snapshot.value(), 4 * hw::page_size));
+    CHECK(native::shared_files.info(file).value().aliases == 4);
     CHECK(native::native_munmap(resources, grown.value(), 4 * hw::page_size));
     CHECK(native::shared_files.info(file).value().aliases == 0);
     CHECK(native::shared_files.resize(file, 0));

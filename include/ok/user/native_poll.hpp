@@ -34,6 +34,9 @@ struct EpollOutput
     std::span<const u16> descriptions{};
     std::span<const u64> data{};
     std::span<const u32> events{};
+    // EPOLLET state per registration: bit 32 valid, low 32 bits the stamp of
+    // its last report (empty: none valid).
+    std::span<const u64> edges{};
 };
 struct PollRequest
 {

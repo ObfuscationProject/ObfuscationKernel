@@ -32,6 +32,27 @@ inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_flo
 inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_mremap_numbers{{
     163u, 25u, 216u, 163u, 216u, 216u, 216u, 4167u, 5024u, 163u
 }};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_timerfd_create_numbers{{
+    322u, 283u, 85u, 350u, 85u, 85u, 85u, 4321u, 5280u, 306u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_timerfd_settime_numbers{{
+    325u, 286u, 86u, 353u, 86u, 4294967295u, 86u, 4323u, 5282u, 311u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_timerfd_gettime_numbers{{
+    326u, 287u, 87u, 354u, 87u, 4294967295u, 87u, 4322u, 5281u, 312u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_timerfd_settime64_numbers{{
+    411u, 4294967295u, 4294967295u, 411u, 4294967295u, 411u, 4294967295u, 4411u, 4294967295u, 411u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_timerfd_gettime64_numbers{{
+    410u, 4294967295u, 4294967295u, 410u, 4294967295u, 410u, 4294967295u, 4410u, 4294967295u, 410u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_signalfd_numbers{{
+    321u, 282u, 4294967295u, 349u, 4294967295u, 4294967295u, 4294967295u, 4317u, 5276u, 305u
+}};
+inline constexpr std::array<u32, static_cast<usize>(Profile::count)> desktop_signalfd4_numbers{{
+    327u, 289u, 74u, 355u, 74u, 74u, 74u, 4324u, 5283u, 313u
+}};
 inline constexpr std::array<u8, static_cast<usize>(Profile::count)> epoll_event_bytes{{
     12u, 12u, 16u, 16u, 16u, 16u, 16u, 16u, 16u, 16u
 }};
@@ -47,6 +68,15 @@ struct DesktopCodec final
     static constexpr u32 eventfd2 = desktop_eventfd2_numbers[static_cast<usize>(Selected)];
     static constexpr u32 flock = desktop_flock_numbers[static_cast<usize>(Selected)];
     static constexpr u32 mremap = desktop_mremap_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 timerfd_create = desktop_timerfd_create_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 timerfd_settime = desktop_timerfd_settime_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 timerfd_gettime = desktop_timerfd_gettime_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 timerfd_settime64 = desktop_timerfd_settime64_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 timerfd_gettime64 = desktop_timerfd_gettime64_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 signalfd = desktop_signalfd_numbers[static_cast<usize>(Selected)];
+    static constexpr u32 signalfd4 = desktop_signalfd4_numbers[static_cast<usize>(Selected)];
+    // struct signalfd_siginfo: 128 bytes, the same fixed-width layout on every port.
+    static constexpr usize signalfd_info_bytes = 128;
     static constexpr usize event_bytes = epoll_event_bytes[static_cast<usize>(Selected)];
     static constexpr usize data_offset = event_bytes == 12 ? 4 : 8;
     static constexpr u32 cloexec = OpenCodec<Selected>::cloexec;
@@ -77,6 +107,8 @@ struct DesktopCodec final
     static constexpr u32 mremap_maymove = 1u;
     static constexpr u32 mremap_fixed = 2u;
     static constexpr u32 mremap_dontunmap = 4u;
+    static constexpr u32 tfd_timer_abstime = 1u;
+    static constexpr u32 tfd_timer_cancel_on_set = 2u;
     [[nodiscard]] static constexpr bool available(u32 number) { return number != unavailable_number; }
 };
 } // namespace ok::abi::linux_user

@@ -4,17 +4,21 @@ The calls a Wayland compositor and its clients need from the Linux
 personality, found missing by ObfuscationOS WT3.2 (`feat/compositor`, its
 `docs/COMPOSITOR.md`): seat0 from musl programs, epoll, eventfd, flock,
 mremap, the usual AF_UNIX address and transfer forms, and resizable,
-unsealed memfds.
+unsealed memfds; then (`feat/linux-desktop-abi-2`, for the compositor's
+timers, signal sources and toolkits) timerfd, signalfd, edge-triggered and
+nested epoll, eventfd vectors and blocking flagged AF_UNIX transfers.
 
 | Area | Calls and behavior | Where |
 | --- | --- | --- |
 | seat0 | Linux `ioctl` on a display, input or seat node goes to the native route (the UAPI records are fixed-width and its request numbers are the UAPI's own); `read`, `mmap`/`mmap2` and `poll` of those nodes already shared the native paths | `ok/user/linux_bootstrap.hpp`, `src/user/runtime/display.cpp` |
-| epoll | `epoll_create`, `epoll_create1` (`EPOLL_CLOEXEC`), `epoll_ctl` (ADD, DEL, MOD), `epoll_wait`, `epoll_pwait` (with a signal mask where the private poll mask is built) | `ok/abi/linux_desktop.hpp`, `src/user/runtime/desktop.cpp`, `src/user/runtime/wait.cpp`, `src/sched/desktop.inc` |
-| eventfd | `eventfd`, `eventfd2` (`EFD_CLOEXEC`, `EFD_NONBLOCK`, `EFD_SEMAPHORE`); `read`/`write` of 8 bytes, blocking or not; readiness for poll, select and epoll | same |
+| epoll | `epoll_create`, `epoll_create1` (`EPOLL_CLOEXEC`), `epoll_ctl` (ADD, DEL, MOD), `epoll_wait`, `epoll_pwait` (with a signal mask where the private poll mask is built); `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` (a hint); an epoll descriptor is pollable and may be watched by another instance, four deep | `ok/abi/linux_desktop.hpp`, `src/user/runtime/desktop.cpp`, `src/user/runtime/wait.cpp`, `src/sched/desktop.inc` |
+| eventfd | `eventfd`, `eventfd2` (`EFD_CLOEXEC`, `EFD_NONBLOCK`, `EFD_SEMAPHORE`); `read`/`write` of 8 bytes and `readv`/`writev` gathering them, blocking or not; readiness for poll, select and epoll | same |
+| timerfd | `timerfd_create` (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`; `TFD_CLOEXEC`, `TFD_NONBLOCK`), `timerfd_settime` (relative or `TFD_TIMER_ABSTIME`, intervals, the old setting), `timerfd_gettime`, both with the time64 forms on the 32-bit profiles; `read` of the expiration count, blocking or not; readiness for poll, select and epoll | same |
+| signalfd | `signalfd`, `signalfd4` (`SFD_CLOEXEC`, `SFD_NONBLOCK`; a new mask for an existing signalfd); `read` of whole `signalfd_siginfo` records from the calling thread's pending signals the mask selects (thread queue, then process queue, as `rt_sigtimedwait`), blocking or not; readiness for poll, select and epoll | same, `src/user/runtime/signals.cpp` |
 | flock | `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, `LOCK_NB`; blocking requests park; locks belong to the open description and go with its last close | same |
 | mremap | `MREMAP_MAYMOVE`: shrink in place, grow in place or move | `src/user/runtime/vm.cpp` (`native_mremap`) |
-| AF_UNIX | `bind`/`connect` take a pathname that ends at its first NUL or at the address length (Linux `unix_mkname_bsd`); `sendto`/`recvfrom` (musl's `send`/`recv`) on a stream socket | `ok/abi/linux_unix_pathname.hpp`, `ok/user/unix_pathname.hpp`, `ok/user/unix_pathname_operation.hpp` |
-| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; `mmap` without seals | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
+| AF_UNIX | `bind`/`connect` take a pathname that ends at its first NUL or at the address length (Linux `unix_mkname_bsd`); `sendto`/`recvfrom` (musl's `send`/`recv`) on a stream socket, flagged forms included, which block unless `MSG_DONTWAIT` or `O_NONBLOCK` | `ok/abi/linux_unix_pathname.hpp`, `ok/user/unix_pathname.hpp`, `ok/user/unix_pathname_operation.hpp` |
+| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; `mmap` without seals; `MAP_PRIVATE` maps a snapshot (private frames with the file's bytes at mmap, as Wayland clients map a keymap) | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
 
 The syscall numbers, the EPOLL/EFD/LOCK/MREMAP constants and `struct
 epoll_event`'s layout (packed 12 bytes on x86_64, 12 on i386 with its 4-byte
@@ -44,6 +48,40 @@ the check and the link nor go unaudited. The calls carry no generated free
 row and run under the kernel lock; eventfd and epoll descriptors are also
 routed to it for `read`/`write` (the console rule of `route_linux`).
 
+## Timers and signals
+
+A timerfd keeps its next expiration and interval in monotonic nanoseconds
+and accounts expirations when it is read, polled or set (Linux counts them
+in its hrtimer). It has no interrupt of its own: a parked read arms its
+wait's deadline at the next expiration (`DeadlineAction::retry`), and a poll
+or epoll wait that watches a timerfd arms that deadline too, beside the
+timer's channel, which `timerfd_settime` wakes. A CLOCK_REALTIME timer runs
+on the monotonic clock and takes relative times only.
+
+A signalfd stores its mask; reads and readiness consult the reading or
+polling thread's pending signals under the signal gate. No wake channel
+follows a signal's enqueue, so a parked read and a poll that watches a
+signalfd re-check every 10 ms (as poll's other channel-less sources do).
+
+## Edge-triggered and nested epoll
+
+`wake_waiters` bumps a counter per channel (256 hashed buckets) before it
+takes the channel's waiters. An `EPOLLET` registration stores, at each
+report, the sum of its target's channel counters sampled before the check;
+it reports again only when it is ready and the sum moved, that is when a
+producer committed new data or room since (Linux queues an edge-triggered
+item from the target's wakeup callback). A collision or a wake without new
+data reports early, which edge-triggered readers tolerate by reading to
+`EAGAIN`. A timerfd target's stamp is its expiration total; a target no
+channel covers (a signalfd) reports while ready. `EPOLL_CTL_MOD` clears the
+stored stamp, so a ready target reports once more.
+
+An epoll descriptor polled, or watched by another instance, evaluates its
+own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
+readable while one would report; its waits link the channels of everything
+it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
+instance itself, or that would nest more than four deep, is `ELOOP`.
+
 ## epoll_wait
 
 `epoll_wait` reads the instance's enabled registrations and runs the common
@@ -57,23 +95,30 @@ forever).
 
 ## Not implemented
 
-- Edge-triggered (`EPOLLET`) and exclusive (`EPOLLEXCLUSIVE`) registrations
-  are refused with `EINVAL`; registrations are level-triggered.
-- Nesting: an epoll instance cannot be registered in another (`EINVAL`), and
-  polling an epoll descriptor never reports it ready (it re-evaluates on the
-  poll retry timer).
+- Linux `stat`/`fstat` of boot-archive (RAM) nodes is `EOPNOTSUPP`: they
+  carry no timestamps or inode the Linux record needs and the kernel invents
+  none (programs that only need a directory test can `open` it with
+  `O_DIRECTORY`). A private memfd mapping does not follow later writes to the
+  file (POSIX leaves that unspecified; Linux would until the first write).
+- A process holds at most 128 VM areas (contiguous runs of mapped pages with
+  one access and sharing; `sched::max_memory_areas`, 16 before this branch,
+  which the compositor's heap, scene, dumb buffer, keymaps and client pools
+  exceeded on the 32-bit profiles: mmap failed with `ENOMEM`).
 - Regular files, directories and memfds cannot be registered (`EPERM`, as
   Linux refuses files without poll).
+- `EPOLLEXCLUSIVE` wakes every waiter (each re-evaluates); Linux wakes one.
+- timerfd: absolute `CLOCK_REALTIME` times and `TFD_TIMER_CANCEL_ON_SET`
+  (`EINVAL`), the alarm clocks (`EPERM`), and `TFD_IOC_SET_TICKS`.
+- signalfd: readiness and parked reads re-check every 10 ms; the
+  `ssi_utime`, `ssi_stime`, `ssi_addr` and fault fields stay zero.
 - `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; growth must keep one kind of mapping
   (anonymous private, anonymous shared, or consecutive pages of one shared
   file) and stay within the file's pages.
 - A memfd shrink that would drop a page some mapping or pin still holds is
   refused with `EBUSY` (Linux would allow it and deliver SIGBUS later; there is
   no file-fault path).
-- `sendto`/`recvfrom` with flags or an address transfer immediately (up to a
-  pipe's capacity) and never park: `EAGAIN` where a blocking socket would wait.
-  Without flags and address they are the descriptor's ordinary `write` and
-  `read`.
+- Flagged `sendto`/`recvfrom` move at most a pipe's capacity per call;
+  `MSG_WAITALL` returns once some data is there rather than all of it.
 - The legacy `socketcall` forms of `sendto`/`recvfrom` on AF_UNIX sockets.
 
 ## Evidence
@@ -81,6 +126,11 @@ forever).
 - Model: `scripts/test_linux_desktop.py` (`tests/host/linux_desktop_tests.cpp`:
   the actual Linux bootstrap and runtime with a hosted copy backend -- epoll
   flags, errors, layout, capacity, oneshot, park and resume, purge on close;
+  edge-triggered reports per wake, parking on a reported edge, oneshot with
+  edges, exclusive, nesting, poll of an epoll descriptor and ELOOP; eventfd
+  readv and writev; timerfd clocks, flags, relative and absolute settings,
+  intervals, gettime, epoll edges, park and wake; signalfd masks and the read
+  contract; blocking flagged AF_UNIX receives;
   eventfd counting, overflow, semaphore, readiness, park and wake; flock
   conversion, EWOULDBLOCK, park, release on close; AF_UNIX flagged and plain
   transfers, peer address, EISCONN and unterminated pathnames; memfd flags,
@@ -88,8 +138,11 @@ forever).
   on ten profiles (`check_mremap_anonymous`,
   `check_resizable_unsealed_shared_file`).
 - Guest: ObfuscationOS `scripts/test_compositor.py`, whose compositor (static
-  musl, Linux personality) now opens seat0 itself and runs libwayland's epoll
-  event loop, and whose clients grow wl_shm pools.
+  musl, Linux personality) opens seat0 itself, runs libwayland's epoll event
+  loop with its timerfd timers and its signalfd SIGCHLD source, and whose
+  clients grow wl_shm pools and repeat keys with a timerfd. The hosted model
+  runs without the signal runtime, so signal delivery through a signalfd is
+  covered by the guest.
 
 ## ABI
 
@@ -101,3 +154,13 @@ gains `desktop`, `SchedulerState` gains the table and its calls,
 merge, restacked after `feat/shared-loader-support` (89); until then it
 validates at main's 88 (`modules.md`). No UAPI header changes: the public
 UAPI stays 0.17.0.
+
+`feat/linux-desktop-abi-2`, stacked on it, changes exported declarations
+again within the same unmerged generation 90: `DesktopKind` gains `timerfd`
+and `signalfd` and `DesktopObjects` their tables, `EpollEntry` gains the
+edge stamp, `SchedulerState` gains the timerfd, signalfd and epoll-loop
+calls and the wake-sequence counters (its layout changes), `EpollOutput`
+gains `edges`, `ok/user/linux_desktop.hpp` the timerfd and signalfd calls
+and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
+grows from 16 to 128 (`ProcessResources`' layout changes). No new bump:
+both branches merge as 90. UAPI stays 0.17.0.
