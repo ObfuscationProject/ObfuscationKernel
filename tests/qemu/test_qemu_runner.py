@@ -182,10 +182,21 @@ def make_smp_output(arch: str, smp_line: str | None, tlb_line: "str | None | obj
     if tlb_line is _DEFAULT_TLB:
         tlb_line = QEMU_TLB_LINES.get(arch)
     output = make_output(arch) + "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
-    return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line)) if line)
+    return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line),
+                                                     smp_files_line(arch, smp_line)) if line)
 
 
 SMP_MODULE_SHOOTDOWN = {"x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
+
+
+def smp_files_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
+    """The OK_SMP_MODULE_FILES line an SMP profile prints after bring-up, for the CPU count of `smp_line`."""
+    match = re.search(r"\bcpus=(\d+)", smp_line or "")
+    if arch not in SMP_MODULE_SHOOTDOWN or not match:
+        return None
+    fields = {"scope": "hardware", "cpus": match.group(1), "rounds": "400", "files": "1201", "releases": "1201",
+              "lock_violations": "0", "race": "pass", **overrides}
+    return "OK_SMP_MODULE_FILES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
 def smp_module_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
@@ -263,7 +274,7 @@ def module_files_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "chrdev": "pass", "nodes": "pass", "open": "pass", "ioctl": "pass",
               "read": "pass", "poll": "pass", "release": "pass", "unload_hold": "pass", "anon": "pass",
               "fget": "pass", "dup": "pass", "sysfs": "pass", "dynamic_major": "254", "refusals": "14",
-              "frames": "balanced", **overrides}
+              "lock_violations": "0", "frames": "balanced", **overrides}
     return "OK_MODULE_FILES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
@@ -439,6 +450,7 @@ class QemuRunnerValidationTests(unittest.TestCase):
         for line in (module_files_line("arm32", sysfs="fail"), module_files_line("arm32", release=""),
                      module_files_line("arm32", refusals="13"), module_files_line("arm32", frames="leaked"),
                      module_files_line("arm32", dynamic_major="240"), module_files_line("arm32", scope="model"),
+                     module_files_line("arm32", lock_violations="1"), module_files_line("arm32", lock_violations=""),
                      module_files_line("rv32")):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
@@ -613,6 +625,21 @@ class QemuRunnerValidationTests(unittest.TestCase):
                     code, _, stderr = self.validate_smp(arch, output, 2)
                     self.assertEqual(code, 14, stderr)
                     self.assertIn("OK_SMP_MODULE_SERVICES", stderr)
+
+    def test_smp_profiles_require_the_module_files_race(self) -> None:
+        for arch in qemu_test.SMP_QEMU_ARCHES:
+            line = "OK_SMP scope=hardware cpus=2 online=2 ap_start=psci ipi=pass"
+            if arch in qemu_test.TSC_SYNC_QEMU_ARCHES:
+                line = tsc_lines(1) + line + " tsc=sync"
+            good = make_smp_output(arch, line, QEMU_TLB_LINES[arch])
+            for broken in ("", smp_files_line(arch, line, race="fail"), smp_files_line(arch, line, releases="1200"),
+                           smp_files_line(arch, line, lock_violations="1"), smp_files_line(arch, line, cpus="1"),
+                           smp_files_line(arch, line, files="0", releases="0")):
+                with self.subTest(arch=arch, broken=broken):
+                    output = good.replace(smp_files_line(arch, line) + "\n", broken + "\n" if broken else "")
+                    code, _, stderr = self.validate_smp(arch, output, 2)
+                    self.assertEqual(code, 14, stderr)
+                    self.assertIn("OK_SMP_MODULE_FILES", stderr)
 
     def test_smp_profiles_require_every_cpu_online_with_ipi(self) -> None:
         for arch in qemu_test.SMP_QEMU_ARCHES:

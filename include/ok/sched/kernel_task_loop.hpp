@@ -30,4 +30,9 @@ namespace ok::test
 // Debug SMP boots, after bring-up: a module RCU grace period across every
 // online CPU and a kernel window shootdown (OK_SMP_MODULE_SERVICES).
 void module_services_smp_check();
+// Debug SMP boots, after bring-up: every online CPU races over one module file
+// table (OK_SMP_MODULE_FILES, src/core/module_files.cpp); the secondaries run
+// their share from their kernel loop through secondary_test_work.
+void module_files_smp_check();
+[[nodiscard]] bool secondary_test_work(u32 cpu);
 } // namespace ok::test

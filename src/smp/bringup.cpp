@@ -423,6 +423,7 @@ Status start_secondary_cpus(Kernel &kernel)
     boot_hotplug_check(kernel);
     code_sync_check();
     ok::test::module_services_smp_check();
+    ok::test::module_files_smp_check();
 #endif
     return Status::success();
 }
@@ -655,6 +656,11 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         // Each pass is a quiescent state for module RCU (no module code runs
         // here), and the idle wait an extended one.
         ok::sched::kernel_tasks_quiescent();
+#if defined(OK_ENABLE_TEST_POINTS)
+        // The debug SMP module-files race (module_files_smp_check) runs a share here.
+        if (admitted && (online_mask() & (ok::u32{1} << cpu)) != 0 && ok::test::secondary_test_work(cpu))
+            continue;
+#endif
         if (admitted && (online_mask() & (ok::u32{1} << cpu)) != 0 && ok_smp_secondary_step != nullptr &&
             ok_smp_secondary_step(cpu))
             continue;

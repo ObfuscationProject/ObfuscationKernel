@@ -495,6 +495,19 @@ def smp_module_services_problem(arch: str, lines: list[str], cpus: int) -> str |
     return "OK_SMP_MODULE_SERVICES did not pass: " + ",".join(wrong) if wrong else None
 
 
+def smp_module_files_problem(lines: list[str], cpus: int) -> str | None:
+    """Every online CPU raced over one module file table (GPU plan K2, docs/modules/module-files.md)."""
+    found = [line for line in lines if line.startswith("OK_SMP_MODULE_FILES ")]
+    if not found:
+        return "did not report OK_SMP_MODULE_FILES"
+    fields = parse_fields(found[-1])
+    expected = {"scope": "hardware", "cpus": str(cpus), "race": "pass", "lock_violations": "0"}
+    wrong = [key for key, value in expected.items() if fields.get(key) != value]
+    if fields.get("files", "0") != fields.get("releases") or int(fields.get("files", "0")) == 0:
+        wrong.append("files/releases")
+    return "OK_SMP_MODULE_FILES did not pass: " + ",".join(wrong) if wrong else None
+
+
 def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = False) -> int:
     fields = hardware_smp_fields(lines)
     if fields is None:
@@ -510,7 +523,7 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
         print(f"debug kernel SMP report mismatch for -smp {cpus}: expected {wanted}, got {reported}", file=sys.stderr)
         return 14
     if arch in SMP_QEMU_ARCHES:
-        problem = smp_module_services_problem(arch, lines, cpus)
+        problem = smp_module_services_problem(arch, lines, cpus) or smp_module_files_problem(lines, cpus)
         if problem:
             print(f"debug kernel module services for -smp {cpus}: {problem}", file=sys.stderr)
             return 14
@@ -646,7 +659,8 @@ def module_files_problem(arch: str, lines: list[str]) -> str | None:
     if fields.get("scope") != "hardware" or fields.get("arch") != arch:
         return f"reported OK_MODULE_FILES for scope={fields.get('scope')} arch={fields.get('arch')}"
     failed = [name for name in MODULE_FILES_PASS_FIELDS if fields.get(name) != "pass"]
-    wrong = [key for key, value in (("frames", "balanced"), ("refusals", "14"), ("dynamic_major", "254"))
+    wrong = [key for key, value in (("frames", "balanced"), ("refusals", "14"), ("dynamic_major", "254"),
+                                    ("lock_violations", "0"))
              if fields.get(key) != value]
     if failed or wrong:
         return "module files check did not pass: " + ",".join(failed + wrong)

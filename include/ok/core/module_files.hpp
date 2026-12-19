@@ -122,7 +122,8 @@ Status native_module_chrdev_add_node(const NativeModuleContext &context, ModuleC
                                      std::string_view path, u32 mode);
 Status native_module_chrdev_remove_node(const NativeModuleContext &context, ModuleCharRegion *region, u32 minor);
 // Wakes the processes waiting to read or polling the file. Any context but an
-// interrupt top half; the module may hold its own spin locks.
+// interrupt top half; it takes the wait channel buckets (rank wait_hash, 50)
+// and task locks, so no lock ranked at or above wait_hash may be held.
 void native_module_file_wake(ModuleFile *file);
 
 // ---- Row 13: user copies ----------------------------------------------------

@@ -45,6 +45,12 @@ inline Status check_native_module_files(Kernel &kernel)
     const usize free_before = frames.free_frames() + objects.page_account().used();
     const auto before = table.statistics();
     const usize descriptions_before = scheduler.open_description_count();
+    const auto violations = [] {
+        u64 total = 0;
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) total += smp::lock_violation_count(cpu);
+        return total;
+    };
+    const u64 violations_before = violations();
 
     auto loaded = loader.load(image);
     if (!loaded)
@@ -184,6 +190,8 @@ inline Status check_native_module_files(Kernel &kernel)
     emit_number(report.dynamic_major);
     emit(" refusals=");
     emit_number(report.refusals);
+    emit(" lock_violations=");
+    emit_number(violations() - violations_before);
     emit(" frames=balanced\n");
     return Status::success();
 }

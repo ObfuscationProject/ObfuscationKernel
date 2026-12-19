@@ -136,7 +136,7 @@ After the ordinary permission check:
 | `read`, `write` | `module_file_io` before the display, desktop, PTY and pipe paths | through the shared native `read`/`write` |
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
 | `mmap` | `ENODEV` until row 15 | through the shared native `mmap`: `ENODEV` |
-| `readv`, `writev`, `lseek`, `pread64`, `pwrite64` | `EINVAL`, `ESPIPE` (no positioned I/O on module files yet) | same |
+| `readv`, `writev`, `lseek`, `pread64`, `pwrite64` | not routed to the module (not yet): the device node's provider refuses the I/O | same |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
 
 A module file is never a console, terminal, pipe or socket, so no other path
@@ -168,13 +168,16 @@ kernel lock on the paths a process uses (`locking.md`):
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
   teardown under the BKL. `release` may wait (a DRM release takes mutexes).
-- **Waits.** A blocking read registers the caller's wait on the file's
-  channel (`ThreadWaitReason::device_read`, key `0x4d46 << 48 | generation
-  << 16 | slot`) before it calls `read`, and cancels it when `read` returned
-  anything but `-EAGAIN`, so a wake between the module's `-EAGAIN` and the
-  park is never lost. `native_module_file_wake(file)` wakes the channel; it
-  takes only the wait hash buckets and may be called from any context except
-  an interrupt top half, including with the module's spin locks held.
+- **Waits.** A read asks the module first. When a blocking read gets
+  `-EAGAIN`, it links the caller's wait on the file's channel
+  (`ThreadWaitReason::device_read`, key `0x4d46 << 48 | generation << 16 |
+  slot`) and asks again: a wake between the first `-EAGAIN` and the link is
+  seen by the second read (spec 4.3 A3), which either parks the caller or
+  cancels the wait and returns. A read that finds data costs no wait.
+  `native_module_file_wake(file)` wakes the channel; it takes the wait hash
+  buckets (`wait_hash`, 50) and task locks, so it may be called from any
+  context except an interrupt top half, holding no lock ranked at or above
+  `wait_hash` (the row-10 word locks, `module_wait` 53, included).
 - **The poll audit** (spec 4.10) cannot see a module's commit, so a wait that
   watches a module file is exempt from the exact audit (its channel still
   wakes it; its readiness is re-read on every wake). EPOLLET uses the
@@ -229,8 +232,8 @@ address space (a kernel caller) makes every copy a fault.
 The description is an ordinary one, so `dup`, `SCM_RIGHTS`, `fork`,
 `close-on-exec`, `poll`, `epoll` and process exit need nothing new: they move
 references to the description, and the description's last release drops the
-file's reference. `fstat` of an anonymous file reports a regular-less
-anonymous inode (mode 0600, size 0), as Linux's anon_inode does.
+file's reference. The description has no node, so `fstat` answers it as any
+node-less description (an anon_inode-style `fstat` is not yet provided).
 
 ## Row 16: sysfs nodes for a module device
 
@@ -343,20 +346,43 @@ Hosted models (scope=model):
 
 In-guest (scope=hardware), the debug kernel's `module-files` test point loads
 `ok-fixture-files` (`tests/kernel/modules/files.cpp`, `files_fixture.hpp`):
-the module registers a region on 226 with two nodes and an anonymous file
-kind. The kernel opens both nodes through the VFS and POSIX layers for a
-kernel test process, calls `ioctl`, `read` and `poll` through the file layer,
-creates and installs anonymous files, gets them back, duplicates and closes
-descriptors, reads the sysfs device nodes, checks the refusals and the
-unload holds, and that every file was released once and every frame
-returned. It prints `OK_MODULE_FILES scope=hardware ...`, required on all
-ten profiles by `scripts/qemu_test.py`.
+the module registers 226 with `dri/card0` and `dri/renderD128`, a dynamic
+major it gives back, and a platform sysfs description, and checks 14
+refusals. The kernel finds the nodes in a device filesystem (226:0 and
+226:128), opens files through the table into a test process's open
+descriptions, calls `ioctl` (a scalar request; a copy without an address
+space faults), `read` (`-EAGAIN`) and `poll` before and after the module
+fills and wakes the file, finds an unload held while the file lives, closes
+it through the scheduler (the module's `release` runs once), installs an
+anonymous file into the POSIX descriptor table from the module, gets it back
+with `fget`, duplicates and closes it (one release, at the last close),
+checks that a kernel reference outlives the module's own, follows
+`/sys/dev/char/226:128` in a sysfs instance, tears the region down (the nodes
+go) and checks that every file, description and frame returned after the
+unload. It prints `OK_MODULE_FILES scope=hardware ...`, which
+`scripts/qemu_test.py` requires on all ten profiles.
+
+Debug SMP boots (`--qemu_smp`, x86_64, aarch64, rv64) race the table across
+CPUs after bring-up (`module_files_smp_check`, `src/core/module_files.cpp`):
+every online CPU, the secondaries woken by an IPI and running their share from
+their kernel loop, opens and puts files of one node, references and puts one
+shared anonymous file and creates and puts its own, 400 rounds each. Every
+file must be released exactly once, the table must end empty and no CPU may
+record a lock order violation; it prints `OK_SMP_MODULE_FILES scope=hardware
+cpus=N ... race=pass`, which `scripts/qemu_test.py` requires with more than
+one CPU. Both markers report `lock_violations`, the violations recorded during
+their own run, which must be 0 (the `smp-locks` test point provokes
+violations on purpose earlier in the boot, so the totals are not). Concurrent free system calls on module files from user threads run
+only in the hosted race build and in a distribution's userland, not here.
 
 ## Not yet
 
 - Row 15 (above).
-- Positioned I/O, `readv`/`writev`, `fasync`/`SIGIO` and `lseek` on module
-  files.
+- A userland gate in ObfuscationOS: a fixture module and native and musl
+  probes that open, ioctl (with real user copies), read, poll, pass and close
+  module files in a booted guest.
+- Positioned I/O, `readv`/`writev`, `fasync`/`SIGIO`, `lseek` and an
+  anon_inode `fstat` on module files.
 - Signals interrupting a module's in-place wait (`-ERESTARTSYS`): an
   interruptible wait inside `ioctl` ends only on its timeout or condition.
 - More than 128 files, 16 nodes or 8 regions; `video`/`render` groups.
