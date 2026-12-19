@@ -1,5 +1,6 @@
 // Private signal delivery, frames, waits and per-architecture signal state.
 #include "private.hpp"
+#include "../resources_owner.hpp"
 
 namespace ok::user::native
 {
@@ -170,25 +171,26 @@ bool private_n64_space_update(sched::ProcessResources &resources, hw::AddressSpa
                               hw::AddressSpace next, bool commit)
 {
     if (!runtime_kernel) return false;
-    for (const auto &process : runtime_kernel->scheduler().processes())
-        if (&process.resources() == &resources)
+    // A free mmap, munmap, mprotect or brk replaces the caller's own space
+    // without the kernel lock: resolve its process through this CPU's slot
+    // (resources_owner), never by an unlocked scan of the process slots.
+    const auto *owner = resources_owner(runtime_kernel->scheduler(), resources);
+    if (!owner) return false;
+    const auto &process = *owner;
+    for (const auto &thread : process.thread_records())
+        if (thread.native_active)
         {
-            for (const auto &thread : process.thread_records())
-                if (thread.native_active)
-                {
-                    if (!validate_entry_stack(entry_stacks, thread)) return false;
-                    auto before = private_n64_identity(process, thread);
-                    before.space = previous;
-                    if (!before.valid()) return false;
-                    auto &state = private_n64_states[before.slot].readiness;
-                    auto after = before; after.space = next;
-                    if (commit ? !state.publish_space(before, after, thread.native_frame, private_n64_backend::capability())
-                               : !state.can_publish_space(before, thread.native_frame, next, private_n64_backend::capability()))
-                        return false;
-                }
-            return true;
+            if (!validate_entry_stack(entry_stacks, thread)) return false;
+            auto before = private_n64_identity(process, thread);
+            before.space = previous;
+            if (!before.valid()) return false;
+            auto &state = private_n64_states[before.slot].readiness;
+            auto after = before; after.space = next;
+            if (commit ? !state.publish_space(before, after, thread.native_frame, private_n64_backend::capability())
+                       : !state.can_publish_space(before, thread.native_frame, next, private_n64_backend::capability()))
+                return false;
         }
-    return false;
+    return true;
 }
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
@@ -355,38 +357,39 @@ bool private_ppc_space_update(sched::ProcessResources &resources, hw::AddressSpa
 {
     if (resources.personality != Personality::linux) return true;
     if (!runtime_kernel) return false;
-    for (const auto &process : runtime_kernel->scheduler().processes())
-        if (&process.resources() == &resources)
+    // A free mmap, munmap, mprotect or brk replaces the caller's own space
+    // without the kernel lock: resolve its process through this CPU's slot
+    // (resources_owner), never by an unlocked scan of the process slots.
+    const auto *owner = resources_owner(runtime_kernel->scheduler(), resources);
+    if (!owner) return false;
+    const auto &process = *owner;
+    for (const auto &thread : process.thread_records())
+        if (thread.native_active)
         {
-            for (const auto &thread : process.thread_records())
-                if (thread.native_active)
+            if (!validate_entry_stack(entry_stacks, thread) || thread.entry_stack.slot >= private_ppc_states.size()) return false;
+            auto before = private_ppc_identity(process, thread); before.space = previous;
+            auto after = before; after.space = next;
+            auto &record = private_ppc_states[thread.entry_stack.slot];
+            if (!(record.readiness.identity() == before)) return false;
+            if (record.initial)
+            {
+                if (commit)
                 {
-                    if (!validate_entry_stack(entry_stacks, thread) || thread.entry_stack.slot >= private_ppc_states.size()) return false;
-                    auto before = private_ppc_identity(process, thread); before.space = previous;
-                    auto after = before; after.space = next;
-                    auto &record = private_ppc_states[thread.entry_stack.slot];
-                    if (!(record.readiness.identity() == before)) return false;
-                    if (record.initial)
-                    {
-                        if (commit)
-                        {
-                            if (!record.initial_space || !private_ppc_backend::same_space(record.staged_space, next) ||
-                                !private_ppc_backend::same_frame(record.initial_frame, thread.native_frame) ||
-                                !record.readiness.reset(after, record.image, record.lease, private_ppc_backend::capability())) return false;
-                            record.initial_space = false; record.staged_space = {};
-                        }
-                        else
-                        {
-                            if (!private_ppc_initial_valid(process, thread)) return false;
-                            record.initial_space = true; record.staged_space = next;
-                        }
-                    }
-                    else if (commit ? !record.readiness.commit_space(before, after, thread.native_frame, private_ppc_backend::capability()) :
-                        !record.readiness.stage_space(before, thread.native_frame, next, private_ppc_backend::capability())) return false;
+                    if (!record.initial_space || !private_ppc_backend::same_space(record.staged_space, next) ||
+                        !private_ppc_backend::same_frame(record.initial_frame, thread.native_frame) ||
+                        !record.readiness.reset(after, record.image, record.lease, private_ppc_backend::capability())) return false;
+                    record.initial_space = false; record.staged_space = {};
                 }
-            return true;
+                else
+                {
+                    if (!private_ppc_initial_valid(process, thread)) return false;
+                    record.initial_space = true; record.staged_space = next;
+                }
+            }
+            else if (commit ? !record.readiness.commit_space(before, after, thread.native_frame, private_ppc_backend::capability()) :
+                !record.readiness.stage_space(before, thread.native_frame, next, private_ppc_backend::capability())) return false;
         }
-    return false;
+    return true;
 }
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
@@ -2593,6 +2596,61 @@ void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sch
     }
 #else
     static_cast<void>(kernel); static_cast<void>(process); static_cast<void>(tid);
+#endif
+}
+// signalfd (docs/modules/desktop-abi.md): the calling thread's pending
+// signals selected by `mask`, thread queue first then the process queue, as
+// sigtimedwait selects them; each taken record is one 128-byte struct
+// signalfd_siginfo in `output`. Returns the bytes written, -11 with none.
+i64 signalfd_take(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
+                  sched::SignalMask mask, std::span<std::byte> output)
+{
+#if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto queue = private_signal_pending(kernel, process, thread);
+    if (!queue) return -11;
+    const auto selection = PrivateSignalWaitCodec::selection_mask(mask);
+    usize written = 0;
+    PrivateSignalView::Delivery ticket;
+    while (written + 128 <= output.size() && queue.peek(selection, ticket))
+    {
+        if (!queue.consume(ticket)) break;
+        const auto &info = ticket.info;
+        std::array<std::byte, 128> record{};
+        const auto put32 = [&](usize at, u32 value) { __builtin_memcpy(record.data() + at, &value, 4); };
+        const auto put64 = [&](usize at, u64 value) { __builtin_memcpy(record.data() + at, &value, 8); };
+        put32(0, info.signal);                           // ssi_signo
+        put32(8, static_cast<u32>(info.code));           // ssi_code
+        put32(12, info.sender_pid);                      // ssi_pid
+        put32(16, info.sender_uid);                      // ssi_uid
+        put32(24, static_cast<u32>(info.timer));         // ssi_tid (a POSIX timer's id)
+        put32(32, static_cast<u32>(info.overrun));       // ssi_overrun
+        put32(40, static_cast<u32>(info.child_status));  // ssi_status
+        put32(44, static_cast<u32>(info.value));         // ssi_int
+        put64(48, info.value);                           // ssi_ptr
+        __builtin_memcpy(output.data() + written, record.data(), record.size());
+        written += record.size();
+    }
+    return written ? static_cast<i64>(written) : -11;
+#else
+    static_cast<void>(kernel); static_cast<void>(process); static_cast<void>(thread); static_cast<void>(mask);
+    static_cast<void>(output);
+    return -11;
+#endif
+}
+bool signalfd_pending(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask)
+{
+#if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto *process = kernel.scheduler().find(pid);
+    auto *thread = process ? kernel.scheduler().find_thread(pid, tid) : nullptr;
+    if (!thread) return false;
+    auto queue = private_signal_pending(kernel, *process, *thread);
+    PrivateSignalView::Delivery ticket;
+    return queue && queue.peek(PrivateSignalWaitCodec::selection_mask(mask), ticket);
+#else
+    static_cast<void>(kernel); static_cast<void>(pid); static_cast<void>(tid); static_cast<void>(mask);
+    return false;
 #endif
 }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))

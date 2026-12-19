@@ -3,6 +3,7 @@
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
+#include "ok/sched/desktop_objects.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/memory/memory.hpp"
@@ -19,7 +20,11 @@ namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
 inline constexpr usize max_process_children = 64;
-inline constexpr usize max_memory_areas = 16;
+// Distinct VM areas per process (contiguous runs of mapped pages with one
+// access and sharing). A dynamically linked program holds its image, the musl
+// loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
+// and its guard page; a compositor adds client pools and shared buffers.
+inline constexpr usize max_memory_areas = 128;
 inline constexpr usize max_process_fds = 32;
 inline constexpr usize max_elf_load_segments = 8;
 
@@ -99,6 +104,7 @@ struct OpenFileDescription
     u32 native_udp_handle{0}; // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
+    DesktopHandle desktop{}; // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
     fs::Node *node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};

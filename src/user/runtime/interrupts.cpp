@@ -12,6 +12,7 @@
 #include "private.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
+#include "../../fs/ext4/latch.hpp"
 
 namespace ok::user::native
 {
@@ -380,9 +381,21 @@ void report_kernel_checks()
             emit(" site="); emit(site); emit("\n");
         }
 }
+// The first ext4 latch since boot (OK_EXT4_LATCH), once: the site that set
+// the mount's sticky failure and the Status message it carried. From then on
+// the mount answers writes, creates and fsync with EIO; this line names why.
+void report_ext4_latch()
+{
+    auto &record = fs::ext4_detail::latch_record;
+    if (!record.claim_report()) return;
+    const auto cause = record.first();
+    emit_line("OK_EXT4_LATCH scope=hardware site="); emit(cause.site);
+    emit(" reason=\""); emit(cause.reason); emit("\"\n");
+}
 } // namespace
 void report_interrupts()
 {
+    report_ext4_latch();
     report_interrupt_lines();
     report_network_waits();
     report_kernel_free();

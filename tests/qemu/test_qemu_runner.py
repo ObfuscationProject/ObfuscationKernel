@@ -211,12 +211,19 @@ def module_loader_line(arch: str, **overrides: str) -> str:
     fields = {"scope": "hardware", "arch": arch, "modules": "2", "relocations": "80", "stubs": "0",
               "imports": "13", "base": "0x4883000", "shared_state": "pass", "code_sync": "pass", "online_cpus": "1", "execute": "pass", "dependency_refusal": "pass",
               "live_refusal": "pass", "unresolved_refusal": "pass", "abi_refusal": "pass", "unload": "pass",
-              "reload": "pass", "file": "pass", "frames": "balanced", **overrides}
+              "reload": "pass", "file": "pass", "credentials": "pass", "frames": "balanced", **overrides}
     return "OK_MODULE_LOADER " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
+def power_platform_line(arch: str) -> str:
+    if arch not in qemu_test.POWER_PLATFORM:
+        return ""
+    poweroff, reboot = (sorted(names)[0] for names in qemu_test.POWER_PLATFORM[arch])
+    return f"OK_POWER_PLATFORM poweroff={poweroff} reboot={reboot}"
+
+
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
-                module_loader: str | None = None) -> str:
+                module_loader: str | None = None, power_platform: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -250,6 +257,9 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     ]
     if module_loader != "":
         lines.append(module_loader if module_loader is not None else module_loader_line(arch))
+    power_platform = power_platform if power_platform is not None else power_platform_line(arch)
+    if power_platform != "":
+        lines.append(power_platform)
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -265,9 +275,22 @@ class QemuRunnerValidationTests(unittest.TestCase):
         self.assertEqual(code, 14)
         self.assertIn("did not report OK_MODULE_LOADER", stderr.getvalue())
 
+    def test_power_platform_marker_must_name_the_board_controls(self) -> None:
+        for arch in qemu_test.POWER_PLATFORM:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(qemu_test.validate_output(arch, make_output(arch), 0, False), 0)
+        for line in ("", "OK_POWER_PLATFORM poweroff=none reboot=none reason=no-device-tree",
+                     "OK_POWER_PLATFORM poweroff=syscon-poweroff reboot=none",
+                     "OK_POWER_PLATFORM poweroff=acpi-pm1-s5 reboot=syscon-reboot"):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("rv64", make_output("rv64", power_platform=line), 0, False)
+            self.assertEqual(code, 15, line)
+
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
-                     module_loader_line("rv64", shared_state=""),
+                     module_loader_line("rv64", shared_state=""), module_loader_line("rv64", credentials=""),
+                     module_loader_line("rv64", credentials="fail"),
                      module_loader_line("rv64", scope="model"), module_loader_line("aarch64"),
                      module_loader_line("rv64", relocations="0")):
             stderr = io.StringIO()

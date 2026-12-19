@@ -288,7 +288,151 @@ class MadtParser final
     std::array<bool, smp::max_cpus> recorded_x2apic_{};
 };
 
+// The one table with this signature listed by the root table, or empty.
+Status find_table(PhysicalReader reader, u64 rsdp_address, std::string_view wanted, std::span<const std::byte> &table)
+{
+    Rsdp rsdp;
+    if (auto status = read_rsdp(reader, rsdp_address, rsdp); !status.ok())
+        return status;
+    const bool extended = rsdp.revision >= 2 && rsdp.xsdt;
+    const u64 root_address = extended ? rsdp.xsdt : rsdp.rsdt;
+    if (!root_address)
+        return invalid("ACPI RSDP names no root table");
+    std::span<const std::byte> root;
+    if (auto status = read_table(reader, root_address, root); !status.ok())
+        return status;
+    if (!signature(root, extended ? "XSDT" : "RSDT"))
+        return invalid("ACPI root table signature is invalid");
+    const usize entry_bytes = extended ? 8 : 4;
+    if ((root.size() - sdt_header_bytes) % entry_bytes)
+        return invalid("ACPI root table length is not a whole number of entries");
+    std::span<const std::byte> found;
+    for (usize offset = sdt_header_bytes; offset < root.size(); offset += entry_bytes)
+    {
+        const u64 address = extended ? le64(root.data() + offset) : le32(root.data() + offset);
+        if (!address)
+            continue;
+        const auto header = read(reader, address, sdt_header_bytes);
+        if (header.empty())
+            return unreadable();
+        if (!signature(header, wanted))
+            continue;
+        if (!found.empty())
+            return invalid("ACPI root table lists a table twice");
+        if (auto status = read_table(reader, address, found); !status.ok())
+            return status;
+    }
+    if (found.empty())
+        return Status::not_found("ACPI root table lacks the table");
+    table = found;
+    return Status::success();
+}
+
+// A Generic Address Structure at offset (12 bytes), if usable.
+AcpiRegister generic_address(std::span<const std::byte> table, usize offset)
+{
+    AcpiRegister result{};
+    if (table.size() < offset + 12)
+        return result;
+    const auto space = std::to_integer<u8>(table[offset]);
+    const auto bits = std::to_integer<u8>(table[offset + 1]);
+    const auto access = std::to_integer<u8>(table[offset + 3]);
+    const u64 address = le64(table.data() + offset + 4);
+    if (!address || (space != 0 && space != 1))
+        return result;
+    // The access size field (1..3 = byte, word, dword), else the register width.
+    const u8 width = access >= 1 && access <= 3 ? static_cast<u8>(1u << (access - 1))
+                   : bits == 8 ? 1 : bits == 16 ? 2 : bits == 32 ? 4 : 0;
+    if (!width || (space == 1 && address > 0xffff))
+        return result;
+    result = {true, space == 1 ? AcpiSpace::io : AcpiSpace::memory, address, width};
+    return result;
+}
+
+// AML: NameOp "_S5_" PackageOp PkgLength NumElements, then SLP_TYPa and
+// SLP_TYPb as ZeroOp, OneOp, BytePrefix byte or a small constant.
+bool sleep_type_s5(std::span<const std::byte> dsdt, u8 &a, u8 &b)
+{
+    const auto byte = [&](usize at) { return std::to_integer<u8>(dsdt[at]); };
+    for (usize at = sdt_header_bytes; at + 8 <= dsdt.size(); ++at)
+    {
+        if (byte(at) != '_' || byte(at + 1) != 'S' || byte(at + 2) != '5' || byte(at + 3) != '_')
+            continue;
+        // NameOp directly before, or a root/parent prefix before that.
+        if (at < 1 || (byte(at - 1) != 0x08 && !(at >= 2 && byte(at - 2) == 0x08 && (byte(at - 1) == '\\' ||
+                                                                                     byte(at - 1) == '^'))))
+            continue;
+        usize p = at + 4;
+        if (byte(p++) != 0x12) // PackageOp
+            continue;
+        const usize length_bytes = byte(p) >> 6;
+        p += 1 + length_bytes;
+        if (p >= dsdt.size())
+            return false;
+        ++p; // NumElements
+        u8 values[2]{};
+        for (u8 &value : values)
+        {
+            if (p >= dsdt.size())
+                return false;
+            const u8 op = byte(p++);
+            if (op == 0x0a) // BytePrefix
+            {
+                if (p >= dsdt.size())
+                    return false;
+                value = byte(p++);
+            }
+            else if (op == 0x00 || op == 0x01)
+                value = op;
+            else
+                return false;
+        }
+        a = values[0];
+        b = values[1];
+        return true;
+    }
+    return false;
+}
+
 } // namespace
+
+Status parse_acpi_power(PhysicalReader reader, u64 rsdp_address, AcpiPowerControl &output)
+{
+    std::span<const std::byte> fadt;
+    if (auto status = find_table(reader, rsdp_address, "FACP", fadt); !status.ok())
+        return status;
+    if (fadt.size() < 116)
+        return invalid("ACPI FADT is too short for its PM1 control blocks");
+    AcpiPowerControl control{};
+    const u32 flags = le32(fadt.data() + 112);
+    control.hardware_reduced = (flags & (1u << 20)) != 0;
+    // PM1 control blocks: the 64-bit X_ fields when present, else the 32-bit ports.
+    control.pm1a_control = generic_address(fadt, 172);
+    control.pm1b_control = generic_address(fadt, 184);
+    if (!control.pm1a_control.present && le32(fadt.data() + 64) && le32(fadt.data() + 64) <= 0xffff)
+        control.pm1a_control = {true, AcpiSpace::io, le32(fadt.data() + 64), 2};
+    if (!control.pm1b_control.present && le32(fadt.data() + 68) && le32(fadt.data() + 68) <= 0xffff)
+        control.pm1b_control = {true, AcpiSpace::io, le32(fadt.data() + 68), 2};
+    control.sleep_control = generic_address(fadt, 244);
+    if ((flags & (1u << 10)) && fadt.size() >= 129)
+    {
+        control.reset = generic_address(fadt, 116);
+        control.reset_value = std::to_integer<u8>(fadt[128]);
+    }
+    const u64 dsdt_address = fadt.size() >= 148 && le64(fadt.data() + 140) ? le64(fadt.data() + 140)
+                                                                           : le32(fadt.data() + 40);
+    if (dsdt_address)
+    {
+        std::span<const std::byte> dsdt;
+        if (auto status = read_table(reader, dsdt_address, dsdt); !status.ok())
+            return status;
+        if (!signature(dsdt, "DSDT"))
+            return invalid("ACPI FADT DSDT signature is invalid");
+        control.s5 = sleep_type_s5(dsdt, control.s5_a, control.s5_b);
+    }
+    output = control;
+    return Status::success();
+}
 
 Status find_acpi_rsdp(PhysicalReader reader, u64 &rsdp)
 {

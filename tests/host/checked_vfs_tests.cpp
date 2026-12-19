@@ -1,6 +1,7 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
 #include "ok/posix/posix.hpp"
 #include <cstdio>
+#include <vector>
 #include <cstdlib>
 #include <memory>
 using namespace ok;
@@ -429,25 +430,39 @@ void ram_listing_storage()
         if (i < fs::max_child_nodes) CHECK(attached);
         else CHECK(!attached && attached.code() == StatusCode::no_memory);
     }
+    // 64 children exceed one 32-entry page: list() refuses, the VFS returns
+    // the first page, and list_from pages through all of them in order.
     auto full_direct = root->list();
-    auto full_vfs = vfs->list("/");
-    CHECK(full_direct && full_vfs && full_direct.value().count == 64 && full_vfs.value().count == 64);
+    CHECK(!full_direct && full_direct.status().code() == StatusCode::overflow);
+    auto first_vfs = vfs->list("/");
+    CHECK(first_vfs && first_vfs.value().count == fs::directory_listing_capacity);
+    std::vector<fs::DirectoryEntry> paged;
+    for (usize start = 0;;)
+    {
+        auto page = root->list_from(start);
+        CHECK(page);
+        for (usize i = 0; i < page.value().count; ++i) paged.push_back(page.value().entries[i]);
+        start += page.value().count;
+        if (page.value().count < page.value().entries.size()) break;
+    }
+    CHECK(paged.size() == fs::max_child_nodes);
     for (usize i = 0; i < fs::max_child_nodes; ++i)
     {
         char name[16];
         CHECK(std::snprintf(name, sizeof(name), "entry-%02zu", i) > 0);
-        for (const auto *listing : {&full_direct.value(), &full_vfs.value()})
+        std::vector<const fs::DirectoryEntry *> views{&paged[i]};
+        if (i < fs::directory_listing_capacity) views.push_back(&first_vfs.value().entries[i]);
+        for (const auto *entry : views)
         {
-            const auto &entry = listing->entries[i];
-            CHECK(entry.name.view() == name && entry.metadata.type == fs::NodeType::regular);
-            CHECK(entry.metadata.size == i % 5 && entry.metadata.mode == fs::mode_for(fs::NodeType::regular, 0600 | (i % 8)));
-            CHECK(entry.metadata.uid == 1000 + i && entry.metadata.gid == 2000 + i && entry.metadata.link_count == 1);
-            CHECK(entry.metadata.block_size == fs::metadata_block_size && entry.metadata.blocks == (i % 5 ? 1u : 0u));
+            CHECK(entry->name.view() == name && entry->metadata.type == fs::NodeType::regular);
+            CHECK(entry->metadata.size == i % 5 && entry->metadata.mode == fs::mode_for(fs::NodeType::regular, 0600 | (i % 8)));
+            CHECK(entry->metadata.uid == 1000 + i && entry->metadata.gid == 2000 + i && entry->metadata.link_count == 1);
+            CHECK(entry->metadata.block_size == fs::metadata_block_size && entry->metadata.blocks == (i % 5 ? 1u : 0u));
         }
     }
-    CHECK(full_direct.value().entries[0].name.assign("changed"));
-    full_direct.value().entries[0].metadata.uid = 99;
-    CHECK(full_vfs.value().entries[0].name.view() == "entry-00" && full_vfs.value().entries[0].metadata.uid == 1000);
+    CHECK(paged[0].name.assign("changed"));
+    paged[0].metadata.uid = 99;
+    CHECK(first_vfs.value().entries[0].name.view() == "entry-00" && first_vfs.value().entries[0].metadata.uid == 1000);
     CHECK(empty_vfs.value().count == 0);
     auto invalid = (*children)[0].list();
     CHECK(!invalid && invalid.status().code() == StatusCode::invalid_argument);

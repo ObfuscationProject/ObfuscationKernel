@@ -97,6 +97,48 @@ inline Status abi_refusal(Kernel &kernel, std::span<const std::byte> original)
 // call back into kernel exports and into each other. The marker is
 // scope=hardware because the relocated instructions run; this is QEMU, not
 // physical hardware.
+// The load_module system call (src/core/kernel_syscalls.cpp) admits only an
+// effective root caller (src/core/module_control.hpp): the actual table
+// handler is dispatched with each credential set and the loader must not run
+// for a refused caller.
+inline Status check_module_control(Kernel &kernel, std::string_view file, std::span<const std::byte> image)
+{
+    auto &posix = kernel.posix();
+    auto &loader = native_module_loader();
+    const auto saved = posix.user_credentials();
+    if (auto status = kernel.vfs().create_readonly_file(file, image, 0444u); !status)
+        return status;
+    const auto call = [&](user::Credentials credentials) {
+        static_cast<void>(posix.set_credentials(credentials));
+        syscall::Request request{};
+        request.number = syscall::Number::load_module;
+        request.args[0] = static_cast<u64>(reinterpret_cast<uptr>(file.data())); // a NUL-terminated literal
+        return kernel.syscalls().dispatch(request);
+    };
+    const auto modules = loader.module_count();
+    auto user = user::default_user_credentials();
+    auto real_root = user; // real UID 0, effective UID 1000
+    real_root.uid = user::root_uid;
+    auto setuid_root = user; // real UID 1000, effective UID 0
+    setuid_root.euid = user::root_uid;
+    setuid_root.suid = user::root_uid;
+    const auto refused_user = call(user);
+    const auto refused_real_root = call(real_root);
+    const bool refusals = refused_user.status.code() == StatusCode::permission &&
+                          refused_real_root.status.code() == StatusCode::permission &&
+                          loader.module_count() == modules;
+    const auto admitted = call(setuid_root);
+    static_cast<void>(posix.set_credentials(saved));
+    static_cast<void>(kernel.vfs().unlink(file));
+    if (!refusals)
+        return Status::fault("load_module admitted a caller without effective root");
+    if (!admitted.status)
+        return admitted.status;
+    if (loader.module_count() != modules + 1)
+        return Status::fault("load_module did not load for an effective root caller");
+    return loader.unload("ok-fixture-provider");
+}
+
 inline Status check_native_module_loader(Kernel &kernel)
 {
     using namespace module_loader_check;
@@ -223,6 +265,8 @@ inline Status check_native_module_loader(Kernel &kernel)
         return from_file.status();
     if (auto status = loader.unload("ok-fixture-provider"); !status)
         return status;
+    if (auto status = check_module_control(kernel, file, provider_image); !status)
+        return status;
 
     if (kernel.memory().frames().free_frames() != free_before || loader.module_count() != modules_before ||
         loader.pages_in_use() != 0)
@@ -258,7 +302,7 @@ inline Status check_native_module_loader(Kernel &kernel)
     emit(" online_cpus=");
     emit_number(smp::cpu_count(smp::online_mask()));
     emit(" execute=pass dependency_refusal=pass live_refusal=pass unresolved_refusal=pass abi_refusal=pass unload=pass "
-         "reload=pass file=pass "
+         "reload=pass file=pass credentials=pass "
          "frames=balanced\n");
     return Status::success();
 }

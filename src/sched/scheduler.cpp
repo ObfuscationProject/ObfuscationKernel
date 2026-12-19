@@ -2817,6 +2817,7 @@ u64 SchedulerState::wakes(WakeSource source) const
 void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source)
 {
     // Channel buckets and task locks only (spec 4.3 A2).
+    wake_sequences_[wake_sequence_bucket(reason, key)].fetch_add(1, std::memory_order_acq_rel);
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
     for (;;)
     {

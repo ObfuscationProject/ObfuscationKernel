@@ -1,5 +1,6 @@
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "../../src/fs/ext4/latch.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,7 +64,7 @@ class FaultDevice final : public driver::BlockDevice
     {
         CHECK(first * 512 + out.size() <= cache.size());
         if (fails('r'))
-            return Status::fault("injected read failure");
+            return Status::fault(message.empty() ? "injected read failure" : message);
         std::memcpy(out.data(), cache.data() + first * 512, out.size());
         return Status::success();
     }
@@ -75,7 +76,7 @@ class FaultDevice final : public driver::BlockDevice
         {
             if (partial)
                 std::memcpy(cache.data() + first * 512, in.data(), in.size() / 2);
-            return Status::fault("injected partial write failure");
+            return Status::fault(message.empty() ? "injected partial write failure" : message);
         }
         std::memcpy(cache.data() + first * 512, in.data(), in.size());
         return Status::success();
@@ -85,7 +86,7 @@ class FaultDevice final : public driver::BlockDevice
         const bool error = fails('f');
         if (!error || partial)
             durable = cache; // A failed flush may have persisted everything.
-        return error ? Status::fault("injected flush failure") : Status::success();
+        return error ? Status::fault(message.empty() ? "injected flush failure" : message) : Status::success();
     }
     void arm(usize index, bool partial_io)
     {
@@ -97,6 +98,7 @@ class FaultDevice final : public driver::BlockDevice
         trace.clear();
     }
     Bytes cache, durable;
+    std::string_view message{}; // Replaces the injected failure's Status text.
     std::vector<char> trace;
     usize calls{}, fail_at{}, writes{};
     bool armed{}, triggered{}, partial{};
@@ -166,6 +168,68 @@ Status mutate(fs::Ext4FileSystem &filesystem, fs::Node &file, int operation)
     default:
         return filesystem.root()->rename("s60", *filesystem.root(), "s59");
     }
+}
+void namespace_extent_limit(const Bytes &baseline);
+// The first latch since boot keeps its site and the device's Status message,
+// which the interrupt report prints once as OK_EXT4_LATCH; the EIO answers
+// after it carry only a generic text. Runs before every other latch here.
+void latch_cause(const Bytes &baseline)
+{
+    auto &record = fs::ext4_detail::latch_record;
+    CHECK(!record.first() && !record.claim_report());
+    constexpr std::string_view timeout = "Virtio block completion timed out";
+    FaultDevice disk(baseline);
+    disk.message = timeout;
+    fs::Ext4FileSystem filesystem;
+    CHECK(filesystem.mount(disk));
+    auto *file = notes(filesystem);
+    CHECK(file->write(0, text("S")));
+    CHECK(!record.first());
+    disk.arm(1, false);
+    const auto failed = file->write(16000, text("allocation failure"));
+    CHECK(!failed && failed.code() == StatusCode::io_error && disk.triggered);
+    auto cause = record.first();
+    CHECK(cause && cause.site == fs::ext4_detail::latch_site::io_status && cause.reason == timeout);
+    // The quarantined mount answers EIO without the device's words.
+    const auto created = filesystem.root()->create("after-latch", fs::NodeType::regular);
+    const auto synced = filesystem.sync();
+    CHECK(!created && created.code() == StatusCode::io_error && created.message() != timeout);
+    CHECK(!synced && synced.code() == StatusCode::io_error && synced.message() != timeout);
+    // Reported once; a later latch on another mount keeps the first cause.
+    CHECK(record.claim_report() && !record.claim_report());
+    FaultDevice other(baseline);
+    other.message = "a later \"device\"\nfailure";
+    fs::Ext4FileSystem second;
+    CHECK(second.mount(other));
+    CHECK(notes(second)->write(0, text("S")));
+    other.arm(1, false);
+    CHECK(!second.root()->create("later", fs::NodeType::regular) && other.triggered);
+    cause = record.first();
+    CHECK(cause.site == fs::ext4_detail::latch_site::io_status && cause.reason == timeout);
+    CHECK(!record.claim_report());
+    // A reason is copied, bounded and kept on one report line.
+    fs::ext4_detail::LatchRecord local;
+    const std::string long_reason = "quote \" newline \n tab \t " + std::string(200, 'x');
+    local.note("site", long_reason);
+    local.note("ignored", "ignored");
+    const auto kept = local.first();
+    CHECK(kept.site == "site" && kept.reason.size() == fs::ext4_detail::LatchRecord::reason_capacity);
+    CHECK(kept.reason.starts_with("quote ' newline   tab   x"));
+    std::puts("PASS ext4 latch keeps the first site and device status message and reports it once");
+}
+// A legacy namespace change that wrote metadata and then failed without an
+// I/O error latches in NamespaceMutation; the record names that site. Runs in
+// a fresh process, so this is the first latch.
+void namespace_latch(const Bytes &baseline)
+{
+    auto &record = fs::ext4_detail::latch_record;
+    CHECK(!record.first());
+    namespace_extent_limit(baseline);
+    const auto cause = record.first();
+    CHECK(cause && cause.site == fs::ext4_detail::latch_site::namespace_mutation);
+    CHECK(cause.reason == "uncommitted namespace mutation");
+    CHECK(record.claim_report() && !record.claim_report());
+    std::puts("PASS ext4 latch names an uncommitted namespace mutation");
 }
 void injected_failures(const Bytes &baseline)
 {
@@ -521,7 +585,7 @@ int main(int argc, char **argv)
 {
     testing::ext4_clock::reset();
     struct LegacyClockGuard { ~LegacyClockGuard() { CHECK(testing::ext4_clock::calls() == 0); } } legacy_clock_guard;
-    CHECK(argc == 2);
+    CHECK(argc == 2 || (argc == 3 && std::string_view(argv[2]) == "namespace-latch"));
     auto *file = std::fopen(argv[1], "rb");
     CHECK(file);
     CHECK(!std::fseek(file, 0, SEEK_END));
@@ -529,6 +593,12 @@ int main(int argc, char **argv)
     CHECK(!std::fseek(file, 0, SEEK_SET));
     CHECK(std::fread(baseline.data(), 1, baseline.size(), file) == baseline.size());
     std::fclose(file);
+    if (argc == 3)
+    {
+        namespace_latch(baseline);
+        return 0;
+    }
+    latch_cause(baseline);
     injected_failures(baseline);
     namespace_extent_limit(baseline);
     malformed_metadata(baseline);

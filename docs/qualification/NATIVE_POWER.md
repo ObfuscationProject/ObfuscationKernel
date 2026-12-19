@@ -14,9 +14,12 @@ enum ordering. Unknown actions and malformed words return EINVAL. Defined but
 unqualified actions return EOPNOTSUPP. HALT retains the x86_64 backend; the
 other nine profiles select a CPU hold backend when compiled for their target
 (interrupts masked, then the profile's wait instruction, a spin on mips and
-ppc, for ever), so HALT is admitted on all ten. The
-optional reboot backend requires an explicit x86_64 PC/8042 build policy, and
-the optional poweroff backend requires an explicit x86_64 QEMU PIIX4 PM policy.
+ppc, for ever), so HALT is admitted on all ten. REBOOT and POWEROFF use the
+platform control boot discovery found (ACPI on the PC, PSCI on the Arm virt
+boards, FDT syscon on RISC-V and LoongArch virt, the Malta FPGA and PIIX4 PM,
+the e500 GUTS and GPIO; `docs/modules/platform-power.md`) and PREPARE refuses
+them where discovery found none. The explicit x86_64 PC/8042 reboot and QEMU
+PIIX4 PM poweroff build policies below remain selectable.
 The ABI remains available on all ten Kernel profiles.
 The capability string `original-init-scalar-prepare-queued-commit-v1` describes
 the boundary, not platform support for every action.
