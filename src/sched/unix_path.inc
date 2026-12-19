@@ -26,7 +26,7 @@ bool SchedulerState::is_unix_socket(u16 description) const
 {
     const auto *open = open_description(description);
     if (!open || !open->references || !open->readable || !open->writable || open->node ||
-        open->native_udp_handle || open->native_tcp_handle || open->native_shared_file ||
+        open->native_udp_handle || open->native_tcp_handle || open->native_shared_file || open->desktop ||
         open->console || open->input_console) return false;
     const auto *endpoint = unix_endpoint(description);
     if (!endpoint) return !open->unix_endpoint && canonical_unix_description(description);

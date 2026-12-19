@@ -8,6 +8,11 @@ namespace ok::user::ppc32_elf_admission
 
 enum class Personality : u8 { native_os, linux_user };
 enum class RuntimeProfile : u8 { e500v2_scalar_soft_float };
+// The image's role. A dynamic executable (ET_EXEC or ET_DYN, Linux only) may
+// carry PT_INTERP, PT_DYNAMIC and SHT_DYNAMIC; an interpreter is an ET_DYN
+// shared object (SYSV or Linux OSABI, EF_PPC_RELOCATABLE_LIB allowed) without
+// PT_INTERP.
+enum class Linkage : u8 { static_executable, dynamic_executable, interpreter };
 
 // Declared metadata only. The explicit profile is a caller-selected contract,
 // not a CPU measurement or a proof that the file contains only supported ISA.
@@ -120,14 +125,23 @@ namespace detail
             if (file_seen) return {Error::duplicate_file_record};
             file_seen = true;
             const usize record_end = record_start + record_bytes;
-            bool fp_seen = false, vector_seen = false;
+            bool fp_seen = false, vector_seen = false, struct_seen = false;
             while (at < record_end)
             {
                 u32 tag = 0, value = 0;
                 if (!uleb(data, at, record_end, tag)) return {Error::invalid_uleb};
-                if (tag != 4 && tag != 8) return {Error::unknown_attribute};
+                if (tag != 4 && tag != 8 && tag != 12) return {Error::unknown_attribute};
                 if (!uleb(data, at, record_end, value)) return {Error::invalid_uleb};
-                if (tag == 4)
+                if (tag == 12)
+                {
+                    // Tag_GNU_Power_ABI_Struct_Return (r3/r4 or memory) is a
+                    // calling convention between user objects; it names no
+                    // register state the signal profile saves or restores.
+                    if (struct_seen) return {Error::duplicate_attribute};
+                    struct_seen = true;
+                    if (value != 1 && value != 2) return {Error::unknown_attribute};
+                }
+                else if (tag == 4)
                 {
                     if (fp_seen) return {Error::duplicate_attribute};
                     fp_seen = true;
@@ -151,7 +165,8 @@ namespace detail
 } // namespace detail
 
 [[nodiscard]] constexpr Result admit(std::span<const std::byte> prefix, u64 file_bytes,
-                                     Personality personality, RuntimeProfile profile)
+                                     Personality personality, RuntimeProfile profile,
+                                     Linkage linkage = Linkage::static_executable)
 {
     using namespace detail;
     if (personality != Personality::native_os && personality != Personality::linux_user)
@@ -164,15 +179,24 @@ namespace detail
     if (byte(prefix, 0) != 0x7f || byte(prefix, 1) != 'E' || byte(prefix, 2) != 'L' ||
         byte(prefix, 3) != 'F' || byte(prefix, 4) != 1 || byte(prefix, 5) != 2 ||
         byte(prefix, 6) != 1) return {Error::invalid_ident};
-    if (byte(prefix, 7) != (personality == Personality::native_os ? 0 : 3) ||
+    if (linkage != Linkage::static_executable && personality != Personality::linux_user)
+        return {Error::unsupported_personality};
+    const u8 osabi = byte(prefix, 7);
+    if ((linkage == Linkage::interpreter ? osabi != 0 && osabi != 3
+                                         : osabi != (personality == Personality::native_os ? 0 : 3)) ||
         byte(prefix, 8) != 0) return {Error::unsupported_osabi};
     for (usize i = 9; i != 16; ++i)
         if (byte(prefix, i) != 0) return {Error::invalid_ident};
-    if (be16(prefix, 16) != 2) return {Error::unsupported_type};
+    const u16 elf_type = be16(prefix, 16);
+    if (linkage == Linkage::interpreter ? elf_type != 3
+                                        : elf_type != 2 && !(linkage == Linkage::dynamic_executable && elf_type == 3))
+        return {Error::unsupported_type};
     if (be16(prefix, 18) != 20) return {Error::unsupported_machine};
     if (be32(prefix, 20) != 1) return {Error::unsupported_version};
     if (be16(prefix, 40) != 52) return {Error::unsupported_header_size};
-    if (be32(prefix, 36) != 0) return {Error::unsupported_flags};
+    // EF_PPC_RELOCATABLE_LIB marks a position-independent shared object.
+    if (be32(prefix, 36) != 0 && !(linkage == Linkage::interpreter && be32(prefix, 36) == 0x8000))
+        return {Error::unsupported_flags};
     if (be16(prefix, 42) != 32) return {Error::unsupported_program_entry_size};
     const u64 ph_count = be16(prefix, 44);
     if (ph_count == 0 || ph_count == 0xffff) return {Error::unsupported_program_count};
@@ -184,9 +208,11 @@ namespace detail
     for (u64 i = 0; i != ph_count; ++i)
     {
         const auto ph = static_cast<usize>(ph_at + i * 32);
-        const u32 type = be32(prefix, ph);
-        if (type == 2 || type == 3) return {Error::dynamic_image};
-        if (type == 0) continue;
+        const u32 kind = be32(prefix, ph);
+        if ((kind == 2 && linkage == Linkage::static_executable) ||
+            (kind == 3 && linkage != Linkage::dynamic_executable))
+            return {Error::dynamic_image};
+        if (kind == 0) continue;
         if (!contains(file_bytes, be32(prefix, ph + 4), be32(prefix, ph + 16)))
             return {Error::segment_outside_file};
     }
@@ -222,7 +248,7 @@ namespace detail
         const auto sh = static_cast<usize>(sh_at + i * 40);
         const u32 type = be32(prefix, sh + 4);
         const u64 offset = be32(prefix, sh + 16), bytes = be32(prefix, sh + 20);
-        if (type == 6) return {Error::dynamic_image};
+        if (type == 6 && linkage == Linkage::static_executable) return {Error::dynamic_image};
         if (type != 0 && type != 8 && !contains(file_bytes, offset, bytes))
             return {Error::section_outside_file};
         if (i == sh_names && type != 3) return {Error::invalid_section_names};

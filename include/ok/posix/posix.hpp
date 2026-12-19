@@ -286,6 +286,10 @@ class PosixService final
     Result<Fd> memfd_create(std::string_view name, u32 flags);
     // The caller owns the endpoint until this successfully publishes its OFD.
     Result<Fd> install_native_udp(u32 handle, bool close_on_exec = false, bool nonblocking = true);
+    // A new descriptor for a desktop object (an epoll instance or eventfd
+    // counter, sched/desktop_objects.hpp) the caller created; on failure the
+    // object is discarded.
+    Result<Fd> install_desktop(sched::DesktopHandle handle, bool close_on_exec, bool nonblocking);
     // Snapshots and description pins require the serialized boot-CPU service
     // context. A retained ID remains stable until its matching release.
     [[nodiscard]] Result<DescriptorReadiness> ready_events(Fd fd, ReadyEvents requested) const;

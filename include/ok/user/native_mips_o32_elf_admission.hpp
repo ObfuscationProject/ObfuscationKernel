@@ -43,6 +43,11 @@ enum class Error : u8
     unsupported_abi_flags2,
 };
 
+// The image's role. A dynamic executable (ET_EXEC or ET_DYN) may carry
+// PT_INTERP and PT_DYNAMIC; an interpreter is an ET_DYN with PT_DYNAMIC and no
+// PT_INTERP. The ABI-flags record is required in every role.
+enum class Linkage : u8 { static_executable, dynamic_executable, interpreter };
+
 struct Result final
 {
     Error error{Error::none};
@@ -77,7 +82,8 @@ namespace detail
 }
 } // namespace detail
 
-[[nodiscard]] constexpr Result admit(std::span<const std::byte> prefix, usize file_bytes)
+[[nodiscard]] constexpr Result admit(std::span<const std::byte> prefix, usize file_bytes,
+                                     Linkage linkage = Linkage::static_executable)
 {
     using namespace detail;
     constexpr usize header_bytes = 52;
@@ -92,7 +98,10 @@ namespace detail
         byte(prefix, 3) != 'F' || byte(prefix, 4) != 1 || byte(prefix, 5) != 2 ||
         byte(prefix, 6) != 1)
         return {Error::invalid_ident};
-    if (be16(prefix, 16) != 2) return {Error::unsupported_type};
+    const u16 elf_type = be16(prefix, 16);
+    if (linkage == Linkage::interpreter ? elf_type != 3
+                                        : elf_type != 2 && !(linkage == Linkage::dynamic_executable && elf_type == 3))
+        return {Error::unsupported_type};
     if (be16(prefix, 18) != 8) return {Error::unsupported_machine};
     if (be32(prefix, 20) != 1) return {Error::unsupported_version};
     if (be16(prefix, 40) != header_bytes) return {Error::unsupported_header_size};
@@ -117,8 +126,11 @@ namespace detail
     {
         const usize ph = table + index * program_bytes;
         const u32 type = be32(prefix, ph);
-        // Reject both an interpreter and a dynamic table, including zero sizes.
-        if (type == 2 || type == 3) return {Error::dynamic_image};
+        // A static image rejects both an interpreter and a dynamic table,
+        // including zero sizes; an interpreter rejects a nested interpreter.
+        if ((type == 2 && linkage == Linkage::static_executable) ||
+            (type == 3 && linkage != Linkage::dynamic_executable))
+            return {Error::dynamic_image};
         if (type == 0) continue; // PT_NULL has no defined payload fields.
         const usize offset = be32(prefix, ph + 4);
         const usize bytes = be32(prefix, ph + 16);

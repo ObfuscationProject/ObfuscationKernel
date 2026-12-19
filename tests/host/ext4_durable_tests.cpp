@@ -873,6 +873,61 @@ int main(int argc, char **argv)
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
     }
+    if (mode == "persistent" || mode == "persistent-ro" || mode == "persistent-legacy")
+    {
+        // OK_SYS_SYNC_PERSISTENT (fs::Node::sync_persistent): a writable
+        // durable volume completes its journal work and a final FLUSH before
+        // it returns, so the "flushed only" survivor of a power cut taken
+        // right after the call is the whole image; read-only durable and
+        // non-journalled volumes refuse without a write.
+        RecordingDevice disk(load(argv[1]), true);
+        fs::Ext4FileSystem filesystem;
+        auto mounted = filesystem.mount(disk, options(mode != "persistent-ro"));
+        if (!mounted)
+        {
+            auto message = mounted.message();
+            std::fprintf(stderr, "mount: %.*s\n", int(message.size()), message.data());
+            return 1;
+        }
+        auto *root = filesystem.root();
+        if (mode != "persistent")
+        {
+            const auto writes = disk.writes(), flushes = disk.flushes();
+            CHECK((mode == "persistent-legacy") == (filesystem.durable_report().profile != fs::Ext4WriterProfile::durable));
+            CHECK(root->sync_persistent().code() == StatusCode::unsupported);
+            CHECK(disk.writes() == writes && disk.flushes() == flushes);
+            std::printf("PASS persistent sync refused on a %s volume without a write\n",
+                        mode == "persistent-ro" ? "read-only durable" : "non-journalled");
+            return 0;
+        }
+        CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
+        const u32 block_size = root->metadata().block_size;
+        const auto contents = pattern(block_size * 2 + 77, 31);
+        auto directory = make(*root, "logs", fs::NodeType::directory);
+        {
+            auto file = make(*directory.node, "current", fs::NodeType::regular);
+            write_all(*file.node, 0, contents);
+            const auto staged = filesystem.durable_report();
+            // The batch is open, except with one transaction per operation.
+            CHECK(mode_name() == "per-op" || staged.staged_blocks || staged.dirty_pages);
+            const auto flushes = disk.flushes();
+            CHECK_OK(file.node->sync_persistent());
+            CHECK_OK(directory.node->sync_persistent());
+            const auto report = filesystem.durable_report();
+            CHECK(!report.staged_blocks && !report.dirty_pages && disk.flushes() > flushes);
+            // Nothing was written after the last FLUSH: a cut here loses nothing.
+            CHECK(!disk.log().empty() && disk.log().back().flush);
+            // A second call with nothing new still ends with a FLUSH.
+            const auto again = disk.flushes();
+            CHECK_OK(file.node->sync_persistent());
+            CHECK(disk.flushes() > again && disk.log().back().flush);
+        }
+        // The cut image: no unmount, no seal.
+        save(argv[1], disk.image());
+        std::printf("PASS persistent sync: open batch committed, checkpointed and flushed; the image after the call "
+                    "is the flushed survivor (%zu bytes in logs/current)\n", contents.size());
+        return 0;
+    }
     RecordingDevice disk(load(argv[1]));
     if (mode == "reject-ro")
     {

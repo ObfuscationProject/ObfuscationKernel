@@ -129,8 +129,13 @@ whose status is nonzero belongs to the kernel rescue console).
 
 - Hardware vblank; zero-copy scanout of a dumb buffer (present copies into
   the driver framebuffer).
-- Device detach and hot plug; more than one seat; Linux personality access;
-  a configurable rescue chord.
+- Device detach and hot plug; more than one seat; a configurable rescue
+  chord.
+
+Linux personality access (`desktop-abi.md`): a Linux `ioctl` on a display,
+input or seat node takes the native route; `read`, `mmap`/`mmap2` and `poll`
+of these nodes share the native paths for both personalities, so a static
+musl program (the OS compositor) holds the lease itself.
 - The kernel's model drivers in `src/driver` (`VirtioGpuPciDisplayDriver`,
   the PS/2 and USB HID models) still provide the debug suite's `gpu`, `usb`
   and `input` coverage fields; they never drove hardware and are not

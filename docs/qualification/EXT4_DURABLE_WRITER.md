@@ -155,7 +155,13 @@ ended a batch. `batch_operations = 1` restores one transaction per operation.
 
 `sync` (and `fsync`) writes pages home, commits, writes `s_start = 0` and
 clears `needs_recovery`: the volume is clean for offline checkers until the
-next transaction. `freeze_clean()` does the same once no root reference is
+next transaction. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
+that same barrier on a writable durable volume, on any regular file or
+directory node: it returns only after the checked commit, checkpoint, empty
+log and final device FLUSH, so nothing it covers is written after its last
+FLUSH. A read-only durable mount and the non-journalled writer refuse it with
+EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
+never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
 held and then refuses writes; it is the shutdown seal. Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
 orphan list, each orphan in its own transaction.
@@ -168,6 +174,14 @@ torn at sector granularity (the hosted matrix models exactly these cases).
 ## Evidence lanes
 
 Kept separate; none of them is physical power loss on hardware.
+
+- Persistent sync (`scripts/test_ext4_durable.py`, lane 6, 1 KiB and 4 KiB
+  blocks, all three batching policies): with a batch open the call on a file
+  and its directory leaves no staged block or dirty page, the device log ends
+  in a FLUSH (a "flushed only" cut taken right after the call loses nothing),
+  a repeated call still flushes, and the image saved without an unmount is
+  clean (`e2fsck -fn`), has an empty journal and the file's full size.
+  Read-only durable and non-journalled volumes refuse without a write.
 
 - **Hosted model** (`scripts/test_ext4_durable.py`, `tests/host/ext4_durable_tests.cpp`):
   - Round trip on 1/2/4 KiB blocks × three feature profiles: mke2fs image,

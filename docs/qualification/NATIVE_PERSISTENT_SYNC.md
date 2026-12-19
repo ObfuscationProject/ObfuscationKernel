@@ -27,6 +27,15 @@ succeed before returning success. A normal sync keeps `needs_recovery` set while
 the filesystem remains mounted; clean shutdown uses the separate drain/freeze
 boundary.
 
+The durable ext4 writer (storage-durable, the default journalled root) admits
+it on writable volumes through `Ext4Node::sync_persistent`, which runs the
+clean-seal barrier of `sync` (ordered data home, commit, checkpoint, empty
+log, `needs_recovery` cleared, final device FLUSH) under the filesystem's
+operation gate. Unlike the mounted provider it does leave the volume clean
+until the next transaction. Read-only durable and non-journalled mounts keep
+the refusal. The wire contract, the profile string below and the vtable slot
+are unchanged; the override only fills the existing slot.
+
 The exported manifest requires
 `native_persistent_sync_profile = "retained-linked-mounted-ordered-journal-device-flush-v1"`
 and the canonical `ok/fs/persistent_sync_profile.hpp` declaration. The Node
