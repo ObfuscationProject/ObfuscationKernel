@@ -1,0 +1,460 @@
+#include "unavailable_realtime.hpp"
+// Module files (docs/modules/module-files.md) through the actual Linux
+// bootstrap and native runtime with a hosted user-copy backend, as
+// linux_desktop_tests.cpp does; no CPU traps (scope=model). A test module
+// object registers the DRM major's card0 and renderD128 nodes; both
+// personalities open them, ioctl with user pointers (copies in and out, a bad
+// pointer is EFAULT), read and write (a blocking read parks and the module's
+// wake completes it), poll and epoll readiness, anonymous files installed by
+// an ioctl and got back by fget, dup, SCM_RIGHTS, close and process exit
+// releasing every file exactly once.
+#include "native_runtime_units.hpp"
+#include "ok/fs/devfs.hpp"
+#include "ok/fs/sysfs.hpp"
+#include "ok/user/linux_bootstrap.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+using namespace ok;
+namespace native = ok::user::native;
+namespace hw = ok::arch::execution;
+namespace lu = ok::abi::linux_user;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
+namespace mock {
+alignas(16) std::array<std::byte, 4096> memory{};
+u64 now = 3000000042;
+}
+namespace ok::arch {
+Status initialize_clock() { return Status::success(); }
+Result<u64> monotonic_nanoseconds() { return mock::now; }
+u64 clock_resolution_ns() { return 1; }
+}
+namespace ok::arch::execution {
+bool supported() noexcept { return false; }
+OwnershipReport ownership_report() noexcept { return {}; }
+Status release_idle_tables() noexcept { return {}; }
+Status initialize() { return Status::unsupported(); }
+Result<AddressSpace> create_space(MappingView) { return Status::unsupported(); }
+Status destroy_space(AddressSpace &space) { space = {}; return Status::success(); }
+Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+{
+    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
+    auto result = enter(space, frame);
+    if (result) result.value().kernel_stack_pointer = view.lower();
+    return result;
+}
+Result<Trap> enter(AddressSpace &, UserFrame &) { return Status::unsupported(); }
+UserFrame initial_frame(uptr pc, uptr sp) { UserFrame f{}; f.pc=pc; f.sp=sp; return f; }
+Syscall syscall(const UserFrame &) { return {}; }
+void set_return_value(UserFrame &frame, i64 value) { frame.registers[0] = static_cast<uptr>(value); }
+bool user_range(const AddressSpace &, uptr address, usize size, bool) {
+    return size == 0 || (address >= user_begin && address - user_begin <= mock::memory.size() &&
+        size <= mock::memory.size() - (address - user_begin));
+}
+Status copy_from_user(const AddressSpace &space, void *out, uptr address, usize size) {
+    if (!user_range(space, address, size, false)) return Status::fault();
+    if (size) std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    return Status::success();
+}
+Status copy_to_user(const AddressSpace &space, uptr address, const void *in, usize size) {
+    if (!user_range(space, address, size, true)) return Status::fault();
+    if (size) std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    return Status::success();
+}
+Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+{
+    if (address % sizeof(u32)) return Status::invalid_argument();
+    if (!user_range(s, address, sizeof(u32), write)) return Status::fault();
+    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
+}
+}
+
+namespace {
+Kernel *kernel_ptr{};
+sched::ProcessId pid{};
+bool done = true;
+using O = lu::Operation;
+using Codec = lu::Codec<lu::Profile::x86_64>;
+u64 number(O operation) { return *Codec::syscall_number(operation); }
+// x86_64 frame slots: rax 14, rdi 9, rsi 10, rdx 11, r10 5, r8 7, r9 6.
+hw::UserFrame frame_of(u64 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
+{
+    hw::UserFrame frame{};
+    frame.registers[14] = call;
+    frame.registers[9] = a0; frame.registers[10] = a1; frame.registers[11] = a2; frame.registers[5] = a3;
+    return frame;
+}
+i64 linux_call(O operation, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0)
+{
+    auto frame = frame_of(number(operation), a0, a1, a2, a3);
+    auto shared = [](hw::Syscall call, bool &complete) { return native::dispatch(*kernel_ptr, pid, call, complete); };
+    done = true;
+    return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
+}
+i64 native_call(syscall::Number call, uptr a0 = 0, uptr a1 = 0, uptr a2 = 0)
+{
+    done = true;
+    return native::dispatch(*kernel_ptr, pid, hw::Syscall{static_cast<uptr>(call), {a0, a1, a2, 0, 0, 0}}, done);
+}
+uptr ua(usize offset) { return hw::user_begin + offset; }
+template <typename T> void put(usize offset, const T &value) { std::memcpy(mock::memory.data() + offset, &value, sizeof(value)); }
+template <typename T> T get(usize offset) { T value{}; std::memcpy(&value, mock::memory.data() + offset, sizeof(value)); return value; }
+void put_string(usize offset, const char *text) { std::memcpy(mock::memory.data() + offset, text, std::strlen(text) + 1); }
+
+constexpr u32 echo = 0xc0084d01, make_anon = 0x4d02, get_anon = 0x4d03, scalar = 0xc0044d04;
+constexpr u32 anon_token = 0x5eed1234;
+
+struct Anonymous final : ModuleFileOperations
+{
+    usize releases{};
+    void release(ModuleFile &) override { ++releases; }
+    i64 ioctl(ModuleFile &file, const ModuleCall &, u32 command, uptr) override
+    {
+        return command == 0x4d10 ? static_cast<i64>(*static_cast<const u32 *>(file.private_data) & 0xff) : -25;
+    }
+    u32 poll(ModuleFile &, const ModuleCall *) override { return module_poll_in; }
+} anonymous;
+u32 token_storage = anon_token;
+
+struct Device final : ModuleFileOperations
+{
+    usize opens{}, releases{}, refused{};
+    u32 seen_pid{}, seen_flags{};
+    ModuleFile *last{};
+    std::array<ModuleFile *, 8> opened{};
+    std::array<u8, 64> queue{};
+    usize queued{};
+    Status open(ModuleFile &file, const ModuleCall &call) override
+    {
+        if (file.minor == 7) { ++refused; return Status::denied("the test refuses minor 7"); }
+        if (opens < opened.size()) opened[opens] = &file;
+        ++opens;
+        file.private_data = this;
+        last = &file;
+        seen_pid = call.pid;
+        seen_flags = call.flags;
+        return Status::success();
+    }
+    void release(ModuleFile &file) override
+    {
+        CHECK(file.private_data == this);
+        ++releases;
+    }
+    i64 ioctl(ModuleFile &, const ModuleCall &call, u32 command, uptr argument) override
+    {
+        if (command == echo)
+        {
+            u32 pair[2]{};
+            if (!native_module_copy_from_user(call, pair, argument, sizeof(pair))) return -14;
+            pair[1] = pair[0] * 3 + 1;
+            return native_module_copy_to_user(call, argument, pair, sizeof(pair)) ? 0 : -14;
+        }
+        if (command == scalar)
+        {
+            u32 value{};
+            if (auto status = native_module_get_user(call, argument, &value, sizeof(value)); !status)
+                return status.code() == StatusCode::fault ? -14 : -22;
+            ++value;
+            return native_module_put_user(call, argument, &value, sizeof(value)) ? 0 : -14;
+        }
+        if (command == make_anon)
+        {
+            auto file = fs::kernel_module_files.create_anonymous(0, anonymous, &token_storage, OK_O_RDWR, "[test]");
+            if (!file) return -24;
+            auto fd = native_module_file_install(call, file.value(), (argument & 1) ? OK_O_CLOEXEC : 0);
+            CHECK(native_module_file_put(file.value())); // The module keeps no reference.
+            return fd ? fd.value() : -24;
+        }
+        if (command == get_anon)
+        {
+            auto file = native_module_file_get(call, static_cast<i32>(argument), &anonymous);
+            if (!file) return file.status().code() == StatusCode::invalid_argument ? -22 : -9;
+            const auto value = *static_cast<const u32 *>(file.value()->private_data);
+            CHECK(native_module_file_put(file.value()));
+            return value == anon_token ? 1 : 0;
+        }
+        return -25;
+    }
+    i64 read(ModuleFile &, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+    {
+        if (!queued) return -11;
+        const usize count = size < queued ? size : queued;
+        if (!native_module_copy_to_user(call, buffer, queue.data(), count)) return -14;
+        std::memmove(queue.data(), queue.data() + count, queued - count);
+        queued -= count;
+        return static_cast<i64>(count);
+    }
+    i64 write(ModuleFile &file, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+    {
+        const usize count = size < queue.size() - queued ? size : queue.size() - queued;
+        if (!native_module_copy_from_user(call, queue.data() + queued, buffer, count)) return -14;
+        queued += count;
+        native_module_file_wake(&file);
+        return static_cast<i64>(count);
+    }
+    u32 poll(ModuleFile &, const ModuleCall *) override { return (queued ? module_poll_in : 0) | module_poll_out; }
+} device;
+
+constexpr i64 at_fdcwd = -100;
+constexpr u64 o_rdwr = 2, o_nonblock = 0x800, o_cloexec = 0x80000;
+} // namespace
+
+int main()
+{
+    static Kernel kernel;
+    kernel_ptr = &kernel;
+    CHECK(kernel.boot({}));
+    static fs::DeviceFileSystem devfs;
+    CHECK(kernel.vfs().mount("/dev", devfs.root()));
+    auto created = kernel.scheduler().create_user_process("module-files", kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+    CHECK(created);
+    pid = created.value();
+    CHECK(kernel.posix().activate(pid));
+    auto *process = kernel.scheduler().find(pid);
+    process->leader().native_active = true;
+    process->resources().personality = sched::UserPersonality::linux;
+    CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
+    CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    auto &table = fs::kernel_module_files;
+
+    // Row 12: regions and nodes.
+    CHECK(table.register_region(0, 240, 0, 4, "display", device, nullptr).status().code() == StatusCode::denied);
+    CHECK(table.register_region(0, 13, 0, 4, "input", device, nullptr).status().code() == StatusCode::denied);
+    CHECK(table.register_region(0, 226, 0, 0, "drm", device, nullptr).status().code() == StatusCode::invalid_argument);
+    auto region = table.register_region(0, 226, 0, 256, "drm", device, &kernel);
+    CHECK(region);
+    CHECK(table.register_region(0, 226, 128, 1, "drm2", device, nullptr).status().code() == StatusCode::already_exists);
+    CHECK(native_module_chrdev_major(region.value()) == 226);
+    CHECK(table.add_node(0, region.value(), 0, "dri/card0", 0666));
+    CHECK(table.add_node(0, region.value(), 128, "dri/renderD128", 0666));
+    CHECK(table.add_node(0, region.value(), 7, "dri/card7", 0666));
+    CHECK(table.add_node(0, region.value(), 128, "dri/other", 0666).code() == StatusCode::already_exists);
+    CHECK(table.add_node(0, region.value(), 1, "dri/card0", 0666).code() == StatusCode::already_exists);
+    CHECK(table.add_node(0, region.value(), 1, "dri/../x", 0666).code() == StatusCode::invalid_argument);
+    CHECK(table.add_node(0, region.value(), 1, "a/b/c", 0666).code() == StatusCode::invalid_argument);
+    CHECK(table.add_node(0, region.value(), 300, "big", 0666).code() == StatusCode::invalid_argument);
+    CHECK(table.add_node(1, region.value(), 1, "foreign", 0666).code() == StatusCode::invalid_argument);
+    auto render = kernel.vfs().stat("/dev/dri/renderD128");
+    CHECK(render && render.value().type == fs::NodeType::device &&
+          render.value().attributes.special == (fs::FilesystemDevice{226, 128}) && (render.value().mode & 0777) == 0666);
+    auto listing = kernel.vfs().list("/dev/dri");
+    CHECK(listing && listing.value().count == 3);
+    auto root = kernel.vfs().list("/dev");
+    CHECK(root && root.value().count == fs::DeviceFileSystem::root_entry_count + 1);
+    std::puts("PASS hosted module character devices: majors, ranges, nodes and paths under /dev/dri");
+
+    // Open in the Linux personality.
+    put_string(0, "/dev/dri/renderD128");
+    const auto fd = linux_call(O::openat, static_cast<u64>(at_fdcwd), ua(0), o_rdwr | o_cloexec);
+    CHECK(fd >= 3 && device.opens == 1 && device.seen_pid == pid && (device.seen_flags & module_call_linux));
+    CHECK(process->fd_table().entry(static_cast<i32>(fd))->close_on_exec);
+    const auto id = process->fd_table().entry(static_cast<i32>(fd))->description;
+    CHECK(kernel.scheduler().open_description(id)->module_file && kernel.scheduler().open_description(id)->node);
+    CHECK(device.last->major == 226 && device.last->minor == 128 && device.last->driver_data == &kernel);
+    put_string(64, "/dev/dri/card7");
+    CHECK(linux_call(O::openat, static_cast<u64>(at_fdcwd), ua(64), o_rdwr) == -13 && device.refused == 1);
+    CHECK(table.statistics().files == 1); // The refused open left nothing behind.
+
+    // Row 13: copies in and out of the caller; a bad pointer is EFAULT.
+    put<u32>(128, 41);
+    CHECK(linux_call(O::ioctl, fd, echo, ua(128)) == 0 && get<u32>(132) == 124);
+    CHECK(linux_call(O::ioctl, fd, echo, hw::user_end) == -14);
+    CHECK(linux_call(O::ioctl, fd, echo, ua(4092)) == -14); // Crosses the end of the mock window.
+    put<u32>(136, 9);
+    CHECK(linux_call(O::ioctl, fd, scalar, ua(136)) == 0 && get<u32>(136) == 10);
+    CHECK(linux_call(O::ioctl, fd, scalar, ua(137)) == -22);
+    CHECK(linux_call(O::ioctl, fd, 0x1234, 0) == -25);
+    std::puts("PASS hosted module user copies: copy_from_user, copy_to_user, get_user, put_user, EFAULT, alignment");
+
+    // read and write; a blocking read parks until the module wakes the file.
+    const auto other = linux_call(O::openat, static_cast<u64>(at_fdcwd), ua(0), o_rdwr | o_nonblock);
+    CHECK(other >= 3 && device.opens == 2);
+    CHECK(linux_call(O::read, other, ua(256), 16) == -11 && done);
+    CHECK(linux_call(O::read, fd, ua(256), 16) == -11 && !done);
+    CHECK(process->state() == sched::ProcessState::blocked);
+    // Another producer (an interrupt, a task) fills the queue and wakes the file.
+    std::memcpy(device.queue.data(), "hello", 5);
+    device.queued = 5;
+    native_module_file_wake(device.opened[0]);
+    CHECK(process->state() != sched::ProcessState::blocked);
+    process->leader().state = sched::ProcessState::running; // The scheduler would run it again.
+    CHECK(linux_call(O::read, fd, ua(256), 16) == 5 && done && std::memcmp(mock::memory.data() + 256, "hello", 5) == 0);
+    // A write through the other descriptor wakes the file it names.
+    put_string(512, "hey");
+    { const auto r = linux_call(O::write, other, ua(512), 3); if (r != 3) std::fprintf(stderr, "write %lld queued=%zu state=%d\n", static_cast<long long>(r), device.queued, static_cast<int>(process->state())); CHECK(r == 3); }
+    CHECK(device.queued == 3);
+    CHECK(linux_call(O::read, other, ua(256), 16) == 3 && done);
+    std::puts("PASS hosted module read and write: non-blocking EAGAIN, blocking park, module wake, re-dispatched read");
+
+    // poll and epoll readiness from the module's poll.
+    put<i32>(1024, static_cast<i32>(fd)); put<i16>(1028, 1); put<i16>(1030, 0);
+    CHECK(linux_call(O::poll, ua(1024), 1, 0) == 0);
+    using D = lu::DesktopCodec<lu::Profile::x86_64>;
+    auto desktop = [](u32 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0) {
+        hw::UserFrame frame = frame_of(call, a0, a1, a2, a3);
+        auto shared = [](hw::Syscall c, bool &complete) { return native::dispatch(*kernel_ptr, pid, c, complete); };
+        done = true;
+        return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
+    };
+    const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
+    CHECK(epfd >= 3);
+    put<u32>(1100, D::epollin); put<u64>(1104, 0xabcdef);
+    CHECK(desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(1100)) == 0);
+    CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 0);
+    CHECK(linux_call(O::write, other, ua(512), 3) == 3);
+    CHECK(linux_call(O::poll, ua(1024), 1, 0) == 1 && get<i16>(1030) == 1);
+    CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 1 && get<u32>(1200) == D::epollin &&
+          get<u64>(1204) == 0xabcdef);
+    CHECK(linux_call(O::read, fd, ua(256), 16) == 3);
+    CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 0);
+    std::puts("PASS hosted module poll and epoll: the module's mask, the file's wake channel");
+
+    // Row 14: an anonymous file installed by an ioctl and got back by fget.
+    const auto anon = linux_call(O::ioctl, fd, make_anon, 1);
+    CHECK(anon >= 3 && process->fd_table().entry(static_cast<i32>(anon))->close_on_exec);
+    CHECK(linux_call(O::ioctl, anon, 0x4d10, 0) == (anon_token & 0xff));
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(anon)) == 1);
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);    // Another kind of module file.
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9);   // Not a module file.
+    CHECK(linux_call(O::ioctl, fd, get_anon, 30) == -9);                         // Closed.
+    put<i32>(1024, static_cast<i32>(anon));
+    CHECK(linux_call(O::poll, ua(1024), 1, 0) == 1);
+    // dup shares the description: release comes with the last close.
+    const auto duplicate = linux_call(O::dup, anon);
+    CHECK(duplicate >= 3 && kernel.posix().close(static_cast<i32>(anon)) && anonymous.releases == 0);
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(duplicate)) == 1);
+    CHECK(kernel.posix().close(static_cast<i32>(duplicate)) && anonymous.releases == 1);
+    // SCM_RIGHTS: the description travels; the receiver's close releases it.
+    const auto carried = linux_call(O::ioctl, fd, make_anon, 0);
+    CHECK(carried >= 3);
+    auto pair = kernel.posix().unix_socketpair(0);
+    CHECK(pair);
+    const std::array<i32, 1> rights{static_cast<i32>(carried)};
+    const std::array<std::byte, 1> payload{std::byte{'x'}};
+    CHECK(kernel.posix().send_unix_rights(pair.value()[0], payload, rights).value() == 1);
+    CHECK(kernel.posix().close(static_cast<i32>(carried)) && anonymous.releases == 1); // In flight.
+    std::array<std::byte, 1> received{};
+    auto receive = kernel.posix().prepare_unix_receive(pair.value()[1], received, 1);
+    CHECK(receive);
+    const auto arrived = receive.value().descriptors()[0];
+    CHECK(receive.value().commit().value() == 1);
+    CHECK(arrived >= 3 && linux_call(O::ioctl, arrived, 0x4d10, 0) == (anon_token & 0xff));
+    CHECK(kernel.posix().close(arrived) && anonymous.releases == 2);
+    std::puts("PASS hosted module anonymous files: install, close-on-exec, fget with kind check, dup, poll, SCM_RIGHTS");
+
+    // The route (module-files.md, "Locking"): ioctl, read and write on a
+    // module file run free, with the description pinned, even beside a
+    // sibling thread; the same ioctl on an epoll descriptor of a threaded
+    // caller goes to the kernel lock.
+    {
+        auto &leader = process->leader();
+        const auto saved = leader.native_frame;
+        leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(fd), echo, ua(128));
+        const auto alone = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(alone.free && !alone.bail_out && alone.family == smp::KernelFamily::fd && alone.pinned);
+        CHECK(kernel.scheduler().create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 8192})));
+        CHECK(process->live_count() == 2);
+        const auto threaded = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(threaded.free && !threaded.bail_out && threaded.pinned && threaded.pinned->referenced());
+        leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
+        const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(reading.free && reading.pinned && reading.pinned->referenced());
+        leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
+        const auto other_kind = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(!other_kind.free && other_kind.bail_out);
+        leader.native_frame = saved;
+    }
+    std::puts("PASS hosted module file route: free ioctl, read and write beside a sibling thread, pinned description");
+
+    // The native personality reaches the same files.
+    process->resources().personality = sched::UserPersonality::native;
+    put<u32>(128, 5);
+    CHECK(native_call(syscall::Number::ioctl, static_cast<uptr>(fd), echo, ua(128)) == 0 && get<u32>(132) == 16);
+    CHECK(native_call(syscall::Number::write, static_cast<uptr>(other), ua(512), 2) == 2);
+    CHECK(native_call(syscall::Number::read, static_cast<uptr>(fd), ua(256), 8) == 2);
+    const auto native_anon = native_call(syscall::Number::ioctl, static_cast<uptr>(fd), make_anon, 0);
+    CHECK(native_anon >= 3 && native_call(syscall::Number::ioctl, static_cast<uptr>(native_anon), 0x4d10, 0) ==
+                                  (anon_token & 0xff));
+    {
+        bool complete = true;
+        const auto mapped = native::dispatch(kernel, pid, hw::Syscall{static_cast<uptr>(syscall::Number::mmap),
+            {0, 4096, 3, OK_MAP_SHARED, static_cast<uptr>(fd), 0}}, complete);
+        CHECK(mapped == -19); // Row 15 is not built.
+    }
+    process->resources().personality = sched::UserPersonality::linux;
+    std::puts("PASS hosted module files, native personality: ioctl, read, write, anonymous install");
+
+    // Row 16: sysfs as libdrm's drmGetDevice2 walks it.
+    {
+        static fs::CpuSysFileSystem sysfs;
+        static_cast<void>(kernel.vfs().create("/sys", fs::NodeType::directory));
+        CHECK(kernel.vfs().mount("/sys", sysfs.root()));
+        CHECK(kernel.vfs().list("/sys").value().count == 1); // No device described yet: devices only.
+        const ModuleSysfsDevice gpu{ModuleBus::pci, "0000:00:02.0", "virtio-pci", 0x1af4, 0x1050, 0x1af4, 0x1100, 1,
+                                    0x030000};
+        CHECK(table.set_sysfs(0, region.value(), gpu));
+        CHECK(kernel.vfs().list("/sys").value().count == 4);
+        auto text = [&](std::string_view path) {
+            auto bytes = kernel.vfs().read_file(path);
+            CHECK(bytes);
+            return std::string(reinterpret_cast<const char *>(bytes.value().data.data()), bytes.value().size);
+        };
+        auto link = [&](const char *path) {
+            std::array<std::byte, 256> out{};
+            auto size = kernel.posix().readlinkat(posix::at_FDCWD, path, out);
+            CHECK(size);
+            return std::string(reinterpret_cast<const char *>(out.data()), size.value());
+        };
+        // drmNodeIsDRM, the subsystem, the PCI bus and device information.
+        auto drm = kernel.vfs().stat("/sys/dev/char/226:128/device/drm");
+        CHECK(drm && drm.value().type == fs::NodeType::directory);
+        CHECK(link("/sys/dev/char/226:128") == "../../devices/pci0000:00/0000:00:02.0/drm/renderD128");
+        CHECK(link("/sys/dev/char/226:128/device/subsystem") == "../../../bus/pci");
+        CHECK(kernel.vfs().stat("/sys/bus/pci") && kernel.vfs().stat("/sys/bus/pci").value().type == fs::NodeType::directory);
+        const auto uevent = text("/sys/dev/char/226:128/device/uevent");
+        CHECK(uevent.find("PCI_SLOT_NAME=0000:00:02.0\n") != std::string::npos &&
+              uevent.find("PCI_ID=1AF4:1050\n") != std::string::npos &&
+              uevent.find("PCI_SUBSYS_ID=1AF4:1100\n") != std::string::npos &&
+              uevent.find("PCI_CLASS=30000\n") != std::string::npos && uevent.find("DRIVER=virtio-pci\n") == 0);
+        CHECK(text("/sys/dev/char/226:128/device/vendor") == "0x1af4\n");
+        CHECK(text("/sys/dev/char/226:128/device/device") == "0x1050\n");
+        CHECK(text("/sys/dev/char/226:128/device/subsystem_vendor") == "0x1af4\n");
+        CHECK(text("/sys/dev/char/226:128/device/subsystem_device") == "0x1100\n");
+        CHECK(text("/sys/dev/char/226:128/device/revision") == "0x01\n");
+        CHECK(text("/sys/dev/char/226:128/device/class") == "0x030000\n");
+        CHECK(text("/sys/dev/char/226:0/dev") == "226:0\n");
+        CHECK(text("/sys/class/drm/renderD128/uevent") ==
+              "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n");
+        CHECK(link("/sys/class/drm/card0/subsystem") == "../../../../../class/drm");
+        CHECK(kernel.vfs().stat("/sys/class/drm/card0/device/vendor"));
+        const auto classes = kernel.vfs().list("/sys/class/drm");
+        CHECK(classes && classes.value().count == 3); // card0, renderD128 and the card7 node.
+        const auto device_dir = kernel.vfs().list("/sys/devices/pci0000:00/0000:00:02.0");
+        CHECK(device_dir && device_dir.value().count == 9);
+        CHECK(kernel.vfs().list("/sys/devices/pci0000:00/0000:00:02.0/drm").value().count == 3);
+        CHECK(kernel.vfs().stat("/sys/devices/system/cpu")); // The CPU part stays.
+        // A sysfs attribute is read-only for everyone (kernfs).
+        CHECK(kernel.posix().open("/sys/class/drm/card0/dev", posix::o_RDWR).status().code() == StatusCode::denied);
+    }
+    std::puts("PASS hosted module sysfs: /sys/dev/char, class/drm, the PCI device's ids, uevent and subsystem links");
+
+    // Lifetime: a region with open files stays; an unload is refused while a
+    // file lives; exit releases what the process still holds.
+    CHECK(table.unregister_region(0, region.value()).code() == StatusCode::busy);
+    CHECK(table.begin_unload(0).code() == StatusCode::busy);
+    const usize releases_before = device.releases;
+    native::release_process(kernel, pid);
+    CHECK(kernel.scheduler().terminate_process(pid, 9));
+    CHECK(device.releases == releases_before + 2 && device.releases == device.opens);
+    CHECK(anonymous.releases == 3);
+    CHECK(table.statistics().files == 0);
+    CHECK(table.begin_unload(0));
+    table.end_unload(0);
+    CHECK(table.unregister_region(0, region.value()));
+    CHECK(!kernel.vfs().stat("/dev/dri/renderD128"));
+    CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count);
+    CHECK(!kernel.vfs().stat("/sys/dev/char/226:128") && kernel.vfs().list("/sys").value().count == 1);
+    std::puts("PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn");
+}

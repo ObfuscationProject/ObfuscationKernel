@@ -177,6 +177,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if (number == N::ioctl)
     {
         i64 result{};
+        if (module_file_ioctl(kernel, *process, a, result)) return result;
         if (display_ioctl(kernel, *process, a, complete, result)) return result;
         return tty_terminal_control(kernel, *process, a, complete);
     }
@@ -412,6 +413,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     }
     if (number == N::mmap)
     {
+        if (i64 result{}; module_file_mmap(kernel, *process, a, result)) return result;
         if (i64 result{}; display_mmap(kernel, *process, a, result)) return result;
         fs::Node *source = nullptr;
         usize file_size = 0;
@@ -673,6 +675,12 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if ((number == N::write || number == N::pwrite64) && description && description->writable &&
         description->control.kind == fs::ControlNodeKind::cpu_online)
         return cpu_control_write(kernel, pid, description->control.index, a[1], a[2], complete);
+    if ((number == N::read || number == N::write) && description && description->module_file)
+    {
+        i64 result{};
+        static_cast<void>(module_file_io(kernel, *process, a, number == N::write, complete, result));
+        return result;
+    }
     if (number == N::read && description && description->node &&
         description->node->display_node().kind != fs::DisplayNodeKind::none)
     {
@@ -1357,6 +1365,9 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
         else route.bail_out = true;
         return;
     }
+    // A module file runs free even beside sibling threads: the pin holds the
+    // description, and the module serializes itself (module-files.md).
+    if (description->module_file) { route.family = F::fd; route.free = true; return; }
     if (description->unix_endpoint) { route.family = F::unix_socket; return; }
     if (description->pipe != sched::invalid_description || description->unix_write_pipe != sched::invalid_description)
     { route.family = F::pipe; return; }
@@ -1370,6 +1381,24 @@ void route_descriptor(Kernel &kernel, sched::ProcessControlBlock &process, i32 f
     if (description->native_shared_file || !description->node) { route.family = F::fd; return; }
     if (!description->node->concurrent_io()) { route.bail_out = true; return; }
     route.free = true;
+}
+
+// An ioctl on a module file runs free like its read and write (route_descriptor;
+// module-files.md); any other descriptor keeps its family's rule.
+bool route_module_file(Kernel &kernel, sched::ProcessControlBlock &process, i32 fd, SyscallRoute &route)
+{
+    if (fd < 0 || fd >= static_cast<i32>(sched::max_process_fds)) return false;
+    const auto *slot = process.fd_table().entry(fd);
+    const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    if (!open || !open->module_file) return false;
+    route_descriptor(kernel, process, fd, route);
+    if (route.free && route.pinned && route.pinned->get() && route.pinned->get()->module_file) return true;
+    // Closed or replaced meanwhile: the ordinary rule decides.
+    route.pinned.reset();
+    route.fd = -1;
+    route.free = route.bail_out = false;
+    route.family = smp::KernelFamily::fd;
+    return false;
 }
 
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
@@ -1564,6 +1593,7 @@ SyscallRoute route_linux(Kernel &kernel, sched::ProcessControlBlock &process,
         { route.free = false; route.bail_out = true; }
         break;
     default:
+        if (*operation == O::ioctl && route_module_file(kernel, process, fd, route)) break;
         if (route.family == smp::KernelFamily::fd)
             route.console = console_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(a[0])));
         if (io_family(route.family) || *operation == O::getrandom) route_io(process, thread, route);
@@ -1618,6 +1648,7 @@ SyscallRoute route_native(Kernel &kernel, sched::ProcessControlBlock &process,
         route.bail_out = !route.free;
         break;
     default:
+        if (static_cast<N>(call.number) == N::ioctl && route_module_file(kernel, process, fd, route)) break;
         if (route.family == smp::KernelFamily::fd) route.console = console_descriptor(kernel, process, static_cast<i32>(a[0]));
         if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom) route_io(process, thread, route);
         else route.free = true;

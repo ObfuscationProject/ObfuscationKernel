@@ -97,8 +97,16 @@ Result<DirectoryListing> CpuSysFileSystem::Directory::list(DirectoryReadIntent) 
     Status status{};
     switch (kind_)
     {
-    case DirectoryKind::root: status = add(owner_.devices_); break;
-    case DirectoryKind::devices: status = add(owner_.system_); break;
+    case DirectoryKind::root:
+        status = add(owner_.devices_);
+        for (const auto *part : {&owner_.class_dir_, &owner_.dev_dir_, &owner_.bus_dir_})
+            if (status && part->present()) status = add(*part);
+        break;
+    case DirectoryKind::devices:
+        status = add(owner_.system_);
+        for (const auto &part : owner_.bus_roots_)
+            if (status && part.present()) status = add(part);
+        break;
     case DirectoryKind::system: status = add(owner_.cpu_); break;
     case DirectoryKind::cpu:
         for (const auto &attribute : owner_.attributes_)
@@ -154,9 +162,17 @@ Node *CpuSysFileSystem::Directory::lookup(std::string_view child)
     switch (kind_)
     {
     case DirectoryKind::root:
-        return child == "devices" ? &owner_.devices_ : child == ".." ? this : nullptr;
+        if (child == "devices") return &owner_.devices_;
+        if (child == "..") return this;
+        for (auto *part : {&owner_.class_dir_, &owner_.dev_dir_, &owner_.bus_dir_})
+            if (part->present() && part->name() == child) return part;
+        return nullptr;
     case DirectoryKind::devices:
-        return child == "system" ? &owner_.system_ : child == ".." ? &owner_.root_ : nullptr;
+        if (child == "system") return &owner_.system_;
+        if (child == "..") return &owner_.root_;
+        for (auto &part : owner_.bus_roots_)
+            if (part.present() && part.name() == child) return &part;
+        return nullptr;
     case DirectoryKind::system:
         return child == "cpu" ? &owner_.cpu_ : child == ".." ? &owner_.devices_ : nullptr;
     case DirectoryKind::cpu:

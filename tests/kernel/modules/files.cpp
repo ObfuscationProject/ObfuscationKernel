@@ -1,0 +1,196 @@
+// Fixture module "ok-fixture-files": exercises the module file exports a
+// Linux-API compatibility layer builds its DRM character devices, dma-buf and
+// sync_file descriptors on (ok/core/module_files.hpp, GPU plan K2 rows 12, 13,
+// 14 and 16). It registers the DRM major with two nodes, serves ioctl, read
+// and poll, creates anonymous files and gets them back from descriptors, and
+// checks the refusals. The kernel check drives it through the file table,
+// the scheduler's descriptions and the POSIX descriptor table.
+
+#include "files_fixture.hpp"
+
+namespace
+{
+using namespace ok;
+using namespace ok::test::files_fixture;
+
+NativeModuleContext module_context{};
+ModuleCharRegion *region{};
+u32 token = anon_token;
+
+class Anonymous final : public ModuleFileOperations
+{
+  public:
+    void release(ModuleFile &) override { ++releases; }
+    i64 ioctl(ModuleFile &file, const ModuleCall &, u32 command, uptr) override
+    {
+        if (command != anon_value) return -25;
+        return static_cast<i64>(*static_cast<const u32 *>(file.private_data) & 0xffU);
+    }
+    u32 poll(ModuleFile &, const ModuleCall *) override { return module_poll_in; }
+    u32 releases{0};
+};
+Anonymous anonymous;
+
+class DeviceFile final : public ModuleFileOperations
+{
+  public:
+    Status open(ModuleFile &file, const ModuleCall &) override
+    {
+        file.private_data = this;
+        ++opens;
+        return Status::success();
+    }
+    void release(ModuleFile &file) override
+    {
+        if (file.private_data == this) ++releases;
+    }
+    i64 ioctl(ModuleFile &, const ModuleCall &call, u32 command, uptr argument) override
+    {
+        switch (command)
+        {
+        case echo:
+        {
+            u32 pair[2]{};
+            if (!native_module_copy_from_user(call, pair, argument, sizeof(pair))) return -14;
+            pair[1] = pair[0] * 3 + 1;
+            return native_module_copy_to_user(call, argument, pair, sizeof(pair)) ? 0 : -14;
+        }
+        case double_value:
+            return static_cast<i64>(argument * 2);
+        case make_anon:
+        {
+            auto file = native_module_anon_file_create(module_context, anonymous, &token, 2, "[fixture]");
+            if (!file) return -24;
+            auto fd = native_module_file_install(call, file.value(), (argument & 1) ? 0x080000U : 0U);
+            if (!native_module_file_put(file.value())) return -22;
+            return fd ? static_cast<i64>(fd.value()) : -24;
+        }
+        case get_anon:
+        {
+            auto file = native_module_file_get(call, static_cast<i32>(argument), &anonymous);
+            if (!file) return file.status().code() == StatusCode::invalid_argument ? -22 : -9;
+            const bool ours = *static_cast<const u32 *>(file.value()->private_data) == anon_token;
+            if (!native_module_file_put(file.value())) return -22;
+            return ours ? 1 : 0;
+        }
+        default:
+            return -25;
+        }
+    }
+    i64 read(ModuleFile &file, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+    {
+        if (!readable) return -11;
+        const u8 byte = 0x5a;
+        if (!size || !native_module_copy_to_user(call, buffer, &byte, 1)) return -14;
+        readable = false;
+        static_cast<void>(file);
+        return 1;
+    }
+    u32 poll(ModuleFile &, const ModuleCall *) override
+    {
+        ++polls;
+        return (readable ? module_poll_in : 0U) | module_poll_out;
+    }
+    u32 opens{0}, releases{0}, polls{0};
+    bool readable{false};
+};
+DeviceFile device_file;
+
+class Device final : public FilesFixtureDevice
+{
+  public:
+    Status exercise(FilesReport &report) override
+    {
+        u32 refusals = 0;
+        const auto refused = [&](Status status, StatusCode code) {
+            if (!status && status.code() == code) ++refusals;
+        };
+        // Kernel-owned majors, an empty range.
+        refused(native_module_register_chrdev(module_context, 240, 0, 1, "x", device_file, nullptr).status(),
+                StatusCode::denied);
+        refused(native_module_register_chrdev(module_context, 4, 0, 1, "x", device_file, nullptr).status(),
+                StatusCode::denied);
+        refused(native_module_register_chrdev(module_context, 226, 0, 0, "x", device_file, nullptr).status(),
+                StatusCode::invalid_argument);
+        // A dynamic major, given back.
+        auto dynamic = native_module_register_chrdev(module_context, 0, 0, 1, "dynamic", device_file, nullptr);
+        if (!dynamic) return dynamic.status();
+        report.dynamic_major = native_module_chrdev_major(dynamic.value());
+        if (auto status = native_module_unregister_chrdev(module_context, dynamic.value()); !status) return status;
+        auto registered = native_module_register_chrdev(module_context, 226, 0, 256, "drm", device_file, this);
+        if (!registered) return registered.status();
+        region = registered.value();
+        refused(native_module_register_chrdev(module_context, 226, 5, 1, "x", device_file, nullptr).status(),
+                StatusCode::already_exists);
+        if (auto status = native_module_chrdev_add_node(module_context, region, 0, "dri/card0", 0666); !status)
+            return status;
+        if (auto status = native_module_chrdev_add_node(module_context, region, render_minor, "dri/renderD128", 0666);
+            !status)
+            return status;
+        refused(native_module_chrdev_add_node(module_context, region, 1, "dri//x", 0666), StatusCode::invalid_argument);
+        refused(native_module_chrdev_add_node(module_context, region, 256, "dri/big", 0666),
+                StatusCode::invalid_argument);
+        refused(native_module_chrdev_add_node(module_context, region, 2, "dri/card0", 0666),
+                StatusCode::already_exists);
+        const ModuleSysfsDevice platform{ModuleBus::platform, "ok-fixture-gpu", "ok_fixture", 0x1af4, 0x1050,
+                                         0x1af4, 0x1100, 1, 0x030000};
+        ModuleSysfsDevice bad = platform;
+        bad.bus = ModuleBus::pci; // A platform name is no PCI slot name.
+        refused(native_module_sysfs_device(module_context, region, bad), StatusCode::invalid_argument);
+        if (auto status = native_module_sysfs_device(module_context, region, platform); !status) return status;
+        refused(native_module_unregister_chrdev(module_context, nullptr), StatusCode::invalid_argument);
+        // A kernel caller has no address space: every copy faults; get_user
+        // checks size and alignment first.
+        const ModuleCall kernel_call{nullptr, 0, 0, 0, 0, 0, 0, 0, 0};
+        u32 value{};
+        refused(native_module_get_user(kernel_call, 0x1001, &value, 4), StatusCode::invalid_argument);
+        refused(native_module_copy_from_user(kernel_call, &value, 0x1000, 4), StatusCode::fault);
+        refused(native_module_file_put(nullptr), StatusCode::invalid_argument);
+        refused(native_module_anon_file_create(module_context, anonymous, nullptr, 2,
+                                               "a-name-longer-than-thirty-one-bytes")
+                    .status(),
+                StatusCode::invalid_argument);
+        refused(native_module_file_install(kernel_call, nullptr, 0).status(), StatusCode::invalid_argument);
+        report.refusals = refusals;
+        return Status::success();
+    }
+    FilesCounts counts() const override
+    {
+        return {device_file.opens, device_file.releases, anonymous.releases, device_file.polls};
+    }
+    Result<ModuleFile *> make_anon() override
+    {
+        return native_module_anon_file_create(module_context, anonymous, &token, 2, "[fixture-kept]");
+    }
+    Status drop_anon(ModuleFile *file) override { return native_module_file_put(file); }
+    void fill(ModuleFile *file) override
+    {
+        device_file.readable = true;
+        native_module_file_wake(file);
+    }
+    Status teardown() override
+    {
+        if (!region) return Status::success();
+        if (auto status = native_module_unregister_chrdev(module_context, region); !status) return status;
+        region = nullptr;
+        return Status::success();
+    }
+};
+Device device;
+
+Status init(NativeModuleContext &context)
+{
+    module_context = context;
+    return native_module_publish_device(context, ModuleDeviceClass::generic, device_name, interface_name,
+                                        static_cast<FilesFixtureDevice *>(&device));
+}
+
+Status exit(NativeModuleContext &context)
+{
+    if (auto status = native_module_withdraw_device(context, device_name); !status)
+        return status;
+    return device.teardown();
+}
+} // namespace
+
+OK_NATIVE_MODULE("ok-fixture-files", "1", init, exit);

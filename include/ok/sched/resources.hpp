@@ -4,6 +4,7 @@
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/sched/desktop_objects.hpp"
+#include "ok/sched/module_file_handle.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/memory/memory.hpp"
@@ -105,6 +106,7 @@ struct OpenFileDescription
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
     DesktopHandle desktop{}; // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
+    ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
     fs::Node *node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};

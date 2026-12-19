@@ -290,6 +290,13 @@ class PosixService final
     // counter, sched/desktop_objects.hpp) the caller created; on failure the
     // object is discarded.
     Result<Fd> install_desktop(sched::DesktopHandle handle, bool close_on_exec, bool nonblocking);
+    // A new descriptor for a module file (docs/modules/module-files.md) at the
+    // lowest free slot; the caller has taken the reference the description
+    // owns and drops it again on failure. `flags`: access mode, O_NONBLOCK.
+    Result<Fd> install_module_file(sched::ModuleFileHandle handle, u32 flags, bool close_on_exec);
+    // The module file a descriptor of the caller names (fget); bad_descriptor
+    // for a closed descriptor or another kind.
+    [[nodiscard]] Result<sched::ModuleFileHandle> module_file_of(Fd fd) const;
     // Snapshots and description pins require the serialized boot-CPU service
     // context. A retained ID remains stable until its matching release.
     [[nodiscard]] Result<DescriptorReadiness> ready_events(Fd fd, ReadyEvents requested) const;

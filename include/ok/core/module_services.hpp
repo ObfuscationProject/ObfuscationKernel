@@ -17,8 +17,11 @@
 //   rows 8-11  blocking contexts: kernel tasks, wait queues, completions,
 //                       mutexes, timers and sleeps, work queues, RCU
 //                       (ok/sched/kernel_tasks.hpp)
+//   rows 12-14, 16 (GPU plan K2) module files: character devices, user
+//                       copies, anonymous files, sysfs (ok/core/module_files.hpp)
 
 #include "ok/core/module_abi.hpp"
+#include "ok/core/module_files.hpp"
 #include "ok/memory/kernel_mappings.hpp"
 #include "ok/memory/module_memory.hpp"
 #include "ok/sched/kernel_tasks.hpp"

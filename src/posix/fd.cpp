@@ -1,3 +1,4 @@
+#include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/user/native_shared_files.hpp"
 
@@ -200,7 +201,26 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     if (auto status = node->retain(); !status.ok())
         return status;
     reserved->node = node;
-    if (!created && (flags & o_TRUNC) != 0)
+    // A native module's character device node: the module opens a file for
+    // this description (docs/modules/module-files.md). Recorded at once, so
+    // that a failure below releases it with the description.
+    sched::ModuleFileHandle module_file{};
+    if (const auto device = node->module_device())
+    {
+        const auto identity = user_credentials();
+        const ModuleCall call{&resources().native_space, static_cast<u32>(getpid()), static_cast<u32>(gettid()),
+                              identity.uid, identity.gid, identity.euid, identity.egid,
+                              (resources().personality == sched::UserPersonality::linux ? module_call_linux : 0U) |
+                                  ((flags & o_NONBLOCK) ? module_call_nonblock : 0U),
+                              0};
+        auto opened = fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call);
+        if (!opened)
+            return opened.status();
+        module_file = opened.value();
+        reserved->module_file = module_file;
+    }
+    // Character devices of modules ignore O_TRUNC, as Linux's do.
+    if (!created && !module_file && (flags & o_TRUNC) != 0)
     {
         if (metadata.type != fs::NodeType::regular && metadata.type != fs::NodeType::device)
         {
@@ -230,6 +250,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     entry.node = node;
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
+    entry.module_file = module_file;
     // Diagnostic only: identity is carried by the retained node and mount.
     static_cast<void>(entry.path.assign(path));
     *reserved = entry;
@@ -369,6 +390,39 @@ Result<Fd> PosixService::install_desktop(sched::DesktopHandle handle, bool close
         return published;
     }
     return number;
+}
+
+Result<Fd> PosixService::install_module_file(sched::ModuleFileHandle handle, u32 flags, bool close_on_exec)
+{
+    if (!initialized_ || !scheduler_ || !handle) return Status::not_initialized("module file descriptor owner is unavailable");
+    ReservedSlot fd(*scheduler_, resources());
+    if (auto status = fd.reserve(); !status) return status;
+    const u32 access = flags & 3U;
+    auto description = scheduler_->allocate_description(sched::OpenFileDescription{
+        .used = true, .readable = access != o_WRONLY, .writable = access != o_RDONLY,
+        .flags = access | (flags & o_NONBLOCK), .module_file = handle});
+    if (!description) return description.status();
+    const auto number = fd.fd();
+    if (auto published = fd.publish(description.value(), close_on_exec); !published)
+    {
+        // The description owns no reference until it is published.
+        auto *open = scheduler_->open_description(description.value());
+        if (open) open->module_file = {};
+        scheduler_->discard_description(description.value());
+        return published;
+    }
+    return number;
+}
+
+Result<sched::ModuleFileHandle> PosixService::module_file_of(Fd fd) const
+{
+    if (!initialized_ || !scheduler_) return Status::not_initialized("POSIX service not initialized");
+    // A pin under the files lock: a sibling thread may close the slot.
+    auto pinned = scheduler_->pin_descriptor(const_cast<PosixService *>(this)->resources(), fd, true);
+    const auto *description = pinned.get();
+    if (!description || !description->used || !description->module_file)
+        return Status::bad_descriptor("descriptor does not name a module file");
+    return description->module_file;
 }
 
 Result<Fd> PosixService::memfd_create(std::string_view name, u32 flags)

@@ -259,6 +259,14 @@ def module_tasks_line(arch: str, **overrides: str) -> str:
     return "OK_MODULE_TASKS " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
+def module_files_line(arch: str, **overrides: str) -> str:
+    fields = {"scope": "hardware", "arch": arch, "chrdev": "pass", "nodes": "pass", "open": "pass", "ioctl": "pass",
+              "read": "pass", "poll": "pass", "release": "pass", "unload_hold": "pass", "anon": "pass",
+              "fget": "pass", "dup": "pass", "sysfs": "pass", "dynamic_major": "254", "refusals": "14",
+              "frames": "balanced", **overrides}
+    return "OK_MODULE_FILES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
 def power_platform_line(arch: str) -> str:
     if arch not in qemu_test.POWER_PLATFORM:
         return ""
@@ -269,7 +277,7 @@ def power_platform_line(arch: str) -> str:
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
                 module_loader: str | None = None, module_services: str | None = None,
                 module_mappings: str | None = None, module_tasks: str | None = None,
-                power_platform: str | None = None) -> str:
+                power_platform: str | None = None, module_files: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -309,6 +317,8 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
         lines.append(module_mappings if module_mappings is not None else module_mappings_line(arch))
     if module_tasks != "":
         lines.append(module_tasks if module_tasks is not None else module_tasks_line(arch))
+    if module_files != "":
+        lines.append(module_files if module_files is not None else module_files_line(arch))
     power_platform = power_platform if power_platform is not None else power_platform_line(arch)
     if power_platform != "":
         lines.append(power_platform)
@@ -416,6 +426,23 @@ class QemuRunnerValidationTests(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 code = qemu_test.validate_output("ppc", make_output("ppc", module_tasks=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_files_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("loongarch64", make_output("loongarch64", module_files=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_FILES", stderr.getvalue())
+
+    def test_module_files_marker_must_pass_every_check(self) -> None:
+        for line in (module_files_line("arm32", sysfs="fail"), module_files_line("arm32", release=""),
+                     module_files_line("arm32", refusals="13"), module_files_line("arm32", frames="leaked"),
+                     module_files_line("arm32", dynamic_major="240"), module_files_line("arm32", scope="model"),
+                     module_files_line("rv32")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("arm32", make_output("arm32", module_files=line), 0, False)
             self.assertEqual(code, 14, line)
 
     def test_module_loader_marker_requires_the_import_contract_refusals(self) -> None:

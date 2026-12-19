@@ -152,6 +152,26 @@ namespace
     OK_MODULE_EXPORT(native_module_synchronize_rcu);
     OK_MODULE_EXPORT(native_module_call_rcu);
     OK_MODULE_EXPORT(native_module_rcu_barrier);
+    // Module files (GPU plan K2, ok/core/module_files.hpp): character
+    // devices (row 12), user copies (row 13), anonymous files (row 14) and
+    // the sysfs description of a module device (row 16).
+    OK_MODULE_EXPORT(native_module_register_chrdev);
+    OK_MODULE_EXPORT(native_module_unregister_chrdev);
+    OK_MODULE_EXPORT(native_module_chrdev_major);
+    OK_MODULE_EXPORT(native_module_chrdev_add_node);
+    OK_MODULE_EXPORT(native_module_chrdev_remove_node);
+    OK_MODULE_EXPORT(native_module_file_wake);
+    OK_MODULE_EXPORT(native_module_copy_from_user);
+    OK_MODULE_EXPORT(native_module_copy_to_user);
+    OK_MODULE_EXPORT(native_module_get_user);
+    OK_MODULE_EXPORT(native_module_put_user);
+    OK_MODULE_EXPORT(native_module_user_range);
+    OK_MODULE_EXPORT(native_module_anon_file_create);
+    OK_MODULE_EXPORT(native_module_file_install);
+    OK_MODULE_EXPORT(native_module_file_get);
+    OK_MODULE_EXPORT(native_module_file_reference);
+    OK_MODULE_EXPORT(native_module_file_put);
+    OK_MODULE_EXPORT(native_module_sysfs_device);
 
     // Freestanding C and C++ runtime support.
     OK_MODULE_EXPORT(memcpy);

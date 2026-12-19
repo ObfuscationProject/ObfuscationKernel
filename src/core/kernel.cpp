@@ -1,3 +1,4 @@
+#include "ok/fs/module_file_table.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/net/service_gate.hpp"
@@ -238,6 +239,7 @@ Status Kernel::boot(KernelConfig config)
         return status;
     }
     native_module_loader().bind(memory_.frames(), &vfs_, &memory_.objects(), config_.direct_map_offset);
+    bind_module_files(posix_, scheduler_);
 
     if (auto status = drivers_.add(console_driver_); !status.ok())
     {

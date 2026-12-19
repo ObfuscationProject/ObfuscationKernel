@@ -39,6 +39,7 @@ enum class LockRank : u8
     page_cache = 40,
     futex_bucket = 42,
     futex_bucket_second = 43, // The higher bucket of a pair, through lock_as.
+    module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
     device = 48, // A driver's rings; the lowest rank a bottom half takes.
     module_rcu = 49,       // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).

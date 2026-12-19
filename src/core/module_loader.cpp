@@ -1,3 +1,4 @@
+#include "ok/fs/module_file_table.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
@@ -583,10 +584,22 @@ Status NativeModuleLoader::discard(Record &entry, usize slot, bool run_fini)
         console("\n");
         return Status::busy("native module left kernel mappings in place");
     }
+    // A registered character region or a live module file reaches its code
+    // through the operations (module-files.md).
+    if (fs::kernel_module_files.regions_of(static_cast<u16>(slot)) ||
+        fs::kernel_module_files.files_of(static_cast<u16>(slot)))
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=files module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module left a character region or a module file");
+    }
     for (usize i = 0; i < entry.dependency_count; ++i)
         --modules_[entry.dependencies[i]].users;
     release_memory(entry);
     entry = {};
+    fs::kernel_module_files.end_unload(static_cast<u16>(slot));
     return Status::success();
 }
 
@@ -654,11 +667,16 @@ Status NativeModuleLoader::unload(std::string_view name)
         return Status::busy("native module memory is bound to an interrupt line");
     if (entry->exit == nullptr)
         return Status::denied("native module has no exit entry");
+    // No open of the module's devices starts from here (module-files.md);
+    // refused while one of its files is open.
+    if (auto status = fs::kernel_module_files.begin_unload(static_cast<u16>(slot)); !status)
+        return status;
     entry->state = NativeModuleState::exiting;
     NativeModuleContext context{static_cast<u32>(slot), entry->generation};
     if (auto status = entry->exit(context); !status)
     {
         entry->state = NativeModuleState::live;
+        fs::kernel_module_files.end_unload(static_cast<u16>(slot));
         return status;
     }
     if (entry->devices != 0)

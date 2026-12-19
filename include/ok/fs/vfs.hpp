@@ -11,6 +11,7 @@
 #include "ok/fs/mount_snapshot.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
 #include "ok/fs/display_node.hpp"
+#include "ok/fs/module_device.hpp"
 #include "ok/fs/terminal_node.hpp"
 
 #include "ok/core/fixed.hpp"
@@ -273,6 +274,12 @@ class Node
     // A display, input or seat device node (/dev/displayN, /dev/input/eventN,
     // /dev/seat0); the native runtime routes its descriptors to seat0.
     [[nodiscard]] virtual DisplayNode display_node() const
+    {
+        return {};
+    }
+    // A native module's character device node (/dev/dri/card0); POSIX open
+    // makes its description a module file (docs/modules/module-files.md).
+    [[nodiscard]] virtual ModuleDevice module_device() const
     {
         return {};
     }

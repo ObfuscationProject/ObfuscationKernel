@@ -1,5 +1,6 @@
 // SchedulerState open file descriptions: allocation, descriptor install and
 // close, per-process resource drain, pipes, AF_UNIX sockets and PTY descriptions.
+#include "ok/fs/module_file_table.hpp"
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/net/native_udp.hpp"
@@ -345,6 +346,13 @@ Status SchedulerState::release_description(u16 id)
         // releases run with no scheduler lock held.
         if (unix_endpoint)
             result = release_unix_endpoint(unix_endpoint);
+        // A module file: the description's reference; the last one calls the
+        // module's release with no kernel lock held (module-files.md).
+        if (const auto module_file = retired.module_file)
+        {
+            const auto released = fs::kernel_module_files.put(module_file);
+            if (result && !released) result = released;
+        }
         if (node)
         {
             const auto released = node->release();

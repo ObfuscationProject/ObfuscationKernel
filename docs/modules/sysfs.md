@@ -9,6 +9,12 @@ themselves with `sched_setaffinity`, read their mask with
 `stop_secondary_cpu`/`restart_secondary_cpu` (`docs/modules/smp.md`, "CPU
 hotplug").
 
+The same provider serves the device part libdrm reads to find a DRM device
+(`/sys/class/drm`, `/sys/dev/char/226:N`, the PCI identity of the parent
+device): GPU plan K2 row 16, described in `module-files.md`. It appears only
+once a native module described a device (`native_module_sysfs_device`); the
+CPU part below does not change.
+
 ## The provider
 
 `fs::CpuSysFileSystem` (`ok/fs/sysfs.hpp`) is a fixed tree of nodes that live
