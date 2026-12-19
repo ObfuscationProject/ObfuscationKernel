@@ -487,6 +487,19 @@ struct PollWait
     u16 read_normal{}, write_normal{};
     bool linux_events{};
     bool select_sets{};
+    // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
+    bool epoll{};
+    u16 epoll_description{};
+    u32 epoll_capacity{};
+    u8 epoll_record{}, epoll_data_offset{};
+    std::array<u64, sched::max_process_fds> epoll_data{};
+    std::array<u32, sched::max_process_fds> epoll_events{};
+    // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+    // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
+    std::array<u64, sched::max_process_fds> epoll_edge{};
+    std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+    // An epoll instance's registrations evaluated as a descriptor: depth.
+    u8 nesting{};
     SelectSets sets{};
     std::array<u32, 3> ready_sets{};
     // Set by poll_ready(): the device source of a ready console or socket.
@@ -776,6 +789,11 @@ void prune_poll_waits(Kernel &kernel);
 Result<usize> poll_ready(Kernel &kernel, PollWait &wait);
 
 bool poll_output(const hw::AddressSpace &space, const PollWait &wait);
+// The syscall result of a completed readiness wait: the ready count, or for
+// epoll_wait the records written. epoll_reported disables EPOLLONESHOT
+// registrations that were reported.
+i64 poll_result(const PollWait &wait, usize ready);
+void epoll_reported(Kernel &kernel, const PollWait &wait);
 extern "C" int ok_platform_console_poll() __attribute__((weak));
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -819,6 +837,9 @@ Result<uptr> native_mmap(sched::ProcessResources &resources, uptr hint, usize le
 Status native_mprotect(sched::ProcessResources &resources, uptr address, usize length, uptr protection);
 
 Status native_munmap(sched::ProcessResources &resources, uptr address, usize length);
+// mremap with MREMAP_MAYMOVE semantics (`may_move`): docs/modules/desktop-abi.md.
+Result<uptr> native_mremap(sched::ProcessResources &resources, uptr address, usize old_length, usize new_length,
+                           bool may_move);
 
 Result<uptr> native_brk(sched::ProcessResources &resources, uptr address);
 
@@ -911,6 +932,20 @@ bool display_service(Kernel &kernel, u64 now);
 // Poll readiness of a display, input or seat description for `pid`; false when
 // the description is none of them.
 bool display_poll_events(Kernel &kernel, sched::ProcessId pid, u16 description, u16 requested, u16 &events);
+// desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
+// (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
+// instances, whose readiness wait.cpp evaluates from their registrations.
+bool desktop_poll_events(Kernel &kernel, const PollWait &wait, u16 description, u16 &events);
+bool desktop_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a, bool writing,
+                bool &complete, i64 &result);
+// readv and writev of a desktop descriptor: the vectors gathered into (or
+// scattered from) one transfer, as Linux loops a file without read_iter.
+i64 desktop_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, i32 fd, std::span<const PipeVector> vectors,
+                      bool writing, bool &complete);
+// signals.cpp: signalfd's view of the calling thread's pending signals.
+i64 signalfd_take(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
+                  sched::SignalMask mask, std::span<std::byte> output);
+bool signalfd_pending(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask);
 bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                   i64 &result);
 // An exiting process's seat lease ends and its dumb buffers are destroyed.

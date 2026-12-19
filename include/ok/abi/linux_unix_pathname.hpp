@@ -5,9 +5,11 @@
 
 namespace ok::abi::linux_user
 {
-enum class UnixPathCall : u8 { none, socket, bind, listen, connect, accept, accept4, getsockopt };
+enum class UnixPathCall : u8 { none, socket, bind, listen, connect, accept, accept4, getsockopt, sendto, recvfrom };
 // Linux sockaddr_un has a two-byte target-endian family and 108 pathname bytes
-// on every supported profile. Abstract and unterminated names are unsupported.
+// on every supported profile. The name ends at its first NUL or at the
+// address length, as in Linux unix_mkname_bsd (the length may leave the NUL
+// out). Abstract names are unsupported.
 template <Profile Selected, bool Native = false> requires SupportedProfile<Selected>
 struct UnixPathCodec final
 {
@@ -55,7 +57,7 @@ struct UnixPathCodec final
             if (i - 2 >= path_capacity - 1 || !path.append(static_cast<char>(bytes[i])))
                 return Status::name_too_long("UNIX pathname exceeds 107 bytes");
         }
-        return Status::invalid_argument("UNIX pathname must include its terminator");
+        return path;
     }
 };
 }

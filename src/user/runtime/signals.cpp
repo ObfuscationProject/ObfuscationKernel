@@ -2598,6 +2598,61 @@ void queue_pipe_sigpipe(Kernel &kernel, sched::ProcessControlBlock &process, sch
     static_cast<void>(kernel); static_cast<void>(process); static_cast<void>(tid);
 #endif
 }
+// signalfd (docs/modules/desktop-abi.md): the calling thread's pending
+// signals selected by `mask`, thread queue first then the process queue, as
+// sigtimedwait selects them; each taken record is one 128-byte struct
+// signalfd_siginfo in `output`. Returns the bytes written, -11 with none.
+i64 signalfd_take(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread,
+                  sched::SignalMask mask, std::span<std::byte> output)
+{
+#if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto queue = private_signal_pending(kernel, process, thread);
+    if (!queue) return -11;
+    const auto selection = PrivateSignalWaitCodec::selection_mask(mask);
+    usize written = 0;
+    PrivateSignalView::Delivery ticket;
+    while (written + 128 <= output.size() && queue.peek(selection, ticket))
+    {
+        if (!queue.consume(ticket)) break;
+        const auto &info = ticket.info;
+        std::array<std::byte, 128> record{};
+        const auto put32 = [&](usize at, u32 value) { __builtin_memcpy(record.data() + at, &value, 4); };
+        const auto put64 = [&](usize at, u64 value) { __builtin_memcpy(record.data() + at, &value, 8); };
+        put32(0, info.signal);                           // ssi_signo
+        put32(8, static_cast<u32>(info.code));           // ssi_code
+        put32(12, info.sender_pid);                      // ssi_pid
+        put32(16, info.sender_uid);                      // ssi_uid
+        put32(24, static_cast<u32>(info.timer));         // ssi_tid (a POSIX timer's id)
+        put32(32, static_cast<u32>(info.overrun));       // ssi_overrun
+        put32(40, static_cast<u32>(info.child_status));  // ssi_status
+        put32(44, static_cast<u32>(info.value));         // ssi_int
+        put64(48, info.value);                           // ssi_ptr
+        __builtin_memcpy(output.data() + written, record.data(), record.size());
+        written += record.size();
+    }
+    return written ? static_cast<i64>(written) : -11;
+#else
+    static_cast<void>(kernel); static_cast<void>(process); static_cast<void>(thread); static_cast<void>(mask);
+    static_cast<void>(output);
+    return -11;
+#endif
+}
+bool signalfd_pending(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask)
+{
+#if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    const SignalHold signal_hold; // Signal state (WP7b).
+    auto *process = kernel.scheduler().find(pid);
+    auto *thread = process ? kernel.scheduler().find_thread(pid, tid) : nullptr;
+    if (!thread) return false;
+    auto queue = private_signal_pending(kernel, *process, *thread);
+    PrivateSignalView::Delivery ticket;
+    return queue && queue.peek(PrivateSignalWaitCodec::selection_mask(mask), ticket);
+#else
+    static_cast<void>(kernel); static_cast<void>(pid); static_cast<void>(tid); static_cast<void>(mask);
+    return false;
+#endif
+}
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
 #if defined(OK_ENABLE_TEST_POINTS)
 namespace

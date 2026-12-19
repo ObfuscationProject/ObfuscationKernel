@@ -15,10 +15,11 @@ from pathlib import Path
 # WT2.2 moved the session, console-control and group-signal marker checks into
 # the tty unit with the other SDK marker checks (17 lines). WT2.6's seat0
 # retirement of an exiting process runs inside the vm unit's process memory
-# teardown; the display descriptors live in the display unit.
+# teardown; the display descriptors live in the display unit. The Linux
+# desktop ABI (epoll, eventfd, flock, mremap) is the desktop unit.
 LIMITS = {"lines": 671, "includes": 1}
 UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry",
-         "smp", "hotplug", "diagnostics", "display")
+         "smp", "hotplug", "diagnostics", "display", "desktop")
 ROOT = Path(__file__).resolve().parents[1]
 
 
