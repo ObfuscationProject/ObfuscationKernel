@@ -53,6 +53,27 @@ static void change(size_t offset, u64 value, size_t width, Error error, const ch
 {
     auto b = fixture(); put(b,offset,value,width); expect(b,error,label);
 }
+// Dynamic roles, as in the o32 admission.
+static void linkage()
+{
+    using L = admission::Linkage;
+    auto with = [](u64 type, u64 second, L role) {
+        auto b = fixture(); put(b,16,type,2); put(b,120,second,4);
+        return admission::admit(b, b.size(), role).error;
+    };
+    check(with(3,3,L::dynamic_executable)==Error::none,"PIE with PT_INTERP admitted");
+    check(with(2,2,L::dynamic_executable)==Error::none,"ET_EXEC with PT_DYNAMIC admitted");
+    check(with(3,2,L::interpreter)==Error::none,"interpreter with PT_DYNAMIC admitted");
+    check(with(3,3,L::interpreter)==Error::dynamic_image,"nested interpreter rejected");
+    check(with(2,2,L::interpreter)==Error::unsupported_type,"ET_EXEC interpreter rejected");
+    check(with(3,1,L::static_executable)==Error::unsupported_type,"static role still rejects ET_DYN");
+    check(with(2,3,L::static_executable)==Error::dynamic_image,"static role still rejects PT_INTERP");
+    auto b=fixture(); put(b,16,3,2); put(b,7,3,1); put(b,8,0,1);
+    check(admission::admit(b,b.size(),L::dynamic_executable).error==Error::unsupported_osabi,
+          "Linux OSABI still needs ABI version 1");
+    b=fixture(); put(b,16,3,2); put(b,199,2,1);
+    check(admission::admit(b,b.size(),L::interpreter).error==Error::unsupported_fp_abi,"interpreter FP ABI checked");
+}
 static void declared_fields()
 {
     expect(fixture(),Error::none,"synthetic positive");
@@ -207,6 +228,6 @@ static void fuzz_bounds()
 }
 int main(int argc,char**argv)
 {
-    declared_fields();boundaries();actual(argc,argv);fuzz_bounds();
+    declared_fields();linkage();boundaries();actual(argc,argv);fuzz_bounds();
     std::printf("N64_ELF_MODEL_PASS checks=%llu fuzz_iterations=30000\n",static_cast<unsigned long long>(checks));
 }

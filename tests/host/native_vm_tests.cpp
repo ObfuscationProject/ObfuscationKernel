@@ -276,7 +276,13 @@ void check_private_file_mapping()
     CHECK(first[0] == 0xa5);
     CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, offset + 1,
                               &file, file.bytes.size()).status().code() == StatusCode::invalid_argument);
-    CHECK(native::native_mmap(resources, 0, 2 * hw::page_size, 3, 0x2, 4, 2 * hw::page_size,
+    // A page wholly beyond EOF is staged inaccessible; a mapping may not start there.
+    auto beyond = native::native_mmap(resources, 0, 2 * hw::page_size, 3, 0x2, 4, 2 * hw::page_size,
+                                      &file, file.bytes.size());
+    CHECK(beyond && mock::page(resources.native_space, beyond.value()) &&
+          !mock::page(resources.native_space, beyond.value() + hw::page_size));
+    CHECK(native::native_munmap(resources, beyond.value(), 2 * hw::page_size));
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, 3 * hw::page_size,
                               &file, file.bytes.size()).status().code() == StatusCode::unsupported);
     CHECK(native::native_mmap(resources, 0, hw::page_size, 3, 0x2, 4, 0,
                               nullptr, file.bytes.size()).status().code() == StatusCode::bad_descriptor);
@@ -318,6 +324,62 @@ void check_short_private_file_mapping()
     for (usize i = 0; i < 37; ++i)
         CHECK(tail[i] == static_cast<unsigned char>(file.bytes[2 * hw::page_size + i]));
     for (usize i = 37; i < hw::page_size; ++i) CHECK(tail[i] == 0);
+}
+
+// A Linux dynamic loader reserves a library's whole span with one private
+// file mapping (possibly past EOF), maps each segment over it with MAP_FIXED,
+// zero-fills the tail anonymously and seals RELRO with mprotect. Executable
+// protection exists for Linux-personality processes only and never with write.
+void check_linux_executable_and_eof_mappings()
+{
+    Fixture fixture;
+    auto &resources = fixture.resources;
+    FileNode file;
+    constexpr uptr prot_exec = 4;
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 1 | prot_exec, 0x2, 4, 0,
+                              &file, file.bytes.size()).status().code() == StatusCode::invalid_argument);
+    CHECK(native::native_mprotect(resources, hw::user_begin, hw::page_size, 1 | prot_exec).code() ==
+          StatusCode::invalid_argument);
+    resources.personality = sched::UserPersonality::linux;
+    const usize frames = mock::used_frames();
+    auto span = native::native_mmap(resources, 0, 5 * hw::page_size, 1 | prot_exec, 0x2, 4, 0,
+                                    &file, file.bytes.size());
+    CHECK(span);
+    const uptr base = span.value();
+    for (usize i = 0; i < 3; ++i)
+    {
+        const auto *mapped = mock::page(resources.native_space, base + i * hw::page_size);
+        CHECK(mapped && mapped->flags == (hw::page_read | hw::page_execute));
+        CHECK(reinterpret_cast<const unsigned char *>(mapped->physical_address)[5] ==
+              static_cast<unsigned char>(file.bytes[i * hw::page_size + 5]));
+    }
+    CHECK(!mock::page(resources.native_space, base + 3 * hw::page_size) &&
+          !mock::page(resources.native_space, base + 4 * hw::page_size));
+    CHECK(mock::used_frames() == frames + 5);
+    // The data segment: a fixed private remap read/write, then an anonymous tail.
+    auto data = native::native_mmap(resources, base + 2 * hw::page_size, 2 * hw::page_size, 3, 0x12, 4,
+                                    2 * hw::page_size, &file, file.bytes.size());
+    CHECK(data && data.value() == base + 2 * hw::page_size);
+    CHECK(mock::page(resources.native_space, base + 2 * hw::page_size)->flags == (hw::page_read | hw::page_write));
+    CHECK(!mock::page(resources.native_space, base + 3 * hw::page_size));
+    auto tail = native::native_mmap(resources, base + 3 * hw::page_size, 2 * hw::page_size, 3, 0x32,
+                                    ~uptr{0}, 0);
+    CHECK(tail && mock::page(resources.native_space, base + 4 * hw::page_size)->flags ==
+                      (hw::page_read | hw::page_write));
+    CHECK(mock::used_frames() == frames + 5);
+    // RELRO seal, then executable protections and W^X.
+    CHECK(native::native_mprotect(resources, base + 2 * hw::page_size, hw::page_size, 1));
+    CHECK(native::native_mprotect(resources, base + 3 * hw::page_size, hw::page_size, prot_exec));
+    CHECK(mock::page(resources.native_space, base + 3 * hw::page_size)->flags ==
+          (hw::page_read | hw::page_execute));
+    const auto before = resources.native_space;
+    CHECK(native::native_mprotect(resources, base, hw::page_size, 7).code() == StatusCode::denied);
+    CHECK(native::native_mmap(resources, 0, hw::page_size, 7, 0x22, ~uptr{0}, 0).status().code() ==
+          StatusCode::denied);
+    CHECK(native::same_space(resources.native_space, before));
+    CHECK(mock::page(resources.native_space, base)->flags == (hw::page_read | hw::page_execute));
+    CHECK(native::native_munmap(resources, base, 5 * hw::page_size));
+    CHECK(mock::used_frames() == frames);
 }
 
 void check_map_protect_unmap()
@@ -1831,6 +1893,7 @@ int main(int argc, char **)
     review_brk_prot_none_collision();
     check_private_file_mapping();
     check_short_private_file_mapping();
+    check_linux_executable_and_eof_mappings();
     check_map_protect_unmap();
     check_validation_and_capacity();
     check_transaction_rollback();

@@ -656,16 +656,27 @@ Result<usize> native_page_length(usize length)
     return (length + hw::page_size - 1) & ~(hw::page_size - 1);
 }
 
-Result<u8> native_page_flags(uptr protection, bool write_implies_read = false)
+// Linux PROT_EXEC. The native UAPI defines no executable protection, so only
+// Linux-personality processes (whose dynamic loader maps shared objects) may
+// request it.
+constexpr uptr linux_prot_EXEC = 0x4;
+
+Result<u8> native_page_flags(uptr protection, bool write_implies_read = false, bool executable = false)
 {
     // Every current architecture backend requires read permission on a
     // writable PTE. The sealed-file adapter admits PROT_WRITE with that
     // existing read/write representation, rather than promising write-only PTEs.
     if (write_implies_read && protection == posix::prot_WRITE)
         return static_cast<u8>(posix::prot_READ | posix::prot_WRITE);
+    // Executable pages are readable on every backend, as PROT_EXEC implies
+    // PROT_READ on Linux; writable executable pages stay forbidden (W^X).
+    if (executable && (protection == linux_prot_EXEC || protection == (posix::prot_READ | linux_prot_EXEC)))
+        return static_cast<u8>(hw::page_read | hw::page_execute);
     if (protection != posix::prot_NONE && protection != posix::prot_READ &&
         protection != (posix::prot_READ | posix::prot_WRITE))
-        return Status::invalid_argument("native anonymous VM supports none, read or read/write protection");
+        return (protection & linux_prot_EXEC) && (protection & posix::prot_WRITE) && executable
+            ? Result<u8>{Status::denied("writable executable pages are forbidden")}
+            : Result<u8>{Status::invalid_argument("native VM supports none, read, read/write or read/execute protection")};
     return static_cast<u8>(protection);
 }
 
@@ -755,7 +766,12 @@ class StagedRange final : private NonCopyable
                     if (!status) static_cast<void>(shared_files.release_alias(frame.value()));
                 }
             }
-            else status = allocate(pages_, mapping_offset, flags, shared);
+            else
+            {
+                // Private file pages wholly beyond EOF stay inaccessible.
+                const bool beyond_eof = source && mapping_offset >= file_size - offset;
+                status = allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared);
+            }
             if (!status) return status;
         }
         if (!source) return {};
@@ -922,15 +938,18 @@ Result<uptr> native_mmap(sched::ProcessResources &resources, uptr hint, usize le
         if (shared_file && (length % hw::page_size || offset > file_size || length > file_size - offset))
             return Status::unsupported("shared file mapping requires complete pages inside sealed size");
         // Without a file-fault path, a complete page beyond EOF cannot deliver
-        // SIGBUS. Refuse it instead of silently exposing anonymous zero pages.
-        if (offset >= file_size || (length > hw::page_size &&
-            (length - 1) / hw::page_size * hw::page_size >= file_size - offset))
-            return Status::unsupported("private file mapping includes a page beyond EOF");
+        // SIGBUS. Such pages are staged inaccessible (a touch faults, SIGSEGV
+        // instead of Linux's SIGBUS) rather than silently exposing zero pages:
+        // a dynamic loader reserves a library's whole span this way before it
+        // maps each segment over it. A mapping must start inside the file.
+        if (offset >= file_size)
+            return Status::unsupported("private file mapping starts beyond EOF");
     }
     auto rounded = native_page_length(length);
     if (!rounded)
         return rounded.status();
-    auto page_flags = native_page_flags(protection, static_cast<bool>(shared_file));
+    auto page_flags = native_page_flags(protection, static_cast<bool>(shared_file),
+                                        resources.personality == Personality::linux);
     if (!page_flags)
         return page_flags.status();
     if (shared_file && (protection & posix::prot_WRITE))
@@ -1072,7 +1091,8 @@ Status native_mprotect(sched::ProcessResources &resources, uptr address, usize l
         return Status::invalid_argument("native protection range is invalid");
     if (private_signal_reserved_range(resources, address, rounded.value()))
         return Status::denied("private signal return page is reserved");
-    auto flags = native_page_flags(protection, protection == posix::prot_WRITE);
+    auto flags = native_page_flags(protection, protection == posix::prot_WRITE,
+                                   resources.personality == Personality::linux);
     if (!flags) return flags.status();
     // Complete authority/protection admission before staging any changed page
     // list or hardware table. A refusal preserves the entire original range.

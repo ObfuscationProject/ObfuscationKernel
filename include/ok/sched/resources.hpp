@@ -19,7 +19,10 @@ namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
 inline constexpr usize max_process_children = 64;
-inline constexpr usize max_memory_areas = 16;
+// Distinct VM areas per process. A dynamically linked program holds its
+// image, the musl loader, RELRO splits, the heap, dlopen'ed objects and, per
+// thread, a stack and its guard page; 16 ran out with four threads.
+inline constexpr usize max_memory_areas = 64;
 inline constexpr usize max_process_fds = 32;
 inline constexpr usize max_elf_load_segments = 8;
 

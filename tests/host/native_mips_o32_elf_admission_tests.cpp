@@ -155,17 +155,21 @@ static void real(const char* path)
     const std::vector<char> chars((std::istreambuf_iterator<char>(file)), {});
     Bytes b(chars.size());
     for (usize i = 0; i < chars.size(); ++i) b[i] = std::byte(static_cast<unsigned char>(chars[i]));
-    check(E::admit(b, b.size()).ok(), "actual complete ELF admitted");
+    // A real file is admitted in exactly one role: static, dynamic executable or interpreter.
+    E::Linkage role = E::Linkage::static_executable;
+    for (auto candidate : {E::Linkage::dynamic_executable, E::Linkage::interpreter})
+        if (!E::admit(b, b.size(), role).ok() && E::admit(b, b.size(), candidate).ok()) role = candidate;
+    check(E::admit(b, b.size(), role).ok(), "actual complete ELF admitted");
     usize limit = 0, retries = 0;
     while (true)
     {
-        const auto r = E::admit(std::span(b).first(limit), b.size());
+        const auto r = E::admit(std::span(b).first(limit), b.size(), role);
         if (r.ok()) break;
         check(r.required_prefix_bytes > limit && r.required_prefix_bytes <= b.size(), "actual bounded retry");
         limit = r.required_prefix_bytes; check(++retries <= 3, "finite staged metadata reads");
     }
     for (usize n = 0; n <= limit; ++n)
-        check(E::admit(std::span(b).first(n), b.size()).ok() == (n == limit), "actual every prefix boundary");
+        check(E::admit(std::span(b).first(n), b.size(), role).ok() == (n == limit), "actual every prefix boundary");
     std::printf("ELF path=%s file_bytes=%zu minimum_prefix=%zu retries=%zu admitted=1\n", path, b.size(), limit, retries);
 }
 static void corruptions()
@@ -185,11 +189,34 @@ static void corruptions()
         check(!E::admit(std::span(b).first(prefix), file), "hostile multi-field truncation stress");
     }
 }
+// Dynamic roles: a dynamic executable may be ET_DYN and carry PT_INTERP and
+// PT_DYNAMIC; an interpreter is ET_DYN with PT_DYNAMIC and no PT_INTERP. The
+// ABI-flags record and every ISA check apply in every role.
+static void linkage()
+{
+    using L = E::Linkage;
+    auto with = [](u32 type, u32 second, L role) {
+        auto b = fixture(); put(b, 16, type, 2); put(b, 84, second, 4);
+        return E::admit(b, b.size(), role).error;
+    };
+    check(with(3, 3, L::dynamic_executable) == E::Error::none, "PIE with PT_INTERP admitted");
+    check(with(2, 2, L::dynamic_executable) == E::Error::none, "ET_EXEC with PT_DYNAMIC admitted");
+    check(with(3, 2, L::interpreter) == E::Error::none, "interpreter with PT_DYNAMIC admitted");
+    check(with(3, 3, L::interpreter) == E::Error::dynamic_image, "nested interpreter rejected");
+    check(with(2, 2, L::interpreter) == E::Error::unsupported_type, "ET_EXEC interpreter rejected");
+    check(with(3, 1, L::static_executable) == E::Error::unsupported_type, "static role still rejects ET_DYN");
+    check(with(2, 3, L::static_executable) == E::Error::dynamic_image, "static role still rejects PT_INTERP");
+    check(with(1, 1, L::dynamic_executable) == E::Error::unsupported_type, "ET_REL rejected in a dynamic role");
+    auto b = fixture(); put(b, 16, 3, 2); put(b, 52, 1, 4);
+    check(E::admit(b, b.size(), L::interpreter).error == E::Error::missing_abi_flags, "interpreter needs ABI flags");
+    b = fixture(); put(b, 16, 3, 2); put(b, 84, 2, 4); put(b, 135, 2, 1);
+    check(E::admit(b, b.size(), L::interpreter).error == E::Error::unsupported_fp_abi, "interpreter FP ABI checked");
+}
 static_assert(!E::detail::contains(0xffffffffu, 0xfffffff0u, 32));
 static_assert(E::admit({}, 52).error == E::Error::header_outside_prefix);
 int main(int argc, char** argv)
 {
-    structural(); profile(); guard_pages(); corruptions();
+    structural(); profile(); guard_pages(); corruptions(); linkage();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     std::printf("PASS checks=%zu domain=hosted-metadata-parser ASan_UBSan=enabled\n", checks);
 }
