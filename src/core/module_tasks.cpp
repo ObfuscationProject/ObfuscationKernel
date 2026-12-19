@@ -638,17 +638,18 @@ void module_services_smp_check()
             while (!Ops::flushed(generation) && Ops::now_ns() < deadline)
                 Ops::kick(generation);
             flushed = Ops::flushed(generation);
-            if constexpr (arch::KernelMappingTraits<arch::configured_architecture()>::ipi_shootdown)
-            {
-                shootdown = "ipi";
-                const u32 online = smp::online_mask();
-                for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-                    if ((online & (u32{1} << cpu)) != 0 &&
-                        arch::detail::kernel_mapping_flushed[cpu].load(std::memory_order_acquire) < generation)
-                        pending |= u32{1} << cpu;
-            }
-            else
-                shootdown = "broadcast";
+#if defined(__x86_64__)
+            shootdown = "ipi";
+            const u32 online = smp::online_mask();
+            for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+                if ((online & (u32{1} << cpu)) != 0 &&
+                    arch::detail::kernel_mapping_flushed[cpu].load(std::memory_order_acquire) < generation)
+                    pending |= u32{1} << cpu;
+#elif defined(__aarch64__)
+            shootdown = "broadcast";
+#else
+            shootdown = "local";
+#endif
         }
     }
 #endif

@@ -2,6 +2,7 @@
 
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
+#include "ok/arch/kernel_mapping_sync.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -13,12 +14,6 @@
 #include <string_view>
 
 namespace ok { class Kernel; }
-
-namespace ok::arch
-{
-// Completes this CPU's share of a kernel window shootdown (src/arch/kernel_mappings.cpp).
-void synchronize_kernel_mappings() noexcept;
-} // namespace ok::arch
 
 namespace ok::smp
 {
@@ -199,9 +194,7 @@ inline u32 receive_ipi() noexcept
     // A publication's IPI (ok/arch/code_publication.hpp) and a kernel window
     // shootdown's (ok/arch/kernel_mappings.hpp).
     arch::synchronize_published_code();
-#if defined(OK_KERNEL_FREESTANDING)
     arch::synchronize_kernel_mappings();
-#endif
     if (detail::ipi_wake != nullptr)
         detail::ipi_wake();
     return reasons;

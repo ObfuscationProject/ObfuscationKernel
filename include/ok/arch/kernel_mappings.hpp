@@ -31,6 +31,7 @@
 #if defined(OK_KERNEL_FREESTANDING)
 #include "ok/arch/arch.hpp"
 #endif
+#include "ok/arch/kernel_mapping_sync.hpp"
 #include "ok/memory/kernel_mappings.hpp"
 #include "ok/smp/cpu.hpp"
 
@@ -113,38 +114,10 @@ struct KernelMappingOps
 };
 static_assert(memory::KernelMappingBackend<KernelMappingOps>);
 
-namespace detail
-{
-// The x86_64 kernel-mapping flush generation and the last one each CPU
-// completed (a CR4.PGE toggle drops every global window entry).
-inline constinit std::atomic<u64> kernel_mapping_generation{0};
-inline constinit std::array<std::atomic<u64>, ::ok::smp::max_cpus> kernel_mapping_flushed{};
-} // namespace detail
-
-// Called on every IPI (smp::receive_ipi): completes this CPU's share of a
-// window shootdown. A no-op except on x86_64.
-void synchronize_kernel_mappings() noexcept;
-
 #if defined(__x86_64__)
 // IA32_PAT with entry 4 (PAT=1, PCD=0, PWT=0) write-combining; entries 0..3
 // keep their power-on WB, WT, UC-, UC and entries 5..7 theirs.
 inline constexpr u64 kernel_mapping_pat = 0x0007040100070406ULL;
-inline constexpr uptr kernel_mapping_cr4_pge = uptr{1} << 7;
-
-// Drops every TLB entry of this CPU, global ones and all PCIDs included.
-inline void flush_kernel_mappings_local() noexcept
-{
-    uptr cr4;
-    asm volatile("mov %%cr4, %0" : "=r"(cr4));
-    if ((cr4 & kernel_mapping_cr4_pge) != 0)
-        asm volatile("mov %0, %%cr4; mov %1, %%cr4" : : "r"(cr4 & ~kernel_mapping_cr4_pge), "r"(cr4) : "memory");
-    else
-    {
-        uptr cr3;
-        asm volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
-    }
-}
-
 // Each CPU's half of the window setup: CR4.PGE (global window entries survive
 // address-space switches and are flushed by INVLPG or a PGE toggle) and the
 // PAT. No mapping uses PAT entry 4 before, so no cache flush is needed for

@@ -91,23 +91,6 @@ void write_tlb0(uptr va, u32 mas1, u32 mas2, u32 mas3, u32 mas7)
 #endif
 } // namespace
 
-// ---- Every CPU's share of an x86_64 shootdown ------------------------------
-
-void synchronize_kernel_mappings() noexcept
-{
-#if defined(__x86_64__)
-    const auto cpu = smp::current_cpu();
-    if (cpu >= smp::max_cpus)
-        return;
-    const auto generation = detail::kernel_mapping_generation.load(std::memory_order_acquire);
-    if (detail::kernel_mapping_flushed[cpu].load(std::memory_order_relaxed) >= generation)
-        return;
-    // Entries were cleared before the generation advanced: this flush covers them.
-    flush_all_local();
-    detail::kernel_mapping_flushed[cpu].store(generation, std::memory_order_release);
-#endif
-}
-
 // ---- The backend -------------------------------------------------------------
 
 Result<KernelWindow> Ops::prepare()
