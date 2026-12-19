@@ -299,8 +299,8 @@ architecture (AGENTS.md).
 
 | Stage | Content | Module ABI | UAPI |
 | --- | --- | --- | --- |
-| K1 | Rows 1, 2, 3 (vmap and WC on x86_64 first, then all ten), 6 (identity), 8–11, 13; the module-to-module import contract in the SDK | +1 at merge (exports, SDK manifest) | none |
-| K2 | Rows 12, 14, 15, 16; `/dev/dri` nodes on major 226; Linux and native routing; `/dev/displayN` moves off major 226 (decision 6) | +1 | display UAPI version 2 (node major); public UAPI 0.18.0 |
+| K1 | Rows 1, 2, 3 (a kernel mapping window on x86_64, aarch64 and ppc; direct aliases on the other seven), 6 (identity), 8–11; the module-to-module import contract in the SDK | +1 at merge (exports, SDK manifest) | none |
+| K2 | Rows 12, 13, 14, 15, 16; `/dev/dri` nodes on major 226; Linux and native routing; `/dev/displayN` moves off major 226 (decision 6) | +1 | display UAPI version 2 (node major); public UAPI 0.18.0 |
 | K3 | Row 4 (kernel PCI service, 64-bit BARs, PCIe window on the Arm/RISC-V virt boards), virtio shared-memory regions (the hostmem BAR, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, virtio-mmio SHM registers), row 5 on x86 (MSI-X) | +1 | none |
 | K4 (deferred, decision 4) | Bare metal x86_64: UEFI boot path and GOP framebuffer handoff, ACPI MCFG/DMAR/VBT access (row 18), row 7, PAT, x2APIC if firmware hands over in that mode | +1 | none |
 | K5 | VT-d DMA remapping domains (row 6 complete), MSI on the other boards | +1 | none |
@@ -311,14 +311,42 @@ architecture (AGENTS.md).
 - Done: row 1 (heap), row 2 (page runs), row 6 (identity-domain DMA with the
   per-profile cache policy; Malta's mips and mips64 are the non-coherent
   profiles) and the module-to-module import contract (`OK_MODULE_REQUIRES`,
-  manifest `module_import_profile` `okmod-requires-v1`). Each has a hosted
-  model and an in-guest fixture module on all ten profiles.
+  manifest `module_import_profile` `okmod-requires-v1`).
+- Done: row 3. `vmap`, `vunmap`, `ioremap`, `iounmap` report the attribute
+  actually granted and refuse device ranges that overlap RAM.
+  - x86_64: a 64 MiB window of global 4 KiB entries, PAT entry 4 as WC,
+    UC as PCD|PWT, remote flushes by an IPI-driven generation.
+  - aarch64: a 64 MiB window, MAIR Normal non-cacheable for WC and
+    Device-nGnRE for UC, broadcast `tlbi vaae1is`.
+  - ppc: one TLB0 entry per page (512 pages), WIMGE 0 / I / I|G.
+  - i386, arm32, rv64, rv32, loongarch64, mips, mips64 run untranslated:
+    mappings use the direct aliases, only physically contiguous page arrays
+    map, and WC falls back to uncached.
+  - Each mapping is followed by a guard page; a range is reused only after
+    every online CPU has flushed it.
+- Done: rows 8–11. Kernel tasks with their own stacks and a per-profile
+  context switch run on CPU 0 (wakes from other CPUs send an IPI); ordered
+  and unbound work queues with delayed work; one-shot timers, `msleep`,
+  `usleep_range`; wait queues with timed and interruptible waits;
+  completions; sleeping mutexes with FIFO handoff; RCU (`synchronize_rcu`,
+  `call_rcu`, barrier) from per-CPU quiescent reports on every loop pass and
+  task switch. Selected statically (`BasicKernelTasks<RunPolicy, Switch,
+  Platform>`), no virtual interface.
+- Each item has a hosted model and an in-guest fixture module on all ten
+  profiles; the SMP lane shows a grace period and the window shootdown
+  across CPUs on x86_64, aarch64 and rv64.
+- Moved to K2: row 13. No module code runs on behalf of a calling process
+  before K2's character-device ioctl, so a user-copy export now would have
+  nothing in-guest to exercise it.
 - Remaining:
-  - row 3 needs a kernel mapping layer, x86_64 first (a vmap window with
-    4 KiB entries, PAT for write-combining, lazy TLB shootdown);
-  - rows 8–11 need kernel contexts that can block;
-  - row 13 needs a calling process, which K2's module character devices
-    supply, so it moves to K2.
+  - discontiguous `vmap` on the seven untranslated profiles, which needs a
+    kernel translation on each (arm32 MMU, LoongArch PG mode with a refill
+    handler, a MIPS KSEG2 refill path, RISC-V S-mode or MPRV, i386 paging in
+    the default lane);
+  - larger windows: ppc beyond 512 pages, x86_64 and aarch64 beyond 64 MiB,
+    2 MiB entries for large BARs;
+  - per-CPU task runners, timers finer than one tick (about 10 ms), signal
+    interruption (with K2) and guard pages for task stacks.
 - The paired ObfuscationOS change adopts `check_module_imports` in its
   packaging step.
 
