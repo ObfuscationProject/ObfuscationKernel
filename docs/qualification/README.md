@@ -32,6 +32,7 @@ live in the separate ObfuscationEvidence repository.
 | [LINUX_CHMOD.md](LINUX_CHMOD.md) | Checked Linux mode changes (isolated prototype) |
 | [LINUX_DESCRIPTOR_BOOTSTRAP.md](LINUX_DESCRIPTOR_BOOTSTRAP.md) | Linux descriptor bootstrap |
 | [LINUX_DIRECTORY_STREAMS.md](LINUX_DIRECTORY_STREAMS.md) | Bounded Linux directory streams |
+| [LINUX_DYNAMIC_LOADER.md](LINUX_DYNAMIC_LOADER.md) | Linux dynamic images and shared-object mappings on ten profiles |
 | [LINUX_EXEC_BOOTSTRAP.md](LINUX_EXEC_BOOTSTRAP.md) | Linux static ELF bootstrap metadata |
 | [LINUX_MKDIR.md](LINUX_MKDIR.md) | Linux directory creation |
 | [LINUX_PATH_BOOTSTRAP.md](LINUX_PATH_BOOTSTRAP.md) | Linux pathname bootstrap calls |
@@ -50,7 +51,7 @@ live in the separate ObfuscationEvidence repository.
 | [NATIVE_CONSOLE_INPUT.md](NATIVE_CONSOLE_INPUT.md) | Native console input lease |
 | [NATIVE_COW_FORK.md](NATIVE_COW_FORK.md) | Copy-on-write native fork |
 | [NATIVE_CREDENTIALS.md](NATIVE_CREDENTIALS.md) | Native Process Credentials |
-| [NATIVE_DYNAMIC_STARTUP.md](NATIVE_DYNAMIC_STARTUP.md) | First x86-64 shared-musl startup candidate |
+| [NATIVE_DYNAMIC_STARTUP.md](NATIVE_DYNAMIC_STARTUP.md) | First x86-64 shared-musl startup candidate (superseded) |
 | [NATIVE_ENTROPY.md](NATIVE_ENTROPY.md) | Trusted entropy and Linux initial-stack randomness |
 | [NATIVE_ENTRY_STACKS.md](NATIVE_ENTRY_STACKS.md) | Native kernel entry stack ownership (SDK26) |
 | [NATIVE_INIT_ADOPTION.md](NATIVE_INIT_ADOPTION.md) | Native and Linux PID 1 adoption |

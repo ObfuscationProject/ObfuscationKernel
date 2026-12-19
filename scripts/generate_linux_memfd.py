@@ -51,19 +51,19 @@ def main() -> None:
               "    static constexpr u32 number = memfd_numbers[static_cast<usize>(Selected)];"]
     for name, value in constants.items():
         lines.append("    static constexpr u32 " + name.lower() + " = " + str(value) + "u;")
-    lines += ["    static Result<u32> decode_flags(u32 flags)", "    {",
+    lines += ["    // Without MFD_ALLOW_SEALING the file starts with F_SEAL_SEAL (Linux memfd_create).",
+              "    static Result<u32> decode_flags(u32 flags)", "    {",
               "        if (flags & ~(mfd_cloexec | mfd_allow_sealing))",
               '            return Status::invalid_argument("unsupported Linux memfd creation flag");',
-              "        if (!(flags & mfd_allow_sealing))",
-              '            return Status::unsupported("bounded Linux memfd requires sealing permission");',
-              "        return ((flags & mfd_cloexec) ? posix::mfd_CLOEXEC : 0u) | posix::mfd_ALLOW_SEALING;", "    }",
+              "        return ((flags & mfd_cloexec) ? posix::mfd_CLOEXEC : 0u) |",
+              "               ((flags & mfd_allow_sealing) ? posix::mfd_ALLOW_SEALING : 0u);", "    }",
               "    static Result<u32> decode_seals(u32 seals)", "    {",
               "        if (seals & ~(f_seal_seal | f_seal_shrink | f_seal_grow | f_seal_write))",
               '            return Status::unsupported("Linux memfd seal is not admitted");',
               "        return seals;", "    }", "};", "} // namespace ok::abi::linux_user", ""]
     outputs = {root / "include/ok/abi/linux_memfd.hpp": "\n".join(lines),
                root / "docs/abi/linux-memfd.json": json.dumps(dict(schema=1,
-                   scope="bounded-sealed-size-write-memfd-codec", musl_version=manifest["musl_version"],
+                   scope="resizable-memfd-codec", musl_version=manifest["musl_version"],
                    musl_archive_sha256=digest, source_file_sha256=files, ports=list(PORTS),
                    syscall_numbers=numbers, constants=constants), indent=2, sort_keys=True) + "\n"}
     for target, content in outputs.items():

@@ -314,7 +314,11 @@ void shared_files(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::
     };
     constexpr uptr name = hw::user_begin + 128, output = hw::user_begin + 256;
     std::memcpy(mock::memory.data() + 128, "English shared buffer", 22);
-    CHECK(raw(Memfd::number, {name, 0, 0, 0}) == -38);
+    // Without MFD_ALLOW_SEALING the file starts sealed with F_SEAL_SEAL (Linux).
+    CHECK(raw(Memfd::number, {name, 0, 0, 0}) == 3);
+    CHECK(native::shared_files.info(kernel.scheduler().open_description(
+        kernel.scheduler().find(pid)->fd_table().entry(3)->description)->native_shared_file).value().seals == 1);
+    CHECK(kernel.posix().close(3));
     CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -22);
     CHECK(raw(Memfd::number, {hw::user_end, 2, 0, 0}) == -14);
     const auto fd = raw(Memfd::number, {name, 3, 0, 0}); CHECK(fd == 3);

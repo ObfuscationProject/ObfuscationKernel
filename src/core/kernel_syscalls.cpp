@@ -2,6 +2,7 @@
 #include "ok/posix/native_stat.hpp"
 #include "ok/time/public_clock.hpp"
 #include "ok/user/clock_set.hpp"
+#include "module_control.hpp"
 
 namespace ok
 {
@@ -927,8 +928,12 @@ Status Kernel::register_builtin_syscalls(posix::PosixService &posix)
 
     if (auto status = syscalls_.register_callback(
             syscall::Number::load_module, "load_module", this, [](void *context, const syscall::Request &request) {
-                return status_response(
-                    static_cast<Kernel *>(context)->load_external_kernel_module(bounded_c_string(request.args[0])));
+                auto &kernel = *static_cast<Kernel *>(context);
+                // The caller's credentials, not the boot loader's: in-kernel
+                // loads (the boot glue, the loader itself) never pass here.
+                if (auto status = core::check_module_control(kernel.posix().user_credentials()); !status)
+                    return status_response(status);
+                return status_response(kernel.load_external_kernel_module(bounded_c_string(request.args[0])));
             });
         !status.ok())
     {

@@ -90,7 +90,7 @@ def main():
         snapshot = output/'sources'
         shutil.copytree(root/'include', snapshot/'include')
         for name in ['src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'src/fs/ext4/checksum.hpp',
-                     'src/fs/ext4/dirent.hpp', 'src/fs/ext4/htree_hash.hpp', 'tests/host/ext4_initial_attributes.cpp',
+                     'src/fs/ext4/dirent.hpp', 'src/fs/ext4/htree_hash.hpp', 'src/fs/ext4/latch.hpp', 'tests/host/ext4_initial_attributes.cpp',
                      'tests/host/ext4_realtime_model.cpp', 'tests/host/ext4_realtime_model.hpp',
                      'scripts/test_ext4_initial_attributes.py']:
             path = snapshot/name

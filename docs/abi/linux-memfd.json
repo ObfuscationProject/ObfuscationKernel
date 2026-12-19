@@ -25,7 +25,7 @@
     "powerpc"
   ],
   "schema": 1,
-  "scope": "bounded-sealed-size-write-memfd-codec",
+  "scope": "resizable-memfd-codec",
   "source_file_sha256": {
     "arch/aarch64/bits/syscall.h.in": "7b20fe57bf92c6b3cf800d4f83998419e92e19a88ead2d57c89c5725e0cfb816",
     "arch/arm/bits/syscall.h.in": "efa3b140a8393cc7adbaabf8517a133ad510c9f6b94462353fdaa7c82816e3f2",

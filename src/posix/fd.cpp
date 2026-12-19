@@ -340,12 +340,43 @@ Result<Fd> PosixService::install_native_udp(u32 handle, bool close_on_exec, bool
     return number;
 }
 
+Result<Fd> PosixService::install_desktop(sched::DesktopHandle handle, bool close_on_exec, bool nonblocking)
+{
+    if (!initialized_ || !scheduler_ || !handle)
+    {
+        if (scheduler_) scheduler_->discard_desktop_object(handle);
+        return Status::not_initialized("desktop descriptor owner is unavailable");
+    }
+    ReservedSlot fd(*scheduler_, resources());
+    if (auto status = fd.reserve(); !status)
+    {
+        scheduler_->discard_desktop_object(handle);
+        return status;
+    }
+    auto description = scheduler_->allocate_description(sched::OpenFileDescription{
+        .used = true, .readable = true, .writable = true,
+        .flags = o_RDWR | (nonblocking ? o_NONBLOCK : 0U), .desktop = handle});
+    if (!description)
+    {
+        scheduler_->discard_desktop_object(handle);
+        return description.status();
+    }
+    const auto number = fd.fd();
+    if (auto published = fd.publish(description.value(), close_on_exec); !published)
+    {
+        scheduler_->discard_description(description.value());
+        scheduler_->discard_desktop_object(handle);
+        return published;
+    }
+    return number;
+}
+
 Result<Fd> PosixService::memfd_create(std::string_view name, u32 flags)
 {
     if (!initialized_ || !scheduler_ || !scheduler_->shared_memory_files())
         return Status::not_initialized("shared file descriptor owner is unavailable");
-    if ((flags & ~(mfd_CLOEXEC | mfd_ALLOW_SEALING)) || !(flags & mfd_ALLOW_SEALING))
-        return Status::unsupported("shared file creation requires the bounded sealing flags");
+    if (flags & ~(mfd_CLOEXEC | mfd_ALLOW_SEALING))
+        return Status::invalid_argument("unsupported shared file creation flag");
     ReservedSlot fd(*scheduler_, resources());
     if (auto status = fd.reserve(); !status) return status;
     auto &service = *scheduler_->shared_memory_files();
@@ -353,6 +384,13 @@ Result<Fd> PosixService::memfd_create(std::string_view name, u32 flags)
     if (!reservation) return reservation.status();
     auto handle = reservation.value().publish();
     if (!handle) return handle.status();
+    // Linux memfd_create: without MFD_ALLOW_SEALING no seal can ever be added.
+    if (!(flags & mfd_ALLOW_SEALING))
+        if (auto sealed = service.add_seals(handle.value(), user::native::SharedMemoryFiles::seal_seal); !sealed)
+        {
+            static_cast<void>(service.release_description(handle.value()));
+            return sealed;
+        }
     auto description = scheduler_->allocate_description(sched::OpenFileDescription{
         .used = true, .readable = true, .writable = true, .large_file = true,
         .flags = o_RDWR, .native_shared_file = handle.value()});

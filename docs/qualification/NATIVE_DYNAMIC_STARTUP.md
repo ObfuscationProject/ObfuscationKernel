@@ -1,5 +1,10 @@
 # First x86-64 shared-musl startup candidate
 
+Superseded by [LINUX_DYNAMIC_LOADER](LINUX_DYNAMIC_LOADER.md): dynamic Linux
+images are admitted on all ten profiles, the interpreter path is read from the
+image, and executable file mappings support `dlopen`. This note keeps the
+original x86-64 slice as history.
+
 This private SDK34 candidate admits an x86-64 Linux `ET_DYN` main executable
 whose `PT_INTERP` names `/lib/ld-musl-x86_64.so.1`. The ordinary static
 `ET_EXEC` admission and auxv encoding remain in the ten-profile
