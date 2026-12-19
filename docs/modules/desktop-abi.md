@@ -150,10 +150,9 @@ The branch changes exported declarations (`include/ok`: `OpenFileDescription`
 gains `desktop`, `SchedulerState` gains the table and its calls,
 `PollRequest` gains `EpollOutput`, new `ok/sched/desktop_objects.hpp`,
 `ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`, and
-`SharedMemoryFiles` gains `resize` and `file_page`). It takes module ABI 90 at
-merge, restacked after `feat/shared-loader-support` (89); until then it
-validates at main's 88 (`modules.md`). No UAPI header changes: the public
-UAPI stays 0.17.0.
+`SharedMemoryFiles` gains `resize` and `file_page`). It takes module ABI 90,
+restacked over `feat/shared-loader-support`'s 89 (`modules.md`). No UAPI
+header changes: the public UAPI stays 0.17.0.
 
 `feat/linux-desktop-abi-2`, stacked on it, changes exported declarations
 again within the same unmerged generation 90: `DesktopKind` gains `timerfd`
@@ -162,5 +161,6 @@ edge stamp, `SchedulerState` gains the timerfd, signalfd and epoll-loop
 calls and the wake-sequence counters (its layout changes), `EpollOutput`
 gains `edges`, `ok/user/linux_desktop.hpp` the timerfd and signalfd calls
 and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
-grows from 16 to 128 (`ProcessResources`' layout changes). No new bump:
+grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
+89 had raised it from 16 to 64). No new bump:
 both branches merge as 90. UAPI stays 0.17.0.

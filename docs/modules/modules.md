@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 89`;
+- `abi_version`, currently `kernel_module_abi_version == 90`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 89 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 90 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -115,23 +115,24 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
-ABI90 (`linux-desktop-abi`, the kernel side of OS WT3.2's second
-increment; planned) changes exported declarations against ABI88 (`git diff
-92d4885.. -- include/`): `OpenFileDescription` gains `desktop`
+ABI90 (`linux-desktop-abi`, the kernel side of OS WT3.2's compositor)
+changes exported declarations against ABI89 (`git diff ad15455.. -- include/`,
+shared-loader-support over main): `OpenFileDescription` gains `desktop`
 (`ok/sched/desktop_objects.hpp`, new), `SchedulerState` gains the desktop
 object table and its calls, `PollRequest` gains `EpollOutput`,
 `SharedMemoryFiles` gains `resize` and `file_page` (sizes become bytes,
 mappings need no seals), `UnixPathCall` gains `sendto` and `recvfrom`, and
 new `ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`
-(`desktop-abi.md`). ABI89 is claimed by `feat/shared-loader-support`, which
-merges first, so this branch takes 90 at merge; until then it keeps main's
-88 in every marker and validates there. No UAPI header changes; UAPI stays
-0.17.0. `feat/linux-desktop-abi-2`, stacked on it (timerfd, signalfd,
-edge-triggered and nested epoll), changes `desktop_objects.hpp`,
-`SchedulerState` (timerfd/signalfd calls, wake-sequence counters),
-`EpollOutput` (`edges`), both desktop headers and `max_memory_areas` (16 to
-128, so `ProcessResources`) again inside the same unmerged generation 90, so
-it takes no number of its own.
+(`desktop-abi.md`). `feat/linux-desktop-abi-2`, merged into it within the
+same generation (timerfd, signalfd, edge-triggered and nested epoll), changes
+`desktop_objects.hpp`, `SchedulerState` (timerfd/signalfd calls,
+wake-sequence counters), `EpollOutput` (`edges`), both desktop headers and
+`max_memory_areas` (64 to 128, so `ProcessResources`) again. No UAPI header
+changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 90, refuse 84 to
+89 and 91, and keep refusing the older values they listed. The OS requires 90.
 
 ABI89 (`shared-loader-support`, paired with OS WT3.1 `feat/shared-musl-loader`)
 changes exported declarations against ABI88 (`git diff 92d4885.. -- include/`,
