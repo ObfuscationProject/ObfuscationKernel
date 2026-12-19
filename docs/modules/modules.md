@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 90`;
+- `abi_version`, currently `kernel_module_abi_version == 91`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 90 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 91 with public UAPI 0.17.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,22 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI91 (`platform-power`, paired with OS WT3.5 `feat/services-complete`)
+changes exported declarations against ABI90 (`git diff df87483.. -- include/`,
+linux-desktop-abi over shared-loader-support): `ok/arch/terminal_power.hpp`
+gains `PowerMechanism`, `PowerRegisterWrite`, `PlatformPowerControls`,
+`discover_terminal_power` and `install_platform_power`, `ok/boot/acpi.hpp`
+gains `AcpiRegister`, `AcpiPowerControl` and `parse_acpi_power` (FADT and
+`\_S5`), and `ok/boot/fdt.hpp` gains `FdtPsciConduit`, `FdtRegisterWrite`,
+`FdtPowerMap` and `parse_fdt_power` (PSCI, syscon and GPIO lookups;
+`platform-power.md`). The SDK manifest's terminal
+power-off and reboot backends name each profile's platform control instead of
+`unsupported`. No UAPI header changes; UAPI stays 0.17.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 91, refuse 84 to
+90 and 92, and keep refusing the older values they listed. The OS requires 91.
 
 ABI90 (`linux-desktop-abi`, the kernel side of OS WT3.2's compositor)
 changes exported declarations against ABI89 (`git diff ad15455.. -- include/`,

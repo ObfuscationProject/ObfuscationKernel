@@ -532,6 +532,35 @@ MODULE_LOADER_PASS_FIELDS = ("shared_state", "code_sync", "execute", "dependency
                              "abi_refusal", "unload", "reload", "file", "credentials")
 
 
+# The platform power controls boot discovery must find on the QEMU board of
+# each profile (src/arch/platform_power.cpp prints OK_POWER_PLATFORM).
+POWER_PLATFORM = {
+    "i386": ({"acpi-pm1-s5"}, {"acpi-reset-register", "8042"}),
+    "x86_64": ({"acpi-pm1-s5"}, {"acpi-reset-register", "8042"}),
+    "aarch64": ({"psci-hvc-system-off", "psci-smc-system-off"}, {"psci-hvc-system-reset", "psci-smc-system-reset"}),
+    "arm32": ({"psci-hvc-system-off", "psci-smc-system-off"}, {"psci-hvc-system-reset", "psci-smc-system-reset"}),
+    "rv64": ({"syscon-poweroff"}, {"syscon-reboot"}),
+    "rv32": ({"syscon-poweroff"}, {"syscon-reboot"}),
+    "loongarch64": ({"syscon-poweroff"}, {"syscon-reboot"}),
+    "mips": ({"malta-piix4-pm-s5"}, {"malta-fpga-softres"}),
+    "mips64": ({"malta-piix4-pm-s5"}, {"malta-fpga-softres"}),
+    "ppc": ({"e500-gpio-poweroff"}, {"e500-guts-rstcr"}),
+}
+
+
+def power_platform_problem(arch: str, lines: list[str]) -> str | None:
+    if arch not in POWER_PLATFORM:
+        return None
+    found = [line for line in lines if line.startswith("OK_POWER_PLATFORM ")]
+    if not found:
+        return "did not report OK_POWER_PLATFORM"
+    fields = parse_fields(found[-1])
+    poweroff, reboot = POWER_PLATFORM[arch]
+    if fields.get("poweroff") not in poweroff or fields.get("reboot") not in reboot:
+        return "found no platform power controls: " + found[-1].strip()
+    return None
+
+
 def module_loader_problem(arch: str, lines: list[str]) -> str | None:
     found = [line for line in lines if line.startswith("OK_MODULE_LOADER ")]
     if not found:
@@ -597,6 +626,10 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
+    problem = power_platform_problem(arch, lines)
+    if problem:
+        print(f"debug kernel {problem}", file=sys.stderr)
+        return 15
 
     coverage = coverage_statuses(arch, fields)
     required = required_coverage_fields(arch)

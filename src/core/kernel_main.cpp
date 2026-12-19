@@ -248,6 +248,10 @@ extern "C" [[noreturn]] void kernel_main()
         config.kernel.physical_memory = boot_memory.map;
         config.kernel.direct_map_offset = boot_memory.direct_offset;
     }
+    // The platform's poweroff and reset controls, read from the firmware
+    // description the boot handoff kept, before anything else can run.
+    if (status.ok())
+        ok::arch::discover_terminal_power([](std::string_view text) { platform_write(text); });
     if (status.ok()) status = ok::ok_kernel_entry(config);
     if (status.ok() && ok_boot_archive != nullptr)
     {
