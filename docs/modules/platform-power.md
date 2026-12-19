@@ -44,9 +44,8 @@ The manifest names the compiled backend of each profile
 
 A name states the backend compiled in, not that a given machine has the
 control: discovery decides that at boot. `ok/arch/terminal_power.hpp`,
-`ok/boot/acpi.hpp` and `ok/boot/fdt.hpp` gained declarations; the module ABI
-moves with the merge (planned 91; 89 and 90 are claimed by open branches).
-This branch validates at 88.
+`ok/boot/acpi.hpp` and `ok/boot/fdt.hpp` gained declarations, so the module
+ABI moves to 91, restacked over linux-desktop-abi's 90 (`modules.md`).
 
 ## Ordering and locking
 
