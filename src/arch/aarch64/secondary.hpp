@@ -36,4 +36,11 @@ Status prepare_secondary(ok::smp::CpuId cpu, SecondaryStart &start);
 // size its ASID tags from its own ID_AA64MMFR0_EL1.
 void prepare_local_tlb_tags();
 
+// The kernel mapping window's tables (src/arch/kernel_mappings.cpp fills
+// them): a level-2 table every root links at entry 2 (0x80000000) and 32
+// level-3 tables, 64 MiB of 4 KiB pages; `index` is the window page.
+[[nodiscard]] u64 *kernel_window_entry(usize index) noexcept;
+// The boot CPU's kernel translation the window needs.
+Status enable_kernel_translation();
+
 } // namespace ok::arch::aarch64

@@ -32,6 +32,9 @@
 #include "n_tty_checks.hpp"
 #include "smp_lock_checks.hpp"
 #include "module_loader_checks.hpp"
+#include "module_services_checks.hpp"
+#include "module_mappings_checks.hpp"
+#include "module_tasks_checks.hpp"
 #include "ext4_durable_checks.hpp"
 #include <array>
 #include <span>
@@ -594,6 +597,17 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     {
         return status;
     }
+    if (auto status = runner.check_status("module-services", "heap-pages-dma", check_native_module_services(kernel));
+        !status.ok())
+    {
+        return status;
+    }
+    if (auto status = runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu",
+                                          check_native_module_tasks(kernel));
+        !status.ok())
+    {
+        return status;
+    }
     if (auto status = test_scheduler(runner); !status.ok())
     {
         return status;
@@ -627,6 +641,13 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
         return status;
     }
     if (auto status = test_kernel_services(runner, kernel); !status.ok())
+    {
+        return status;
+    }
+    // Last: on aarch64 the first window mapping turns the kernel's own
+    // translation on, which the native backend otherwise does at its start.
+    if (auto status = runner.check_status("module-mappings", "vmap-ioremap-window", check_native_module_mappings(kernel));
+        !status.ok())
     {
         return status;
     }

@@ -63,7 +63,7 @@ if has_config("runtime_tests") then
         -- dispatch harness; it deliberately excludes the realtime model shim.
         for _, source in ipairs({
             "src/core/kernel.cpp", "src/core/kernel_syscalls.cpp", "src/core/module.cpp", "src/core/native_shutdown.cpp",
-            "src/core/module_exports.cpp", "src/core/module_file.cpp", "src/core/module_loader.cpp",
+            "src/core/module_exports.cpp", "src/core/module_file.cpp", "src/core/module_loader.cpp", "src/core/module_tasks.cpp",
             "src/core/display_attach.cpp", "src/driver/display_seat.cpp",
             "src/rescue/file_manager.cpp", "src/rescue/shell/filesystem.cpp", "src/rescue/shell/network.cpp",
             "src/rescue/shell/status.cpp", "src/rescue/shell/storage.cpp", "src/rescue/shell/task_manager.cpp",
@@ -71,7 +71,7 @@ if has_config("runtime_tests") then
             "src/driver/bus_input.cpp", "src/driver/display.cpp", "src/driver/driver.cpp", "src/fs/archive.cpp",
             "src/fs/ext4.cpp", "src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp", "src/fs/ext4_extent_tree.cpp", "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp", "src/fs/ext4_inline.cpp", "src/fs/page_cache.cpp", "src/fs/ext4_recovery.cpp", "src/fs/fat.cpp", "src/fs/simplefs.cpp",
             "src/fs/storage.cpp", "src/fs/unix.cpp", "src/fs/vfs.cpp", "src/gui/desktop.cpp", "src/gui/gui.cpp",
-            "src/interrupt/interrupt.cpp", "src/interrupt/platform_irq.cpp", "src/ipc/ipc.cpp", "src/memory/memory.cpp", "src/memory/physical_map.cpp",
+            "src/interrupt/interrupt.cpp", "src/interrupt/platform_irq.cpp", "src/ipc/ipc.cpp", "src/memory/memory.cpp", "src/memory/module_memory.cpp", "src/memory/kernel_mappings.cpp", "src/memory/physical_map.cpp",
             "src/memory/slab.cpp", "src/net/native_udp.cpp",
             "src/net/net.cpp", "src/posix/entropy.cpp", "src/posix/fd.cpp", "src/posix/path.cpp", "src/posix/posix.cpp",
             "src/posix/process.cpp", "src/sched/process.cpp", "src/sched/scheduler.cpp", "src/sched/descriptions.cpp", "src/smp/preempt.cpp",

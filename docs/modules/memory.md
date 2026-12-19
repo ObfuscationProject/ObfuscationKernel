@@ -94,6 +94,14 @@ It follows the allocation contract below:
 The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
 
+Native modules allocate through `ModuleMemory` (`ok/memory/module_memory.hpp`,
+[module services](module-services.md)):
+
+- slab objects charged to a per-module heap account;
+- page runs of kind `module_page` with a reference count on the head frame,
+  charged to a per-module page account;
+- identity-domain DMA over both.
+
 Release checks the page kind, class, slot alignment, slot occupancy and the
 owner's charge, so foreign, misaligned, wrong-size and double releases fail
 without changing state. Slot reuse inside one page is not detected; callers that

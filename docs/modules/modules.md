@@ -115,6 +115,58 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2, 3 and 6, the module
+import contract and the blocking contexts of rows 8 to 11, paired with OS
+`feat/gpu-k1-sdk`) changes exported declarations against ABI93
+(`git diff e1abcd8.. -- include/`, main with seat-input-queue and
+systoolchain 0.1.1). UAPI stays 0.17.0: no UAPI header changes.
+
+- Kernel memory for modules. New `ok/core/module_services.hpp`: 16 new
+  kernel exports, `native_module_allocate` through `native_module_dma_coherent`
+  (`module-services.md`). New `ok/memory/module_memory.hpp`: `ModuleMemory`,
+  `ModuleMemoryUsage`, `DmaDirection`, `DmaHandoff`, `CacheOperation`,
+  `DmaCachePolicy`, `DmaCoherentBuffer`. New `ok/arch/dma.hpp`: `DmaTraits`,
+  `DmaCache`, `dma_maintain`, `dma_barrier`. `memory::PageKind` gains
+  `module_page` (6), and `smp::LockRank` gains `module_pages` (71).
+- Module loader. `NativeModuleLoader` changes:
+  - it gains a `ModuleMemory` member (its layout changes), `module_memory()`
+    and `memory_slot()`;
+  - `bind` takes the slab and the direct-map offset;
+  - `NativeModuleInfo` gains `requirements` and `memory`.
+
+  A module that unloads holding kernel memory becomes `defunct`.
+- Module imports. `ok/core/module_abi.hpp` gains `OK_MODULE_REQUIRES`,
+  `native_module_requires_section` and `native_module_export_name_section`.
+  The loader resolves a module's imports only from the kernel and the modules
+  it requires, so a module ABI93 accepted that imports from another module
+  without naming it is refused. The SDK manifest gains `module_import_profile`
+  (`okmod-requires-v1`), and `tools/export_sdk.py` its readers and check
+  (`native-module-loader.md`).
+
+- Kernel virtual mappings (row 3). New `ok/memory/kernel_mappings.hpp`
+  (`KernelMappings`, `KernelMapping`, `MappingAttribute`, `MappingKind`,
+  `KernelWindow`, `KernelMappingBackend`, `KernelMappingUsage`,
+  `KernelWindowState`) and `ok/arch/kernel_mappings.hpp`
+  (`KernelMappingTraits`, `KernelMappingOps`, `KernelWindowEntry`, the
+  x86_64 PAT helpers). Six new kernel exports, `native_module_vmap`
+  through `native_module_kernel_translation`. `NativeModuleLoader` gains a
+  `KernelMappings` member and `kernel_mappings()`; `NativeModuleInfo` gains
+  `mappings`; a module that unloads with a live mapping becomes `defunct`.
+  `smp::LockRank` gains `kernel_mappings` (69). On aarch64 the kernel's MAIR
+  gains Normal non-cacheable (index 2) and Device-nGnRE (index 3), and every
+  root links the window at entry 2.
+- Blocking contexts (rows 8 to 11). `smp::LockRank` gains `module_rcu` (49),
+  `module_workqueue` (51), `module_wait` (53), `module_tasks` (55) and
+  `module_timers` (57).
+
+The branch was developed over ABI88 and restacked onto 94 at merge, after
+main took 89 to 93. Every exported marker, the exporter's validators and
+manifest, the compile-time assertions and the SDK contract tests move to 94,
+refuse 84 to 93 and 95, and keep refusing the older values they listed. The OS
+requires 94. It still refuses every module-to-module import in
+`tools/kernel_sdk.py module` until it adopts `check_module_imports`, which is
+stricter, and none of its modules makes one.
+
 ABI93 (`fix/seat-input-queue`, paired with OS `fix/virtio-input-queue`)
 changes exported declarations against ABI92 (`git diff 0ba8c64.. -- include/`,
 ext4-names-and-sockets over platform-power): in `ok/display/seat.hpp`

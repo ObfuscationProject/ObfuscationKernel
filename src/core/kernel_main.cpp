@@ -8,6 +8,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/user/runtime.hpp"
 
@@ -131,6 +132,10 @@ namespace ok::detail
                 platform_write(status.message());
                 platform_write("\n");
             }
+        // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
+        // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
+        // native userland runs, like the bottom halves above.
+        const bool tasks_worked = ok::sched::run_kernel_tasks();
         if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
         static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
@@ -150,7 +155,7 @@ namespace ok::detail
             ok_platform_debug_exit(0x11u);
             halt_forever();
         }
-        bool did_work = false;
+        bool did_work = tasks_worked || ok::sched::kernel_tasks_pending();
         // A driven source is read only after its interrupt posted it; the
         // platform posts it again while bytes remain.
         using ok::interrupt::EventSource;
@@ -194,7 +199,9 @@ namespace ok::detail
         {
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();
+            ok::sched::kernel_tasks_idle(true);
             waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
+            ok::sched::kernel_tasks_idle(false);
             if (!waited)
                 desktop_idle();
             ok::interrupt::lock_kernel_serving_interrupts();
