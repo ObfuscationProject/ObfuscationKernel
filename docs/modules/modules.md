@@ -116,9 +116,10 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 ## ABI history
 
 ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2, 3 and 6, the module
-import contract and the blocking contexts of rows 8 to 11; planned) changes exported declarations against ABI88
-(`git diff 92d4885.. -- include/`). UAPI stays 0.17.0: no UAPI header
-changes.
+import contract and the blocking contexts of rows 8 to 11, paired with OS
+`feat/gpu-k1-sdk`) changes exported declarations against ABI93
+(`git diff e1abcd8.. -- include/`, main with seat-input-queue and
+systoolchain 0.1.1). UAPI stays 0.17.0: no UAPI header changes.
 
 - Kernel memory for modules. New `ok/core/module_services.hpp`: 16 new
   kernel exports, `native_module_allocate` through `native_module_dma_coherent`
@@ -137,7 +138,7 @@ changes.
 - Module imports. `ok/core/module_abi.hpp` gains `OK_MODULE_REQUIRES`,
   `native_module_requires_section` and `native_module_export_name_section`.
   The loader resolves a module's imports only from the kernel and the modules
-  it requires, so a module ABI88 accepted that imports from another module
+  it requires, so a module ABI93 accepted that imports from another module
   without naming it is refused. The SDK manifest gains `module_import_profile`
   (`okmod-requires-v1`), and `tools/export_sdk.py` its readers and check
   (`native-module-loader.md`).
@@ -158,13 +159,13 @@ changes.
   `module_workqueue` (51), `module_wait` (53), `module_tasks` (55) and
   `module_timers` (57).
 
-ABI89-93 are claimed by open branches (`feat/shared-loader-support`,
-`feat/linux-desktop-abi` and `-2`, `fix/ext4-names-and-sockets`,
-`fix/seat-input-queue`), so this branch takes 94 at merge. Until then it
-keeps main's 88 in every marker and validates there. The paired
-ObfuscationOS change adopts `check_module_imports` in `tools/kernel_sdk.py
-module`. Until it does, the OS still refuses every module-to-module import,
-which is stricter, and none of its modules makes one.
+The branch was developed over ABI88 and restacked onto 94 at merge, after
+main took 89 to 93. Every exported marker, the exporter's validators and
+manifest, the compile-time assertions and the SDK contract tests move to 94,
+refuse 84 to 93 and 95, and keep refusing the older values they listed. The OS
+requires 94. It still refuses every module-to-module import in
+`tools/kernel_sdk.py module` until it adopts `check_module_imports`, which is
+stricter, and none of its modules makes one.
 
 ABI93 (`fix/seat-input-queue`, paired with OS `fix/virtio-input-queue`)
 changes exported declarations against ABI92 (`git diff 0ba8c64.. -- include/`,
