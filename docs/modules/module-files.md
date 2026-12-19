@@ -23,9 +23,11 @@ Status per row is in the table; "Not yet" lists what is left.
 
 ## Objects
 
-`ok::fs::ModuleFileTable` (`ok/fs/module_file_table.hpp`,
-`src/fs/module_file_table.cpp`) owns three fixed tables. The kernel has one
-instance (`src/core/module_files.cpp`), which also holds the exports.
+`ok::fs::ModuleFileTable` (`ok/fs/module_file_table.hpp`, header-inline, so
+every kernel unit and hosted model that names a descriptor's module file has
+it) owns three fixed tables. The kernel has one instance,
+`kernel_module_files` (kernel state, `ok/core/kernel_state.hpp`); the exports
+are in `src/core/module_files.cpp`.
 
 | Object | Capacity | What it is |
 | --- | --- | --- |

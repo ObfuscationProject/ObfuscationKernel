@@ -36,8 +36,7 @@ def main():
                               ("module-files-race", ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread"])):
             output = Path(directory) / name
             subprocess.run([*cxx, *warnings, "-fno-exceptions", *flags, *defines, f"-I{root / 'include'}",
-                            str(root / "tests/host/module_files_tests.cpp"),
-                            str(root / "src/fs/module_file_table.cpp"), "-o", str(output)], check=True)
+                            str(root / "tests/host/module_files_tests.cpp"), "-o", str(output)], check=True)
             subprocess.run([str(output)], check=True)
         sources = [root / "tests/host/module_files_runtime_tests.cpp"]
         for part in ("core", "rescue", "driver", "fs", "gui", "interrupt", "ipc", "memory",

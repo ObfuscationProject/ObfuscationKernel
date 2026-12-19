@@ -15,8 +15,6 @@ namespace ok
 namespace
 {
 namespace hw = arch::execution;
-constinit posix::PosixService *bound_posix{};
-constinit sched::SchedulerState *bound_scheduler{};
 static_assert(fs::module_slot_capacity == max_native_modules);
 
 Result<u16> owner_slot(const NativeModuleContext &context)
@@ -32,11 +30,6 @@ const hw::AddressSpace *space_of(const ModuleCall &call)
 }
 } // namespace
 
-void bind_module_files(posix::PosixService &posix, sched::SchedulerState &scheduler)
-{
-    bound_posix = &posix;
-    bound_scheduler = &scheduler;
-}
 
 // ---- Row 12 -------------------------------------------------------------------
 
@@ -81,8 +74,8 @@ Status native_module_chrdev_remove_node(const NativeModuleContext &context, Modu
 void native_module_file_wake(ModuleFile *file)
 {
     auto handle = fs::kernel_module_files.handle_of(file);
-    if (!handle || !bound_scheduler) return;
-    bound_scheduler->wake_waiters(sched::ThreadWaitReason::device_read,
+    if (!handle || !module_file_binding.scheduler) return;
+    module_file_binding.scheduler->wake_waiters(sched::ThreadWaitReason::device_read,
                                            fs::module_file_wait_key(handle.value()));
 }
 
@@ -146,15 +139,15 @@ Result<ModuleFile *> native_module_anon_file_create(const NativeModuleContext &c
 
 Result<i32> native_module_file_install(const ModuleCall &call, ModuleFile *file, u32 fd_flags)
 {
-    if (!bound_posix) return Status::not_initialized("module files are not bound");
+    if (!module_file_binding.posix) return Status::not_initialized("module files are not bound");
     if (fd_flags & ~0x080000U) return Status::invalid_argument("install takes only O_CLOEXEC");
     auto handle = fs::kernel_module_files.handle_of(file);
     if (!handle) return handle.status();
-    if (static_cast<u32>(bound_posix->getpid()) != call.pid)
+    if (static_cast<u32>(module_file_binding.posix->getpid()) != call.pid)
         return Status::denied("install names a process other than the caller");
     // The description's own reference.
     if (auto status = fs::kernel_module_files.reference(file); !status) return status;
-    auto installed = bound_posix->install_module_file(handle.value(), file->flags, (fd_flags & 0x080000U) != 0);
+    auto installed = module_file_binding.posix->install_module_file(handle.value(), file->flags, (fd_flags & 0x080000U) != 0);
     if (!installed)
     {
         static_cast<void>(fs::kernel_module_files.put(file));
@@ -165,10 +158,10 @@ Result<i32> native_module_file_install(const ModuleCall &call, ModuleFile *file,
 
 Result<ModuleFile *> native_module_file_get(const ModuleCall &call, i32 fd, const ModuleFileOperations *expected)
 {
-    if (!bound_posix) return Status::not_initialized("module files are not bound");
-    if (static_cast<u32>(bound_posix->getpid()) != call.pid)
+    if (!module_file_binding.posix) return Status::not_initialized("module files are not bound");
+    if (static_cast<u32>(module_file_binding.posix->getpid()) != call.pid)
         return Status::denied("fget names a process other than the caller");
-    auto handle = bound_posix->module_file_of(fd);
+    auto handle = module_file_binding.posix->module_file_of(fd);
     if (!handle) return handle.status();
     auto file = fs::kernel_module_files.acquire(handle.value());
     if (!file) return file.status();
