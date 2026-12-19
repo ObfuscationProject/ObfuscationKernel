@@ -185,7 +185,11 @@ class ModuleFileTable final
     [[nodiscard]] Statistics statistics() const;
 
   private:
-    using Lock = smp::FineLock<smp::LockRank::module_files>;
+    // A RankedSpinLock on every profile, not a FineLock: FineLock's type
+    // follows OK_ARCH_SMP_START, which the kernel defines and the SDK does
+    // not, and the distribution's boot glue includes this header (through
+    // the device filesystem), so the table's layout must not depend on it.
+    using Lock = smp::RankedSpinLock<smp::LockRank::module_files>;
     using Guard = Lock::Guard;
 
     struct FileRecord

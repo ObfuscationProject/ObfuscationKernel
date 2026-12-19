@@ -148,7 +148,8 @@ IPIs to the task CPU are sent after every lock is dropped; no lock is held
 across a task switch.
 
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
-`module_files` (45) alone; no module operation runs under it and wakes are
+`module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
+must not follow `OK_ARCH_SMP_START`, which the SDK does not define); no module operation runs under it and wakes are
 sent after it is dropped. A descriptor call on a module file (ioctl, read,
 write) is a free call even beside sibling threads: the route pins the
 description, the handler takes a file reference and calls the module with

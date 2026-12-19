@@ -166,7 +166,11 @@ kernel lock on the paths a process uses (`locking.md`):
   slot allocation, generations, reference counts, region and node state.
   It is a leaf: no other lock is taken inside it, no module code runs under
   it, wakes are sent after it is dropped. A count is a plain integer under
-  the lock, not an atomic, for i386.
+  the lock, not an atomic, for i386. The lock is a `RankedSpinLock` on every
+  profile rather than a `FineLock`: a `FineLock`'s type follows
+  `OK_ARCH_SMP_START`, which kernel units see and the SDK's flags do not, and
+  the distribution's boot glue includes the table's header through the
+  device filesystem, so the table must have one layout in both.
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
   teardown under the BKL. `release` may wait (a DRM release takes mutexes).
