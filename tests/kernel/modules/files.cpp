@@ -17,12 +17,31 @@ NativeModuleContext module_context{};
 ModuleCharRegion *region{};
 u32 token = anon_token;
 
+// Signals: the completion the wait requests wait for, and its completer.
+Completion done{};
+KernelTask *completer{};
+u64 completer_delay_ms{};
+u32 interrupted_waits{};
+
 class Anonymous final : public ModuleFileOperations
 {
   public:
     void release(ModuleFile &) override { ++releases; }
-    i64 ioctl(ModuleFile &file, const ModuleCall &, u32 command, uptr) override
+    i64 ioctl(ModuleFile &file, const ModuleCall &, u32 command, uptr argument) override
     {
+        if (command == wait_done || command == wait_done_uninterruptible)
+        {
+            const auto status = native_module_wait_for_completion(
+                done, command == wait_done ? sched::WaitMode::interruptible : sched::WaitMode::uninterruptible,
+                static_cast<u64>(argument) * 1'000'000ULL);
+            if (status) return 0;
+            if (status.code() == StatusCode::interrupted)
+            {
+                ++interrupted_waits;
+                return module_restart_syscall;
+            }
+            return status.code() == StatusCode::would_block ? -110 : -22;
+        }
         if (command != anon_value) return -25;
         return static_cast<i64>(*static_cast<const u32 *>(file.private_data) & 0xffU);
     }
@@ -240,6 +259,27 @@ class Device final : public FilesFixtureDevice
         const auto status = native_module_put_pages(buffer.pages);
         buffer.pages = {};
         return status;
+    }
+    Status arm_done(u64 delay_ms) override
+    {
+        if (auto status = stop_done(); !status) return status;
+        completer_delay_ms = delay_ms;
+        auto task = native_module_task_create(module_context, [](void *) {
+            static_cast<void>(native_module_msleep(completer_delay_ms));
+            native_module_complete(done);
+            return 0;
+        }, nullptr, "fixture-done");
+        if (!task) return task.status();
+        completer = task.value();
+        return native_module_task_wake(completer);
+    }
+    u32 interrupted_waits() const override { return ::interrupted_waits; }
+    Status stop_done() override
+    {
+        if (!completer) return Status::success();
+        auto stopped = native_module_task_stop(module_context, completer);
+        completer = nullptr;
+        return stopped ? Status::success() : stopped.status();
     }
     Status teardown() override
     {

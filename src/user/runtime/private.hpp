@@ -810,6 +810,8 @@ Status activate_pool(Kernel *kernel);
 Status check_runtime_objects();
 // Driver-backed user mappings through the files fixture module (module_files.cpp).
 Status check_module_user_mappings(Kernel &kernel);
+// Debug kernels: signals ending a module call's waits (module-files.md).
+Status check_module_call_signals(Kernel &kernel);
 #endif
 bool same_space(const hw::AddressSpace &a, const hw::AddressSpace &b);
 // Counts translation_writer_asserts when a translation writer on a published
@@ -993,9 +995,11 @@ bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std
 Status retire_display_owner(sched::ProcessId pid);
 // module_files.cpp: descriptors naming a native module's file
 // (docs/modules/module-files.md). Each returns false when the descriptor
-// names no module file; the module runs with no kernel lock held.
+// names no module file; the module runs with no kernel lock held. A call
+// whose module returned -ERESTARTSYS parks for its restart or EINTR
+// (`complete` false; module-files.md "Signals").
 bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
-                       i64 &result);
+                       bool &complete, i64 &result);
 // read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
 bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                     bool writing, bool &complete, i64 &result, bool positioned = false);
@@ -1298,6 +1302,8 @@ bool private_signal_interrupting(Kernel &kernel, const sched::ProcessControlBloc
 // and writes whose syscall origin is bound. Data, EOF or room wins over a
 // signal; otherwise a caught signal gives EINTR (a partial write its count) or
 // a restart under SA_RESTART, and a terminating default ends the process.
+// The same family serves module file calls parked on their file (a blocking
+// read, or a module's -ERESTARTSYS; module-files.md "Signals").
 bool private_terminal_signal_owned(Kernel &kernel, const sched::ProcessControlBlock &process,
                                    const sched::ThreadControlBlock &thread);
 bool private_terminal_signal_ready(Kernel &kernel, const sched::ProcessControlBlock &process,

@@ -136,6 +136,14 @@ UAPI stays 0.18.0: no UAPI header changes (positioned and vector I/O and
   `posix::FileStatusProvider` gains `anonymous_inode`, `fs` gains
   `anonymous_module_file_inode`, and the Linux stat codec reports anonymous
   module files as Linux reports `anon_inode` files.
+- Signals interrupting module waits (`module-files.md` "Signals", branch
+  `feat/gpu-k2-signals`, still ABI96: no layout, vtable or export changes):
+  `ok/core/module_files.hpp` defines `OK_MODULE_FILE_SIGNALS` and
+  `module_restart_syscall` (-512, Linux `-ERESTARTSYS`);
+  `sched::TaskPlatform` requires `interrupted()` and
+  `ok/sched/kernel_task_loop.hpp` declares `sched::module_call_interrupted`;
+  the restart adapter's `Family` gains `module_call`
+  (`ok/user/native_syscall_restart.hpp`).
 
 The branch was developed over ABI95 and restacked onto 96 after `feat/gpu-k2`
 merged. Every exported marker, the exporter's validators and manifest, the

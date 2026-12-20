@@ -14,12 +14,20 @@
    clears both, a fault racing a zap, munmap trims and splits, fork, exit and exec
    closing each mapping once, mprotect, the uniprocessor backends' page cache --
    plus a race build with host threads faulting, zapping and unmapping.
+4. tests/host/module_file_signal_tests.cpp: signals interrupting module file
+   calls in the actual runtime with the signal runtime and syscall origins: a
+   parked read interrupted (EINTR, SA_RESTART restart through step()), the
+   module's wake racing the signal, in-place completion, mutex and wait-queue
+   waits inside ioctl (-ERESTARTSYS restarts or fails with EINTR, the mutex's
+   EINTR), blocked signals and uninterruptible waits that hold, a native
+   process's pending exit, and the module_call restart family on ten profiles.
 
 scope=model: no CPU trap, no page table, no module image; the in-guest
 module-files test point and the ObfuscationOS userland gate are the execution
 checks.
 """
 import argparse
+import re
 import os
 import shlex
 import subprocess
@@ -59,6 +67,18 @@ def main():
                         "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
                         *(str(path) for path in sources), "-o", str(runtime)], check=True)
         subprocess.run([str(runtime)], check=True)
+        # The signal model compiles the same units with the signal runtime.
+        signals = Path(directory) / "module-file-signals"
+        signal_sources = [root / "tests/host/module_file_signal_tests.cpp", *sources[1:]]
+        subprocess.run([*cxx, *warnings, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
+                        "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
+                        *(str(path) for path in signal_sources), "-o", str(signals)], check=True)
+        output = subprocess.run([str(signals)], check=True, stdout=subprocess.PIPE, text=True).stdout
+        print(output, end="")
+        if not re.search(r"^MODULE_FILE_SIGNALS_RUNTIME_PASS linux_calls=[0-9]+ profiles=10 parked_read=1 restart=1 "
+                         r"race=1 completion=1 mutex=1 queue=1 native_exit=1 interrupted=[0-9]+ hosted=1 guest=0$",
+                         output, re.M):
+            raise SystemExit("module file signal model: missing its exact success marker")
 
 
 if __name__ == "__main__":

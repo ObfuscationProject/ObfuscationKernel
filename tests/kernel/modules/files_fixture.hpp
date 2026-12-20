@@ -23,6 +23,10 @@ inline constexpr u32 make_anon = 0x4d02;      // Creates and installs an anonymo
 inline constexpr u32 get_anon = 0x4d03;       // fget of the argument's descriptor; 1 when it is the fixture's.
 inline constexpr u32 double_value = 0x4d05;   // Returns argument * 2 (no copy).
 inline constexpr u32 anon_value = 0x4d10;     // On an anonymous file: the low byte of its token.
+// On an anonymous file: wait for the fixture's completion, the argument the
+// timeout in milliseconds; 0, module_restart_syscall (interrupted) or -110.
+inline constexpr u32 wait_done = 0x4d11;               // Interruptible.
+inline constexpr u32 wait_done_uninterruptible = 0x4d12;
 inline constexpr u32 anon_token = 0x5eed1234;
 inline constexpr u32 render_minor = 128;
 // Row 15: the fake mmap offset of the fixture's two-page buffer object.
@@ -77,6 +81,12 @@ class FilesFixtureDevice
     [[nodiscard]] virtual MapCounts map_counts() const = 0;
     // Frees the buffer's pages (after its last map_close).
     virtual Status drop_buffer() = 0;
+    // Signals (module-files.md): a kernel task of the module completes the
+    // fixture's completion after `delay_ms`; the waits that ended
+    // interrupted; stops the task.
+    virtual Status arm_done(u64 delay_ms) = 0;
+    [[nodiscard]] virtual u32 interrupted_waits() const = 0;
+    virtual Status stop_done() = 0;
 
   protected:
     ~FilesFixtureDevice() = default;

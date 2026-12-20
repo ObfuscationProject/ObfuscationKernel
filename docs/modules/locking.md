@@ -157,7 +157,12 @@ description, the handler takes a file reference and calls the module with
 no kernel lock held, and the module serializes itself with its own mutexes
 and spin locks. The description's last release drops the file's reference
 in its unlocked phase, so a module's `release` runs with no scheduler lock
-(it may run under the BKL at process teardown).
+(it may run under the BKL at process teardown). An interruptible wait inside
+a module call asks whether its calling thread must take a signal
+(`module-files.md` "Signals"): the pending exit flags and the signal queues'
+lock-free hint, then the signal gate (12) taken only by `try_enter`, never
+waited for: its holder may be a teardown that waits for the module's own
+mutex.
 
 **Driver-backed user mappings (GPU plan K2 row 15).** `ModuleMappingTable`
 (`ok/user/module_mappings.hpp`) takes `module_maps` (44). A fault holds the

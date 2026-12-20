@@ -495,6 +495,19 @@ Hosted models (scope=model):
   changes anything, file references balancing; the uniprocessor backends'
   page cache (keys, replacement, eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.
+- `tests/host/module_file_signal_tests.cpp` (same runner, the runtime built
+  with the signal runtime and syscall origins, "Signals"): a Linux process's
+  parked read interrupted by a caught signal (EINTR; the SA_RESTART restart
+  end to end through `step()`, then the restarted read gets the data); the
+  module's wake racing the signal (EINTR, the bytes stay queued and the next
+  read returns them); ioctls waiting in place on a completion (-ERESTARTSYS:
+  restart or EINTR, the restarted ioctl takes the completion), an
+  interruptible mutex (EINTR either way, the holder keeps it) and a wait
+  queue whose signal arrives during the wait; a blocked signal and an
+  uninterruptible wait that hold until their condition; a native process's
+  pending exit ending its wait (EINTR); the `module_call` restart family on
+  all ten profiles. `scripts/test_kernel_tasks.py` models the template side
+  (`module-services.md`).
 
 In-guest (scope=hardware), the debug kernel's `module-files` test point loads
 `ok-fixture-files` (`tests/kernel/modules/files.cpp`, `files_fixture.hpp`):
@@ -549,6 +562,18 @@ one CPU. Both markers report `lock_violations`, the violations recorded during
 their own run, which must be 0 (the `smp-locks` test point provokes
 violations on purpose earlier in the boot, so the totals are not). Concurrent free system calls on module files from user threads run
 only in the hosted race build and in a distribution's userland, not here.
+
+Signals on each profile's task platform (scope=hardware): wherever a debug
+kernel starts the native runtime, `check_module_call_signals`
+(`src/user/runtime/module_files.cpp`) runs the files fixture's
+interruptible completion wait inside a module call record for a test
+process: a completion the module's task gives after 20 ms ends it (the wait
+drives the task CPU), a pending exit ends it at once with `-ERESTARTSYS` and
+consumes nothing, an uninterruptible wait ignores the exit and times out, and
+outside a call the platform reports nothing. It prints
+`OK_MODULE_CALL_SIGNALS scope=hardware ...`. User processes taking signals
+in blocking reads and in-place waits, with and without `SA_RESTART`, in both
+personalities, are the ObfuscationOS module files gate's.
 
 ## Not yet
 
