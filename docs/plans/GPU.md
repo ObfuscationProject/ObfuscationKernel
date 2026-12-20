@@ -350,6 +350,48 @@ architecture (AGENTS.md).
 - The paired ObfuscationOS change adopts `check_module_imports` in its
   packaging step.
 
+**K2 progress** (`feat/gpu-k2`, ObfuscationKernel#42, and the stacked
+`feat/gpu-k2-mmap`; kernel `docs/modules/module-files.md`):
+
+- Done (`feat/gpu-k2`, module ABI 95, UAPI 0.18.0): decision 6
+  (`/dev/displayN` on major 240, display UAPI 2), row 12 (module character
+  devices with `/dev/dri`-style nodes, the `ModuleFileOperations` runtime
+  boundary, routing in both personalities off the kernel lock), row 13
+  (user copies for the calling process), row 14 (anonymous files, `fget`,
+  `get_file`, `fput`) and row 16 (the sysfs device records libdrm walks).
+- Done (`feat/gpu-k2-mmap`, extending the unreleased ABI 95): row 15.
+  `mmap` of a module file (`MAP_SHARED` only) makes an area; a touch asks the
+  module's `fault` for a module page frame with no lock held and installs it
+  with the attribute the profile grants; `native_module_unmap_mapping_range`
+  zaps an object's pages in every process without taking any `mm` and
+  returns after the shootdown; `munmap`, `fork`, exit, exec and `mprotect`
+  keep `map_open`/`map_close` balanced. All ten backends map module frames
+  into user space (leaf tables on x86_64, aarch64, rv64, i386; leaves plus a
+  page cache on arm32 and rv32; record refill plus the cache on loongarch64,
+  mips, mips64, ppc); no profile refuses.
+- Done: positioned I/O, `readv`/`writev`, `lseek` (`noop_llseek`) and an
+  anon_inode-style `fstat` on module files, in both personalities.
+- Evidence: hosted models (the file table, the runtime in both
+  personalities, row 15's table with a recording page-table backend and a
+  race build), the debug kernel's `module-files` test point on all ten
+  profiles, a device-page user-load probe on all ten profiles
+  (`OK_NATIVE_DEVICE_PAGES`), the runtime's start check
+  (`OK_MODULE_USER_MAPPINGS`), and the ObfuscationOS module files gate
+  (`feat/gpu-k2-gate`): a fixture module plus native and musl probes in a
+  booted guest: PASS with `mmap=pass` in both personalities on all ten
+  profiles; with `-smp 4` on x86_64 the mapping readers race 24 evicts
+  across CPUs without a stale read (`map_threads`), while the gate's
+  SCM_RIGHTS step fails intermittently on a pre-existing AF_UNIX bug (a
+  blocking `recvmsg` returns `EAGAIN`; it reproduces against `feat/gpu-k2`'s
+  SDK too).
+- Remaining: the AF_UNIX blocking `recvmsg` under SMP (above); signals
+  interrupting a module's in-place wait
+  (`-ERESTARTSYS`); device memory (BAR apertures) as a fault answer; more
+  than 256 mapping areas or 256 cached device pages on the record-refill
+  profiles; `mremap` of a module mapping; `fasync`/`SIGIO`; hardware checks
+  of the write-combining and uncached user encodings; `/dev/dri` routing for
+  real DRM drivers arrives with the OS's LinuxKPI layer.
+
 The existing OS drivers move to the K1/K3 interfaces in their own
 worktrees: virtio block, net, rng and input, and xHCI. That retires the
 hard-coded PCI windows. They are not part of the graphics stages.
