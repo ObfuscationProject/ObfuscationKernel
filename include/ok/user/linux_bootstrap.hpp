@@ -1028,6 +1028,35 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 return native::cpu_control_write(kernel, pid, description->control.index,
                                                  static_cast<uptr>(a[1] & Codec::word_mask),
                                                  static_cast<usize>(a[2] & Codec::word_mask), complete);
+    // A native module's file (docs/modules/module-files.md): positioned I/O
+    // and lseek go to the native calls, which ask the module (lseek is
+    // noop_llseek there).
+    if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
+        if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+            if (const auto *open = kernel.scheduler().open_description(slot->description); open && open->module_file)
+            {
+                if (is(Operation::lseek) || is(Operation::_llseek))
+                {
+                    const u32 whence = static_cast<u32>(a[is(Operation::_llseek) ? 4 : 2]);
+                    if (whence > 2) return -22;
+                    if (is(Operation::_llseek))
+                    {
+                        const u64 position = 0;
+                        if (!uaccess::copy_to_user(space, static_cast<uptr>(a[3] & Codec::word_mask), &position,
+                                                   sizeof(position)))
+                            return -14;
+                    }
+                    return 0;
+                }
+                constexpr usize first = Codec::profile.aligned_64bit_pairs ? 4 : 3;
+                const auto offset = Codec::decode_argument64(decoded.value(), first);
+                if (!offset || static_cast<i64>(offset.value()) < 0) return -22;
+                hw::Syscall call{static_cast<uptr>(is(Operation::pwrite64) ? syscall::Number::pwrite64
+                                                                          : syscall::Number::pread64),
+                                 {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(a[1] & Codec::word_mask),
+                                  static_cast<uptr>(a[2] & Codec::word_mask), static_cast<uptr>(offset.value()), 0, 0}};
+                return native(call, complete);
+            }
     if (is(Operation::pread64) || is(Operation::pwrite64))
         return linux_file_io::linux_positioned_io<Profile>(file_access, is(Operation::pwrite64), decoded.value());
     if (is(Operation::ftruncate) || is(Operation::ftruncate64) ||

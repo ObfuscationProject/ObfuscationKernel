@@ -60,7 +60,9 @@ struct StatCodec final
         {
             // Volatile shared files have no admitted epoch timestamps or device identity.
             // Statx reports only fields supplied by that explicit provider.
-            put(0,4,status.provider == posix::FileStatusProvider::volatile_shared_file ? 0x71f : 0x7ff);
+            // Anonymous inodes report the same fields.
+            put(0,4,status.provider == posix::FileStatusProvider::volatile_shared_file ||
+                        status.provider == posix::FileStatusProvider::anonymous_inode ? 0x71f : 0x7ff);
             put(4,4,status.block_size); put(16,4,status.link_count);
             put(20,4,status.uid); put(24,4,status.gid); put(28,2,status.mode);
             put(32,8,attributes.inode); put(40,8,status.size); put(48,8,status.blocks);
@@ -97,6 +99,16 @@ struct StatCodec final
   private:
     static Status validate(const posix::FileStatus &status)
     {
+        // An anon_inode-style status (an anonymous module file): no file type
+        // bits, no device identity, no epoch timestamps.
+        if (status.provider == posix::FileStatusProvider::anonymous_inode)
+        {
+            const auto &a = status.attributes;
+            if ((status.mode & ~0777u) || status.size || !a.has(fs::Attribute::inode) || !a.inode ||
+                a.has(fs::Attribute::special_device) || a.device.major || a.device.minor)
+                return Status::unsupported("Linux anonymous inode metadata unavailable");
+            return Status::success();
+        }
         const u32 mode_type = status.mode & 0170000u;
         const bool type_matches = (status.type == fs::NodeType::regular && mode_type == 0100000u) ||
             (status.type == fs::NodeType::directory && mode_type == 0040000u) ||

@@ -138,9 +138,10 @@ After the ordinary permission check:
 | `read`, `write` | `module_file_io` before the display, desktop, PTY and pipe paths | through the shared native `read`/`write` |
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
 | `mmap` | `module_file_mmap` (row 15) before the display path, under the kernel lock like every file mapping | through the shared native `mmap` |
-| `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | through the shared native calls |
+| `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | forwarded to the native calls with the decoded 64-bit offset |
 | `readv`, `writev` | one module `read`/`write` per segment, the position advancing by what moved (Linux's `do_loop_readv_writev`); only the first segment of a blocking read parks, a later `-EAGAIN` or short transfer ends the call | same |
-| `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | same |
+| `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | `lseek` and `_llseek` the same in the adapter (`_llseek` stores 0) |
+| `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
 
 A module file is never a console, terminal, pipe or socket, so no other path

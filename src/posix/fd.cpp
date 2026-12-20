@@ -1340,7 +1340,8 @@ Result<FileStatus> PosixService::fstat(Fd fd) const
         attributes.inode = fs::anonymous_module_file_inode;
         attributes.mark(fs::Attribute::inode);
         return FileStatus{.type = fs::NodeType::regular, .size = 0, .mode = 0600u, .uid = 0, .gid = 0,
-                          .link_count = 1, .block_size = fs::metadata_block_size, .attributes = attributes};
+                          .link_count = 1, .block_size = fs::metadata_block_size, .attributes = attributes,
+                          .provider = FileStatusProvider::anonymous_inode};
     }
     if (entry->node == nullptr)
     {
