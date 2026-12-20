@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 93`;
+- `abi_version`, currently `kernel_module_abi_version == 95`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 93 with public UAPI 0.17.0 and SDK manifest
+The current contract is module ABI 95 with public UAPI 0.18.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,38 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI95 (`feat/gpu-k2`, GPU plan stage K2 rows 12, 13, 14 and 16 and decision
+6, paired with OS `feat/gpu-k2`) changes exported declarations against ABI94
+(`git diff 837806e.. -- include/`, feat/gpu-k1). Public UAPI 0.18.0 with
+display UAPI version 2.
+
+- Module files (`module-files.md`). New `ok/core/module_files.hpp`: 17 new
+  kernel exports, `native_module_register_chrdev` through
+  `native_module_sysfs_device`; the ABI types `ModuleFile`, `ModuleCall`,
+  `ModuleCallFlags`, `ModuleFileOperations` (virtual), `ModuleCharRegion`
+  (opaque), `ModuleBus`, `ModuleSysfsDevice`. `ok/core/module_services.hpp`
+  includes it.
+- New kernel headers `ok/fs/module_file_table.hpp` (`ModuleFileTable`,
+  `kernel_module_files`, `bind_module_files`), `ok/fs/module_device.hpp`
+  (`ModuleDevice`) and `ok/sched/module_file_handle.hpp`
+  (`ModuleFileHandle`). `fs::Node` gains the virtual `module_device()`, so
+  every node's vtable grows. `sched::OpenFileDescription` gains
+  `module_file`. `fs::DeviceFileSystem` gains module node and directory
+  members and `attach_module_files`; `fs::CpuSysFileSystem` gains the device
+  part (`PartKind`, `DevicePart`) and `attach_module_files`, so both
+  constinit objects the distribution defines grow. `PosixService` gains
+  `install_module_file` and `module_file_of`. `smp::LockRank` gains
+  `module_files` (45).
+- Display UAPI version 2: `/dev/displayN` moves from 226:N to 240:N
+  (`OK_DISPLAY_NODE_MAJOR`, `fs::display_major`, `fs::drm_major`); records
+  and requests are unchanged. `OK_UAPI_VERSION_MINOR` is 18.
+
+The branch was developed over ABI94 and restacked onto 95 at merge. Every
+exported marker, the exporter's validators and manifest, the compile-time
+assertions and the SDK contract tests move to 95, refuse 84 to 94 and 96, and
+keep refusing the older values they listed; the UAPI checks refuse 0.17 and
+0.19. The OS requires 95 and 0.18.0.
 
 ABI94 (`feat/gpu-k1`, GPU plan stage K1 rows 1, 2, 3 and 6, the module
 import contract and the blocking contexts of rows 8 to 11, paired with OS

@@ -35,6 +35,7 @@
 #include "module_services_checks.hpp"
 #include "module_mappings_checks.hpp"
 #include "module_tasks_checks.hpp"
+#include "module_files_checks.hpp"
 #include "ext4_durable_checks.hpp"
 #include <array>
 #include <span>
@@ -604,6 +605,11 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     }
     if (auto status = runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu",
                                           check_native_module_tasks(kernel));
+        !status.ok())
+    {
+        return status;
+    }
+    if (auto status = runner.check_status("module-files", "chrdev-anon-sysfs", check_native_module_files(kernel));
         !status.ok())
     {
         return status;

@@ -11,7 +11,7 @@ own display and keyboard paths remain only as the text rescue console.
 
 | Piece | Where |
 | --- | --- |
-| UAPI records, ioctl numbers, versions | `include/ok/uapi/display.h`, `include/ok/uapi/input.h` (version 1) |
+| UAPI records, ioctl numbers, versions | `include/ok/uapi/display.h` (version 2), `include/ok/uapi/input.h` (version 1) |
 | Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v1`) |
 | seat0 state | `include/ok/display/seat.hpp` (`ok::display::Seat`), instance in `src/driver/display_seat.cpp` |
 | Module device attachment | `src/core/display_attach.cpp` (`attach_module_scanout`, `attach_module_input`) |
@@ -32,9 +32,14 @@ eight input devices; there is no detach yet.
 
 ## Nodes and calls
 
-`/dev/displayN` (226:N), `/dev/input/eventN` (13:64+N) and `/dev/seat0`
+`/dev/displayN` (240:N), `/dev/input/eventN` (13:64+N) and `/dev/seat0`
 (10:242) are listed and looked up only while seat0 has the device; without
-display hardware the device filesystem is unchanged. Opening is the ordinary
+display hardware the device filesystem is unchanged. Display UAPI version 2 (public UAPI 0.18.0) moved `/dev/displayN` off 226,
+Linux's DRM major, to `OK_DISPLAY_NODE_MAJOR` (240, from Linux's
+local/experimental range): libdrm and other Linux programs recognise DRM
+nodes by major 226, which now belongs to the module character devices under
+`/dev/dri` (GPU plan decision 6, `module-files.md`). The records and request
+numbers did not change. Opening is the ordinary
 devfs open; ioctl, read and mmap on these descriptors go to
 `src/user/runtime/display.cpp` before the terminal and file paths.
 

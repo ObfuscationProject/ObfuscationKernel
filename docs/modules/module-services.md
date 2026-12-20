@@ -17,7 +17,7 @@ DMA and contexts that can sleep.
 | 9 Timers, `msleep` | done (tick resolution) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
 | 10 Mutexes, wait queues, completions | done | `native_module_wait_event`, `_wake_up`, `_complete`, `_complete_all`, `_wait_for_completion`, `_try_wait_for_completion`, `_mutex_lock`, `_mutex_trylock`, `_mutex_unlock` |
 | 11 RCU support | done | `native_module_rcu_read_lock`, `_rcu_read_unlock`, `_synchronize_rcu`, `_call_rcu`, `_rcu_barrier` |
-| 13 User copies | moved to K2 | needs a calling process, which K2's module character devices supply (below) |
+| 13 User copies | done in K2 (`module-files.md`) | `native_module_copy_from_user`, `_copy_to_user`, `_get_user`, `_put_user`, `_user_range`, for the process a module file operation runs for |
 
 The declarations live in `ok/core/module_services.hpp`. The implementation
 is `ok::memory::ModuleMemory` (`ok/memory/module_memory.hpp`,
@@ -511,6 +511,9 @@ scope=hardware ...`; `scripts/qemu_test.py` requires it on all ten
 profiles.
 
 ### Row 13: user copies move to K2
+
+(Done in K2: `module-files.md`. The calling process is the `ModuleCall` each
+module file operation receives.)
 
 Module code runs only from the loader (`init`, `exit`, at boot or from
 `load_module`), from published device interfaces called by the kernel,

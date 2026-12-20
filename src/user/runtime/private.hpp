@@ -507,6 +507,10 @@ struct PollWait
     // Set by its last arm: a watched source has no channel entry (no channel
     // covers it, or the pool was exhausted) and a timer re-evaluates it.
     bool unwatched{};
+    // Set by its last arm: a module file is watched, whose producer (module
+    // code) owes no wake marks, so the exact poll audit skips this wait
+    // (docs/modules/module-files.md).
+    bool unaudited{};
 };
 using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1>;
 constexpr usize poll_object_pages = (sched::max_processes + PollObjectsLayout::slots_per_page - 1) /
@@ -950,6 +954,19 @@ bool display_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std
                   i64 &result);
 // An exiting process's seat lease ends and its dumb buffers are destroyed.
 Status retire_display_owner(sched::ProcessId pid);
+// module_files.cpp: descriptors naming a native module's file
+// (docs/modules/module-files.md). Each returns false when the descriptor
+// names no module file; the module runs with no kernel lock held.
+bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                       i64 &result);
+bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                    bool writing, bool &complete, i64 &result);
+bool module_file_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
+                      i64 &result);
+// The device_read channel a poll of a module file watches; 0 for another description.
+[[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription &description);
+// The module's ready mask for a description; false when it names no module file.
+bool module_file_poll_events(Kernel &kernel, u16 description, u16 &events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                          bool &complete);

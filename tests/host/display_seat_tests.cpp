@@ -446,7 +446,8 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
     auto *display = devfs.root().lookup("display0");
     CHECK(display && display->display_node() == (fs::DisplayNode{fs::DisplayNodeKind::display, 0}));
     auto metadata = display->metadata();
-    CHECK(metadata.type == fs::NodeType::device && metadata.attributes.special == (fs::FilesystemDevice{226, 0}));
+    CHECK(metadata.type == fs::NodeType::device && metadata.attributes.special == (fs::FilesystemDevice{240, 0}));
+    CHECK(fs::display_major == OK_DISPLAY_NODE_MAJOR && fs::display_major != fs::drm_major);
     CHECK(!devfs.root().lookup("display1"));
     auto *seat = devfs.root().lookup("seat0");
     CHECK(seat && seat->display_node().kind == fs::DisplayNodeKind::seat);

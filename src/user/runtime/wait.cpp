@@ -141,6 +141,7 @@ struct ChannelScan
     PollChannels channels{};
     usize count{};
     bool unwatched{};
+    bool unaudited{}; // A module file is watched (module-files.md).
     u64 deadline{}; // The earliest timerfd expiration a watched descriptor waits for; 0 none.
 };
 void add_channel(PollChannels &channels, usize &count, bool &unwatched, sched::ThreadWaitReason reason, u64 key)
@@ -174,7 +175,13 @@ void description_channels(Kernel &kernel, const PollWait &wait, u16 id, u16 requ
     const auto *description = scheduler.open_description(id);
     if (!description || !description->references) return;
     const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
-    if (description->native_tcp_handle)
+    if (description->module_file)
+    {
+        // The module wakes the file's channel (native_module_file_wake).
+        add_channel(channels, count, unwatched, Reason::device_read, module_file_wait_key(*description));
+        scan.unaudited = true;
+    }
+    else if (description->native_tcp_handle)
     {
         const net::ServiceScope net;
         if (const auto key = kernel.native_tcp_waits().poll_channel(description->native_tcp_handle))
@@ -297,6 +304,7 @@ Result<usize> arm_poll(Kernel &kernel, sched::ThreadControlBlock &thread, memory
     for (usize i = 0; i < count; ++i)
         if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key)) linked = false;
     wait.unwatched = channel_less || !linked;
+    wait.unaudited = scan.unaudited;
     if (wait.unwatched)
     {
         // No wake reaches a source without an entry: re-evaluate on a timer.
@@ -386,6 +394,24 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
                 u16 result = desktop_events & (OK_POLLERR | OK_POLLHUP);
                 if (desktop_events & OK_POLLIN) result |= requested & (OK_POLLIN | wait.read_normal);
                 if (desktop_events & OK_POLLOUT) result |= requested & (OK_POLLOUT | wait.write_normal);
+                entry.revents = static_cast<i16>(result);
+                if (wait.select_sets)
+                {
+                    const auto bit = u32{1} << entry.fd;
+                    if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
+                    { wait.ready_sets[0] |= bit; ++count; }
+                    if ((result & (OK_POLLOUT | OK_POLLERR)) && (wait.sets.interests[1] & bit))
+                    { wait.ready_sets[1] |= bit; ++count; }
+                }
+                else count += entry.revents != 0;
+                continue;
+            }
+            if (u16 module_events{}; module_file_poll_events(kernel, wait.descriptions[i], module_events))
+            {
+                // A module file: its module's poll answers (module_files.cpp).
+                u16 result = module_events & (OK_POLLERR | OK_POLLHUP);
+                if (module_events & OK_POLLIN) result |= requested & (OK_POLLIN | wait.read_normal);
+                if (module_events & OK_POLLOUT) result |= requested & (OK_POLLOUT | wait.write_normal);
                 entry.revents = static_cast<i16>(result);
                 if (wait.select_sets)
                 {
@@ -1216,6 +1242,8 @@ void audit_probed_poll(Kernel &kernel, sched::ThreadRef chosen)
     // A source with no channel entry is re-evaluated by its retry timer, not
     // woken: readiness there is no missing wake.
     if (wait.unwatched) return;
+    // Module code owes no wake marks: its commit is invisible to the audit.
+    if (wait.unaudited) return;
     const auto ready = poll_ready(kernel, wait);
     if (ready && ready.value() == 0) return;
     // Exact (spec 4.10). A producer marks the channel (or its change flag

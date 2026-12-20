@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Hosted models of module files (GPU plan K2 rows 12, 13, 14 and 16; docs/modules/module-files.md).
+
+1. tests/host/module_files_tests.cpp: the module file table alone (regions, majors,
+   nodes, file references and the one release, stale and forged handles, unload
+   holds, the sysfs view), plus a race build (OK_HOSTED_LOCK_MODEL, OK_LOCK_DEBUG)
+   with host threads standing in for CPUs.
+2. tests/host/module_files_runtime_tests.cpp: the actual Linux bootstrap and
+   native runtime with a hosted user-copy backend: opens of /dev/dri nodes in both
+   personalities, ioctl with user copies, read/write with a parked read, poll and
+   epoll, anonymous files with fget, dup, SCM_RIGHTS, close and exit.
+
+scope=model: no CPU trap, no page table, no module image; the in-guest
+module-files test point and the ObfuscationOS userland gate are the execution
+checks.
+"""
+import argparse
+import os
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
+    parser.add_argument("--sanitize", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    cxx = shlex.split(args.cxx)
+    flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []
+    warnings = ["-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror"]
+    with tempfile.TemporaryDirectory(prefix="ok-module-files-") as directory:
+        for name, defines in (("module-files", []),
+                              ("module-files-race", ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread"])):
+            output = Path(directory) / name
+            subprocess.run([*cxx, *warnings, "-fno-exceptions", *flags, *defines, f"-I{root / 'include'}",
+                            str(root / "tests/host/module_files_tests.cpp"), "-o", str(output)], check=True)
+            subprocess.run([str(output)], check=True)
+        sources = [root / "tests/host/module_files_runtime_tests.cpp"]
+        for part in ("core", "rescue", "driver", "fs", "gui", "interrupt", "ipc", "memory",
+                     "net", "posix", "sched", "smp", "syscall", "user"):
+            sources.extend(path for path in sorted((root / "src" / part).rglob("*.cpp"))
+                           if path.name not in ("entry.cpp", "kernel_main.cpp", "runtime.cpp")
+                           and path.parent.name != "runtime")
+        sources.extend(root / path for path in ("src/arch/arch.cpp", "src/arch/terminal_power.cpp",
+                                                "src/arch/x86_64/ops.cpp"))
+        runtime = Path(directory) / "module-files-runtime"
+        subprocess.run([*cxx, *warnings, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
+                        "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
+                        *(str(path) for path in sources), "-o", str(runtime)], check=True)
+        subprocess.run([str(runtime)], check=True)
+
+
+if __name__ == "__main__":
+    main()

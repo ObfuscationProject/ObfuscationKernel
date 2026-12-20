@@ -68,6 +68,7 @@ has them all.
 | 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
+| 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
@@ -146,6 +147,17 @@ are never held across a wake; timer and RCU callbacks run with no lock held;
 IPIs to the task CPU are sent after every lock is dropped; no lock is held
 across a task switch.
 
+**Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
+`module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
+must not follow `OK_ARCH_SMP_START`, which the SDK does not define); no module operation runs under it and wakes are
+sent after it is dropped. A descriptor call on a module file (ioctl, read,
+write) is a free call even beside sibling threads: the route pins the
+description, the handler takes a file reference and calls the module with
+no kernel lock held, and the module serializes itself with its own mutexes
+and spin locks. The description's last release drops the file's reference
+in its unlocked phase, so a module's `release` runs with no scheduler lock
+(it may run under the BKL at process teardown).
+
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
 
@@ -216,6 +228,7 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a call in progress or a console descriptor;
    - a display, input or seat descriptor (seat0's lease, buffers, present
      and input queues are BKL state; `docs/modules/display-input.md`);
+     a module file never bails out (`module-files.md`);
    - a signal mask for ppoll or pselect6;
    - another thread's affinity.
 

@@ -719,10 +719,13 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         // Display, input and seat nodes (docs/modules/display-input.md): the
         // UAPI records are fixed-width and its request numbers are its own,
         // the same for both personalities; the native route answers.
+        // A native module's file (docs/modules/module-files.md) takes the raw
+        // request and argument word the same way; the module interprets them.
         if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0])));
             slot && slot->used)
             if (const auto *open = kernel.scheduler().open_description(slot->description);
-                open && open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)
+                open && (open->module_file ||
+                         (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
             {
                 hw::Syscall call{static_cast<uptr>(syscall::Number::ioctl),
                                  {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(static_cast<u32>(a[1])),

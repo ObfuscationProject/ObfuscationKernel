@@ -182,10 +182,21 @@ def make_smp_output(arch: str, smp_line: str | None, tlb_line: "str | None | obj
     if tlb_line is _DEFAULT_TLB:
         tlb_line = QEMU_TLB_LINES.get(arch)
     output = make_output(arch) + "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
-    return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line)) if line)
+    return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line),
+                                                     smp_files_line(arch, smp_line)) if line)
 
 
 SMP_MODULE_SHOOTDOWN = {"x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
+
+
+def smp_files_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
+    """The OK_SMP_MODULE_FILES line an SMP profile prints after bring-up, for the CPU count of `smp_line`."""
+    match = re.search(r"\bcpus=(\d+)", smp_line or "")
+    if arch not in SMP_MODULE_SHOOTDOWN or not match:
+        return None
+    fields = {"scope": "hardware", "cpus": match.group(1), "rounds": "400", "files": "1201", "releases": "1201",
+              "lock_violations": "0", "race": "pass", **overrides}
+    return "OK_SMP_MODULE_FILES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
 def smp_module_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
@@ -259,6 +270,14 @@ def module_tasks_line(arch: str, **overrides: str) -> str:
     return "OK_MODULE_TASKS " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
 
 
+def module_files_line(arch: str, **overrides: str) -> str:
+    fields = {"scope": "hardware", "arch": arch, "chrdev": "pass", "nodes": "pass", "open": "pass", "ioctl": "pass",
+              "read": "pass", "poll": "pass", "release": "pass", "unload_hold": "pass", "anon": "pass",
+              "fget": "pass", "dup": "pass", "sysfs": "pass", "dynamic_major": "254", "refusals": "14",
+              "lock_violations": "0", "frames": "balanced", **overrides}
+    return "OK_MODULE_FILES " + " ".join(f"{key}={value}" for key, value in fields.items() if value != "")
+
+
 def power_platform_line(arch: str) -> str:
     if arch not in qemu_test.POWER_PLATFORM:
         return ""
@@ -269,7 +288,7 @@ def power_platform_line(arch: str) -> str:
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
                 module_loader: str | None = None, module_services: str | None = None,
                 module_mappings: str | None = None, module_tasks: str | None = None,
-                power_platform: str | None = None) -> str:
+                power_platform: str | None = None, module_files: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -309,6 +328,8 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
         lines.append(module_mappings if module_mappings is not None else module_mappings_line(arch))
     if module_tasks != "":
         lines.append(module_tasks if module_tasks is not None else module_tasks_line(arch))
+    if module_files != "":
+        lines.append(module_files if module_files is not None else module_files_line(arch))
     power_platform = power_platform if power_platform is not None else power_platform_line(arch)
     if power_platform != "":
         lines.append(power_platform)
@@ -416,6 +437,24 @@ class QemuRunnerValidationTests(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 code = qemu_test.validate_output("ppc", make_output("ppc", module_tasks=line), 0, False)
+            self.assertEqual(code, 14, line)
+
+    def test_module_files_marker_is_required(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = qemu_test.validate_output("loongarch64", make_output("loongarch64", module_files=""), 0, False)
+        self.assertEqual(code, 14)
+        self.assertIn("did not report OK_MODULE_FILES", stderr.getvalue())
+
+    def test_module_files_marker_must_pass_every_check(self) -> None:
+        for line in (module_files_line("arm32", sysfs="fail"), module_files_line("arm32", release=""),
+                     module_files_line("arm32", refusals="13"), module_files_line("arm32", frames="leaked"),
+                     module_files_line("arm32", dynamic_major="240"), module_files_line("arm32", scope="model"),
+                     module_files_line("arm32", lock_violations="1"), module_files_line("arm32", lock_violations=""),
+                     module_files_line("rv32")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = qemu_test.validate_output("arm32", make_output("arm32", module_files=line), 0, False)
             self.assertEqual(code, 14, line)
 
     def test_module_loader_marker_requires_the_import_contract_refusals(self) -> None:
@@ -586,6 +625,21 @@ class QemuRunnerValidationTests(unittest.TestCase):
                     code, _, stderr = self.validate_smp(arch, output, 2)
                     self.assertEqual(code, 14, stderr)
                     self.assertIn("OK_SMP_MODULE_SERVICES", stderr)
+
+    def test_smp_profiles_require_the_module_files_race(self) -> None:
+        for arch in qemu_test.SMP_QEMU_ARCHES:
+            line = "OK_SMP scope=hardware cpus=2 online=2 ap_start=psci ipi=pass"
+            if arch in qemu_test.TSC_SYNC_QEMU_ARCHES:
+                line = tsc_lines(1) + line + " tsc=sync"
+            good = make_smp_output(arch, line, QEMU_TLB_LINES[arch])
+            for broken in ("", smp_files_line(arch, line, race="fail"), smp_files_line(arch, line, releases="1200"),
+                           smp_files_line(arch, line, lock_violations="1"), smp_files_line(arch, line, cpus="1"),
+                           smp_files_line(arch, line, files="0", releases="0")):
+                with self.subTest(arch=arch, broken=broken):
+                    output = good.replace(smp_files_line(arch, line) + "\n", broken + "\n" if broken else "")
+                    code, _, stderr = self.validate_smp(arch, output, 2)
+                    self.assertEqual(code, 14, stderr)
+                    self.assertIn("OK_SMP_MODULE_FILES", stderr)
 
     def test_smp_profiles_require_every_cpu_online_with_ipi(self) -> None:
         for arch in qemu_test.SMP_QEMU_ARCHES:

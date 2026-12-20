@@ -317,6 +317,7 @@ local function build_module_fixtures(target)
         {name = "memory", source = "memory.cpp"},
         {name = "mappings", source = "mappings.cpp"},
         {name = "tasks", source = "tasks.cpp"},
+        {name = "files", source = "files.cpp"},
     }
     for _, fixture in ipairs(fixtures) do
         local name = fixture.name

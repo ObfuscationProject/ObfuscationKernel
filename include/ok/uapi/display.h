@@ -2,7 +2,7 @@
 #define OK_UAPI_DISPLAY_H
 
 /*
- * Display UAPI, version 1 (docs/modules/display-input.md). Fixed-width records
+ * Display UAPI, version 2 (docs/modules/display-input.md). Fixed-width records
  * with a size prefix; no pointers, no C++ types, the same layout on every
  * profile.
  *
@@ -28,7 +28,14 @@
 
 #include <stdint.h>
 
-#define OK_DISPLAY_UAPI_VERSION 1
+#define OK_DISPLAY_UAPI_VERSION 2
+
+/*
+ * Device numbers. Version 2 moved /dev/displayN from 226:N (Linux's DRM
+ * major, which now belongs to /dev/dri) to OK_DISPLAY_NODE_MAJOR:N, a major
+ * of Linux's local/experimental range. Records and requests are unchanged.
+ */
+#define OK_DISPLAY_NODE_MAJOR 240U
 
 #define OK_DISPLAY_FORMAT_XRGB8888 1U
 #define OK_DISPLAY_FORMAT_ARGB8888 2U /* reserved; no backend scans out alpha */

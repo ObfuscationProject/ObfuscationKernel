@@ -14,6 +14,7 @@ constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inod
 constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
 constexpr std::string_view input_names[]{"event0", "event1", "event2", "event3", "event4", "event5", "event6", "event7"};
 static_assert(std::size(display_names) == display_node_capacity && std::size(input_names) == input_node_capacity);
+static_assert(display_major == OK_DISPLAY_NODE_MAJOR, "the display UAPI names the display node major");
 
 constexpr TerminalNodeKind terminal_kind(Kind kind)
 {
@@ -145,7 +146,9 @@ Status DeviceFileSystem::Device::write(usize, std::span<const std::byte>)
 
 Metadata DeviceFileSystem::Directory::metadata() const
 {
-    return directory_metadata(directory_inode, owner_.input_root_.present() ? 2 : 1); // pts and input.
+    u32 subdirectories = owner_.input_root_.present() ? 2 : 1; // pts and input.
+    for (const auto &directory : owner_.module_directories_) subdirectories += !directory.name().empty();
+    return directory_metadata(directory_inode, subdirectories);
 }
 
 // Every /dev directory fits one listing page.
@@ -177,6 +180,22 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
         if (auto status = seat_entry.name.assign(seat_nodes[index]->name()); !status) return status;
         seat_entry.metadata = seat_nodes[index]->metadata();
     }
+    // Module nodes without a directory, then module directories.
+    auto add = [&](const Node &node) -> Status {
+        if (listing.count == listing.entries.size()) return Status::success();
+        const auto name = node.name();
+        if (name.empty()) return Status::success(); // Withdrawn meanwhile.
+        auto &module_entry = listing.entries[listing.count++];
+        if (auto status = module_entry.name.assign(name); !status) return status;
+        module_entry.metadata = node.metadata();
+        return Status::success();
+    };
+    for (const auto &node : owner_.module_nodes_)
+        if (node.directory() == -1)
+            if (auto status = add(node); !status) return status;
+    for (const auto &directory : owner_.module_directories_)
+        if (!directory.name().empty())
+            if (auto status = add(directory); !status) return status;
     return result;
 }
 
@@ -195,6 +214,8 @@ Node *DeviceFileSystem::Directory::lookup(std::string_view child)
         if (display.name() == child) return display.present() ? &display : nullptr;
     if (child == owner_.seat_.name()) return owner_.seat_.present() ? &owner_.seat_ : nullptr;
     if (child == owner_.input_root_.name()) return owner_.input_root_.present() ? &owner_.input_root_ : nullptr;
+    if (const auto node = owner_.modules_->find_node(-1, child)) return &owner_.module_nodes_[*node];
+    if (const auto directory = owner_.modules_->find_directory(child)) return &owner_.module_directories_[*directory];
     return nullptr;
 }
 
@@ -351,6 +372,88 @@ Node *DeviceFileSystem::InputDirectory::lookup(std::string_view child)
     if (child == "..") return &owner_.root_;
     for (auto &device : owner_.inputs_)
         if (device.name() == child) return device.present() ? &device : nullptr;
+    return nullptr;
+}
+
+// Module nodes (docs/modules/module-files.md): inodes above the kernel's own
+// (major * 256 + minor), so a module major never aliases a kernel node.
+namespace
+{
+constexpr u64 module_node_inode_base = 0x10000, module_directory_inode_base = 0x8;
+} // namespace
+
+std::string_view DeviceFileSystem::ModuleNode::name() const
+{
+    return owner_.modules_->node_name(index_);
+}
+
+i32 DeviceFileSystem::ModuleNode::directory() const
+{
+    const auto view = owner_.modules_->node(index_);
+    return view.used ? view.directory : -2;
+}
+
+Metadata DeviceFileSystem::ModuleNode::metadata() const
+{
+    const auto view = owner_.modules_->node(index_);
+    const FilesystemDevice number{view.major, view.minor};
+    return device_metadata(module_node_inode_base + u64{view.major} * 256 + view.minor, number, view.mode, 0, 0);
+}
+
+// A reference kept across the node's withdrawal is stale: ENOENT.
+Result<Metadata> DeviceFileSystem::ModuleNode::query_metadata() const
+{
+    if (!owner_.modules_->node(index_).used) return Status::not_found("module node was withdrawn");
+    return metadata();
+}
+
+ModuleDevice DeviceFileSystem::ModuleNode::module_device() const
+{
+    const auto view = owner_.modules_->node(index_);
+    return view.used ? ModuleDevice{view.major, view.minor, index_} : ModuleDevice{};
+}
+
+std::string_view DeviceFileSystem::ModuleDirectory::name() const
+{
+    return owner_.modules_->directory_name(index_);
+}
+
+Metadata DeviceFileSystem::ModuleDirectory::metadata() const
+{
+    return directory_metadata(module_directory_inode_base + index_, 0);
+}
+
+Result<DirectoryListing> DeviceFileSystem::ModuleDirectory::list(DirectoryReadIntent) const
+{
+    Result<DirectoryListing> result{std::in_place};
+    auto &listing = result.value();
+    for (const auto &node : owner_.module_nodes_)
+    {
+        if (node.directory() != static_cast<i32>(index_)) continue;
+        const auto name = node.name();
+        if (name.empty()) continue;
+        auto &entry = listing.entries[listing.count++];
+        if (auto status = entry.name.assign(name); !status) return status;
+        entry.metadata = node.metadata();
+    }
+    return result;
+}
+
+Result<FixedString<96>> DeviceFileSystem::ModuleDirectory::directory_path(const Node &root) const
+{
+    FixedString<96> path;
+    if (&root == this) return path;
+    if (&root != &owner_.root_) return Status::not_found("directory is outside this root");
+    if (auto status = path.append('/'); !status) return status;
+    if (auto status = path.append(name()); !status) return status;
+    return path;
+}
+
+Node *DeviceFileSystem::ModuleDirectory::lookup(std::string_view child)
+{
+    if (child == "..") return &owner_.root_;
+    if (const auto node = owner_.modules_->find_node(static_cast<i32>(index_), child))
+        return &owner_.module_nodes_[*node];
     return nullptr;
 }
 } // namespace ok::fs
