@@ -22,6 +22,9 @@ struct Space
     usize leaves{};
 };
 constinit SpaceTable<Space> spaces;
+// Driver-backed pages (execution.hpp), keyed by their space's root table: the
+// leaves hold their translations and user copies find them here.
+constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{false};
 bool entering{false};
 
@@ -32,7 +35,8 @@ Space *lookup(const AddressSpace &space)
 const PageMapping *mapping(const Space &space, uptr address)
 {
     const auto *page = space.mappings.find(address);
-    return page && page->flags ? page : nullptr;
+    if (page && page->flags) return page;
+    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.root), address);
 }
 u32 table_entry(const Table &table)
 {
@@ -220,6 +224,58 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
     asm volatile("fence rw,rw\nfence.i" ::: "memory");
     return Status::success();
 }
+// The leaf entry of a user page under `root`, allocating its leaf table when
+// `leaves` is given; nullptr if it has none.
+static u32 *leaf_slot(Table &root, uptr address, usize *leaves)
+{
+    auto &directory_entry = root.entries[address >> 22];
+    if ((directory_entry & pte_valid) == 0)
+    {
+        if (!leaves) return nullptr;
+        auto table = allocate_table();
+        if (!table) return nullptr;
+        directory_entry = table_entry(*table.value());
+        ++*leaves;
+    }
+    return &reinterpret_cast<Table *>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
+}
+static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry &entry)
+{
+    if (auto *leaf = leaf_slot(*reinterpret_cast<Table *>(entry.key), entry.page.virtual_address, nullptr))
+        *leaf = 0;
+}
+// Driver-backed pages (execution.hpp). The leaf takes the translation and the
+// cache the record user copies read; native entry executes sfence.vma. Sv32
+// has no page attribute: RAM pages are cached.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::invalid_argument("stale native address space");
+    if (!admissible(page) || page.flags == 0)
+        return Status::invalid_argument("invalid driver-backed user page");
+    if (stored->mappings.find(page.virtual_address))
+        return Status::already_exists("a record describes this user page");
+    if (device_pages.find(reinterpret_cast<uptr>(stored->root), page.virtual_address))
+        return Status::already_exists("driver-backed user page already has a translation");
+    auto *leaf = leaf_slot(*stored->root, page.virtual_address, &stored->leaves);
+    if (leaf == nullptr)
+        return Status::no_memory("driver-backed user page has no leaf table");
+    const auto displaced = device_pages.insert(reinterpret_cast<uptr>(stored->root), page);
+    if (displaced.key) clear_device_leaf(displaced);
+    *leaf = leaf_entry(page);
+    asm volatile("fence rw,rw" ::: "memory");
+    return Status::success();
+}
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr || pages == 0)
+        return usize{0};
+    const auto cleared = device_pages.clear(reinterpret_cast<uptr>(stored->root), address, pages, clear_device_leaf);
+    asm volatile("fence rw,rw" ::: "memory");
+    return cleared;
+}
 Status destroy_space(AddressSpace &space)
 {
     if (entering)
@@ -227,6 +283,7 @@ Status destroy_space(AddressSpace &space)
     auto *stored = lookup(space);
     if (stored == nullptr)
         return Status::invalid_argument("stale native address space");
+    device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto &) {});
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);
     space = {};

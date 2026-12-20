@@ -1,4 +1,5 @@
 #include "ok/arch/execution.hpp"
+#include "device_pages_probe.hpp"
 #include "execution_table_pages.hpp"
 namespace hw = ok::arch::execution;
 using namespace ok;
@@ -170,6 +171,18 @@ extern "C" [[noreturn]] void kernel_main()
     trap = hw::enter(space, frame);
     while (trap && trap.value().kind == hw::TrapKind::timer) trap = hw::enter(space, frame);
     check(trap && trap.value().kind == hw::TrapKind::syscall && hw::syscall(frame).number == 65, "unmapped stack");
+    {
+        // Driver-backed user pages (GPU plan K2 row 15).
+        const auto failed = test::device_pages::check(space, [&](uptr sp) {
+            auto frame = hw::initial_frame(address(ok_la_probe_read), sp);
+            auto trap = hw::enter(space, frame);
+            while (trap && trap.value().kind == hw::TrapKind::timer) trap = hw::enter(space, frame);
+            check(trap.ok(), "device page entry");
+            return test::device_pages::Result<hw::Trap>{trap.value(), hw::syscall(frame).arguments[0]};
+        });
+        check(failed.empty(), failed.data());
+        emit("OK_NATIVE_DEVICE_PAGES scope=hardware insert=pass user_load=pass clear=pass fault=pass reinsert=pass\n");
+    }
     const auto stale = space;
     check(hw::destroy_space(space).ok() && !hw::user_range(stale, hw::user_begin, 1), "stale");
 #if defined(OK_NATIVE_KERNEL_FAULT)

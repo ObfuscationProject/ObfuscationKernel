@@ -39,7 +39,28 @@ struct PageMapping
     // Runtime bookkeeping that backends ignore: write access is intended but
     // withheld from `flags` while the private frame is shared copy-on-write.
     u8 copy_on_write{0};
+    // The memory attribute (memory::MappingAttribute: 0 cached, 1
+    // write-combining, 2 uncached). Records are always cached; a driver-backed
+    // page (insert_device_page) carries what device_page_attribute granted.
+    u8 attribute{0};
 };
+
+// The attribute a driver-backed user page gets on this profile for a request
+// (0 cached, 1 write-combining, 2 uncached), following the kernel mapping
+// grant table (ok/arch/kernel_mappings.hpp): x86_64 (PAT), aarch64 (MAIR),
+// ppc (WIMGE) and loongarch64 (MAT) express all three; MIPS has cached and
+// uncached; the rest map RAM pages cached (their memory map decides).
+[[nodiscard]] constexpr u8 device_page_attribute(u8 requested)
+{
+    if (requested > 2) return 2;
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__powerpc__) || defined(__PPC__) || defined(__loongarch64)
+    return requested;
+#elif defined(__mips__)
+    return requested ? u8{2} : u8{0};
+#else
+    return 0;
+#endif
+}
 
 // Contiguous records in strictly ascending virtual-address order. A backend
 // may retain the view while the address space it created from it exists: the
@@ -183,6 +204,36 @@ Status remap(const AddressSpace &space, const PageMapping &mapping);
 // Records without access (PROT_NONE) are skipped; every other one needs its
 // translation. The same writer contract as remap().
 Status protect(const AddressSpace &space, MappingView mappings);
+
+// Driver-backed user pages (GPU plan K2 row 15, docs/modules/module-files.md):
+// translations that no record describes, for frames a native module supplies
+// when a process touches a page of a module file mapping. A space built from
+// records (create_space) holds none, so a replacement drops them and the next
+// access faults again.
+//
+// insert_device_page() installs the translation of one page that has none
+// (`page.flags` nonzero, `page.attribute` from device_page_attribute; the
+// frame is kernel RAM the backend addresses like a record's). It allocates a
+// leaf table when the page needs one. The caller holds the owning process's
+// mm and the module mappings lock (module_maps), which orders it against
+// clear_device_pages(). A user access may take a stale "not present" fault
+// once more; the runtime resumes it.
+//
+// clear_device_pages() removes the driver-backed translations of
+// [address, address + pages * page_size) and returns how many it found. The
+// caller holds module_maps but not mm: it is the one translation writer that
+// runs beside mm holders, and touches no record's translation. Where other
+// CPUs run (x86_64, aarch64, rv64) the TLB generation moves here and the
+// caller runs quiesce_root(space.root) after dropping its locks; only then has
+// every CPU and kernel window stopped using the old frames. A stale or
+// retiring handle clears nothing (its destroy quiesces it).
+//
+// The uniprocessor backends that read records rather than tables in their
+// refill or user copies (arm32, rv32, loongarch64, mips, mips64, ppc) keep
+// these pages in a small per-backend cache (DevicePageCache); a full cache
+// evicts its oldest page, which faults again when touched.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page);
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages);
 
 // Execute at user privilege until a real syscall, hardware timer interrupt or
 // CPU exception. Return to the original kernel call stack with the boot address

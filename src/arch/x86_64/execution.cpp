@@ -629,6 +629,65 @@ Status protect(const AddressSpace &space, MappingView mappings)
     return rewrite(space, *value, mappings);
 }
 
+// Driver-backed pages (execution.hpp). The attribute selects a PAT entry:
+// write-combining is entry 4 (the PAT bit of a 4 KiB leaf, set up on every
+// CPU by prepare_cpu_kernel_mappings), uncached entry 3 (PCD|PWT).
+static u64 device_leaf(const PageMapping &page)
+{
+    u64 entry = leaf_entry(page);
+    if (page.attribute == 1) entry |= u64{1} << 7;
+    else if (page.attribute == 2) entry |= (u64{1} << 4) | (u64{1} << 3);
+    return entry;
+}
+
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *value = storage(space);
+    if (value == nullptr)
+        return Status::not_found("native address-space handle is stale");
+    if (!admissible(page) || page.flags == 0 || page.attribute > 2)
+        return Status::invalid_argument("invalid driver-backed user page");
+    auto &directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
+    if ((directory_entry & present) == 0)
+    {
+        auto table = allocate_table();
+        if (!table) return table.status();
+        // The zeroed table is complete before a lock-free walker can see it.
+        std::atomic_ref<u64>{directory_entry}.store(reinterpret_cast<uptr>(table.value()) | present | writable | user,
+                                                    std::memory_order_release);
+        const SpacesGuard guard(spaces_lock);
+        ++value->tables;
+    }
+    auto *entry = leaf_word(*value, page.virtual_address);
+    if (*entry & present)
+        return Status::already_exists("driver-backed user page already has a translation");
+    std::atomic_ref<u64>{*entry}.store(device_leaf(page), std::memory_order_release);
+    // A not-present entry is never cached; the generation still moves so a
+    // CPU that faulted on the old entry reloads before it retries.
+    bump_generation(*value);
+    return Status::success();
+}
+
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    const SpacesGuard guard(spaces_lock);
+    auto *value = storage(space);
+    if (value == nullptr || address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+        return usize{0};
+    usize cleared = 0;
+    for (usize index = 0; index < pages; ++index)
+    {
+        auto *entry = leaf_word(*value, address + index * page_size);
+        if (entry == nullptr || (*entry & present) == 0) continue;
+        std::atomic_ref<u64>{*entry}.store(0, std::memory_order_release);
+        ++cleared;
+    }
+    // The caller's quiesce_root then waits for every window and CPU that may
+    // still use a cleared translation.
+    if (cleared) value->tlb.changed();
+    return cleared;
+}
+
 Status destroy_space(AddressSpace &space)
 {
     auto *value = storage(space);

@@ -57,5 +57,13 @@ ok_native_user_segment_stack:
     mov $0x5678, %eax
     int $0x80
     ud2
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_native_user_device
+ok_native_user_device:
+    mov (%esp), %ebx
+    mov $81, %eax
+    int $0x80
+    ud2
 ok_native_user_end:
 .section .note.GNU-stack,"",@progbits

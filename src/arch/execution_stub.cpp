@@ -34,6 +34,14 @@ Status protect(const AddressSpace &, MappingView)
 {
     return initialize();
 }
+Status insert_device_page(const AddressSpace &, const PageMapping &)
+{
+    return initialize();
+}
+Result<usize> clear_device_pages(const AddressSpace &, uptr, usize)
+{
+    return usize{0};
+}
 Result<Trap> enter(AddressSpace &, UserFrame &)
 {
     return initialize();

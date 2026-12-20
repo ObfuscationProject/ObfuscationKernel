@@ -1,4 +1,5 @@
 #include "ok/arch/execution.hpp"
+#include "device_pages_probe.hpp"
 #include "execution_table_pages.hpp"
 
 using namespace ok;
@@ -10,6 +11,7 @@ extern "C"
     extern const u8 ok_native_user_kernel_read[], ok_native_user_readonly_write[];
     extern const u8 ok_native_user_segment_stack[];
     extern const u8 ok_native_user_nx[], ok_native_user_unmapped[], ok_native_user_invalid[];
+    extern const u8 ok_native_user_device[];
 }
 namespace
 {
@@ -193,6 +195,17 @@ extern "C" [[noreturn]] void kernel_main()
     check_fault(space_a, ok_native_user_unmapped, native::TrapKind::page_fault, 0x60000000, 4);
     check_fault(space_a, ok_native_user_invalid, native::TrapKind::exception, 0, 0);
     print("OK_NATIVE_TEST supervisor_isolation=pass readonly=pass nx=pass faults=pass\n");
+    {
+        // Driver-backed user pages (GPU plan K2 row 15).
+        const auto failed = test::device_pages::check(space_a, [&](uptr sp) {
+            auto frame = native::initial_frame(code_va + static_cast<uptr>(ok_native_user_device - ok_native_user_begin),
+                                               sp);
+            const auto trap = next_non_timer(space_a, frame);
+            return test::device_pages::Result<native::Trap>{trap, native::syscall(frame).arguments[0]};
+        });
+        require(failed.empty(), failed);
+        print("OK_NATIVE_DEVICE_PAGES scope=hardware insert=pass user_load=pass clear=pass fault=pass reinsert=pass\n");
+    }
     uptr restored_root;
     asm volatile("mov %%cr3, %0" : "=r"(restored_root));
     require(restored_root == boot_root, "restore kernel CR3 after user fault");

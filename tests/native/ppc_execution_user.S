@@ -77,5 +77,13 @@ ok_native_user_tlb_stress:
     li 0,0x6789
     sc
     b .
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_native_user_device
+ok_native_user_device:
+    lwz 3,0(1)
+    li 0,81
+    sc
+    b .
 ok_native_user_end:
 .section .note.GNU-stack,"",@progbits

@@ -40,5 +40,13 @@ ok_native_user_unmapped:
 ok_native_user_invalid:
     udf #0
 .ltorg
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_native_user_device
+ok_native_user_device:
+    ldr x0, [sp]
+    mov x8, #81
+    svc #0
+    udf #0
 ok_native_user_end:
 .section .note.GNU-stack,"",%progbits

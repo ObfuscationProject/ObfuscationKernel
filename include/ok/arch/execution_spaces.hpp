@@ -214,4 +214,85 @@ template <typename Space, usize FixedSlots = 0> class SpaceTable
     usize capacity_{}, pages_{}, live_{};
     u32 next_generation_{1};
 };
+// Driver-backed pages (insert_device_page) of a uniprocessor backend whose
+// refill or user copies read records: one cache for every space, keyed by a
+// value that names one live space (its records or root table address), so a
+// page costs no per-space storage. Entries are found by a linear scan that
+// runs only after the records missed. A full cache evicts round robin; the
+// backend clears an evicted page's leaf where it has tables, and the page
+// faults again when touched. Serialized by the backend's caller (these
+// profiles run one CPU; the runtime holds module_maps).
+template <usize N> class DevicePageCache
+{
+  public:
+    // Key 0 is a free entry (a live key is a records or table address).
+    struct Entry
+    {
+        uptr key{};
+        PageMapping page{};
+    };
+    static constexpr usize capacity = N;
+
+    [[nodiscard]] const PageMapping *find(uptr key, uptr address) const
+    {
+        const uptr page = address & ~uptr{page_size - 1};
+        for (const auto &entry : entries_)
+            if (key && entry.key == key && entry.page.virtual_address == page) return &entry.page;
+        return nullptr;
+    }
+    // Places `page` for `key`, replacing that page's entry if present, else a
+    // free one, else the next in turn. Returns the entry it displaced (key 0
+    // when none: a free slot or the same page).
+    Entry insert(uptr key, const PageMapping &page)
+    {
+        Entry *slot = nullptr;
+        for (auto &entry : entries_)
+            if (entry.key == key && entry.page.virtual_address == page.virtual_address)
+            {
+                entry.page = page;
+                return {};
+            }
+            else if (!slot && !entry.key)
+                slot = &entry;
+        Entry displaced{};
+        if (!slot)
+        {
+            slot = &entries_[next_];
+            next_ = (next_ + 1) % N;
+            displaced = *slot;
+            ++evictions_;
+        }
+        *slot = {key, page};
+        return displaced;
+    }
+    // Clears the entries of `key` in [address, address + pages * page_size)
+    // (every entry of `key` when pages is 0), calling each(entry) first.
+    template <typename F> usize clear(uptr key, uptr address, usize pages, F &&each)
+    {
+        usize cleared = 0;
+        for (auto &entry : entries_)
+            if (key && entry.key == key &&
+                (pages == 0 || (entry.page.virtual_address >= address &&
+                                (entry.page.virtual_address - address) / page_size < pages)))
+            {
+                each(entry);
+                entry = {};
+                ++cleared;
+            }
+        return cleared;
+    }
+    [[nodiscard]] usize live() const
+    {
+        usize count = 0;
+        for (const auto &entry : entries_) count += entry.key ? 1 : 0;
+        return count;
+    }
+    [[nodiscard]] usize evictions() const { return evictions_; }
+
+  private:
+    std::array<Entry, N> entries_{};
+    usize next_{};
+    usize evictions_{};
+};
+inline constexpr usize device_page_cache_entries = 256;
 } // namespace ok::arch::execution

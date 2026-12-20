@@ -521,6 +521,74 @@ Status protect(const AddressSpace &space, MappingView mappings)
     return rewrite(space, *value, mappings);
 }
 
+// Driver-backed pages (execution.hpp). The attribute selects the MAIR index
+// the kernel mapping window uses: 2 Normal non-cacheable (write-combining),
+// 3 Device-nGnRE (uncached, never executable).
+static u64 device_leaf(const PageMapping &page)
+{
+    u64 entry = leaf_entry(page);
+    if (page.attribute != 0)
+    {
+        entry &= ~(u64{7} << 2);
+        entry |= u64{page.attribute == 1 ? 2U : 3U} << 2;
+        if (page.attribute == 2) entry |= user_xn;
+    }
+    return entry;
+}
+
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *value = storage(space);
+    if (value == nullptr)
+        return Status::not_found("native address-space handle is stale");
+    if (!admissible(page) || page.flags == 0 || page.attribute > 2)
+        return Status::invalid_argument("invalid driver-backed user page");
+    auto &directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
+    if ((directory_entry & valid) == 0)
+    {
+        auto table = allocate_table();
+        if (!table) return table.status();
+        asm volatile("dsb ishst" : : : "memory");
+        std::atomic_ref<u64>{directory_entry}.store(reinterpret_cast<uptr>(table.value()) | table_or_page,
+                                                    std::memory_order_release);
+        const SpacesGuard guard(spaces_lock);
+        ++value->tables;
+    }
+    const std::atomic_ref<u64> word{*leaf_word(*value, page.virtual_address)};
+    if (word.load(std::memory_order_relaxed) & valid)
+        return Status::already_exists("driver-backed user page already has a translation");
+    if ((page.flags & page_execute) != 0)
+        clean_code(page.physical_address);
+    // Invalid to valid needs no break before make.
+    word.store(device_leaf(page), std::memory_order_relaxed);
+    publish_leaves(*value);
+    return Status::success();
+}
+
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    const SpacesGuard guard(spaces_lock);
+    auto *value = storage(space);
+    if (value == nullptr || address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+        return usize{0};
+    usize cleared = 0;
+    for (usize index = 0; index < pages; ++index)
+    {
+        const uptr page = address + index * page_size;
+        auto *entry = leaf_word(*value, page);
+        if (entry == nullptr || (*entry & valid) == 0) continue;
+        std::atomic_ref<u64>{*entry}.store(0, std::memory_order_relaxed);
+        asm volatile("dsb ishst; tlbi vaae1is, %0" : : "r"(page >> 12) : "memory");
+        ++cleared;
+    }
+    if (cleared)
+    {
+        asm volatile("dsb ish; isb" : : : "memory");
+        value->tlb.changed();
+    }
+    return cleared;
+}
+
 Status destroy_space(AddressSpace &space)
 {
     auto *value = storage(space);
