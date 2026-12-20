@@ -25,11 +25,22 @@
 extern "C" void ok_platform_console_write_char(char value);
 #endif
 
+// Weak: a build without the native runtime has no module call to interrupt.
+namespace ok::sched
+{
+bool module_call_interrupted() noexcept __attribute__((weak));
+} // namespace ok::sched
+
 namespace ok
 {
 namespace
 {
 using sched::TaskContext;
+
+bool calling_thread_interrupted()
+{
+    return &sched::module_call_interrupted != nullptr && sched::module_call_interrupted();
+}
 
 #if defined(OK_KERNEL_FREESTANDING)
 struct Platform
@@ -71,6 +82,10 @@ struct Platform
         arch::synchronize_published_code();
         arch::enable_task_floating_point();
     }
+    static bool interrupted()
+    {
+        return calling_thread_interrupted();
+    }
 };
 using Switch = arch::KernelTaskSwitch;
 #else
@@ -97,6 +112,11 @@ struct Platform
     }
     static void synchronize_code()
     {
+    }
+    // Hosted runtime models interrupt a module call's wait as the kernel does.
+    static bool interrupted()
+    {
+        return calling_thread_interrupted();
     }
 };
 struct Switch
