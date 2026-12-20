@@ -451,6 +451,50 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
     return Status::success();
 }
 
+// Driver-backed pages (execution.hpp). One CPU runs this profile and the
+// next entry reloads CR3, so a written or cleared leaf needs no flush. RAM
+// pages are cached here (device_page_attribute grants 0).
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *value = storage(space);
+    if (value == nullptr)
+        return Status::not_found("native address-space handle is stale");
+    if (!admissible(page) || page.flags == 0)
+        return Status::invalid_argument("invalid driver-backed user page");
+    auto &directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
+    if ((directory_entry & present) == 0)
+    {
+        auto table = allocate_table();
+        if (!table) return table.status();
+        directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
+        ++value->tables;
+    }
+    auto &entry = reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
+    if (entry & present)
+        return Status::already_exists("driver-backed user page already has a translation");
+    entry = leaf_entry(page);
+    return Status::success();
+}
+
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *value = storage(space);
+    if (value == nullptr || address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+        return usize{0};
+    usize cleared = 0;
+    for (usize index = 0; index < pages; ++index)
+    {
+        const uptr page = address + index * page_size;
+        const auto directory_entry = value->directory->entries[(page >> 21) & 511];
+        if ((directory_entry & present) == 0) continue;
+        auto &entry = reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(page >> 12) & 511];
+        if ((entry & present) == 0) continue;
+        entry = 0;
+        ++cleared;
+    }
+    return cleared;
+}
+
 Status destroy_space(AddressSpace &space)
 {
     auto *value = storage(space);

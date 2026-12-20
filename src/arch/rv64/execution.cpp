@@ -388,6 +388,57 @@ Status protect(const AddressSpace &space, MappingView mappings)
         return Status::invalid_argument("stale native address space");
     return rewrite(space, *stored, mappings);
 }
+// Driver-backed pages (execution.hpp). Sv39 without Svpbmt has no page
+// attribute: RAM pages are cached (device_page_attribute grants 0).
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::not_found("stale native address space");
+    if (!admissible(page) || page.flags == 0)
+        return Status::invalid_argument("invalid driver-backed user page");
+    auto &middle = stored->middle->entries[(page.virtual_address >> 21) & 511u];
+    if ((middle & pte_valid) == 0)
+    {
+        auto table = allocate_table();
+        if (!table) return table.status();
+        asm volatile("fence rw,rw" ::: "memory");
+        std::atomic_ref<u64>{middle}.store(table_entry(*table.value()), std::memory_order_release);
+        const SpacesGuard guard(spaces_lock);
+        ++stored->leaves;
+    }
+    auto *entry = leaf_word(*stored, page.virtual_address);
+    if (*entry & pte_valid)
+        return Status::already_exists("driver-backed user page already has a translation");
+    std::atomic_ref<u64>{*entry}.store(leaf_entry(page), std::memory_order_release);
+    // A hart may have cached the invalid entry: the generation moves, so a
+    // tagged hart fences the ASID at its next entry (untagged ones always do).
+    publish_leaves(*stored);
+    return Status::success();
+}
+
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    const SpacesGuard guard(spaces_lock);
+    auto *stored = lookup(space);
+    if (stored == nullptr || address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+        return usize{0};
+    usize cleared = 0;
+    for (usize index = 0; index < pages; ++index)
+    {
+        auto *entry = leaf_word(*stored, address + index * page_size);
+        if (entry == nullptr || (*entry & pte_valid) == 0) continue;
+        std::atomic_ref<u64>{*entry}.store(0, std::memory_order_release);
+        ++cleared;
+    }
+    if (cleared)
+    {
+        asm volatile("fence rw,rw" ::: "memory");
+        stored->tlb.changed();
+    }
+    return cleared;
+}
+
 Status destroy_space(AddressSpace &space)
 {
     auto *stored = lookup(space);

@@ -102,5 +102,13 @@ ok_arm32_probe_fp_thumb:
 ok_arm32_probe_fp_arm:
     fp_roundtrip
 .balign 4
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_arm32_probe_device
+ok_arm32_probe_device:
+    ldr r0, [sp]
+    mov r7, #81
+    svc #0
+    b .
 ok_arm32_probe_end:
 .section .note.GNU-stack,"",%progbits

@@ -1,4 +1,5 @@
 #include "ok/arch/execution.hpp"
+#include "device_pages_probe.hpp"
 #include "ok/arch/smp.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
@@ -9,7 +10,7 @@
 namespace hw = ok::arch::execution;
 using namespace ok;
 extern "C" const std::byte ok_rv64_probe_begin[], ok_rv64_probe_timer[], ok_rv64_probe_write_fault[],
-    ok_rv64_probe_kernel_fault[], ok_rv64_probe_float[], ok_rv64_probe_memory[], ok_rv64_probe_end[];
+    ok_rv64_probe_kernel_fault[], ok_rv64_probe_float[], ok_rv64_probe_memory[], ok_rv64_probe_end[], ok_rv64_probe_device[];
 namespace
 {
 alignas(4096) std::array<std::byte, 4096> code{}, stack{}, other_stack{};
@@ -636,6 +637,18 @@ extern "C" [[noreturn]] void kernel_main()
     auto unmapped = hw::enter(space, bad_frame);
     while (unmapped && unmapped.value().kind == hw::TrapKind::timer) unmapped = hw::enter(space, bad_frame);
     check(unmapped && unmapped.value().kind == hw::TrapKind::syscall, "enter with an unmapped stack");
+    {
+        // Driver-backed user pages (GPU plan K2 row 15).
+        const auto failed = test::device_pages::check(space, [&](uptr sp) {
+            auto frame = hw::initial_frame(entry(ok_rv64_probe_device), sp);
+            auto trap = hw::enter(space, frame);
+            while (trap && trap.value().kind == hw::TrapKind::timer) trap = hw::enter(space, frame);
+            check(trap.ok(), "device page entry");
+            return test::device_pages::Result<hw::Trap>{trap.value(), hw::syscall(frame).arguments[0]};
+        });
+        check(failed.empty(), failed.data());
+        emit("OK_NATIVE_DEVICE_PAGES scope=hardware insert=pass user_load=pass clear=pass fault=pass reinsert=pass\n");
+    }
     const auto stale = space;
     check(hw::destroy_space(space).ok(), "destroy");
     check(!hw::user_range(stale, hw::user_begin, 1), "reject stale space");

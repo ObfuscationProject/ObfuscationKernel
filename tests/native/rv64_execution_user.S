@@ -47,6 +47,14 @@ ok_rv64_probe_memory:
     li a7, 69
     ecall
     j ok_rv64_probe_memory
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_rv64_probe_device
+ok_rv64_probe_device:
+    ld a0, 0(sp)
+    li a7, 81
+    ecall
+1:  j 1b
 ok_rv64_probe_end:
 .option pop
 .section .note.GNU-stack,"",@progbits

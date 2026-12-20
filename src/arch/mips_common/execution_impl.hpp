@@ -26,6 +26,9 @@ struct Space
     MappingView pages{};
 };
 constinit SpaceTable<Space> spaces;
+// Driver-backed pages (execution.hpp), keyed by their space's records: refill
+// and user copies look here when no record names the page.
+constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{}, executing{};
 u32 tlb_entries{};
 #ifdef OK_PRIVATE_MIPS_O32_ADMISSION
@@ -65,7 +68,8 @@ Space *lookup(const AddressSpace &space)
 const PageMapping *page_at(const Space &space, uptr address)
 {
     const auto *page = space.pages.find(address);
-    return page && page->flags ? page : nullptr;
+    if (page && page->flags) return page;
+    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.pages.records), address);
 }
 bool admissible(const PageMapping &page)
 {
@@ -78,7 +82,11 @@ bool admissible(const PageMapping &page)
 uptr entry_lo(const PageMapping *page)
 {
     // EntryLo has no execute-inhibit bit on the preserved Malta CPU profiles.
-    return page ? ((page->physical_address & 0x1fffffff) >> 6) | 0x1a | ((page->flags & page_write) ? 4 : 0) : 0;
+    // Cache attribute 3 (cacheable noncoherent), or 2 (uncached) for a
+    // driver-backed page that asked for it.
+    return page ? ((page->physical_address & 0x1fffffff) >> 6) | (page->attribute ? 0x12 : 0x1a) |
+                      ((page->flags & page_write) ? 4 : 0)
+                : 0;
 }
 void flush_tlb()
 {
@@ -383,6 +391,30 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
     return page_at(*storage, mapping.virtual_address) ? Status::success()
                                                       : Status::not_found("native user page has no translation");
 }
+// Driver-backed pages (execution.hpp): refill reads the cache after the records, and native entry flushes the TLB, so the cache entry is the
+// translation. Uncached pages use cache attribute 2 in EntryLo.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = lookup(space);
+    if (!stored)
+        return Status::invalid_argument("stale native address space");
+    if (!admissible(page) || !page.flags)
+        return Status::invalid_argument("invalid driver-backed user page");
+    if (stored->pages.find(page.virtual_address))
+        return Status::already_exists("a record describes this user page");
+    if (device_pages.find(reinterpret_cast<uptr>(stored->pages.records), page.virtual_address))
+        return Status::already_exists("driver-backed user page already has a translation");
+    static_cast<void>(device_pages.insert(reinterpret_cast<uptr>(stored->pages.records), page));
+    return Status::success();
+}
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *stored = lookup(space);
+    if (!stored || !pages)
+        return usize{0};
+    return device_pages.clear(reinterpret_cast<uptr>(stored->pages.records), address, pages,
+                              [](const auto &) {});
+}
 Status destroy_space(AddressSpace &space)
 {
 #ifdef OK_PRIVATE_MIPS64_N64_ADMISSION
@@ -393,6 +425,7 @@ Status destroy_space(AddressSpace &space)
         return Status::invalid_argument("stale native address space");
     if (executing)
         return Status::busy("native execution is active");
+    device_pages.clear(reinterpret_cast<uptr>(storage->pages.records), 0, 0, [](const auto &) {});
     const auto retired = spaces.release(*storage);
     space = {};
     return retired;

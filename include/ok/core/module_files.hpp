@@ -3,7 +3,8 @@
 // Module files, GPU plan stage K2 (docs/modules/module-files.md): character
 // devices owned by a module (row 12), copies from and to the calling process
 // (row 13), anonymous files (row 14) and the sysfs description of a module
-// device (row 16). Every function here is a kernel export
+// device (row 16) and driver-backed user mappings (row 15). Every function
+// here is a kernel export
 // (src/core/module_exports.cpp).
 //
 // A module implements ModuleFileOperations, one object per kind of file. The
@@ -14,8 +15,15 @@
 
 #include "ok/core/module_abi.hpp"
 #include "ok/core/types.hpp"
+#include "ok/memory/frames.hpp"
+#include "ok/memory/kernel_mappings.hpp"
 
 #include <string_view>
+
+// Row 15 (driver-backed user mappings) is present: ModuleFileOperations has
+// mmap, fault, map_open and map_close, and native_module_unmap_mapping_range
+// is exported.
+#define OK_MODULE_FILE_MAPPINGS 1
 
 namespace ok
 {
@@ -65,6 +73,42 @@ inline constexpr u32 module_poll_out = 0x0004U;
 inline constexpr u32 module_poll_err = 0x0008U;
 inline constexpr u32 module_poll_hup = 0x0010U;
 
+// ---- Row 15: driver-backed user mappings ------------------------------------
+
+// An mmap of a module file, as the caller asked: the file offset (DRM's fake
+// offset naming a buffer object), the length (whole pages), OK_PROT_* and
+// OK_MAP_* (always OK_MAP_SHARED: private mappings are refused before the
+// module is asked).
+struct ModuleMapRequest
+{
+    u64 offset;
+    u64 length;
+    u32 protection;
+    u32 flags;
+};
+
+// What mmap answers: the object the mapping shows (passed back to fault,
+// map_open and map_close, and the key of native_module_unmap_mapping_range)
+// and the object page the mapping's first page shows.
+struct ModuleMapping
+{
+    void *object;
+    u64 first_page;
+};
+
+// What fault answers for one page: a module page frame (from
+// native_module_allocate_pages; a tail page from native_module_page_of) and
+// its caching. The profile grants the closest attribute it can express
+// (ok/arch/execution.hpp device_page_attribute). The module keeps the frame
+// allocated until it has zapped every mapping of the page
+// (native_module_unmap_mapping_range) or the last map_close of the object
+// ran: the kernel takes no reference per translation, as Linux's PFN maps.
+struct ModuleFault
+{
+    memory::PhysicalFrame frame;
+    memory::MappingAttribute attribute;
+};
+
 // What a module file does. Chosen at run time from whatever modules loaded,
 // so virtual (a runtime module boundary); every operation but release has a
 // default, as in Linux's file_operations.
@@ -96,6 +140,29 @@ class ModuleFileOperations
     // kernel re-reads readiness outside a call (an epoll scan from another
     // process).
     virtual u32 poll(ModuleFile &, const ModuleCall *) { return module_poll_in | module_poll_out; }
+    // Row 15. mmap validates the request (the offset names an object, the
+    // length fits it) and fills `mapping`; no page is mapped yet. A success
+    // means one map_close later for this mapping, even if the kernel then
+    // fails to place it. Called with no kernel lock held.
+    virtual i64 mmap(ModuleFile &, const ModuleCall &, const ModuleMapRequest &, ModuleMapping &)
+    {
+        return -19; // ENODEV
+    }
+    // A process touched object page `page` (the mapping's first_page plus
+    // the page's offset in it), or a kernel copy did. Called with no kernel
+    // lock held, on any CPU, possibly from several processes at once; may
+    // wait (a reservation lock, a buffer move). Fills `fault`; a negative
+    // errno ends the access (SIGBUS for the process, EFAULT for a copy).
+    virtual i64 fault(ModuleFile &, void * /*object*/, u64 /*page*/, ModuleFault &)
+    {
+        return -14; // EFAULT
+    }
+    // A mapping of `object` was duplicated (fork, or a partial munmap split
+    // it); each copy is closed on its own.
+    virtual void map_open(ModuleFile &, void * /*object*/) {}
+    // A mapping of `object` went (munmap, exit, exec), after its
+    // translations were cleared on every CPU. Once per mapping and copy.
+    virtual void map_close(ModuleFile &, void * /*object*/) {}
 
   protected:
     ~ModuleFileOperations() = default;
@@ -159,6 +226,18 @@ Result<ModuleFile *> native_module_file_get(const ModuleCall &call, i32 fd, cons
 // get_file and fput; the last put, whoever drops it, calls release.
 Status native_module_file_reference(ModuleFile *file);
 Status native_module_file_put(ModuleFile *file);
+
+// ---- Row 15: driver-backed user mappings ------------------------------------
+
+// unmap_mapping_range: the translations of object pages [first_page,
+// first_page + pages) (pages 0: to the end) go from every process that maps
+// them, and the next access faults again. Returns once no CPU can reach the
+// old frames through them, so the module may then move or free the pages.
+// May wait (other CPUs' windows): no spin lock may be held; the module's own
+// mutexes may. Never takes a process's mm, so a fault waiting for the module
+// cannot deadlock against it.
+Status native_module_unmap_mapping_range(const NativeModuleContext &context, void *object, u64 first_page,
+                                         u64 pages);
 
 // ---- Row 16: sysfs description of a module device ---------------------------
 

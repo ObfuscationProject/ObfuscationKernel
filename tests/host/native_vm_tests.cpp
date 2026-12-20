@@ -1651,6 +1651,15 @@ Status protect(const AddressSpace &space, MappingView mappings)
     ++mock::protects;
     return Status::success();
 }
+// Driver-backed pages are not modeled here (tests/host/module_mappings_tests.cpp).
+Status insert_device_page(const AddressSpace &, const PageMapping &)
+{
+    return Status::unsupported("driver-backed pages are not modeled by the VM mock");
+}
+Result<usize> clear_device_pages(const AddressSpace &, uptr, usize)
+{
+    return usize{0};
+}
 // Records with access are the mock translation.
 bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
 {

@@ -50,5 +50,13 @@ ok_native_user_dense:
     syscall
 2:
     jmp 2b
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_native_user_device
+ok_native_user_device:
+    mov (%rsp), %rdi
+    mov $81, %eax
+    syscall
+    ud2
 ok_native_user_end:
 .section .note.GNU-stack,"",@progbits

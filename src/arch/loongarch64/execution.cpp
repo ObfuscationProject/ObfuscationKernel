@@ -16,6 +16,9 @@ struct Space
     MappingView pages{};
 };
 constinit SpaceTable<Space> spaces;
+// Driver-backed pages (execution.hpp), keyed by their space's records: refill
+// and user copies look here when no record names the page.
+constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{}, executing{};
 Trap last_trap;
 bool refill{};
@@ -39,7 +42,8 @@ Space *lookup(const AddressSpace &space)
 const PageMapping *page_at(const Space &space, uptr address)
 {
     const auto *page = space.pages.find(address);
-    return page && page->flags ? page : nullptr;
+    if (page && page->flags) return page;
+    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.pages.records), address);
 }
 bool admissible(const PageMapping &page)
 {
@@ -52,7 +56,10 @@ u64 entry(const PageMapping *page)
 {
     if (!page)
         return 0;
-    return page->physical_address | 1u | (3u << 2) | (1u << 4) | ((page->flags & page_write) ? 2 : 0) |
+    // MAT 1 (coherent cached); a driver-backed page may ask for 2 (weakly
+    // ordered uncached) or 0 (strongly ordered uncached).
+    const u64 mat = page->attribute == 0 ? 1u : page->attribute == 1 ? 2u : 0u;
+    return page->physical_address | 1u | (3u << 2) | (mat << 4) | ((page->flags & page_write) ? 2 : 0) |
            ((page->flags & page_read) ? 0 : (u64{1} << 61)) | ((page->flags & page_execute) ? 0 : (u64{1} << 62));
 }
 void fill_tlb(const Space &space, uptr address)
@@ -163,6 +170,31 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
     return page_at(*storage, mapping.virtual_address) ? Status::success()
                                                       : Status::not_found("native user page has no translation");
 }
+// Driver-backed pages (execution.hpp): refill reads the cache after the records, and native entry runs INVTLB, so the cache entry is the
+// translation. The attribute selects MAT: 1 coherent cached, 2 weakly ordered uncached (write-combining),
+// 0 strongly ordered uncached.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = lookup(space);
+    if (!stored)
+        return Status::invalid_argument("stale native address space");
+    if (!admissible(page) || !page.flags)
+        return Status::invalid_argument("invalid driver-backed user page");
+    if (stored->pages.find(page.virtual_address))
+        return Status::already_exists("a record describes this user page");
+    if (device_pages.find(reinterpret_cast<uptr>(stored->pages.records), page.virtual_address))
+        return Status::already_exists("driver-backed user page already has a translation");
+    static_cast<void>(device_pages.insert(reinterpret_cast<uptr>(stored->pages.records), page));
+    return Status::success();
+}
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *stored = lookup(space);
+    if (!stored || !pages)
+        return usize{0};
+    return device_pages.clear(reinterpret_cast<uptr>(stored->pages.records), address, pages,
+                              [](const auto &) {});
+}
 Status destroy_space(AddressSpace &space)
 {
     auto *storage = lookup(space);
@@ -170,6 +202,7 @@ Status destroy_space(AddressSpace &space)
         return Status::invalid_argument("stale native address space");
     if (executing)
         return Status::busy("native execution is active");
+    device_pages.clear(reinterpret_cast<uptr>(storage->pages.records), 0, 0, [](const auto &) {});
     const auto retired = spaces.release(*storage);
     space = {};
     return retired;

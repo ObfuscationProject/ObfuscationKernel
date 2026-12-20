@@ -76,7 +76,9 @@ enum class SeekWhence : u8
 };
 
 // Provider provenance is internal metadata, separate from serialized Linux layouts.
-enum class FileStatusProvider : u8 { filesystem, volatile_shared_file };
+// anonymous_inode: an anonymous module file (module-files.md), whose status
+// has no file type bits, as Linux's anon_inode files.
+enum class FileStatusProvider : u8 { filesystem, volatile_shared_file, anonymous_inode };
 
 struct FileStatus
 {

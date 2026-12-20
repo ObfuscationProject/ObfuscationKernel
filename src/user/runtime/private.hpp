@@ -98,6 +98,7 @@
 #include "ok/user/console_control_dispatch.hpp"
 #include "ok/user/native_metadata.hpp"
 #include "ok/arch/execution.hpp"
+#include "ok/user/module_mappings.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/time/public_clock.hpp"
@@ -807,6 +808,8 @@ void emit_pool_stats();
 Status activate_pool(Kernel *kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
+// Driver-backed user mappings through the files fixture module (module_files.cpp).
+Status check_module_user_mappings(Kernel &kernel);
 #endif
 bool same_space(const hw::AddressSpace &a, const hw::AddressSpace &b);
 // Counts translation_writer_asserts when a translation writer on a published
@@ -816,6 +819,40 @@ void check_translation_writer(const sched::ProcessResources &resources, const ch
 // write to a withheld page, or a fault on a translation replaced meanwhile.
 // True when the thread may resume.
 bool resolve_user_fault(sched::ProcessResources &resources, const hw::Trap &trap, u32 translations);
+// Driver-backed user mappings (module_files.cpp; docs/modules/module-files.md,
+// row 15). The table's owner is a process's resources (process slots never
+// move); clear and insert reach its live space.
+struct RuntimeMappingBackend
+{
+    uptr clear(const void *owner, uptr address, usize pages);
+    Status insert(const void *owner, const hw::PageMapping &page);
+    void quiesce(uptr root);
+    Status reference(ModuleFile *file);
+    Status put(ModuleFile *file);
+};
+using ModuleMappings = user::ModuleMappingTable<RuntimeMappingBackend>;
+extern ModuleMappings module_mappings;
+enum class ModuleFaultResult : u8
+{
+    none,         // No module file mapping holds the address.
+    resolved,     // The page is mapped (or was meanwhile): resume.
+    bus_error,    // The module refused the page (SIGBUS).
+    segmentation, // The access is not permitted (SIGSEGV).
+};
+// A user fault in a module file mapping: asks the module for the frame with
+// no lock held and installs it under mm, asking again after a zap or unmap
+// that raced it. `translations` is the mm translation sequence the entry saw.
+ModuleFaultResult resolve_module_fault(sched::ProcessResources &resources, uptr address, u32 translations);
+// A kernel copy's recovery: maps every untranslated page of module file
+// mappings in [address, address + size). Returns how many it mapped.
+usize populate_module_pages(sched::ProcessResources &resources, uptr address, usize size);
+// munmap, MAP_FIXED, exec: module file mappings of the range are trimmed,
+// split or closed (the caller holds mm; module calls run under it).
+Status remove_module_range(sched::ProcessResources &resources, uptr begin, uptr end);
+// mmap of a module file: places an area of `size` bytes (at `hint` for
+// MAP_FIXED, replacing what is there) that owns `file`'s reference.
+Result<uptr> native_mmap_module(sched::ProcessResources &resources, uptr hint, usize size, bool fixed,
+                                ModuleFile *file, void *object, u64 first_page, u8 flags);
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources &resources);
@@ -959,8 +996,13 @@ Status retire_display_owner(sched::ProcessId pid);
 // names no module file; the module runs with no kernel lock held.
 bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                        i64 &result);
+// read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
 bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
-                    bool writing, bool &complete, i64 &result);
+                    bool writing, bool &complete, i64 &result, bool positioned = false);
+// readv/writev (and the single-vector calls above): one module call per segment.
+bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, uptr fd,
+                           std::span<const PipeVector> vectors, bool writing, bool &complete, i64 &result,
+                           std::optional<u64> offset);
 bool module_file_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                       i64 &result);
 // The device_read channel a poll of a module file watches; 0 for another description.

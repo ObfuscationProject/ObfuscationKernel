@@ -29,7 +29,7 @@ def main() -> int:
     objects = []
     for index, source in enumerate(sources):
         obj = output / f"{index}.o"
-        subprocess.run([str(compiler), *flags, *(cxx if source.endswith(".cpp") else []),
+        subprocess.run([str(compiler), *flags, *(cxx if source.endswith(".cpp") else ["-I", str(root / "include")]),
                         "-c", str(root / source), "-o", str(obj)], check=True)
         objects.append(str(obj))
     elf = output / "probe.elf"

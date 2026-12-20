@@ -85,5 +85,18 @@ ok_mips_probe_nx:
     addiu $8, $8, 4096
     jr $8
     nop
+// Driver-backed page probe (device_pages_probe.hpp): the word at the stack
+// pointer into the first syscall argument, syscall 81.
+.global ok_mips_probe_device
+ok_mips_probe_device:
+#if defined(__mips64)
+    ld $4, 0($29)
+#else
+    lw $4, 0($29)
+#endif
+    li $2, 81
+    syscall
+1:  b 1b
+    nop
 ok_mips_probe_end:
 .section .note.GNU-stack,"",@progbits

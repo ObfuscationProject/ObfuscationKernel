@@ -4,8 +4,8 @@ Stage K2 of the GPU plan (`docs/plans/GPU.md`, branch `docs/graphics-plan`)
 gives native modules what the Linux DRM drivers of ObfuscationOS need to
 serve user processes: character devices with per-open state (row 12), copies
 from and to the calling process (row 13), anonymous file descriptors (row
-14), sysfs nodes for libdrm's device discovery (row 16) and, designed here
-and built later, driver-backed user mappings (row 15). The kernel interprets
+14), sysfs nodes for libdrm's device discovery (row 16) and driver-backed
+user mappings (row 15). The kernel interprets
 none of the DRM uAPI: it routes the calls of both personalities to the module
 and supplies the file machinery the ioctls create.
 
@@ -18,7 +18,7 @@ Status per row is in the table; "Not yet" lists what is left.
 | 13 User copies | done | `native_module_copy_from_user`, `_copy_to_user`, `_get_user`, `_put_user`, `_user_range` |
 | 14 Anonymous files | done | `native_module_anon_file_create`, `_file_install`, `_file_get`, `_file_reference`, `_file_put` |
 | 16 sysfs device nodes | done | `native_module_sysfs_device` |
-| 15 Driver-backed user mappings | designed (below), not built: `mmap` of a module file is `ENODEV` | — |
+| 15 Driver-backed user mappings | done (below) | `native_module_unmap_mapping_range`; `ModuleFileOperations::mmap`, `fault`, `map_open`, `map_close` |
 | Decision 6 | done | `/dev/displayN` on 240 (`display-input.md`) |
 
 ## Objects
@@ -137,8 +137,11 @@ After the ordinary permission check:
 | `ioctl` | `module_file_ioctl` (src/user/runtime/module_files.cpp) before the display and terminal paths | forwarded before the display, interface and terminal paths with the raw request and the raw argument word (`a[2] & word_mask`), like display nodes |
 | `read`, `write` | `module_file_io` before the display, desktop, PTY and pipe paths | through the shared native `read`/`write` |
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
-| `mmap` | `ENODEV` until row 15 | through the shared native `mmap`: `ENODEV` |
-| `readv`, `writev`, `lseek`, `pread64`, `pwrite64` | not routed to the module (not yet): the device node's provider refuses the I/O | same |
+| `mmap` | `module_file_mmap` (row 15) before the display path, under the kernel lock like every file mapping | through the shared native `mmap` |
+| `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | forwarded to the native calls with the decoded 64-bit offset |
+| `readv`, `writev` | one module `read`/`write` per segment, the position advancing by what moved (Linux's `do_loop_readv_writev`); only the first segment of a blocking read parks, a later `-EAGAIN` or short transfer ends the call | same |
+| `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | `lseek` and `_llseek` the same in the adapter (`_llseek` stores 0) |
+| `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
 
 A module file is never a console, terminal, pipe or socket, so no other path
@@ -238,8 +241,10 @@ address space (a kernel caller) makes every copy a fault.
 The description is an ordinary one, so `dup`, `SCM_RIGHTS`, `fork`,
 `close-on-exec`, `poll`, `epoll` and process exit need nothing new: they move
 references to the description, and the description's last release drops the
-file's reference. The description has no node, so `fstat` answers it as any
-node-less description (an anon_inode-style `fstat` is not yet provided).
+file's reference. The description has no node; `fstat` answers as for Linux's
+anon_inode files: no file type bits, mode 0600, root-owned, size 0 and one
+inode (`fs::anonymous_module_file_inode`) shared by every anonymous module
+file.
 
 ## Row 16: sysfs nodes for a module device
 
@@ -283,53 +288,101 @@ Node directories are named after the device node's last path component.
 Values are read from the table at read time; a withdrawn region's nodes
 disappear from every listing and lookup.
 
-## Row 15: driver-backed user mappings (design; not built)
+## Row 15: driver-backed user mappings
 
 DRM maps buffers by mmap of the device (or a dma-buf) at a fake offset:
 `DRM_IOCTL_MODE_MAP_DUMB`, xe `mmap_offset`, virtio-gpu `MAP` and dma-buf
 `mmap`. Pages are supplied when touched and taken back when a buffer moves
-(TTM eviction), in every process that maps it.
+(TTM eviction), in every process that maps it. `OK_MODULE_FILE_MAPPINGS` in
+`ok/core/module_files.hpp` says the interface is there.
 
-- **mmap.** `ModuleFileOperations::mmap(file, call, request)` gets the
-  offset, length, protection and flags, validates them (the fake offset names
-  a buffer object) and returns a mapping cookie (the object) and a page
-  offset base. The kernel creates a VM area whose backing is the module
-  object, not a memfd page index: it holds a file reference, the cookie, the
-  base, the protection and `shared`. No page is populated.
-- **Fault.** A user fault in such an area, found under the process's `mm`
-  gate, takes a file reference, releases `mm` and calls
-  `fault(file, cookie, page_index, result)` with no lock held (the module may
-  take its reservation lock and wait for a move). The module answers with a
-  page frame (module page or device memory: a BAR aperture) and a caching
-  attribute (cached, write-combining, uncached). The kernel takes `mm` again,
-  checks that the area and the object's zap generation are unchanged (else it
-  retries the fault), and installs the translation with the attribute
-  (x86_64 PAT index, aarch64 MAIR index, ppc WIMGE, the closest attribute
-  elsewhere, as row 3's grant table).
-- **Zap.** `native_module_unmap_mapping_range(file or object, offset,
-  length)` bumps the object's zap generation under a reverse-map lock
-  (records of every area that maps the object: process, area, cookie, base),
-  then clears the translations of the range in every process under that
-  process's page-table lock (class A, `arch_spaces`), never its `mm` gate, so
-  a module holding its own locks cannot deadlock against a fault that holds
-  `mm` and waits for the module. TLB shootdowns follow (IPIs after the locks
-  are dropped). The next access faults again.
-- **Teardown and fork.** `munmap`, exit and exec remove the area and call
-  `close(file, cookie)`; fork copies a shared area and calls `open(file,
-  cookie)`; private (copy-on-write) mappings of module objects are refused.
-- **Accounting.** The pages are the module's (row 2) or device memory; the
-  process's memory account charges nothing for them. A per-device limit is
-  the module's.
-- **Profiles.** The translated user spaces (x86_64, aarch64, rv64, ppc and
-  the others' native backends where they translate) insert the frame. A
-  profile whose user space cannot map an arbitrary frame refuses `mmap` of a
-  module file (`ENODEV`), recorded per profile; nothing is silently emulated
-  by copying.
+### The module's side
 
-The model test drives a recording page-table backend: faults in two
-processes, a zap that clears both, a fault racing a zap (retry), fork, exit
-and munmap calling `close` once per area. The in-guest fixture maps a module
-page run into a process and checks the bytes from user code.
+| Operation | Called | Default |
+| --- | --- | --- |
+| `mmap(file, call, request, mapping)` | `mmap` of the file: `request` is the offset, the length (whole pages), `OK_PROT_*` and `OK_MAP_*`; the module names the object and the object page the first page shows | `-ENODEV` |
+| `fault(file, object, page, fault)` | a process (or a kernel copy) touched object page `page`; the module answers a module page frame and its caching | `-EFAULT` |
+| `map_open(file, object)` | a mapping was duplicated (fork, a split by `munmap`) | nothing |
+| `map_close(file, object)` | a mapping went (`munmap`, exit, exec), after its translations were cleared on every CPU; once per mapping and copy | nothing |
+
+`native_module_unmap_mapping_range(context, object, first_page, pages)`
+(`pages` 0: to the end) is Linux's `unmap_mapping_range`: the translations of
+those object pages go from every process, and it returns once no CPU can
+reach the old frames through them, so the module may then move or free the
+pages. The kernel takes no reference per translation (Linux's PFN maps):
+the module keeps a frame it answered until it zapped it or the object's last
+`map_close` ran.
+
+### The kernel's side
+
+- **mmap.** Only `MAP_SHARED` (with or without `MAP_FIXED`): a private
+  mapping of a module object is `EINVAL` before the module is asked. The
+  description must be readable, and writable for `PROT_WRITE`; the Linux
+  personality may ask `PROT_EXEC` (not with `PROT_WRITE`). The module's
+  `mmap` runs with no table lock held; then the kernel places an area
+  (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
+  record and no other area occupies, or the `MAP_FIXED` range after an
+  unmap of what was there. An area is not records: nothing is staged, the
+  memory account charges nothing, and no page is translated. A success of
+  the module's `mmap` is always balanced by one `map_close`, even when the
+  area cannot be placed. `mmap` of a file runs under the kernel lock, like
+  every file-backed mapping (it is rare); faults and zaps do not.
+- **The table** (`ok::user::ModuleMappingTable`, `ok/user/module_mappings.hpp`,
+  header-inline so the hosted model runs the same code; the kernel's instance
+  is the runtime's `module_mappings`). One record per area, at most 256 in
+  the system: the process (its resources, which never move), the range, the
+  file (a reference), the object, the first object page, the access, a
+  generation and a zap count. The records are also the reverse map a zap
+  walks. One lock, `module_maps` (rank 44, class A).
+- **Fault.** A user page fault first asks the table (`resolve_module_fault`):
+  under the process's `mm` gate and `module_maps` it finds the area and
+  takes a ticket (slot, generation, zap count) with a file reference, drops
+  both and calls the module's `fault` with no lock held. It checks the frame
+  is a module page (`native_module_page_of`; device memory is not accepted
+  yet), takes `mm` and `module_maps` again and commits: if the area is the
+  one it saw and no zap ran since, the backend installs the translation
+  (`hw::insert_device_page`) with the area's access and the attribute the
+  profile grants (`hw::device_page_attribute`: PAT on x86_64, MAIR on
+  aarch64, WIMGE on ppc, MAT on loongarch64, cached or uncached on MIPS,
+  cached elsewhere); otherwise it asks the module again (eight times, then
+  the access repeats). A refusal by the module is `SIGBUS`; an access the
+  mapping does not permit (a write to a read-only one, `PROT_NONE`) is
+  `SIGSEGV`; a page another thread installed meanwhile resumes.
+- **Kernel copies.** A copy that fails on a page of an area (a `read` into a
+  mapped buffer) asks the module for the untouched pages of its range
+  (`populate_module_pages`, from uaccess's recovery) and retries. A copy that
+  races a zap of the same page may still fail with `EFAULT`.
+- **Zap.** `native_module_unmap_mapping_range` walks the table under
+  `module_maps` alone, never a process's `mm`: for each area showing the
+  object pages it moves the zap count and clears the translations
+  (`hw::clear_device_pages`, under the backend's page-table lock where
+  other CPUs run). After the lock it runs `quiesce_root` for every space it
+  touched (the TLB generation moved; the shootdown happens there). A fault
+  holding `mm` while the module waits for its own lock therefore cannot
+  deadlock against a zap, and a commit after the zap sees the moved count
+  and asks again. A zap may wait, so no spin lock may be held across it.
+- **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
+  area, splits it in two (the tail is a new area: `map_open`) or removes it
+  (`map_close` after its translations were cleared and quiesced); process
+  exit and exec remove every area of the process; `fork` copies every area
+  for the child (`map_open`; the child's space has no translation yet).
+  `mprotect` gives whole areas the new access and clears their
+  translations (a range that cuts an area is `EINVAL`); `brk` and `mremap`
+  never grow into an area. These run holding the process's `mm`, and their
+  module calls run there too, in batches of sixteen (`ModulePendingCalls`).
+- **Replacement.** A space the runtime rebuilds from its records
+  (`create_space`: every `mmap`, `munmap`, `mprotect` and `brk`) holds no
+  driver-backed translation, so after it the next touch of an area faults
+  again; correctness needs nothing else.
+- **Profiles.** Every one of the ten maps a module page frame into user
+  space: x86_64, aarch64, rv64 and i386 write their leaf tables; arm32 and
+  rv32 write their leaves and keep the page in a cache their user copies
+  read; loongarch64, mips, mips64 and ppc refill from the records and then
+  the cache. The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
+  256 pages per backend, shared by all spaces) evicts its oldest page when
+  full; the page faults again when touched. No profile refuses `mmap` of a
+  module file, so `ENODEV` from `mmap` only means the module has no `mmap`.
+  The hosted stub backend (`execution_stub.cpp`) installs nothing.
 
 ## Evidence
 
@@ -349,6 +402,15 @@ Hosted models (scope=model):
   anonymous file installed by an ioctl, `fget` back through a second ioctl,
   `dup`, `SCM_RIGHTS` to a socket pair, close and process exit releasing
   every file exactly once.
+- `tests/host/module_mappings_tests.cpp` (same runner, plus a race build):
+  row 15's table with a recording page-table backend -- faults in two
+  processes, a zap that clears both and quiesces both spaces, a fault racing
+  a zap (the commit is stale and the fault asks again), `munmap` trimming
+  and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
+  and exec closing every mapping once, a full table refusing before it
+  changes anything, file references balancing; the uniprocessor backends'
+  page cache (keys, replacement, eviction, clears). The race build has host
+  threads faulting in two processes, zapping, and unmapping and remapping.
 
 In-guest (scope=hardware), the debug kernel's `module-files` test point loads
 `ok-fixture-files` (`tests/kernel/modules/files.cpp`, `files_fixture.hpp`):
@@ -368,6 +430,29 @@ go) and checks that every file, description and frame returned after the
 unload. It prints `OK_MODULE_FILES scope=hardware ...`, which
 `scripts/qemu_test.py` requires on all ten profiles.
 
+Row 15 on the translation hardware of each profile (scope=hardware): the
+native execution probes (`tests/native/<arch>_execution_test.cpp`, `xmake
+native-probe`; mips64 through `scripts/test_native_mips.py --arch mips64`)
+insert a driver-backed page into a live space, run user code that loads
+through it (`device_pages_probe.hpp`), clear it (the same load faults),
+insert another frame and see its contents (no stale TLB entry or cache
+record), and print `OK_NATIVE_DEVICE_PAGES scope=hardware ...` on all ten
+profiles.
+
+The whole path runs in a debug kernel at native runtime start
+(`check_module_user_mappings`, `src/user/runtime/module_files.cpp`), wherever
+a distribution's boot archive starts the runtime: the files fixture module
+maps a two-page buffer; two test processes with real address spaces mmap it,
+fault a page in, read it and write the other page through kernel user copies
+(the copy asks the module), get a fork copy (`map_open`), lose every
+translation when the module moves the buffer (`unmap_mapping_range` from
+module code), fault the new contents back, take `mprotect` (a write fault on
+the read-only page is `SIGSEGV`), `munmap` and exit (`map_close` once per
+mapping), and every frame returns. It prints `OK_MODULE_USER_MAPPINGS
+scope=hardware ...`. User code touching a module mapping, from several
+threads on several CPUs, is the ObfuscationOS userland gate's
+(`scripts/test_module_files.py` there).
+
 Debug SMP boots (`--qemu_smp`, x86_64, aarch64, rv64) race the table across
 CPUs after bring-up (`module_files_smp_check`, `src/core/module_files.cpp`):
 every online CPU, the secondaries woken by an IPI and running their share from
@@ -383,12 +468,13 @@ only in the hosted race build and in a distribution's userland, not here.
 
 ## Not yet
 
-- Row 15 (above).
-- A userland gate in ObfuscationOS: a fixture module and native and musl
-  probes that open, ioctl (with real user copies), read, poll, pass and close
-  module files in a booted guest.
-- Positioned I/O, `readv`/`writev`, `fasync`/`SIGIO`, `lseek` and an
-  anon_inode `fstat` on module files.
+- Row 15: device memory (a BAR aperture) as a fault answer; more than 256
+  areas, or 256 cached driver-backed pages on the record-refill profiles;
+  `mremap` of an area; a kernel copy racing a zap of its page may fail with
+  `EFAULT`; `mmap` of a module file runs under the kernel lock; the
+  write-combining and uncached encodings are not yet checked on hardware
+  (the probes map cached pages).
+- `fasync`/`SIGIO` on module files.
 - Signals interrupting a module's in-place wait (`-ERESTARTSYS`): an
   interruptible wait inside `ioctl` ends only on its timeout or condition.
 - More than 128 files, 16 nodes or 8 regions; `video`/`render` groups.

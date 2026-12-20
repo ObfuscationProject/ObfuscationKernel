@@ -21,6 +21,9 @@ struct Space
     MappingView mappings{};
 };
 constinit SpaceTable<Space> spaces;
+// Driver-backed pages (execution.hpp), keyed by their space's records: refill
+// and user copies look here when no record names the page.
+constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{};
 bool executing{};
 u32 next_tlb = 3;
@@ -39,7 +42,8 @@ Space *storage(const AddressSpace &space)
 const PageMapping *mapping(const Space &space, uptr address)
 {
     const auto *page = space.mappings.find(address);
-    return page && page->flags ? page : nullptr;
+    if (page && page->flags) return page;
+    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.mappings.records), address);
 }
 bool admissible(const PageMapping &page)
 {
@@ -84,7 +88,9 @@ void load_page(const PageMapping &page)
         permissions |= 0x0c; // SW, UW.
     if ((page.flags & page_execute) != 0)
         permissions |= 0x30; // SX, UX.
-    write_tlb(next_tlb, 0x80000100, page.virtual_address, page.physical_address | permissions);
+    // WIMGE 0, or I (write-combining) / I|G (uncached) for a driver-backed page.
+    const u32 wimge = page.attribute == 0 ? 0u : page.attribute == 1 ? 0x08u : 0x0au;
+    write_tlb(next_tlb, 0x80000100, page.virtual_address | wimge, page.physical_address | permissions);
     if (++next_tlb == 16)
         next_tlb = 3;
 }
@@ -276,6 +282,30 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
         publish_code(mapping.physical_address);
     return Status::success();
 }
+// Driver-backed pages (execution.hpp): misses refill from the cache after the records, and native entry clears the user TLB entries, so the
+// cache entry is the translation. The attribute sets WIMGE: I (write-combining, Linux noncached_wc) or I|G.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = storage(space);
+    if (!stored)
+        return Status::invalid_argument("stale native address space");
+    if (!admissible(page) || !page.flags)
+        return Status::invalid_argument("invalid driver-backed user page");
+    if (stored->mappings.find(page.virtual_address))
+        return Status::already_exists("a record describes this user page");
+    if (device_pages.find(reinterpret_cast<uptr>(stored->mappings.records), page.virtual_address))
+        return Status::already_exists("driver-backed user page already has a translation");
+    static_cast<void>(device_pages.insert(reinterpret_cast<uptr>(stored->mappings.records), page));
+    return Status::success();
+}
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *stored = storage(space);
+    if (!stored || !pages)
+        return usize{0};
+    return device_pages.clear(reinterpret_cast<uptr>(stored->mappings.records), address, pages,
+                              [](const auto &) {});
+}
 Status destroy_space(AddressSpace &space)
 {
     auto *value = storage(space);
@@ -283,6 +313,7 @@ Status destroy_space(AddressSpace &space)
         return Status::not_found("native address-space handle is stale");
     if (executing)
         return Status::busy("cannot destroy an executing address space");
+    device_pages.clear(reinterpret_cast<uptr>(value->mappings.records), 0, 0, [](const auto &) {});
     const auto retired = spaces.release(*value);
     space = {};
     return retired;

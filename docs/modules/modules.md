@@ -115,6 +115,34 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI96 (`feat/gpu-k2-mmap`, GPU plan stage K2 row 15 and the module file
+small items, paired with OS `feat/gpu-k2-gate`) changes exported declarations
+against ABI95 (`git diff 91e4b58.. -- include/`, main with `feat/gpu-k2`).
+UAPI stays 0.18.0: no UAPI header changes (positioned and vector I/O and
+`lseek` reuse the existing syscall numbers).
+
+- Driver-backed user mappings (`module-files.md` row 15):
+  `ok/core/module_files.hpp` defines `OK_MODULE_FILE_MAPPINGS`, the ABI types
+  `ModuleMapRequest`, `ModuleMapping` and `ModuleFault`, appends the virtuals
+  `mmap`, `fault`, `map_open` and `map_close` to `ModuleFileOperations` (its
+  vtable grows) and exports `native_module_unmap_mapping_range` (18 module
+  file exports); it now includes `ok/memory/frames.hpp` and
+  `ok/memory/kernel_mappings.hpp`. `arch::execution::PageMapping` gains
+  `attribute` (same size), and the backends gain `insert_device_page`,
+  `clear_device_pages`, `device_page_attribute` and `DevicePageCache`. New
+  kernel header `ok/user/module_mappings.hpp` (`ModuleMappingTable`);
+  `smp::LockRank` gains `module_maps` (44).
+- Positioned and vector I/O, `lseek` and `fstat` on module files:
+  `posix::FileStatusProvider` gains `anonymous_inode`, `fs` gains
+  `anonymous_module_file_inode`, and the Linux stat codec reports anonymous
+  module files as Linux reports `anon_inode` files.
+
+The branch was developed over ABI95 and restacked onto 96 after `feat/gpu-k2`
+merged. Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 96, refuse 84 to
+95 and 97, and keep refusing the older values they listed; the UAPI checks
+still refuse 0.17 and 0.19. The OS requires 96 and 0.18.0.
+
 ABI95 (`feat/gpu-k2`, GPU plan stage K2 rows 12, 13, 14 and 16 and decision
 6, paired with OS `feat/gpu-k2`) changes exported declarations against ABI94
 (`git diff 837806e.. -- include/`, feat/gpu-k1). Public UAPI 0.18.0 with

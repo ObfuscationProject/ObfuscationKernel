@@ -1331,6 +1331,18 @@ Result<FileStatus> PosixService::fstat(Fd fd) const
     if (entry->native_udp_handle)
         return FileStatus{.type = fs::NodeType::device, .mode = fs::mode_socket | 0600u,
                           .link_count = 1, .block_size = fs::metadata_block_size};
+    // An anonymous module file (module-files.md row 14) answers as Linux's
+    // anon_inode files (a dma-buf, a sync_file): no file type bits, mode
+    // 0600, root-owned, one inode shared by every such file, size 0.
+    if (entry->module_file && entry->node == nullptr)
+    {
+        fs::FileAttributes attributes{};
+        attributes.inode = fs::anonymous_module_file_inode;
+        attributes.mark(fs::Attribute::inode);
+        return FileStatus{.type = fs::NodeType::regular, .size = 0, .mode = 0600u, .uid = 0, .gid = 0,
+                          .link_count = 1, .block_size = fs::metadata_block_size, .attributes = attributes,
+                          .provider = FileStatusProvider::anonymous_inode};
+    }
     if (entry->node == nullptr)
     {
         return Status::invalid_argument("file descriptor has no backing node");

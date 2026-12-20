@@ -30,6 +30,9 @@ struct Space
     usize leaf_pages{};
 };
 constinit SpaceTable<Space> spaces;
+// Driver-backed pages (execution.hpp), keyed by their space's root table: the
+// leaves hold their translations and user copies find them here.
+constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{false}, entering{false};
 volatile u32 &mmio(uptr address)
 {
@@ -111,7 +114,8 @@ Space *lookup(const AddressSpace &space)
 const PageMapping *mapping(const Space &space, uptr address)
 {
     const auto *page = space.mappings.find(address);
-    return page && page->flags ? page : nullptr;
+    if (page && page->flags) return page;
+    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.root), address);
 }
 Result<uptr> allocate_table(usize pages, usize alignment)
 {
@@ -308,6 +312,69 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
     asm volatile("dsb sy\nisb" ::: "memory");
     return Status::success();
 }
+// The leaf entry of a user page in `root`, allocating its coarse table (as
+// create_space groups them) when `allocate`; nullptr if it has none.
+static u32 *leaf_slot(RootTable &root, uptr address, usize *leaf_pages)
+{
+    const usize section = address >> 20;
+    auto &root_entry = root.entries[section];
+    if (root_entry == 0)
+    {
+        if (!leaf_pages) return nullptr;
+        const usize group = section & ~(leaves_per_page - 1);
+        uptr leaf_page = 0;
+        for (usize index = group; index < group + leaves_per_page; ++index)
+            if ((root.entries[index] & 3u) == 1u)
+                leaf_page = root.entries[index] & ~uptr{page_size - 1};
+        if (!leaf_page)
+        {
+            auto allocated = allocate_table(1, page_size);
+            if (!allocated) return nullptr;
+            leaf_page = allocated.value();
+            ++*leaf_pages;
+        }
+        root_entry = static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u;
+    }
+    if ((root_entry & 3u) != 1u) return nullptr;
+    return &reinterpret_cast<LeafTable *>(root_entry & ~uptr{1023})->entries[(address >> 12) & 255u];
+}
+static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry &entry)
+{
+    if (auto *leaf = leaf_slot(*reinterpret_cast<RootTable *>(entry.key), entry.page.virtual_address, nullptr))
+        *leaf = 0;
+}
+// Driver-backed pages (execution.hpp). The leaf takes the translation and the
+// cache the record user copies read; native entry invalidates the whole TLB.
+// Every access is strongly ordered here, so the attribute changes nothing.
+Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr)
+        return Status::invalid_argument("stale native address space");
+    if (!admissible(page) || page.flags == 0)
+        return Status::invalid_argument("invalid driver-backed user page");
+    if (stored->mappings.find(page.virtual_address))
+        return Status::already_exists("a record describes this user page");
+    if (device_pages.find(reinterpret_cast<uptr>(stored->root), page.virtual_address))
+        return Status::already_exists("driver-backed user page already has a translation");
+    auto *leaf = leaf_slot(*stored->root, page.virtual_address, &stored->leaf_pages);
+    if (leaf == nullptr)
+        return Status::no_memory("driver-backed user page has no leaf table");
+    const auto displaced = device_pages.insert(reinterpret_cast<uptr>(stored->root), page);
+    if (displaced.key) clear_device_leaf(displaced);
+    *leaf = leaf_entry(page);
+    asm volatile("dsb sy\nisb" ::: "memory");
+    return Status::success();
+}
+Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+{
+    auto *stored = lookup(space);
+    if (stored == nullptr || pages == 0)
+        return usize{0};
+    const auto cleared = device_pages.clear(reinterpret_cast<uptr>(stored->root), address, pages, clear_device_leaf);
+    asm volatile("dsb sy\nisb" ::: "memory");
+    return cleared;
+}
 Status destroy_space(AddressSpace &space)
 {
     if (entering)
@@ -315,6 +382,7 @@ Status destroy_space(AddressSpace &space)
     auto *stored = lookup(space);
     if (stored == nullptr)
         return Status::invalid_argument("stale native address space");
+    device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto &) {});
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);
     space = {};
