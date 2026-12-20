@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hosted models of module files (GPU plan K2 rows 12, 13, 14 and 16; docs/modules/module-files.md).
+"""Hosted models of module files (GPU plan K2 rows 12 to 16; docs/modules/module-files.md).
 
 1. tests/host/module_files_tests.cpp: the module file table alone (regions, majors,
    nodes, file references and the one release, stale and forged handles, unload
@@ -9,6 +9,11 @@
    native runtime with a hosted user-copy backend: opens of /dev/dri nodes in both
    personalities, ioctl with user copies, read/write with a parked read, poll and
    epoll, anonymous files with fget, dup, SCM_RIGHTS, close and exit.
+3. tests/host/module_mappings_tests.cpp: driver-backed user mappings (row 15)
+   with a recording page-table backend -- faults in two processes, a zap that
+   clears both, a fault racing a zap, munmap trims and splits, fork, exit and exec
+   closing each mapping once, mprotect, the uniprocessor backends' page cache --
+   plus a race build with host threads faulting, zapping and unmapping.
 
 scope=model: no CPU trap, no page table, no module image; the in-guest
 module-files test point and the ObfuscationOS userland gate are the execution
@@ -32,11 +37,14 @@ def main():
     flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []
     warnings = ["-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror"]
     with tempfile.TemporaryDirectory(prefix="ok-module-files-") as directory:
-        for name, defines in (("module-files", []),
-                              ("module-files-race", ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread"])):
+        race = ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread"]
+        for name, source, defines in (("module-files", "module_files_tests.cpp", []),
+                                      ("module-files-race", "module_files_tests.cpp", race),
+                                      ("module-mappings", "module_mappings_tests.cpp", []),
+                                      ("module-mappings-race", "module_mappings_tests.cpp", race)):
             output = Path(directory) / name
             subprocess.run([*cxx, *warnings, "-fno-exceptions", *flags, *defines, f"-I{root / 'include'}",
-                            str(root / "tests/host/module_files_tests.cpp"), "-o", str(output)], check=True)
+                            str(root / "tests/host" / source), "-o", str(output)], check=True)
             subprocess.run([str(output)], check=True)
         sources = [root / "tests/host/module_files_runtime_tests.cpp"]
         for part in ("core", "rescue", "driver", "fs", "gui", "interrupt", "ipc", "memory",

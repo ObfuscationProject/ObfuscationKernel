@@ -3,7 +3,8 @@
 // Shared by the in-guest module files check
 // (tests/kernel/points/module_files_checks.hpp) and the fixture module
 // files.cpp, which exercises the module file exports (GPU plan K2 rows 12,
-// 13, 14 and 16). Not part of the SDK contract.
+// 13, 14, 15 and 16), and by the native runtime's driver-backed mapping
+// check (src/user/runtime/module_files.cpp). Not part of the SDK contract.
 
 #include "ok/core/module_services.hpp"
 
@@ -24,11 +25,23 @@ inline constexpr u32 double_value = 0x4d05;   // Returns argument * 2 (no copy).
 inline constexpr u32 anon_value = 0x4d10;     // On an anonymous file: the low byte of its token.
 inline constexpr u32 anon_token = 0x5eed1234;
 inline constexpr u32 render_minor = 128;
+// Row 15: the fake mmap offset of the fixture's two-page buffer object.
+inline constexpr u64 buffer_offset = 0x10000000;
+inline constexpr u32 buffer_pages = 2;
 
 struct FilesReport
 {
     u32 refusals{0};
     u32 dynamic_major{0};
+};
+
+struct MapCounts
+{
+    u32 mmaps{0};
+    u32 faults{0};
+    u32 opens{0};
+    u32 closes{0};
+    u32 refused{0};
 };
 
 struct FilesCounts
@@ -53,6 +66,17 @@ class FilesFixtureDevice
     virtual void fill(ModuleFile *file) = 0;
     // Unregisters the region.
     virtual Status teardown() = 0;
+    // Row 15: an anonymous file holding the module's reference whose mmap
+    // shows a two-page buffer object (buffer_offset; page n filled with
+    // pattern + n), dropped by drop_anon.
+    virtual Result<ModuleFile *> make_buffer(u8 pattern) = 0;
+    // The module's view of one buffer byte.
+    [[nodiscard]] virtual u8 buffer_byte(u32 page, u32 offset) const = 0;
+    // "Moves" the buffer: zaps every mapping of it, then refills it.
+    virtual Status move_buffer(u8 pattern) = 0;
+    [[nodiscard]] virtual MapCounts map_counts() const = 0;
+    // Frees the buffer's pages (after its last map_close).
+    virtual Status drop_buffer() = 0;
 
   protected:
     ~FilesFixtureDevice() = default;

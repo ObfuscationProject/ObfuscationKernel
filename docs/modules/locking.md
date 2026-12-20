@@ -68,6 +68,7 @@ has them all.
 | 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
+| 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
@@ -157,6 +158,23 @@ no kernel lock held, and the module serializes itself with its own mutexes
 and spin locks. The description's last release drops the file's reference
 in its unlocked phase, so a module's `release` runs with no scheduler lock
 (it may run under the BKL at process teardown).
+
+**Driver-backed user mappings (GPU plan K2 row 15).** `ModuleMappingTable`
+(`ok/user/module_mappings.hpp`) takes `module_maps` (44). A fault holds the
+process's `mm` (22) and `module_maps` only to find its area and to commit;
+the module's `fault` runs between, with no lock held. The commit's
+`insert_device_page` takes `arch_spaces` (64) and may allocate a leaf table
+(`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
+`module_maps` alone, clears translations with `clear_device_pages`
+(`arch_spaces` inside) and runs `quiesce_root` after dropping it: it never
+takes an `mm`, so a module that zaps while holding its own mutex cannot
+deadlock against a fault that holds `mm`. `clear_device_pages` is the one
+translation writer that runs without the owner's `mm`; it touches only pages
+no record describes, and every other writer of those pages
+(`insert_device_page`) holds `module_maps` too. `munmap`, exit, exec, fork and
+`mprotect` hold `mm` and take `module_maps` inside; the module calls they owe
+(`map_open`, `map_close`, the last file put) run after `module_maps` is
+dropped, still under `mm`.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.

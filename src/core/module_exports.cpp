@@ -172,6 +172,7 @@ namespace
     OK_MODULE_EXPORT(native_module_file_reference);
     OK_MODULE_EXPORT(native_module_file_put);
     OK_MODULE_EXPORT(native_module_sysfs_device);
+    OK_MODULE_EXPORT(native_module_unmap_mapping_range);
 
     // Freestanding C and C++ runtime support.
     OK_MODULE_EXPORT(memcpy);

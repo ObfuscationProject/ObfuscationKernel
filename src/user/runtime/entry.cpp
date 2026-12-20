@@ -1034,6 +1034,7 @@ Status start(Kernel &kernel, fs::BootArchive archive)
     emit_entry_stack_stats();
 #ifdef OK_ENABLE_TEST_POINTS
     if (auto status = check_runtime_objects(); !status) return status;
+    if (auto status = check_module_user_mappings(kernel); !status) return status;
     emit_pool_stats();
 #endif
     if (auto status = arch::initialize_clock(); !status.ok())
@@ -2227,6 +2228,21 @@ bool step(Kernel &kernel)
             ++running->cpu_time_ticks;
             if (!timer_reported.exchange(true, std::memory_order_relaxed))
                 emit_line("OK_NATIVE scope=hardware timer=preempted\n");
+        }
+        else if (const auto module_fault = trap.value().kind == hw::TrapKind::page_fault
+                                               ? resolve_module_fault(process->resources(), trap.value().fault_address,
+                                                                      translations)
+                                               : ModuleFaultResult::none;
+                 module_fault != ModuleFaultResult::none)
+        {
+            // A module file mapping (module-files.md row 15): the module
+            // supplied the page, or the access ends with a signal.
+            if (module_fault != ModuleFaultResult::resolved)
+            {
+                lock.take();
+                emit("OK_NATIVE scope=hardware fault=contained\n");
+                finish(kernel, chosen.pid, 0, module_fault == ModuleFaultResult::bus_error ? 7 : 11);
+            }
         }
         else if (trap.value().kind == hw::TrapKind::page_fault &&
                  resolve_user_fault(process->resources(), trap.value(), translations))

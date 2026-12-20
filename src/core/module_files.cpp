@@ -8,6 +8,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/user/module_mappings.hpp"
 #include "ok/user/uaccess.hpp"
 
 namespace ok
@@ -181,6 +182,20 @@ Status native_module_file_reference(ModuleFile *file)
 Status native_module_file_put(ModuleFile *file)
 {
     return fs::kernel_module_files.put(file);
+}
+
+// ---- Row 15 -------------------------------------------------------------------
+
+Status native_module_unmap_mapping_range(const NativeModuleContext &context, void *object, u64 first_page,
+                                         u64 pages)
+{
+    auto owner = owner_slot(context);
+    if (!owner) return owner.status();
+    if (!object) return Status::invalid_argument("unmap_mapping_range needs an object");
+    static_cast<void>(smp::check_class_wait("unmap_mapping_range under a spin lock"));
+    // Without the native runtime no process maps anything.
+    if (&user::native::zap_module_mappings == nullptr) return Status::success();
+    return user::native::zap_module_mappings(object, first_page, pages);
 }
 
 // ---- Row 16 -------------------------------------------------------------------

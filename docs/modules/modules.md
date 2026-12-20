@@ -137,6 +137,19 @@ display UAPI version 2.
   constinit objects the distribution defines grow. `PosixService` gains
   `install_module_file` and `module_file_of`. `smp::LockRank` gains
   `module_files` (45).
+- Driver-backed user mappings (`module-files.md` row 15, branch
+  `feat/gpu-k2-mmap`, stacked on `feat/gpu-k2`): `ok/core/module_files.hpp`
+  defines `OK_MODULE_FILE_MAPPINGS`, the ABI types `ModuleMapRequest`,
+  `ModuleMapping` and `ModuleFault`, appends the virtuals `mmap`, `fault`,
+  `map_open` and `map_close` to `ModuleFileOperations` (its vtable grows) and
+  exports `native_module_unmap_mapping_range` (18 module file exports); it now
+  includes `ok/memory/frames.hpp` and `ok/memory/kernel_mappings.hpp`.
+  `arch::execution::PageMapping` gains `attribute` (same size), and the
+  backends gain `insert_device_page`, `clear_device_pages`,
+  `device_page_attribute` and `DevicePageCache`. New kernel header
+  `ok/user/module_mappings.hpp` (`ModuleMappingTable`); `smp::LockRank` gains
+  `module_maps` (44). These extend the unreleased ABI 95: if `feat/gpu-k2`
+  (ObfuscationKernel#42) merges to main first, this branch restacks onto 96.
 - Display UAPI version 2: `/dev/displayN` moves from 226:N to 240:N
   (`OK_DISPLAY_NODE_MAJOR`, `fs::display_major`, `fs::drm_major`); records
   and requests are unchanged. `OK_UAPI_VERSION_MINOR` is 18.

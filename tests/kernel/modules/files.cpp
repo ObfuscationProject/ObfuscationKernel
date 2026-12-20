@@ -1,7 +1,7 @@
 // Fixture module "ok-fixture-files": exercises the module file exports a
 // Linux-API compatibility layer builds its DRM character devices, dma-buf and
 // sync_file descriptors on (ok/core/module_files.hpp, GPU plan K2 rows 12, 13,
-// 14 and 16). It registers the DRM major with two nodes, serves ioctl, read
+// 14, 15 and 16). It registers the DRM major with two nodes, serves ioctl, read
 // and poll, creates anonymous files and gets them back from descriptors, and
 // checks the refusals. The kernel check drives it through the file table,
 // the scheduler's descriptions and the POSIX descriptor table.
@@ -96,6 +96,48 @@ class DeviceFile final : public ModuleFileOperations
 };
 DeviceFile device_file;
 
+// Row 15: a two-page buffer object mapped through an anonymous file.
+class Buffer final : public ModuleFileOperations
+{
+  public:
+    void release(ModuleFile &) override {}
+    i64 mmap(ModuleFile &, const ModuleCall &, const ModuleMapRequest &request, ModuleMapping &mapping) override
+    {
+        ++counts.mmaps;
+        if (!(request.flags & 0x01U) || request.offset < buffer_offset ||
+            request.offset - buffer_offset >= buffer_pages * 4096ULL ||
+            request.length > buffer_pages * 4096ULL - (request.offset - buffer_offset))
+        {
+            ++counts.refused;
+            return -22;
+        }
+        mapping.object = this;
+        mapping.first_page = (request.offset - buffer_offset) / 4096;
+        return 0;
+    }
+    i64 fault(ModuleFile &, void *object, u64 page, ModuleFault &answer) override
+    {
+        ++counts.faults;
+        if (object != this || page >= buffer_pages || !pages.address) return -14;
+        auto frame = native_module_page_of(pages.address + page * 4096);
+        if (!frame) return -14;
+        answer.frame = frame.value();
+        answer.attribute = MappingAttribute::cached;
+        return 0;
+    }
+    void map_open(ModuleFile &, void *) override { ++counts.opens; }
+    void map_close(ModuleFile &, void *) override { ++counts.closes; }
+    void fill(u8 pattern)
+    {
+        auto *bytes = reinterpret_cast<u8 *>(pages.address);
+        for (u32 page = 0; page < buffer_pages; ++page)
+            for (u32 offset = 0; offset < 4096; ++offset) bytes[page * 4096 + offset] = static_cast<u8>(pattern + page);
+    }
+    memory::PhysicalFrame pages{};
+    MapCounts counts{};
+};
+Buffer buffer;
+
 class Device final : public FilesFixtureDevice
 {
   public:
@@ -167,6 +209,37 @@ class Device final : public FilesFixtureDevice
     {
         device_file.readable = true;
         native_module_file_wake(file);
+    }
+    Result<ModuleFile *> make_buffer(u8 pattern) override
+    {
+        if (!buffer.pages.address)
+        {
+            auto run = native_module_allocate_pages(module_context, 1);
+            if (!run) return run.status();
+            buffer.pages = run.value();
+        }
+        buffer.fill(pattern);
+        return native_module_anon_file_create(module_context, buffer, &buffer, 2, "[fixture-buffer]");
+    }
+    u8 buffer_byte(u32 page, u32 offset) const override
+    {
+        return reinterpret_cast<const u8 *>(buffer.pages.address)[page * 4096 + offset];
+    }
+    Status move_buffer(u8 pattern) override
+    {
+        if (auto status = native_module_unmap_mapping_range(module_context, &buffer, 0, 0); !status) return status;
+        buffer.fill(pattern);
+        return Status::success();
+    }
+    MapCounts map_counts() const override { return buffer.counts; }
+    Status drop_buffer() override
+    {
+        if (!buffer.pages.address) return Status::success();
+        if (buffer.counts.closes != buffer.counts.mmaps - buffer.counts.refused + buffer.counts.opens)
+            return Status::busy("the buffer is still mapped");
+        const auto status = native_module_put_pages(buffer.pages);
+        buffer.pages = {};
+        return status;
     }
     Status teardown() override
     {
