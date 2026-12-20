@@ -48,6 +48,9 @@ inline constexpr usize module_slot_capacity = 16; // The native module loader's 
 inline constexpr usize module_name_capacity = 32;
 
 // The wait channel key (ThreadWaitReason::device_read) of a module file.
+// The inode fstat reports for every anonymous module file (anon_inode style).
+inline constexpr u64 anonymous_module_file_inode = 0x0a110000;
+
 [[nodiscard]] constexpr u64 module_file_wait_key(sched::ModuleFileHandle handle)
 {
     return (u64{0x4d46} << 48) | (u64{handle.generation} << 16) | handle.slot;

@@ -568,6 +568,13 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
         }
         if (description->desktop)
             return desktop_vector_io(kernel, *process, static_cast<i32>(a[0]), {vectors.data(), a[2]}, writing, complete);
+        if (description->module_file)
+        {
+            i64 result{};
+            static_cast<void>(module_file_vector_io(kernel, *process, a[0], {vectors.data(), a[2]}, writing, complete,
+                                                    result, std::nullopt));
+            return result;
+        }
         if (!total) return 0;
         if (writing && description->native_shared_file)
             if (auto status = shared_files.check_write(description->native_shared_file, total); !status)
@@ -675,12 +682,17 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if ((number == N::write || number == N::pwrite64) && description && description->writable &&
         description->control.kind == fs::ControlNodeKind::cpu_online)
         return cpu_control_write(kernel, pid, description->control.index, a[1], a[2], complete);
-    if ((number == N::read || number == N::write) && description && description->module_file)
+    if ((number == N::read || number == N::write || number == N::pread64 || number == N::pwrite64) && description &&
+        description->module_file)
     {
         i64 result{};
-        static_cast<void>(module_file_io(kernel, *process, a, number == N::write, complete, result));
+        static_cast<void>(module_file_io(kernel, *process, a, number == N::write || number == N::pwrite64, complete,
+                                         result, number == N::pread64 || number == N::pwrite64));
         return result;
     }
+    // lseek on a module file: Linux's noop_llseek (DRM's), the position stays 0.
+    if (number == N::lseek && description && description->module_file)
+        return a[2] <= 2 ? 0 : -22;
     if (number == N::read && description && description->node &&
         description->node->display_node().kind != fs::DisplayNodeKind::none)
     {

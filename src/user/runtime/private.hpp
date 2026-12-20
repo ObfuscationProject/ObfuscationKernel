@@ -996,8 +996,13 @@ Status retire_display_owner(sched::ProcessId pid);
 // names no module file; the module runs with no kernel lock held.
 bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                        i64 &result);
+// read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
 bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
-                    bool writing, bool &complete, i64 &result);
+                    bool writing, bool &complete, i64 &result, bool positioned = false);
+// readv/writev (and the single-vector calls above): one module call per segment.
+bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, uptr fd,
+                           std::span<const PipeVector> vectors, bool writing, bool &complete, i64 &result,
+                           std::optional<u64> offset);
 bool module_file_mmap(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &arguments,
                       i64 &result);
 // The device_read channel a poll of a module file watches; 0 for another description.

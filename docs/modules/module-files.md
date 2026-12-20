@@ -138,7 +138,9 @@ After the ordinary permission check:
 | `read`, `write` | `module_file_io` before the display, desktop, PTY and pipe paths | through the shared native `read`/`write` |
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
 | `mmap` | `module_file_mmap` (row 15) before the display path, under the kernel lock like every file mapping | through the shared native `mmap` |
-| `readv`, `writev`, `lseek`, `pread64`, `pwrite64` | not routed to the module (not yet): the device node's provider refuses the I/O | same |
+| `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | through the shared native calls |
+| `readv`, `writev` | one module `read`/`write` per segment, the position advancing by what moved (Linux's `do_loop_readv_writev`); only the first segment of a blocking read parks, a later `-EAGAIN` or short transfer ends the call | same |
+| `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | same |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
 
 A module file is never a console, terminal, pipe or socket, so no other path
@@ -238,8 +240,10 @@ address space (a kernel caller) makes every copy a fault.
 The description is an ordinary one, so `dup`, `SCM_RIGHTS`, `fork`,
 `close-on-exec`, `poll`, `epoll` and process exit need nothing new: they move
 references to the description, and the description's last release drops the
-file's reference. The description has no node, so `fstat` answers it as any
-node-less description (an anon_inode-style `fstat` is not yet provided).
+file's reference. The description has no node; `fstat` answers as for Linux's
+anon_inode files: no file type bits, mode 0600, root-owned, size 0 and one
+inode (`fs::anonymous_module_file_inode`) shared by every anonymous module
+file.
 
 ## Row 16: sysfs nodes for a module device
 
@@ -469,8 +473,7 @@ only in the hosted race build and in a distribution's userland, not here.
   `EFAULT`; `mmap` of a module file runs under the kernel lock; the
   write-combining and uncached encodings are not yet checked on hardware
   (the probes map cached pages).
-- Positioned I/O, `readv`/`writev`, `fasync`/`SIGIO`, `lseek` and an
-  anon_inode `fstat` on module files.
+- `fasync`/`SIGIO` on module files.
 - Signals interrupting a module's in-place wait (`-ERESTARTSYS`): an
   interruptible wait inside `ioctl` ends only on its timeout or condition.
 - More than 128 files, 16 nodes or 8 regions; `video`/`render` groups.

@@ -228,9 +228,24 @@ bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, cons
 }
 
 bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a, bool writing,
-                    bool &complete, i64 &result)
+                    bool &complete, i64 &result, bool positioned)
 {
-    auto target = module_target(kernel, process, a[0]);
+    const PipeVector vector{a[1], a[2]};
+    return module_file_vector_io(kernel, process, a[0], {&vector, 1}, writing, complete, result,
+                                 positioned ? std::optional<u64>{a[3]} : std::nullopt);
+}
+
+// read, write, pread64, pwrite64, readv and writev (module-files.md). Each
+// segment is one call of the module's read or write, as Linux's
+// do_loop_readv_writev; the position starts at the pread/pwrite offset (0
+// for the stream calls) and advances by what the module transferred. Only
+// the first segment of a blocking read parks the caller; a later -EAGAIN or
+// short transfer ends the call with what was transferred.
+bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, uptr fd,
+                           std::span<const PipeVector> vectors, bool writing, bool &complete, i64 &result,
+                           std::optional<u64> offset)
+{
+    auto target = module_target(kernel, process, fd);
     if (!target.named()) return false;
     if (!target.handle || (writing ? !target.description->writable : !target.description->readable))
     {
@@ -245,22 +260,45 @@ bool module_file_io(Kernel &kernel, sched::ProcessControlBlock &process, const s
     }
     const auto call = module_call(kernel, process, *target.description);
     const bool park = !writing && !(target.description->flags & posix::o_NONBLOCK);
-    u64 position = 0; // Module files are streams (module-files.md).
+    u64 position = offset ? *offset : 0;
     auto &operations = *file.value()->operations;
-    const auto transfer = [&] {
-        return writing ? operations.write(*file.value(), call, a[1], a[2], position)
-                       : operations.read(*file.value(), call, a[1], a[2], position);
+    const auto transfer = [&](const PipeVector &vector) {
+        u64 at = position;
+        const i64 moved = writing ? operations.write(*file.value(), call, vector.base, vector.length, at)
+                                  : operations.read(*file.value(), call, vector.base, vector.length, at);
+        return moved;
     };
-    result = transfer();
-    if (park && result == eagain)
+    i64 total = 0;
+    result = 0;
+    for (usize index = 0; index < vectors.size(); ++index)
     {
-        // Link the wait, then ask again: a wake between the module's first
-        // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
-        auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read,
-                                                               fs::module_file_wait_key(target.handle));
-        if (!ticket) result = error(ticket.status());
-        else if ((result = transfer()) == eagain) complete = false; // The re-dispatched read replaces it.
-        else static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+        if (!vectors[index].length && vectors.size() > 1) continue;
+        i64 moved = transfer(vectors[index]);
+        if (index == 0 && park && moved == eagain)
+        {
+            // Link the wait, then ask again: a wake between the module's first
+            // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
+            auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read,
+                                                                   fs::module_file_wait_key(target.handle));
+            if (!ticket) moved = error(ticket.status());
+            else if ((moved = transfer(vectors[index])) == eagain)
+            {
+                complete = false; // The re-dispatched call replaces it.
+                result = eagain;
+                static_cast<void>(fs::kernel_module_files.put(file.value()));
+                return true;
+            }
+            else static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+        }
+        if (moved < 0)
+        {
+            result = total ? total : moved;
+            break;
+        }
+        total += moved;
+        position += static_cast<u64>(moved);
+        result = total;
+        if (static_cast<usize>(moved) < vectors[index].length) break;
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
     return true;
@@ -404,6 +442,10 @@ Status check_module_user_mappings(Kernel &kernel)
     const u64 violations_before = violations();
     const usize users_before = page_pool.user_count();
     const usize frames_before = kernel.memory().frames().free_frames();
+    // The fixed slot table of the SMP backends is allocated by the first
+    // space and kept (execution_spaces.hpp): the backend's table pages are
+    // accounted apart.
+    const usize tables_before = hw::ownership_report().table_pages;
     auto *const previous_kernel = runtime_kernel;
     runtime_kernel = &kernel; // uaccess recovery finds the test processes' spaces.
     const auto restore = [&](Status status) {
@@ -425,10 +467,16 @@ Status check_module_user_mappings(Kernel &kernel)
         auto made = scheduler.create_process("module-mappings-check", {});
         if (!made) return restore(made.status());
         process = scheduler.find(made.value());
-        if (auto mapped = native_mmap(process->resources(), 0, hw::page_size, posix::prot_READ | posix::prot_WRITE,
-                                      posix::map_PRIVATE | posix::map_ANONYMOUS, ~uptr{0}, 0);
-            !mapped)
-            return restore(mapped.status());
+        // A first space, as an image install gives one: one private page.
+        auto &resources = process->resources();
+        Pages pages;
+        if (auto status = allocate(pages, hw::user_begin, hw::page_read | hw::page_write); !status)
+            return restore(status);
+        auto space = create_page_space(pages);
+        if (!space) return restore(space.status());
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        sched::publish_native_space(resources, space.value());
+        resources.native_pages = std::move(pages);
     }
     auto &parent = processes[0]->resources();
     auto &child = processes[1]->resources();
@@ -525,7 +573,9 @@ Status check_module_user_mappings(Kernel &kernel)
     if (auto status = loader.unload(module_name); !status) return restore(status);
     runtime_kernel = previous_kernel;
     const usize frames_after = kernel.memory().frames().free_frames();
-    const bool balanced = page_pool.user_count() == users_before && frames_after == frames_before;
+    const usize tables_after = hw::ownership_report().table_pages;
+    const bool balanced = page_pool.user_count() == users_before && tables_after >= tables_before &&
+                          frames_after + (tables_after - tables_before) == frames_before;
     const bool pass = refused && lazy && faulted && copied && populated && forked && zapped && refaulted &&
                       protected_ok && unmapped && closed;
     const auto pass_fail = [](bool ok) { return ok ? "pass" : "fail"; };
@@ -547,6 +597,8 @@ Status check_module_user_mappings(Kernel &kernel)
     {
         emit(" free_before="); emit_number(frames_before);
         emit(" free_after="); emit_number(frames_after);
+        emit(" table_pages_before="); emit_number(tables_before);
+        emit(" table_pages_after="); emit_number(tables_after);
     }
     emit(" result="); emit(pass && balanced ? "pass" : "fail");
     emit("\n");
