@@ -226,7 +226,11 @@ calls the runtime's `module_call_interrupted`): the wait ends with
 The native personality has no caught handlers (`native_signal_action`
 accepts `SIG_DFL` and `SIG_IGN` only): its fatal signals are pending exits,
 its ignored signals are dropped, and stops never interrupt a wait (as Linux
-job control). The condition is evaluated before the interruption on every
+job control). A wait in place holds its CPU (nothing preempts kernel code),
+so the signal or exit that ends it comes from another CPU: a sibling thread,
+another process, or a fatal decision taken there. On a profile that runs one
+CPU nothing generates one while the wait lasts; the parked read below is the
+case such a profile has. The condition is evaluated before the interruption on every
 pass, so a wake that lands with a signal wins (a completion is consumed, a
 mutex is taken), and an interrupted wait consumes nothing: the completion
 count, the mutex and the queue's condition stay for the next waiter. A wait
