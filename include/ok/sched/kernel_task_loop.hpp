@@ -22,6 +22,13 @@ void kernel_tasks_idle(bool entering);
 [[nodiscard]] bool kernel_tasks_clean(usize slot);
 [[nodiscard]] KernelTaskStatistics kernel_task_statistics();
 [[nodiscard]] u64 kernel_grace_periods();
+// The user thread whose module file call (ioctl, read, write) this CPU runs
+// must leave it: a signal it takes or a pending exit (module-files.md
+// "Signals"). False when the CPU runs no such call. Defined by the native
+// runtime (src/user/runtime/module_files.cpp); the kernel's task platform
+// asks it on every pass of an interruptible wait outside a task, and a build
+// without the runtime has no module call to interrupt.
+[[nodiscard]] bool module_call_interrupted() noexcept;
 
 } // namespace ok::sched
 

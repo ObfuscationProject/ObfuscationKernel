@@ -405,8 +405,12 @@ block is never lost: the waker sets the task's `wake_pending` when the task
 has not switched out yet, and the task then does not block. Waits return
 `success`, `timed_out` or `interrupted`. A timed wait arms the task's own
 timer; an interruptible wait ends when the task is asked to stop
-(`native_module_task_stop`), the only interruption a kernel task has in K1
-(K2's process-context calls add pending signals).
+(`native_module_task_stop`), the only interruption a kernel task has. Outside
+a task, an interruptible wait ends when the platform reports that the user
+thread whose module file call the CPU runs must take a signal or exit
+(`TaskPlatform::interrupted`, K2; `module-files.md` "Signals"); the
+condition is checked first on every pass, so a wake that lands with the
+signal wins and an interrupted wait consumes nothing.
 
 Mutexes are sleeping locks with an owner (a task, or a non-task context on a
 CPU) and a FIFO of waiters; unlock hands the lock to the first waiter, so a
@@ -477,6 +481,14 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
 - start, a task stopped before it ran (-4), a wake without the condition
   (the task sleeps again), timed waits (at least the timeout),
   interruptible waits ended by stop, non-task waits that drive the task CPU;
+- non-task waits the platform interrupts (K2): a wait queue whose signal
+  arrives on a later pass, an uninterruptible wait that ignores it, the
+  condition winning over a simultaneous signal, a completion an interrupted
+  wait leaves for the next one, an interruptible mutex lock that leaves the
+  mutex to its holder, a task's wait that ignores the platform; in the race
+  build a CPU waiting interruptibly on a completion while another completes
+  it 20000 times and a third raises and clears its signal loses no
+  completion;
 - a mutex two tasks contend for across yields (no lost increment,
   contention counted), non-owner unlock and relock refused, a non-task lock
   that drives the holder;
@@ -540,7 +552,7 @@ K2 with the calls that supply the process.
   scalability work, not needed for correctness. Timer
   resolution is the tick. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
-  forbids them). Interruptible waits end only on a stop request until K2's
-  process-context calls bring pending signals. Task stacks have a canary,
+  forbids them). A kernel task's interruptible wait ends only on a stop
+  request; signals end the waits of module file calls (K2). Task stacks have a canary,
   not a guard page (the x86_64 and aarch64 windows could map one later).
 - Per-device IOMMU domains and bounce buffers (K5).

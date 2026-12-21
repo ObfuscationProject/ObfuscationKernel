@@ -177,7 +177,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     if (number == N::ioctl)
     {
         i64 result{};
-        if (module_file_ioctl(kernel, *process, a, result)) return result;
+        if (module_file_ioctl(kernel, *process, a, complete, result)) return result;
         if (display_ioctl(kernel, *process, a, complete, result)) return result;
         return tty_terminal_control(kernel, *process, a, complete);
     }
@@ -1047,6 +1047,7 @@ Status start(Kernel &kernel, fs::BootArchive archive)
 #ifdef OK_ENABLE_TEST_POINTS
     if (auto status = check_runtime_objects(); !status) return status;
     if (auto status = check_module_user_mappings(kernel); !status) return status;
+    if (auto status = check_module_call_signals(kernel); !status) return status;
     emit_pool_stats();
 #endif
     if (auto status = arch::initialize_clock(); !status.ok())

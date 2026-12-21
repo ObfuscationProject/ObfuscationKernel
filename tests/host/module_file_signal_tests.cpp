@@ -1,0 +1,417 @@
+// Signals interrupting native module file calls (docs/modules/module-files.md
+// "Signals") in the actual runtime: a Linux process's blocking read parked on
+// a module file and interrupted by a caught signal (EINTR, and the SA_RESTART
+// restart through the captured syscall origin, end to end through step());
+// the module's wake racing the signal (the data stays with the module and the
+// next read gets it); a module's in-place waits inside ioctl ended by a
+// pending signal (a completion and a wait queue return -ERESTARTSYS, which
+// restarts or fails with EINTR; an interruptible mutex returns EINTR in both
+// cases), a signal that arrives during the wait, a blocked signal and an
+// uninterruptible wait that do not interrupt, a pending exit ending a native
+// process's wait, and the module's state (completion count, queue, mutex
+// owner) left as it was. The restart family classification (module_call) on
+// all ten profiles. Hosted trap, copy and mapping backends; no guest
+// execution (scope=model).
+#define OK_NATIVE_MODEL_MEMORY_BYTES 32768
+#define OK_NATIVE_SIGNAL_RUNTIME 1
+#define OK_SYSCALL_ORIGIN_MODEL 1
+#define OK_ENABLE_TEST_POINTS 1
+#include "native_child_exit_runtime_fixture.hpp"
+#include "ok/fs/devfs.hpp"
+
+namespace
+{
+using N = syscall::Number;
+constexpr uptr read_at = hw::user_begin + 0x2800;
+constexpr u64 sa_restart = 0x10000000;
+constexpr u64 linux_read = 0, linux_ioctl = 16;
+constexpr u32 wait_completion = 0x4d20, lock_mutex = 0x4d21, wait_queue = 0x4d22, wait_uninterruptible = 0x4d23;
+usize linux_calls{};
+
+std::byte *user(uptr address) { return mock::memory.data() + (address - hw::user_begin); }
+sched::ThreadControlBlock &thread_of(Kernel &kernel, u64 pid, u64 tid) { return *kernel.scheduler().find_thread(pid, tid); }
+
+Kernel *kernel_ptr{};
+void enqueue(Kernel &kernel, u64 pid, u64 tid, u32 signal);
+
+// The test module's device: a byte queue a blocking read waits for, and
+// ioctls that wait in place on a completion, a mutex and a wait queue. A wait
+// queue's condition may raise a signal on a given pass (one that arrives while
+// the module waits) and hold on a given pass.
+struct Device final : ModuleFileOperations
+{
+    std::array<u8, 32> queue{};
+    usize queued{};
+    Completion done{};
+    KernelMutex mutex{};
+    TaskWaitQueue waiters{};
+    ModuleFile *file{};
+    u32 waits{}, successes{}, interrupted{};
+    int passes{}, signal_on_pass{}, ready_on_pass{};
+    u64 signal_pid{};
+    u32 signal{};
+    bool signal_first{}; // The signal arrives after the call entered, before the wait.
+    Status open(ModuleFile &opened, const ModuleCall &) override
+    {
+        file = &opened;
+        opened.private_data = this;
+        return Status::success();
+    }
+    void release(ModuleFile &) override {}
+    static bool condition(void *data)
+    {
+        auto &device = *static_cast<Device *>(data);
+        ++device.passes;
+        if (device.passes == device.signal_on_pass) enqueue(*kernel_ptr, device.signal_pid, device.signal_pid, device.signal);
+        return device.ready_on_pass && device.passes >= device.ready_on_pass;
+    }
+    i64 ioctl(ModuleFile &, const ModuleCall &, u32 command, uptr) override
+    {
+        ++waits;
+        if (std::exchange(signal_first, false)) enqueue(*kernel_ptr, signal_pid, signal_pid, signal);
+        Status status;
+        switch (command)
+        {
+        case wait_completion: status = native_module_wait_for_completion(done, sched::WaitMode::interruptible); break;
+        case lock_mutex:
+            status = native_module_mutex_lock(mutex, sched::WaitMode::interruptible);
+            if (status) CHECK(native_module_mutex_unlock(mutex));
+            break;
+        case wait_queue: status = native_module_wait_event(waiters, &condition, this, sched::WaitMode::interruptible); break;
+        case wait_uninterruptible:
+            status = native_module_wait_event(waiters, &condition, this, sched::WaitMode::uninterruptible);
+            break;
+        default: return -25;
+        }
+        if (status)
+        {
+            ++successes;
+            return 0;
+        }
+        if (status.code() != StatusCode::interrupted) return -22;
+        ++interrupted;
+        // Linux: mutex_lock_interruptible is -EINTR, the waits -ERESTARTSYS.
+        return command == lock_mutex ? -4 : module_restart_syscall;
+    }
+    i64 read(ModuleFile &, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+    {
+        if (!queued) return -11;
+        const usize count = size < queued ? size : queued;
+        if (!native_module_copy_to_user(call, buffer, queue.data(), count)) return -14;
+        std::memmove(queue.data(), queue.data() + count, queued - count);
+        queued -= count;
+        return static_cast<i64>(count);
+    }
+    void fill(std::string_view text)
+    {
+        std::memcpy(queue.data() + queued, text.data(), text.size());
+        queued += text.size();
+        native_module_file_wake(file);
+    }
+} device;
+
+// One step() that enters (pid, tid), the others set aside (as the terminal
+// signal model does).
+bool step_into(Kernel &kernel, u64 pid, u64 tid)
+{
+    CHECK(kernel.posix().activate(0));
+    std::array<sched::ThreadRef, sched::max_processes * sched::max_threads_per_process> aside{};
+    usize count{};
+    const auto &target = thread_of(kernel, pid, tid);
+    bool chosen = target.state == sched::ProcessState::blocked && target.probe && target.queued_cpu != sched::no_cpu;
+    while (const auto next = kernel.scheduler().dequeue_thread(0))
+        if (next->pid == pid && next->tid == tid) chosen = true;
+        else aside[count++] = *next;
+    if (chosen) CHECK(kernel.scheduler().enqueue_thread(pid, tid));
+    const auto stepped = native::step(kernel);
+    for (usize index = 0; index < count; ++index)
+        static_cast<void>(kernel.scheduler().enqueue_thread(aside[index].pid, aside[index].tid));
+    return stepped;
+}
+// The Linux x86_64 syscall instruction at `site`, entered through step().
+void enter(Kernel &kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
+{
+    auto &thread = thread_of(kernel, pid, tid);
+    frame(thread);
+    thread.native_frame.pc = site + 2;
+    thread.native_frame.registers[14] = number;
+    thread.native_frame.registers[9] = a0; thread.native_frame.registers[10] = a1; thread.native_frame.registers[11] = a2;
+    *user(site) = std::byte{0x0f}; *user(site + 1) = std::byte{0x05};
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    expect(step_into(kernel, pid, tid));
+    ++linux_calls;
+}
+// One step that resumes the chosen thread.
+void resume(Kernel &kernel, u64 pid, u64 tid)
+{
+    mock::entry_trap = {hw::TrapKind::timer};
+    static_cast<void>(step_into(kernel, pid, tid));
+}
+i64 result_of(Kernel &kernel, u64 pid, u64 tid) { return static_cast<i64>(thread_of(kernel, pid, tid).native_frame.registers[14]); }
+void caught(Kernel &kernel, u64 pid, u32 signal, bool restart)
+{
+    auto *entry = native::private_signal_table(kernel, pid)->find(signal); CHECK(entry);
+    *entry = {}; entry->handler = handler; entry->restorer = handler + 4;
+    entry->flags = 0x04000004 | (restart ? sa_restart : 0);
+}
+void enqueue(Kernel &kernel, u64 pid, u64 tid, u32 signal)
+{
+    auto *queue = native::private_signal_queue(thread_of(kernel, pid, tid)); CHECK(queue);
+    expect(queue->enqueue({signal, -6, static_cast<u32>(pid), 0}) == native::PrivateSignalQueue::Enqueue::queued);
+    native::private_signal_probe(kernel, *kernel.scheduler().find(pid));
+}
+// A Linux process with the module's node open (descriptor returned).
+i32 open_node(Kernel &kernel, u64 pid)
+{
+    activate(kernel, pid, pid);
+    const auto fd = kernel.posix().open("/dev/dri/card0", OK_O_RDWR);
+    CHECK(fd);
+    return fd.value();
+}
+bool bound(Kernel &kernel, u64 pid)
+{
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    const auto origin = native::syscall_origins.identity(process, thread);
+    const auto binding = native::syscall_origins.bound_module_call(origin, thread.native_frame);
+    return binding && binding->ticket == thread.wait_registration.ticket() && binding->key &&
+           thread.wait_reason == sched::ThreadWaitReason::device_read;
+}
+
+// A blocking read parks; a caught signal interrupts it. Without SA_RESTART
+// EINTR (completed through the family); with it, end to end through step():
+// the restart publication, then the handler frame, then the restarted read
+// gets the data. The module's queue is untouched by the interruption.
+void parked_read(Kernel &kernel, bool restart)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, restart);
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+    expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    expect(native::private_signal_admit_blocked(kernel, process, thread));
+    expect(!native::private_terminal_signal_ready(kernel, process, thread));
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    if (!restart)
+    {
+        expect(native::private_terminal_signal_complete(kernel, process, thread));
+        expect(!thread.syscall_pending && thread.state != sched::ProcessState::blocked);
+        expect(thread.native_frame.pc == site + 2 && result_of(kernel, pid, pid) == -4);
+        expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    }
+    else
+    {
+        // The probe queued the thread: its pick restarts the call and enters the handler.
+        resume(kernel, pid, pid);
+        expect(!thread.syscall_pending && thread.native_frame.pc == handler);
+        // The handler returned (sigreturn): the restarted read waits again, then the data.
+        enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+        expect(thread.syscall_pending && bound(kernel, pid));
+        device.fill("again");
+        resume(kernel, pid, pid);
+        expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 5 && std::memcmp(user(read_at), "again", 5) == 0);
+    }
+    expect(device.queued == 0);
+    release(kernel, pid);
+}
+
+// The module's wake and the signal land together: the signal wins (no module
+// code runs under the signal gate), the bytes stay queued and the next read
+// returns them at once. Nothing is lost.
+void wake_and_signal(Kernel &kernel)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 12, false);
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+    expect(bound(kernel, pid));
+    device.fill("raced");
+    expect(!thread.wait_registration.active() && thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    enqueue(kernel, pid, pid, 12);
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(result_of(kernel, pid, pid) == -4 && device.queued == 5);
+    expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 5 && std::memcmp(user(read_at), "raced", 5) == 0);
+    release(kernel, pid);
+}
+
+// An ioctl that waits in place on a completion with a signal pending: the
+// module returns -ERESTARTSYS, the call parks bound to its origin, and the
+// resume restarts it under SA_RESTART (the restarted ioctl then takes the
+// completion) or fails it with EINTR. The completion count is untouched.
+void completion_wait(Kernel &kernel, bool restart)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, restart);
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    const u32 waits = device.waits, interrupted = device.interrupted, successes = device.successes;
+    device.signal_first = true; device.signal_pid = pid; device.signal = 10;
+    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
+    expect(device.waits == waits + 1 && device.interrupted == interrupted + 1 && device.done.done == 0);
+    expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(!thread.syscall_pending);
+    expect(thread.native_frame.pc == (restart ? site : site + 2));
+    expect(thread.native_frame.registers[14] == (restart ? linux_ioctl : static_cast<u64>(-4)));
+    expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    if (restart)
+    {
+        // Completed meanwhile: the restarted ioctl consumes it without waiting.
+        native_module_complete(device.done);
+        enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
+        expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0 && device.done.done == 0);
+        expect(device.successes == successes + 1);
+    }
+    release(kernel, pid);
+}
+
+// An interruptible mutex a holder keeps: -EINTR with or without SA_RESTART
+// (Linux mutex_lock_interruptible), and the holder still owns it.
+void mutex_wait(Kernel &kernel, bool restart)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, restart);
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    static int holder{};
+    device.mutex.owner = &holder;
+    const auto interrupted = device.interrupted;
+    device.signal_first = true; device.signal_pid = pid; device.signal = 10;
+    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), lock_mutex, 0);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == -4 && device.interrupted == interrupted + 1);
+    expect(device.mutex.owner == &holder);
+    resume(kernel, pid, pid);
+    expect(thread.native_frame.pc == handler);
+    device.mutex.owner = nullptr;
+    static_cast<void>(process);
+    release(kernel, pid);
+}
+
+// A signal that arrives while the module waits on its queue (raised by the
+// condition's second pass) ends the wait; a blocked signal does not, nor does
+// any signal end an uninterruptible wait: both hold until their condition.
+void queue_waits(Kernel &kernel)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, false);
+    caught(kernel, pid, 12, false);
+    auto &process = *kernel.scheduler().find(pid);
+    auto &thread = thread_of(kernel, pid, pid);
+    device.passes = 0; device.signal_on_pass = 2; device.ready_on_pass = 0; device.signal_pid = pid; device.signal = 10;
+    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_queue, 0);
+    expect(device.passes == 2 && bound(kernel, pid));
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(result_of(kernel, pid, pid) == -4);
+    expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    // Signal 12 blocked: the wait holds until the condition (third pass).
+    thread.native_signal_mask.set(12);
+    device.signal_first = true; device.signal = 12;
+    device.passes = 0; device.signal_on_pass = 0; device.ready_on_pass = 3;
+    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_queue, 0);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0 && device.passes == 3);
+    // An uninterruptible wait with an unblocked signal pending holds too.
+    device.passes = 0; device.ready_on_pass = 4; device.signal_first = true; device.signal = 10;
+    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_uninterruptible, 0);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0 && device.passes == 4);
+    device.ready_on_pass = 0;
+    release(kernel, pid);
+}
+
+// The native personality has no caught handler: a pending exit (a fatal
+// signal) ends the in-place wait and the call gets EINTR, which the exiting
+// thread never sees. Outside a module call the platform reports nothing.
+void native_exit(Kernel &kernel)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    auto &process = *kernel.scheduler().find(pid);
+    process.resources().personality = sched::UserPersonality::native;
+    expect(!sched::module_call_interrupted());
+    static_cast<void>(kernel.scheduler().request_group_exit(pid, {0, 15}));
+    activate(kernel, pid, pid);
+    bool complete = true;
+    const auto interrupted = device.interrupted;
+    const auto result = native::dispatch(kernel, pid, {OK_SYS_IOCTL, {static_cast<uptr>(fd), wait_completion, 0, 0, 0, 0}},
+                                         complete);
+    expect(complete && result == -4 && device.interrupted == interrupted + 1 && device.done.done == 0);
+    expect(!sched::module_call_interrupted());
+    release(kernel, pid);
+}
+
+// The restart family of the origin table: every ioctl request but the
+// terminal requests job control restarts, pread64 and pwrite64 are
+// module_call; read and readv stay pipe_read.
+template <lu::Profile P>
+usize family_rows(usize number_slot, std::array<int, 3> slots)
+{
+    using A = native::RestartAdapter<P>;
+    using C = lu::Codec<P>;
+    const auto frame_of = [&](lu::Operation operation, u64 a1) {
+        hw::UserFrame frame{};
+        frame.registers[number_slot] = *C::syscall_number(operation);
+        frame.registers[slots[0]] = 3;
+        frame.registers[slots[1]] = static_cast<uptr>(a1);
+        frame.registers[slots[2]] = 0;
+        return frame;
+    };
+    expect(A::family(frame_of(lu::Operation::ioctl, 0xc0106443)) == A::Family::module_call);
+    expect(A::family(frame_of(lu::Operation::ioctl, *abi::linux_user::TtyIoctlCodec<P>::number(
+                                                        abi::linux_user::TerminalIoctl::set_now))) ==
+           A::Family::terminal_control);
+    if (C::syscall_number(lu::Operation::pread64))
+    {
+        expect(A::family(frame_of(lu::Operation::pread64, 0)) == A::Family::module_call);
+        expect(A::family(frame_of(lu::Operation::pwrite64, 0)) == A::Family::module_call);
+    }
+    expect(A::family(frame_of(lu::Operation::read, 0)) == A::Family::pipe_read);
+    return 1;
+}
+} // namespace
+
+int main()
+{
+    static Kernel kernel;
+    kernel_ptr = &kernel;
+    [[maybe_unused]] u64 (*const forks)(Kernel &, u64, u64) = &fork; // The fixture's; nothing forks here.
+    CHECK(kernel.boot({}));
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    mock::spaces_enabled = true;
+    static fs::DeviceFileSystem devfs;
+    CHECK(kernel.vfs().mount("/dev", devfs.root()));
+    auto region = fs::kernel_module_files.register_region(0, 226, 0, 1, "drm", device, nullptr);
+    CHECK(region);
+    CHECK(fs::kernel_module_files.add_node(0, region.value(), 0, "dri/card0", 0666));
+    const usize profiles =
+        family_rows<lu::Profile::i386>(7, {4, 6, 5}) + family_rows<lu::Profile::x86_64>(14, {9, 10, 11}) +
+        family_rows<lu::Profile::aarch64>(8, {0, 1, 2}) + family_rows<lu::Profile::arm32>(7, {0, 1, 2}) +
+        family_rows<lu::Profile::rv64>(17, {10, 11, 12}) + family_rows<lu::Profile::rv32>(17, {10, 11, 12}) +
+        family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6}) +
+        family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
+    parked_read(kernel, false);
+    parked_read(kernel, true);
+    wake_and_signal(kernel);
+    completion_wait(kernel, false);
+    completion_wait(kernel, true);
+    mutex_wait(kernel, false);
+    mutex_wait(kernel, true);
+    queue_waits(kernel);
+    native_exit(kernel);
+    expect(native::runtime_status().ok());
+    expect(fs::kernel_module_files.statistics().files == 0);
+    std::printf("MODULE_FILE_SIGNALS_RUNTIME_PASS linux_calls=%zu profiles=%zu parked_read=1 restart=1 race=1 "
+                "completion=1 mutex=1 queue=1 native_exit=1 interrupted=%u hosted=1 guest=0\n",
+                linux_calls, profiles, device.interrupted);
+}

@@ -720,8 +720,10 @@ Status private_exit_commit(Kernel &kernel, sched::ProcessId pid, const PrivateCh
 }
 
 // Interruptible terminal waits of Linux processes (docs/modules/tty.md
-// section 9.9). One constrained family serves the PTY continuation (a
-// captured wait object) and the console read (its frame is re-dispatched),
+// section 9.9), and a native module's file calls parked on their file
+// (docs/modules/module-files.md "Signals"). One constrained family serves the
+// PTY continuation (a captured wait object), the console read and the module
+// call (their frames are re-dispatched),
 // with the same order as the pipe families: readiness first, then the first
 // pending signal that interrupts; a terminating default ends the process, a
 // handler gets EINTR (a partial write its count) or a restart under SA_RESTART.
@@ -861,6 +863,32 @@ struct JobControlAccess
     { syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding); }
 };
 
+// A native module's file call parked on the file's channel (a blocking read,
+// or a call whose module returned -ERESTARTSYS; docs/modules/module-files.md
+// "Signals"). Readiness is never asked of the module here: no module code runs
+// under the signal gate, and an interruption consumes nothing the module holds
+// (the next call gets it). The call re-dispatches when its wait completes.
+struct ModuleCallAccess
+{
+    static constexpr std::string_view kind = "module";
+    struct Selection { SyscallOrigins::ModuleCallBinding binding{}; };
+    static bool find(Kernel &, const sched::ProcessControlBlock &, const sched::ThreadControlBlock &thread,
+                     const SyscallOrigins::Identity &origin, Selection &out)
+    {
+        const auto bound = syscall_origins.bound_module_call(origin, thread.native_frame);
+        if (!bound || bound->ticket != thread.wait_registration.ticket()) return false;
+        out.binding = *bound;
+        return true;
+    }
+    static bool ready_now(Kernel &, const sched::ProcessControlBlock &, const Selection &) { return false; }
+    static bool restartable(const Selection &) { return true; }
+    static i64 interrupted_result(const Selection &) { return -4; }
+    template <typename Visit> static bool with_binding(const Selection &selection, Visit &&visit)
+    { return visit(selection.binding); }
+    static void retire(Kernel &, sched::ThreadControlBlock &thread, const Selection &selection, i64)
+    { syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding); }
+};
+
 template <typename Access>
     requires TerminalWaitAccess<Access>
 struct TerminalSignalFamily
@@ -931,6 +959,7 @@ struct TerminalSignalFamily
 using PtySignalFamily = TerminalSignalFamily<PtyWaitAccess>;
 using ConsoleSignalFamily = TerminalSignalFamily<ConsoleReadAccess>;
 using JobControlSignalFamily = TerminalSignalFamily<JobControlAccess>;
+using ModuleCallSignalFamily = TerminalSignalFamily<ModuleCallAccess>;
 } // namespace
 
 bool private_terminal_signal_owned(Kernel &kernel, const sched::ProcessControlBlock &process,
@@ -939,8 +968,10 @@ bool private_terminal_signal_owned(Kernel &kernel, const sched::ProcessControlBl
     PtySignalFamily::Selected pty;
     ConsoleSignalFamily::Selected console;
     JobControlSignalFamily::Selected park;
+    ModuleCallSignalFamily::Selected module;
     return PtySignalFamily::owned(kernel, process, thread, pty) || ConsoleSignalFamily::owned(kernel, process, thread, console) ||
-        JobControlSignalFamily::owned(kernel, process, thread, park);
+        JobControlSignalFamily::owned(kernel, process, thread, park) ||
+        ModuleCallSignalFamily::owned(kernel, process, thread, module);
 }
 bool private_terminal_signal_ready(Kernel &kernel, const sched::ProcessControlBlock &process,
                                    const sched::ThreadControlBlock &thread)
@@ -948,8 +979,10 @@ bool private_terminal_signal_ready(Kernel &kernel, const sched::ProcessControlBl
     PtySignalFamily::Selected pty;
     ConsoleSignalFamily::Selected console;
     JobControlSignalFamily::Selected park;
+    ModuleCallSignalFamily::Selected module;
     return PtySignalFamily::select(kernel, process, thread, pty) || ConsoleSignalFamily::select(kernel, process, thread, console) ||
-        JobControlSignalFamily::select(kernel, process, thread, park);
+        JobControlSignalFamily::select(kernel, process, thread, park) ||
+        ModuleCallSignalFamily::select(kernel, process, thread, module);
 }
 bool private_terminal_signal_complete(Kernel &kernel, sched::ProcessControlBlock &process,
                                       sched::ThreadControlBlock &thread)
@@ -959,6 +992,9 @@ bool private_terminal_signal_complete(Kernel &kernel, sched::ProcessControlBlock
     JobControlSignalFamily::Selected park;
     if (JobControlSignalFamily::owned(kernel, process, thread, park))
         return JobControlSignalFamily::complete(kernel, process, thread);
+    ModuleCallSignalFamily::Selected module;
+    if (ModuleCallSignalFamily::owned(kernel, process, thread, module))
+        return ModuleCallSignalFamily::complete(kernel, process, thread);
     return ConsoleSignalFamily::complete(kernel, process, thread);
 }
 // A park that no stop holds lives on the signal its check sent. Once that

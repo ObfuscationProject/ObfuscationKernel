@@ -324,10 +324,21 @@ class SyscallOriginTable final : private NonCopyable
         u64 key{}; // Job-control key of the terminal (0 console, 1 + PTY slot).
         [[nodiscard]] constexpr bool operator==(const TerminalControlBinding &) const = default;
     };
+    // A native module's file call parked on the file's channel: a blocking
+    // read that got -EAGAIN, or a call whose module returned -ERESTARTSYS
+    // (docs/modules/module-files.md "Signals"). Its frame is re-dispatched
+    // when the wait completes; a re-dispatched call rebinds each wait it arms.
+    struct ModuleCallBinding
+    {
+        sched::WaitTicket ticket{};
+        i32 fd{};
+        u64 key{}; // The module file's wait channel key (device_read).
+        [[nodiscard]] constexpr bool operator==(const ModuleCallBinding &) const = default;
+    };
     template <typename Binding>
     static constexpr bool terminal_binding = std::same_as<Binding, PtyReadBinding> ||
         std::same_as<Binding, PtyWriteBinding> || std::same_as<Binding, ConsoleReadBinding> ||
-        std::same_as<Binding, TerminalControlBinding>;
+        std::same_as<Binding, TerminalControlBinding> || std::same_as<Binding, ModuleCallBinding>;
     template <typename Binding>
     static constexpr bool supported_binding = std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding> || std::same_as<Binding, FutexBinding> || std::same_as<Binding, ChildBinding> || std::same_as<Binding, LinuxUdpReceiveBinding> || terminal_binding<Binding>;
     template <typename Binding> requires supported_binding<Binding>
@@ -676,7 +687,7 @@ class SyscallOriginTable final : private NonCopyable
             if (!terminal_call(record->frame, false, binding.fd, binding.vectored, binding.output, binding.count))
                 return false;
         }
-        else if constexpr (std::same_as<Binding, TerminalControlBinding>)
+        else if constexpr (std::same_as<Binding, TerminalControlBinding> || std::same_as<Binding, ModuleCallBinding>)
         {
             const auto call = Adapter::Bridge::decode_call(record->frame, 1);
             if (!call || static_cast<i32>(call.value().arguments[0]) != binding.fd) return false;
@@ -854,6 +865,23 @@ class SyscallOriginTable final : private NonCopyable
         if (!record || record->kind != Kind::linux_restart) return false;
         if (!record->bound) return bind(identity, frame, binding);
         return rearm(identity, frame, record->console_binding, binding);
+    }
+    // The module file call the record currently owns.
+    [[nodiscard]] std::optional<ModuleCallBinding> bound_module_call(const Identity &identity, const Frame &frame) const
+    {
+        const auto *record = resolve(identity);
+        if (!record || record->kind != Kind::linux_restart || !record->bound || record->terminal != Terminal::module_call ||
+            !same_frame(record->frame, frame)) return std::nullopt;
+        return record->module_binding;
+    }
+    // A module file call binds every wait it arms: the first one binds, a
+    // later one of the same re-dispatched call replaces the ticket.
+    bool bind_module_call(const Identity &identity, const Frame &frame, const ModuleCallBinding &binding)
+    {
+        const auto *record = resolve(identity, false);
+        if (!record || record->kind != Kind::linux_restart) return false;
+        if (!record->bound) return bind(identity, frame, binding);
+        return record->terminal == Terminal::module_call && rearm(identity, frame, record->module_binding, binding);
     }
     // The job-control park the record currently owns.
     [[nodiscard]] std::optional<TerminalControlBinding> bound_terminal_control(const Identity &identity, const Frame &frame) const
@@ -1180,7 +1208,7 @@ class SyscallOriginTable final : private NonCopyable
     { return a.root == b.root && a.slot == b.slot && a.generation == b.generation; }
 
   private:
-    enum class Terminal : u8 { none, pty_read, pty_write, console_read, job_control };
+    enum class Terminal : u8 { none, pty_read, pty_write, console_read, job_control, module_call };
     struct Record
     {
         Identity identity{};
@@ -1198,6 +1226,7 @@ class SyscallOriginTable final : private NonCopyable
         PtyWriteBinding pty_write_binding{};
         ConsoleReadBinding console_binding{};
         TerminalControlBinding control_binding{};
+        ModuleCallBinding module_binding{};
         Terminal terminal{Terminal::none};
         u16 linux_udp_borrows{};
         bool linux_udp_revoke_pending{}, linux_udp_retire_pending{};
@@ -1228,6 +1257,7 @@ class SyscallOriginTable final : private NonCopyable
         else if constexpr (std::same_as<Binding, PtyWriteBinding>) return Terminal::pty_write;
         else if constexpr (std::same_as<Binding, ConsoleReadBinding>) return Terminal::console_read;
         else if constexpr (std::same_as<Binding, TerminalControlBinding>) return Terminal::job_control;
+        else if constexpr (std::same_as<Binding, ModuleCallBinding>) return Terminal::module_call;
         else return Terminal::none;
     }
     // A job-control park belongs to a terminal read, write or checked request.
@@ -1237,6 +1267,10 @@ class SyscallOriginTable final : private NonCopyable
         if constexpr (std::same_as<Binding, TerminalControlBinding>)
             return family == Adapter::Family::pipe_read || family == Adapter::Family::pipe_write ||
                 family == Adapter::Family::terminal_control;
+        // A module file's read, readv, write, writev, ioctl, pread64 or pwrite64.
+        else if constexpr (std::same_as<Binding, ModuleCallBinding>)
+            return family == Adapter::Family::pipe_read || family == Adapter::Family::pipe_write ||
+                family == Adapter::Family::module_call;
         else return family == binding_family<Binding>();
     }
     template <typename Binding> requires supported_binding<Binding>
@@ -1258,6 +1292,7 @@ class SyscallOriginTable final : private NonCopyable
         else if constexpr (std::same_as<Binding, PtyWriteBinding>) return record.pty_write_binding;
         else if constexpr (std::same_as<Binding, ConsoleReadBinding>) return record.console_binding;
         else if constexpr (std::same_as<Binding, TerminalControlBinding>) return record.control_binding;
+        else if constexpr (std::same_as<Binding, ModuleCallBinding>) return record.module_binding;
         else if constexpr (std::same_as<Binding, PipeWriteBinding>) return record.write_binding;
         else if constexpr (std::same_as<Binding, FutexBinding>) return record.futex_binding;
         else if constexpr (std::same_as<Binding, LinuxUdpReceiveBinding>) return record.linux_udp_receive_binding;
@@ -1292,6 +1327,7 @@ class SyscallOriginTable final : private NonCopyable
                 current_linux_udp_wait(record, record.linux_udp_receive_binding, sched::WaitCompletion::ready);
         if (record.kind != Kind::linux_restart) return false;
         if (record.terminal == Terminal::job_control) return current_wait(record, record.control_binding);
+        if (record.terminal == Terminal::module_call) return current_wait(record, record.module_binding);
         switch (record.family)
         {
         case Adapter::Family::pipe_read:
@@ -1676,6 +1712,20 @@ class SyscallOriginTable final : private NonCopyable
             ? thread->state == sched::ProcessState::blocked && thread->wait_reason == sched::ThreadWaitReason::job_control &&
                 thread->wait_key == binding.key
             : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+    }
+    [[nodiscard]] static bool current_wait(const Record &record, const ModuleCallBinding &binding)
+    {
+        const auto *thread = record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
+        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket) return false;
+        return thread->wait_registration.active()
+            ? thread->state == sched::ProcessState::blocked && thread->wait_reason == sched::ThreadWaitReason::device_read &&
+                thread->wait_key == binding.key
+            : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+    }
+    [[nodiscard]] static bool valid_binding(const Identity &identity, const ModuleCallBinding &binding)
+    {
+        return binding.ticket.generation && binding.ticket.owner == identity.pid && binding.ticket.thread == identity.tid &&
+            binding.fd >= 0 && binding.key;
     }
     [[nodiscard]] static bool valid_binding(const Identity &identity, const TerminalControlBinding &binding)
     {

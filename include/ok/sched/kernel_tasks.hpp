@@ -41,7 +41,9 @@ using WaitCondition = bool (*)(void *data);
 enum class WaitMode : u8
 {
     uninterruptible = 0,
-    // Ends with `interrupted` when the waiting task is asked to stop.
+    // Ends with `interrupted` when the waiting task is asked to stop, or,
+    // outside a task, when the platform reports that the user thread whose
+    // module call this CPU runs must take a signal or exit (module-files.md).
     interruptible = 1,
 };
 // A timeout that never passes.
@@ -233,6 +235,10 @@ concept TaskPlatform = requires(smp::CpuId cpu) {
     { P::relax() } -> std::same_as<void>;
     // Before a CPU runs module code another CPU may have published.
     { P::synchronize_code() } -> std::same_as<void>;
+    // Outside a task: the user thread whose module file call this CPU runs
+    // must leave it (a signal it takes, a pending exit); false when the CPU
+    // runs no such call. Asked on every pass of an interruptible wait.
+    { P::interrupted() } -> std::same_as<bool>;
 };
 
 // The ready queue's policy.
@@ -497,8 +503,11 @@ template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform> class 
 
     // Waits until condition(data) holds, the timeout (nanoseconds from now)
     // passes (would_block) or, with an interruptible mode, the task is asked
-    // to stop (interrupted). Blocks a task, drives the task CPU outside a
-    // task, spins elsewhere (module-services.md).
+    // to stop or, outside a task, the platform reports the calling user
+    // thread interrupted (interrupted). The condition is checked first on
+    // every pass, so a wake that lands with an interruption wins. Blocks a
+    // task, drives the task CPU outside a task, spins elsewhere
+    // (module-services.md).
     Status wait(TaskWaitQueue &queue, WaitCondition condition, void *data, WaitMode mode, u64 timeout_ns)
     {
         if (condition == nullptr)
@@ -506,7 +515,7 @@ template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform> class 
         const u64 deadline = deadline_after(timeout_ns);
         auto *task = current_task();
         if (task == nullptr)
-            return wait_outside_task(condition, data, deadline);
+            return wait_outside_task(condition, data, mode, deadline);
         if (rcu_cpus_[task_cpu].nesting.load(std::memory_order_relaxed) != 0)
         {
             read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
@@ -1286,7 +1295,7 @@ template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform> class 
         return static_cast<KernelTask *>(data)->state == KernelTaskState::exited;
     }
 
-    Status wait_outside_task(WaitCondition condition, void *data, u64 deadline)
+    Status wait_outside_task(WaitCondition condition, void *data, WaitMode mode, u64 deadline)
     {
         const bool task_cpu_here = Platform::cpu() == task_cpu;
         if (task_cpu_here && atomic_depth_ != 0)
@@ -1300,6 +1309,8 @@ template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform> class 
         {
             if (condition(data))
                 return Status::success();
+            if (mode == WaitMode::interruptible && Platform::interrupted())
+                return Status::interrupted("the calling thread has a signal or an exit to take");
             if (deadline != wait_forever && Platform::now_ns() >= deadline)
                 return Status::would_block("timed out");
             if (task_cpu_here)

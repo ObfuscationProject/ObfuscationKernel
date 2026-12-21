@@ -3,11 +3,13 @@
 // (the Linux adapter forwards ioctl here and reaches read and write through
 // the shared native calls). Each call pins its descriptor, takes a reference
 // on the file and calls the module with no kernel lock held; the module
-// serializes itself.
+// serializes itself. A call's waits end when its thread must take a signal or
+// exit ("Signals").
 #include "private.hpp"
 
 #include "ok/core/module_services.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
 
 #include <optional>
 
@@ -70,6 +72,78 @@ ModuleCall module_call(Kernel &kernel, sched::ProcessControlBlock &process, cons
 }
 
 constexpr i64 eagain = -OK_EAGAIN;
+constexpr i64 eintr = -OK_EINTR;
+
+// ---- Signals (module-files.md "Signals") ------------------------------------
+
+// The calling thread of the module call this CPU runs. Written and read only
+// by its own CPU (a call never migrates), so no lock and no atomic.
+struct ModuleCallRecord
+{
+    const sched::ProcessControlBlock *process{};
+    const sched::ThreadControlBlock *thread{};
+    u64 next_check{};   // When the exact signal test may run again (0: now).
+    bool interrupted{}; // Kept for the rest of the call once true.
+};
+constinit std::array<ModuleCallRecord, smp::max_cpus> module_calls{};
+// The exact signal test takes the signal gate: at most once a millisecond.
+constexpr u64 module_signal_check_ns = 1'000'000;
+// A parked restart whose signal went away re-dispatches after this.
+constexpr u64 module_restart_retry_ns = 1'000'000;
+
+// Marks this CPU as running a module call for (process, thread) for the
+// scope's lifetime; a null process masks an outer record (a nested call
+// whose waits stay uninterruptible, such as a fault a copy asks for).
+class ModuleCallScope final
+{
+  public:
+    ModuleCallScope(const sched::ProcessControlBlock *process, const sched::ThreadControlBlock *thread) noexcept
+        : cpu_(smp::current_cpu())
+    {
+        if (cpu_ >= smp::max_cpus) return;
+        saved_ = module_calls[cpu_];
+        module_calls[cpu_] = {process && thread ? process : nullptr, process ? thread : nullptr, 0, false};
+    }
+    ~ModuleCallScope()
+    {
+        if (cpu_ < smp::max_cpus) module_calls[cpu_] = saved_;
+    }
+    ModuleCallScope(const ModuleCallScope &) = delete;
+    ModuleCallScope &operator=(const ModuleCallScope &) = delete;
+    // Whether a wait of this call was interrupted.
+    [[nodiscard]] bool interrupted() const noexcept { return cpu_ < smp::max_cpus && module_calls[cpu_].interrupted; }
+
+  private:
+    smp::CpuId cpu_;
+    ModuleCallRecord saved_{};
+};
+
+// A module call returned -ERESTARTSYS: EINTR, or a park whose resume restarts
+// the call under SA_RESTART or makes it EINTR (the module call signal family,
+// jobctl.cpp). A Linux call with a captured origin binds its park; a pending
+// exit, the native personality or a refused binding gets EINTR.
+i64 restart_module_call(Kernel &kernel, sched::ProcessControlBlock &process, i32 fd, u64 key, bool &complete)
+{
+    auto &scheduler = kernel.scheduler();
+    auto *thread = scheduler.current_thread();
+    if (!thread || thread->owner != process.pid() || scheduler.exit_pending(process.pid()) ||
+        scheduler.frozen(process.pid()) || process.resources().personality != sched::UserPersonality::linux)
+        return eintr;
+    const auto origin = syscall_origins.identity(process, *thread);
+    const auto now = arch::monotonic_nanoseconds();
+    if (!origin.capture || !now) return eintr;
+    auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::device_read, key);
+    if (!ticket) return eintr;
+    if (!syscall_origins.bind_module_call(origin, thread->native_frame, {ticket.value(), fd, key}) ||
+        !scheduler.arm_wait_deadline(ticket.value(), now.value() + module_restart_retry_ns,
+                                     sched::DeadlineAction::retry))
+    {
+        static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+        return eintr;
+    }
+    complete = false; // The resume decides; a completed retry re-dispatches the call.
+    return eagain;
+}
 } // namespace
 
 // ---- Row 15: driver-backed user mappings ----------------------------------
@@ -151,6 +225,8 @@ PageFault module_page_fault(sched::ProcessResources &resources, uptr address)
             return present ? PageFault::present : PageFault::not_permitted;
         }
         ModuleFault answer{};
+        // A fault's waits stay uninterruptible, even under a read's record.
+        const ModuleCallScope masked{nullptr, nullptr};
         const i64 status = ticket->file->operations->fault(*ticket->file, ticket->object, ticket->page, answer);
         auto committed = user::ModuleCommit::failed;
         if (status >= 0 && module_page_frame(answer.frame))
@@ -206,7 +282,7 @@ usize populate_module_pages(sched::ProcessResources &resources, uptr address, us
 }
 
 bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const std::array<uptr, 6> &a,
-                       i64 &result)
+                       bool &complete, i64 &result)
 {
     auto target = module_target(kernel, process, a[0]);
     if (!target.named()) return false;
@@ -222,8 +298,14 @@ bool module_file_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, cons
         return true;
     }
     const auto call = module_call(kernel, process, *target.description);
-    result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
+    {
+        const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
+        result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
+    }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
+    if (result == module_restart_syscall)
+        result = restart_module_call(kernel, process, static_cast<i32>(a[0]), fs::module_file_wait_key(target.handle),
+                                     complete);
     return true;
 }
 
@@ -259,6 +341,9 @@ bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, 
         return true;
     }
     const auto call = module_call(kernel, process, *target.description);
+    auto *const caller = kernel.scheduler().current_thread();
+    const ModuleCallScope scope{&process, caller};
+    const u64 key = fs::module_file_wait_key(target.handle);
     const bool park = !writing && !(target.description->flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto &operations = *file.value()->operations;
@@ -278,11 +363,17 @@ bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, 
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
-            auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read,
-                                                                   fs::module_file_wait_key(target.handle));
+            auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read, key);
             if (!ticket) moved = error(ticket.status());
             else if ((moved = transfer(vectors[index])) == eagain)
             {
+                // A Linux read binds each wait of its re-dispatched call, so a
+                // caught signal interrupts or restarts it (module-files.md).
+                if (caller && process.resources().personality == sched::UserPersonality::linux)
+                    if (const auto origin = syscall_origins.identity(process, *caller); origin.capture)
+                        if (!syscall_origins.bind_module_call(origin, caller->native_frame,
+                                                              {ticket.value(), static_cast<i32>(fd), key}))
+                            syscall_origins.revoke(*caller);
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));
@@ -292,7 +383,11 @@ bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, 
         }
         if (moved < 0)
         {
-            result = total ? total : moved;
+            // Bytes that moved are the result; a restart repeats the whole call.
+            if (total) result = total;
+            else if (moved == module_restart_syscall)
+                result = restart_module_call(kernel, process, static_cast<i32>(fd), key, complete);
+            else result = moved;
             break;
         }
         total += moved;
@@ -401,6 +496,45 @@ ok::Status ok::user::native::zap_module_mappings(const void *object, u64 first_p
 {
     auto zapped = module_mappings.zap(object, first_page, pages);
     return zapped ? Status::success() : zapped.status();
+}
+
+// The kernel task platform's question on every pass of an interruptible wait
+// outside a task (ok/sched/kernel_task_loop.hpp; module-files.md "Signals"):
+// the calling thread of this CPU's module call has a pending exit or group
+// transition (every personality) or, in a Linux process, a pending signal it
+// does not block whose action interrupts a wait. The lock-free hint is read
+// on every pass; the exact test takes the signal gate only by try_enter (a
+// wait never blocks on the gate) and at most once a millisecond. A true
+// answer is kept for the rest of the call.
+bool ok::sched::module_call_interrupted() noexcept
+{
+    using namespace ok::user::native;
+    const auto cpu = smp::current_cpu();
+    if (cpu >= smp::max_cpus) return false;
+    auto &record = module_calls[cpu];
+    if (!record.process || !record.thread || !runtime_kernel) return false;
+    if (record.interrupted) return true;
+    auto &scheduler = runtime_kernel->scheduler();
+    const auto pid = record.process->pid();
+    if (scheduler.exit_pending(pid) || scheduler.frozen(pid)) return record.interrupted = true;
+#ifdef OK_PRIVATE_POLL_MASK
+    if (record.process->resources().personality != sched::UserPersonality::linux ||
+        !private_signal_maybe_pending(*runtime_kernel, *record.process, *record.thread))
+        return false;
+    const auto now = arch::monotonic_nanoseconds();
+    const u64 at = now ? now.value() : 0;
+    if (record.next_check && at < record.next_check) return false;
+    const bool owned = signal_gate.owned_by_current_cpu();
+    if (!owned && !signal_gate.try_enter()) return false; // Busy: the next pass asks again.
+    u32 signal{};
+    sched::SignalAction action{};
+    const bool interrupting = private_signal_interrupting(*runtime_kernel, *record.process, *record.thread, signal, action);
+    if (!owned) signal_gate.leave();
+    record.next_check = at + module_signal_check_ns;
+    return record.interrupted = interrupting;
+#else
+    return false;
+#endif
 }
 
 #ifdef OK_ENABLE_TEST_POINTS
@@ -603,6 +737,102 @@ Status check_module_user_mappings(Kernel &kernel)
     emit(" result="); emit(pass && balanced ? "pass" : "fail");
     emit("\n");
     return pass && balanced ? Status::success() : Status::fault("driver-backed user mapping check failed");
+}
+
+// Debug kernels, at runtime start: signals ending a module call's waits
+// (module-files.md "Signals") on this profile's task platform. The files
+// fixture's interruptible completion wait runs inside a module call record
+// for a test process, as module_file_ioctl runs it: a completion a module
+// task gives after 20 ms ends it (the wait drives the task CPU), a pending
+// exit of the process ends it at once with -ERESTARTSYS and consumes nothing,
+// an uninterruptible wait ignores the exit and times out, and outside a call
+// the platform reports nothing. scope=hardware for the drive loop, the task
+// switch, the timer and the clock; a user process taking a signal is the
+// ObfuscationOS userland gate's.
+Status check_module_call_signals(Kernel &kernel)
+{
+    using namespace test::files_fixture;
+    auto &loader = native_module_loader();
+    auto &scheduler = kernel.scheduler();
+    if (!loader.bound()) return Status::not_initialized("module loader is not bound");
+    const std::span<const std::byte> image{ok_module_fixture_files_begin,
+                                           static_cast<usize>(ok_module_fixture_files_end - ok_module_fixture_files_begin)};
+    if (image.size() < 64) return Status::not_found("files fixture module image is not embedded");
+    if (auto status = arch::initialize_clock(); !status.ok()) return status;
+    const auto violations = [] {
+        u64 total = 0;
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) total += smp::lock_violation_count(cpu);
+        return total;
+    };
+    const auto now = [] {
+        const auto value = arch::monotonic_nanoseconds();
+        return value ? value.value() : 0;
+    };
+    const u64 violations_before = violations();
+    auto *const previous_kernel = runtime_kernel;
+    runtime_kernel = &kernel; // The platform's question reads the scheduler.
+    const auto restore = [&](Status status) {
+        runtime_kernel = previous_kernel;
+        return status;
+    };
+    if (auto loaded = loader.load(image); !loaded) return restore(loaded.status());
+    auto reference = loader.acquire_device(ModuleDeviceClass::generic, device_name, interface_name);
+    if (!reference) return restore(reference.status());
+    auto *device = static_cast<FilesFixtureDevice *>(reference.value().object);
+    auto made_file = device->make_anon();
+    if (!made_file) return restore(made_file.status());
+    ModuleFile *const file = made_file.value();
+    auto made = scheduler.create_process("module-signals-check", {});
+    if (!made) return restore(made.status());
+    auto *process = scheduler.find(made.value());
+    const auto *thread = &process->leader();
+    const ModuleCall call{nullptr, static_cast<u32>(process->pid()), static_cast<u32>(thread->tid), 0, 0, 0, 0, 0, 0};
+    const auto ioctl = [&](u32 request, uptr milliseconds, u64 &elapsed) {
+        const u64 start = now();
+        const ModuleCallScope scope{process, thread};
+        const i64 result = file->operations->ioctl(*file, call, request, milliseconds);
+        elapsed = now() - start;
+        return result;
+    };
+    constexpr u64 ms = 1'000'000;
+    u64 elapsed{};
+    // A completion the module's task gives: the interruptible wait drives it.
+    bool completed = device->arm_done(20).ok();
+    completed = completed && ioctl(wait_done, 5000, elapsed) == 0 && elapsed >= 15 * ms;
+    const u64 completed_ms = elapsed / ms;
+    // A pending exit (a fatal signal): the wait ends at once, consuming nothing.
+    static_cast<void>(scheduler.request_group_exit(process->pid(), {0, 9}));
+    const u32 interrupted_before = device->interrupted_waits();
+    const bool interrupted = ioctl(wait_done, 5000, elapsed) == module_restart_syscall && elapsed < 1000 * ms &&
+                             device->interrupted_waits() == interrupted_before + 1;
+    const u64 interrupted_ms = elapsed / ms;
+    // An uninterruptible wait ignores the exit and times out.
+    const bool uninterruptible = ioctl(wait_done_uninterruptible, 30, elapsed) == -110 && elapsed >= 25 * ms;
+    // Outside a module call the platform reports nothing; the completion a
+    // later task gives is there for the next wait (nothing was consumed).
+    bool outside = !sched::module_call_interrupted() && device->arm_done(1).ok();
+    {
+        const u64 start = now();
+        outside = outside && file->operations->ioctl(*file, call, wait_done, 1000) == 0 && now() - start < 1000 * ms;
+    }
+    if (auto status = device->stop_done(); !status) return restore(status);
+    if (auto status = scheduler.kill_process(process->pid()); !status) return restore(status);
+    if (auto status = device->drop_anon(file); !status) return restore(status);
+    if (auto status = loader.release_device(reference.value()); !status) return restore(status);
+    if (auto status = loader.unload(module_name); !status) return restore(status);
+    runtime_kernel = previous_kernel;
+    const bool pass = completed && interrupted && uninterruptible && outside;
+    const auto pass_fail = [](bool ok) { return ok ? "pass" : "fail"; };
+    emit("OK_MODULE_CALL_SIGNALS scope=hardware completed="); emit(pass_fail(completed));
+    emit(" interrupted="); emit(pass_fail(interrupted));
+    emit(" uninterruptible="); emit(pass_fail(uninterruptible));
+    emit(" outside="); emit(pass_fail(outside));
+    emit(" completed_ms="); emit_number(completed_ms);
+    emit(" interrupted_ms="); emit_number(interrupted_ms);
+    emit(" lock_violations="); emit_number(violations() - violations_before);
+    emit(" result="); emit(pass ? "pass" : "fail");
+    emit("\n");
+    return pass ? Status::success() : Status::fault("module call signal check failed");
 }
 } // namespace runtime_detail
 } // namespace ok::user::native

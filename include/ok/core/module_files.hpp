@@ -24,6 +24,10 @@
 // mmap, fault, map_open and map_close, and native_module_unmap_mapping_range
 // is exported.
 #define OK_MODULE_FILE_MAPPINGS 1
+// Signals end a module call's interruptible waits, and the kernel restarts a
+// call whose operation returned module_restart_syscall (module-files.md
+// "Signals").
+#define OK_MODULE_FILE_SIGNALS 1
 
 namespace ok
 {
@@ -65,6 +69,14 @@ enum ModuleCallFlags : u32
     module_call_linux = 1U,    // The caller runs in the Linux personality.
     module_call_nonblock = 2U, // The descriptor is O_NONBLOCK.
 };
+
+// What an operation (ioctl, read, write) returns when an interruptible wait
+// it ran ended with Status::interrupted: Linux's -ERESTARTSYS. The kernel
+// restarts the system call when the signal's handler has SA_RESTART or no
+// handler runs, and fails it with EINTR otherwise. Return -EINTR where Linux
+// code does (mutex_lock_interruptible); no other -ERESTART* value is
+// interpreted.
+inline constexpr i64 module_restart_syscall = -512;
 
 // Linux POLL* bits (the same values as OK_POLL*).
 inline constexpr u32 module_poll_in = 0x0001U;

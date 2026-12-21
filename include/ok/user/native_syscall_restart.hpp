@@ -21,8 +21,12 @@ struct RestartAdapter
     using Codec = abi::linux_user::Codec<Selected>;
     // terminal_control: the terminal requests Linux runs tty_check_change for
     // (TCSETS, TCSETSW, TCSETSF, TCSBRK, TCFLSH, TIOCSPGRP), which a
-    // job-control park may restart.
-    enum class Family : u8 { none, pipe_read, futex_wait, child_wait, pipe_write, linux_udp_receive, terminal_control };
+    // job-control park may restart. module_call: every other ioctl request,
+    // pread64 and pwrite64, which a native module's -ERESTARTSYS may restart
+    // (docs/modules/module-files.md "Signals"); read, readv, write and writev
+    // keep the pipe families, which a module call binds as well.
+    enum class Family : u8 { none, pipe_read, futex_wait, child_wait, pipe_write, linux_udp_receive, terminal_control,
+                             module_call };
     struct Site { uptr instruction{}; u8 bytes{}; bool thumb{}; };
     struct Plan
     {
@@ -63,9 +67,13 @@ struct RestartAdapter
             case Tty::set_foreground:
                 return Family::terminal_control;
             default:
-                return Family::none;
+                return Family::module_call;
             }
         }
+        const auto pread = Codec::syscall_number(abi::linux_user::Operation::pread64);
+        const auto pwrite = Codec::syscall_number(abi::linux_user::Operation::pwrite64);
+        if ((pread && call.value().number == *pread) || (pwrite && call.value().number == *pwrite))
+            return Family::module_call;
         const auto wait4 = Codec::syscall_number(abi::linux_user::Operation::wait4);
         const auto waitid = Codec::syscall_number(abi::linux_user::Operation::waitid);
         if ((wait4 && call.value().number == *wait4) ||

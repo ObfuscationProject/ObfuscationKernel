@@ -192,6 +192,94 @@ kernel lock on the paths a process uses (`locking.md`):
   wakes it; its readiness is re-read on every wake). EPOLLET uses the
   channel's wake stamp like every watched source.
 
+### Signals
+
+A module waits in place inside `ioctl`, `read` or `write` (rows 8 to 11: a
+wait queue, a completion, a mutex), and a blocking `read` parks on the file's
+channel. Both must end when the calling thread has to take a signal, as
+Linux's `wait_event_interruptible` returns `-ERESTARTSYS` and the system call
+then restarts or fails with `EINTR`.
+
+**The calling thread of a wait.** A wait inside a module call runs outside
+any kernel task (the caller's CPU drives CPU 0's tasks or spins,
+`module-services.md`), so the wait has no task to stop. The runtime marks the
+CPU for the duration of each `ioctl`, `read` and `write` call of a module
+file operation (`ModuleCallScope`, a per-CPU record naming the calling
+process and thread; none for `open`, `release`, `mmap`, `fault` and the
+mapping calls, whose waits stay uninterruptible). The blocking-context
+template asks its platform on every pass of an interruptible wait outside a
+task (`TaskPlatform::interrupted`, static dispatch; the kernel's platform
+calls the runtime's `module_call_interrupted`): the wait ends with
+`interrupted` when the CPU's record names a thread that must leave the call:
+
+- its process has a pending exit or a group transition (a fatal signal,
+  `exit_group` or `execve` by a sibling, `kill -9`): every personality;
+- a Linux process: a pending signal the thread does not block whose action
+  interrupts a wait (a handler, or a terminating default that has not become
+  an exit yet), the test the resume of a parked wait makes
+  (`private_signal_interrupting`). The lock-free hint
+  (`private_signal_maybe_pending`) is read on every pass; the exact test
+  takes the signal gate with `try_enter` (a wait never blocks on the gate: its
+  holder may be a teardown waiting for the module's own mutex) at most once a
+  millisecond, and its answer is kept for the rest of the call.
+
+The native personality has no caught handlers (`native_signal_action`
+accepts `SIG_DFL` and `SIG_IGN` only): its fatal signals are pending exits,
+its ignored signals are dropped, and stops never interrupt a wait (as Linux
+job control). A wait in place holds its CPU (nothing preempts kernel code),
+so the signal or exit that ends it comes from another CPU: a sibling thread,
+another process, or a fatal decision taken there. On a profile that runs one
+CPU nothing generates one while the wait lasts; the parked read below is the
+case such a profile has. The condition is evaluated before the interruption on every
+pass, so a wake that lands with a signal wins (a completion is consumed, a
+mutex is taken), and an interrupted wait consumes nothing: the completion
+count, the mutex and the queue's condition stay for the next waiter. A wait
+of a kernel task still ends only on a stop request; an uninterruptible wait
+ignores signals.
+
+**What a module returns.** An interrupted wait returns `Status::interrupted`;
+the module returns `module_restart_syscall` (`-512`, Linux `-ERESTARTSYS`)
+from the operation, or `-EINTR` where Linux code does (`mutex_lock_interruptible`).
+`ok/core/module_files.hpp` defines the constant and `OK_MODULE_FILE_SIGNALS`.
+`-EINTR` reaches the caller as it is; other `-ERESTART*` values are not
+interpreted (they read as `EINTR` with the restart rule below never applying).
+
+**Restart.** The runtime turns `-ERESTARTSYS` from `ioctl`, `read`, `write`,
+`pread64`, `pwrite64`, `readv` or `writev` (when no byte moved) into Linux's
+outcome:
+
+- a pending exit: `EINTR` (the thread exits before it sees it);
+- a Linux process whose system call has a captured origin (the restart
+  authority of the pipe, futex and terminal families,
+  `docs/qualification/NATIVE_RESTART_PUBLICATION.md`): the call parks on the
+  file's channel (`device_read`, the file's key) with a retry deadline of one
+  millisecond and binds a `ModuleCallBinding` (ticket, descriptor, key) to
+  its origin. The park's owner check finds the binding, so the wait is
+  interruptible and the pending signal probes it at once; the resume
+  (`ModuleCallAccess`, in the terminal signal family) then publishes the
+  restart (the original frame, its program counter on the system call
+  instruction) when the handler has `SA_RESTART`, `EINTR` otherwise, or ends
+  the process for a terminating default. If the signal went away meanwhile
+  (another thread took it, it became ignored), the deadline completes the
+  wait and the call is dispatched again from its start: the transparent
+  restart Linux makes when no handler runs;
+- otherwise (the native personality, no capture, a binding refused): `EINTR`.
+
+`ioctl` (every request that is not one of the terminal requests job control
+restarts), `pread64` and `pwrite64` form the restart family `module_call` of
+the origin table (`read`, `readv`, `write` and `writev` keep theirs); the
+binding names the descriptor, and the captured frame must be the call on it.
+
+**A parked read.** A blocking read that got `-EAGAIN` links its wait on the
+file's channel and, in a Linux process with a captured origin, binds the same
+`ModuleCallBinding` (a re-dispatched read rebinds each wait it arms, as a
+console read does). A caught signal therefore interrupts it: `EINTR`, or the
+restart with `SA_RESTART`. The resume never asks the module (no module code
+runs under the signal gate), so a signal that arrives with the module's wake
+wins over the data; the module still holds what it would have returned, the
+next read gets it, and the interruption changes no module state. A native
+process's parked read ends only by its wake or its exit.
+
 ### Module lifetime
 
 A region and every file take a hold on their module's slot. `unload` asks the
@@ -411,6 +499,19 @@ Hosted models (scope=model):
   changes anything, file references balancing; the uniprocessor backends'
   page cache (keys, replacement, eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.
+- `tests/host/module_file_signal_tests.cpp` (same runner, the runtime built
+  with the signal runtime and syscall origins, "Signals"): a Linux process's
+  parked read interrupted by a caught signal (EINTR; the SA_RESTART restart
+  end to end through `step()`, then the restarted read gets the data); the
+  module's wake racing the signal (EINTR, the bytes stay queued and the next
+  read returns them); ioctls waiting in place on a completion (-ERESTARTSYS:
+  restart or EINTR, the restarted ioctl takes the completion), an
+  interruptible mutex (EINTR either way, the holder keeps it) and a wait
+  queue whose signal arrives during the wait; a blocked signal and an
+  uninterruptible wait that hold until their condition; a native process's
+  pending exit ending its wait (EINTR); the `module_call` restart family on
+  all ten profiles. `scripts/test_kernel_tasks.py` models the template side
+  (`module-services.md`).
 
 In-guest (scope=hardware), the debug kernel's `module-files` test point loads
 `ok-fixture-files` (`tests/kernel/modules/files.cpp`, `files_fixture.hpp`):
@@ -466,6 +567,18 @@ their own run, which must be 0 (the `smp-locks` test point provokes
 violations on purpose earlier in the boot, so the totals are not). Concurrent free system calls on module files from user threads run
 only in the hosted race build and in a distribution's userland, not here.
 
+Signals on each profile's task platform (scope=hardware): wherever a debug
+kernel starts the native runtime, `check_module_call_signals`
+(`src/user/runtime/module_files.cpp`) runs the files fixture's
+interruptible completion wait inside a module call record for a test
+process: a completion the module's task gives after 20 ms ends it (the wait
+drives the task CPU), a pending exit ends it at once with `-ERESTARTSYS` and
+consumes nothing, an uninterruptible wait ignores the exit and times out, and
+outside a call the platform reports nothing. It prints
+`OK_MODULE_CALL_SIGNALS scope=hardware ...`. User processes taking signals
+in blocking reads and in-place waits, with and without `SA_RESTART`, in both
+personalities, are the ObfuscationOS module files gate's.
+
 ## Not yet
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 256
@@ -475,6 +588,11 @@ only in the hosted race build and in a distribution's userland, not here.
   write-combining and uncached encodings are not yet checked on hardware
   (the probes map cached pages).
 - `fasync`/`SIGIO` on module files.
-- Signals interrupting a module's in-place wait (`-ERESTARTSYS`): an
-  interruptible wait inside `ioctl` ends only on its timeout or condition.
+- Signals: waits inside `open`, `release`, `mmap` and `fault` stay
+  uninterruptible (Linux lets a fatal signal end a fault's wait); a module
+  read parked by a native process ends only by its wake or its exit;
+  `-ERESTARTNOINTR`, `-ERESTARTNOHAND` and `-ERESTART_RESTARTBLOCK` are not
+  interpreted; a call on an origin without restart authority (a MIPS branch
+  delay slot, a frame the origin table could not capture) gets `EINTR` even
+  with `SA_RESTART`.
 - More than 128 files, 16 nodes or 8 regions; `video`/`render` groups.

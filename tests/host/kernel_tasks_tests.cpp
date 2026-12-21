@@ -1,6 +1,8 @@
 // Blocking kernel contexts for native modules (ok/sched/kernel_tasks.hpp, GPU
 // plan K1 rows 8 to 11) on the host: tasks on ucontext stacks behind the
-// TaskSwitch concept, the host clock behind TaskPlatform. The main thread is
+// TaskSwitch concept, the host clock behind TaskPlatform, whose per-CPU
+// interrupted flags stand in for the calling thread of a module call that
+// must take a signal (GPU plan K2, module-files.md "Signals"). The main thread is
 // the task CPU (CPU 0) outside any task; in the race build, host threads are
 // further CPUs that wake tasks, contend for mutexes and read RCU-protected
 // data while tasks update it. scope=model: no kernel stack switch, timer
@@ -104,8 +106,21 @@ struct ModelPlatform
     static void synchronize_code()
     {
     }
+    // Per CPU: the module call this CPU runs has a signal to take.
+    static inline std::atomic<u32> interrupted_cpus{0};
+    static bool interrupted()
+    {
+        return (interrupted_cpus.load() & (u32{1} << smp::current_cpu())) != 0;
+    }
 };
 static_assert(TaskPlatform<ModelPlatform>);
+void interrupt_cpu(smp::CpuId cpu, bool on)
+{
+    if (on)
+        ModelPlatform::interrupted_cpus.fetch_or(u32{1} << cpu);
+    else
+        ModelPlatform::interrupted_cpus.fetch_and(~(u32{1} << cpu));
+}
 
 using Tasks = BasicKernelTasks<FifoTaskPolicy, HostedSwitch, ModelPlatform>;
 Tasks tasks;
@@ -318,6 +333,96 @@ void completions()
     static Completion never;
     CHECK(tasks.wait_for(never, WaitMode::uninterruptible, 2 * ms).code() == StatusCode::would_block);
     CHECK(!tasks.try_wait(never));
+}
+
+// ---- Interruptible waits outside a task (module-files.md "Signals") -------------------
+
+struct Countdown
+{
+    TaskWaitQueue queue{};
+    int passes{0};     // Passes before the signal arrives.
+    int evaluated{0};
+    bool condition{false};
+};
+
+void interruptions()
+{
+    // A wait queue: the signal arrives on the third pass; the condition never holds.
+    static Countdown late;
+    const auto arriving = [](void *) {
+        if (++late.evaluated == late.passes) interrupt_cpu(0, true);
+        return late.condition;
+    };
+    late.passes = 3;
+    CHECK(tasks.wait(late.queue, arriving, nullptr, WaitMode::interruptible, wait_forever).code() ==
+          StatusCode::interrupted);
+    CHECK(late.evaluated == 3);
+    // An uninterruptible wait ignores it and times out.
+    CHECK(tasks.wait(late.queue, arriving, nullptr, WaitMode::uninterruptible, 3 * ms).code() == StatusCode::would_block);
+    // The condition is evaluated first: a wake that lands with the signal wins.
+    late.condition = true;
+    CHECK(tasks.wait(late.queue, arriving, nullptr, WaitMode::interruptible, wait_forever));
+    interrupt_cpu(0, false);
+
+    // A completion: an interrupted wait consumes nothing; the next wait gets it.
+    static Completion done;
+    interrupt_cpu(0, true);
+    CHECK(tasks.wait_for(done, WaitMode::interruptible, wait_forever).code() == StatusCode::interrupted);
+    tasks.complete(done, false);
+    CHECK(done.done == 1);
+    // Completed and interrupted at once: the completion is consumed (success).
+    CHECK(tasks.wait_for(done, WaitMode::interruptible, wait_forever) && done.done == 0);
+    tasks.complete(done, false);
+    CHECK(tasks.wait_for(done, WaitMode::uninterruptible, wait_forever) && done.done == 0);
+    interrupt_cpu(0, false);
+
+    // A mutex a task holds: an interrupted lock leaves it to its holder and
+    // takes nothing; the holder's unlock lets the next lock in.
+    static KernelMutex held;
+    static std::atomic<bool> release{false};
+    auto &holder = spawn([](void *) {
+        CHECK(tasks.lock(held, WaitMode::uninterruptible));
+        while (!release.load())
+            tasks.yield();
+        CHECK(tasks.unlock(held));
+        return 0;
+    }, nullptr);
+    tasks.wake(holder);
+    drive([&] { return held.owner != nullptr; });
+    const void *const owner = held.owner;
+    // The signal arrives while the lock drives the holder.
+    static KernelTimer arrival;
+    arrival.callback = [](KernelTimer *) { interrupt_cpu(0, true); };
+    tasks.arm_timer(arrival, now() + 2 * ms, 1);
+    CHECK(tasks.lock(held, WaitMode::interruptible).code() == StatusCode::interrupted);
+    CHECK(held.owner == owner && held.contentions > 0);
+    interrupt_cpu(0, false);
+    release = true;
+    CHECK(tasks.lock(held, WaitMode::interruptible) && held.owner != owner && tasks.unlock(held));
+    drive([&] { return holder.state == KernelTaskState::exited; });
+    finish(holder);
+
+    // A task's wait ignores the platform: a task ends an interruptible wait
+    // only when asked to stop.
+    static Flag task_flag;
+    task_flag.set = false;
+    auto &waiting = spawn([](void *) {
+        task_flag.result = tasks.wait(task_flag.queue, [](void *) { return task_flag.set.load(); }, nullptr,
+                                      WaitMode::interruptible, wait_forever);
+        return 0;
+    }, nullptr);
+    tasks.wake(waiting);
+    drive([&] { return waiting.state == KernelTaskState::blocked; });
+    interrupt_cpu(0, true);
+    for (int i = 0; i < 8; ++i)
+        static_cast<void>(tasks.run_pending());
+    CHECK(waiting.state == KernelTaskState::blocked);
+    interrupt_cpu(0, false);
+    task_flag.set = true;
+    tasks.wake_up(task_flag.queue, 0);
+    drive([&] { return waiting.state == KernelTaskState::exited; });
+    CHECK(task_flag.result);
+    finish(waiting);
 }
 
 // ---- Timers ---------------------------------------------------------------------------
@@ -535,6 +640,56 @@ u64 race_counter = 0;
 Completion race_ping;
 std::atomic<u32> pings{0};
 
+// A CPU outside any task waits interruptibly for a completion while another
+// CPU completes it and a third raises and clears the first one's signal: no
+// completion is lost (every one is consumed by a successful wait or still
+// pending afterwards) and some waits were interrupted.
+void interrupted_race()
+{
+    static Completion ping;
+    constexpr u32 rounds = 20000;
+    std::atomic<u32> successes{0}, interruptions{0}, timeouts{0};
+    std::atomic<bool> stop{false};
+    test::race(3, [&](unsigned cpu) {
+        test::Sequence random{cpu * 104729u};
+        if (cpu == 1)
+            while (!stop.load())
+            {
+                const auto status = tasks.wait_for(ping, WaitMode::interruptible, 1 * ms);
+                if (status)
+                    successes.fetch_add(1);
+                else if (status.code() == StatusCode::interrupted)
+                    interruptions.fetch_add(1);
+                else
+                    timeouts.fetch_add(1);
+            }
+        else if (cpu == 2)
+        {
+            for (u32 i = 0; i < rounds; ++i)
+            {
+                tasks.complete(ping, false);
+                if (random.next() % 8 == 0)
+                    std::this_thread::yield();
+            }
+            stop = true;
+        }
+        else
+            while (!stop.load())
+            {
+                interrupt_cpu(1, random.next() % 2 == 0);
+                std::this_thread::yield();
+            }
+    });
+    interrupt_cpu(1, false);
+    u32 left = 0;
+    while (tasks.try_wait(ping))
+        ++left;
+    CHECK(successes.load() + left == rounds);
+    CHECK(test::lock_violations() == 0);
+    std::printf("interrupted race: successes=%u left=%u interrupted=%u timeouts=%u\n", successes.load(), left,
+                interruptions.load(), timeouts.load());
+}
+
 void concurrent()
 {
     ModelPlatform::online = 0xf;
@@ -611,6 +766,7 @@ void concurrent()
     CHECK(ModelPlatform::kicks.load() > 0); // Wakes from other CPUs kick the task CPU.
     CHECK(test::lock_violations() == 0);
     ModelPlatform::online = 1;
+    interrupted_race();
     std::printf("race: reads=%llu grace_periods=%llu pings=%u\n", static_cast<unsigned long long>(reads.load()),
                 static_cast<unsigned long long>(tasks.grace_periods()), pings.load());
 }
@@ -624,6 +780,7 @@ int main()
     wait_queues();
     mutexes();
     completions();
+    interruptions();
     timers();
     work_queues();
     rcu();
