@@ -14,7 +14,7 @@ std::span<const std::byte> bytes(std::string_view text)
 { return {reinterpret_cast<const std::byte *>(text.data()), text.size()}; }
 struct Fixture
 {
-    alignas(4096) std::array<std::byte, 32 * 4096> backing{};
+    alignas(4096) std::array<std::byte, 64 * 4096> backing{};
     memory::FrameAllocator frames;
     memory::FrameMetadataStorage<2048> frames_metadata;
     user::native::NativePagePool pool;
@@ -27,7 +27,7 @@ struct Fixture
     {
         const memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
         CHECK(frames.initialize({&region, 1}, 4096, frames_metadata.bytes));
-        CHECK(pool.activate(frames, user::native::NativePagePool::Source::linker_reserved, 2));
+        CHECK(pool.activate(frames, user::native::NativePagePool::Source::linker_reserved, 32)); // The object tables come from the reserve.
         CHECK(store.bind(pool) && alternative.bind(pool));
         CHECK(scheduler.set_shared_memory_files(store));
         CHECK(console.start() && service.initialize(vfs, console, scheduler));
@@ -38,7 +38,7 @@ struct Fixture
         CHECK(scheduler.drain_all_resources());
         const auto ledger = store.ledger();
         CHECK(!ledger.files && !ledger.aliases && !ledger.retained_frames && !ledger.reserved_cells);
-        CHECK(pool.used_count() == 0);
+        CHECK(pool.user_count() == 0);
     }
     user::native::SharedFileHandle handle(posix::Fd fd)
     {
@@ -102,11 +102,16 @@ int main()
         CHECK(f.store.release_alias(frame));
     });
     test([](Fixture &f) {
-        CHECK(!f.service.memfd_create("flags", 0));
+        // Without MFD_ALLOW_SEALING the file is sealed against seals (Linux).
+        const auto plain = f.service.memfd_create("flags", 0); CHECK(plain);
+        CHECK(f.service.fcntl(plain.value(), posix::f_GETFD, 0).value() == 0);
+        CHECK(f.service.fcntl(plain.value(), posix::f_GET_SEALS, 0).value() == 1);
+        CHECK(f.service.fcntl(plain.value(), posix::f_ADD_SEALS, 2).status().code() == StatusCode::permission);
+        CHECK(f.service.close(plain.value()));
         CHECK(!f.service.memfd_create("flags", posix::mfd_ALLOW_SEALING | 4));
         const auto fd = f.file();
         const auto handle = f.handle(fd);
-        CHECK(f.store.ledger().files == 1 && !f.pool.used_count());
+        CHECK(f.store.ledger().files == 1 && !f.pool.user_count());
         const auto empty = f.service.fstat(fd).value();
         CHECK(empty.size == 0 && empty.uid == 1200 && empty.gid == 1300);
         CHECK(empty.link_count == 0 && empty.mode == fs::mode_for(fs::NodeType::regular, 0600));
@@ -199,12 +204,16 @@ int main()
         CHECK(f.service.fcntl(fd, posix::f_ADD_SEALS, 0).status().code() == StatusCode::permission);
     });
     test([](Fixture &f) {
-        std::array<posix::Fd, Store::capacity> fds{};
-        for (auto &fd : fds) fd = f.file();
-        CHECK(f.service.memfd_create("capacity", 2).status().code() == StatusCode::system_file_limit);
-        CHECK(f.store.ledger().files == fds.size() && f.service.open_file_count() == fds.size() + 3);
-        CHECK(f.service.close(fds[0]));
-        CHECK(f.file() == fds[0]);
+        // The object table grows with the files: a process runs out of
+        // descriptors first, and a closed file's descriptor and slot return.
+        std::array<posix::Fd, sched::max_process_fds> fds{};
+        usize count{};
+        while (f.service.open_file_count() < sched::max_process_fds) fds[count++] = f.file();
+        CHECK(f.service.memfd_create("one more", 2).status().code() == StatusCode::process_file_limit);
+        CHECK(f.store.ledger().files == count && f.service.open_file_count() == count + 3);
+        CHECK(f.handle(fds[0]) != f.handle(fds[1]));
+        CHECK(f.service.close(fds[0]) && f.store.ledger().files == count - 1);
+        CHECK(f.file() == fds[0] && f.store.ledger().files == count);
     });
     test([](Fixture &f) {
         const auto parent = f.scheduler.create_user_process("shared-file-fork",
@@ -235,7 +244,7 @@ int main()
         while (f.service.duplicate(fd)) {}
         CHECK(f.service.open_file_count() == posix::max_open_files);
         CHECK(f.service.memfd_create("fd full", 2).status().code() == StatusCode::process_file_limit);
-        CHECK(f.store.ledger().files == 1 && !f.pool.used_count());
+        CHECK(f.store.ledger().files == 1 && !f.pool.user_count());
     });
     test([](Fixture &f) {
         std::array<u16, sched::max_open_descriptions> held{};

@@ -1,5 +1,6 @@
 // Typed origin authority model with real scheduler/entry pool; no native execution.
 #include "../../src/user/native_syscall_origin.hpp"
+#include "native_restart_model_syscall.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,18 +60,27 @@ template<Profile P> struct Fixture
     using Origin=native::SyscallOriginTable<P>;
     memory::KernelEntryStackPool pool;
     Origin origins{pool};
+    alignas(4096) std::array<std::byte,4096> mapping_arena{};
+    memory::FrameAllocator mapping_frames;
+    memory::FrameMetadataStorage<2048> mapping_frames_metadata;
+    native::NativePagePool mapping_pool;
     sched::Scheduler scheduler;
     sched::ProcessControlBlock *process{};
     Fixture(){CHECK(pool.activate(arena));auto made=scheduler.create_user_process("futex-origin",{});CHECK(made);process=scheduler.find(made.value());
         auto &t=thread();t.native_active=true;auto lease=pool.reserve({process->pid(),t.tid});CHECK(lease);t.entry_stack=lease.value();
         process->resources().personality=sched::UserPersonality::linux;process->resources().native_space={0x1000,1,1};
+        const memory::MemoryRegion mapping_region{reinterpret_cast<uptr>(mapping_arena.data()),mapping_arena.size(),memory::RegionType::usable};
+        CHECK(mapping_frames.initialize({&mapping_region,1},4096,mapping_frames_metadata.bytes));
+        CHECK(mapping_pool.activate(mapping_frames,native::NativePagePool::Source::linker_reserved,1));
+        CHECK(process->resources().native_pages.bind(mapping_pool));
         CHECK(process->resources().native_pages.push_back({site,0x2000,hw::page_read|hw::page_execute}));CHECK(origins.prepare(t));}
     auto &thread(){return process->leader();}
     ~Fixture(){origins.retire(thread());CHECK(pool.release(thread().entry_stack,{process->pid(),thread().tid}));}
-    auto capture(u64 number,u32 operation,bool timed){selected=P;auto &t=thread();t.syscall_pending=false;t.native_frame=frame<P>(number,operation,timed);
+    auto capture(u64 number,u32 operation,bool timed){selected=P;auto &t=thread();CHECK(scheduler.set_runnable(process->pid()));CHECK(scheduler.activate_thread(process->pid(),t.tid));t.syscall_pending=false;t.native_frame=frame<P>(number,operation,timed);
         const auto before=copies;auto active=pool.activate_entry(t.entry_stack,{process->pid(),t.tid},0);CHECK(active);
         CHECK(origins.enter(*process,t,active.value(),scheduler));CHECK(pool.deactivate_entry(t.entry_stack,{process->pid(),t.tid},0));
-        CHECK(copies==before+1);return origins.identity(*process,t);}
+        // The opcode is read only for a call that gets restart authority.
+        const auto captured=origins.identity(*process,t);CHECK(copies==before+(captured.capture?1:0));return captured;}
 };
 template<Profile P> void run()
 {
