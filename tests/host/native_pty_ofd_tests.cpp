@@ -166,7 +166,7 @@ void actual_fork_and_exec_cloexec(Fixture &f)
 }
 void descriptor_ofd_and_provider_exhaustion(Fixture &f)
 {
-    std::array<i32, 28> duplicates{};
+    std::array<i32, sched::max_process_fds - 4> duplicates{}; // one descriptor left, a pair needs two
     for (auto &fd : duplicates) { const auto made = f.posix.duplicate(0); CHECK(made); fd = made.value(); }
     const auto before = f.resources().files.open_count();
     CHECK(f.scheduler.prepare_pty_pair(f.pid).status().code() == StatusCode::process_file_limit);
