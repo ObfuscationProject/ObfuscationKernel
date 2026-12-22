@@ -33,9 +33,10 @@ paired ObfuscationOS branch consumes.
   returned on the kernel stack; 255-byte names need those decoupled first.
 - **FIFOs.** `mknod`/`mknodat` remain unrouted: named pipes need FIFO nodes in
   the VFS and the providers. `mkfifo` and `mknod` stay held back.
-- **`/proc`.** No process filesystem: `ps`, `top`, `free` and `kill`-by-name
-  stay held back, and `df` needs a mount table (`/proc/mounts` or
-  `/etc/mtab`) as well as `statfs`.
+- **`/proc`.** Processes, CPU time and memory are there since
+  docs/modules/procfs.md, enough for `ps`, `top`, `free` and `pidof`. `df`
+  still needs a mount table (`/proc/mounts` or `/etc/mtab`) as well as
+  `statfs`, and there is no `/proc/PID/fd`, `maps` or `/proc/net`.
 - **Journalled root.** The journalled ext4 writer still refuses hard links,
   symbolic links, `set_times` and `filesystem_statistics`; the guest's default
   root uses the non-journalled writer.

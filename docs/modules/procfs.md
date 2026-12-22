@@ -7,7 +7,7 @@ whose root the distribution mounts: `kernel_procfs`, attached before
 `ok_boot_filesystem` runs. ObfuscationOS mounts it at `/proc`. The
 facts come from a table of functions (`fs::ProcSource`):
 `kernel_proc_source(kernel)` in the kernel (`src/core/procfs_source.cpp`), a
-model in the hosted tests. Results: `docs/qualification/PROCFS.md`.
+model in the hosted tests.
 
 | Path below the mount | Content |
 |---|---|
@@ -60,7 +60,8 @@ The scheduler charges time, not ticks: a thread's stretch on a CPU starts
 when the CPU slot is occupied and is added to its process and to the CPU when
 it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
-(`set_accounting_clock`). A read adds the running stretch. It costs one clock
+(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
+32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. It costs one clock
 read per side of a switch; a dispatch that stays on its CPU costs none.
 
 - All of it is reported as user time (`utime`, the first `cpu` column); the
@@ -74,4 +75,6 @@ read per side of a switch; a dispatch that stays on its CPU costs none.
 - `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
-- ObfuscationOS `scripts/test_desktop_apps.py` reads it from the task manager.
+- ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on
+  the guest and, with `--procps`, BusyBox `ps`, `top`, `free`, `uptime` and
+  `pidof` on it.
