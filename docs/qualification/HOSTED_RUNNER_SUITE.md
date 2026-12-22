@@ -56,10 +56,21 @@ Quarantined on this branch:
 | `native_signal_exec` | fatal modes: exec retires robust lists and clear-TID only after the close-on-exec descriptors retire; Linux runs `mm_release` before `do_close_on_exec` |
 | `native_poll_objects` | mapping records require their exact pool frame; the kernel-page admission case must be rebuilt on frame tokens |
 | `native_shutdown_runtime` | shared mode: hosted memfd `ftruncate` fails since shared memory files use the page pool object reserve |
-| `native_child_wait_signal`, `native_process_signal_waits` | the syscall-origin capture of the hosted child-wait trap is refused |
 | `linux_select` | assumes console descriptors 0–2; the hosted process opens its model file as fd 0 |
 | `linux_udp_sockname`, `linux_udp_signal` | capture/decode model checks fail |
 | `ext4_directory_mode`, `ext4_journalled_mode`, `ext4_transaction` | fail against the generated clean image; not yet compared with the Linux-mounted `baseline-clean.img` |
+
+`native_child_wait_signal` and `native_process_signal_waits` left this list
+(`fix/ds-followups-2`). Their failure was the test's own: the all-profile section
+entered a thread that no CPU ran, and a capture is taken only for the running
+one. Every case that drives the runtime itself passed before and after: `wait4`
+and `waitid` ended or restarted by a caught signal, a child that exits at the
+same moment, `SIGCHLD` and teardown.
+
+`native_futex_origin` runs its origin model without inputs; only its publication
+model needs the PPC ELF. `native_shared_file_owners` and `unix_pathname_models`
+run suites that had no working runner. The counts above are those of the branch
+that introduced the suite; `scripts/hosted_suite.py --list` prints today's.
 
 CI (`.github/workflows/kernel.yml`): job `hosted-suite` runs the self and
 fixture classes in eight shards; every `build-and-test` job runs

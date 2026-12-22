@@ -829,10 +829,8 @@ linux_stop=<19|23> checks=<n> hosted=1 guest=0`: in an orphaned group a native
 SIGSTOP stops a native process (from itself, its parent, directed or to the
 group, or a Linux sender's SIGSTOP), native and Linux TSTP/TTIN/TTOU are
 dropped, and Linux recipients stop on Linux SIGSTOP only.
-`test_native_child_wait_signal.py` (quarantined in the hosted suite, whose
-all-profile adapter section still fails at origin capture) also covers
-caught-signal interruption of group waits and RV32 `waitid` without WEXITED
-before that section.
+`test_native_child_wait_signal.py` also covers caught-signal interruption of
+group waits and RV32 `waitid` without WEXITED.
 
 S4 adds two runners on the actual runtime (x86_64 hosted backends):
 

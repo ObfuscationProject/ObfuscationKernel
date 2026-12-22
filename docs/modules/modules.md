@@ -160,7 +160,8 @@ fair queues), `Ext4FileSystem` and `SharedMemoryFiles`.
 
 ABI97 also raises the UNIX listen backlog (`max_unix_backlog`) from 4 to 16
 (`fix/ds-followups-2`): `UnixEndpoint` and with it `SchedulerState` grow, and an
-endpoint gained `full_listener`. The SDK manifest's `backlog_capacity` says 16.
+endpoint gained `full_listener`. The SDK's `unix_pathname_backlog_capacity`
+says 16.
 A blocking `connect` and `accept` now wait (`abi/linux-unix-pathname.md`).
 
 ABI97 also adds the clock of the PC and Malta profiles, without a layout

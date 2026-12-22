@@ -291,6 +291,7 @@ template<lu::Profile P> void adapters(Kernel &kernel,usize number,std::array<int
         capture.pc=site+bytes;if constexpr(P==lu::Profile::arm32)capture.registers[15]=capture.pc;
         thread->native_frame=capture;thread->syscall_pending=false;mock::entry_trap=trap;
         for(usize i=0;i<bytes;++i)mock::memory[site-hw::user_begin+i]=std::byte{opcode[i]};
+        activate(kernel,group); // A capture is taken for the thread the CPU runs.
         auto active=native::entry_stacks.activate_entry(thread->entry_stack,{group.pid,group.waiter},0);CHECK(active);
         CHECK(origins.enter(*p,*thread,active.value(),kernel.scheduler()));CHECK(native::entry_stacks.deactivate_entry(thread->entry_stack,{group.pid,group.waiter},0));
         auto identity=origins.identity(*p,*thread);expect(identity.capture!=0);expect(Restart::family(capture)==Restart::Family::child_wait);
