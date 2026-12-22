@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/pci_window.hpp"
 #include "ok/boot/qemu_process_memory.hpp"
 #include "ok/memory/physical_map.hpp"
 
@@ -55,8 +56,13 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
     // Platform device windows. They lie outside declared RAM on these boards;
     // listing them keeps a firmware RAM claim from ever covering them.
     if constexpr (A == i386 || A == x86_64)
+    {
         if (auto status = reserve({0xfec00000, 0x01400000}, false); !status) // IOAPIC, LAPIC, firmware ROM.
             return status;
+        constexpr auto pci = arch::pci_driver_window<A>();
+        if (auto status = reserve({pci.base, pci.size}, false); !status)
+            return status;
+    }
     if constexpr (A == aarch64 || A == arm32)
         if (auto status = reserve({0, 0x40000000}, false); !status) // virt flash, GIC, UART, virtio-mmio, PCIe.
             return status;
@@ -87,6 +93,27 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
         break;
     }
     return memory::MapSource::synthetic;
+}
+
+// What the firmware reported and what of it lies outside the RAM this profile
+// can use (its supervisor window, address width or range capacity).
+struct MemoryLimit
+{
+    u64 found{0};
+    u64 ignored{0};
+};
+[[nodiscard]] inline MemoryLimit memory_limit(const QualifiedBootMemory &qualified)
+{
+    MemoryLimit limit;
+    for (const auto range : qualified.managed())
+        limit.found += range.size;
+    for (const auto &excluded : qualified.excluded())
+    {
+        limit.found += excluded.range.size;
+        if (excluded.reason != ExclusionReason::reserved && excluded.reason != ExclusionReason::page_edge)
+            limit.ignored += excluded.range.size;
+    }
+    return limit;
 }
 
 // Normalized kernel map of the qualified managed RAM, in physical addresses.

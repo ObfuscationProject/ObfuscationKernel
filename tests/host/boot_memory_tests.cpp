@@ -328,10 +328,41 @@ void e820_kernel_map()
     memory::PhysicalMemoryMap map;
     CHECK(kernel_physical_map(*qualified, 4096, map) && map.usable().size() == 1);
     CHECK(map.usable()[0].base == 0x4700000 && map.inputs()[0].source == memory::MapSource::e820);
+    // The GiB above 4 GiB is reported, and named as unused.
+    const auto limit = memory_limit(*qualified);
+    CHECK(limit.found == 0x9fc00 + 0x7ee0000 + 0x40000000ULL && limit.ignored == 0x40000000);
     // The bootstrap section must lie inside usable RAM.
     CHECK(kernel_memory_plan<x86_64>(*source, image, {0xa0000, 0x1000}, plan));
     CHECK(!qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy, *scratch,
                                *qualified));
+}
+
+// QEMU's pc board keeps low RAM below 0xe0000000 at every memory size: the
+// drivers' BARs must sit above it, and below the firmware's devices.
+template <arch::Architecture A> void x86_driver_window()
+{
+    constexpr auto window = arch::pci_driver_window<A>();
+    static_assert(window.base >= 0xe0000000 && window.base + window.size <= 0xfd000000);
+    static_assert(window.size == 32 * arch::pci_driver_slot_size && window.base % (1u << 21) == 0);
+    for (const u64 low : {u64{0x30000000}, u64{0x40000000}, u64{0x80000000}, u64{0xc0000000}, u64{0xe0000000}})
+    {
+        auto source = std::make_unique<FirmwareMemory>();
+        source->source = {A, BootProtocol::bios_e820, FirmwareFormat::e820};
+        source->source_storage = {0x5000, 3088};
+        source->e820.count = 2;
+        source->e820.records[0] = {0, 0x9fc00, 1, 1};
+        source->e820.records[1] = {0x100000, low - 0x20000 - 0x100000, 1, 1};
+        CHECK(window.base >= source->e820.records[1].address + source->e820.records[1].size);
+        QemuEntryMemoryPlan plan;
+        const PhysicalRange image{0x100000, 0x4600000}, bootstrap{0x4500000, 0x100000};
+        CHECK(kernel_memory_plan<A>(*source, image, bootstrap, plan));
+        auto scratch = std::make_unique<QualifiedBootMemory>(), qualified = std::make_unique<QualifiedBootMemory>();
+        CHECK(qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy,
+                                  *scratch, *qualified));
+        const auto limit = memory_limit(*qualified);
+        const u64 end = low - 0x20000;
+        CHECK(limit.found == 0x9fc00 + end - 0x100000 && limit.ignored == (end > 0x40000000 ? end - 0x40000000 : 0));
+    }
 }
 
 void loongarch_kernel_map()
@@ -364,6 +395,8 @@ int main()
     malta_discovery();
     malta_kernel_map();
     e820_kernel_map();
+    x86_driver_window<i386>();
+    x86_driver_window<x86_64>();
     loongarch_kernel_map();
     std::puts("OK_HOST boot_memory efi=pass malta=pass kernel_plan=pass kernel_map=pass");
     return 0;

@@ -51,6 +51,16 @@ _start:
     // supervisor entries, so traps on a user CR3 reach both.
     movl $0xfec0009b, boot_pd_high + 502 * 8
     movl $0xfee0009b, boot_pd_high + 503 * 8
+    // The 32 MiB where drivers place PCI BARs (0xe0000000, entries 256..271;
+    // ok/arch/pci_window.hpp, checked by execution::initialize), uncached too.
+    mov $0xe000009b, %eax
+    mov $boot_pd_high + 256 * 8, %edi
+    mov $16, %ecx
+3:
+    mov %eax, (%edi)
+    add $0x200000, %eax
+    add $8, %edi
+    loop 3b
     mov $boot_pd_high, %eax
     or $0x03, %eax
     mov %eax, boot_pdpt + 3 * 8

@@ -4,6 +4,7 @@
 #include "ioapic.hpp"
 #include "lapic.hpp"
 #include "ok/arch/execution_spaces.hpp"
+#include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -435,6 +436,16 @@ Status initialize()
     const auto *boot_pdpt = reinterpret_cast<const Table *>(boot_pml4->entries[0] & address_mask);
     for (usize i = 0; i < 512; ++i)
         kernel_pdpt[i] = boot_pdpt->entries[i];
+    // boot.S writes the driver window with literal addresses: hold it to the
+    // address the drivers are given.
+    constexpr auto pci = pci_driver_window<Architecture::x86_64>();
+    const auto *devices = reinterpret_cast<const Table *>(kernel_pdpt[pci.base >> 30] & address_mask);
+    for (u64 at = pci.base; at < pci.base + pci.size; at += u64{1} << 21)
+        if (!devices || (devices->entries[(at >> 21) & 511] & (address_mask | 0x9b)) != (at | 0x9b))
+        {
+            asm volatile("push %0; popfq" : : "r"(saved_flags) : "memory", "cc");
+            return Status::fault("the PCI driver window is not mapped by the boot tables");
+        }
 
     for (usize i = 0; i < 256; ++i)
         install_gate(i, reinterpret_cast<uptr>(ok_x86_trap_unexpected));
