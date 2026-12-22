@@ -1398,6 +1398,9 @@ class SchedulerState
     // A pending exit of `pid`, read under its task lock.
     [[nodiscard]] std::optional<ExitRequest> pending_exit(ProcessId pid);
     [[nodiscard]] bool exit_pending(ProcessId pid) const;
+    // Returns once a completion another CPU was making in `process`'s waits is
+    // whole: a reader without the task lock that saw half of one looks again.
+    void settle_waits(const ProcessControlBlock &process) const;
     [[nodiscard]] bool frozen(ProcessId pid) const;
     [[nodiscard]] GroupTransition transition(ProcessId pid) const;
     // Fork publication (spec 4.12): under the task table, the parent's task

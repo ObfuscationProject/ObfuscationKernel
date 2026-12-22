@@ -147,6 +147,15 @@ merges main); exported layouts change (`PosixService`,
   otherwise fall between the capture's reading of the live space and its
   observers' claims (seen as `enter=failed reason=... no shared owned
   capture stage` before the hold).
+- **A sibling's free call and the transaction.** The space transaction
+  (`stage_space`, `commit_space`) runs under `mm`, and a thread whose call
+  runs without the BKL binds and consumes its record under `mm` as well
+  (a futex wait, a module call's restart). It gives up an unbound record
+  without any lock, so the commit skips a record that went away since the
+  stage and checks the captured call of bound ones only. Before that, one
+  thread in futex waits beside one in mmap stopped the whole runtime with
+  `committed mapping replacement lost syscall origin owner` or `futex wait
+  lost its captured origin`.
 - **Own-thread lookups.** `find`, `find_thread` and `current_thread` answer
   the caller's own process and thread from its CPU slot without the BKL
   (spec 3.2 (b)); other lookups keep their `check_exclusive`.

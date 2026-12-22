@@ -2822,6 +2822,11 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
     return thread.slot_state != ThreadSlotState::free && thread.tid == ticket.thread &&
            thread.owner == ticket.owner && thread.wait_registration.pending(ticket);
 }
+void SchedulerState::settle_waits(const ProcessControlBlock &process) const
+{
+    if (in_table(process)) TaskHold hold{const_cast<SchedulerState *>(this)->task_slot(process)};
+}
+
 bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion, WakeSource source, u32 &kicks)
 {
     // O(1): the ticket names the waiter's slot; a reused slot holds another

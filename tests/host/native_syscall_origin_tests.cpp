@@ -424,6 +424,39 @@ void shared_transaction(Kernel &kernel)
     expect(!native::syscall_origins.live(updated_first) && !native::syscall_origins.live(updated_second));
     retire(kernel, g); mock::spaces_enabled = false;
 }
+// A sibling whose call runs on another CPU while this thread replaces the
+// address space: its record may go away, or be captured but not bound yet,
+// between the two halves of the transaction. The parked one still follows.
+void running_sibling(Kernel &kernel)
+{
+    for (const bool finishes : {false, true})
+    {
+        auto g = create(kernel); auto pipe = kernel.posix().pipe(0), other = kernel.posix().pipe(0); CHECK(pipe && other);
+        step_arm(kernel, g, pipe.value()[0]);
+        auto *p = kernel.scheduler().find(g.pid);
+        auto made = kernel.scheduler().create_thread(g.pid, p->leader().context); CHECK(made);
+        auto *second = kernel.scheduler().find_thread(g.pid, made.value());
+        CHECK(native::prepare_native_thread(*second)); second->native_active = true;
+        second->native_frame = read_frame(other.value()[0], hw::user_begin + 1024, 1); mock::entry_trap = syscall_trap();
+        CHECK(kernel.scheduler().activate_thread(g.pid, second->tid));
+        const auto view = native::entry_stacks.activate_entry(second->entry_stack, {g.pid, second->tid}, 0); CHECK(view);
+        expect(native::syscall_origins.enter(*p, *second, view.value(), kernel.scheduler()).ok());
+        const Group h{g.pid, made.value()};
+        expect(origin(kernel, h).capture != 0);
+        const auto previous = p->resources().native_space;
+        const hw::AddressSpace next{previous.root + 0x200000, previous.slot, previous.generation + 1};
+        // Its lease is still active: only a bound record names a parked owner.
+        auto transaction = native::syscall_origins.stage_space(&kernel.scheduler(), p->resources(), previous, next);
+        expect(transaction.ok());
+        p->resources().native_space = next;
+        if (finishes) { native::syscall_origins.revoke(*second); ++second->native_frame.flags; }
+        expect(native::syscall_origins.commit_space(transaction.value(), &kernel.scheduler(), p->resources()));
+        CHECK(native::entry_stacks.deactivate_entry(second->entry_stack, {g.pid, second->tid}, 0));
+        expect(native::syscall_origins.live(origin(kernel, g)));
+        expect(native::syscall_origins.live(origin(kernel, h)) == !finishes);
+        retire(kernel, g);
+    }
+}
 void retained_epoch(Kernel &kernel)
 {
     auto g = create(kernel); auto pipe = kernel.posix().pipe(0); CHECK(pipe);
@@ -471,7 +504,7 @@ int main()
     for (unsigned mode = 0; mode < 9; ++mode) admission(kernel, mode);
     stale_views(kernel);
     for (unsigned mode = 0; mode < 5; ++mode) consume_and_exec(kernel, mode);
-    shared_transaction(kernel); immediate(kernel); retained_epoch(kernel);
+    shared_transaction(kernel); running_sibling(kernel); immediate(kernel); retained_epoch(kernel);
     expect(native::entry_stacks.accounting().leased_slots == 0);
     const auto objects = native::pipe_read_objects.accounting(); expect(objects.allocations == objects.destructions);
     std::printf("SYSCALL_ORIGIN_PASS hosted=1 native=0 checks=%zu captures=%zu balanced_objects=%llu\n",

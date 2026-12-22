@@ -437,6 +437,10 @@ std::optional<i64> resume_futex(Kernel &kernel, sched::ProcessControlBlock &proc
         stop_futex_runtime(Status::fault("futex wait index lost its exact owner"));
         return std::nullopt;
     }
+    // The result is produced without the kernel lock: a sibling's mmap or
+    // munmap must not move the captured origin to its new address space
+    // between the check and the retirement below.
+    const FutexMmHold space{process};
     // A timeout or a cancel completed the wait without unlinking it.
     static_cast<void>(owner_unlink(wait, [](bool listed) { return listed; }));
     // A record this continuation no longer owns is retired; nothing is
@@ -848,6 +852,8 @@ i64 futex(Kernel &kernel, sched::ProcessId pid, const FutexRequest &request, boo
     if (outcome != FutexQueueAttempt::queued)
         return rollback(result);
     *slot = {pid, current->tid, object};
+    // Bound under mm, as resume_futex consumes it.
+    const FutexMmHold origin_space{*process};
     const auto origin = syscall_origins.identity(*process, *current);
     if (syscall_origins.live(origin))
     {

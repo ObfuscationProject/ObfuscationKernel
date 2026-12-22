@@ -24,7 +24,8 @@ namespace ok::user::native
 template <abi::linux_user::Profile Selected> class LinuxUdpReceiveCoordinator;
 
 // Private runtime authority. No TCB, frame or resource pointer survives entry.
-// All calls are serialized on the boot CPU; this is not an SMP protocol.
+// A record is its thread's: the thread's own CPU or the kernel lock's holder
+// changes it, and a sibling that replaces the address space moves it (stage_space).
 template <abi::linux_user::Profile Selected>
 class SyscallOriginTable final : private NonCopyable
 {
@@ -617,6 +618,8 @@ class SyscallOriginTable final : private NonCopyable
         }
         // Unsupported instructions, other syscall families and MIPS BD keep normal
         // syscall behavior but obtain no restart authority.
+        const auto family = Adapter::family(observation.frame());
+        if (family == Adapter::Family::none) return Status{};
         auto plan = Adapter::prepare_copy(observation.frame(), observation.trap(), hw::user_begin, hw::user_end,
             [&](uptr address, std::span<u8> bytes) {
                 if (!executable(process.resources(), address, bytes.size()))
@@ -632,7 +635,7 @@ class SyscallOriginTable final : private NonCopyable
         record->frame = observation.frame();
         record->scheduler = &scheduler;
         record->trap = observation.trap();
-        record->family = Adapter::family(observation.frame());
+        record->family = family;
         record->kind = Kind::linux_restart;
         record->site = plan.value().site;
         record->opcode = plan.value().opcode;
@@ -1166,7 +1169,10 @@ class SyscallOriginTable final : private NonCopyable
         {
             const auto &record = records_[slot];
             if (!record.live || !same_space(record.identity.space, previous)) continue;
-            if (!current_owner(scheduler, resources, record, previous))
+            // A bound record's owner is parked, or takes mm to consume it: it
+            // must be exactly the captured call. An unbound one belongs to a
+            // call still running, on this CPU or another; it only follows.
+            if (record.bound && !current_owner(scheduler, resources, record, previous))
                 return Status::denied("syscall origin space preflight lost owner");
             update.captures_[slot] = record.identity.capture;
         }
@@ -1177,7 +1183,10 @@ class SyscallOriginTable final : private NonCopyable
     {
         // The caller's own single-threaded process (a free mmap, munmap,
         // mprotect or brk: only its own records follow the space), or the
-        // kernel lock's holder.
+        // kernel lock's holder. Either holds mm since the stage; a sibling
+        // that runs without the kernel lock publishes, binds and consumes its
+        // record holding mm (BackendCapture::SpaceHold, futex.cpp,
+        // module_files.cpp); it may give up an unbound one at any time.
         if constexpr (smp::lock_debug_enabled)
         {
             const auto *own = scheduler ? scheduler->own_slot(scheduler->current_pid()) : nullptr;
@@ -1190,12 +1199,15 @@ class SyscallOriginTable final : private NonCopyable
         {
             const auto &record = records_[slot];
             const bool relevant = record.live && same_space(record.identity.space, update.previous_);
-            if (relevant != (update.captures_[slot] != 0)) return false;
-            if (relevant && (record.identity.capture != update.captures_[slot] ||
-                !current_owner(scheduler, resources, record, update.next_))) return false;
+            // A sibling's running call may have finished since the stage and
+            // given its record up; none is published or bound without mm.
+            if (!relevant) continue;
+            if (record.identity.capture != update.captures_[slot] ||
+                (record.bound && !current_owner(scheduler, resources, record, update.next_))) return false;
         }
         for (usize slot = 0; slot < records_.size(); ++slot)
-            if (update.captures_[slot]) records_[slot].identity.space = update.next_;
+            if (update.captures_[slot] && same_space(records_[slot].identity.space, update.previous_))
+                records_[slot].identity.space = update.next_;
         return true;
     }
 
@@ -1811,7 +1823,16 @@ class SyscallOriginTable final : private NonCopyable
             owned(*thread) == &record && same_space(process->resources().native_space, space) &&
             same_frame(thread->native_frame, record.frame) &&
             pool_->validate_inactive(thread->entry_stack, {thread->owner, thread->tid}).ok() &&
-            (!record.bound || current_bound_wait(record) || completed_futex_wait(record));
+            (!record.bound || whole_bound_wait(*scheduler, *process, record));
+    }
+    // A waker on another CPU completes the wait under the task lock alone: a
+    // wait seen half completed is looked at again once that is done.
+    [[nodiscard]] static bool whole_bound_wait(const sched::SchedulerState &scheduler,
+        const sched::ProcessControlBlock &process, const Record &record)
+    {
+        if (current_bound_wait(record) || completed_futex_wait(record)) return true;
+        scheduler.settle_waits(process);
+        return current_bound_wait(record) || completed_futex_wait(record);
     }
     // A FUTEX_WAIT a waker or its timeout completed keeps its binding until its
     // owner produces the result at its next dispatch (resume_futex). A sibling
