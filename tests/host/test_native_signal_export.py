@@ -54,7 +54,7 @@ CREDENTIALS_DEFINITIONS = (
     ('OK_SYS_GETRESUID', '118ULL'), ('OK_SYS_SETRESGID', '119ULL'),
     ('OK_SYS_GETRESGID', '120ULL'), ('OK_ID_UNCHANGED', 'UINT32_C(0xffffffff)'))
 UAPI_HEADER = ('#ifndef OK_UAPI_SYSCALL_H\n#define OK_UAPI_SYSCALL_H\n#include <stdint.h>\n'
-               '#define OK_UAPI_VERSION_MAJOR 0\n#define OK_UAPI_VERSION_MINOR 18\n'
+               '#define OK_UAPI_VERSION_MAJOR 0\n#define OK_UAPI_VERSION_MINOR 19\n'
                '#define OK_UAPI_VERSION_PATCH 0\n' +
                ''.join('#define ' + name + ' ' + value + '\n'
                        for name, value in CREDENTIALS_DEFINITIONS + CONSOLE_INPUT_DEFINITIONS + POWER_DEFINITIONS) + '#endif\n')
@@ -351,6 +351,7 @@ class NativeSignalProfile(unittest.TestCase):
                        declaration.replace("module_abi = 97", "module_abi = 93"),
                        declaration.replace("module_abi = 97", "module_abi = 94"),
                        declaration.replace("module_abi = 97", "module_abi = 95"),
+                       declaration.replace("module_abi = 97", "module_abi = 96"),
                        declaration.replace("module_abi = 97", "module_abi = 98")]
                 for line in declaration.splitlines(keepends=True):
                     field = line.split(" = ", 1)[0].rsplit(" ", 1)[1]
@@ -389,6 +390,7 @@ class NativeSignalProfile(unittest.TestCase):
                 TCP_HEADER.replace("module_abi = 97", "module_abi = 93"),
                 TCP_HEADER.replace("module_abi = 97", "module_abi = 94"),
                 TCP_HEADER.replace("module_abi = 97", "module_abi = 95"),
+                TCP_HEADER.replace("module_abi = 97", "module_abi = 96"),
                 TCP_HEADER.replace("module_abi = 97", "module_abi = 98")]
             for line in TCP_HEADER.splitlines(keepends=True):
                 if "capacity" in line or "poll_budget" in line:
@@ -786,15 +788,15 @@ class NativeSignalProfile(unittest.TestCase):
             header = Path(directory) / 'syscall.h'
             header.write_text(UAPI_HEADER)
             export_sdk.validate_uapi_version(header)
-            for source in (UAPI_HEADER.replace('MINOR 18', 'MINOR 9'),
-                           UAPI_HEADER.replace('MINOR 18', 'MINOR 16'),
-                           UAPI_HEADER.replace('MINOR 18', 'MINOR 19'),
+            for source in (UAPI_HEADER.replace('MINOR 19', 'MINOR 9'),
+                           UAPI_HEADER.replace('MINOR 19', 'MINOR 16'),
+                           UAPI_HEADER.replace('MINOR 19', 'MINOR 20'),
                            UAPI_HEADER.replace('PATCH 0', 'PATCH 1'),
                            UAPI_HEADER.replace('MAJOR 0', 'MAJOR 1'),
-                           UAPI_HEADER.replace('#define OK_UAPI_VERSION_MINOR 18\n', ''),
-                           UAPI_HEADER + '#define OK_UAPI_VERSION_MINOR 18\n'):
+                           UAPI_HEADER.replace('#define OK_UAPI_VERSION_MINOR 19\n', ''),
+                           UAPI_HEADER + '#define OK_UAPI_VERSION_MINOR 19\n'):
                 header.write_text(source)
-                with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'UAPI 0.18.0'):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'UAPI 0.19.0'):
                     export_sdk.validate_uapi_version(header)
 
     def test_abi_and_uapi_mismatch_cannot_replace_export(self):
@@ -821,8 +823,8 @@ class NativeSignalProfile(unittest.TestCase):
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ABI97'):
                     export_sdk.export(args)
             module.write_text('inline constexpr u32 kernel_module_abi_version = 97;\n')
-            uapi.write_text(UAPI_HEADER.replace('MINOR 18', 'MINOR 9'))
-            with self.assertRaisesRegex(ValueError, 'UAPI 0.18.0'):
+            uapi.write_text(UAPI_HEADER.replace('MINOR 19', 'MINOR 9'))
+            with self.assertRaisesRegex(ValueError, 'UAPI 0.19.0'):
                 export_sdk.export(args)
             uapi.write_text(UAPI_HEADER)
             for name in export_sdk.COMMON_HEADERS:

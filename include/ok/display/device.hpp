@@ -71,6 +71,14 @@ struct InputRecord
     i32 value{0};
 };
 
+// The range of one absolute axis: minimum < maximum, both reachable.
+struct InputAxis
+{
+    i32 minimum{0};
+    i32 maximum{0};
+    u32 resolution{0}; // units per millimetre, 0 = unknown
+};
+
 class InputDevice
 {
   public:
@@ -83,6 +91,14 @@ class InputDevice
     // rescue console takes it here and gives it back (lend_rescue_input).
     virtual Status activate() { return Status::success(); }
     virtual Status deactivate() { return Status::success(); }
+    // The range of absolute axis `code` (OK_INPUT_ABS_*); not_found when the
+    // device does not report it. A device with OK_INPUT_TYPE_ABS answers for
+    // every axis it sends.
+    [[nodiscard]] virtual Result<InputAxis> axis(u16 code) const
+    {
+        static_cast<void>(code);
+        return Status::not_found("the input device has no such absolute axis");
+    }
 
   protected:
     ~InputDevice() = default;

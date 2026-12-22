@@ -508,6 +508,25 @@ class Seat final
         copy_name(slot.name.view(), info.name, sizeof(info.name));
         return info;
     }
+    Result<ok_input_axis_info> input_axis(u32 index, u32 code) const
+    {
+        if (!has_input(index)) return Status::no_device("input slot has no attached device");
+        const auto &device = *inputs_[index].device;
+        if (code > 0xffff || !(device.capabilities() & (1u << OK_INPUT_TYPE_ABS)))
+            return Status::not_found("the input device has no such absolute axis");
+        auto range = device.axis(static_cast<u16>(code));
+        if (!range) return range.status();
+        // A driver's empty range would make every reader divide by zero.
+        if (range.value().minimum >= range.value().maximum)
+            return Status::not_found("the input device reports an empty axis range");
+        ok_input_axis_info info{};
+        info.size = sizeof(info);
+        info.axis = code;
+        info.minimum = range.value().minimum;
+        info.maximum = range.value().maximum;
+        info.resolution = range.value().resolution;
+        return info;
+    }
     Result<ok_display_info> display_info(u32 display) const
     {
         if (!has_scanout(display)) return Status::no_device("display has no attached device");

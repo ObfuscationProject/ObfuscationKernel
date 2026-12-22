@@ -355,12 +355,22 @@ bool display_ioctl(Kernel &kernel, sched::ProcessControlBlock &process, const st
         return true;
     case fs::DisplayNodeKind::input:
     {
+        auto &space = process.resources().native_space;
+        if (a[1] == OK_INPUT_IOC_GET_AXIS)
+        {
+            ok_input_axis_info request{};
+            if (!load(space, a[2], request)) result = -OK_EFAULT;
+            else if (request.size != sizeof(request)) result = -OK_EINVAL;
+            else if (auto axis = display::seat().input_axis(target.node.index, request.axis); !axis)
+                result = error(axis.status());
+            else result = store(space, a[2], axis.value()) ? 0 : -OK_EFAULT;
+            return true;
+        }
         if (a[1] != OK_INPUT_IOC_GET_INFO)
         {
             result = -OK_ENOTTY;
             return true;
         }
-        auto &space = process.resources().native_space;
         auto info = display::seat().input_info(target.node.index);
         u32 size{};
         if (!info) result = error(info.status());

@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OK_UAPI_VERSION_MAJOR 0
-#define OK_UAPI_VERSION_MINOR 18
+#define OK_UAPI_VERSION_MINOR 19
 #define OK_UAPI_VERSION_PATCH 0
 
 #define OK_UAPI_X86_64_SYSCALL 1

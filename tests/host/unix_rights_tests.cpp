@@ -1,4 +1,5 @@
 #include "ok/posix/posix.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
