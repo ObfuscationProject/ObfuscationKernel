@@ -174,7 +174,10 @@ class DeviceFileSystem final
     };
 
     // /dev/displayN, /dev/seat0 and /dev/input/eventN: names for seat0's
-    // devices; present() asks seat0 whether the device is attached.
+    // devices; present() asks seat0 whether the device is attached. They are
+    // root:root 0600 until the distribution's device policy gives them to the
+    // user its compositor runs as; the access record belongs to seat0, so it
+    // is one per device, not one per device filesystem.
     class SeatDevice final : public Node
     {
       public:
@@ -194,8 +197,12 @@ class DeviceFileSystem final
         DisplayNode display_node() const override { return node_; }
         Node *lookup(std::string_view) override { return nullptr; }
         Status create(std::string_view, NodeType) override { return Status::not_directory("device node"); }
-        Status chmod(u32) override { return Status::permission("device nodes are fixed"); }
-        Status chown(u32, u32) override { return Status::permission("device nodes are fixed"); }
+        // Owner and mode are access policy the distribution sets: only root
+        // changes them, through the checked chmod and chown calls.
+        Status chmod(u32) override { return Status::permission("seat nodes change through the checked calls"); }
+        Status chown(u32, u32) override { return Status::permission("seat nodes change through the checked calls"); }
+        ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
+        ModeChangeResult change_owner(u32 uid, u32 gid, user::Credentials caller) override;
         [[nodiscard]] bool present() const;
 
       private:

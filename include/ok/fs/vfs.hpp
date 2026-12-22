@@ -527,6 +527,7 @@ class RamNode final : public Node
     Status create(std::string_view name, NodeType type) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
+    ModeChangeResult change_owner(u32 uid, u32 gid, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
     [[nodiscard]] Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
     [[nodiscard]] Result<DirectoryListing> list_from(usize start,
