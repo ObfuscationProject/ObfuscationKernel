@@ -387,7 +387,10 @@ inline void publish_native_space(ProcessResources &resources, const arch::execut
     }
 }
 
-inline constexpr usize max_process_pipes = 16;
+// Stream buffers of the whole system: one a pipe, two an AF_UNIX stream
+// connection. A graphical session holds a connection for every client and for
+// each of seatd, sessiond, the panel and the input method.
+inline constexpr usize max_process_pipes = 64;
 inline constexpr usize pipe_capacity = 4096;
 inline constexpr usize max_unix_rights = 8;
 inline constexpr usize max_unix_records = 8;

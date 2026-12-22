@@ -1,4 +1,5 @@
 #include "ok/posix/posix.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -204,7 +205,15 @@ void self_and_cross_socket_cycles()
         CHECK(f.posix.close(second[1]));
         CHECK(!f.scheduler.open_description(first_id) && !f.scheduler.open_description(second_id));
         CHECK(f.scheduler.open_description_count() == 3); CHECK(f.scheduler.collect_unix_rights());
-        for (usize index = 0; index < sched::max_process_pipes / 2; ++index) CHECK(f.posix.unix_socketpair());
+        // Exact pipe vacancy: more pairs than the table holds, one at a time, and
+        // as many at once as this process has descriptors for.
+        for (usize index = 0; index <= sched::max_process_pipes / 2; ++index)
+        {
+            const auto fresh = f.posix.unix_socketpair(); CHECK(fresh);
+            CHECK(f.posix.close(fresh.value()[0])); CHECK(f.posix.close(fresh.value()[1]));
+        }
+        constexpr usize held = std::min(sched::max_process_pipes / 2, (sched::max_process_fds - 3) / 2);
+        for (usize index = 0; index < held; ++index) CHECK(f.posix.unix_socketpair());
     });
 }
 void process_lifetime_guards()

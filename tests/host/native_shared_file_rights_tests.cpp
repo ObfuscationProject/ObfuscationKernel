@@ -4,6 +4,7 @@
 #include "ok/abi/linux_native.hpp"
 #include "ok/user/native_shared_files.hpp"
 #include "ok/user/unix_message.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -192,8 +193,16 @@ void cycles_do_not_root_aliases()
         CHECK(f.scheduler.collect_unix_rights()); f.baseline(); f.ledger(1, 1, 1);
         CHECK(!f.store.info(handle).value().description && same_frame(frame, f.store.page(handle, 0).value()));
         CHECK(f.store.release_alias(frame)); f.ledger(0, 0, 0);
-        // Exact pipe vacancy is reusable after collection while no alias remains.
-        for (usize index = 0; index < sched::max_process_pipes / 2; ++index) CHECK(f.posix.unix_socketpair());
+        // Reusable after collection while no alias remains.
+        // Exact pipe vacancy: more pairs than the table holds, one at a time, and
+        // as many at once as this process has descriptors for.
+        for (usize index = 0; index <= sched::max_process_pipes / 2; ++index)
+        {
+            const auto fresh = f.posix.unix_socketpair(); CHECK(fresh);
+            CHECK(f.posix.close(fresh.value()[0])); CHECK(f.posix.close(fresh.value()[1]));
+        }
+        constexpr usize held = std::min(sched::max_process_pipes / 2, (sched::max_process_fds - 3) / 2);
+        for (usize index = 0; index < held; ++index) CHECK(f.posix.unix_socketpair());
     });
 }
 template<lu::Profile Profile, bool Native = false> void message_copy_faults()
