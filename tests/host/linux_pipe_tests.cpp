@@ -239,7 +239,7 @@ void pipes(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<u
         CHECK(call(fcntl,{3,3,0,0})==Flags::nonblock);
         close(3);close(4);clean();
     }
-    std::array<i32,sched::max_process_fds-4> held{}; // one descriptor left, pipe2 needs two
+    std::array<i32, sched::max_process_fds - 4> held{};
     for (auto &fd:held)
     {
         auto result=kernel.posix().duplicate(1);CHECK(result);fd=result.value();
@@ -265,18 +265,15 @@ void pipes(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<u
     CHECK(call(lu::Operation::pipe2,{0,Flags::append,0,0})==-22);
     CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==sched::max_process_fds-1);
     while (held_descriptions) CHECK(kernel.scheduler().release_description(global_descriptions[--held_descriptions]));
-    // The table is larger than what one process can hold.
-    constexpr usize pipes_per_holder=sched::max_process_fds/4;
-    static std::array<sched::ProcessResources,(sched::max_process_pipes+pipes_per_holder-1)/pipes_per_holder> holders;
-    for (auto &holder:holders) holder={};
+    static std::array<sched::ProcessResources,sched::max_process_pipes/(sched::max_process_fds/2)> holders;
+    holders={};
     for (usize i=0;i<sched::max_process_pipes;++i)
-        CHECK(kernel.scheduler().create_pipe(holders[i/pipes_per_holder]));
+        CHECK(kernel.scheduler().create_pipe(holders[i/(sched::max_process_fds/2)]));
     CHECK(call(lu::Operation::pipe2,{output,0,0,0})==-23);
     CHECK(call(lu::Operation::pipe2,{0,0,0,0})==-23);
     CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==sched::max_process_fds-1);
-    for (auto &holder:holders)
-        for (i32 fd=0;fd<static_cast<i32>(sched::max_process_fds);++fd)
-            if (holder.files.contains(fd)) CHECK(kernel.scheduler().close_descriptor(holder,fd));
+    for (i32 fd=0;fd<static_cast<i32>(sched::max_process_fds);++fd)
+        for (auto &holder:holders) if (holder.files.contains(fd)) CHECK(kernel.scheduler().close_descriptor(holder,fd));
     CHECK(kernel.scheduler().open_description_count()==descriptions);
     if constexpr (lu::PipeCodec<P>::register_pair)
     {
