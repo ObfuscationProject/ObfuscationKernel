@@ -31,6 +31,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
 | D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir`, `inline_data` (read; converted to extents on change) | landed |
 | D12 | Age driver: the kernel main loop calls the registered storage housekeeping hook (`fs::set_storage_housekeeping`) at most once a second with the monotonic time; the OS hook calls `commit_due(now_ns)`, so an idle batch commits within `batch_seconds` plus one second. A failing hook is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and dropped | landed |
+| D13 | Access times are not batch operations: the time a read or listing stages stays in the running transaction (`batch_finish`) without counting toward `batch_operations` or starting the batch's age; it goes home with the next commit another operation, sync, the seal or journal pressure makes. Reading alone never flushes the device | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
 `rootfs-ext4` default with `rootfs-ext4-legacy` kept, boot routing of

@@ -928,6 +928,85 @@ int main(int argc, char **argv)
                     "is the flushed survivor (%zu bytes in logs/current)\n", contents.size());
         return 0;
     }
+    if (mode == "reads")
+    {
+        // A maintained mount stages an access time per read and per listing.
+        // Reading alone neither fills a batch nor ages one, so it never
+        // flushes the device; the times go home with the next real commit.
+        RecordingDevice disk(load(argv[1]));
+        const auto at = [](i64 seconds) {
+            testing::ext4_clock::set({{seconds, 5}, {1000, 1}, 1, time::RealtimeOrigin::boot_rtc});
+        };
+        constexpr i64 epoch = 1700000000;
+        constexpr u64 second = 1'000'000'000u;
+        at(epoch);
+        fs::Ext4FileSystem filesystem;
+        auto maintained = options(true);
+        maintained.timestamps = fs::Ext4TimestampPolicy::maintained;
+        CHECK_OK(filesystem.mount(disk, maintained));
+        auto *root = filesystem.root();
+        const usize count = root->metadata().block_size == 1024 ? 400 : 8;
+        auto directory = make(*root, "listed", fs::NodeType::directory);
+        std::vector<Held> files;
+        for (usize index = 0; index < count; ++index)
+        {
+            files.push_back(make(*root, "read" + std::to_string(index)));
+            write_all(*files.back().node, 0, pattern(3000, static_cast<unsigned>(index)));
+            if (files.size() > 64) files.erase(files.begin());
+        }
+        CHECK_OK(filesystem.sync());
+        CHECK_OK(filesystem.commit_due(100 * second));
+        auto &file = *files.back().node;
+        const auto before = filesystem.durable_report();
+        const auto flushes = disk.flushes();
+        for (unsigned index = 0; index < 1000; ++index)
+        {
+            at(epoch + 1 + index / 4);
+            CHECK(file.read(index % 2000, 100));
+            CHECK(directory->list());
+            CHECK_OK(filesystem.commit_due((100 + index / 4) * second));
+        }
+        const auto accessed = [&] {
+            const auto metadata = file.query_metadata();
+            CHECK(metadata && metadata.value().attributes.has(fs::Attribute::access_time));
+            return metadata.value().attributes.access.seconds;
+        };
+        CHECK(accessed() == epoch + 250);
+        if (mode_name() == "per-op")
+            CHECK(filesystem.durable_report().commits == before.commits + 2000);
+        else
+        {
+            CHECK(filesystem.durable_report().commits == before.commits && disk.flushes() == flushes);
+            CHECK(filesystem.durable_report().staged_blocks);
+        }
+        // A mutating operation among the reads still ages and commits the
+        // batch, and the staged access times with it.
+        {
+            auto next = make(*root, "aged");
+            CHECK(file.read(0, 100));
+        }
+        CHECK_OK(filesystem.commit_due(400 * second));
+        CHECK(file.read(0, 100));
+        CHECK_OK(filesystem.commit_due(406 * second));
+        CHECK(filesystem.durable_report().commits > before.commits);
+        // Many inodes: journal pressure, not the operation count, commits.
+        files.clear();
+        CHECK_OK(filesystem.sync());
+        const auto start = filesystem.durable_report().commits;
+        for (usize index = 0; index < count; ++index)
+        {
+            auto held = find(*root, "read" + std::to_string(index));
+            CHECK(held && held->read(0, 100));
+        }
+        const auto pressed = filesystem.durable_report().commits - start;
+        CHECK(mode_name() == "per-op" || (count == 8 ? pressed == 0 : pressed > 0 && pressed <= count / 100));
+        CHECK_OK(filesystem.sync());
+        std::printf("PASS durable reads: 1000 reads and 1000 listings of a maintained volume, %llu commits; "
+                    "%zu files read, %llu commits\n",
+                    mode_name() == "per-op" ? 2000ull : 0ull, count, static_cast<unsigned long long>(pressed));
+        save(argv[1], disk.image());
+        return 0;
+    }
     RecordingDevice disk(load(argv[1]));
     if (mode == "reject-ro")
     {
