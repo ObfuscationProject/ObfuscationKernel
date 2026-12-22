@@ -9,6 +9,9 @@
 //   i386, x86_64   0xe0000000: the PC boards put no RAM at or above it below
 //                  4 GiB, whatever the machine's memory size, and firmware
 //                  places its own BARs from the top of the PCI hole down.
+//                  A large BAR of another device may still end up there, so
+//                  they have a second place, 0xf8000000, for a driver that
+//                  finds the first one taken.
 //   loongarch64    0x50000000, inside the virt board's PCIe memory window.
 //   mips, mips64   0x10000000, the GT-64120 window, reached through KSEG1.
 //   ppc            0xc0000000, the e500 outbound window (boot TLB1 entry).
@@ -44,11 +47,24 @@ template <Architecture A> [[nodiscard]] consteval PciDriverWindow pci_driver_win
         return {};
 }
 
+// Where a slot goes when firmware put another device over its place in the
+// window above; the size is 0 on the profiles that have no such place.
+template <Architecture A> [[nodiscard]] consteval PciDriverWindow pci_driver_spare_window()
+{
+    using enum Architecture;
+    if constexpr (A == i386 || A == x86_64)
+        return {0xf8000000, 32 * pci_driver_slot_size};
+    else
+        return {};
+}
+
 // The window of one slot on the configured profile, as the bus sees it (MIPS
 // drivers add the KSEG1 offset themselves); 0 where there is no window.
-[[nodiscard]] constexpr uptr pci_driver_slot(u8 slot)
+[[nodiscard]] constexpr uptr pci_driver_slot(u8 slot, bool spare = false)
 {
-    constexpr auto window = pci_driver_window<configured_architecture()>();
+    constexpr auto first = pci_driver_window<configured_architecture()>();
+    constexpr auto second = pci_driver_spare_window<configured_architecture()>();
+    const auto &window = spare ? second : first;
     return window.size != 0 && slot < 32 ? static_cast<uptr>(window.base + slot * pci_driver_slot_size) : 0;
 }
 

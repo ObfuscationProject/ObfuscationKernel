@@ -39,6 +39,8 @@ Table kernel_directory{};
 // Device memory every address space reaches: the PCI driver window alone.
 Table device_directory{};
 constexpr auto pci_window = pci_driver_window<Architecture::i386>();
+constexpr auto pci_spare_window = pci_driver_spare_window<Architecture::i386>();
+static_assert(pci_window.base >> 30 == pci_spare_window.base >> 30, "both PCI windows share one page directory");
 alignas(32) u64 kernel_pdpt[4]{};
 bool initialized = false;
 bool executing = false;
@@ -325,8 +327,9 @@ Status initialize()
     for (usize i = 0; i < 512; ++i)
         kernel_directory.entries[i] = (u64{i} << 21) | present | writable | 0x80;
     kernel_pdpt[0] = reinterpret_cast<uptr>(&kernel_directory) | present;
-    for (u64 at = pci_window.base; at < pci_window.base + pci_window.size; at += u64{1} << 21)
-        device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
+    for (const auto window : {pci_window, pci_spare_window})
+        for (u64 at = window.base; at < window.base + window.size; at += u64{1} << 21)
+            device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
     kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");

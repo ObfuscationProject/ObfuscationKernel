@@ -59,9 +59,9 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
     {
         if (auto status = reserve({0xfec00000, 0x01400000}, false); !status) // IOAPIC, LAPIC, firmware ROM.
             return status;
-        constexpr auto pci = arch::pci_driver_window<A>();
-        if (auto status = reserve({pci.base, pci.size}, false); !status)
-            return status;
+        for (const auto pci : {arch::pci_driver_window<A>(), arch::pci_driver_spare_window<A>()})
+            if (auto status = reserve({pci.base, pci.size}, false); !status)
+                return status;
     }
     if constexpr (A == aarch64 || A == arm32)
         if (auto status = reserve({0, 0x40000000}, false); !status) // virt flash, GIC, UART, virtio-mmio, PCIe.

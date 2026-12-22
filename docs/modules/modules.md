@@ -164,6 +164,10 @@ endpoint gained `full_listener`. The SDK's `unix_pathname_backlog_capacity`
 says 16.
 A blocking `connect` and `accept` now wait (`abi/linux-unix-pathname.md`).
 
+ABI97 also adds a second PCI driver window on i386 and x86_64
+(`pci_driver_spare_window`, `pci_driver_slot(slot, spare)` in
+`ok/arch/pci_window.hpp`), without a layout change.
+
 ABI97 also adds the clock of the PC and Malta profiles, without a layout
 change: `EpochSource::mc146818`, `read_mc146818` in `ok/time/rtc.hpp`,
 `AcpiCmosClock` and `parse_acpi_cmos_clock` in `ok/boot/acpi.hpp`, and
