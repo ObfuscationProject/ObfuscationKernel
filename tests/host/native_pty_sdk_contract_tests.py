@@ -1,4 +1,4 @@
-"""SDK96 producer/consumer raw PTY admission models; no target execution."""
+"""SDK97 producer/consumer raw PTY admission models; no target execution."""
 from pathlib import Path
 import hashlib
 import importlib.util
@@ -44,7 +44,7 @@ class NativePtySdkContract(unittest.TestCase):
             # fixture. They make no SchedulerState or execution claim.
             source = (PROFILE if name == PRODUCER.NATIVE_PTY_PROFILE_HEADER else
                       FIXTURES.UAPI_HEADER if name == 'ok/uapi/syscall.h' else
-                      'inline constexpr u32 kernel_module_abi_version = 96;\n'
+                      'inline constexpr u32 kernel_module_abi_version = 97;\n'
                       if name == 'ok/core/module.hpp' else name)
             path.write_text(source)
         self.profile = self.headers / PRODUCER.NATIVE_PTY_PROFILE_HEADER
@@ -55,7 +55,7 @@ class NativePtySdkContract(unittest.TestCase):
         PRODUCER.validate_native_pty_profile(self.headers)
         CONSUMER.validate_native_pty_profile(self.headers)
 
-    def refused(self, diagnostic='(?:native PTY|ABI96|UAPI 0.18.0)'):
+    def refused(self, diagnostic='(?:native PTY|ABI97|UAPI 0.19.0)'):
         for validator in (PRODUCER.validate_native_pty_profile,
                           CONSUMER.validate_native_pty_profile):
             with self.assertRaisesRegex(ValueError, diagnostic):
@@ -109,7 +109,7 @@ class NativePtySdkContract(unittest.TestCase):
             self.profile.write_text(PROFILE.replace(line, mutated))
             with self.subTest(line=line):
                 self.refused()
-        self.profile.write_text(PROFILE.replace('module_abi = 96', 'module_abi = 73'))
+        self.profile.write_text(PROFILE.replace('module_abi = 97', 'module_abi = 73'))
         self.refused()
 
     def test_preprocessor_literals_and_malformed_duplicates_are_refused(self):
@@ -143,15 +143,15 @@ class NativePtySdkContract(unittest.TestCase):
         self.accepted()
 
     def test_mixed_module_and_uapi_cohorts_are_refused(self):
-        for version in (84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97):
+        for version in (84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 98):
             self.module.write_text(f'inline constexpr u32 kernel_module_abi_version = {version};\n')
             with self.subTest(module_abi=version):
-                self.refused('ABI96')
-        self.module.write_text('inline constexpr u32 kernel_module_abi_version = 96;\n')
-        for version in (17, 19):
-            self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 18', f'MINOR {version}'))
+                self.refused('ABI97')
+        self.module.write_text('inline constexpr u32 kernel_module_abi_version = 97;\n')
+        for version in (18, 20):
+            self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 19', f'MINOR {version}'))
             with self.subTest(uapi_minor=version):
-                self.refused('UAPI 0.18.0')
+                self.refused('UAPI 0.19.0')
         self.uapi.write_text(FIXTURES.UAPI_HEADER)
         self.accepted()
 
@@ -197,13 +197,13 @@ class NativePtySdkContract(unittest.TestCase):
     def test_full_consumer_refuses_rehashed_stale_and_mixed_contracts(self):
         fixture = self.full_fixture()
         for relative, old, new in (
-                (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'module_abi = 96', 'module_abi = 73'),
+                (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'module_abi = 97', 'module_abi = 73'),
                 (PRODUCER.NATIVE_PTY_PROFILE_HEADER, 'native_pty_termios = 1', 'native_pty_termios = 0'),
                 ('ok/uapi/syscall.h', 'OK_SYS_PTY_PAIR 1035ULL', 'OK_SYS_PTY_PAIR 1036ULL'),
-                ('ok/uapi/syscall.h', 'MINOR 18', 'MINOR 16'),
-                ('ok/core/module.hpp', 'version = 96', 'version = 86'),
-                ('ok/user/native_sessions_profile.hpp', 'module_abi = 96', 'module_abi = 73'),
-                ('ok/user/native_console_control_profile.hpp', 'module_abi = 96', 'module_abi = 73')):
+                ('ok/uapi/syscall.h', 'MINOR 19', 'MINOR 16'),
+                ('ok/core/module.hpp', 'version = 97', 'version = 86'),
+                ('ok/user/native_sessions_profile.hpp', 'module_abi = 97', 'module_abi = 73'),
+                ('ok/user/native_console_control_profile.hpp', 'module_abi = 97', 'module_abi = 73')):
             name = 'include/' + relative
             path = fixture.sdk / name
             original = path.read_text()
@@ -234,7 +234,7 @@ class NativePtySdkContract(unittest.TestCase):
             construct.assert_not_called()
             path.write_bytes(original)
         profile = args.headers / PRODUCER.NATIVE_PTY_PROFILE_HEADER
-        for source in ('', PROFILE.replace('module_abi = 96', 'module_abi = 73')):
+        for source in ('', PROFILE.replace('module_abi = 97', 'module_abi = 73')):
             profile.write_text(source)
             with patch.object(PRODUCER, 'construct_boot_archive') as construct, \
                     self.subTest(source=source), self.assertRaisesRegex(ValueError, 'native PTY'):

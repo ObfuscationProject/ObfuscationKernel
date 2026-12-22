@@ -34,8 +34,15 @@ compile kernel source.
 
 ## Connections and ownership
 
-There are 32 endpoint owners and at most four queued children per listener. The
-existing 16 transport buffers limit connected pairs to eight. Each connection
+There are 128 endpoint owners and at most four queued children per listener. The
+128 transport buffers, shared with pipes and socket pairs, limit connected pairs
+to 64. The last 32 of each, and the last 64 of the 512 open file descriptions,
+are claimed only by a caller whose effective uid is below 1000: root and the
+system services. An ordinary user's programs therefore get `ENFILE` while the
+greeter can still connect to sessiond. The reserve is shared by all programs of
+uid 0, an administrator's session included. After a refusal the next process
+exit prints `OK_NATIVE_OPEN_TABLES` with each table's used/peak/refused counts.
+Each connection
 creates a canonical server open description before accept. The listening queue
 owns that child, so the client may send payload and SCM_RIGHTS before accept and
 then close its endpoint. Existing rights ownership and graph collection include

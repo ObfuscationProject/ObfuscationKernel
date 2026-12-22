@@ -3,6 +3,7 @@
 #include "dispatch_policy.hpp"
 #include "step_lock.hpp"
 #include "ok/fs/page_cache.hpp"
+#include "ok/fs/procfs.hpp"
 
 extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem &) __attribute__((weak));
 extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService &) __attribute__((weak));
@@ -1022,6 +1023,7 @@ Status start(Kernel &kernel, fs::BootArchive archive)
         return status;
     // The distribution's root provider may cache file pages in kernel frames.
     fs::set_storage_page_memory(&kernel.memory());
+    kernel_procfs.attach(kernel_proc_source(kernel));
     if (ok_boot_filesystem != nullptr)
         if (auto status = ok_boot_filesystem(kernel.vfs()); !status.ok())
             return status;
@@ -1052,6 +1054,11 @@ Status start(Kernel &kernel, fs::BootArchive archive)
 #endif
     if (auto status = arch::initialize_clock(); !status.ok())
         return status;
+    // CPU time (docs/modules/procfs.md) counts from here on.
+    kernel.scheduler().set_accounting_clock([]() noexcept -> u64 {
+        const auto now = arch::monotonic_nanoseconds();
+        return now ? now.value() : 0;
+    });
     // A missing RTC does not prevent boot. The first anchor attempt is terminal
     // for this boot, and fork/exec never repeat it or substitute monotonic time.
     const auto realtime_status = arch::initialize_realtime();
@@ -2044,6 +2051,10 @@ bool step(Kernel &kernel)
             }
         }
     }
+    // A poll that re-armed and was ready at arm_poll's own check completed its
+    // new wait, which leaves this thread runnable: it runs on here, so it is
+    // running again. One that stays armed is blocked, with its call pending.
+    static_cast<void>(kernel.scheduler().resume_current(cpu));
     // A syscall the frozen check kept (spec 4.8) is dispatched as the trap it
     // was: never with a stored result, and with that trap's delay-slot
     // exclusion.

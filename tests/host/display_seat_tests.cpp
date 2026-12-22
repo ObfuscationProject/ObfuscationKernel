@@ -380,6 +380,47 @@ void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInp
     CHECK(seat.retire(32, release) && seat.retire(30, release));
 }
 
+// An absolute device: two axes with their own ranges, one the driver got wrong.
+class TabletInput final : public display::InputDevice
+{
+  public:
+    u32 capabilities() const override { return kinds; }
+    usize poll(std::span<display::InputRecord>) override { return 0; }
+    Result<display::InputAxis> axis(u16 code) const override
+    {
+        if (code == OK_INPUT_ABS_X) return display::InputAxis{0, 32767, 0};
+        if (code == OK_INPUT_ABS_Y) return display::InputAxis{-100, 4000, 12};
+        if (code == 2) return display::InputAxis{7, 7, 0};
+        return Status::not_found("axis");
+    }
+    u32 kinds{(1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_ABS)};
+};
+
+void axes()
+{
+    display::Seat seat;
+    FakeInput keyboard;
+    TabletInput tablet;
+    CHECK(seat.add_input(keyboard, "keyboard0").value() == 0 && seat.add_input(tablet, "tablet0").value() == 1);
+    // No lease is needed; the record names the axis it answers for.
+    auto x = seat.input_axis(1, OK_INPUT_ABS_X), y = seat.input_axis(1, OK_INPUT_ABS_Y);
+    CHECK(x && x.value().size == sizeof(ok_input_axis_info) && x.value().axis == OK_INPUT_ABS_X);
+    CHECK(x && x.value().minimum == 0 && x.value().maximum == 32767 && x.value().resolution == 0);
+    CHECK(y && y.value().axis == OK_INPUT_ABS_Y && y.value().minimum == -100 && y.value().maximum == 4000 &&
+          y.value().resolution == 12);
+    CHECK(y && !y.value().reserved[0] && !y.value().reserved[1] && !y.value().reserved[2]);
+    // Unknown axes, an empty range and codes no driver sees are not_found.
+    CHECK(seat.input_axis(1, 2).status().code() == StatusCode::not_found);
+    CHECK(seat.input_axis(1, 3).status().code() == StatusCode::not_found);
+    CHECK(seat.input_axis(1, 0x10000u).status().code() == StatusCode::not_found);
+    // A device without ABS is not asked; the default refuses anyway.
+    CHECK(seat.input_axis(0, OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
+    CHECK(static_cast<display::InputDevice &>(keyboard).axis(OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
+    tablet.kinds = 1u << OK_INPUT_TYPE_KEY;
+    CHECK(seat.input_axis(1, OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
+    CHECK(seat.input_axis(2, OK_INPUT_ABS_X).status().code() == StatusCode::no_device);
+}
+
 // A scanout with two modes whose framebuffer moves on a switch.
 class ModalScanout final : public display::ScanoutDevice
 {
@@ -460,6 +501,31 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
     CHECK(!inputs->lookup("event1") && inputs->lookup("..") == &devfs.root());
     CHECK(display->read(0, 1).status().code() == StatusCode::unsupported);
     CHECK(devfs.root().metadata().link_count == 4); // ., .., pts and input.
+    // Every seat node is root's alone until root gives it away, node by node;
+    // the new owner cannot pass it on, and the record is seat0's, so another
+    // device filesystem shows the same.
+    static fs::DeviceFileSystem other;
+    constexpr user::Credentials root{}, holder{.uid = 71, .gid = 71, .euid = 71, .egid = 71};
+    auto access = [](const fs::Metadata &m) { return std::array<u32, 3>{m.mode & 07777u, m.uid, m.gid}; };
+    using Access = std::array<u32, 3>;
+    for (auto *node : {display, seat, event})
+    {
+        CHECK(access(node->metadata()) == (Access{0600, 0, 0}));
+        CHECK(node->change_owner(71, 71, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_mode(0666, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_owner(71, 71, root).ok());
+        CHECK(access(node->metadata()) == (Access{0600, 71, 71}));
+        CHECK(node->change_mode(0666, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_owner(1000, 1000, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_mode(04640, root).ok()); // Set-ID bits mean nothing here.
+        CHECK(access(node->metadata()) == (Access{0640, 71, 71}));
+        CHECK(node->change_owner(~u32{0}, 0, root).ok());
+        CHECK(access(node->metadata()) == (Access{0640, 71, 0}));
+        CHECK(node->chmod(0666).code() == StatusCode::permission && node->chown(0, 0).code() == StatusCode::permission);
+        if (node == display) CHECK(access(seat->metadata()) == (Access{0600, 0, 0}));
+    }
+    CHECK(access(other.root().lookup("display0")->metadata()) == (Access{0640, 71, 0}));
+    CHECK(access(inputs->list().value().entries[0].metadata) == (Access{0640, 71, 0}));
 }
 } // namespace
 
@@ -479,10 +545,11 @@ int main()
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);
     modes();
+    axes();
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;
     device_nodes(second, keyboard);
     std::printf("DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
-                "readiness=1 revoke=1 modes=1 guest=0\n", checks);
+                "readiness=1 revoke=1 modes=1 axes=1 access=1 guest=0\n", checks);
     return 0;
 }

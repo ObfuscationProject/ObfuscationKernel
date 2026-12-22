@@ -2,7 +2,7 @@
 """Exercise seat0, the display and input mechanism: device attachment, the seat lease, dumb buffer ownership and
 mmap offsets, present into a scanout across page boundaries, software vblank sequences and flip events, bounded input
 queues with drop counts, process retirement, poll/blocked-read readiness, the rescue chord's lease revocation, mode lists and mode setting
-and the device filesystem nodes that follow attachment. Hosted model with
+absolute axis ranges and the device filesystem nodes that follow attachment. Hosted model with
 fake devices and fake buffer pages; no syscall path, guest or hardware claim."""
 from pathlib import Path
 import argparse
@@ -18,7 +18,7 @@ SOURCES = ('src/fs/devfs.cpp', 'src/driver/display_seat.cpp', 'src/sched/schedul
            'src/posix/fd.cpp', 'src/posix/path.cpp', 'src/posix/process.cpp', 'src/fs/vfs.cpp',
            'src/driver/driver.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
            'src/syscall/linux.cpp', 'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/arch/x86_64/ops.cpp')
-MARKER = r'^DISPLAY_SEAT_MODEL_PASS checks=\d+ lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 readiness=1 revoke=1 modes=1 guest=0$'
+MARKER = r'^DISPLAY_SEAT_MODEL_PASS checks=\d+ lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 readiness=1 revoke=1 modes=1 axes=1 access=1 guest=0$'
 
 
 def sha(path):

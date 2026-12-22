@@ -56,7 +56,15 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
 | eventN | `GET_INFO` | Capabilities, queue capacity (512), queued and dropped counts, name. |
+| eventN | `GET_AXIS` | The range of one absolute axis (`ok_input_axis_info`: minimum, maximum, resolution), asked of the driver (`InputDevice::axis`). `ENOENT` when the device does not report the axis or answers an empty range; no lease needed. Kernels before UAPI 0.19.0 answer `ENOTTY`. |
 | eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+
+Absolute devices (tablets, touch pads that report positions) send
+`OK_INPUT_TYPE_ABS` events in their own units. The kernel does not rescale
+them: a client asks each `ABS` device for the ranges of X and Y once and scales
+to its output. The record is an addition: `ok_input_device_info`, the event
+layout and `OK_INPUT_UAPI_VERSION` (1) are unchanged, so programs built
+against UAPI 0.18.0 behave as before.
 
 Input queue: each input slot queues 512 records (8 KiB; 64 KiB for the
 eight slots). One service pass takes at most 16 batches of 16 records from a
@@ -137,10 +145,29 @@ whose status is nonzero belongs to the kernel rescue console).
   modules and checks QMP screendumps and QMP key input; per-profile device
   coverage is in ObfuscationOS `docs/DRIVER_MODULES.md`.
 
+## Who may open the nodes
+
+Every seat node is root:root 0600 when it appears. The lease decides which of
+the processes with an open seat0 presents and reads input; it is not an access
+check, because a program that may open the nodes can take a lease that is
+free. Before this rule the nodes were 0666, so any user's program could take
+the screen or read the keyboard while no compositor held the lease.
+
+`chown` and `chmod` (path and descriptor forms) set the owner, group and mode
+of each node for an effective root and give EPERM to everyone else, the
+node's new owner included. The mode keeps nine bits. This is the mechanism
+only: the distribution's device policy gives the nodes to the user its
+compositor runs as. The record belongs to seat0's node numbers, lasts until
+the next boot, and does not touch descriptors that are already open: taking a
+node back does not end a lease, the holder's `RELEASE`, its exit or the
+rescue chord does.
+
 ## Not yet
 
 - Hardware vblank; zero-copy scanout of a dumb buffer (present copies into
   the driver framebuffer).
+- A revoke for a user-space seat broker: only the rescue chord ends another
+  process's lease. It needs a seat0 request and so a new public UAPI version.
 - Device detach and hot plug; more than one seat; a configurable rescue
   chord.
 

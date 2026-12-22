@@ -23,7 +23,7 @@ SETFL supports APPEND and NONBLOCK, ignores immutable/unknown bits according to
 the Linux scalar path, and rejects selected mutable DIRECT/NOATIME/ASYNC flags
 before changing state. Locking, async notifications, leases, seals and other
 commands remain unsupported (EINVAL), and invalid descriptors return EBADF.
-The descriptor table remains bounded at 32; DUPFD minima outside that table
+The descriptor table remains bounded (64 since module ABI 97); DUPFD minima outside that table
 return EINVAL, dup targets outside it EBADF, and allocation pressure EMFILE.
 
 The current execution path serializes operations on the boot CPU. This is not

@@ -428,7 +428,7 @@ void ram_listing_storage()
         CHECK((*children)[i].chown(1000 + i, 2000 + i));
         auto attached = root->attach_child((*children)[i]);
         if (i < fs::max_child_nodes) CHECK(attached);
-        else CHECK(!attached && attached.code() == StatusCode::no_memory);
+        else CHECK(!attached && attached.code() == StatusCode::no_space);
     }
     // 64 children exceed one 32-entry page: list() refuses, the VFS returns
     // the first page, and list_from pages through all of them in order.

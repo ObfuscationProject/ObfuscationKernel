@@ -397,7 +397,7 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
                 entry.revents = static_cast<i16>(result);
                 if (wait.select_sets)
                 {
-                    const auto bit = u32{1} << entry.fd;
+                    const auto bit = u64{1} << entry.fd;
                     if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
                     { wait.ready_sets[0] |= bit; ++count; }
                     if ((result & (OK_POLLOUT | OK_POLLERR)) && (wait.sets.interests[1] & bit))
@@ -415,7 +415,7 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
                 entry.revents = static_cast<i16>(result);
                 if (wait.select_sets)
                 {
-                    const auto bit = u32{1} << entry.fd;
+                    const auto bit = u64{1} << entry.fd;
                     if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
                     { wait.ready_sets[0] |= bit; ++count; }
                     if ((result & (OK_POLLOUT | OK_POLLERR)) && (wait.sets.interests[1] & bit))
@@ -433,7 +433,7 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
                 entry.revents = static_cast<i16>(result);
                 if (wait.select_sets)
                 {
-                    const auto bit = u32{1} << entry.fd;
+                    const auto bit = u64{1} << entry.fd;
                     if ((result & (OK_POLLIN | OK_POLLHUP | OK_POLLERR)) && (wait.sets.interests[0] & bit))
                     { wait.ready_sets[0] |= bit; ++count; }
                     if ((result & OK_POLLERR) && (wait.sets.interests[1] & bit))
@@ -473,7 +473,7 @@ Result<usize> poll_ready(Kernel &kernel, PollWait &wait)
         {
             const auto events = static_cast<u16>(entry.revents);
             if (events & OK_POLLNVAL) return Status::bad_descriptor("select description lost");
-            const auto bit = u32{1} << entry.fd;
+            const auto bit = u64{1} << entry.fd;
             // Current providers have no priority source. HUP/ERR never imply
             // exceptional data. Priority support also needs canonical event
             // admission and folding before a future provider can supply it.
@@ -595,10 +595,14 @@ bool poll_output(const hw::AddressSpace &space, const PollWait &wait)
         {
             if (!wait.sets.output[set]) continue;
             std::array<u8, 8> bytes{};
-            const auto width = wait.sets.word_bytes;
-            for (usize i = 0; i < width; ++i)
-                bytes[i] = static_cast<u8>(u64{wait.ready_sets[set]} >> (8 * (wait.big_endian ? width - 1 - i : i)));
-            if (!uaccess::copy_to_user(space, wait.sets.output[set], bytes.data(), width)) return false;
+            const usize width = wait.sets.word_bytes;
+            const usize words = (wait.sets.count + 8 * width - 1) / (8 * width);
+            for (usize i = 0; i < words * width; ++i)
+            {
+                const usize byte = wait.big_endian ? width - 1 - i % width : i % width;
+                bytes[i] = static_cast<u8>(wait.ready_sets[set] >> (8 * (i / width * width + byte)));
+            }
+            if (!uaccess::copy_to_user(space, wait.sets.output[set], bytes.data(), words * width)) return false;
         }
         return true;
     }
@@ -1050,12 +1054,12 @@ i64 begin_poll(Kernel &kernel, sched::ProcessId pid, const PollRequest &request,
 }
 i64 begin_select(Kernel &kernel, sched::ProcessId pid, const SelectRequest &request, bool &complete)
 {
-    static_assert(sched::max_process_fds == 32, "Select mask must follow descriptor table growth");
+    static_assert(sched::max_process_fds <= 64, "Select mask must follow descriptor table growth");
     auto *process = kernel.scheduler().find(pid);
     if (!process || process->record_count() == 0 || kernel.scheduler().current_pid() != pid ||
         request.sets.count > sched::max_process_fds ||
         (request.sets.word_bytes != 4 && request.sets.word_bytes != 8)) return -22;
-    const auto allowed = request.sets.count == 32 ? ~u32{0} : request.sets.count ? (u32{1} << request.sets.count) - 1 : 0;
+    const auto allowed = request.sets.count == 64 ? ~u64{0} : (u64{1} << request.sets.count) - 1;
     for (auto mask : request.sets.interests) if (mask & ~allowed) return -22;
     auto finish = [&](i64 result) {
         if (request.readiness.timeout_output.address)
@@ -1068,7 +1072,7 @@ i64 begin_select(Kernel &kernel, sched::ProcessId pid, const SelectRequest &requ
     const auto selected = request.sets.interests[0] | request.sets.interests[1] | request.sets.interests[2];
     for (usize fd = 0; fd < request.sets.count; ++fd)
     {
-        const auto bit = u32{1} << fd;
+        const auto bit = u64{1} << fd;
         if (!(selected & bit)) continue;
         const auto *slot = process->fd_table().entry(static_cast<i32>(fd));
         if (!slot || !slot->used) return finish(-9);

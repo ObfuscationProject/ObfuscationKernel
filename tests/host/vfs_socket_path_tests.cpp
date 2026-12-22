@@ -231,7 +231,7 @@ void sockets_do_not_use_file_buffers_and_failed_creation_reclaims()
         char path[32]; std::snprintf(path, sizeof(path), "/run/s%zu", i);
         auto socket = vfs.create_socket({}, path, 0600); CHECK(socket && socket.value().release());
     }
-    CHECK(vfs.create_socket({}, "/run/overflow", 0600).status().code() == StatusCode::no_memory);
+    CHECK(vfs.create_socket({}, "/run/overflow", 0600).status().code() == StatusCode::no_space);
     CHECK(!vfs.socket_path_reference_count());
     for (usize i = 0; i < 16; ++i)
     {
@@ -250,26 +250,74 @@ void exhausted_node_publication_has_no_namespace_effect()
     auto &vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     const auto inode = vfs.stat("/run").value().attributes.inode;
-    for (usize i = 0; i < max_ram_nodes - 4; ++i)
+    // Full directories of max_child_nodes entries: /tmp/d0 holds d0's 64, and so on.
+    usize free = vfs.lookup("/tmp")->filesystem_statistics().value().free_files;
+    CHECK(free == max_ram_nodes - 4);
+    for (usize i = 0; free; ++i)
     {
-        char path[32]; std::snprintf(path, sizeof(path), i < max_child_nodes ? "/tmp/d%zu" : "/dev/d%zu", i);
-        CHECK(vfs.create(path, NodeType::directory));
+        char path[32]; std::snprintf(path, sizeof(path), "/tmp/d%zu", i);
+        CHECK(vfs.create(path, NodeType::directory)); --free;
+        for (usize j = 0; free && j < max_child_nodes; ++j, --free)
+        {
+            std::snprintf(path, sizeof(path), "/tmp/d%zu/e%zu", i, j);
+            CHECK(vfs.create(path, NodeType::directory));
+        }
     }
-    CHECK(vfs.mount_ram_owned("/run").status().code() == StatusCode::no_memory);
+    CHECK(vfs.lookup("/tmp")->filesystem_statistics().value().free_files == 0);
+    CHECK(vfs.create("/tmp/full", NodeType::directory).code() == StatusCode::no_space);
+    CHECK(vfs.create_socket({}, "/tmp/full", 0600).status().code() == StatusCode::no_space);
+    CHECK(vfs.mount_ram_owned("/run").status().code() == StatusCode::no_space);
     CHECK(!vfs.ram_mount_count() && !vfs.ram_detach_count() && !vfs.socket_path_reference_count());
     CHECK(vfs.stat("/run").value().attributes.inode == inode);
-    CHECK(vfs.rmdir("/tmp/d0"));
+    CHECK(vfs.rmdir("/tmp/d0/e0"));
     auto mounted = vfs.mount_ram_owned("/run"); CHECK(mounted && mounted.value().id() == 1);
     CHECK(vfs.detach(mounted.value()));
+}
+
+// /run is a RAM mount: a root service makes a runtime directory and gives it to its user.
+void directories_and_files_change_owner()
+{
+    auto storage = std::make_unique<VirtualFileSystem>();
+    auto &vfs = *storage;
+    CHECK(vfs.create("/run", NodeType::directory));
+    auto mount = vfs.mount_ram_owned("/run", 0755, 0, 0);
+    CHECK(mount);
+    const user::Credentials root = user::root_credentials();
+    const user::Credentials owner{.uid = 1001, .gid = 1001, .euid = 1001, .egid = 1001};
+    CHECK(vfs.create("/run/1001", NodeType::directory) && vfs.chmod("/run/1001", 0700));
+    auto directory = vfs.resolve({}, "/run/1001");
+    CHECK(directory);
+    auto *node = directory.value().node();
+    CHECK(vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600).status().code() == StatusCode::denied);
+    CHECK(node->change_owner(1001, 1001, owner).status().code() == StatusCode::permission);
+    CHECK(node->metadata().uid == 0 && node->metadata().gid == 0);
+    CHECK(node->change_owner(1001, 1001, root).ok());
+    CHECK(node->metadata().uid == 1001 && node->metadata().gid == 1001 && node->metadata().mode == (mode_directory | 0700));
+    CHECK(node->change_owner(1002, ~u32{0}, owner).status().code() == StatusCode::permission);
+    auto socket = vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600);
+    CHECK(socket && socket.value().release());
+    CHECK(vfs.create_socket(ids(1002, 1002), "/run/1001/other", 0600).status().code() == StatusCode::denied);
+    CHECK(node->change_owner(~u32{0}, 7, root).ok());
+    CHECK(node->metadata().uid == 1001 && node->metadata().gid == 7);
+
+    // A new owner never inherits the old one's set-ID bits; the same owner keeps them.
+    CHECK(vfs.create("/run/tool", NodeType::regular));
+    auto file = vfs.resolve({}, "/run/tool");
+    CHECK(file && file.value().node()->change_mode(06755, root).ok());
+    CHECK(file.value().node()->change_owner(0, ~u32{0}, root).ok());
+    CHECK((file.value().node()->metadata().mode & 07777) == 06755);
+    CHECK(file.value().node()->change_owner(1001, 1001, root).ok());
+    CHECK((file.value().node()->metadata().mode & 07777) == 0755 && file.value().node()->metadata().uid == 1001);
 }
 } // namespace
 
 int main()
 {
+    directories_and_files_change_owner();
     metadata_permissions_and_rebind();
     provider_socket_inodes();
     publication_cleanup_and_stale_mounts();
     sockets_do_not_use_file_buffers_and_failed_creation_reclaims();
     exhausted_node_publication_has_no_namespace_effect();
-    std::puts("VFS_SOCKET_PATH_PASS metadata=1 permissions=1 rebind=1 ownership=1 cleanup=1 hosted=1 guest=0");
+    std::puts("VFS_SOCKET_PATH_PASS metadata=1 permissions=1 rebind=1 ownership=1 chown=1 cleanup=1 hosted=1 guest=0");
 }

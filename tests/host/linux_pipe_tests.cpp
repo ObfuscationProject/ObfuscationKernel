@@ -239,18 +239,18 @@ void pipes(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<u
         CHECK(call(fcntl,{3,3,0,0})==Flags::nonblock);
         close(3);close(4);clean();
     }
-    std::array<i32,28> held{};
+    std::array<i32, sched::max_process_fds - 4> held{};
     for (auto &fd:held)
     {
         auto result=kernel.posix().duplicate(1);CHECK(result);fd=result.value();
     }
     const auto descriptions=kernel.scheduler().open_description_count();
-    CHECK(descriptor_count(resources)==31);
+    CHECK(descriptor_count(resources)==sched::max_process_fds-1);
     CHECK(call(lu::Operation::pipe2,{output,0,0,0})==-24);
     const auto failed_outputs = mock::outputs;
     CHECK(call(lu::Operation::pipe2,{0,0,0,0})==-24);
     CHECK(mock::outputs==failed_outputs);
-    CHECK(descriptor_count(resources)==31 && kernel.scheduler().open_description_count()==descriptions);
+    CHECK(descriptor_count(resources)==sched::max_process_fds-1 && kernel.scheduler().open_description_count()==descriptions);
     std::array<u16,sched::max_open_descriptions> global_descriptions{};
     usize held_descriptions=0;
     for (;;) {
@@ -263,17 +263,17 @@ void pipes(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<u
     CHECK(call(lu::Operation::pipe2,{0,0,0,0})==-23);
     CHECK(call(lu::Operation::pipe2,{output,0,0,0})==-23);
     CHECK(call(lu::Operation::pipe2,{0,Flags::append,0,0})==-22);
-    CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==31);
+    CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==sched::max_process_fds-1);
     while (held_descriptions) CHECK(kernel.scheduler().release_description(global_descriptions[--held_descriptions]));
-    static sched::ProcessResources holder;
-    holder={};
+    static std::array<sched::ProcessResources,sched::max_process_pipes/(sched::max_process_fds/2)> holders;
+    holders={};
     for (usize i=0;i<sched::max_process_pipes;++i)
-        CHECK(kernel.scheduler().create_pipe(holder));
+        CHECK(kernel.scheduler().create_pipe(holders[i/(sched::max_process_fds/2)]));
     CHECK(call(lu::Operation::pipe2,{output,0,0,0})==-23);
     CHECK(call(lu::Operation::pipe2,{0,0,0,0})==-23);
-    CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==31);
+    CHECK(mock::outputs==failed_outputs && descriptor_count(resources)==sched::max_process_fds-1);
     for (i32 fd=0;fd<static_cast<i32>(sched::max_process_fds);++fd)
-        if (holder.files.contains(fd)) CHECK(kernel.scheduler().close_descriptor(holder,fd));
+        for (auto &holder:holders) if (holder.files.contains(fd)) CHECK(kernel.scheduler().close_descriptor(holder,fd));
     CHECK(kernel.scheduler().open_description_count()==descriptions);
     if constexpr (lu::PipeCodec<P>::register_pair)
     {
