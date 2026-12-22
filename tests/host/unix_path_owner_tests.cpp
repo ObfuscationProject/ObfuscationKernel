@@ -219,16 +219,14 @@ void bounded_endpoints_and_prepared_process_lifetime()
         CHECK(!f.posix.read(unbound, byte) && !f.posix.write(unbound, bytes("x")));
         CHECK(f.scheduler.listen_unix_socket(f.id(unbound), 1, server_credential).code() == StatusCode::invalid_argument);
         CHECK(f.posix.close(unbound));
-        // An independent resource table fills global endpoint capacity while
+        // Independent resource tables fill global endpoint capacity while
         // the boot table still has available descriptor slots.
-        sched::ProcessResources other{};
-        std::array<i32, sched::max_unix_endpoints> sockets{};
-        for (usize index = 0; index < sockets.size(); ++index)
-        {
-            auto opened = f.scheduler.create_unix_socket(other); CHECK(opened); sockets[index] = opened.value();
-        }
+        static std::array<sched::ProcessResources, sched::max_unix_endpoints / sched::max_process_fds> others{};
+        for (usize index = 0; index < sched::max_unix_endpoints; ++index)
+            CHECK(f.scheduler.create_unix_socket(others[index / sched::max_process_fds]));
         CHECK(f.scheduler.create_unix_socket(f.resources()).status().code() == StatusCode::system_file_limit);
-        CHECK(f.scheduler.drain_resources(other)); CHECK(f.scheduler.unix_endpoint_count() == 0);
+        for (auto &other : others) CHECK(f.scheduler.drain_resources(other));
+        CHECK(f.scheduler.unix_endpoint_count() == 0);
         const auto listener = f.listener("/tmp/lifetime.sock"), client = f.socket();
         f.connect(client, "/tmp/lifetime.sock");
         auto context = arch::configured_arch_operations().make_user_context({1, 2, 0});
@@ -247,12 +245,109 @@ void bounded_endpoints_and_prepared_process_lifetime()
         CHECK(f.vfs.unlink("/tmp/lifetime.sock"));
     });
 }
+// An ordinary user's programs claim every slot open to them, in each of the
+// three tables; root and the greeter's account still connect and accept.
+void system_slots_survive_an_ordinary_user()
+{
+    run([](Fixture &f) {
+        auto context = arch::configured_arch_operations().make_user_context({1, 2, 0});
+        const auto account = [&](const char *name, user::UserId uid) {
+            auto made = f.scheduler.create_user_process(name, context); CHECK(made);
+            CHECK(f.scheduler.set_credentials(made.value(), {.uid = uid, .gid = uid, .euid = uid, .egid = uid}));
+            return made.value();
+        };
+        const auto user = account("user", user::default_user_uid), greeter = account("greeter", 72);
+        const auto listener = f.listener("/tmp/sessiond.sock");
+        CHECK(user::is_system_uid(72) && !user::is_system_uid(user::default_user_uid));
+        const auto baseline = f.scheduler.open_tables_usage();
+        CHECK(baseline.descriptions.used == 4 && baseline.unix_endpoints.used == 1 && !baseline.pipes.used);
+
+        static std::array<sched::ProcessResources, 2 * sched::max_open_descriptions / sched::max_process_fds> holders{};
+        // Fills one table through `claim`, over as many descriptor tables as it takes.
+        const auto fill = [&](auto claim) {
+            usize claimed{};
+            for (auto &holder : holders)
+                for (;;)
+                {
+                    const auto status = claim(holder);
+                    if (status) { ++claimed; continue; }
+                    if (status.code() == StatusCode::system_file_limit) return claimed;
+                    CHECK(status.code() == StatusCode::process_file_limit);
+                    break;
+                }
+            CHECK(false && "the table never filled");
+            return claimed;
+        };
+        const auto drain = [&] {
+            for (auto &holder : holders) CHECK(f.scheduler.drain_resources(holder));
+            const auto usage = f.scheduler.open_tables_usage();
+            CHECK(usage.descriptions.used == 4 && usage.unix_endpoints.used == 1 && !usage.pipes.used);
+        };
+        // A whole greeter exchange: a socket, its connection and the accept.
+        static sched::ProcessResources service{}, client{};
+        const auto exchange = [&](usize count) {
+            for (usize index = 0; index < count; ++index)
+            {
+                CHECK(f.posix.activate(greeter));
+                auto fd = f.scheduler.create_unix_socket(client); CHECK(fd);
+                auto target = f.vfs.resolve_socket(f.context, "/tmp/sessiond.sock"); CHECK(target);
+                CHECK(f.scheduler.connect_unix_socket(client.files.entry(fd.value())->description, target.value(),
+                                                      client_credential));
+                CHECK(target.value().release());
+                CHECK(f.posix.activate(0));
+                auto accepted = f.scheduler.prepare_unix_accept(service, f.id(listener)); CHECK(accepted);
+                CHECK(accepted.value().commit());
+            }
+            CHECK(f.scheduler.drain_resources(client)); CHECK(f.scheduler.drain_resources(service));
+        };
+
+        CHECK(f.posix.activate(user));
+        CHECK(fill([&](auto &holder) { return f.scheduler.create_pipe(holder).status(); }) ==
+              sched::max_process_pipes - sched::system_process_pipes);
+        // The user cannot connect either: a connection claims two buffers.
+        auto refused = f.scheduler.create_unix_socket(client); CHECK(refused);
+        auto target = f.vfs.resolve_socket(f.context, "/tmp/sessiond.sock"); CHECK(target);
+        CHECK(f.scheduler.connect_unix_socket(client.files.entry(refused.value())->description, target.value(),
+                                              client_credential).code() == StatusCode::system_file_limit);
+        CHECK(target.value().release()); CHECK(f.scheduler.drain_resources(client));
+        CHECK(f.scheduler.open_tables_usage().pipes.peak == sched::max_process_pipes - sched::system_process_pipes);
+        CHECK(f.scheduler.open_tables_usage().pipes.refused == 2);
+        exchange(sched::system_process_pipes / 2);
+        // The reserve is all of it: then the table is full for everyone.
+        CHECK(f.posix.activate(greeter));
+        CHECK(fill([&](auto &holder) { return f.scheduler.create_pipe(holder).status(); }) == sched::system_process_pipes);
+        CHECK(f.scheduler.open_tables_usage().pipes.used == sched::max_process_pipes);
+        drain();
+
+        CHECK(f.posix.activate(user));
+        CHECK(fill([&](auto &holder) { return f.scheduler.create_unix_socket(holder).status(); }) ==
+              sched::max_unix_endpoints - sched::system_unix_endpoints - 1);
+        exchange(sched::system_unix_endpoints / 2);
+        drain();
+
+        CHECK(f.posix.activate(user));
+        CHECK(fill([&](auto &holder) {
+            auto reserved = f.scheduler.reserve_descriptor_slot(holder); if (!reserved) return reserved.status();
+            auto made = f.scheduler.allocate_description({});
+            if (!made) { f.scheduler.cancel_descriptor_slot(holder, reserved.value()); return made.status(); }
+            return f.scheduler.install_reserved_descriptor(holder, reserved.value(), made.value(), false);
+        }) == sched::max_open_descriptions - sched::system_open_descriptions - 4);
+        CHECK(f.scheduler.create_pipe(client).status().code() == StatusCode::system_file_limit);
+        CHECK(f.scheduler.create_unix_socketpair(client).status().code() == StatusCode::system_file_limit);
+        exchange(sched::system_open_descriptions / 2);
+        drain();
+        CHECK(f.posix.activate(0));
+        for (const auto pid : {user, greeter})
+        { CHECK(f.scheduler.exit_process(pid, 0)); CHECK(f.scheduler.reap_process(pid)); }
+        CHECK(f.posix.close(listener)); CHECK(f.vfs.unlink("/tmp/sessiond.sock"));
+    });
+}
 }
 int main()
 {
     queued_data_rights_and_accept_cancellation(); listener_close_drops_pending_payload_and_rights();
     unlink_rebind_and_listener_retirement();
     queue_pressure_and_plain_accept_flags(); pending_listener_rights_cycle_and_reuse();
-    bounded_endpoints_and_prepared_process_lifetime();
+    bounded_endpoints_and_prepared_process_lifetime(); system_slots_survive_an_ordinary_user();
     std::printf("UNIX_PATH_OWNER_HOSTED_PASS checks=%zu\n", checks);
 }

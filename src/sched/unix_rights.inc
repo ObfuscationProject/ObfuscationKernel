@@ -91,6 +91,7 @@ Status SchedulerState::retire_pipe(u16 pipe)
         const PipeGuard guard(pipe_locks_[pipe]);
         if (!pipes_[pipe].used || pipe_has_endpoint(pipe, false) || pipe_has_endpoint(pipe, true)) return {};
         records = pipes_[pipe].rights;
+        rights_in_flight_.fetch_sub(pipes_[pipe].rights_count, std::memory_order_acq_rel);
         pipes_[pipe] = {}; // A callback may immediately reuse this slot.
     }
     Status result{};
@@ -113,6 +114,7 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
         detached = buffer.rights[record];
         buffer.rights[record] = {};
         --buffer.rights_count;
+        rights_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
     }
     buffer.head = (buffer.head + count) % pipe_capacity;
     buffer.size -= count;
@@ -214,6 +216,7 @@ Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 
             buffer.rights[record] = UnixRightsRecord{.used = true, .start = buffer.size,
                 .end = buffer.size + count, .count = descriptors.size(), .descriptions = ids};
             ++buffer.rights_count;
+            rights_in_flight_.fetch_add(1, std::memory_order_acq_rel);
         }
         buffer.size += count;
         ++buffer.revision;
@@ -465,6 +468,7 @@ Status SchedulerState::collect_unix_rights()
                         detached = pipes_[pipe].rights[record];
                         pipes_[pipe].rights[record] = {};
                         --pipes_[pipe].rights_count;
+                        rights_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
                         if (pipes_[pipe].revision != ~u64{0}) ++pipes_[pipe].revision;
                         break;
                     }
