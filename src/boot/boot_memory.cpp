@@ -154,6 +154,19 @@ void report(BootMemoryWrite write)
         write(exclusion_name(excluded.reason));
         write("\n");
     }
+    // The answer to "I gave it 4 GiB": plain, and only when RAM goes unused.
+    if (const auto limit = memory_limit(qualified_memory); limit.ignored != 0)
+    {
+        write("OK_BOOT_MEMORY_LIMIT found_mib=");
+        decimal(write, limit.found >> 20);
+        write(" ignored_mib=");
+        decimal(write, limit.ignored >> 20);
+        write(" window=");
+        hex(write, qualified_memory.policy().accessible.address);
+        write("..");
+        hex(write, qualified_memory.policy().accessible.address + qualified_memory.policy().accessible.size);
+        write(" message=this profile uses only the RAM inside its window, the rest is ignored\n");
+    }
 }
 #endif
 

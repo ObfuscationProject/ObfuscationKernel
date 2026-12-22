@@ -1,4 +1,5 @@
 #include "ok/arch/execution_spaces.hpp"
+#include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
 
 #include <cstddef>
@@ -10,6 +11,7 @@ namespace
 constexpr u64 present = 1;
 constexpr u64 writable = 2;
 constexpr u64 user = 4;
+constexpr u64 uncached = 0x18; // PCD|PWT.
 constexpr u64 no_execute = u64{1} << 63;
 constexpr u64 address_mask = 0x000ffffffffff000ULL;
 constexpr usize eax_slot = 7;
@@ -34,6 +36,9 @@ struct Space
 };
 constinit SpaceTable<Space> spaces;
 Table kernel_directory{};
+// Device memory every address space reaches: the PCI driver window alone.
+Table device_directory{};
+constexpr auto pci_window = pci_driver_window<Architecture::i386>();
 alignas(32) u64 kernel_pdpt[4]{};
 bool initialized = false;
 bool executing = false;
@@ -320,6 +325,9 @@ Status initialize()
     for (usize i = 0; i < 512; ++i)
         kernel_directory.entries[i] = (u64{i} << 21) | present | writable | 0x80;
     kernel_pdpt[0] = reinterpret_cast<uptr>(&kernel_directory) | present;
+    for (u64 at = pci_window.base; at < pci_window.base + pci_window.size; at += u64{1} << 21)
+        device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
+    kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     write_msr(0xc0000080, read_msr(0xc0000080) | 0x800);
@@ -403,6 +411,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         *table = allocated.value();
     }
     value.pdpt->entries[0] = kernel_pdpt[0];
+    value.pdpt->entries[pci_window.base >> 30] = kernel_pdpt[pci_window.base >> 30];
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
     for (const auto &mapping : mappings)
     {

@@ -6,6 +6,7 @@
 
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/arch/pci_window.hpp"
 #include "ok/smp/bringup.hpp"
 
 #if defined(__aarch64__)
@@ -262,9 +263,12 @@ Result<uptr> Ops::direct([[maybe_unused]] u64 pa, [[maybe_unused]] usize pages,
 #if defined(__i386__)
     uptr cr0;
     asm volatile("mov %%cr0, %0" : "=r"(cr0));
-    // With paging on (the native backend), only the first GiB is mapped.
+    // With paging on (the native backend), only the first GiB and the PCI
+    // driver window are mapped.
     const u64 reach = (cr0 & (uptr{1} << 31)) != 0 ? 0x40000000ULL : 0x100000000ULL;
-    if (pa + size > reach)
+    constexpr auto pci = pci_driver_window<Architecture::i386>();
+    const bool driver = kind == MappingKind::device && pa >= pci.base && pa + size <= pci.base + pci.size;
+    if (pa + size > reach && !driver)
         return Status::unsupported("range lies outside the kernel's identity mapping");
     return static_cast<uptr>(pa);
 #elif defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32)

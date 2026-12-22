@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/pci_window.hpp"
 #include "ok/boot/qemu_process_memory.hpp"
 #include "ok/memory/physical_map.hpp"
 
@@ -55,14 +56,26 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
     // Platform device windows. They lie outside declared RAM on these boards;
     // listing them keeps a firmware RAM claim from ever covering them.
     if constexpr (A == i386 || A == x86_64)
+    {
         if (auto status = reserve({0xfec00000, 0x01400000}, false); !status) // IOAPIC, LAPIC, firmware ROM.
             return status;
+        constexpr auto pci = arch::pci_driver_window<A>();
+        if (auto status = reserve({pci.base, pci.size}, false); !status)
+            return status;
+    }
     if constexpr (A == aarch64 || A == arm32)
         if (auto status = reserve({0, 0x40000000}, false); !status) // virt flash, GIC, UART, virtio-mmio, PCIe.
             return status;
     if constexpr (A == rv32 || A == rv64)
+    {
         if (auto status = reserve({0x1000, 0x7ffff000}, false); !status) // virt CLINT, PLIC, UART, virtio, PCIe.
             return status;
+        // From 2 GiB up RAM reaches the end of the 32-bit space, and one past
+        // its last page is no pointer: that page is never a frame.
+        if constexpr (A == rv32)
+            if (auto status = reserve({0xfffff000, 0x1000}, false); !status)
+                return status;
+    }
     if constexpr (A == loongarch64)
         if (auto status = reserve({0x10000000, 0x70000000}, false); !status) // virt I/O, flash, PCIe windows.
             return status;
@@ -87,6 +100,32 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
         break;
     }
     return memory::MapSource::synthetic;
+}
+
+// What the firmware reported and what of it lies outside the RAM this profile
+// can use (its supervisor window, address width or range capacity).
+struct MemoryLimit
+{
+    u64 found{0};
+    u64 ignored{0};
+};
+[[nodiscard]] inline MemoryLimit memory_limit(const QualifiedBootMemory &qualified)
+{
+    MemoryLimit limit;
+    const auto window = qualified.policy().accessible;
+    for (const auto range : qualified.managed())
+        limit.found += range.size;
+    for (const auto &excluded : qualified.excluded())
+    {
+        limit.found += excluded.range.size;
+        // Reserved RAM counts too when it is outside the window: on ppc the
+        // PCI hole covers a part of a large machine's RAM.
+        const bool outside = excluded.range.address < window.address ||
+                             excluded.range.address - window.address >= window.size;
+        if (outside || (excluded.reason != ExclusionReason::reserved && excluded.reason != ExclusionReason::page_edge))
+            limit.ignored += excluded.range.size;
+    }
+    return limit;
 }
 
 // Normalized kernel map of the qualified managed RAM, in physical addresses.
