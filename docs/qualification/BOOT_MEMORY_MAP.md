@@ -26,7 +26,24 @@ kernel-lifetime plan and qualifies the result.
 The managed window is RAM the supervisor keeps reaching after the execution
 backend initializes and that the backend accepts as user backing. Firmware RAM
 outside it stays recorded as an `unmapped` or `address-width` exclusion; it is
-never silently dropped and never managed.
+never silently dropped and never managed. When there is any, the report ends
+with one `OK_BOOT_MEMORY_LIMIT` line that says how much was found and how much
+stays unused.
+
+So a machine may have more RAM than the kernel uses: x86 and aarch64 use 1 GiB,
+arm32 and ppc 256 MiB, both MIPS profiles the 256 MiB below the I/O hole.
+rv64, rv32 and loongarch64 use what the board gives. On x86 the limit is the
+layout itself: supervisor RAM is the identity-mapped first GiB and the user
+window begins there. Raising it needs a kernel half with its own direct map.
+
+The RISC-V device tree lies at the end of RAM, or of the first 3 GiB. The entry
+reader reaches all of it (`qemu_entry_window`); while it stopped at 512 MiB, a
+RISC-V machine with more did not boot.
+
+PCI drivers place BARs in the window of `ok/arch/pci_window.hpp`. On x86 it is
+`0xe0000000..0xe2000000`, mapped uncached by the boot tables (x86_64) or the
+execution backend (i386) and reserved against a firmware RAM claim, because the
+PC boards put no RAM there at any memory size.
 
 LoongArch follows the Linux LoongArch boot convention: a0 = 1 (EFI), a1 = command
 line, a2 = system table. The 64-bit system table signature, table count (at most
@@ -87,6 +104,7 @@ OK_BOOT_MEMORY_BOARD reported_low=X reported_total=X   (Malta)
 OK_BOOT_MEMORY_LOADED base=X size=X ram=0|1
 OK_BOOT_MEMORY_RANGE base=X size=X
 OK_BOOT_MEMORY_EXCLUDED base=X size=X reason=reserved|unmapped|address-width|page-edge|capacity
+OK_BOOT_MEMORY_LIMIT found_mib=N ignored_mib=N window=X..X message=...   (only when RAM stays unused)
 ```
 
 A failed discovery prints `status=fail message=...` and the kernel boot stops.
