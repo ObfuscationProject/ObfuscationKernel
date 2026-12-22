@@ -32,7 +32,8 @@ stays unused.
 
 So a machine may have more RAM than the kernel uses: x86 and aarch64 use 1 GiB,
 arm32 and ppc 256 MiB, both MIPS profiles the 256 MiB below the I/O hole.
-rv64, rv32 and loongarch64 use what the board gives. On x86 the limit is the
+rv64 and loongarch64 use what the board gives, rv32 the 2 GiB up to the end of
+its 32-bit address space, less the last page. On x86 the limit is the
 layout itself: supervisor RAM is the identity-mapped first GiB and the user
 window begins there. Raising it needs a kernel half with its own direct map.
 

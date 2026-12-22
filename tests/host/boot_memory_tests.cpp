@@ -384,6 +384,15 @@ void riscv_entry_reach()
     CHECK(qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy, *scratch,
                               *qualified));
     CHECK(memory_limit(*qualified).ignored == 0 && memory_limit(*qualified).found == 0x100000000ULL);
+    // rv32 with 4 GiB: half is beyond its reach, and no frame ends at 4 GiB.
+    source->source.architecture = rv32;
+    CHECK(kernel_memory_plan<rv32>(*source, {0x80000000, 0x5e00000}, {0x85d00000, 0x100000}, plan));
+    CHECK(qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy, *scratch,
+                              *qualified));
+    CHECK(memory_limit(*qualified).ignored == 0x80000000);
+    CHECK(!qualified->managed().empty());
+    for (const auto range : qualified->managed())
+        CHECK(range.address + range.size <= 0xfffff000);
 }
 
 void loongarch_kernel_map()

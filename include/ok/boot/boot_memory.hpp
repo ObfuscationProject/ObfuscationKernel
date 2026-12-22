@@ -67,8 +67,15 @@ Status kernel_memory_plan(const FirmwareMemory &source, PhysicalRange linked_ima
         if (auto status = reserve({0, 0x40000000}, false); !status) // virt flash, GIC, UART, virtio-mmio, PCIe.
             return status;
     if constexpr (A == rv32 || A == rv64)
+    {
         if (auto status = reserve({0x1000, 0x7ffff000}, false); !status) // virt CLINT, PLIC, UART, virtio, PCIe.
             return status;
+        // From 2 GiB up RAM reaches the end of the 32-bit space, and one past
+        // its last page is no pointer: that page is never a frame.
+        if constexpr (A == rv32)
+            if (auto status = reserve({0xfffff000, 0x1000}, false); !status)
+                return status;
+    }
     if constexpr (A == loongarch64)
         if (auto status = reserve({0x10000000, 0x70000000}, false); !status) // virt I/O, flash, PCIe windows.
             return status;
