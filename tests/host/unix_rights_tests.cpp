@@ -204,7 +204,12 @@ void self_and_cross_socket_cycles()
         CHECK(f.posix.close(second[1]));
         CHECK(!f.scheduler.open_description(first_id) && !f.scheduler.open_description(second_id));
         CHECK(f.scheduler.open_description_count() == 3); CHECK(f.scheduler.collect_unix_rights());
-        for (usize index = 0; index < sched::max_process_pipes / 2; ++index) CHECK(f.posix.unix_socketpair());
+        // Two descriptors a pair: the buffers outnumber one process's descriptors.
+        static std::array<sched::ProcessResources, sched::max_process_pipes / (sched::max_process_fds / 2) + 1> holders{};
+        for (usize index = 0; index < sched::max_process_pipes / 2; ++index)
+            CHECK(f.scheduler.create_unix_socketpair(holders[index / (sched::max_process_fds / 2)]));
+        CHECK(f.scheduler.create_unix_socketpair(holders.back()).status().code() == StatusCode::system_file_limit);
+        for (auto &holder : holders) CHECK(f.scheduler.drain_resources(holder));
     });
 }
 void process_lifetime_guards()

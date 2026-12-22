@@ -247,14 +247,14 @@ void descriptors(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(call(lu::Operation::dup3, {static_cast<uptr>(-1), 4, Flags::append, 0}) == -22);
     CHECK(call(lu::Operation::dup3, {static_cast<uptr>(-1), static_cast<uptr>(-1), 0, 0}) == -22);
     CHECK(call(lu::Operation::dup3, {static_cast<uptr>(-1), 4, 0, 0}) == -9 && fcntl(4, 1) == 1);
-    CHECK(call(lu::Operation::dup3, {fd, 32, 0, 0}) == -9);
+    CHECK(call(lu::Operation::dup3, {fd, sched::max_process_fds, 0, 0}) == -9);
     CHECK(call(lu::Operation::dup, {static_cast<uptr>(-1), 0, 0, 0}) == -9);
     if (lu::Codec<P>::syscall_number(lu::Operation::dup2)) {
         CHECK(call(lu::Operation::dup2, {fd, fd, 0, 0}) == 3 && fcntl(fd, 1) == 1);
         CHECK(call(lu::Operation::dup2, {fd, 4, 0, 0}) == 4 && fcntl(4, 1) == 0);
         CHECK(call(lu::Operation::dup2, {static_cast<uptr>(-1), static_cast<uptr>(-1), 0, 0}) == -9);
     }
-    CHECK(fcntl(fd, 0, 32) == -22 && fcntl(fd, 1030, ~uptr{0}) == -22);
+    CHECK(fcntl(fd, 0, sched::max_process_fds) == -22 && fcntl(fd, 1030, ~uptr{0}) == -22);
     CHECK(fcntl(~uptr{0}, 999) == -9 && fcntl(fd, 999) == -22);
     if (lu::Codec<P>::syscall_number(lu::Operation::fcntl))
         CHECK(call(lu::Operation::fcntl, {fd, 3, 0, 0}) == base_flags);
@@ -265,7 +265,7 @@ void descriptors(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
         close(22);
         CHECK(call(lu::Operation::dup3, {high | fd, high | 4, high, 0}) == 4 && fcntl(4, 1) == 0);
     }
-    std::array<uptr, 32> opened{};
+    std::array<uptr, sched::max_process_fds> opened{};
     usize count = 0;
     for (;;) {
         const auto next = call(lu::Operation::dup, {fd, 0, 0, 0});
@@ -273,7 +273,7 @@ void descriptors(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(count < opened.size());
         opened[count++] = static_cast<uptr>(next);
     }
-    CHECK(count == 25 && fcntl(fd, 0, 0) == -24 && fcntl(fd, 1030, 0) == -24);
+    CHECK(count == sched::max_process_fds - 7 && fcntl(fd, 0, 0) == -24 && fcntl(fd, 1030, 0) == -24);
     CHECK(call(lu::Operation::dup3, {fd, 4, 0, 0}) == 4); // Replacement requires no free fd.
     close(opened[--count]);
     CHECK(fcntl(fd, 1030, 0) == static_cast<i64>(opened[count]));

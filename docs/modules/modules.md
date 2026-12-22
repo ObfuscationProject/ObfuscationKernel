@@ -150,6 +150,15 @@ the descriptor of every event source, so a compositor with eight input devices
 ran out before its first client could pass a buffer. `Process`, `Thread`,
 `EpollObject` and the native `SelectSets` (64-bit masks) change layout.
 
+ABI97 also raises the system-wide tables behind descriptors:
+`max_process_pipes` from 16 to 128, `max_unix_endpoints` and
+`unix_pathname_endpoint_capacity` from 32 to 128, and `max_open_descriptions`
+from 256 to 512. A desktop session ran out of stream buffers, and the lock
+screen could no longer reach sessiond. `system_process_pipes`,
+`system_unix_endpoints` and `system_open_descriptions` are the slots only
+system accounts (`user::is_system_uid`) may claim
+(`abi/linux-unix-pathname.md`). `SchedulerState` changes layout.
+
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
 96 and 98, and keep refusing the older values they listed; the UAPI checks
