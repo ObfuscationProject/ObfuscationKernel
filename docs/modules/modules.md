@@ -127,6 +127,12 @@ exhausted RAM filesystem or full RAM directory reports ENOSPC instead of
 ENOMEM, and `statfs` works on RAM nodes (`filesystem.md`). No UAPI header
 changes; UAPI stays 0.18.0.
 
+ABI97 also raises `max_process_fds`, `posix::max_open_files` and
+`max_epoll_entries` from 32 to 64 (`feat/ds-abs-input`): libwayland duplicates
+the descriptor of every event source, so a compositor with eight input devices
+ran out before its first client could pass a buffer. `Process`, `Thread`,
+`EpollObject` and the native `SelectSets` (64-bit masks) change layout.
+
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
 96 and 98, and keep refusing the older values they listed; the compiled

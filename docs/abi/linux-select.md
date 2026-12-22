@@ -22,9 +22,10 @@ Old select reads a five-long argument record. MIPS O32 pselect copies arguments
 five and six from stack+16 and stack+20. Bitsets use the target long width and
 endianness; BE64 fd0 is byte7, and even nfds1 copies a full eight-byte word.
 The signed low32 nfds is rejected if negative and otherwise clamped to the
-current allocated descriptor-table capacity32. This follows Linux's allocation
+current allocated descriptor-table capacity, 64: a 32-bit target's sets are
+one word up to nfds32 and two words beyond. This follows Linux's allocation
 clamp without claiming the host's larger fdtable or libc FD_SETSIZE. Static
-assertions prevent silently retaining the32-bit mask after table growth.
+assertions prevent silently retaining the 64-bit mask after table growth.
 
 All input sets are copied before output. Tail bits are ignored and zeroed on
 output; bytes beyond the effective rounded word are untouched. A selected closed
