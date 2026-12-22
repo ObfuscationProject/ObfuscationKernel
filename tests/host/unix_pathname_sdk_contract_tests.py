@@ -69,7 +69,7 @@ class UnixPathnameSdkContract(unittest.TestCase):
                               ('module_abi = 97', 'module_abi = 65'),
                               ('module_abi = 97', 'module_abi = 98'),
                               ('endpoint_capacity = 128', 'endpoint_capacity = 32'),
-                              ('backlog_capacity = 4', 'backlog_capacity = 5'),
+                              ('backlog_capacity = 16', 'backlog_capacity = 17'),
                               ('text_capacity = 107', 'text_capacity = 108'),
                               ('owned-queue-direct-v1', 'persistent-full-posix-v1')):
             self.profile.write_text(PROFILE.replace(before, after))

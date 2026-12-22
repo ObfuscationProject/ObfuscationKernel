@@ -14,6 +14,7 @@
 #include "ok/user/unix_message.hpp"
 #include "ok/user/unix_pathname.hpp"
 #include "ok/user/unix_pathname_operation.hpp"
+#include "ok/user/unix_pathname_wait.hpp"
 #include "ok/abi/linux_memfd.hpp"
 #include "ok/abi/linux_desktop.hpp"
 #include "ok/abi/linux_timer.hpp"
@@ -312,6 +313,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         if (!first) return -14;
         const bool transfer = unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
         const usize count = unix_operation == lu::UnixPathCall::getsockopt ? 5 : transfer ? 6 : 4;
+        bool dontwait = false;
         if (transfer)
         {
             // send/recv without flags or address are a stream's write and read
@@ -320,6 +322,7 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
             if (!all) return -14;
             const auto &t = all.value().arguments;
+            dontwait = (t[3] & lu::UnixMessageCodec<Profile>::dontwait) != 0;
             if (!(t[3] & Codec::word_mask) && !(t[4] & Codec::word_mask))
             {
                 hw::Syscall call{static_cast<uptr>(unix_operation == lu::UnixPathCall::sendto ? syscall::Number::write
@@ -342,30 +345,8 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
                 [&](u64 address, usize length) { return uaccess::user_range(space, static_cast<uptr>(address), length, true); });
         };
-        const auto result = run();
-        if (!transfer || result != -11) return result;
-        // A blocking flagged send or receive that found no data or no room
-        // waits on the stream's buffer channel: linked first, then tried once
-        // more, so a commit between the two still wakes it (spec 4.3 A3).
-        const auto t3 = Bridge::decode_call_copying_stack(frame, 4,
-            [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
-        if (!t3 || (t3.value().arguments[3] & lu::UnixMessageCodec<Profile>::dontwait)) return result;
-        const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(t3.value().arguments[0])));
-        const auto *open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-        if (!open || (open->flags & posix::o_NONBLOCK) || open->pipe == sched::invalid_description) return result;
-        const bool sending = unix_operation == lu::UnixPathCall::sendto;
-        const u16 pipe = sending && open->unix_write_pipe != sched::invalid_description ? open->unix_write_pipe : open->pipe;
-        auto ticket = kernel.scheduler().register_current_wait(
-            sending ? sched::ThreadWaitReason::pipe_write : sched::ThreadWaitReason::pipe_read, pipe);
-        if (!ticket) return result;
-        const auto again = run();
-        if (again == -11)
-        {
-            complete = false; // Re-dispatched when the buffer changes.
-            return again;
-        }
-        static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
-        return again;
+        return native::run_unix_path_call(kernel.scheduler(), *process, unix_operation, first.value().arguments[0],
+                                          dontwait, complete, run);
     }
     const auto snapshot = Bridge::snapshot(frame);
     const u64 number = snapshot.integer[Codec::profile.number_register];

@@ -85,7 +85,8 @@ void queued_data_rights_and_accept_cancellation()
             CHECK(accepted.value().peer_credentials() == client_credential);
             CHECK(f.resources().files.contains(reserved) && !f.resources().files.entry(reserved)->used);
             CHECK(f.scheduler.drain_resources(f.resources()).code() == StatusCode::busy);
-            CHECK(f.scheduler.prepare_unix_accept(f.resources(), f.id(listener)).status().code() == StatusCode::busy);
+            // Another thread is accepting: this one waits, it does not fail.
+            CHECK(f.scheduler.prepare_unix_accept(f.resources(), f.id(listener)).status().code() == StatusCode::would_block);
             sched::UnixAccept moved{std::move(accepted.value())};
             CHECK(!accepted.value().commit()); moved.cancel(); moved.cancel();
         }
@@ -186,6 +187,46 @@ void queue_pressure_and_plain_accept_flags()
         CHECK(f.scheduler.prepare_unix_accept(f.resources(), f.id(listener)).status().code() == StatusCode::would_block);
         CHECK(target.value().release());
         CHECK(f.vfs.unlink("/tmp/pressure.sock"));
+    });
+}
+// The backlog is listen()'s argument up to the cap, and a connect that found
+// the queue full names the listener it waits for until its next outcome.
+void backlog_is_honoured_and_a_full_queue_names_its_listener()
+{
+    run([](Fixture &f) {
+        for (const usize asked : {usize{0}, usize{1}, usize{5}, sched::max_unix_backlog, usize{4096}})
+        {
+            const auto listener = f.listener("/tmp/backlog.sock", asked);
+            const auto expected = !asked ? 1 : asked < sched::max_unix_backlog ? asked : sched::max_unix_backlog;
+            std::array<i32, sched::max_unix_backlog> clients{};
+            for (usize i = 0; i < expected; ++i)
+            {
+                clients[i] = f.socket();
+                f.connect(clients[i], "/tmp/backlog.sock");
+                CHECK(!f.scheduler.unix_connect_wait(f.id(clients[i])));
+            }
+            auto target = f.vfs.resolve_socket(f.context, "/tmp/backlog.sock"); CHECK(target);
+            const auto late = f.socket();
+            const auto attempt = [&] {
+                return f.scheduler.connect_unix_socket(f.id(late), target.value(), client_credential).code();
+            };
+            CHECK(!f.scheduler.unix_connect_wait(f.id(late)));
+            CHECK(attempt() == StatusCode::would_block);
+            CHECK(f.scheduler.unix_connect_wait(f.id(late)) ==
+                  std::optional<u64>{sched::SchedulerState::unix_connect_wait_key(f.id(listener))});
+            auto accepted = f.scheduler.prepare_unix_accept(f.resources(), f.id(listener)); CHECK(accepted);
+            CHECK(attempt() == StatusCode::would_block); // A prepared accept has freed no place yet.
+            const auto server = accepted.value().commit(); CHECK(server);
+            CHECK(attempt() == StatusCode::ok);
+            CHECK(!f.scheduler.unix_connect_wait(f.id(late)));
+            CHECK(f.posix.close(server.value())); CHECK(f.posix.close(late));
+            for (usize i = 0; i < expected; ++i) CHECK(f.posix.close(clients[i]));
+            const auto refused = f.socket();
+            CHECK(f.posix.close(listener));
+            CHECK(f.scheduler.connect_unix_socket(f.id(refused), target.value(), client_credential).code() ==
+                  StatusCode::not_found);
+            CHECK(f.posix.close(refused)); CHECK(target.value().release()); CHECK(f.vfs.unlink("/tmp/backlog.sock"));
+        }
     });
 }
 void pending_listener_rights_cycle_and_reuse()
@@ -347,7 +388,8 @@ int main()
 {
     queued_data_rights_and_accept_cancellation(); listener_close_drops_pending_payload_and_rights();
     unlink_rebind_and_listener_retirement();
-    queue_pressure_and_plain_accept_flags(); pending_listener_rights_cycle_and_reuse();
+    queue_pressure_and_plain_accept_flags(); backlog_is_honoured_and_a_full_queue_names_its_listener();
+    pending_listener_rights_cycle_and_reuse();
     bounded_endpoints_and_prepared_process_lifetime(); system_slots_survive_an_ordinary_user();
     std::printf("UNIX_PATH_OWNER_HOSTED_PASS checks=%zu\n", checks);
 }

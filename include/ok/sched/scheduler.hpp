@@ -1460,6 +1460,11 @@ class SchedulerState
     // The pipe_read channel of a UNIX listener's accept queue; pipe keys are
     // descriptions below 2^16.
     [[nodiscard]] static constexpr u64 unix_listener_wait_key(u16 description) { return (u64{1} << 16) | description; }
+    // The pipe_write channel of the connects that found this listener's queue full.
+    [[nodiscard]] static constexpr u64 unix_connect_wait_key(u16 listener) { return (u64{2} << 16) | listener; }
+    // The channel of the listener whose full queue refused this socket's last
+    // connect; none after any other outcome.
+    [[nodiscard]] std::optional<u64> unix_connect_wait(u16 description) const;
 
     // No-argument native services act for the thread of the calling CPU.
     [[nodiscard]] ProcessId current_pid() const
@@ -1677,6 +1682,7 @@ class SchedulerState
         bool used{};
         u64 generation{};
         u16 description{invalid_description};
+        u16 full_listener{invalid_description}; // Of a client: unix_connect_wait.
         UnixEndpointState state{UnixEndpointState::unbound};
         std::optional<fs::SocketPathReference> binding{};
         UnixPeerCredentials listen_credentials{}, peer_credentials{};

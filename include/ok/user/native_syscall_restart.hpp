@@ -36,6 +36,7 @@ struct RestartAdapter
         // PPC signal metadata is separate from UserFrame. The trusted readiness
         // transaction must publish this value with the exact prepared frame.
         u32 ppc_result{};
+        Family family{Family::none}; // As admitted.
     };
 
     // Only operation-specific inputs are decoded. Supported FUTEX_WAIT uses
@@ -171,17 +172,20 @@ struct RestartAdapter
     }
 
     // Copy the ORIGINAL syscall-input frame. Never reconstruct input registers
-    // from an EINTR/ERESTART result or a user-edited sigreturn frame.
+    // from an EINTR/ERESTART result or a user-edited sigreturn frame. A caller
+    // that knows more than the frame shows (a connect on a UNIX socket, whose
+    // number UDP and TCP share) names the family it admitted.
     [[nodiscard]] static Result<Plan> prepare(const Frame &capture, const Trap &trap,
-        std::span<const u8> code, uptr begin, uptr end)
+        std::span<const u8> code, uptr begin, uptr end, Family admitted = Family::none)
     {
         const auto site = locate(capture, trap, begin, end);
         if (!site) return site.status();
-        if (family(capture) == Family::none)
+        if (admitted == Family::none) admitted = family(capture);
+        if (admitted == Family::none)
             return Status::unsupported("restart adapter requires an admitted blocking syscall family");
         if (!instruction(site.value(), code))
             return Status::unsupported("restart instruction encoding mismatch");
-        Plan plan{capture, site.value(), {}, 0};
+        Plan plan{capture, site.value(), {}, 0, admitted};
         for (usize i = 0; i < code.size(); ++i) plan.opcode[i] = code[i];
         plan.frame.pc = site.value().instruction;
         if constexpr (Selected == Profile::arm32) plan.frame.registers[15] = plan.frame.pc;
@@ -199,14 +203,14 @@ struct RestartAdapter
             { copy(address, bytes) } -> std::same_as<Status>;
         }
     [[nodiscard]] static Result<Plan> prepare_copy(const Frame &capture, const Trap &trap,
-        uptr begin, uptr end, CopyExecutable &&copy)
+        uptr begin, uptr end, CopyExecutable &&copy, Family admitted = Family::none)
     {
         const auto site = locate(capture, trap, begin, end);
         if (!site) return site.status();
         std::array<u8, 4> code{};
         const auto bytes = std::span<u8>{code}.first(site.value().bytes);
         if (auto status = copy(site.value().instruction, bytes); !status) return status;
-        return prepare(capture, trap, bytes, begin, end);
+        return prepare(capture, trap, bytes, begin, end, admitted);
     }
 };
 

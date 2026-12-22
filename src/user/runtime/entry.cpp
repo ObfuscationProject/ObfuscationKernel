@@ -283,12 +283,14 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::Syscall call, bool &compl
     }
     const auto unix_operation = native_unix_path_call(call, kernel.scheduler(), *process);
     if (process->resources().personality == Personality::native && unix_operation != lu::UnixPathCall::none)
-        return unix_pathname<lu::configured_native_profile(), true>(kernel.posix(), kernel.scheduler(), *process,
-            unix_operation, {a[0], a[1], a[2], a[3], a[4], a[5]},
-            [](std::array<u64, 6> arguments) -> Result<std::array<u64, 6>> { return arguments; },
-            [&](u64 address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); },
-            [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
-            [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); });
+        return run_unix_path_call(kernel.scheduler(), *process, unix_operation, a[0], false, complete, [&]() -> i64 {
+            return unix_pathname<lu::configured_native_profile(), true>(kernel.posix(), kernel.scheduler(), *process,
+                unix_operation, {a[0], a[1], a[2], a[3], a[4], a[5]},
+                [](std::array<u64, 6> arguments) -> Result<std::array<u64, 6>> { return arguments; },
+                [&](u64 address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); },
+                [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
+                [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); });
+        });
     if (number == N::sendmsg || number == N::recvmsg)
     {
         if (process->resources().personality != Personality::native) return -38;
@@ -1339,6 +1341,27 @@ void settle_park([[maybe_unused]] Kernel &kernel, [[maybe_unused]] StepLock &loc
 #endif
 }
 
+// A UNIX socket call parked (unix_pathname_wait.hpp): binds the wait to the
+// call's restart origin, so that a signal ends it with EINTR or restarts it
+// under SA_RESTART as it does a module's file call. Without an origin the wait
+// stays uninterruptible; a kill ends it.
+void bind_unix_wait(Kernel &kernel, sched::ProcessControlBlock &process, sched::ThreadControlBlock &thread)
+{
+    if (process.resources().personality != Personality::linux || !thread.wait_registration.active() ||
+        linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process) ==
+            lu::UnixPathCall::none) return;
+    // A sibling's mmap moves the captured origin holding mm.
+    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+    const auto origin = syscall_origins.identity(process, thread);
+    const auto call = lu::NativeBridge<lu::configured_native_profile()>::decode_call(thread.native_frame, 1);
+    if (!origin.capture || !call) return;
+    // The binding of an earlier wait of this call, on another channel perhaps.
+    syscall_origins.release_terminal(origin, thread.native_frame, false);
+    static_cast<void>(syscall_origins.bind_module_call(origin, thread.native_frame,
+        {thread.wait_registration.ticket(), static_cast<i32>(static_cast<u32>(call.value().arguments[0])),
+         thread.wait_key, thread.wait_reason}));
+}
+
 // A newly trapped syscall's route (spec 1 and 7): its family and whether it
 // runs without the kernel lock. A descriptor call is free only on a regular
 // file whose provider serves concurrent I/O, pinned for the call; a call of
@@ -1871,7 +1894,12 @@ i64 free_call(Kernel &kernel, sched::ProcessControlBlock &process, sched::Thread
     if (linux && route.family == smp::KernelFamily::signal)
         if (i64 result{}; private_signal_call(kernel, process, thread, complete, result)) return result;
 #endif
-    if (linux) return linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
+    if (linux)
+    {
+        const auto result = linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
+        if (!complete && route.family == smp::KernelFamily::unix_socket) bind_unix_wait(kernel, process, thread);
+        return result;
+    }
     return dispatch(kernel, pid, hw::syscall(thread.native_frame), complete, true);
 }
 
@@ -2456,6 +2484,7 @@ bool step(Kernel &kernel)
                 ? linux_bootstrap::dispatch<lu::configured_native_profile()>(kernel, chosen.pid, running->native_frame, complete,
                     [&](hw::Syscall call, bool &done) { return dispatch(kernel, chosen.pid, call, done); })
                 : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
+            if (!complete) bind_unix_wait(kernel, *process, *running);
         }
         else if (syscall_origins.has_tcp_immediate(*running) || tcp_immediate_frame(kernel, *process, *running))
         {

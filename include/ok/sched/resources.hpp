@@ -54,7 +54,9 @@ inline constexpr usize max_open_descriptions = 512;
 inline constexpr u16 invalid_description = 0xffffu;
 
 inline constexpr usize max_unix_endpoints = 128;
-inline constexpr usize max_unix_backlog = 4;
+// The cap of listen()'s backlog. A queued connection holds two of the 128
+// stream buffers, so one listener that never accepts takes a quarter of them.
+inline constexpr usize max_unix_backlog = 16;
 struct UnixEndpointHandle
 {
     u16 slot{invalid_description};
