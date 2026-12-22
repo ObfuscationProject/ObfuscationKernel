@@ -954,6 +954,9 @@ int main(int argc, char **argv)
             write_all(*files.back().node, 0, pattern(3000, static_cast<unsigned>(index)));
             if (files.size() > 64) files.erase(files.begin());
         }
+        constexpr usize large = 400 * 4096;
+        auto big = make(*root, "large");
+        write_all(*big.node, 0, pattern(large, 77));
         CHECK_OK(filesystem.sync());
         CHECK_OK(filesystem.commit_due(100 * second));
         auto &file = *files.back().node;
@@ -978,6 +981,14 @@ int main(int argc, char **argv)
         {
             CHECK(filesystem.durable_report().commits == before.commits && disk.flushes() == flushes);
             CHECK(filesystem.durable_report().staged_blocks);
+        }
+        if (mode_name() == "batched")
+        {
+            // Nor does a file larger than the cache (256 pages): its clean
+            // pages make room. Two passes, with access times staged.
+            for (usize offset = 0; offset < 2 * large; offset += 4096)
+                CHECK(big->read(offset % large, 4096));
+            CHECK(filesystem.durable_report().commits == before.commits && disk.flushes() == flushes);
         }
         // A mutating operation among the reads still ages and commits the
         // batch, and the staged access times with it.
