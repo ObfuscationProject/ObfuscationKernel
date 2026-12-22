@@ -696,6 +696,28 @@ def power_platform_problem(arch: str, lines: list[str]) -> str | None:
     return None
 
 
+# The CMOS clock of the profiles that have one, and where its century comes
+# from (discover_realtime_source prints OK_RTC_PLATFORM).
+RTC_PLATFORM = {
+    "i386": "acpi-fadt",
+    "x86_64": "acpi-fadt",
+    "mips": "window-1970-2069",
+    "mips64": "window-1970-2069",
+}
+
+
+def rtc_platform_problem(arch: str, lines: list[str]) -> str | None:
+    if arch not in RTC_PLATFORM:
+        return None
+    found = [line for line in lines if line.startswith("OK_RTC_PLATFORM ")]
+    if not found:
+        return "did not report OK_RTC_PLATFORM"
+    fields = parse_fields(found[-1])
+    if fields.get("device") != "mc146818" or fields.get("century") != RTC_PLATFORM[arch]:
+        return "found no platform clock: " + found[-1].strip()
+    return None
+
+
 def module_loader_problem(arch: str, lines: list[str]) -> str | None:
     found = [line for line in lines if line.startswith("OK_MODULE_LOADER ")]
     if not found:
@@ -763,7 +785,7 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
-    problem = power_platform_problem(arch, lines)
+    problem = power_platform_problem(arch, lines) or rtc_platform_problem(arch, lines)
     if problem:
         print(f"debug kernel {problem}", file=sys.stderr)
         return 15

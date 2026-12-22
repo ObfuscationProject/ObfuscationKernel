@@ -1060,7 +1060,12 @@ Status start(Kernel &kernel, fs::BootArchive archive)
     emit(" source="); emit_number(static_cast<u32>(realtime_info.source));
     emit(" source_resolution_ns="); emit_number(realtime_info.source_resolution_ns);
     emit(" acquisition_span_ns="); emit_number(realtime_info.acquisition_span_ns);
-    emit(" accuracy=unknown available="); emit_number(realtime_status ? 1 : 0); emit("\n");
+    emit(" accuracy=unknown available="); emit_number(realtime_status ? 1 : 0);
+    if (const auto now = arch::realtime(); realtime_status && now)
+    {
+        emit(" epoch_seconds="); emit_number(static_cast<u64>(now.value().seconds));
+    }
+    emit("\n");
     auto pid = install_init(kernel, archive);
     if (!pid) return pid.status();
     auto *process = kernel.scheduler().find(pid.value());
