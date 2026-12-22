@@ -147,8 +147,9 @@ void pid_stat(Text &text, const ProcProcess &process, u64 page_size)
 
 void pid_status(Text &text, const ProcProcess &process, u64 page_size)
 {
-    static constexpr std::array<std::pair<char, std::string_view>, 4> states{
-        {{'R', "R (running)"}, {'S', "S (sleeping)"}, {'T', "T (stopped)"}, {'Z', "Z (zombie)"}}};
+    static constexpr std::array<std::pair<char, std::string_view>, 5> states{
+        {{'R', "R (running)"}, {'S', "S (sleeping)"}, {'I', "I (idle)"}, {'T', "T (stopped)"},
+         {'Z', "Z (zombie)"}}};
     text.put("Name:\t").name(process.name.view()).put("\nState:\t");
     for (const auto &[state, words] : states)
         if (state == process.state) text.put(words);

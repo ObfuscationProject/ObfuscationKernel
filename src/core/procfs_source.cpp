@@ -32,7 +32,10 @@ usize list_pids(void *context, u64 after, std::span<u64> out)
     if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited) return 'Z';
     if (process.job_control().stopped) return 'T';
     const auto state = process.state();
-    return state == sched::ProcessState::running || state == sched::ProcessState::runnable ? 'R' : 'S';
+    if (state != sched::ProcessState::running && state != sched::ProcessState::runnable) return 'S';
+    // The kernel's own records (idle, drivers, modules) stay runnable without
+    // work: Linux's idle kernel threads.
+    return process.execution() == sched::ProcessExecution::kernel_thread ? 'I' : 'R';
 }
 
 bool describe(void *context, u64 pid, fs::ProcProcess &out)
