@@ -90,6 +90,16 @@ programs that do not call it. The clock is taken as UTC: a PC whose firmware
 clock keeps local time is off by its zone. `OK_REALTIME` reports `source=4` and,
 on every profile with an RTC, `epoch_seconds`.
 
+Evidence: the hosted model decodes 39,997 independent dates in the four
+register formats, with and without a century, and turns the century at every
+access of a reading (`scripts/test_realtime.py`); 12-hour and binary modes are
+model evidence only, since QEMU's firmware selects BCD and 24 hours. In QEMU
+10.2 (scope=hardware, emulated devices) i386, x86_64, mips and mips64 booted the
+distribution image with `-rtc base=...,clock=vm` at 1970-01-02, two seconds
+before 2000, 2024-02-29, 2040-03-01, 2069-12-31, 2070-01-02 and 2100-02-28, and
+`epoch_seconds` was the base plus the seconds since QEMU started; on Malta the
+last two read as 1970 and 2000, as the window says. No physical PC was tested.
+
 Readers never write RTC calendar, control, trim or alarm registers. They have no
 compiler-date, fixed-year, uptime or invalid-value fallback. The unsigned PL031
 and Goldfish domains must not have wrapped; the first sample cannot infer a lost
