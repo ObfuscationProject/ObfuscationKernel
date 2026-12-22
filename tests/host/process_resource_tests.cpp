@@ -1219,7 +1219,7 @@ void test_unix_socketpair_lifetime_and_streams()
     CHECK(f.posix.activate(parent) && f.posix.wait(parent, child.value()));
 
     // Both buffer reservations and both OFDs must roll back at a process limit.
-    std::array<i32, 28> held{};
+    std::array<i32, sched::max_process_fds - 4> held{};
     for (auto &fd : held) { auto added = f.posix.duplicate(1); CHECK(added); fd = added.value(); }
     CHECK(f.posix.unix_socketpair().status().code() == StatusCode::process_file_limit);
     CHECK(f.scheduler.open_description_count() == baseline);
