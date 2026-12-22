@@ -35,8 +35,9 @@ compile kernel source.
 ## Connections and ownership
 
 There are 32 endpoint owners and at most four queued children per listener. The
-existing 16 transport buffers limit connected pairs to eight. Each connection
-creates a canonical server open description before accept. The listening queue
+64 transport buffers, shared with pipes, allow 32 connected pairs; a connection
+also takes two endpoint owners and a listener one, so the owners are the lower
+bound. Each connection creates a canonical server open description before accept. The listening queue
 owns that child, so the client may send payload and SCM_RIGHTS before accept and
 then close its endpoint. Existing rights ownership and graph collection include
 listener-to-child queue edges and child-to-queued-rights edges. Listener teardown
