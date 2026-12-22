@@ -154,4 +154,7 @@ namespace ok
 class Kernel;
 // The running kernel's processes, CPUs and memory.
 [[nodiscard]] fs::ProcSource kernel_proc_source(Kernel &kernel);
+// The provider over them. It is attached before ok_boot_filesystem, which
+// mounts its root.
+extern constinit fs::ProcFileSystem kernel_procfs;
 } // namespace ok

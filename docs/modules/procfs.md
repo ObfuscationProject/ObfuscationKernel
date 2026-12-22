@@ -3,7 +3,8 @@
 `fs::ProcFileSystem` (`ok/fs/procfs.hpp`) serves the part of Linux `/proc`
 that ordinary tools read: `ps`, `top`, `pidof`, `uptime` and a task manager.
 Like the CPU sysfs provider (`sysfs.md`) it is a constant-initialized object
-whose root the distribution mounts; ObfuscationOS mounts it at `/proc`. The
+whose root the distribution mounts: `kernel_procfs`, attached before
+`ok_boot_filesystem` runs. ObfuscationOS mounts it at `/proc`. The
 facts come from a table of functions (`fs::ProcSource`):
 `kernel_proc_source(kernel)` in the kernel (`src/core/procfs_source.cpp`), a
 model in the hosted tests. Results: `docs/qualification/PROCFS.md`.

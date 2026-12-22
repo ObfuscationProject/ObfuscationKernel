@@ -93,6 +93,8 @@ fs::ProcSystem describe_system(void *context)
 u64 current(void *context) { return kernel_of(context).scheduler().current_pid(); }
 } // namespace
 
+constinit fs::ProcFileSystem kernel_procfs;
+
 fs::ProcSource kernel_proc_source(Kernel &kernel)
 {
     return {.context = &kernel, .pids = list_pids, .process = describe, .system = describe_system, .self = current};

@@ -3,6 +3,7 @@
 #include "dispatch_policy.hpp"
 #include "step_lock.hpp"
 #include "ok/fs/page_cache.hpp"
+#include "ok/fs/procfs.hpp"
 
 extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem &) __attribute__((weak));
 extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService &) __attribute__((weak));
@@ -1022,6 +1023,7 @@ Status start(Kernel &kernel, fs::BootArchive archive)
         return status;
     // The distribution's root provider may cache file pages in kernel frames.
     fs::set_storage_page_memory(&kernel.memory());
+    kernel_procfs.attach(kernel_proc_source(kernel));
     if (ok_boot_filesystem != nullptr)
         if (auto status = ok_boot_filesystem(kernel.vfs()); !status.ok())
             return status;
