@@ -34,6 +34,7 @@ namespace ok::sched
 __attribute__((noinline)) ThreadControlBlock *SchedulerState::find_thread(ProcessId, ThreadId) { return nullptr; }
 __attribute__((noinline)) ProcessControlBlock *SchedulerState::find(ProcessId) { return nullptr; }
 __attribute__((noinline)) OpenFileDescription *SchedulerState::open_description(u16) { return nullptr; }
+__attribute__((noinline)) void SchedulerState::settle_waits(const ProcessControlBlock &) const {}
 // Descriptor reservations are never created here; the TCP runtime's cold
 // retirement path only needs these symbols to link.
 __attribute__((noinline)) Status SchedulerState::release_description(u16) { return Status::unsupported("no scheduler"); }

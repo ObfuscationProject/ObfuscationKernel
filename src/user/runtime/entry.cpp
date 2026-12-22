@@ -1907,6 +1907,16 @@ bool idle()
            runtime_kernel->scheduler().run_queue(cpu).empty();
 }
 
+// Whether the process maps the page of `address` with execute permission.
+static bool executable_address(const sched::ProcessResources &resources, uptr address)
+{
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources &>(resources).mm);
+    for (const auto &page : resources.native_pages)
+        if (page.virtual_address == (address & ~uptr(hw::page_size - 1)))
+            return (page.flags & hw::page_execute) != 0;
+    return false;
+}
+
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
 // then the next thread from the run queues: its resume, its user entry, its
 // trap and its syscall, then put_prev. It runs without the big kernel lock
@@ -2149,8 +2159,12 @@ bool step(Kernel &kernel)
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
         const bool ppc_linux = process->resources().personality == Personality::linux;
-        const bool ppc_capture_valid = !ppc_linux || (trap && !bad_capture && private_ppc_capture(*process, *running, view));
-        if (ppc_linux && !ppc_capture_valid) private_ppc_revoke(*running);
+        // A refused entry (a sibling unmapped the code this thread was preempted
+        // in) ran nothing, so it has no capture: that ends the process below,
+        // not the runtime. Every trap needs one.
+        const bool ppc_capture_valid = !ppc_linux || !trap ||
+            (!bad_capture && private_ppc_capture(*process, *running, view));
+        if (ppc_linux && (!trap || !ppc_capture_valid)) private_ppc_revoke(*running);
 #endif
         // Backends have restored the service stack and detached hardware/global
         // pointers before returning. Never dispatch or free an active lease.
@@ -2231,10 +2245,20 @@ bool step(Kernel &kernel)
         else if (!trap)
         {
             lock.take();
-            finish(kernel, chosen.pid, 127);
-            emit("OK_NATIVE scope=hardware enter=failed reason=");
-            emit(trap.status().message());
-            emit("\n");
+            if (!executable_address(process->resources(), running->native_frame.pc))
+            {
+                // The code went away while the thread was preempted: the fetch
+                // would fault, as in Linux.
+                emit("OK_NATIVE scope=hardware fault=contained\n");
+                finish(kernel, chosen.pid, 0, 11);
+            }
+            else
+            {
+                finish(kernel, chosen.pid, 127);
+                emit("OK_NATIVE scope=hardware enter=failed reason=");
+                emit(trap.status().message());
+                emit("\n");
+            }
         }
         else if (trap.value().kind == hw::TrapKind::syscall)
         {

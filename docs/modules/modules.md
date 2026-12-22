@@ -144,12 +144,6 @@ the descriptor of every event source, so a compositor with eight input devices
 ran out before its first client could pass a buffer. `Process`, `Thread`,
 `EpollObject` and the native `SelectSets` (64-bit masks) change layout.
 
-ABI97 also raises `max_process_fds`, `posix::max_open_files` and
-`max_epoll_entries` from 32 to 64 (`feat/ds-abs-input`): libwayland duplicates
-the descriptor of every event source, so a compositor with eight input devices
-ran out before its first client could pass a buffer. `Process`, `Thread`,
-`EpollObject` and the native `SelectSets` (64-bit masks) change layout.
-
 ABI97 also raises the system-wide tables behind descriptors:
 `max_process_pipes` from 16 to 128, `max_unix_endpoints` and
 `unix_pathname_endpoint_capacity` from 32 to 128, and `max_open_descriptions`
@@ -158,6 +152,11 @@ screen could no longer reach sessiond. `system_process_pipes`,
 `system_unix_endpoints` and `system_open_descriptions` are the slots only
 system accounts (`user::is_system_uid`) may claim
 (`abi/linux-unix-pathname.md`). `SchedulerState` changes layout.
+
+ABI97 also raises `max_timerfd_objects` from 16 to 64 (`fix/ds-followups`): a
+Wayland client keeps one for key repeat, so the seventeenth window failed. The
+same branch changes the layout of `RunQueue`, `ThreadControlBlock` (the time
+fair queues), `Ext4FileSystem` and `SharedMemoryFiles`.
 
 ABI97 also adds the clock of the PC and Malta profiles, without a layout
 change: `EpochSource::mc146818`, `read_mc146818` in `ok/time/rtc.hpp`,
