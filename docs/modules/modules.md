@@ -142,6 +142,14 @@ screen could no longer reach sessiond. `system_process_pipes`,
 system accounts (`user::is_system_uid`) may claim
 (`abi/linux-unix-pathname.md`). `SchedulerState` changes layout.
 
+ABI97 also adds the clock of the PC and Malta profiles, without a layout
+change: `EpochSource::mc146818`, `read_mc146818` in `ok/time/rtc.hpp`,
+`AcpiCmosClock` and `parse_acpi_cmos_clock` in `ok/boot/acpi.hpp`, and
+`CmosClock`, `discover_realtime_source` and `install_cmos_clock` in
+`ok/arch/realtime.hpp` (`../qualification/QUALIFIED_REALTIME.md`).
+`CLOCK_REALTIME` answers on i386, x86_64, mips and mips64 from boot, where it
+failed or started from the root's last write.
+
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
 96 and 98, and keep refusing the older values they listed; the compiled
