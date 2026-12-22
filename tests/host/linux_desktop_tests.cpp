@@ -312,7 +312,19 @@ int main()
     CHECK(linux_call(72, sealable, 1033, 4 /* F_SEAL_GROW */) == 0);
     CHECK(linux_call(77, sealable, 8192) == -1); // EPERM
     CHECK(linux_call(77, sealable, 100) == 0);
-    std::puts("PASS hosted Linux memfd: unsealable without MFD_ALLOW_SEALING, byte sizes, repeated ftruncate, seals bind");
+    // write and pwrite64 past the end grow an unsealed file, O_APPEND included.
+    std::memcpy(mock::memory.data() + 900, "abcdefgh", 8);
+    CHECK(linux_call(8 /* lseek */, memfd, 0, 2 /* SEEK_END */) == 100 && linux_call(1 /* write */, memfd, ua(900), 8) == 8);
+    CHECK(linux_call(8, memfd, 0, 1 /* SEEK_CUR */) == 108 && native::shared_files.info(file).value().size == 108);
+    CHECK(linux_call(18 /* pwrite64 */, memfd, ua(900), 8, 9000) == 8 && linux_call(8, memfd, 0, 1) == 108);
+    CHECK(native::shared_files.info(file).value().size == 9008 && native::shared_files.info(file).value().pages == 3);
+    CHECK(linux_call(72, memfd, 4 /* F_SETFL */, 02000 /* O_APPEND */) == 0 && linux_call(1, memfd, ua(900), 8) == 8);
+    CHECK(linux_call(8, memfd, 0, 1) == 9016 && linux_call(18, memfd, ua(900), 8, 0) == 8);
+    CHECK(native::shared_files.info(file).value().size == 9024);
+    CHECK(linux_call(18, sealable, ua(900), 8, 100) == -1); // F_SEAL_GROW: EPERM.
+    CHECK(linux_call(18, sealable, ua(900), 8, 92) == 8 && linux_call(72, sealable, 1033, 8 /* F_SEAL_WRITE */) == 0);
+    CHECK(linux_call(18, sealable, ua(900), 8, 0) == -1 && linux_call(18, sealable, ua(900), 0, 0) == 0);
+    std::puts("PASS hosted Linux memfd: unsealable without MFD_ALLOW_SEALING, byte sizes, repeated ftruncate, growth by writes, seals bind");
 
     // EPOLLET: one report per wake of the target, not per check.
     {
