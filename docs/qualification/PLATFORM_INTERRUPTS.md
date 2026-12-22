@@ -539,9 +539,11 @@ independent skeptic, found these, fixed before the merge:
   or interval timer still ends up to one tick late.
 - Latency and drift are single-CPU QEMU TCG evidence on a shared host, not a
   hardware claim. x86's PIT reading is modulo one 10 ms period.
-- The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32. The
-  MC146818 and DS1338 are not qualified, and loongarch64's LS7A read is
-  refused because nothing enables its TOY oscillator under `-kernel`.
+- The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32 in these
+  runs; i386, x86_64, mips and mips64 read their MC146818 since module ABI 97
+  ([Qualified realtime](QUALIFIED_REALTIME.md)). ppc's DS1338 has no driver, and
+  loongarch64's LS7A read is refused because nothing enables its TOY oscillator
+  under `-kernel`.
 - `ITIMER_VIRTUAL`, `ITIMER_PROF` and CPU-time clocks are refused: there is
   no CPU-time accounting. Other limits of the timer calls are in
   [Linux interval timers](../abi/linux-timers.md).

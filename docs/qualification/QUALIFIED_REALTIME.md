@@ -61,8 +61,44 @@ early boot diagnostic context. There is no virtual service on this selected path
 | arm32, aarch64 | Plain ARM PL031 at0x09010000. Check PrimeCell identity, ignoring the documented PID2 revision nibble; check the enabled counter before/after a32-bit DR read. Report unsigned epoch seconds at one-second source resolution. |
 | rv32, rv64 | Goldfish RTC at0x00101000. Read LOW then its latched HIGH using32-bit little-endian MMIO and device fences; split the unsigned64 nanosecond epoch. |
 | loongarch64 | LS7A at0x100d0100. Require TOY and oscillator enable bits, take bounded repeated complete calendar/year snapshots, validate Gregorian fields. The retained QEMU initial controls were observed disabled, and this code returns unavailable without enabling them. Native receipts identify the actual control-read result. |
-| i386, x86_64, mips, mips64 | Explicitly unavailable: MC146818 full century provenance has not been qualified. This reader does not access CMOS. Existing Malta monotonic calibration still reads RTC UIP under its prior contract. |
-| ppc | Explicitly unavailable: DS1338 full era and MPC I2C transport remain unqualified. No I2C transaction is attempted. |
+| i386, x86_64 | MC146818 at ports 0x70/0x71 (`read_mc146818`), after boot discovery found the PC's clock: the ACPI FADT names the century's CMOS byte (CENTURY) and may say there is no CMOS clock, which is a refusal. Without a century register or without ACPI, the window below. |
+| mips, mips64 | The same reader at Malta's ISA ports. The board has no firmware description and so no century register: a two-digit year is one of 1970..2069. |
+| ppc | Explicitly unavailable. The ppce500 device tree describes a DS1338-compatible clock (`pericom,pt7c4338`, `rtc@68`) behind the MPC I2C controller (`fsl-i2c`, CCSR + 0x3000), for which the kernel has no driver. Its year is two digits with one century bit. No I2C transaction is attempted. |
+
+### The MC146818
+
+The kernel waits for UIP to clear, reads seconds to year, register B and the
+century, waits again and reads again; two equal readings are a snapshot, 64
+unequal pairs a refusal, and each wait is bounded. Register B selects BCD or
+binary and 12 or 24 hours. Refused, with no fallback: a divider held in reset
+(an absent device reads all ones), register D without VRT (the contents were
+lost), updates inhibited (SET), a digit that is not BCD, a field out of range,
+a day the Gregorian month does not have, a date before 1970.
+
+The century is never inferred from the build or from another clock:
+
+1. The FADT's CENTURY, when it names a CMOS RAM byte (0x0e..0x7f), is read in
+   the same snapshot and must hold 19..99. A register that holds anything else
+   refuses the clock; the window does not replace it.
+2. Otherwise 70..99 are 1970..1999 and 00..69 are 2000..2069.
+
+`discover_realtime_source` runs from `kernel_main` with the power discovery,
+while the ACPI tables are mapped, and prints
+`OK_RTC_PLATFORM device=mc146818 century=acpi-fadt|window-1970-2069`. Until it
+ran, these profiles refuse without a device access, as do hosted builds and SDK
+programs that do not call it. The clock is taken as UTC: a PC whose firmware
+clock keeps local time is off by its zone. `OK_REALTIME` reports `source=4` and,
+on every profile with an RTC, `epoch_seconds`.
+
+Evidence: the hosted model decodes 39,997 independent dates in the four
+register formats, with and without a century, and turns the century at every
+access of a reading (`scripts/test_realtime.py`); 12-hour and binary modes are
+model evidence only, since QEMU's firmware selects BCD and 24 hours. In QEMU
+10.2 (scope=hardware, emulated devices) i386, x86_64, mips and mips64 booted the
+distribution image with `-rtc base=...,clock=vm` at 1970-01-02, two seconds
+before 2000, 2024-02-29, 2040-03-01, 2069-12-31, 2070-01-02 and 2100-02-28, and
+`epoch_seconds` was the base plus the seconds since QEMU started; on Malta the
+last two read as 1970 and 2000, as the window says. No physical PC was tested.
 
 Readers never write RTC calendar, control, trim or alarm registers. They have no
 compiler-date, fixed-year, uptime or invalid-value fallback. The unsigned PL031

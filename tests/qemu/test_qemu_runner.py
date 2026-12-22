@@ -285,10 +285,17 @@ def power_platform_line(arch: str) -> str:
     return f"OK_POWER_PLATFORM poweroff={poweroff} reboot={reboot}"
 
 
+def rtc_platform_line(arch: str) -> str:
+    if arch not in qemu_test.RTC_PLATFORM:
+        return ""
+    return f"OK_RTC_PLATFORM device=mc146818 century={qemu_test.RTC_PLATFORM[arch]}"
+
+
 def make_output(arch: str, fields: dict[str, str] | None = None, include_display_text: bool = True,
                 module_loader: str | None = None, module_services: str | None = None,
                 module_mappings: str | None = None, module_tasks: str | None = None,
-                power_platform: str | None = None, module_files: str | None = None) -> str:
+                power_platform: str | None = None, module_files: str | None = None,
+                rtc_platform: str | None = None) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -333,6 +340,9 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     power_platform = power_platform if power_platform is not None else power_platform_line(arch)
     if power_platform != "":
         lines.append(power_platform)
+    rtc_platform = rtc_platform if rtc_platform is not None else rtc_platform_line(arch)
+    if rtc_platform != "":
+        lines.append(rtc_platform)
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -358,6 +368,14 @@ class QemuRunnerValidationTests(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 code = qemu_test.validate_output("rv64", make_output("rv64", power_platform=line), 0, False)
+            self.assertEqual(code, 15, line)
+
+    def test_rtc_platform_marker_must_name_the_clock_and_its_century(self) -> None:
+        for arch, line in (("x86_64", ""), ("x86_64", "OK_RTC_PLATFORM device=none"),
+                           ("i386", "OK_RTC_PLATFORM device=mc146818 century=window-1970-2069"),
+                           ("mips", "OK_RTC_PLATFORM device=mc146818 century=acpi-fadt"), ("mips64", "")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
             self.assertEqual(code, 15, line)
 
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
