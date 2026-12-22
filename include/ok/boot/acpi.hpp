@@ -140,4 +140,14 @@ struct AcpiPowerControl
 // reader's window.
 Status parse_acpi_power(PhysicalReader reader, u64 rsdp, AcpiPowerControl &output);
 
+// What the FADT says of the PC's CMOS clock.
+struct AcpiCmosClock
+{
+    bool absent{};       // IAPC_BOOT_ARCH: CMOS RTC Not Present
+    u8 century_index{};  // the CENTURY field, a CMOS RAM index; 0 for none
+};
+// A CENTURY outside CMOS RAM (0x0e..0x7f) names no register and reads as 0.
+// Failure leaves output unchanged.
+Status parse_acpi_cmos_clock(PhysicalReader reader, u64 rsdp, AcpiCmosClock &output);
+
 } // namespace ok::boot

@@ -3,6 +3,10 @@
 // It runs once from kernel_main, before translation changes, other CPUs or
 // user code, reads the firmware description the boot handoff kept and installs
 // what it found. Nothing here writes a power register.
+//
+// The PC's CMOS clock is described by the same ACPI table, so its discovery
+// for src/arch/realtime.cpp is here too.
+#include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/boot/acpi.hpp"
 #include "ok/boot/boot_memory.hpp"
@@ -317,6 +321,38 @@ void discover_terminal_power(PowerReportWrite write) noexcept
         write(report.reason);
     }
     write("\n");
+}
+
+void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view text)) noexcept
+{
+#if defined(__x86_64__) || defined(__i386__) || defined(__mips__)
+    CmosClock clock{.present = true};
+    // Malta has no firmware description of its clock. A PC without readable
+    // ACPI tables still has one at the ISA ports.
+    std::string_view century{"window-1970-2069"};
+#if defined(__x86_64__) || defined(__i386__)
+    const boot::PhysicalReader reader{&identity_window, nullptr};
+    u64 rsdp = 0;
+    boot::AcpiCmosClock acpi{};
+    if (boot::find_acpi_rsdp(reader, rsdp) && boot::parse_acpi_cmos_clock(reader, rsdp, acpi))
+    {
+        clock = {.present = !acpi.absent, .century_index = acpi.century_index};
+        if (acpi.century_index)
+            century = "acpi-fadt";
+    }
+#endif
+    install_cmos_clock(clock);
+    if (write == nullptr)
+        return;
+    write("OK_RTC_PLATFORM device=");
+    write(clock.present ? "mc146818" : "none");
+    if (clock.present)
+    {
+        write(" century=");
+        write(century);
+    }
+    write("\n");
+#endif
 }
 
 } // namespace ok::arch

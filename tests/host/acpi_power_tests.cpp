@@ -213,8 +213,31 @@ int main()
         m.install(sdt("APIC", Bytes(8)), dsdt(zero, zero));
         CHECK(boot::parse_acpi_power(m.memory.reader(), m.rsdp_address, c).code() == StatusCode::not_found);
     }
+    { // The CMOS clock: CENTURY (108) inside CMOS RAM only, the NO_CMOS_RTC flag (IAPC_BOOT_ARCH bit 5), refusals.
+        const auto parse = [&](u8 century, u16 boot_flags, usize size, boot::AcpiCmosClock &clock) {
+            Layout l;
+            auto body = fadt_body(size, 0x2000, 0x604, 0);
+            body[108 - 36] = std::byte(century);
+            body[109 - 36] = std::byte(boot_flags);
+            body[110 - 36] = std::byte(boot_flags >> 8);
+            l.install(sdt("FACP", body), dsdt(zero, zero));
+            return boot::parse_acpi_cmos_clock(l.memory.reader(), l.rsdp_address, clock);
+        };
+        boot::AcpiCmosClock clock{};
+        CHECK(parse(0x32, 0, 116, clock).ok() && !clock.absent && clock.century_index == 0x32);
+        CHECK(parse(0, 0xffdf, 116, clock).ok() && !clock.absent && clock.century_index == 0);
+        CHECK(parse(0x7f, 0x20, 244, clock).ok() && clock.absent && clock.century_index == 0x7f);
+        for (u8 outside : {u8{0x09}, u8{0x0d}, u8{0x80}, u8{0xff}})
+            CHECK(parse(outside, 0, 116, clock).ok() && clock.century_index == 0);
+        clock = {.absent = true, .century_index = 0x37};
+        CHECK(!parse(0x32, 0, 112, clock).ok() && clock.absent && clock.century_index == 0x37);
+        Layout missing;
+        missing.install(sdt("APIC", Bytes(8)), dsdt(zero, zero));
+        CHECK(boot::parse_acpi_cmos_clock(missing.memory.reader(), missing.rsdp_address, clock).code() ==
+              StatusCode::not_found);
+    }
     if (failures)
         return 1;
-    std::puts("PASS hosted ACPI power controls: PM1 blocks, reset register, sleep control, \\_S5_ forms, refusals");
+    std::puts("PASS hosted ACPI power controls: PM1 blocks, reset register, sleep control, \\_S5_ forms, the CMOS clock, refusals");
     return 0;
 }

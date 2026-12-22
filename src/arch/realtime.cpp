@@ -42,7 +42,41 @@ struct DeviceBus
 };
 #endif
 
+#if defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || \
+    defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
+#define OK_ARCH_CMOS_CLOCK 1
+// Written once at boot, before any other CPU runs.
+constinit CmosClock cmos_clock{};
+
+// Selecting an index writes port 0x70 only; no clock register is written.
+struct CmosBus
+{
+    u32 read(u32 index)
+    {
+#if defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64)
+        u8 value;
+        asm volatile("outb %0, $0x70" : : "a"(static_cast<u8>(index)) : "memory");
+        asm volatile("inb $0x71, %0" : "=a"(value) : : "memory");
+        return value;
+#else
+        // The Malta PCI I/O aperture in uncached KSEG1, as in clock.cpp.
+        constexpr uptr io = static_cast<uptr>(static_cast<__INTPTR_TYPE__>(-1207959552LL)); // 0xb8000000
+        *reinterpret_cast<volatile u8 *>(io + 0x70) = static_cast<u8>(index);
+        asm volatile("sync" : : : "memory");
+        return *reinterpret_cast<volatile u8 *>(io + 0x71);
+#endif
+    }
+};
+#endif
+
 } // namespace
+
+void install_cmos_clock([[maybe_unused]] CmosClock found) noexcept
+{
+#ifdef OK_ARCH_CMOS_CLOCK
+    cmos_clock = found;
+#endif
+}
 
 Result<time::EpochReading> read_epoch_source()
 {
@@ -55,9 +89,11 @@ Result<time::EpochReading> read_epoch_source()
 #elif defined(OK_ARCH_TARGET_LOONGARCH64)
     DeviceBus bus{0x100d0100};
     return time::read_ls7a(bus);
-#elif defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || \
-      defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
-    return Status::unsupported("MC146818 full century is not qualified");
+#elif defined(OK_ARCH_CMOS_CLOCK)
+    if (!cmos_clock.present)
+        return Status::unsupported("the platform describes no CMOS clock");
+    CmosBus bus{};
+    return time::read_mc146818(bus, cmos_clock.century_index);
 #elif defined(OK_ARCH_TARGET_PPC)
     return Status::unsupported("DS1338 full era and MPC I2C transport are not qualified");
 #else
