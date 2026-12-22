@@ -68,7 +68,10 @@ and `waitid` ended or restarted by a caught signal, a child that exits at the
 same moment, `SIGCHLD` and teardown.
 
 `native_futex_origin` runs its origin model without inputs; only its publication
-model needs the PPC ELF. `native_shared_file_owners` and `unix_pathname_models`
+model needs the PPC ELF. That one builds again but stops at its first n64
+capture (`readiness.capture`); this is open, and was hidden while the runner did
+not compile. On real mips64 traps, restarting and interrupting a call by a
+signal is covered by ObfuscationOS `scripts/test_unix_waits.py`. `native_shared_file_owners` and `unix_pathname_models`
 run suites that had no working runner. The counts above are those of the branch
 that introduced the suite; `scripts/hosted_suite.py --list` prints today's.
 
