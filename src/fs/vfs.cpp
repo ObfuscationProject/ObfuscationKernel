@@ -685,6 +685,24 @@ ModeChangeResult RamNode::change_mode(u32 mode, user::Credentials caller)
     return ModeChangeResult::applied();
 }
 
+// Root only, and as on Linux an ownership change drops the set-ID bits. /run
+// needs it: a session's runtime directory is made by a root service and given
+// to the user.
+ModeChangeResult RamNode::change_owner(u32 uid, u32 gid, user::Credentials caller)
+{
+    smp::ScopedSpinLock guard(lock_);
+    if (!used_ || (!metadata_.link_count && !references_))
+        return ModeChangeResult::failure(Status::not_found("RAM node is unlinked and closed"));
+    const auto decision = owner_change_policy(metadata_.uid, metadata_.gid, metadata_.mode, uid, gid, caller);
+    if (!decision.authorized)
+        return ModeChangeResult::failure(Status::permission("RAM node ownership change requires root"));
+    metadata_.uid = decision.uid;
+    metadata_.gid = decision.gid;
+    if (metadata_.type == NodeType::regular)
+        metadata_.mode = node_type_mode(metadata_.type) | decision.permissions;
+    return ModeChangeResult::applied();
+}
+
 Status RamNode::chown(u32 uid, u32 gid)
 {
     smp::ScopedSpinLock guard(lock_);

@@ -501,6 +501,31 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
     CHECK(!inputs->lookup("event1") && inputs->lookup("..") == &devfs.root());
     CHECK(display->read(0, 1).status().code() == StatusCode::unsupported);
     CHECK(devfs.root().metadata().link_count == 4); // ., .., pts and input.
+    // Every seat node is root's alone until root gives it away, node by node;
+    // the new owner cannot pass it on, and the record is seat0's, so another
+    // device filesystem shows the same.
+    static fs::DeviceFileSystem other;
+    constexpr user::Credentials root{}, holder{.uid = 71, .gid = 71, .euid = 71, .egid = 71};
+    auto access = [](const fs::Metadata &m) { return std::array<u32, 3>{m.mode & 07777u, m.uid, m.gid}; };
+    using Access = std::array<u32, 3>;
+    for (auto *node : {display, seat, event})
+    {
+        CHECK(access(node->metadata()) == (Access{0600, 0, 0}));
+        CHECK(node->change_owner(71, 71, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_mode(0666, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_owner(71, 71, root).ok());
+        CHECK(access(node->metadata()) == (Access{0600, 71, 71}));
+        CHECK(node->change_mode(0666, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_owner(1000, 1000, holder).status().code() == StatusCode::permission);
+        CHECK(node->change_mode(04640, root).ok()); // Set-ID bits mean nothing here.
+        CHECK(access(node->metadata()) == (Access{0640, 71, 71}));
+        CHECK(node->change_owner(~u32{0}, 0, root).ok());
+        CHECK(access(node->metadata()) == (Access{0640, 71, 0}));
+        CHECK(node->chmod(0666).code() == StatusCode::permission && node->chown(0, 0).code() == StatusCode::permission);
+        if (node == display) CHECK(access(seat->metadata()) == (Access{0600, 0, 0}));
+    }
+    CHECK(access(other.root().lookup("display0")->metadata()) == (Access{0640, 71, 0}));
+    CHECK(access(inputs->list().value().entries[0].metadata) == (Access{0640, 71, 0}));
 }
 } // namespace
 
@@ -525,6 +550,6 @@ int main()
     FakeInput keyboard;
     device_nodes(second, keyboard);
     std::printf("DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
-                "readiness=1 revoke=1 modes=1 axes=1 guest=0\n", checks);
+                "readiness=1 revoke=1 modes=1 axes=1 access=1 guest=0\n", checks);
     return 0;
 }

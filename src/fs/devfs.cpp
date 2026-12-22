@@ -1,6 +1,7 @@
 #include "ok/fs/devfs.hpp"
 
 #include "ok/display/seat.hpp"
+#include "ok/fs/mode_policy.hpp"
 
 namespace ok::fs
 {
@@ -83,6 +84,27 @@ Metadata directory_metadata(u64 inode, u32 subdirectories)
                     .gid = 0, .link_count = 2 + subdirectories, .block_size = metadata_block_size, .blocks = 0};
     kernel_attributes(result.attributes, inode);
     return result;
+}
+// Owner and mode of seat0's nodes. The lease alone does not keep a program off
+// the screen and the keyboard: whoever may open the nodes may take a free one.
+struct SeatNodeAccess
+{
+    u32 uid{0}, gid{0}, mode{0600};
+};
+constexpr usize seat_node_count = display_node_capacity + input_node_capacity + 1;
+constinit std::array<SeatNodeAccess, seat_node_count> seat_node_access{};
+constinit smp::SpinLock seat_node_access_lock{};
+SeatNodeAccess &access_of(DisplayNode node)
+{
+    switch (node.kind)
+    {
+    case DisplayNodeKind::display:
+        return seat_node_access[node.index];
+    case DisplayNodeKind::input:
+        return seat_node_access[display_node_capacity + node.index];
+    default:
+        return seat_node_access[seat_node_count - 1];
+    }
 }
 // Strict decimal: no sign, no leading zero, below the capacity.
 bool pts_index(std::string_view name, u16 &index)
@@ -312,9 +334,32 @@ std::string_view DeviceFileSystem::SeatDevice::name() const
 Metadata DeviceFileSystem::SeatDevice::metadata() const
 {
     const auto number = display_device_number(node_);
-    // Linux devtmpfs gives DRM and evdev nodes 0660 root:video/input; this
-    // distribution has no such groups yet, so access is the seat lease.
-    return device_metadata(u64{number.major} * 256 + number.minor, number, 0666u, 0, 0);
+    smp::ScopedSpinLock guard(seat_node_access_lock);
+    const auto &access = access_of(node_);
+    return device_metadata(u64{number.major} * 256 + number.minor, number, access.mode, access.uid, access.gid);
+}
+
+// Root only, for chmod as well: the owner the policy names holds the seat for
+// its user, it does not decide who else may.
+ModeChangeResult DeviceFileSystem::SeatDevice::change_mode(u32 mode, user::Credentials caller)
+{
+    if (!present()) return ModeChangeResult::failure(Status::not_found("seat device is not attached"));
+    if (caller.euid != user::root_uid)
+        return ModeChangeResult::failure(Status::permission("only root changes a seat node"));
+    smp::ScopedSpinLock guard(seat_node_access_lock);
+    access_of(node_).mode = mode & 0777u;
+    return ModeChangeResult::applied();
+}
+
+ModeChangeResult DeviceFileSystem::SeatDevice::change_owner(u32 uid, u32 gid, user::Credentials caller)
+{
+    if (!present()) return ModeChangeResult::failure(Status::not_found("seat device is not attached"));
+    smp::ScopedSpinLock guard(seat_node_access_lock);
+    auto &access = access_of(node_);
+    const auto decision = owner_change_policy(access.uid, access.gid, access.mode, uid, gid, caller);
+    if (!decision.authorized) return ModeChangeResult::failure(Status::permission("only root changes a seat node"));
+    access = {decision.uid, decision.gid, decision.permissions};
+    return ModeChangeResult::applied();
 }
 
 bool DeviceFileSystem::SeatDevice::present() const

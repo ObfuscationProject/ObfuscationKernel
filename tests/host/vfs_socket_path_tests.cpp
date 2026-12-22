@@ -273,14 +273,51 @@ void exhausted_node_publication_has_no_namespace_effect()
     auto mounted = vfs.mount_ram_owned("/run"); CHECK(mounted && mounted.value().id() == 1);
     CHECK(vfs.detach(mounted.value()));
 }
+
+// /run is a RAM mount: a root service makes a runtime directory and gives it to its user.
+void directories_and_files_change_owner()
+{
+    auto storage = std::make_unique<VirtualFileSystem>();
+    auto &vfs = *storage;
+    CHECK(vfs.create("/run", NodeType::directory));
+    auto mount = vfs.mount_ram_owned("/run", 0755, 0, 0);
+    CHECK(mount);
+    const user::Credentials root = user::root_credentials();
+    const user::Credentials owner{.uid = 1001, .gid = 1001, .euid = 1001, .egid = 1001};
+    CHECK(vfs.create("/run/1001", NodeType::directory) && vfs.chmod("/run/1001", 0700));
+    auto directory = vfs.resolve({}, "/run/1001");
+    CHECK(directory);
+    auto *node = directory.value().node();
+    CHECK(vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600).status().code() == StatusCode::denied);
+    CHECK(node->change_owner(1001, 1001, owner).status().code() == StatusCode::permission);
+    CHECK(node->metadata().uid == 0 && node->metadata().gid == 0);
+    CHECK(node->change_owner(1001, 1001, root).ok());
+    CHECK(node->metadata().uid == 1001 && node->metadata().gid == 1001 && node->metadata().mode == (mode_directory | 0700));
+    CHECK(node->change_owner(1002, ~u32{0}, owner).status().code() == StatusCode::permission);
+    auto socket = vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600);
+    CHECK(socket && socket.value().release());
+    CHECK(vfs.create_socket(ids(1002, 1002), "/run/1001/other", 0600).status().code() == StatusCode::denied);
+    CHECK(node->change_owner(~u32{0}, 7, root).ok());
+    CHECK(node->metadata().uid == 1001 && node->metadata().gid == 7);
+
+    // A new owner never inherits the old one's set-ID bits; the same owner keeps them.
+    CHECK(vfs.create("/run/tool", NodeType::regular));
+    auto file = vfs.resolve({}, "/run/tool");
+    CHECK(file && file.value().node()->change_mode(06755, root).ok());
+    CHECK(file.value().node()->change_owner(0, ~u32{0}, root).ok());
+    CHECK((file.value().node()->metadata().mode & 07777) == 06755);
+    CHECK(file.value().node()->change_owner(1001, 1001, root).ok());
+    CHECK((file.value().node()->metadata().mode & 07777) == 0755 && file.value().node()->metadata().uid == 1001);
+}
 } // namespace
 
 int main()
 {
+    directories_and_files_change_owner();
     metadata_permissions_and_rebind();
     provider_socket_inodes();
     publication_cleanup_and_stale_mounts();
     sockets_do_not_use_file_buffers_and_failed_creation_reclaims();
     exhausted_node_publication_has_no_namespace_effect();
-    std::puts("VFS_SOCKET_PATH_PASS metadata=1 permissions=1 rebind=1 ownership=1 cleanup=1 hosted=1 guest=0");
+    std::puts("VFS_SOCKET_PATH_PASS metadata=1 permissions=1 rebind=1 ownership=1 chown=1 cleanup=1 hosted=1 guest=0");
 }

@@ -271,6 +271,17 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     return name_.assign(name);
 }
 
+void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
+{
+    if (const auto slash = path.rfind('/'); slash != std::string_view::npos) path.remove_prefix(slash + 1);
+    static_cast<void>(command_name_.assign(path.substr(0, max_command_name - 1)));
+    const usize size = arguments.size() < max_command_line ? arguments.size() : max_command_line;
+    for (usize i = 0; i < size; ++i) command_line_[i] = arguments[i];
+    // A cut last argument still ends with its NUL.
+    if (size) command_line_[size - 1] = '\0';
+    command_line_size_ = static_cast<u8>(size);
+}
+
 Status ProcessControlBlock::add_thread(ThreadId tid, arch::CpuContext context, TaskState state)
 {
     auto *slot = free_thread_slot();

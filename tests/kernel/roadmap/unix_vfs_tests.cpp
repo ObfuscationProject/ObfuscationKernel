@@ -1,5 +1,6 @@
 #include "roadmap_tests.hpp"
 
+#include "ok/fs/procfs.hpp"
 #include "ok/fs/unix.hpp"
 
 #include <array>
@@ -507,6 +508,40 @@ Status verify_shell_commands(Kernel &kernel)
     return kernel.posix().rmdir("/tmp/d");
 }
 
+// procfs over the running kernel (docs/modules/procfs.md): a process of the
+// scheduler through its real source, the CPU line and the memory total.
+Status verify_procfs(Kernel &kernel)
+{
+    static constinit fs::ProcFileSystem proc;
+    static constinit fs::FileBuffer buffer;
+    proc.attach(kernel_proc_source(kernel));
+    const auto read = [&](fs::Node *node) -> std::string_view {
+        if (!node) return {};
+        auto data = node->read(0, fs::max_file_data);
+        if (!data) return {};
+        buffer = data.value();
+        return {reinterpret_cast<const char *>(buffer.data.data()), buffer.size};
+    };
+    const auto pid = kernel.scheduler().create_background_process("proc-probe", {});
+    if (!pid) return pid.status();
+    FixedString<21> name;
+    char digits[20];
+    usize count = 0;
+    for (u64 rest = pid.value(); rest; rest /= 10) digits[count++] = static_cast<char>('0' + rest % 10);
+    while (count) static_cast<void>(name.append(digits[--count]));
+    auto *directory = proc.root().lookup(name.view());
+    const bool process = directory && read(directory->lookup("stat")).starts_with(name.view()) &&
+                         read(directory->lookup("comm")) == "proc-probe\n" &&
+                         vfs_contains(read(directory->lookup("status")), "\nVmSize") == false;
+    const bool system = read(proc.root().lookup("stat")).starts_with("cpu  ") &&
+                        vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:") &&
+                        !vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:              0 kB");
+    if (auto status = kernel.scheduler().kill_process(pid.value()); !status) return status;
+    if (!process || !system) return Status::fault("procfs does not describe the running kernel");
+    if (directory->lookup("stat")) return Status::fault("procfs keeps an ended process");
+    return Status::success();
+}
+
 } // namespace
 
 Status run_unix_vfs_roadmap_tests(Kernel &kernel, KernelTestReport &report)
@@ -545,6 +580,10 @@ Status run_unix_vfs_roadmap_tests(Kernel &kernel, KernelTestReport &report)
         return status;
     }
     if (auto status = verify_naming_and_directory_identity(kernel); !status.ok())
+    {
+        return status;
+    }
+    if (auto status = verify_procfs(kernel); !status.ok())
     {
         return status;
     }

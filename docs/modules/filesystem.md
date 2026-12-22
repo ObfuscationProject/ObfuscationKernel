@@ -42,7 +42,7 @@ create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
 payload buffers of 4096 bytes, with at most 64 children per directory. A
-directory entry is a list record embedded in its node (about 400 bytes per
+directory entry is a list record embedded in its node (320 bytes per
 node on LP64); only a further hard link takes one of 64 pooled records.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most

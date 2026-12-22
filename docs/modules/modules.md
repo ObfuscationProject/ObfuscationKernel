@@ -144,6 +144,12 @@ the descriptor of every event source, so a compositor with eight input devices
 ran out before its first client could pass a buffer. `Process`, `Thread`,
 `EpollObject` and the native `SelectSets` (64-bit masks) change layout.
 
+ABI97 also raises `max_process_fds`, `posix::max_open_files` and
+`max_epoll_entries` from 32 to 64 (`feat/ds-abs-input`): libwayland duplicates
+the descriptor of every event source, so a compositor with eight input devices
+ran out before its first client could pass a buffer. `Process`, `Thread`,
+`EpollObject` and the native `SelectSets` (64-bit masks) change layout.
+
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
 96 and 98, and keep refusing the older values they listed; the UAPI checks
@@ -178,6 +184,11 @@ UAPI stays 0.18.0: no UAPI header changes (positioned and vector I/O and
   `ok/sched/kernel_task_loop.hpp` declares `sched::module_call_interrupted`;
   the restart adapter's `Family` gains `module_call`
   (`ok/user/native_syscall_restart.hpp`).
+- Seat node access and RAM filesystem ownership (`display-input.md` "Who may
+  open the nodes", branch `feat/ds-services`, still ABI96: no layout or export
+  changes): `DeviceFileSystem::SeatDevice` overrides `change_mode` and
+  `change_owner`, `RamNode` overrides `change_owner`; both fill existing
+  `Node` vtable slots.
 
 The branch was developed over ABI95 and restacked onto 96 after `feat/gpu-k2`
 merged. Every exported marker, the exporter's validators and manifest, the

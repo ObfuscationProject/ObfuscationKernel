@@ -145,10 +145,29 @@ whose status is nonzero belongs to the kernel rescue console).
   modules and checks QMP screendumps and QMP key input; per-profile device
   coverage is in ObfuscationOS `docs/DRIVER_MODULES.md`.
 
+## Who may open the nodes
+
+Every seat node is root:root 0600 when it appears. The lease decides which of
+the processes with an open seat0 presents and reads input; it is not an access
+check, because a program that may open the nodes can take a lease that is
+free. Before this rule the nodes were 0666, so any user's program could take
+the screen or read the keyboard while no compositor held the lease.
+
+`chown` and `chmod` (path and descriptor forms) set the owner, group and mode
+of each node for an effective root and give EPERM to everyone else, the
+node's new owner included. The mode keeps nine bits. This is the mechanism
+only: the distribution's device policy gives the nodes to the user its
+compositor runs as. The record belongs to seat0's node numbers, lasts until
+the next boot, and does not touch descriptors that are already open: taking a
+node back does not end a lease, the holder's `RELEASE`, its exit or the
+rescue chord does.
+
 ## Not yet
 
 - Hardware vblank; zero-copy scanout of a dumb buffer (present copies into
   the driver framebuffer).
+- A revoke for a user-space seat broker: only the rescue chord ends another
+  process's lease. It needs a seat0 request and so a new public UAPI version.
 - Device detach and hot plug; more than one seat; a configurable rescue
   chord.
 

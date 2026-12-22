@@ -1,0 +1,160 @@
+#pragma once
+
+#include "ok/fs/vfs.hpp"
+
+#include <array>
+#include <span>
+#include <string_view>
+#include <utility>
+
+namespace ok::fs
+{
+// The process part of Linux procfs (docs/modules/procfs.md): what ps, top,
+// pidof, uptime and a task manager read. Where it is mounted (normally
+// /proc) is distribution policy; the tree is
+//
+//   stat, meminfo, uptime, loadavg, version   0444, root
+//   self                                      a symlink to the reader's PID
+//   PID/                                      0555, the process's effective IDs
+//   PID/{stat, statm, status, cmdline, comm}  0444, likewise
+//
+// Everyone may list every process and read these files, as on Linux without
+// hidepid. Nothing here needs Linux's ptrace check: environ, maps, mem, fd,
+// cwd, root and exe do not exist, and the addresses in stat are zero.
+
+struct ProcProcess
+{
+    u64 pid{}, parent{}, group{}, session{};
+    char state{'S'}; // R running, S sleeping, T stopped, Z zombie
+    bool kernel{};   // no user memory; no command line
+    user::Credentials credentials{};
+    FixedString<16> name{};
+    std::array<char, 128> command_line{};
+    usize command_line_size{};
+    u32 threads{}, processor{};
+    u64 cpu_ns{}, start_ns{};
+    u64 virtual_pages{}, resident_pages{};
+};
+
+struct ProcSystem
+{
+    u64 uptime_ns{}, boot_epoch_seconds{};
+    u64 total_memory{}, free_memory{}, page_size{4096};
+    u64 switches{}, created_processes{}, last_pid{};
+    u32 processes{}, running{}, blocked{};
+    u32 online_cpus{}; // mask
+    std::array<u64, smp::max_cpus> cpu_busy_ns{};
+};
+
+// Where the facts come from: the kernel (kernel_proc_source), or a hosted
+// model. Called with the kernel lock held.
+struct ProcSource
+{
+    void *context{};
+    // The PIDs above `after`, ascending, as many as fit.
+    usize (*pids)(void *context, u64 after, std::span<u64> out){};
+    bool (*process)(void *context, u64 pid, ProcProcess &out){};
+    ProcSystem (*system)(void *context){};
+    u64 (*self)(void *context){};
+};
+
+class ProcFileSystem final
+{
+  public:
+    enum class Kind : u8 { root, stat, meminfo, uptime, loadavg, version, self, pid, pid_stat, pid_statm, pid_status,
+                           pid_cmdline, pid_comm };
+    static constexpr usize system_file_count = 5, pid_file_count = 5;
+    // Processes whose nodes exist at once: every one the kernel can hold, and
+    // some that ended while a descriptor still names them. PIDs are not
+    // reused, so such a descriptor reads ESRCH, never another process.
+    static constexpr usize entry_count = 80;
+    // Clock ticks per second of the times (Linux USER_HZ).
+    static constexpr u64 user_hz = 100;
+
+    constexpr ProcFileSystem() : ProcFileSystem(std::make_index_sequence<entry_count>{}) {}
+    ProcFileSystem(const ProcFileSystem &) = delete;
+    ProcFileSystem &operator=(const ProcFileSystem &) = delete;
+
+    void attach(const ProcSource &source) { source_ = source; }
+    [[nodiscard]] Node &root() { return root_; }
+
+  private:
+    class ProcNode final : public Node
+    {
+      public:
+        constexpr ProcNode() = default;
+        constexpr ProcNode(ProcFileSystem &owner, Kind kind, u16 entry = 0) : owner_(&owner), kind_(kind), entry_(entry)
+        {
+        }
+        std::string_view name() const override;
+        Metadata metadata() const override;
+        Result<Metadata> query_metadata() const override;
+        Result<FileBuffer> read(usize offset, usize count) const override;
+        Status write(usize, std::span<const std::byte>) override { return Status::denied("procfs is read-only"); }
+        Status truncate(usize) override { return Status::success(); }
+        Status retain() override;
+        Status release() override;
+        Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
+        Result<DirectoryListing> list_from(usize start, DirectoryReadIntent = DirectoryReadIntent::access) const override;
+        const void *filesystem_identity() const override { return owner_; }
+        Result<FixedString<96>> directory_path(const Node &root) const override;
+        ControlNode control_node() const override;
+        Node *lookup(std::string_view child) override;
+        Status create(std::string_view, NodeType) override { return fixed(); }
+        Result<Node *> create_child(std::string_view, const InitialNodeAttributes &) override { return fixed(); }
+        Status create_symlink(std::string_view, std::string_view, u32, u32) override { return fixed(); }
+        Status chmod(u32) override { return Status::permission("procfs nodes are fixed"); }
+        Status chown(u32, u32) override { return Status::permission("procfs nodes are fixed"); }
+
+      private:
+        static Status fixed() { return Status::not_found("procfs directories are fixed"); }
+        [[nodiscard]] bool directory() const { return kind_ == Kind::root || kind_ == Kind::pid; }
+        ProcFileSystem *owner_{};
+        Kind kind_{Kind::root};
+        u16 entry_{};
+    };
+    struct Entry
+    {
+        u64 pid{};
+        u32 references{};
+        FixedString<21> name{};
+        ProcNode directory{};
+        std::array<ProcNode, pid_file_count> files{};
+    };
+    friend class ProcNode;
+
+    template <usize... Index>
+    constexpr explicit ProcFileSystem(std::index_sequence<Index...>)
+        : root_(*this, Kind::root), self_(*this, Kind::self),
+          system_{ProcNode{*this, Kind::stat}, ProcNode{*this, Kind::meminfo}, ProcNode{*this, Kind::uptime},
+                  ProcNode{*this, Kind::loadavg}, ProcNode{*this, Kind::version}},
+          entries_{make_entry(static_cast<u16>(Index))...}
+    {
+    }
+    constexpr Entry make_entry(u16 index)
+    {
+        return Entry{.directory = ProcNode{*this, Kind::pid, index},
+                     .files = {ProcNode{*this, Kind::pid_stat, index}, ProcNode{*this, Kind::pid_statm, index},
+                               ProcNode{*this, Kind::pid_status, index}, ProcNode{*this, Kind::pid_cmdline, index},
+                               ProcNode{*this, Kind::pid_comm, index}}};
+    }
+    // The entry of a live process, taking an unused one for a new PID.
+    [[nodiscard]] Entry *entry_of(u64 pid);
+    [[nodiscard]] Metadata metadata_of(Kind kind, u64 pid, const ProcProcess *process) const;
+
+    ProcSource source_{};
+    ProcNode root_, self_;
+    std::array<ProcNode, system_file_count> system_;
+    std::array<Entry, entry_count> entries_;
+};
+} // namespace ok::fs
+
+namespace ok
+{
+class Kernel;
+// The running kernel's processes, CPUs and memory.
+[[nodiscard]] fs::ProcSource kernel_proc_source(Kernel &kernel);
+// The provider over them. It is attached before ok_boot_filesystem, which
+// mounts its root.
+extern constinit fs::ProcFileSystem kernel_procfs;
+} // namespace ok
