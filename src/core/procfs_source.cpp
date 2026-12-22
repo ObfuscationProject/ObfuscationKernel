@@ -1,0 +1,102 @@
+// The kernel's side of procfs (ok/fs/procfs.hpp): every function runs with
+// the kernel lock held, as procfs reads do (Node::concurrent_io is false).
+#include "ok/arch/clock.hpp"
+#include "ok/arch/realtime.hpp"
+#include "ok/core/kernel.hpp"
+#include "ok/fs/procfs.hpp"
+#include "ok/smp/hotplug.hpp"
+
+namespace ok
+{
+namespace
+{
+[[nodiscard]] Kernel &kernel_of(void *context) { return *static_cast<Kernel *>(context); }
+
+usize list_pids(void *context, u64 after, std::span<u64> out)
+{
+    usize count = 0;
+    // An insertion into the ascending result, dropping what does not fit.
+    for (const auto &process : kernel_of(context).scheduler().processes())
+    {
+        const u64 pid = process.pid();
+        if (pid <= after || (count == out.size() && pid > out[count - 1])) continue;
+        usize at = count < out.size() ? count++ : count - 1;
+        for (; at && out[at - 1] > pid; --at) out[at] = out[at - 1];
+        out[at] = pid;
+    }
+    return count;
+}
+
+[[nodiscard]] char state_of(const sched::ProcessControlBlock &process)
+{
+    if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited) return 'Z';
+    if (process.job_control().stopped) return 'T';
+    const auto state = process.state();
+    return state == sched::ProcessState::running || state == sched::ProcessState::runnable ? 'R' : 'S';
+}
+
+bool describe(void *context, u64 pid, fs::ProcProcess &out)
+{
+    auto &scheduler = kernel_of(context).scheduler();
+    const auto *process = scheduler.find(pid);
+    if (!process) return false;
+    out = {.pid = process->pid(), .parent = process->parent_pid(), .group = process->process_group_id(),
+           .session = process->session_id(), .state = state_of(*process),
+           .kernel = process->execution() == sched::ProcessExecution::kernel_thread,
+           .credentials = process->credentials()};
+    const auto name = process->command_name().empty() ? process->name() : process->command_name();
+    static_cast<void>(out.name.assign(name.substr(0, 15)));
+    out.threads = static_cast<u32>(process->live_count());
+    out.processor = static_cast<u32>(process->last_cpu());
+    out.cpu_ns = scheduler.process_cpu_ns(*process);
+    out.start_ns = process->start_ns();
+    if (out.state == 'Z') return true;
+    const auto line = process->command_line();
+    static_assert(sched::max_command_line <= std::tuple_size_v<decltype(out.command_line)>);
+    for (const char value : line) out.command_line[out.command_line_size++] = value;
+    // Native mappings are eager: what is mapped is resident. A page shared
+    // after a fork counts in both, as in Linux's RSS.
+    out.virtual_pages = out.resident_pages = process->resources().native_pages.size();
+    return true;
+}
+
+fs::ProcSystem describe_system(void *context)
+{
+    auto &kernel = kernel_of(context);
+    auto &scheduler = kernel.scheduler();
+    const auto &frames = kernel.memory().frames();
+    fs::ProcSystem out{};
+    const auto now = arch::monotonic_nanoseconds();
+    out.uptime_ns = now ? now.value() : 0;
+    if (const auto realtime = arch::realtime(); realtime)
+        out.boot_epoch_seconds = static_cast<u64>(realtime.value().seconds) - out.uptime_ns / 1000000000;
+    out.page_size = arch::execution::page_size;
+    out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
+    out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
+    out.created_processes = scheduler.created_processes();
+    for (const auto &process : scheduler.processes())
+    {
+        ++out.processes;
+        out.running += state_of(process) == 'R';
+        if (process.pid() > out.last_pid) out.last_pid = process.pid();
+    }
+    out.online_cpus = smp::cpu_view().online;
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+        if (out.online_cpus & (u32{1} << cpu))
+        {
+            out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
+            out.switches += scheduler.cpu_stats(cpu).dispatches;
+        }
+    return out;
+}
+
+u64 current(void *context) { return kernel_of(context).scheduler().current_pid(); }
+} // namespace
+
+constinit fs::ProcFileSystem kernel_procfs;
+
+fs::ProcSource kernel_proc_source(Kernel &kernel)
+{
+    return {.context = &kernel, .pids = list_pids, .process = describe, .system = describe_system, .self = current};
+}
+} // namespace ok

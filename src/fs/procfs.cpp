@@ -1,0 +1,401 @@
+#include "ok/fs/procfs.hpp"
+
+namespace ok::fs
+{
+namespace
+{
+using Kind = ProcFileSystem::Kind;
+constexpr std::array<std::string_view, ProcFileSystem::system_file_count> system_names{"stat", "meminfo", "uptime",
+                                                                                       "loadavg", "version"};
+constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{"stat", "statm", "status", "cmdline",
+                                                                                 "comm"};
+constexpr u64 tick_ns = 1000000000 / ProcFileSystem::user_hz;
+constexpr u64 pid_inode_stride = 16;
+
+[[nodiscard]] std::string_view name_of(Kind kind)
+{
+    if (kind == Kind::self) return "self";
+    if (kind > Kind::pid) return pid_names[static_cast<usize>(kind) - static_cast<usize>(Kind::pid_stat)];
+    return kind == Kind::root ? "/" : system_names[static_cast<usize>(kind) - static_cast<usize>(Kind::stat)];
+}
+
+// Formats a whole file and keeps the bytes a read asked for.
+class Text final
+{
+  public:
+    Text(FileBuffer &out, usize offset, usize count)
+        : out_(out), offset_(offset), end_(count > out.data.size() ? out.data.size() : count)
+    {
+    }
+    Text &put(char value)
+    {
+        if (at_ >= offset_ && out_.size < end_) out_.data[out_.size++] = static_cast<std::byte>(value);
+        ++at_;
+        return *this;
+    }
+    Text &put(std::string_view text)
+    {
+        for (const char value : text) put(value);
+        return *this;
+    }
+    Text &number(u64 value, usize width = 0, char fill = ' ')
+    {
+        char digits[20];
+        usize count = 0;
+        do digits[count++] = static_cast<char>('0' + value % 10);
+        while ((value /= 10) != 0);
+        for (usize i = count; i < width; ++i) put(fill);
+        while (count) put(digits[--count]);
+        return *this;
+    }
+    // A name set by its process: controls and the escape character are not
+    // printed raw (they would forge lines of status), as on Linux.
+    Text &name(std::string_view text)
+    {
+        for (const char value : text)
+            if (value == '\\') put("\\\\");
+            else if (value == '\n') put("\\n");
+            else put(static_cast<unsigned char>(value) < 0x20 || value == 0x7f ? '?' : value);
+        return *this;
+    }
+
+  private:
+    FileBuffer &out_;
+    usize offset_, end_, at_{};
+};
+
+[[nodiscard]] bool parse_pid(std::string_view text, u64 &pid)
+{
+    if (text.empty() || text.size() > 19 || text.front() == '0') return false;
+    pid = 0;
+    for (const char value : text)
+    {
+        if (value < '0' || value > '9') return false;
+        pid = pid * 10 + static_cast<u64>(value - '0');
+    }
+    return true;
+}
+
+[[nodiscard]] FixedString<21> decimal(u64 value)
+{
+    char digits[20];
+    usize count = 0;
+    do digits[count++] = static_cast<char>('0' + value % 10);
+    while ((value /= 10) != 0);
+    FixedString<21> text;
+    while (count) static_cast<void>(text.append(digits[--count]));
+    return text;
+}
+
+[[nodiscard]] u32 count_bits(u32 mask)
+{
+    u32 total = 0;
+    for (; mask; mask &= mask - 1) ++total;
+    return total;
+}
+
+void system_stat(Text &text, const ProcSystem &system)
+{
+    // All time a thread occupies a CPU counts as user time; the kernel does
+    // not split it (docs/modules/procfs.md).
+    const auto line = [&](u64 busy, u64 elapsed) {
+        text.put(' ').number(busy / tick_ns).put(" 0 0 ").number((elapsed > busy ? elapsed - busy : 0) / tick_ns);
+        text.put(" 0 0 0 0 0 0\n");
+    };
+    u64 busy = 0;
+    for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
+        if (system.online_cpus & (u32{1} << cpu)) busy += system.cpu_busy_ns[cpu];
+    text.put("cpu ");
+    line(busy, system.uptime_ns * count_bits(system.online_cpus));
+    for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
+        if (system.online_cpus & (u32{1} << cpu))
+        {
+            text.put("cpu").number(cpu);
+            line(system.cpu_busy_ns[cpu], system.uptime_ns);
+        }
+    text.put("ctxt ").number(system.switches).put("\nbtime ").number(system.boot_epoch_seconds);
+    text.put("\nprocesses ").number(system.created_processes);
+    text.put("\nprocs_running ").number(system.running).put("\nprocs_blocked 0\n");
+}
+
+void meminfo(Text &text, const ProcSystem &system)
+{
+    const auto line = [&](std::string_view label, u64 bytes) {
+        text.put(label);
+        for (usize i = label.size(); i < 16; ++i) text.put(' ');
+        text.number(bytes / 1024, 8).put(" kB\n");
+    };
+    line("MemTotal:", system.total_memory);
+    line("MemFree:", system.free_memory);
+    line("MemAvailable:", system.free_memory);
+    for (const std::string_view label : {"Buffers:", "Cached:", "SwapCached:", "SwapTotal:", "SwapFree:"}) line(label, 0);
+}
+
+void pid_stat(Text &text, const ProcProcess &process, u64 page_size)
+{
+    text.number(process.pid).put(" (").name(process.name.view()).put(") ").put(process.state);
+    for (const u64 value : {process.parent, process.group, process.session}) text.put(' ').number(value);
+    text.put(" 0 -1 ").number(process.kernel ? 0x00200000 : 0); // tty_nr, tpgid, flags (PF_KTHREAD)
+    text.put(" 0 0 0 0 ").number(process.cpu_ns / tick_ns).put(" 0 0 0 20 0 "); // faults, times, priority, nice
+    text.number(process.threads).put(" 0 ").number(process.start_ns / tick_ns);
+    text.put(' ').number(process.virtual_pages * page_size).put(' ').number(process.resident_pages);
+    // rsslim; then the code, stack and register addresses, the signal masks,
+    // wchan and the swap counts, all zero: they need Linux's ptrace check.
+    text.put(' ').number(static_cast<uptr>(~uptr{0})).put(" 0 0 0 0 0 0 0 0 0 0 0 0 17 ");
+    text.number(process.processor).put(" 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+}
+
+void pid_status(Text &text, const ProcProcess &process, u64 page_size)
+{
+    static constexpr std::array<std::pair<char, std::string_view>, 4> states{
+        {{'R', "R (running)"}, {'S', "S (sleeping)"}, {'T', "T (stopped)"}, {'Z', "Z (zombie)"}}};
+    text.put("Name:\t").name(process.name.view()).put("\nState:\t");
+    for (const auto &[state, words] : states)
+        if (state == process.state) text.put(words);
+    text.put("\nTgid:\t").number(process.pid).put("\nPid:\t").number(process.pid);
+    text.put("\nPPid:\t").number(process.parent).put("\nTracerPid:\t0");
+    // Real, effective, saved and filesystem IDs.
+    const auto &ids = process.credentials;
+    text.put("\nUid:\t").number(ids.uid).put('\t').number(ids.euid).put('\t').number(ids.suid).put('\t').number(ids.euid);
+    text.put("\nGid:\t").number(ids.gid).put('\t').number(ids.egid).put('\t').number(ids.sgid).put('\t').number(ids.egid);
+    if (!process.kernel && process.state != 'Z')
+    {
+        text.put("\nVmSize:\t").number(process.virtual_pages * page_size / 1024, 8);
+        text.put(" kB\nVmRSS:\t").number(process.resident_pages * page_size / 1024, 8).put(" kB");
+    }
+    text.put("\nThreads:\t").number(process.threads).put('\n');
+}
+} // namespace
+
+std::string_view ProcFileSystem::ProcNode::name() const
+{
+    return kind_ == Kind::pid ? owner_->entries_[entry_].name.view() : name_of(kind_);
+}
+
+Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess *process) const
+{
+    const bool folder = kind == Kind::root || kind == Kind::pid, link = kind == Kind::self;
+    const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
+    // Linux gives procfs files size 0; a symlink's size is its target's here,
+    // which the path walk reads by.
+    Metadata result{.type = type, .size = 0, .mode = mode_for(type, folder ? 0555u : link ? 0777u : 0444u), .uid = 0,
+                    .gid = 0, .link_count = folder ? 2u : 1u, .block_size = metadata_block_size, .blocks = 0};
+    if (process)
+    {
+        result.uid = process->credentials.euid;
+        result.gid = process->credentials.egid;
+    }
+    if (link)
+        for (u64 rest = source_.self ? source_.self(source_.context) : 0; rest; rest /= 10) ++result.size;
+    auto &attributes = result.attributes;
+    attributes.inode = pid ? pid * pid_inode_stride + static_cast<u64>(kind) : 1 + static_cast<u64>(kind);
+    attributes.mark(Attribute::inode);
+    attributes.mark(Attribute::blocks512);
+    for (auto *time : {&attributes.access, &attributes.modification, &attributes.change})
+        *time = {.seconds = 0, .nanoseconds = 0, .source = TimestampSource::kernel_fixed};
+    attributes.mark(Attribute::access_time);
+    attributes.mark(Attribute::modification_time);
+    attributes.mark(Attribute::change_time);
+    return result;
+}
+
+Result<Metadata> ProcFileSystem::ProcNode::query_metadata() const
+{
+    if (kind_ < Kind::pid) return owner_->metadata_of(kind_, 0, nullptr);
+    const u64 pid = owner_->entries_[entry_].pid;
+    ProcProcess process;
+    if (!owner_->source_.process || !owner_->source_.process(owner_->source_.context, pid, process))
+        return Status::not_found("process ended");
+    return owner_->metadata_of(kind_, pid, &process);
+}
+
+Metadata ProcFileSystem::ProcNode::metadata() const
+{
+    auto current = query_metadata();
+    return current ? current.value() : owner_->metadata_of(kind_, owner_->entries_[entry_].pid, nullptr);
+}
+
+Status ProcFileSystem::ProcNode::retain()
+{
+    if (kind_ >= Kind::pid) ++owner_->entries_[entry_].references;
+    return Status::success();
+}
+
+Status ProcFileSystem::ProcNode::release()
+{
+    if (kind_ < Kind::pid) return Status::success();
+    auto &references = owner_->entries_[entry_].references;
+    if (!references) return Status::invalid_argument("procfs node released without a retain");
+    --references;
+    return Status::success();
+}
+
+ProcFileSystem::Entry *ProcFileSystem::entry_of(u64 pid)
+{
+    Entry *free = nullptr, *idle = nullptr;
+    for (auto &entry : entries_)
+    {
+        if (entry.pid == pid) return &entry;
+        if (entry.references) continue;
+        if (!entry.pid) free = free ? free : &entry;
+        else if (ProcProcess process; !source_.process(source_.context, entry.pid, process)) free = free ? free : &entry;
+        else idle = &entry;
+    }
+    auto *entry = free ? free : idle;
+    if (!entry) return nullptr; // every entry is open: more dead processes than the spare ones
+    entry->pid = pid;
+    entry->name = decimal(pid);
+    return entry;
+}
+
+Node *ProcFileSystem::ProcNode::lookup(std::string_view child)
+{
+    auto &owner = *owner_;
+    if (kind_ == Kind::pid)
+    {
+        if (child == "..") return &owner.root_;
+        ProcProcess process;
+        if (!owner.source_.process(owner.source_.context, owner.entries_[entry_].pid, process)) return nullptr;
+        for (auto &file : owner.entries_[entry_].files)
+            if (file.name() == child) return &file;
+        return nullptr;
+    }
+    if (kind_ != Kind::root) return nullptr;
+    if (child == "..") return this;
+    for (auto &file : owner.system_)
+        if (file.name() == child) return &file;
+    if (!owner.source_.process) return nullptr;
+    if (child == "self") return &owner.self_;
+    u64 pid{};
+    ProcProcess process;
+    if (!parse_pid(child, pid) || !owner.source_.process(owner.source_.context, pid, process)) return nullptr;
+    auto *entry = owner.entry_of(pid);
+    return entry ? &entry->directory : nullptr;
+}
+
+Result<DirectoryListing> ProcFileSystem::ProcNode::list(DirectoryReadIntent intent) const
+{
+    auto listing = list_from(0, intent);
+    if (!listing || listing.value().count < directory_listing_capacity) return listing;
+    auto more = list_from(directory_listing_capacity, intent);
+    if (!more) return more.status();
+    return more.value().count ? Result<DirectoryListing>{Status::overflow("more processes than one listing holds")}
+                              : std::move(listing);
+}
+
+Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, DirectoryReadIntent) const
+{
+    if (!directory()) return Status::not_directory("procfs file");
+    Result<DirectoryListing> result{std::in_place};
+    auto &listing = result.value();
+    const auto &source = owner_->source_;
+    usize position = 0;
+    const auto add = [&](std::string_view name, const Metadata &metadata) {
+        if (position++ < start || listing.count == listing.entries.size()) return;
+        auto &entry = listing.entries[listing.count++];
+        entry.metadata = metadata;
+        static_cast<void>(entry.name.assign(name));
+    };
+    if (kind_ == Kind::pid)
+    {
+        for (const auto &file : owner_->entries_[entry_].files) add(file.name(), file.metadata());
+        return result;
+    }
+    if (source.self) add("self", owner_->self_.metadata());
+    for (const auto &file : owner_->system_) add(file.name(), file.metadata());
+    std::array<u64, 16> pids;
+    u64 after = 0;
+    while (source.pids && listing.count < listing.entries.size())
+    {
+        const usize count = source.pids(source.context, after, pids);
+        if (!count) break;
+        for (usize i = 0; i < count; ++i)
+        {
+            after = pids[i];
+            ProcProcess process;
+            if (!source.process(source.context, after, process)) continue;
+            add(decimal(after).view(), owner_->metadata_of(Kind::pid, after, &process));
+        }
+    }
+    return result;
+}
+
+Result<FixedString<96>> ProcFileSystem::ProcNode::directory_path(const Node &root) const
+{
+    FixedString<96> path;
+    if (&root == this) return path;
+    if (kind_ != Kind::pid || &root != &owner_->root_) return Status::not_found("directory is outside this root");
+    static_cast<void>(path.append('/'));
+    static_cast<void>(path.append(name()));
+    return path;
+}
+
+// The kernfs rule of /sys: opening a 0444 file for writing is EACCES for root too.
+ControlNode ProcFileSystem::ProcNode::control_node() const
+{
+    if (directory() || kind_ == Kind::self) return {};
+    return {.kind = ControlNodeKind::attribute};
+}
+
+Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) const
+{
+    if (directory()) return Status::is_directory("procfs directory");
+    const auto &source = owner_->source_;
+    Result<FileBuffer> result{std::in_place};
+    Text text{result.value(), offset, count};
+    if (kind_ == Kind::self)
+    {
+        if (source.self) text.number(source.self(source.context));
+        return result;
+    }
+    if (!source.system || !source.process) return Status::not_initialized("procfs has no source");
+    const auto system = source.system(source.context);
+    if (kind_ > Kind::pid)
+    {
+        ProcProcess process;
+        if (!source.process(source.context, owner_->entries_[entry_].pid, process))
+            return Status::no_process("process ended");
+        switch (kind_)
+        {
+        case Kind::pid_stat: pid_stat(text, process, system.page_size); break;
+        case Kind::pid_status: pid_status(text, process, system.page_size); break;
+        case Kind::pid_statm:
+            text.number(process.virtual_pages).put(' ').number(process.resident_pages).put(" 0 0 0 ");
+            text.number(process.virtual_pages).put(" 0\n");
+            break;
+        case Kind::pid_cmdline:
+            text.put(std::string_view{process.command_line.data(), process.command_line_size});
+            break;
+        default: text.name(process.name.view()).put('\n'); break;
+        }
+        return result;
+    }
+    switch (kind_)
+    {
+    case Kind::stat: system_stat(text, system); break;
+    case Kind::meminfo: meminfo(text, system); break;
+    case Kind::uptime:
+    {
+        // Uptime, then the CPUs' idle time together, in seconds.
+        const u64 total = system.uptime_ns * count_bits(system.online_cpus);
+        u64 busy = 0;
+        for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
+            if (system.online_cpus & (u32{1} << cpu)) busy += system.cpu_busy_ns[cpu];
+        const u64 idle = total > busy ? total - busy : 0;
+        const auto seconds = [&](u64 value, char end) {
+            text.number(value / 1000000000).put('.').number(value / 10000000 % 100, 2, '0').put(end);
+        };
+        seconds(system.uptime_ns, ' ');
+        seconds(idle, '\n');
+        break;
+    }
+    case Kind::loadavg:
+        // The kernel keeps no load averages.
+        text.put("0.00 0.00 0.00 ").number(system.running).put('/').number(system.processes).put(' ');
+        text.number(system.last_pid).put('\n');
+        break;
+    default: text.put("Linux version 6.13.0-obfuscation (ObfuscationKernel)\n"); break;
+    }
+    return result;
+}
+} // namespace ok::fs

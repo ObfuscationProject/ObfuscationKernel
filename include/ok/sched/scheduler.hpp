@@ -46,6 +46,10 @@ inline constexpr ProcessId user_init_pid = 1;
 // Linux robust futex owner words reserve the upper two bits for state flags.
 inline constexpr u64 max_task_id = 0x3fffffffU;
 inline constexpr usize max_process_name = 32;
+// What procfs shows of the last exec (docs/modules/procfs.md): Linux's comm
+// (TASK_COMM_LEN, with its NUL) and the start of the argument strings.
+inline constexpr usize max_command_name = 16;
+inline constexpr usize max_command_line = 128;
 inline constexpr u8 scheduler_min_priority = 0;
 inline constexpr u8 scheduler_default_priority = 16;
 inline constexpr u8 scheduler_max_priority = 31;
@@ -276,6 +280,15 @@ class ProcessControlBlock
     {
         return name_.view();
     }
+    // The last exec's file name (its last component) and arguments, NUL after
+    // each, cut at max_command_line; empty before the first exec. Fork inherits.
+    void set_command(std::string_view path, std::string_view arguments);
+    [[nodiscard]] std::string_view command_name() const { return command_name_.view(); }
+    [[nodiscard]] std::string_view command_line() const { return {command_line_.data(), command_line_size_}; }
+    // Accounting-clock times: creation, and CPU time up to the last switch
+    // (SchedulerState::process_cpu_ns adds the running part).
+    [[nodiscard]] u64 start_ns() const { return start_ns_; }
+    [[nodiscard]] u64 cpu_ns() const { return cpu_ns_; }
     // Only the lifecycle is stored: created, live (stored as runnable),
     // zombie or exited. A live process is running, runnable or blocked as
     // its live threads are (spec 4.1), so no thread transition rewrites it.
@@ -472,6 +485,11 @@ class ProcessControlBlock
     u8 termination_signal_{0};
     JobControlState job_{}; // Only the scheduler stops or continues a process.
     FixedString<max_process_name> name_{};
+    FixedString<max_command_name> command_name_{};
+    std::array<char, max_command_line> command_line_{};
+    u8 command_line_size_{};
+    u64 start_ns_{};
+    u64 cpu_ns_{};
     ProcessState state_{ProcessState::created};
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
@@ -1435,6 +1453,15 @@ class SchedulerState
     {
         return cpu_count_;
     }
+    // CPU time (docs/modules/procfs.md): the time a thread occupies a CPU,
+    // charged when it leaves. The clock is monotonic nanoseconds, readable on
+    // every CPU without a lock; without one all times stay zero.
+    using AccountingClock = u64 (*)() noexcept;
+    void set_accounting_clock(AccountingClock clock) { accounting_clock_ = clock; }
+    // Everything charged to a process, and to a CPU, up to now.
+    [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock &process);
+    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const;
+    [[nodiscard]] u64 created_processes() const { return created_processes_; }
     // Processes in [live, zombie].
     [[nodiscard]] usize process_count() const { return processes().size(); }
     [[nodiscard]] usize background_process_count() const;
@@ -1697,6 +1724,9 @@ class SchedulerState
     u64 next_address_space_id_{1};
     usize cpu_count_{1};
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
+    AccountingClock accounting_clock_{};
+    u64 created_processes_{};
+    [[nodiscard]] u64 accounting_now() const { return accounting_clock_ ? accounting_clock_() : 0; }
     // CPU 0 (configuration and the hotplug turn) is its single writer, by
     // store; selection on every CPU loads it without a lock (spec 6.6).
     std::atomic<u32> online_cpus_{1};
