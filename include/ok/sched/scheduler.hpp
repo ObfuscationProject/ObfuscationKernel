@@ -152,6 +152,11 @@ struct ThreadControlBlock
     // number and is discarded, so the newer entry stays the only one.
     // Written under the task lock.
     u16 queue_sequence{};
+    // The thread's lag from its run queue's virtual clock (run_queue.hpp) and
+    // when it left its CPU blocked (0: it did not sleep since). Written under
+    // the task lock.
+    i64 fair_lag_ns{};
+    u64 fair_slept_ns{};
     // Whether this fixed slot holds a thread (task_table.hpp). A live slot's
     // state is never exited; an exited record keeps the slot until reused.
     // The per-thread affinity mask is a slot word: ProcessSlot::thread_affinity.

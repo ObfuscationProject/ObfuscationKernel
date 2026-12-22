@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -777,6 +778,181 @@ void test_contention()
     std::printf("contention refs=%zu stolen=%zu\n", all.size(), stolen);
 }
 
+// CPU time shared by time (run_queue.hpp). A discrete-event model: each CPU
+// runs what the scheduler picks for as long as that thread's program says
+// (a trap or the 10 ms tick ends the turn), on one accounting clock.
+u64 model_now;
+constexpr u64 us = 1'000, ms = 1'000'000;
+struct TimeModel
+{
+    struct Turn
+    {
+        u64 run{};
+        u64 sleep{}; // Then blocks for so long; 0: stays runnable.
+    };
+    struct Program
+    {
+        ProcessId pid{};
+        std::function<Turn()> next{};
+        u64 used{}, last{}, gap{}, wake{};
+        WaitTicket wait{};
+    };
+    std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
+    Scheduler &scheduler{*owned};
+    arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
+    usize cpus;
+    std::vector<Program> programs{};
+    struct Running
+    {
+        Program *program{};
+        Turn turn{};
+        u64 until{};
+    };
+    std::array<Running, smp::max_cpus> running{};
+
+    explicit TimeModel(usize count) : cpus(count)
+    {
+        model_now = ms;
+        programs.reserve(64);
+        CHECK(scheduler.configure_cpus(cpus) && scheduler.set_online_cpus((1u << cpus) - 1));
+        scheduler.set_native_userland(true);
+        scheduler.set_accounting_clock([]() noexcept -> u64 { return model_now; });
+    }
+    Program &add(std::function<Turn()> next)
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        auto pid = scheduler.create_user_process("timed", context);
+        CHECK(pid);
+        scheduler.find_thread(pid.value(), pid.value())->native_active = true;
+        CHECK(scheduler.set_runnable(pid.value()));
+        programs.push_back({.pid = pid.value(), .next = std::move(next), .last = model_now});
+        return programs.back();
+    }
+    // Runs until `end` or until `done` holds after a turn.
+    void run(u64 end, const std::function<bool()> &done = [] { return false; })
+    {
+        while (model_now < end && !done())
+        {
+            u64 at = end;
+            for (usize cpu = 0; cpu < cpus; ++cpu)
+            {
+                const smp::ScopedHostedCpu bound{static_cast<smp::CpuId>(cpu)};
+                auto &slot = running[cpu];
+                if (slot.program && slot.until <= model_now)
+                {
+                    auto &program = *slot.program;
+                    if (slot.turn.sleep)
+                    {
+                        auto wait = scheduler.register_current_wait(ThreadWaitReason::deadline, 1);
+                        CHECK(wait);
+                        program.wait = wait.value();
+                        program.wake = model_now + slot.turn.sleep;
+                    }
+                    scheduler.put_prev(static_cast<smp::CpuId>(cpu));
+                    program.used += slot.turn.run;
+                    program.last = model_now;
+                    slot = {};
+                }
+            }
+            for (auto &program : programs)
+                if (program.wake && program.wake <= model_now)
+                {
+                    const smp::ScopedHostedCpu bound{0};
+                    program.wake = 0;
+                    program.last = model_now;
+                    CHECK(scheduler.complete_wait(program.wait, WaitCompletion::timeout));
+                }
+            for (usize cpu = 0; cpu < cpus; ++cpu)
+            {
+                const smp::ScopedHostedCpu bound{static_cast<smp::CpuId>(cpu)};
+                auto &slot = running[cpu];
+                if (!slot.program)
+                    if (const auto picked = scheduler.pick(static_cast<smp::CpuId>(cpu)))
+                        for (auto &program : programs)
+                            if (program.pid == picked->ref.pid)
+                            {
+                                program.gap = std::max(program.gap, model_now - program.last);
+                                const auto turn = program.next();
+                                slot = {&program, turn, model_now + turn.run};
+                            }
+                if (slot.program) at = std::min(at, slot.until);
+            }
+            for (const auto &program : programs)
+                if (program.wake) at = std::min(at, program.wake);
+            CHECK(at > model_now || at == end);
+            model_now = at;
+        }
+    }
+};
+
+void test_time_fairness(usize cpus)
+{
+    using Turn = TimeModel::Turn;
+    const auto hog = [] { return Turn{10 * ms, 0}; };
+    {
+        // A program that starts with 1000 short system calls and faults
+        // beside as many programs that only compute as there are CPUs. With
+        // turns instead of time it waits a tick for each call: 10 s.
+        TimeModel model(cpus);
+        for (usize i = 0; i < cpus; ++i) model.add(hog);
+        usize calls = 0;
+        auto &starter = model.add([&] { ++calls; return Turn{10 * us, 0}; });
+        model.run(60'000 * ms, [&] { return calls > 1000; });
+        CHECK(calls > 1000 && model_now < 60 * ms && starter.gap <= 21 * ms);
+    }
+    {
+        // The same with programs that spin on system calls: turns alternate.
+        TimeModel model(cpus);
+        for (usize i = 0; i < 2 * cpus; ++i) model.add([] { return Turn{2 * us, 0}; });
+        usize calls = 0;
+        auto &starter = model.add([&] { ++calls; return Turn{10 * us, 0}; });
+        model.run(60'000 * ms, [&] { return calls > 1000; });
+        CHECK(calls > 1000 && model_now < 60 * ms && starter.gap <= 5 * ms);
+    }
+    {
+        // A spinner on system calls, one that computes and one whose calls
+        // hold the CPU for 100 ms (journal commits on a slow disk) get equal
+        // shares, and none waits longer than the others' debts allow.
+        TimeModel model(cpus);
+        for (usize i = 0; i < cpus; ++i)
+        {
+            model.add([] { return Turn{5 * us, 0}; });
+            model.add(hog);
+            model.add([] { return Turn{100 * ms, 0}; });
+        }
+        const auto start = model_now;
+        model.run(start + 30'000 * ms);
+        for (const auto &program : model.programs)
+            CHECK(program.used > 8'000 * ms && program.used < 12'000 * ms && program.gap <= 600 * ms);
+    }
+    {
+        // Threads that sleep and wake together ask for all the CPU time and
+        // more; their wakes never hold back one that only computes.
+        TimeModel model(cpus);
+        for (usize i = 0; i < 12 * cpus; ++i) model.add([] { return Turn{1 * ms, 9 * ms}; });
+        auto &computes = model.add(hog);
+        const auto start = model_now;
+        model.run(start + 10'000 * ms);
+        CHECK(computes.used > 400 * ms && computes.gap <= 500 * ms);
+    }
+    {
+        // A thread that wakes after a long sleep runs at the next trap or
+        // tick, and its sleep is no store of time: it cannot then keep others
+        // waiting.
+        TimeModel model(cpus);
+        for (usize i = 0; i < 2 * cpus; ++i) model.add(hog);
+        bool slept = false;
+        auto &sleeper = model.add([&] {
+            if (slept) return Turn{10 * us, 0};
+            slept = true;
+            return Turn{1 * ms, 5'000 * ms};
+        });
+        model.run(model_now + 5'500 * ms);
+        for (const auto &program : model.programs)
+            CHECK(program.gap <= (&program == &sleeper ? 41 * ms : 60 * ms));
+    }
+}
+
 int main()
 {
     test_queue_fifo_overflow_and_removal();
@@ -792,5 +968,7 @@ int main()
     test_thread_affinity();
     test_kernel_tick();
     test_contention();
+    test_time_fairness(1);
+    test_time_fairness(2);
     std::printf("OK_RUN_QUEUES scope=model checks=%zu model_cpus=4 host_threads=4 guest=0 hardware_smp=0\n", checks);
 }
