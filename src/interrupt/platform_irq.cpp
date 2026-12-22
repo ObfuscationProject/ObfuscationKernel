@@ -22,10 +22,12 @@
 #include "../arch/loongarch64/eiointc.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 #elif defined(OK_KERNEL_FREESTANDING) && defined(__mips__)
+#include "../arch/mips_common/compare.hpp"
 #include "pic8259.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 extern "C" void ok_mips_idle(ok::u32 interrupt_mask);
 #elif defined(OK_KERNEL_FREESTANDING) && (defined(__powerpc__) || defined(__PPC__))
+#include "../arch/ppc/decrementer.hpp"
 #include "../arch/ppc/mpic.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 extern "C" void ok_ppc_idle(ok::u32 msr);
@@ -231,14 +233,7 @@ void disarm_idle_tick()
 #endif
 
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__powerpc__) || defined(__PPC__))
-u64 timebase()
-{
-    u32 high, low, checked;
-    do
-        asm volatile("mfspr %0, 269; mfspr %1, 268; mfspr %2, 269" : "=r"(high), "=r"(low), "=r"(checked));
-    while (high != checked);
-    return (u64{high} << 32) | low;
-}
+using arch::ppc::timebase;
 #endif
 
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
@@ -368,10 +363,7 @@ void halt_until_interrupt()
     // ok_mips_idle enables IP2 (the 8259) and IP7 (CP0 timer) with Status.IE.
     // The exception vector recognizes the idle window and resumes after WAIT
     // with IE clear; the interrupt itself is claimed here.
-    u32 count;
-    asm volatile("mfc0 %0, $9" : "=r"(count));
-    const u32 compare = count + 1000000; // The backend's 10 ms user quantum.
-    asm volatile("mtc0 %0, $11\n\tehb" : : "r"(compare) : "memory");
+    const u32 compare = arch::mips::arm_compare(1000000); // The backend's 10 ms user quantum.
     ok_mips_idle(0x8400);
     u32 cause, now;
     asm volatile("mfc0 %0, $13" : "=r"(cause));
@@ -398,14 +390,10 @@ void halt_until_interrupt()
     asm volatile("mfmsr %0" : "=r"(msr));
     asm volatile("mfspr %0, 1008" : "=r"(hid0));
     asm volatile("mfspr %0, 340" : "=r"(tcr));
-    const u32 doze = hid0 | 0x00800000u, dec = 4000000, die = 0x04000000, dis = 0x08000000;
+    const u32 doze = hid0 | 0x00800000u, die = 0x04000000, dis = 0x08000000;
     asm volatile("mtspr 1008, %0\n\tisync" : : "r"(doze) : "memory");
-    // The decrementer counts at the timebase rate from this write. TSR[DIS]
-    // is cleared after it, so an older count that ran out first does not
-    // end the wait early.
-    const u64 deadline = timebase() + dec;
-    asm volatile("mtspr 22, %0" : : "r"(dec) : "memory");
-    asm volatile("mtspr 336, %0\n\tmtspr 340, %1\n\tisync" : : "r"(dis), "r"(die) : "memory");
+    const u64 deadline = arch::ppc::arm_decrementer(4000000);
+    asm volatile("mtspr 340, %0\n\tisync" : : "r"(die) : "memory");
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
     u32 tsr;
     asm volatile("mfspr %0, 336" : "=r"(tsr));

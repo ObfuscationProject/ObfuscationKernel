@@ -3,6 +3,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
+#include "decrementer.hpp"
 #include <cstddef>
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__powerpc__) || defined(__PPC__)) && __SIZEOF_POINTER__ == 4 && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #define OK_PPC32_PRIVATE_BACKEND 1
@@ -100,16 +101,7 @@ template <u32 Spr> u32 read_spr()
     asm volatile("mfspr %0,%1" : "=r"(value) : "i"(Spr));
     return value;
 }
-u64 timebase()
-{
-    u32 high, low;
-    do
-    {
-        high = read_spr<269>();
-        low = read_spr<268>();
-    } while (read_spr<269>() != high);
-    return (u64{high} << 32) | low;
-}
+using arch::ppc::timebase;
 template <u32 Spr> void write_spr(u32 value)
 {
     asm volatile("mtspr %0,%1" : : "i"(Spr), "r"(value) : "memory");
@@ -421,12 +413,8 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     const auto old_tcr = read_spr<340>();
     const auto old_dec = read_spr<22>();
     invalidate_user_tlb();
-    // The decrementer counts at the timebase rate from this write. TSR.DIS is
-    // cleared after it, so an older count that ran out first does not cut the
-    // quantum short.
-    const u64 user_deadline = timebase() + 4000000;
-    write_spr<22>(4000000);     // ppce500 timebase 400 MHz: 10 ms quantum.
-    write_spr<336>(0x08000000); // Clear TSR.DIS.
+    // ppce500 timebase 400 MHz: 10 ms quantum.
+    const u64 user_deadline = arch::ppc::arm_decrementer(4000000);
     write_spr<340>(0x04000000); // TCR.DIE; no automatic reload.
     Trap trap{};
     for (;;)
