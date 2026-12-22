@@ -43,8 +43,8 @@ inline constexpr usize name_capacity = max_name_length + 1;
 // 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
 inline constexpr usize directory_listing_capacity = 32;
 // The RAM namespace's pools, shared by every RAM filesystem of one VFS.
-// Exhaustion is ENOSPC, as on tmpfs. A node costs about 400 bytes (LP64): its
-// directory entry is embedded and only a further hard link takes one of
+// Exhaustion is ENOSPC, as on tmpfs. A node takes 320 bytes on LP64: its
+// directory entry is embedded, and only a further hard link takes one of
 // max_ram_link_entries.
 inline constexpr usize max_ram_nodes = 512;
 inline constexpr usize max_ram_link_entries = 64;
