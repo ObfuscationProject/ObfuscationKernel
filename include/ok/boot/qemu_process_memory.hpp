@@ -12,6 +12,36 @@ template <arch::Architecture A> inline constexpr uptr qemu_entry_direct_offset =
     A == arch::Architecture::mips || A == arch::Architecture::mips64
         ? static_cast<uptr>(static_cast<__INTPTR_TYPE__>(-2147483648LL)) : 0;
 
+// Physical bytes the entry state reaches: [first, last).
+struct EntryWindow
+{
+    u64 first{0};
+    u64 last{0};
+};
+template <arch::Architecture A> [[nodiscard]] constexpr EntryWindow qemu_entry_window(u64 epapr_end)
+{
+    using enum arch::Architecture;
+    if constexpr (A == i386)
+        return {0, 0x100000000ULL};
+    else if constexpr (A == x86_64)
+        return {0, 0x40000000};
+    else if constexpr (A == aarch64 || A == arm32)
+        return {0x40000000, 0x60000000};
+    // M-mode is untranslated. QEMU puts the device tree at the end of RAM, or
+    // of the first 3 GiB, so it moves up with the machine's memory size.
+    else if constexpr (A == rv32)
+        return {0x80000000, 0x100000000ULL};
+    else if constexpr (A == rv64)
+        return {0x80000000, u64{1} << 56};
+    else if constexpr (A == ppc)
+        return {0, epapr_end};
+    // LoongArch boot tables live in low RAM; direct-address mode reaches it.
+    else if constexpr (A == loongarch64)
+        return {0, 0x10000000};
+    else
+        return {0, malta_kseg_size};
+}
+
 // This is the existing QEMU boot recipe's entry mapping authority. It must be
 // used before debug tests or native initialization replace entry translations.
 template <arch::Architecture A> struct QemuProcessMemoryReader
@@ -22,16 +52,7 @@ template <arch::Architecture A> struct QemuProcessMemoryReader
         if constexpr (A == arch::Architecture::arm32)
             if (!valid_arm32_entry(arm32_entry_state()))
                 return Status::fault("ARM loader state is not qualified for physical access");
-        u64 first = 0, last = 0;
-        if constexpr (A == arch::Architecture::i386) last = 0x100000000ULL;
-        else if constexpr (A == arch::Architecture::x86_64) last = 0x40000000;
-        else if constexpr (A == arch::Architecture::aarch64 || A == arch::Architecture::arm32) { first = 0x40000000; last = 0x60000000; }
-        else if constexpr (A == arch::Architecture::rv32 || A == arch::Architecture::rv64)
-        { first = 0x80000000; last = 0xa0000000; }
-        else if constexpr (A == arch::Architecture::ppc) last = epapr_end;
-        // LoongArch boot tables live in low RAM; direct-address mode reaches it.
-        else if constexpr (A == arch::Architecture::loongarch64) last = 0x10000000;
-        else if constexpr (A == arch::Architecture::mips || A == arch::Architecture::mips64) last = malta_kseg_size;
+        const auto [first, last] = qemu_entry_window<A>(epapr_end);
         constexpr uptr offset = qemu_entry_direct_offset<A>;
         if (!bytes || address < first || address >= last || u64(bytes) > last-address ||
             address > ~uptr{0} - offset || u64(bytes-1) > ~uptr{0}-offset-address)

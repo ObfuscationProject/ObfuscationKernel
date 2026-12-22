@@ -365,6 +365,27 @@ template <arch::Architecture A> void x86_driver_window()
     }
 }
 
+// The device tree of a RISC-V machine with 1 GiB, 4 GiB and 16 GiB must be
+// readable at entry, and its RAM managed whole on rv64.
+void riscv_entry_reach()
+{
+    constexpr auto wide = qemu_entry_window<rv64>(0), narrow = qemu_entry_window<rv32>(0);
+    for (const u64 tree : {u64{0x9fe00000}, u64{0xbfe00000}, u64{0x100000000 - 0x200000}})
+        CHECK(tree >= narrow.first && tree + 0x200000 <= narrow.last && tree >= wide.first && tree + 0x200000 <= wide.last);
+    CHECK(wide.last >= 0x80000000ULL + 0x400000000ULL && wide.first == 0x80000000);
+    auto source = std::make_unique<FirmwareMemory>();
+    source->source = {rv64, BootProtocol::riscv_fdt, FirmwareFormat::fdt};
+    source->source_storage = {0xbfe00000, 0x2000};
+    source->fdt.ram_count = 1;
+    source->fdt.ram[0] = {0x80000000, 0x100000000ULL};
+    QemuEntryMemoryPlan plan;
+    CHECK(kernel_memory_plan<rv64>(*source, {0x80000000, 0x5e00000}, {0x85d00000, 0x100000}, plan));
+    auto scratch = std::make_unique<QualifiedBootMemory>(), qualified = std::make_unique<QualifiedBootMemory>();
+    CHECK(qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy, *scratch,
+                              *qualified));
+    CHECK(memory_limit(*qualified).ignored == 0 && memory_limit(*qualified).found == 0x100000000ULL);
+}
+
 void loongarch_kernel_map()
 {
     auto source = std::make_unique<FirmwareMemory>();
@@ -397,6 +418,7 @@ int main()
     e820_kernel_map();
     x86_driver_window<i386>();
     x86_driver_window<x86_64>();
+    riscv_entry_reach();
     loongarch_kernel_map();
     std::puts("OK_HOST boot_memory efi=pass malta=pass kernel_plan=pass kernel_map=pass");
     return 0;
