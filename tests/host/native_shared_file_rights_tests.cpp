@@ -4,6 +4,7 @@
 #include "ok/abi/linux_native.hpp"
 #include "ok/user/native_shared_files.hpp"
 #include "ok/user/unix_message.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

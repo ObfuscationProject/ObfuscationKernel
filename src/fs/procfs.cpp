@@ -218,13 +218,18 @@ Metadata ProcFileSystem::ProcNode::metadata() const
 
 Status ProcFileSystem::ProcNode::retain()
 {
-    if (kind_ >= Kind::pid) ++owner_->entries_[entry_].references;
+    if (kind_ < Kind::pid) return Status::success();
+    const smp::ServingGate<smp::LockRank::fs_provider>::Guard guard{owner_->gate_};
+    if (!guard.status()) return guard.status();
+    ++owner_->entries_[entry_].references;
     return Status::success();
 }
 
 Status ProcFileSystem::ProcNode::release()
 {
     if (kind_ < Kind::pid) return Status::success();
+    const smp::ServingGate<smp::LockRank::fs_provider>::Guard guard{owner_->gate_};
+    if (!guard.status()) return guard.status();
     auto &references = owner_->entries_[entry_].references;
     if (!references) return Status::invalid_argument("procfs node released without a retain");
     --references;
@@ -250,6 +255,24 @@ ProcFileSystem::Entry *ProcFileSystem::entry_of(u64 pid)
 }
 
 Node *ProcFileSystem::ProcNode::lookup(std::string_view child)
+{
+    const smp::ServingGate<smp::LockRank::fs_provider>::Guard guard{owner_->gate_};
+    return guard.status() ? find(child) : nullptr;
+}
+
+// One operation: between a lookup and its retain another CPU's walk could
+// give the entry to another process.
+Result<Node *> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view child)
+{
+    const smp::ServingGate<smp::LockRank::fs_provider>::Guard guard{owner_->gate_};
+    if (!guard.status()) return guard.status();
+    auto *node = static_cast<ProcNode *>(find(child));
+    if (!node) return Status::not_found("directory entry not found");
+    if (node->kind_ >= Kind::pid) ++owner_->entries_[node->entry_].references;
+    return static_cast<Node *>(node);
+}
+
+Node *ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto &owner = *owner_;
     if (kind_ == Kind::pid)
