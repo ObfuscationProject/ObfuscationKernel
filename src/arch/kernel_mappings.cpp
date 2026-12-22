@@ -264,10 +264,11 @@ Result<uptr> Ops::direct([[maybe_unused]] u64 pa, [[maybe_unused]] usize pages,
     uptr cr0;
     asm volatile("mov %%cr0, %0" : "=r"(cr0));
     // With paging on (the native backend), only the first GiB and the PCI
-    // driver window are mapped.
+    // driver windows are mapped.
     const u64 reach = (cr0 & (uptr{1} << 31)) != 0 ? 0x40000000ULL : 0x100000000ULL;
-    constexpr auto pci = pci_driver_window<Architecture::i386>();
-    const bool driver = kind == MappingKind::device && pa >= pci.base && pa + size <= pci.base + pci.size;
+    const auto inside = [pa, size](PciDriverWindow pci) { return pa >= pci.base && pa + size <= pci.base + pci.size; };
+    const bool driver = kind == MappingKind::device && (inside(pci_driver_window<Architecture::i386>()) ||
+                                                        inside(pci_driver_spare_window<Architecture::i386>()));
     if (pa + size > reach && !driver)
         return Status::unsupported("range lies outside the kernel's identity mapping");
     return static_cast<uptr>(pa);

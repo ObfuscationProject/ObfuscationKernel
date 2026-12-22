@@ -500,6 +500,16 @@ root's provisional timestamp.
   before writing the new decrementer count, so an older count that ran out
   in between ended the wait, or the next user quantum, at once. They now
   write the count first; the minimum became 65 µs (idle) and 99 µs (user).
+  That order had a race of its own, found on 2026-12-22 when a ppc desktop
+  fell silent behind a loop in user mode: a virtual CPU that lost the host for
+  more than 10 ms between the two writes cleared the new count's only expiry,
+  and no tick ever came again. `arm_decrementer()` now reads the timebase after
+  the clear and arms again when the deadline has passed. MIPS had the same gap
+  between reading Count and writing Compare, which cost one wrap of Count
+  (43 s); `arm_compare()` closes it the same way. With a 15 ms stall put into
+  every 200th arming, the old ppc kernel stopped within a second behind a busy
+  loop (2 of 2), the old mips kernel paused for up to 55 s (2 of 2), and the
+  new ones kept a 100 ms sleeper running (4 of 4).
 
 ### Pre-merge review
 

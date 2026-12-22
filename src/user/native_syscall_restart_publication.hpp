@@ -130,7 +130,7 @@ class SyscallRestartPublication final
             return Status::fault("restart publication has invalid instruction span");
         auto expected = Adapter::prepare(state.saved_, permit.value().trap(),
             std::span<const u8>{plan.opcode}.first(plan.site.bytes),
-            arch::execution::user_begin, arch::execution::user_end);
+            arch::execution::user_begin, arch::execution::user_end, plan.family);
         if (!expected || !same(expected.value().frame, plan.frame) ||
             expected.value().site.instruction != plan.site.instruction ||
             expected.value().site.bytes != plan.site.bytes || expected.value().site.thumb != plan.site.thumb ||

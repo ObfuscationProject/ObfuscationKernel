@@ -80,7 +80,7 @@ INPUTS = {
     **{name: 'toolchain root plus a kernel SDK built with the named feature flag (--flag-sdk)'
        for name in ('linux_access_targets', 'linux_chmod_targets', 'linux_owned_stat_bootstrap_targets')},
     **{name: 'hash-pinned PPC model ELF (--ppc-elf, --ppc-elf-sha256) built by ObfuscationOS'
-       for name in ('native_futex_origin', 'native_pipe_vector_publication', 'native_syscall_restart_publication')},
+       for name in ('native_pipe_vector_publication', 'native_syscall_restart_publication')},
     **{name: 'hash-pinned PPC model ELF source (--ppc-model-elf-source) built by ObfuscationOS'
        for name in ('linux_udp_restart', 'native_restart_regressions')},
     'ext4_linux_roundtrip': 'pinned Linux kernel package and x86_64 QEMU (--qemu, --linux-dir); runs as its own gate',
@@ -114,8 +114,6 @@ QUARANTINE = {
                            'admission case must be rebuilt on frame tokens',
     'native_shutdown_runtime': 'shared mode: hosted memfd ftruncate fails since shared memory files '
                                'moved onto the page pool object reserve',
-    'native_child_wait_signal': 'syscall-origin capture of the hosted child-wait trap is refused',
-    'native_process_signal_waits': 'syscall-origin capture of the hosted child-wait trap is refused',
     'linux_udp_sockname': 'capture model: exact sockaddr copy check fails',
     'linux_udp_signal': 'captured decode model: access check fails',
     'ext4_directory_mode': 'with the generated clean image, change_mode_at("/alias/seed", 06754) is refused; '

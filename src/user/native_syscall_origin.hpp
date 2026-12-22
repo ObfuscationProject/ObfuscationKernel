@@ -329,11 +329,14 @@ class SyscallOriginTable final : private NonCopyable
     // read that got -EAGAIN, or a call whose module returned -ERESTARTSYS
     // (docs/modules/module-files.md "Signals"). Its frame is re-dispatched
     // when the wait completes; a re-dispatched call rebinds each wait it arms.
+    // A UNIX socket call parks the same way, on the channel `reason` and `key`
+    // name (unix_pathname_wait.hpp).
     struct ModuleCallBinding
     {
         sched::WaitTicket ticket{};
         i32 fd{};
-        u64 key{}; // The module file's wait channel key (device_read).
+        u64 key{}; // The module file's wait channel key.
+        sched::ThreadWaitReason reason{sched::ThreadWaitReason::device_read};
         [[nodiscard]] constexpr bool operator==(const ModuleCallBinding &) const = default;
     };
     template <typename Binding>
@@ -554,8 +557,18 @@ class SyscallOriginTable final : private NonCopyable
             return Status::overflow("syscall origin capture sequence exhausted");
         const u64 sequence = capture_sequence_.next();
         const auto raw_call = Adapter::Bridge::decode_call(observation.frame(), 0);
-        if (linux_unix_path_call<Selected>(observation.frame(), scheduler, process) != abi::linux_user::UnixPathCall::none)
-            return {}; // UNIX precedes TCP and UDP origin capture.
+        // UNIX precedes TCP and UDP origin capture. Its calls that may wait
+        // keep a restart origin; the others are immediate.
+        const auto unix_operation = linux_unix_path_call<Selected>(observation.frame(), scheduler, process);
+        if (unix_operation != abi::linux_user::UnixPathCall::none)
+        {
+            using Call = abi::linux_user::UnixPathCall;
+            if (unix_operation == Call::accept || unix_operation == Call::accept4 || unix_operation == Call::connect ||
+                unix_operation == Call::sendto || unix_operation == Call::recvfrom)
+                capture_restart(*record, stage.epoch_, sequence, observation, process, view, scheduler,
+                                Adapter::Family::module_call);
+            return {};
+        }
         auto tcp_operation = linux_tcp_direct_call<Selected>(observation.frame(), scheduler, process);
         // A socketcall's descriptor lives in its argument array: one copied
         // head decides whether TCP owns it (TcpSocketcall).
@@ -619,27 +632,8 @@ class SyscallOriginTable final : private NonCopyable
         // Unsupported instructions, other syscall families and MIPS BD keep normal
         // syscall behavior but obtain no restart authority.
         const auto family = Adapter::family(observation.frame());
-        if (family == Adapter::Family::none) return Status{};
-        auto plan = Adapter::prepare_copy(observation.frame(), observation.trap(), hw::user_begin, hw::user_end,
-            [&](uptr address, std::span<u8> bytes) {
-                if (!executable(process.resources(), address, bytes.size()))
-                    return Status::fault("syscall origin opcode is not completely executable");
-                return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
-            });
-        if (!plan) return Status{};
-        record->identity.capture = sequence;
-        record->identity.epoch = stage.epoch_;
-        record->identity.space = observation.space();
-        record->identity.lower = view.lower();
-        record->identity.top = view.top();
-        record->frame = observation.frame();
-        record->scheduler = &scheduler;
-        record->trap = observation.trap();
-        record->family = family;
-        record->kind = Kind::linux_restart;
-        record->site = plan.value().site;
-        record->opcode = plan.value().opcode;
-        record->live = true;
+        if (family != Adapter::Family::none)
+            capture_restart(*record, stage.epoch_, sequence, observation, process, view, scheduler, family);
         // n64/PPC observation consumption still occurs while this view is
         // active. Runtime revokes this unbound record if that validation fails.
         return {};
@@ -921,7 +915,7 @@ class SyscallOriginTable final : private NonCopyable
             return Status::unsupported("syscall restart has no captured opcode qualification");
         auto plan = Adapter::prepare(record->frame, record->trap,
             std::span<const u8>{record->opcode}.first(record->site.bytes),
-            arch::execution::user_begin, arch::execution::user_end);
+            arch::execution::user_begin, arch::execution::user_end, record->family);
         if (!plan) return plan.status();
         return BoundRestartPermit<Binding>(this, identity, binding, record->frame, record->trap, plan.value());
     }
@@ -1256,6 +1250,34 @@ class SyscallOriginTable final : private NonCopyable
         sched::SchedulerState *scheduler{};
         bool live{}, bound{};
     };
+    // Keeps the trapped call restartable: its frame, trap and the instruction
+    // it entered by. Without a readable site it gets no restart authority.
+    void capture_restart(Record &record, u64 epoch, u64 sequence, const BackendCapture::Observation &observation,
+                         const sched::ProcessControlBlock &process, const arch::execution::KernelEntryStackView &view,
+                         sched::SchedulerState &scheduler, typename Adapter::Family family)
+    {
+        namespace hw = arch::execution;
+        const auto plan = Adapter::prepare_copy(observation.frame(), observation.trap(), hw::user_begin, hw::user_end,
+            [&](uptr address, std::span<u8> bytes) {
+                if (!executable(process.resources(), address, bytes.size()))
+                    return Status::fault("syscall origin opcode is not completely executable");
+                return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
+            }, family);
+        if (!plan) return;
+        record.identity.capture = sequence;
+        record.identity.epoch = epoch;
+        record.identity.space = observation.space();
+        record.identity.lower = view.lower();
+        record.identity.top = view.top();
+        record.frame = observation.frame();
+        record.scheduler = &scheduler;
+        record.trap = observation.trap();
+        record.family = family;
+        record.kind = Kind::linux_restart;
+        record.site = plan.value().site;
+        record.opcode = plan.value().opcode;
+        record.live = true;
+    }
     static void revoke_record(Record &record)
     {
         // revoke() for the owner (its CPU, or the kernel lock), revoke_process under the lock.
@@ -1730,7 +1752,7 @@ class SyscallOriginTable final : private NonCopyable
         const auto *thread = record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket) return false;
         return thread->wait_registration.active()
-            ? thread->state == sched::ProcessState::blocked && thread->wait_reason == sched::ThreadWaitReason::device_read &&
+            ? thread->state == sched::ProcessState::blocked && thread->wait_reason == binding.reason &&
                 thread->wait_key == binding.key
             : thread->wait_registration.completion() == sched::WaitCompletion::ready;
     }

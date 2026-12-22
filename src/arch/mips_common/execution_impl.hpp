@@ -3,6 +3,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
+#include "compare.hpp"
 #include <cstddef>
 #if defined(OK_NATIVE_SIGNAL_RUNTIME) && defined(__mips64)
 #define OK_PRIVATE_MIPS64_N64_ADMISSION 1
@@ -552,8 +553,7 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     flush_tlb();
     executing = true;
     ok_mips_execution_active_frame = &frame;
-    const u32 user_compare = static_cast<u32>(read_cp0<9>()) + timer_period;
-    write_cp0<11>(user_compare);
+    const u32 user_compare = arch::mips::arm_compare(timer_period);
     // User mode takes the CP0 timer and, once the interrupt service owns the
     // 8259 pair, IP2.
     ok_mips_user_status = user_status | (interrupt::platform_irqs_started() ? 0x400u : 0u);

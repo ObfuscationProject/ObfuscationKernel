@@ -44,7 +44,24 @@ RISC-V machine with more did not boot.
 PCI drivers place BARs in the window of `ok/arch/pci_window.hpp`. On x86 it is
 `0xe0000000..0xe2000000`, mapped uncached by the boot tables (x86_64) or the
 execution backend (i386) and reserved against a firmware RAM claim, because the
-PC boards put no RAM there at any memory size.
+PC boards put no RAM there at any memory size. A second window of the same size
+at `0xf8000000` is mapped and reserved in the same way
+(`pci_driver_spare_window`), for a slot whose first place is taken.
+
+The kernel does not check whether firmware put something else there. SeaBIOS
+fills the hole from the top, so small BARs stay clear, but it places a 256 MiB
+BAR (VGA with `vgamem_mb=256`, ivshmem), or the last of three 128 MiB ones, at
+`0xe0000000`, over the first window. The second was free in every layout
+measured: `pc` and `q35` with these devices, VirtIO GPU, xHCI and input devices.
+The distribution's drivers look for a free one and refuse to start when there is
+none (ObfuscationOS `drivers/pci/window.hpp`); another driver has to do its own
+check.
+
+The PC evidence is for SeaBIOS: the `pc` machine, and one x86_64 boot of `q35`,
+whose PCIe configuration space SeaBIOS puts at `0xb0000000`. **UEFI firmware is
+not covered.** The image has only a BIOS boot path, so OVMF does not start it.
+OVMF also puts the q35 configuration space at `0xe0000000..0xefffffff`, over the
+first window; only the second would serve there.
 
 LoongArch follows the Linux LoongArch boot convention: a0 = 1 (EFI), a1 = command
 line, a2 = system table. The 64-bit system table signature, table count (at most

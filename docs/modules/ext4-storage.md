@@ -126,6 +126,84 @@ first pass after the latch, as
 control characters in the message are replaced, 96 bytes at most). A
 remount clears `failed_` but not the record.
 
+## A commit keeps the CPU
+
+A journal commit writes its blocks and flushes the disk with the CPU halted
+between two requests (`interrupt::wait_for_line`). Interrupts are served, but
+no other thread runs on that CPU until the commit ends. On one CPU, one
+program's `fsync` therefore stops every other program, the compositor and the
+pointer included. The commit that housekeeping starts after `batch_seconds`
+(5 s) and the one a full batch starts do the same.
+
+Measured with ObfuscationOS `tests/musl/fsync_stall_static.c` (a child appends
+4 KiB and calls `fsync`, ten times; the parent sleeps 1 ms at a time and
+records its longest gap), x86_64 debug, QEMU without KVM, writes limited with
+`throttling.iops-write`:
+
+| CPUs | Disk | mean `fsync` | longest gap of the other program |
+| --- | --- | --- | --- |
+| 1 | not limited | 5 ms | 16 ms |
+| 1 | 200 writes/s | 26 ms | 72 ms |
+| 1 | 20 writes/s | 823 ms | 1555 ms, and it was stopped for 8.2 s of 8.8 s |
+| 4 | 200 writes/s | 28 ms | 10 ms |
+
+With more than one CPU only the committing CPU stops, together with every CPU
+that enters the filesystem meanwhile: it spins at the `fs_provider` gate.
+
+### Why the wait is not a sleep
+
+- Every CPU runs one kernel loop on one stack (`module-services.md`). A system
+  call runs on it, so a call that waited in the middle of a commit could not
+  be switched away: its frames would lie under those of the next thread's call.
+- The commit holds `fs_provider` (18) and `block_request` (20). A gate belongs
+  to a CPU, not to a thread. Another call on the same CPU that reaches the
+  filesystem gets `busy` for a re-entry, which is an error and no wait, and
+  `lock_debug` would keep both holds on the CPU's record while unrelated calls
+  run.
+- Running other threads from inside the wait, as a non-task wait drives kernel
+  tasks, has both problems and nests without a bound.
+
+Releasing the gate around the flush is not an option by itself. Operations
+would then change `transaction_blocks_`, the undo record and the dirty pages
+of the transaction being written, which breaks the rule that a commit record
+covers exactly the blocks logged before it.
+
+### What it would take
+
+1. **Fewer requests, no sleep.** The driver takes 4 KiB per request and the
+   commit writes one block at a time. The descriptor and its log blocks are
+   contiguous, and nothing orders them before the first flush, so one request
+   with a scatter list can carry them; the same holds for runs of home blocks.
+   This shortens the stop, keeps every flush where it is, and is independent
+   of the rest.
+2. **A commit task.** A kernel task has its own stack and may block. `fsync`,
+   `sync` and the housekeeping commit hand the work to one task per writable
+   mount and park the calling thread on a channel, as a stream read does. Its
+   device wait blocks on a completion that the driver's bottom half gives;
+   that needs a driver interface for "wait or block", since tasks run on CPU 0
+   only and may not take the kernel lock.
+3. **A gate a task can own.** `fs_provider` needs an owner that is a task, a
+   hold that is not on the CPU's lock record while the task is blocked, and a
+   distinct answer to "held by a sleeping owner".
+4. **Admission before the call.** That answer may not surface in the middle of
+   a call: `open` with `O_CREAT`, `rename` or `exec` enter the gate several
+   times and cannot be started again. So every call that may reach the
+   filesystem, and every file page fault, must ask first and park whole while
+   the commit task owns the gate. Calls that never reach it (sockets, pipes,
+   terminals, futexes, `poll`, input, shared memory) run on; those are what a
+   desktop needs to stay responsive.
+5. **What stays synchronous.** Journal pressure and a full batch commit inside
+   an operation that has already changed state. These either keep the halt or
+   need a second, running transaction beside the committing one, as jbd2 has;
+   the undo record and the write-back order then need the same split.
+6. **Shutdown.** `freeze_clean()`, reboot, CPU hotplug of CPU 0 and a failed
+   device must wait for the task or end it, without losing the rule that a
+   failure quarantines the mount.
+
+The order of writes and flushes inside a commit does not change in any step,
+so crash tests (`scripts/test_durable_ext4.py` in ObfuscationOS) keep their
+meaning. Steps 2 to 4 belong together; step 1 can be done alone.
+
 ## Validation
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,

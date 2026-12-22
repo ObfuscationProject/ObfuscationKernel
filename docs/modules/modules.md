@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 97`;
+- `abi_version`, currently `kernel_module_abi_version == 98`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 97 with public UAPI 0.19.0 and SDK manifest
+The current contract is module ABI 98 with public UAPI 0.19.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,22 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI98 (`fix/ds-followups-2`, paired with the OS branch of the same name) raises
+the UNIX listen backlog (`max_unix_backlog`) from 4 to 16 against ABI97:
+`UnixEndpoint` and with it `SchedulerState` grow, and an endpoint gained
+`full_listener`. The SDK's `unix_pathname_backlog_capacity` says 16. A blocking
+`connect` and `accept` now wait (`abi/linux-unix-pathname.md`). Public UAPI
+stays 0.19.0.
+
+ABI98 also adds a second PCI driver window on i386 and x86_64
+(`pci_driver_spare_window`, `pci_driver_slot(slot, spare)` in
+`ok/arch/pci_window.hpp`), without a layout change.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 98, refuse 84 to
+97 and 99, and keep refusing the older values they listed. The OS requires 98
+and 0.19.0.
 
 ABI97 (`feat/ds-abs-input`, absolute pointers for the desktop session, paired
 with OS `feat/ds-input`) changes exported declarations against ABI96

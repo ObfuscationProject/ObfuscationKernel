@@ -195,7 +195,9 @@ by that loop. The shutdown seal's `freeze_clean()` takes the gate under the
 BKL after every other CPU stopped. The fixed address-space slot tables
 (x86_64, aarch64, rv64) are released at shutdown retirement under
 `arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
-CPU executes user code.
+CPU executes user code. A commit holds the gate while the CPU halts for the
+disk; `ext4-storage.md` "A commit keeps the CPU" says why that wait is no
+sleep and what would make it one.
 
 **Unranked.** These are outside the order and the lock-debug record:
 

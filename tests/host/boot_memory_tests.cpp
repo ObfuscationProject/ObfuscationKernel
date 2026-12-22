@@ -344,6 +344,10 @@ template <arch::Architecture A> void x86_driver_window()
     constexpr auto window = arch::pci_driver_window<A>();
     static_assert(window.base >= 0xe0000000 && window.base + window.size <= 0xfd000000);
     static_assert(window.size == 32 * arch::pci_driver_slot_size && window.base % (1u << 21) == 0);
+    // The second place is clear of the first, and below the firmware's devices.
+    constexpr auto spare = arch::pci_driver_spare_window<A>();
+    static_assert(spare.size == window.size && spare.base % (1u << 21) == 0);
+    static_assert(spare.base >= window.base + window.size && spare.base + spare.size <= 0xfd000000);
     for (const u64 low : {u64{0x30000000}, u64{0x40000000}, u64{0x80000000}, u64{0xc0000000}, u64{0xe0000000}})
     {
         auto source = std::make_unique<FirmwareMemory>();
