@@ -1746,7 +1746,7 @@ template <lu::Profile Profile> Status complete(hw::UserFrame &frame, i64 result)
     else if (error == 107) error = lu::tcp_errno_enotconn[static_cast<usize>(Profile)];
     else if (error == 88) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_notsock);
     else if (error == 98) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrinuse);
-    else if (error == 97) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_afnosupport);
+    else if (error == 98) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_afnosupport);
     else if (error == 93) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_protonosupport);
     error = lu::OpenCodec<Profile>::pathname_errno(error);
     return lu::NativeBridge<Profile>::encode_return(frame, {error ? 0 : static_cast<u64>(result), error});
