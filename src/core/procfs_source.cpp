@@ -1,5 +1,8 @@
-// The kernel's side of procfs (ok/fs/procfs.hpp): every function runs with
-// the kernel lock held, as procfs reads do (Node::concurrent_io is false).
+// The kernel's side of procfs (ok/fs/procfs.hpp). Reads hold the kernel lock
+// (Node::concurrent_io is false), but path walks, stat and directory listings
+// run without it: every process is looked up and read under the task table,
+// which keeps its record. Names, credentials and sizes are bounded words that
+// an execve or a mapping change on another CPU may replace meanwhile.
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -12,9 +15,30 @@ namespace
 {
 [[nodiscard]] Kernel &kernel_of(void *context) { return *static_cast<Kernel *>(context); }
 
+class TaskTableHold final
+{
+  public:
+    explicit TaskTableHold(sched::SchedulerState &scheduler)
+        : lock_(scheduler.task_table_lock()), taken_(!lock_.owned_by_current_cpu())
+    {
+        if (taken_) lock_.lock();
+    }
+    ~TaskTableHold()
+    {
+        if (taken_) lock_.unlock();
+    }
+    TaskTableHold(const TaskTableHold &) = delete;
+    TaskTableHold &operator=(const TaskTableHold &) = delete;
+
+  private:
+    sched::TaskTableLock &lock_;
+    bool taken_;
+};
+
 usize list_pids(void *context, u64 after, std::span<u64> out)
 {
     usize count = 0;
+    const TaskTableHold table{kernel_of(context).scheduler()};
     // An insertion into the ascending result, dropping what does not fit.
     for (const auto &process : kernel_of(context).scheduler().processes())
     {
@@ -41,6 +65,7 @@ usize list_pids(void *context, u64 after, std::span<u64> out)
 bool describe(void *context, u64 pid, fs::ProcProcess &out)
 {
     auto &scheduler = kernel_of(context).scheduler();
+    const TaskTableHold table{scheduler};
     const auto *process = scheduler.find(pid);
     if (!process) return false;
     out = {.pid = process->pid(), .parent = process->parent_pid(), .group = process->process_group_id(),
@@ -77,11 +102,14 @@ fs::ProcSystem describe_system(void *context)
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
     out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
     out.created_processes = scheduler.created_processes();
-    for (const auto &process : scheduler.processes())
     {
-        ++out.processes;
-        out.running += state_of(process) == 'R';
-        if (process.pid() > out.last_pid) out.last_pid = process.pid();
+        const TaskTableHold table{scheduler};
+        for (const auto &process : scheduler.processes())
+        {
+            ++out.processes;
+            out.running += state_of(process) == 'R';
+            if (process.pid() > out.last_pid) out.last_pid = process.pid();
+        }
     }
     out.online_cpus = smp::cpu_view().online;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)

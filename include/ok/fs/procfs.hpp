@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/fs/vfs.hpp"
+#include "ok/smp/gate.hpp"
 
 #include <array>
 #include <span>
@@ -47,7 +48,8 @@ struct ProcSystem
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted
-// model. Called with the kernel lock held.
+// model. Called with or without the kernel lock, and under the file system's
+// gate: the source takes what its records need.
 struct ProcSource
 {
     void *context{};
@@ -100,6 +102,7 @@ class ProcFileSystem final
         Result<FixedString<96>> directory_path(const Node &root) const override;
         ControlNode control_node() const override;
         Node *lookup(std::string_view child) override;
+        Result<Node *> lookup_child_retained(std::string_view child) override;
         Status create(std::string_view, NodeType) override { return fixed(); }
         Result<Node *> create_child(std::string_view, const InitialNodeAttributes &) override { return fixed(); }
         Status create_symlink(std::string_view, std::string_view, u32, u32) override { return fixed(); }
@@ -107,6 +110,7 @@ class ProcFileSystem final
         Status chown(u32, u32) override { return Status::permission("procfs nodes are fixed"); }
 
       private:
+        Node *find(std::string_view child); // the gate held
         static Status fixed() { return Status::not_found("procfs directories are fixed"); }
         [[nodiscard]] bool directory() const { return kind_ == Kind::root || kind_ == Kind::pid; }
         ProcFileSystem *owner_{};
@@ -138,11 +142,14 @@ class ProcFileSystem final
                                ProcNode{*this, Kind::pid_status, index}, ProcNode{*this, Kind::pid_cmdline, index},
                                ProcNode{*this, Kind::pid_comm, index}}};
     }
-    // The entry of a live process, taking an unused one for a new PID.
+    // The entry of a live process, taking an unused one for a new PID. The
+    // gate is held: path walks run without the kernel lock, on any CPU.
     [[nodiscard]] Entry *entry_of(u64 pid);
     [[nodiscard]] Metadata metadata_of(Kind kind, u64 pid, const ProcProcess *process) const;
 
     ProcSource source_{};
+    // Which PID an entry names, and its references. A retained entry keeps its PID.
+    smp::ServingGate<smp::LockRank::fs_provider> gate_{};
     ProcNode root_, self_;
     std::array<ProcNode, system_file_count> system_;
     std::array<Entry, entry_count> entries_;

@@ -51,7 +51,10 @@ process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
 and its `fstat` is ENOENT; it never shows another process. Reads run under
 the kernel lock (`concurrent_io()` is false), so each call's text is one
-moment's; two reads of one file are two moments.
+moment's; two reads of one file are two moments. Path walks, `stat` and
+directory listings run without the kernel lock: the process records are read
+under the task table, and which PID a node names under the provider's gate
+(rank `fs_provider`).
 
 A directory read continues by position. A process that ends between two
 `getdents64` calls of one listing can hide another from that listing.
