@@ -450,7 +450,8 @@
         "timer_delete": 263,
         "sched_getaffinity": 242,
         "sched_setaffinity": 241,
-        "getcpu": 318
+        "getcpu": 318,
+        "pause": 29
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -997,7 +998,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1226,7 +1228,8 @@
         "timer_delete": 226,
         "sched_getaffinity": 204,
         "sched_setaffinity": 203,
-        "getcpu": 309
+        "getcpu": 309,
+        "pause": 34
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1737,7 +1740,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1966,7 +1970,8 @@
         "timer_delete": 111,
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
-        "getcpu": 168
+        "getcpu": 168,
+        "pause": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2680,7 +2685,8 @@
         "timer_delete": 261,
         "sched_getaffinity": 242,
         "sched_setaffinity": 241,
-        "getcpu": 345
+        "getcpu": 345,
+        "pause": 29
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3223,7 +3229,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3452,7 +3459,8 @@
         "timer_delete": 111,
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
-        "getcpu": 168
+        "getcpu": 168,
+        "pause": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4165,7 +4173,8 @@
         "timer_delete": 111,
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
-        "getcpu": 168
+        "getcpu": 168,
+        "pause": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4876,7 +4885,8 @@
         "timer_delete": 111,
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
-        "getcpu": 168
+        "getcpu": 168,
+        "pause": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5587,7 +5597,8 @@
         "timer_delete": 4261,
         "sched_getaffinity": 4240,
         "sched_setaffinity": 4239,
-        "getcpu": 4312
+        "getcpu": 4312,
+        "pause": 4029
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6120,7 +6131,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6349,7 +6361,8 @@
         "timer_delete": 5220,
         "sched_getaffinity": 5196,
         "sched_setaffinity": 5195,
-        "getcpu": 5271
+        "getcpu": 5271,
+        "pause": 5033
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6862,7 +6875,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7091,7 +7105,8 @@
         "timer_delete": 244,
         "sched_getaffinity": 223,
         "sched_setaffinity": 222,
-        "getcpu": 302
+        "getcpu": 302,
+        "pause": 29
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7621,7 +7636,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "pause"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

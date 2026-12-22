@@ -167,6 +167,8 @@ struct Ext4MountOptions
     // clock commit_due() is given; 0 disables), on journal pressure and on
     // sync/fsync.
     // 1 operation commits every operation (no batching).
+    // An access time a read updates is not a mutating operation: it stays in
+    // the running transaction until one of these commits it (lazytime).
     u32 batch_operations{32};
     u32 batch_seconds{5};
 };
@@ -428,6 +430,8 @@ class Ext4FileSystem final
     Status batch_finish();
     [[nodiscard]] bool batch_due() const;
     void undo_begin();
+    // Whether the running operation staged or checkpointed anything.
+    [[nodiscard]] bool undo_changed() const;
     // The running operation's changes so far become part of the batch.
     void undo_checkpoint();
     Status undo_save(usize slot);
@@ -602,6 +606,9 @@ class Ext4FileSystem final
     std::array<Block, undo_capacity> undo_data_{};
     usize undo_count_{0}, undo_base_{0};
     bool undo_active_{false}, undo_overflow_{false}, undo_mutated_{false};
+    // The running operation staged an access time, and the state right after.
+    bool undo_access_{false};
+    usize undo_access_count_{0}, undo_access_saved_{0};
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
     u64 batch_started_ns_{0}, clock_ns_{0};
     bool batch_clock_{false}, clock_known_{false};

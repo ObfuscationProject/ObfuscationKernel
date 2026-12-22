@@ -371,6 +371,41 @@ void suspend_delivery(Kernel &kernel, bool queued_before, bool nested)
     expect(t.native_signal_mask == mask({2}) && !native::signal_waits.find(t)); retire(kernel, g);
 }
 
+// pause: suspends under the caller's own mask, reads no argument, returns only
+// EINTR and only after a handler ran (SA_RESTART included); blocked and ignored
+// signals leave it waiting.
+void pause_delivery(Kernel &kernel, bool queued_before)
+{
+    const auto g = create(kernel); auto &t = thread(kernel, g.pid, g.peer);
+    const auto original = mask({14});
+    t.native_signal_mask = original; action(kernel, g, 10); action(kernel, g, 12, 1); action(kernel, g, 14);
+    native::private_signal_table(kernel, g.pid)->find(10)->flags |= 0x10000000;
+    if (queued_before) direct(kernel, g, g.peer, 10);
+    activate(kernel, g, g.peer); t.syscall_pending = true;
+    const auto copies = mock::copies;
+    // Junk in the argument registers: pause has none.
+    expect(!intercept(kernel, g, g.peer, lu::Operation::pause, {1, 2, 3, 4, 5, 6}).complete);
+    expect(mock::copies == copies && t.wait_reason == sched::ThreadWaitReason::signal_suspend);
+    expect(t.native_signal_mask == original && !native::signal_waits.find(t)->timeout.armed());
+    if (!queued_before)
+    {
+        direct(kernel, g, g.peer, 14);
+        expect(!ready(kernel, g, g.peer)); // Blocked.
+        direct(kernel, g, g.peer, 12);
+        expect(!service(kernel, g, g.peer) && t.syscall_pending && native::signal_waits.find(t)); // Ignored.
+        direct(kernel, g, g.peer, 10);
+    }
+    expect(ready(kernel, g, g.peer) && service(kernel, g, g.peer) && !t.syscall_pending);
+    expect(t.native_frame.registers[14] == static_cast<u64>(-4));
+    expect(native::private_signal_deliver(kernel, *kernel.scheduler().find(g.pid), t));
+    expect(!native::signal_waits.find(t) && t.native_frame.pc == handler);
+    const auto frame = t.native_frame;
+    expect(get(frame.sp + native::X86SignalFrame::mask_offset) == original.words[0]);
+    sigreturn(kernel, g, g.peer, frame);
+    expect(t.native_frame.pc == site && t.native_frame.registers[14] == static_cast<u64>(-4));
+    expect(t.native_signal_mask == original); retire(kernel, g);
+}
+
 void ignored_suspend(Kernel &kernel)
 {
     const auto g = create(kernel), sender = create(kernel); auto &t = thread(kernel, g.pid, g.peer);
@@ -946,6 +981,7 @@ int main()
     for (const bool process : {false, true}) for (const bool alias : {false, true}) for (const bool blocked : {false, true})
         for (const bool explicit_ignore : {false, true}) ignored_generation(kernel, process, alias, blocked, explicit_ignore);
     competing_waiters(kernel); suspend_delivery(kernel, false, false); suspend_delivery(kernel, true, true);
+    pause_delivery(kernel, false); pause_delivery(kernel, true);
     ignored_suspend(kernel); shared_ignored_suspend(kernel); delayed_suspend_disposition(kernel);
     unrelated_ignored_timed(kernel, false); unrelated_ignored_timed(kernel, true); ignore_commit(kernel); fallback_and_realtime(kernel);
     for (const bool suspend : {false, true}) for (const bool cancel : {false, true}) cancellation_and_wake(kernel, suspend, cancel);

@@ -732,16 +732,15 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
         if (!service) return Status::not_initialized("shared file owner is unavailable");
         if (in.empty()) return usize{0};
         sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-        usize offset = entry->offset;
-        if (auto status = service->check_write(entry->native_shared_file, in.size()); !status) return status;
         if (entry->flags & o_APPEND)
         {
-            auto metadata = service->info(entry->native_shared_file);
-            if (!metadata) return metadata.status();
-            offset = metadata.value().size;
+            auto appended = service->append(entry->native_shared_file, in);
+            if (!appended) return appended.status();
+            entry->offset = appended.value().offset + appended.value().count;
+            return appended.value().count;
         }
-        auto result = service->write(entry->native_shared_file, offset, in);
-        if (result) entry->offset = offset + result.value();
+        auto result = service->write(entry->native_shared_file, entry->offset, in);
+        if (result) entry->offset += result.value();
         return result;
     }
     if (entry->pty_endpoint)
@@ -899,13 +898,12 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
         if constexpr (Policy == PositionedWritePolicy::linux_append)
         {
             const bool append = (entry->flags & o_APPEND) != 0;
-            if (!append) position.release();
             if (append)
             {
-                auto metadata = service->info(entry->native_shared_file);
-                if (!metadata) return metadata.status();
-                offset = metadata.value().size;
+                auto appended = service->append(entry->native_shared_file, in, static_cast<usize>(maximum_offset));
+                return appended ? Result<usize>{appended.value().count} : Result<usize>{appended.status()};
             }
+            position.release();
             if (offset > maximum_offset || in.size() > maximum_offset - offset)
                 return Status::overflow("positioned shared file write exceeds native offset capacity");
         }

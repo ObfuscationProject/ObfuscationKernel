@@ -1907,6 +1907,7 @@ bool private_signal_wait_call(Kernel &kernel, sched::ProcessControlBlock &proces
             return uaccess::copy_from_user(process.resources().native_space, bytes.data(), address, bytes.size()).ok();
         }, request);
     if (result) return true;
+    if (request.keeps_mask) request.wanted = thread.native_signal_mask;
     if (signal_waits.find(thread) || poll_signal_masks.find(thread)) { result = -22; return true; }
     auto queue = private_signal_pending(kernel, process, thread);
     if (!queue) { result = -12; return true; }
@@ -1926,8 +1927,10 @@ bool private_signal_wait_call(Kernel &kernel, sched::ProcessControlBlock &proces
         now = clock.value();
     }
     const auto &arguments = decoded.value().arguments;
-    const std::array<u64, 3> input{arguments[0], request.kind == SignalWaitKind::timed ? arguments[2] : 0,
-                                 arguments[request.kind == SignalWaitKind::timed ? 3 : 1]};
+    const std::array<u64, 3> input =
+        request.keeps_mask ? std::array<u64, 3>{}
+                           : std::array<u64, 3>{arguments[0], request.kind == SignalWaitKind::timed ? arguments[2] : 0,
+                                                arguments[request.kind == SignalWaitKind::timed ? 3 : 1]};
     if (!signal_waits.begin(thread, request, raw.number, now, input)) { result = -12; return true; }
     const auto reason = request.kind == SignalWaitKind::timed ? sched::ThreadWaitReason::signal_wait
                                                             : sched::ThreadWaitReason::signal_suspend;

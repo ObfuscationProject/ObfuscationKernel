@@ -18,7 +18,7 @@ nested epoll, eventfd vectors and blocking flagged AF_UNIX transfers.
 | flock | `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, `LOCK_NB`; blocking requests park; locks belong to the open description and go with its last close | same |
 | mremap | `MREMAP_MAYMOVE`: shrink in place, grow in place or move | `src/user/runtime/vm.cpp` (`native_mremap`) |
 | AF_UNIX | `bind`/`connect` take a pathname that ends at its first NUL or at the address length (Linux `unix_mkname_bsd`); `sendto`/`recvfrom` (musl's `send`/`recv`) on a stream socket, flagged forms included, which block unless `MSG_DONTWAIT` or `O_NONBLOCK` | `ok/abi/linux_unix_pathname.hpp`, `ok/user/unix_pathname.hpp`, `ok/user/unix_pathname_operation.hpp` |
-| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; `mmap` without seals; `MAP_PRIVATE` maps a snapshot (private frames with the file's bytes at mmap, as Wayland clients map a keymap) | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
+| memfd | created without `MFD_ALLOW_SEALING` (it then carries `F_SEAL_SEAL`, as in Linux); sizes are bytes; `ftruncate` any number of times; a write past the end grows the file (zeros between, `EPERM` under `F_SEAL_GROW`); `mmap` without seals; `MAP_PRIVATE` maps a snapshot (private frames with the file's bytes at mmap, as Wayland clients map a keymap) | `ok/user/native_shared_files.hpp`, `src/posix/fd.cpp`, `ok/abi/linux_memfd.hpp` |
 
 The syscall numbers, the EPOLL/EFD/LOCK/MREMAP constants and `struct
 epoll_event`'s layout (packed 12 bytes on x86_64, 12 on i386 with its 4-byte
@@ -134,7 +134,9 @@ forever).
   eventfd counting, overflow, semaphore, readiness, park and wake; flock
   conversion, EWOULDBLOCK, park, release on close; AF_UNIX flagged and plain
   transfers, peer address, EISCONN and unterminated pathnames; memfd flags,
-  byte sizes, repeated ftruncate and seals) and `scripts/test_native_vm.py`
+  byte sizes, repeated ftruncate, growth by write, pwrite64 and O_APPEND,
+  and seals), `scripts/test_native_shared_files.py` on ten profiles (the file
+  store, with host threads growing and sealing one file together) and `scripts/test_native_vm.py`
   on ten profiles (`check_mremap_anonymous`,
   `check_resizable_unsealed_shared_file`).
 - Guest: ObfuscationOS `scripts/test_compositor.py`, whose compositor (static

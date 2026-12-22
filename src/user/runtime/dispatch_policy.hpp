@@ -129,7 +129,7 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case O::clock_nanosleep_time64:
         return Family::sleep;
     case O::rt_sigaction: case O::rt_sigprocmask: case O::rt_sigreturn: case O::sigreturn: case O::kill:
-    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::rt_sigtimedwait:
+    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::pause: case O::rt_sigtimedwait:
     case O::rt_sigtimedwait_time64: case O::sigaltstack: case O::rt_sigqueueinfo: case O::rt_tgsigqueueinfo:
         return Family::signal;
     case O::getitimer: case O::setitimer: case O::alarm: case O::timer_create: case O::timer_settime:
@@ -178,7 +178,7 @@ inline constexpr std::array converted_families{Family::identity, Family::clock, 
     case O::getuid32: case O::geteuid32: case O::getgid32: case O::getegid32:
     case O::set_thread_area: case O::arch_prctl: case O::arm_set_tls:
     case O::rt_sigaction: case O::rt_sigprocmask: case O::rt_sigreturn: case O::sigreturn: case O::kill:
-    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::rt_sigtimedwait:
+    case O::tkill: case O::tgkill: case O::rt_sigpending: case O::rt_sigsuspend: case O::pause: case O::rt_sigtimedwait:
     case O::rt_sigtimedwait_time64: case O::sigaltstack: case O::rt_sigqueueinfo: case O::rt_tgsigqueueinfo:
         return true;
     default:

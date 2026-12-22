@@ -657,7 +657,8 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             return Status::success();
         clock_ns_ = now_ns;
         clock_known_ = true;
-        if (!transaction_count_ && !report_.dirty_pages)
+        // Access times alone (batch_finish) wait for the next real commit.
+        if (!batch_pending_ && !report_.dirty_pages)
             return Status::success();
         if (!batch_clock_)
         {
@@ -737,10 +738,15 @@ Status Ext4FileSystem::access_event(u32 ino, Inode &record)
     const TimestampTarget target{&record, Ext4TimestampFields::access};
     if (auto status = prepare_event(event, {&target, 1}); !status)
         return status;
+    const bool first = undo_active_ && !undo_changed();
     NamespaceMutation mutation(*this);
     if (auto status = save_inode(ino, record); !status)
         return status;
     mutation.committed = true;
+    // The operation changed nothing but an access time, unless it goes on.
+    undo_access_ = first && !undo_mutated_;
+    undo_access_count_ = transaction_count_;
+    undo_access_saved_ = undo_count_;
     return Status::success();
 }
 Result<u32> Ext4FileSystem::available_number(bool is_inode, u32 after) const
