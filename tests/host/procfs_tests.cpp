@@ -94,6 +94,7 @@ void tree()
     shell.state = 'R', shell.parent = 1, shell.cpu_ns = 1'239'999'999, shell.start_ns = 5'000'000'000,
     shell.threads = 3, shell.processor = 2;
     model.add(7, "gone", 1000).state = 'Z';
+    model.add(3, "idle", 0).state = 'I';
     constant.attach(model.source());
     CHECK(text(at(constant, "stat")).starts_with("cpu  234 0 0 2234 0 0 0 0 0 0\n"
                                                  "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"));
@@ -121,7 +122,8 @@ void tree()
     CHECK(has(status, "\nUid:\t1000\t1000\t1000\t1000\n") && has(status, "\nVmRSS:\t     100 kB\nThreads:\t3\n"));
     CHECK(text(at(constant, "1", "cmdline")) == std::string("/bin/init\0-x\0", 13));
     CHECK(text(at(constant, "1", "comm")) == "init\n" && text(at(constant, "42", "cmdline")).empty());
-    CHECK(!has(text(at(constant, "7", "status")), "VmSize"));
+    CHECK(!has(text(at(constant, "7", "status")), "VmSize") && has(text(at(constant, "3", "status")), "\nState:\tI (idle)\n"));
+    model.remove(3);
     // Partial reads.
     auto part = at(constant, "uptime")->read(6, 2);
     CHECK(part && part.value().size == 2 && static_cast<char>(part.value().data[0]) == '2');

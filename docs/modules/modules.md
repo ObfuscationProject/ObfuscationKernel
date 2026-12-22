@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 95`;
+- `abi_version`, currently `kernel_module_abi_version == 97`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 95 with public UAPI 0.18.0 and SDK manifest
+The current contract is module ABI 97 with public UAPI 0.19.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -115,9 +115,20 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
-ABI97 (`fix/ds-base`, the RAM namespace's capacity, paired with OS
-`feat/ds-base`) changes exported declarations against ABI96
-(`git diff 566fd4c.. -- include/`): in `ok/fs/vfs.hpp` `max_ram_nodes` grows
+ABI97 (`feat/ds-abs-input`, absolute pointers for the desktop session, paired
+with OS `feat/ds-input`) changes exported declarations against ABI96
+(`git diff 566fd4c.. -- include/`). Public UAPI 0.19.0.
+
+- `ok/display/device.hpp`: the new `display::InputAxis` and the virtual
+  `InputDevice::axis(u16)`, appended after `deactivate` with a default that
+  refuses, so the vtable grows and drivers without absolute axes need no
+  change. `display::Seat` gains `input_axis`.
+- `ok/uapi/input.h`: `struct ok_input_axis_info` (32 bytes) and
+  `OK_INPUT_IOC_GET_AXIS`; every older record, request number and
+  `OK_INPUT_UAPI_VERSION` stay. `OK_UAPI_VERSION_MINOR` is 19.
+
+ABI97 also carries the RAM namespace's capacity (`fix/ds-base`, paired with OS
+`feat/ds-base`), against ABI96: in `ok/fs/vfs.hpp` `max_ram_nodes` grows
 from 128 to 512 and `max_ram_file_buffers` from 32 to 48,
 `max_ram_link_entries` and `ram_runtime_reserve` are new, `RamNode` replaces
 its 64-entry child array with an embedded list record (so `RamNode`,
@@ -125,7 +136,13 @@ its 64-entry child array with an embedded list record (so `RamNode`,
 `filesystem_statistics`. Behaviour visible to native and Linux code: an
 exhausted RAM filesystem or full RAM directory reports ENOSPC instead of
 ENOMEM, and `statfs` works on RAM nodes (`filesystem.md`). No UAPI header
-changes; UAPI stays 0.18.0.
+changes for it.
+
+ABI97 also raises `max_process_fds`, `posix::max_open_files` and
+`max_epoll_entries` from 32 to 64 (`feat/ds-abs-input`): libwayland duplicates
+the descriptor of every event source, so a compositor with eight input devices
+ran out before its first client could pass a buffer. `Process`, `Thread`,
+`EpollObject` and the native `SelectSets` (64-bit masks) change layout.
 
 ABI97 also raises `max_process_fds`, `posix::max_open_files` and
 `max_epoll_entries` from 32 to 64 (`feat/ds-abs-input`): libwayland duplicates
@@ -135,8 +152,8 @@ ran out before its first client could pass a buffer. `Process`, `Thread`,
 
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
-96 and 98, and keep refusing the older values they listed; the compiled
-admission control also refuses 96. The OS requires 97.
+96 and 98, and keep refusing the older values they listed; the UAPI checks
+refuse 0.18 and 0.20. The OS requires 97 and 0.19.0.
 
 ABI96 (`feat/gpu-k2-mmap`, GPU plan stage K2 row 15 and the module file
 small items, paired with OS `feat/gpu-k2-gate`) changes exported declarations
