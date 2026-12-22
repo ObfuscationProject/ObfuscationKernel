@@ -46,6 +46,19 @@ PCI drivers place BARs in the window of `ok/arch/pci_window.hpp`. On x86 it is
 execution backend (i386) and reserved against a firmware RAM claim, because the
 PC boards put no RAM there at any memory size.
 
+The kernel does not check whether firmware put something else there. SeaBIOS
+fills the hole from the top, so small BARs stay clear, but it places a 256 MiB
+BAR (VGA with `vgamem_mb=256`, ivshmem), or the last of three 128 MiB ones, at
+`0xe0000000`, over the window. The distribution's drivers look for that and
+refuse to start (ObfuscationOS `drivers/pci/window.hpp`); another driver has to
+do its own check.
+
+The PC evidence is for SeaBIOS: the `pc` machine, and one x86_64 boot of `q35`,
+whose PCIe configuration space SeaBIOS puts at `0xb0000000`. **UEFI firmware is
+not covered.** The image has only a BIOS boot path, so OVMF does not start it.
+OVMF also puts the q35 configuration space at `0xe0000000..0xefffffff`, over the
+window: a UEFI boot path needs another window first.
+
 LoongArch follows the Linux LoongArch boot convention: a0 = 1 (EFI), a1 = command
 line, a2 = system table. The 64-bit system table signature, table count (at most
 64) and pointer are validated, and exactly one device-tree configuration entry is
