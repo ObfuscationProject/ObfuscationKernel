@@ -19,6 +19,7 @@ struct SignalWaitCodec
     {
         SignalWaitKind kind{};
         sched::SignalMask wanted{};
+        bool keeps_mask{}; // pause: suspends under the caller's own mask.
         u64 info{};
         bool has_timeout{};
         abi::linux_user::Timespec timeout{};
@@ -31,7 +32,7 @@ struct SignalWaitCodec
     }
     [[nodiscard]] static constexpr SignalWaitKind kind(u32 number)
     {
-        if (is(number, Operation::rt_sigsuspend)) return SignalWaitKind::suspend;
+        if (is(number, Operation::rt_sigsuspend) || is(number, Operation::pause)) return SignalWaitKind::suspend;
         if (is(number, Operation::rt_sigtimedwait) || is(number, Operation::rt_sigtimedwait_time64))
             return SignalWaitKind::timed;
         return SignalWaitKind::none;
@@ -49,6 +50,13 @@ struct SignalWaitCodec
     {
         const auto operation = kind(call.number);
         if (operation == SignalWaitKind::none) return -95;
+        if (is(call.number, Operation::pause))
+        {
+            out = Request{};
+            out.kind = operation;
+            out.keeps_mask = true;
+            return 0;
+        }
         const usize arguments = operation == SignalWaitKind::suspend ? 2 : 4;
         if (call.argument_count < arguments || call.argument_count > call.arguments.size()) return -22;
         if (call.arguments[arguments - 1] != Mask::bytes) return -22;

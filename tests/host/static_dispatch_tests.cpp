@@ -303,7 +303,7 @@ template <usize... Profiles> void test_dispatch_policy_tables(std::index_sequenc
                           O::arch_prctl, O::arm_set_tls,
                           // WP7b: the signal calls, under the signal gate.
                           O::kill, O::tkill, O::tgkill, O::rt_sigaction, O::rt_sigprocmask, O::rt_sigreturn,
-                          O::rt_sigpending, O::rt_sigsuspend, O::rt_sigtimedwait, O::rt_sigtimedwait_time64,
+                          O::rt_sigpending, O::rt_sigsuspend, O::pause, O::rt_sigtimedwait, O::rt_sigtimedwait_time64,
                           O::sigaltstack})
         check(policy::linux_unlocked(op));
     for (const auto op : {O::clone, O::fork, O::execve, O::exit_group, O::wait4, O::waitid, O::timer_settime,

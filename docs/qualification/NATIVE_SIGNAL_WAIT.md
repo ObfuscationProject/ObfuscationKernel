@@ -3,7 +3,10 @@
 The existing private Debug signal service implements `rt_sigsuspend`,
 `rt_sigtimedwait` and the available `rt_sigtimedwait_time64` syscall numbers on
 all ten architecture profiles. The ordinary bootstrap still returns ENOSYS.
-Old non-RT suspend, new signal sources, job control, SMP and production signal
+`pause`, which the six older ABIs have (i386, x86_64, arm32, mips, mips64,
+ppc), is the suspend wait under the caller's own mask: it reads no argument and
+returns only EINTR, after a handler. The other four have no number for it, and
+their libc uses `ppoll` without descriptors. Old non-RT suspend, new signal sources, job control, SMP and production signal
 enablement remain separate work.
 
 `src/user/signals/wait_codec.hpp` copies masks and time inputs using the target
