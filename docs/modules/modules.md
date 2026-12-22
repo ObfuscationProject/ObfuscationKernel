@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 95`;
+- `abi_version`, currently `kernel_module_abi_version == 97`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 95 with public UAPI 0.18.0 and SDK manifest
+The current contract is module ABI 97 with public UAPI 0.19.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,23 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI97 (`feat/ds-abs-input`, absolute pointers for the desktop session, paired
+with OS `feat/ds-input`) changes exported declarations against ABI96
+(`git diff 566fd4c.. -- include/`). Public UAPI 0.19.0.
+
+- `ok/display/device.hpp`: the new `display::InputAxis` and the virtual
+  `InputDevice::axis(u16)`, appended after `deactivate` with a default that
+  refuses, so the vtable grows and drivers without absolute axes need no
+  change. `display::Seat` gains `input_axis`.
+- `ok/uapi/input.h`: `struct ok_input_axis_info` (32 bytes) and
+  `OK_INPUT_IOC_GET_AXIS`; every older record, request number and
+  `OK_INPUT_UAPI_VERSION` stay. `OK_UAPI_VERSION_MINOR` is 19.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 97, refuse 84 to
+96 and 98, and keep refusing the older values they listed; the UAPI checks
+refuse 0.18 and 0.20. The OS requires 97 and 0.19.0.
 
 ABI96 (`feat/gpu-k2-mmap`, GPU plan stage K2 row 15 and the module file
 small items, paired with OS `feat/gpu-k2-gate`) changes exported declarations
