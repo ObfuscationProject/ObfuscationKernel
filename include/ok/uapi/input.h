@@ -15,6 +15,8 @@
  * queued, with it EAGAIN. poll/select report POLLIN when an event is queued
  * and POLLERR to a process without the lease, whose read gets EACCES. Events
  * that arrive while nobody holds the lease are discarded when it is acquired.
+ * An absolute device (OK_INPUT_TYPE_ABS) reports positions in its own units;
+ * OK_INPUT_IOC_GET_AXIS gives the range a reader scales them by.
  * Ctrl+Alt+Backspace on any seat input device makes the kernel revoke the
  * lease (OK_DISPLAY_EVENT_LEASE_REVOKED, ok/uapi/display.h).
  */
@@ -71,7 +73,21 @@ struct ok_input_device_info {
     char name[OK_INPUT_DEVICE_NAME_CAPACITY]; /* the driver's device, e.g. "virtio-input0" */
 };
 
+/* The range of one absolute axis (public UAPI 0.19.0). The caller sets size
+ * and axis; the kernel fills the rest: positions run from minimum to maximum,
+ * both included and minimum < maximum. ENOENT: the device does not report
+ * the axis. No lease is needed. A kernel older than 0.19.0 answers ENOTTY. */
+struct ok_input_axis_info {
+    uint32_t size;        /* sizeof(struct ok_input_axis_info) */
+    uint32_t axis;        /* in: OK_INPUT_ABS_* */
+    int32_t minimum;
+    int32_t maximum;
+    uint32_t resolution;  /* units per millimetre, 0 when the device does not say */
+    uint32_t reserved[3]; /* 0 */
+};
+
 #define OK_INPUT_IOC_GET_INFO 0x6f490001U
+#define OK_INPUT_IOC_GET_AXIS 0x6f490002U
 
 /* Seat leases (/dev/seat0): one process owns display scanout and input
  * delivery at a time. ACQUIRE fails with EBUSY while another live process
