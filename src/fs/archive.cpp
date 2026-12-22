@@ -34,8 +34,10 @@ bool valid_path(std::string_view path)
 Status mount_archive(VirtualFileSystem &vfs, std::span<const std::byte> archive)
 {
     if (archive.size() < 16 || read32(archive, 0) != 0x52414b4fu || read32(archive, 4) != 1 ||
-        read32(archive, 12) != 0 || read32(archive, 8) > max_ram_nodes - 3)
+        read32(archive, 12) != 0)
         return Status::invalid_argument("invalid boot archive header");
+    if (read32(archive, 8) > max_ram_nodes - ram_runtime_reserve)
+        return Status::no_space("boot archive leaves too few RAM nodes for the running system");
     const auto count = read32(archive, 8);
     // Validate the entire input before exposing any of its files.
     for (unsigned pass = 0; pass < 2; ++pass)

@@ -40,8 +40,17 @@ Metadata carries Unix type/permission bits, uid/gid, link count, block size and
 allocated block count. The POSIX service checks effective uid/gid permissions;
 create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
-the RAM tree has 128 nodes, 32 writable payload buffers of 4096 bytes, and at
-most 64 children per directory. RAM, SimpleFS, boot-archive and FAT names
+the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
+payload buffers of 4096 bytes, with at most 64 children per directory. A
+directory entry is a list record embedded in its node (320 bytes per
+node on LP64); only a further hard link takes one of 64 pooled records.
+Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
+reports the free nodes and buffers. The boot archive may take at most
+`max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot
+beyond that, so that userland keeps room for sockets and runtime directories.
+Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
+105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
+failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
 are limited to 31 bytes (`max_path_segment`); a longer valid component is
 ENAMETOOLONG there, for lookups as for creations.
 

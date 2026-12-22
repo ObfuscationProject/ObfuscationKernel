@@ -42,8 +42,17 @@ inline constexpr usize name_capacity = max_name_length + 1;
 // overflow. 32 entries of 255-byte names keep a page (12.6 KiB) near the old
 // 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
 inline constexpr usize directory_listing_capacity = 32;
-inline constexpr usize max_ram_nodes = 128;
-inline constexpr usize max_ram_file_buffers = 32;
+// The RAM namespace's pools, shared by every RAM filesystem of one VFS.
+// Exhaustion is ENOSPC, as on tmpfs. A node takes 320 bytes on LP64: its
+// directory entry is embedded, and only a further hard link takes one of
+// max_ram_link_entries.
+inline constexpr usize max_ram_nodes = 512;
+inline constexpr usize max_ram_link_entries = 64;
+inline constexpr usize max_ram_file_buffers = 48;
+// Nodes the boot archive must leave for the running system: sockets, runtime
+// directories, module mounts and boot-time files. A larger archive is refused
+// at boot instead of starving userland later.
+inline constexpr usize ram_runtime_reserve = 256;
 inline constexpr usize max_child_nodes = 64;
 inline constexpr usize max_file_data = 4096;
 
@@ -532,6 +541,7 @@ class RamNode final : public Node
     [[nodiscard]] Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
     [[nodiscard]] Result<DirectoryListing> list_from(usize start,
         DirectoryReadIntent = DirectoryReadIntent::access) const override;
+    [[nodiscard]] Result<FilesystemStatistics> filesystem_statistics() const override;
     [[nodiscard]] FileBuffer *writable_storage() const
     {
         return data_;
@@ -552,14 +562,23 @@ class RamNode final : public Node
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
     Result<Node *> with_child_identity(std::string_view child, Operation &&operation);
-    [[nodiscard]] usize child_index(std::string_view name) const;
-    [[nodiscard]] Node *find_child(std::string_view child);
-    void erase_child(usize index);
+    // One name in a directory, on the directory's list in creation order.
+    // `node` is null exactly while the entry is free. Entries change under
+    // ram_topology and the directory's lock; configuring a node leaves its own
+    // entry alone, so a read-only replacement keeps its place.
     struct Child
     {
         FixedString<max_path_segment> name{};
         RamNode *node{nullptr};
+        Child *next{nullptr};
     };
+    [[nodiscard]] Child *child_entry(std::string_view name) const;
+    [[nodiscard]] Node *find_child(std::string_view child);
+    // A free entry for a new name of `child`: its embedded one, or for a
+    // further hard link one of the VFS's pool. Null when that is exhausted.
+    [[nodiscard]] Child *free_entry(RamNode &child);
+    void append_child(Child &entry, std::string_view name, RamNode &child);
+    void unlink_child(Child &entry);
     VirtualFileSystem *owner_{nullptr};
     RamNode *parent_{nullptr};
     u32 references_{0};
@@ -570,7 +589,9 @@ class RamNode final : public Node
     FileBuffer *data_{nullptr};
     std::span<const std::byte> readonly_data_{};
     bool readonly_{false};
-    std::array<Child, max_child_nodes> children_{};
+    Child entry_{};
+    Child *first_child_{nullptr};
+    Child *last_child_{nullptr};
     usize child_count_{0};
     mutable smp::SpinLock lock_{};
 };
@@ -775,6 +796,7 @@ class VirtualFileSystem final
     [[nodiscard]] Result<bool> protects_mount(Node &node);
     [[nodiscard]] Node *lookup_unlocked(std::string_view path, usize *mount_id = nullptr);
     [[nodiscard]] RamNode *allocate_node(std::string_view name, NodeType type, bool readonly = false);
+    [[nodiscard]] FilesystemStatistics ram_statistics() const;
     [[nodiscard]] FileBuffer *allocate_file_buffer(NodeType type);
     void release_file_buffer(FileBuffer *buffer);
     [[nodiscard]] Node *parent_for(std::string_view path, FixedString<name_capacity> &leaf,
@@ -802,6 +824,7 @@ class VirtualFileSystem final
     IdentitySequence<> inode_sequence_{};
     FileSystemMode mode_{FileSystemMode::ram_only};
     std::array<RamNode, max_ram_nodes> nodes_{};
+    std::array<RamNode::Child, max_ram_link_entries> link_entries_{}; // under ram_topology_
     std::array<FileBuffer, max_ram_file_buffers> file_buffers_{};
     std::array<bool, max_ram_file_buffers> file_buffer_used_{};
     RamNode *root_{nullptr};
@@ -809,7 +832,7 @@ class VirtualFileSystem final
     mutable u64 operation_serial_{};
     // The vfs_namespace gate: mounts_ and mount crossing (spec 2, rank 14).
     mutable smp::SharedGate<smp::LockRank::vfs_namespace> namespace_{};
-    // The RAM filesystems' topology (RamNode parent_ and children arrays;
+    // The RAM filesystems' topology (RamNode parent_ and entry lists;
     // create, unlink, rename and link), taken by every lookup step that
     // retains a child. One lock for every RAM tree of this VFS.
     mutable smp::RankedSpinLock<smp::LockRank::ram_topology> ram_topology_{};

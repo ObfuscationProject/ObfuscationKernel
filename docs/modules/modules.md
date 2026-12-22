@@ -115,6 +115,23 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 
 ## ABI history
 
+ABI97 (`fix/ds-base`, the RAM namespace's capacity, paired with OS
+`feat/ds-base`) changes exported declarations against ABI96
+(`git diff 566fd4c.. -- include/`): in `ok/fs/vfs.hpp` `max_ram_nodes` grows
+from 128 to 512 and `max_ram_file_buffers` from 32 to 48,
+`max_ram_link_entries` and `ram_runtime_reserve` are new, `RamNode` replaces
+its 64-entry child array with an embedded list record (so `RamNode`,
+`VirtualFileSystem` and `Kernel` change layout) and gains
+`filesystem_statistics`. Behaviour visible to native and Linux code: an
+exhausted RAM filesystem or full RAM directory reports ENOSPC instead of
+ENOMEM, and `statfs` works on RAM nodes (`filesystem.md`). No UAPI header
+changes; UAPI stays 0.18.0.
+
+Every exported marker, the exporter's validators and manifest, the
+compile-time assertions and the SDK contract tests move to 97, refuse 84 to
+96 and 98, and keep refusing the older values they listed; the compiled
+admission control also refuses 96. The OS requires 97.
+
 ABI96 (`feat/gpu-k2-mmap`, GPU plan stage K2 row 15 and the module file
 small items, paired with OS `feat/gpu-k2-gate`) changes exported declarations
 against ABI95 (`git diff 91e4b58.. -- include/`, main with `feat/gpu-k2`).

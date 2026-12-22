@@ -151,7 +151,7 @@ Status RamNode::configure_locked(std::string_view name, NodeType type, FileBuffe
     child_count_ = 0;
     references_ = 0;
     parent_ = nullptr;
-    children_ = {};
+    first_child_ = last_child_ = nullptr;
     return Status::success();
 }
 
@@ -215,18 +215,42 @@ class TopologyGuard final
 };
 } // namespace
 
-usize RamNode::child_index(std::string_view name) const
+RamNode::Child *RamNode::child_entry(std::string_view name) const
 {
-    for (usize i = 0; i < child_count_; ++i)
-        if (children_[i].name.view() == name)
-            return i;
-    return child_count_;
+    for (auto *entry = first_child_; entry; entry = entry->next)
+        if (entry->name.view() == name)
+            return entry;
+    return nullptr;
 }
-void RamNode::erase_child(usize index)
+RamNode::Child *RamNode::free_entry(RamNode &child)
 {
-    for (usize i = index; i + 1 < child_count_; ++i)
-        children_[i] = children_[i + 1];
-    children_[--child_count_] = {};
+    if (!child.entry_.node)
+        return &child.entry_;
+    if (owner_)
+        for (auto &entry : owner_->link_entries_)
+            if (!entry.node)
+                return &entry;
+    return nullptr;
+}
+void RamNode::append_child(Child &entry, std::string_view name, RamNode &child)
+{
+    static_cast<void>(entry.name.assign(name));
+    entry.node = &child;
+    entry.next = nullptr;
+    (last_child_ ? last_child_->next : first_child_) = &entry;
+    last_child_ = &entry;
+    ++child_count_;
+}
+void RamNode::unlink_child(Child &entry)
+{
+    Child *previous = nullptr;
+    for (auto *current = first_child_; current != &entry; current = current->next)
+        previous = current;
+    (previous ? previous->next : first_child_) = entry.next;
+    if (last_child_ == &entry)
+        last_child_ = previous;
+    entry = {};
+    --child_count_;
 }
 bool RamNode::reusable() const
 {
@@ -271,12 +295,14 @@ Status RamNode::attach_child(RamNode &child, std::string_view name)
         return Status::invalid_argument("invalid directory entry");
     if (auto status = ram_component(name, "invalid directory entry"); !status)
         return status;
-    if (child_index(name) != child_count_)
+    if (child_entry(name))
         return Status::already_exists("directory entry exists");
-    if (child_count_ == children_.size())
-        return Status::no_memory("directory child capacity exceeded");
-    static_cast<void>(children_[child_count_].name.assign(name));
-    children_[child_count_++].node = &child;
+    if (child_count_ == max_child_nodes)
+        return Status::no_space("directory child capacity exceeded");
+    auto *entry = free_entry(child);
+    if (!entry)
+        return Status::no_space("RAM hard link entry pool exhausted");
+    append_child(*entry, name, child);
     if (child.metadata_.type == NodeType::directory)
     {
         ++metadata_.link_count;
@@ -290,10 +316,10 @@ Status RamNode::detach_child(std::string_view name)
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
         return Status::not_directory("parent is not a directory");
-    const auto index = child_index(name);
-    if (index == child_count_)
+    auto *entry = child_entry(name);
+    if (!entry)
         return Status::not_found("directory child not found");
-    auto &child = *children_[index].node;
+    auto &child = *entry->node;
     {
         smp::ScopedSpinLock child_guard(child.lock_);
         if (child.metadata_.type == NodeType::directory)
@@ -307,7 +333,7 @@ Status RamNode::detach_child(std::string_view name)
         else
             --child.metadata_.link_count;
     }
-    erase_child(index);
+    unlink_child(*entry);
     return Status::success();
 }
 Status RamNode::link(std::string_view name, Node &target)
@@ -326,14 +352,16 @@ Status RamNode::link(std::string_view name, Node &target)
         return Status::not_directory("destination is not a directory");
     if (!metadata_.link_count || !inode.metadata_.link_count)
         return Status::not_found("hard link references an unlinked node");
-    if (child_index(name) != child_count_)
+    if (child_entry(name))
         return Status::already_exists("hard link name exists");
     if (inode.metadata_.link_count == ~u32{0})
         return Status::link_limit("RAM link count exceeded");
-    if (child_count_ == children_.size())
-        return Status::no_memory("directory child capacity exceeded");
-    static_cast<void>(children_[child_count_].name.assign(name));
-    children_[child_count_++].node = &inode;
+    if (child_count_ == max_child_nodes)
+        return Status::no_space("directory child capacity exceeded");
+    auto *entry = free_entry(inode);
+    if (!entry)
+        return Status::no_space("RAM hard link entry pool exhausted");
+    append_child(*entry, name, inode);
     ++inode.metadata_.link_count;
     return Status::success();
 }
@@ -369,12 +397,12 @@ Status RamNode::rename(std::string_view old_name, Node &destination, std::string
         return Status::not_directory("rename parent is not a directory");
     if (!metadata_.link_count || !new_parent.metadata_.link_count)
         return Status::not_found("rename parent was removed");
-    auto source_index = child_index(old_name);
-    if (source_index == child_count_)
+    auto *source_entry = child_entry(old_name);
+    if (!source_entry)
         return Status::not_found("rename source is missing");
-    auto *source = children_[source_index].node;
-    auto target_index = new_parent.child_index(new_name);
-    auto *target = target_index == new_parent.child_count_ ? nullptr : new_parent.children_[target_index].node;
+    auto *source = source_entry->node;
+    auto *target_entry = new_parent.child_entry(new_name);
+    auto *target = target_entry ? target_entry->node : nullptr;
     if (source == target)
         return Status::success(); // POSIX leaves both names when they name one inode.
     const bool directory = source->type() == NodeType::directory;
@@ -391,8 +419,8 @@ Status RamNode::rename(std::string_view old_name, Node &destination, std::string
         if (directory && target->child_count_)
             return Status::not_empty("replacement directory is not empty");
     }
-    else if (&new_parent != this && new_parent.child_count_ == new_parent.children_.size())
-        return Status::no_memory("destination directory is full");
+    else if (&new_parent != this && new_parent.child_count_ == max_child_nodes)
+        return Status::no_space("destination directory is full");
     if (target)
     {
         smp::ScopedSpinLock target_guard(target->lock_);
@@ -404,18 +432,15 @@ Status RamNode::rename(std::string_view old_name, Node &destination, std::string
         }
         else
             --target->metadata_.link_count;
-        new_parent.erase_child(target_index);
-        if (&new_parent == this)
-            source_index = child_index(old_name);
+        new_parent.unlink_child(*target_entry);
     }
     if (&new_parent == this)
-        static_cast<void>(children_[source_index].name.assign(new_name));
+        static_cast<void>(source_entry->name.assign(new_name));
     else
     {
-        auto &entry = new_parent.children_[new_parent.child_count_++];
-        static_cast<void>(entry.name.assign(new_name));
-        entry.node = source;
-        erase_child(source_index);
+        // The entry itself moves, so a rename never needs a free one.
+        unlink_child(*source_entry);
+        new_parent.append_child(*source_entry, new_name, *source);
         if (directory)
         {
             --metadata_.link_count;
@@ -546,10 +571,10 @@ Result<FixedString<96>> RamNode::directory_path(const Node &root) const
         if (!parent)
             return Status::not_found("directory is outside this root");
         std::string_view name;
-        for (usize i = 0; i < parent->child_count_; ++i)
-            if (parent->children_[i].node == current)
+        for (const auto *entry = parent->first_child_; entry; entry = entry->next)
+            if (entry->node == current)
             {
-                name = parent->children_[i].name.view();
+                name = entry->name.view();
                 break;
             }
         if (name.empty())
@@ -573,14 +598,8 @@ Node *RamNode::find_child(std::string_view child)
         return this;
     if (child == "..")
         return parent_ ? parent_ : (name_.view() == "/" ? this : nullptr);
-    for (usize i = 0; i < child_count_; ++i)
-    {
-        if (children_[i].name.view() == child)
-        {
-            return children_[i].node;
-        }
-    }
-    return nullptr;
+    auto *entry = child_entry(child);
+    return entry ? entry->node : nullptr;
 }
 
 template <typename Operation>
@@ -713,16 +732,44 @@ Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent) co
     }
     Result<DirectoryListing> result{std::in_place};
     auto &listing = result.value();
-    for (usize i = start; i < child_count_ && listing.count < listing.entries.size(); ++i)
+    usize index = 0;
+    for (const auto *child = first_child_; child && listing.count < listing.entries.size(); child = child->next)
     {
+        if (index++ < start)
+            continue;
         auto &entry = listing.entries[listing.count++];
-        if (auto status = entry.name.assign(children_[i].name.view()); !status.ok())
+        if (auto status = entry.name.assign(child->name.view()); !status.ok())
         {
             return status;
         }
-        entry.metadata = children_[i].node->metadata();
+        entry.metadata = child->node->metadata();
     }
     return result;
+}
+
+// The pools are shared by every RAM filesystem of the VFS, so each reports the
+// same counts, as `df -i /tmp` shows them.
+Result<FilesystemStatistics> RamNode::filesystem_statistics() const
+{
+    if (!owner_)
+        return Status::unsupported("RAM node has no owning filesystem");
+    return owner_->ram_statistics();
+}
+
+FilesystemStatistics VirtualFileSystem::ram_statistics() const
+{
+    smp::ScopedSpinLock pool(ram_pool_);
+    FilesystemStatistics out{.type = 0x01021994, .block_size = max_file_data, .blocks = max_ram_file_buffers,
+                             .files = max_ram_nodes, .name_max = max_path_segment - 1};
+    for (const auto &node : nodes_)
+        out.free_files += node.reusable();
+    for (const bool used : file_buffer_used_)
+        out.free_blocks += !used;
+    // A closed, unlinked file's buffer is reclaimed by the next allocation.
+    for (const auto &node : nodes_)
+        out.free_blocks += node.data_ && node.reusable();
+    out.available_blocks = out.free_blocks;
+    return out;
 }
 
 Result<u64> VirtualFileSystem::enter_operation(OperationContention *contention, OperationMode mode) const
@@ -928,10 +975,9 @@ VirtualFileSystem::~VirtualFileSystem()
 
 RamNode *VirtualFileSystem::ram_node(Node *node)
 {
-    for (auto &candidate : nodes_)
-        if (&candidate == node)
-            return &candidate;
-    return nullptr;
+    // Node is RamNode's only base, at offset zero.
+    const auto offset = reinterpret_cast<uptr>(node) - reinterpret_cast<uptr>(nodes_.data());
+    return offset < sizeof(nodes_) && offset % sizeof(RamNode) == 0 ? &nodes_[offset / sizeof(RamNode)] : nullptr;
 }
 
 Status VirtualFileSystem::mount_borrowed(std::string_view path, Node &root)
@@ -1092,7 +1138,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_owned(std::string_view path,
         FixedString<256> mount_path;
         if (auto status = mount_path.assign(path); !status) return status;
         auto *root = allocate_node("/", NodeType::directory);
-        if (!root) return Status::no_memory("RAM mount node pool exhausted");
+        if (!root) return Status::no_space("RAM mount node pool exhausted");
         static_cast<void>(root->chmod(mode));
         static_cast<void>(root->chown(uid, gid));
         if (auto status = root->retain(); !status)
@@ -1120,34 +1166,38 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_owned(std::string_view path,
 
 Status VirtualFileSystem::retire_ram_tree(RamNode &root)
 {
-    std::array<RamNode *, max_ram_nodes> directories{};
+    // Pool indices, not pointers: this list lives on the kernel stack.
+    static_assert(max_ram_nodes <= 0xffff);
+    std::array<u16, max_ram_nodes> directories{};
+    const auto index_of = [&](const RamNode &node) { return static_cast<u16>(&node - nodes_.data()); };
     usize count = 1;
-    directories[0] = &root;
+    if (!ram_node(&root)) return Status::unsupported("RAM mount root is a foreign node");
+    directories[0] = index_of(root);
     // Validate the bounded tree before removing any entry. Namespace admission
     // excludes topology mutation; no external provider callback is involved.
     for (usize index = 0; index < count; ++index)
     {
-        auto &directory = *directories[index];
+        auto &directory = nodes_[directories[index]];
         smp::ScopedSpinLock guard(directory.lock_);
         if (directory.metadata_.type != NodeType::directory)
             return Status::fault("RAM mount root is not a directory");
-        for (usize child = 0; child < directory.child_count_; ++child)
+        for (const auto *child = directory.first_child_; child; child = child->next)
         {
-            auto *node = ram_node(directory.children_[child].node);
+            auto *node = ram_node(child->node);
             if (!node) return Status::unsupported("RAM mount contains a foreign node");
             if (node->metadata_.type != NodeType::directory) continue;
             for (usize prior = 0; prior < count; ++prior)
-                if (directories[prior] == node)
+                if (directories[prior] == index_of(*node))
                     return Status::fault("RAM mount directory topology is cyclic or aliased");
             if (count == directories.size()) return Status::overflow("RAM mount directory capacity exceeded");
-            directories[count++] = node;
+            directories[count++] = index_of(*node);
         }
     }
     while (count)
     {
-        auto &directory = *directories[--count];
-        while (directory.child_count_)
-            if (auto status = directory.detach_child(directory.children_[0].name.view()); !status) return status;
+        auto &directory = nodes_[directories[--count]];
+        while (directory.first_child_)
+            if (auto status = directory.detach_child(directory.first_child_->name.view()); !status) return status;
     }
     smp::ScopedSpinLock guard(root.lock_);
     root.metadata_.link_count = 0;
@@ -1529,7 +1579,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(const ResolveContext &c
     }
     auto *node = allocate_node(resolved.leaf.view(), type);
     if (!node)
-        return Status::no_memory("RAM VFS node pool exhausted");
+        return Status::no_space("RAM VFS node pool exhausted");
     static_cast<void>(node->chmod(mode));
     static_cast<void>(node->chown(uid, gid));
     if (type == NodeType::symlink)
@@ -1609,7 +1659,7 @@ Status VirtualFileSystem::import_archive_directory(std::string_view path, u32 mo
                 if (found.status().code() != StatusCode::not_found) return found.status();
                 if (!final) return Status::not_found("archive directory parent is absent");
                 auto *node = allocate_node(segment, NodeType::directory);
-                if (!node) return Status::no_memory("RAM VFS node pool exhausted");
+                if (!node) return Status::no_space("RAM VFS node pool exhausted");
                 auto status = node->chmod(mode);
                 if (status.ok()) status = node->chown(default_uid, default_gid);
                 if (status.ok()) status = parent->attach_child(*node);
@@ -1670,7 +1720,7 @@ Status VirtualFileSystem::create_readonly_file(std::string_view path, std::span<
     }
     auto *node = allocate_node(leaf.view(), NodeType::regular, true);
     if (!node)
-        return Status::no_memory("RAM VFS node pool exhausted");
+        return Status::no_space("RAM VFS node pool exhausted");
     auto status = node->configure_readonly(leaf.view(), data, mode);
     if (status.ok())
         status = ram_parent->attach_child(*node);
