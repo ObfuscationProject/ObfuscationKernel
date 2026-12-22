@@ -2044,6 +2044,10 @@ bool step(Kernel &kernel)
             }
         }
     }
+    // A poll that re-armed and was ready at arm_poll's own check completed its
+    // new wait, which leaves this thread runnable: it runs on here, so it is
+    // running again. One that stays armed is blocked, with its call pending.
+    static_cast<void>(kernel.scheduler().resume_current(cpu));
     // A syscall the frozen check kept (spec 4.8) is dispatched as the trap it
     // was: never with a stored result, and with that trap's delay-slot
     // exclusion.

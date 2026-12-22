@@ -262,8 +262,8 @@ void runtime_poll(Kernel &kernel,sched::ProcessId pid)
     native::started=true;native::runtime_kernel=&kernel;mock::entries=0;mock::now=5000000000;
     auto pair=kernel.posix().pipe();CHECK(pair);const auto rd=pair.value()[0],wr=pair.value()[1];
     const auto reader=process->fd_table().entry(rd)->description,writer=process->fd_table().entry(wr)->description;
-    auto begin=[&](int count,i64 ns) {
-        const ok_pollfd item{rd,1,99};std::memcpy(mock::memory.data(),&item,sizeof(item));
+    auto begin=[&](int count,i64 ns,i32 fd=-1) {
+        const ok_pollfd item{fd<0?rd:fd,1,99};std::memcpy(mock::memory.data(),&item,sizeof(item));
         const posix::ClockTime time{0,ns};std::memcpy(mock::memory.data()+128,&time,sizeof(time));
         thread.native_frame={};thread.native_frame.registers[14]=271;thread.native_frame.registers[9]=hw::user_begin;
         thread.native_frame.registers[10]=count;thread.native_frame.registers[11]=hw::user_begin+128;
@@ -289,7 +289,30 @@ void runtime_poll(Kernel &kernel,sched::ProcessId pid)
     mock::now+=17;CHECK(native::step(kernel) && mock::entries==3 && !thread.syscall_pending);
     CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().error==14);
     std::memcpy(&remaining,mock::memory.data()+128,sizeof(remaining));CHECK(!remaining.seconds && !remaining.nanoseconds);
-    mock::readonly_begin=mock::readonly_end=0;CHECK(kernel.posix().activate(pid));begin(1,17);
+    mock::readonly_begin=mock::readonly_end=0;
+    // A woken poll whose source is ready again only at the check after its
+    // re-arm: a timerfd that expires at one clock read of the resume after
+    // another, so one of them is that check. The poll completes in the same
+    // step and the thread enters user mode; it was killed there while still
+    // marked runnable.
+    CHECK(kernel.posix().activate(pid));
+    const auto timer=native::desktop_timerfd_create(kernel,pid,1,true,true);CHECK(timer>=0);
+    const auto expiry=process->fd_table().entry(static_cast<i32>(timer))->description;
+    for (u64 read=1;read<=12;++read)
+    {
+        CHECK(kernel.posix().activate(pid));
+        CHECK(kernel.scheduler().timerfd_settime(expiry,mock::now,mock::now+read*1000-500,0));
+        begin(1,900000000,static_cast<i32>(timer));
+        CHECK(kernel.scheduler().complete_wait(thread.wait_registration.ticket(),sched::WaitCompletion::ready));
+        const auto entries=mock::entries;mock::clock_step=1000;
+        for (usize step=0;step<32 && mock::entries==entries;++step)
+            CHECK(native::step(kernel) && native::runtime_status() && kernel.scheduler().find(pid) && thread.native_active);
+        mock::clock_step=0;mock::now+=100000;
+        CHECK(mock::entries==entries+1 && !thread.syscall_pending);
+        CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().value==1);
+    }
+    CHECK(kernel.posix().activate(pid) && kernel.posix().close(static_cast<i32>(timer)));
+    begin(1,17);
     CHECK(kernel.scheduler().open_description(reader)->references==2);native::release_process(kernel,pid);
     CHECK(native::poll_waits[0].pid==0 && !thread.native_active && kernel.scheduler().open_description(reader)->references==1);
     CHECK(native::entry_stacks.accounting().leased_slots==0 && native::runtime_status());
