@@ -430,6 +430,11 @@ template <typename Pcb, typename Tcb> struct BasicCpuSlot
     Tcb *thread{};
     u64 dispatches{};
     u64 busy_dispatches{};
+    // Accounting-clock time (SchedulerState::set_accounting_clock): when the
+    // running thread was put on this CPU, and all time threads spent on it.
+    // Written by this CPU; read by others through relaxed word loads.
+    u64 since_ns{};
+    u64 busy_ns{};
 
     [[nodiscard]] bool occupied() const { return tid != 0; }
 };

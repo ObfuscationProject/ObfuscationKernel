@@ -206,6 +206,8 @@ Result<ProcessId> SchedulerState::create_process_with_pid(ProcessId pid, std::st
     auto &process = slot->pcb;
     process = ProcessControlBlock{pid, validated_name.view()};
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
+    process.start_ns_ = accounting_now();
+    ++created_processes_;
     process.threads_[0] = ThreadControlBlock{
         .tid = process.pid(),
         .owner = process.pid(),
@@ -1200,6 +1202,13 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
+        if (const auto now = accounting_now(); now > current.since_ns)
+        {
+            const auto ran = now - current.since_ns;
+            slot.pcb.cpu_ns_ += ran;
+            __atomic_store_n(&current.busy_ns, current.busy_ns + ran, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&current.since_ns, u64{0}, __ATOMIC_RELAXED);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running) thread->state = ProcessState::runnable;
@@ -1214,6 +1223,33 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             ProcessPin::free_locked(slot);
     }
     notify_cpu(placed);
+}
+
+u64 SchedulerState::process_cpu_ns(const ProcessControlBlock &process)
+{
+    if (!in_table(process)) return process.cpu_ns_;
+    auto &slot = task_slot(process);
+    // Occupying and leaving a CPU hold this lock, so no part counts twice.
+    TaskHold hold{slot};
+    u64 total = process.cpu_ns_;
+    const auto now = accounting_now();
+    for (const auto &thread : process.live_threads())
+    {
+        if (thread.on_cpu >= smp::max_cpus) continue;
+        const auto since = __atomic_load_n(&cpu_slots_[thread.on_cpu].since_ns, __ATOMIC_RELAXED);
+        if (since && now > since) total += now - since;
+    }
+    return total;
+}
+
+u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
+{
+    if (cpu >= cpu_slots_.size()) return 0;
+    const auto &current = cpu_slots_[cpu];
+    // Another CPU may switch between the two loads: off by that one stretch.
+    const auto busy = __atomic_load_n(&current.busy_ns, __ATOMIC_RELAXED);
+    const auto since = __atomic_load_n(&current.since_ns, __ATOMIC_RELAXED), now = accounting_now();
+    return since && now > since ? busy + (now - since) : busy;
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock &process, ThreadControlBlock &thread)
@@ -1265,6 +1301,7 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot &slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
+    __atomic_store_n(&current.since_ns, accounting_now(), __ATOMIC_RELAXED);
     ++current.dispatches;
     if (account_cpu) ++current.busy_dispatches;
 }
@@ -1883,6 +1920,9 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         return child_pid.status();
     }
     auto *child = find(child_pid.value());
+    child->command_name_ = source->command_name_;
+    child->command_line_ = source->command_line_;
+    child->command_line_size_ = source->command_line_size_;
     release_resources(child->resources());
     // Native runtime materializes distinct mappings and tables before it makes
     // the child runnable. Copy only the scalar and retained scheduler resources.

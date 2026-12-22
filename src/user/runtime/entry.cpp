@@ -1052,6 +1052,11 @@ Status start(Kernel &kernel, fs::BootArchive archive)
 #endif
     if (auto status = arch::initialize_clock(); !status.ok())
         return status;
+    // CPU time (docs/modules/procfs.md) counts from here on.
+    kernel.scheduler().set_accounting_clock([]() noexcept -> u64 {
+        const auto now = arch::monotonic_nanoseconds();
+        return now ? now.value() : 0;
+    });
     // A missing RTC does not prevent boot. The first anchor attempt is terminal
     // for this boot, and fork/exec never repeat it or substitute monotonic time.
     const auto realtime_status = arch::initialize_realtime();
