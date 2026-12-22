@@ -112,12 +112,17 @@ struct MemoryLimit
 [[nodiscard]] inline MemoryLimit memory_limit(const QualifiedBootMemory &qualified)
 {
     MemoryLimit limit;
+    const auto window = qualified.policy().accessible;
     for (const auto range : qualified.managed())
         limit.found += range.size;
     for (const auto &excluded : qualified.excluded())
     {
         limit.found += excluded.range.size;
-        if (excluded.reason != ExclusionReason::reserved && excluded.reason != ExclusionReason::page_edge)
+        // Reserved RAM counts too when it is outside the window: on ppc the
+        // PCI hole covers a part of a large machine's RAM.
+        const bool outside = excluded.range.address < window.address ||
+                             excluded.range.address - window.address >= window.size;
+        if (outside || (excluded.reason != ExclusionReason::reserved && excluded.reason != ExclusionReason::page_edge))
             limit.ignored += excluded.range.size;
     }
     return limit;

@@ -395,6 +395,25 @@ void riscv_entry_reach()
         CHECK(range.address + range.size <= 0xfffff000);
 }
 
+// ppc with 4 GiB: the PCI hole reserves 256 MiB of the RAM outside the initial
+// mapping, and they are as unused as the rest of it.
+void ppc_limit_counts_the_pci_hole()
+{
+    auto source = std::make_unique<FirmwareMemory>();
+    source->source = {ppc, BootProtocol::epapr, FirmwareFormat::fdt};
+    source->source.initial_mapping_end = 0x10000000;
+    source->source_storage = {0x8100000, 0x2000};
+    source->fdt.ram_count = 1;
+    source->fdt.ram[0] = {0, 0x100000000ULL};
+    QemuEntryMemoryPlan plan;
+    CHECK(kernel_memory_plan<ppc>(*source, {0x1000000, 0x5900000}, {0x6000000, 0x100000}, plan));
+    auto scratch = std::make_unique<QualifiedBootMemory>(), qualified = std::make_unique<QualifiedBootMemory>();
+    CHECK(qualify_boot_memory(*source, {plan.reservations.begin(), plan.reservations.size()}, plan.policy, *scratch,
+                              *qualified));
+    CHECK(memory_limit(*qualified).found == 0x100000000ULL);
+    CHECK(memory_limit(*qualified).ignored == 0xf0000000ULL);
+}
+
 void loongarch_kernel_map()
 {
     auto source = std::make_unique<FirmwareMemory>();
@@ -428,6 +447,7 @@ int main()
     x86_driver_window<i386>();
     x86_driver_window<x86_64>();
     riscv_entry_reach();
+    ppc_limit_counts_the_pci_hole();
     loongarch_kernel_map();
     std::puts("OK_HOST boot_memory efi=pass malta=pass kernel_plan=pass kernel_map=pass");
     return 0;
