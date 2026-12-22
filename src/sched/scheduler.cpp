@@ -1195,6 +1195,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     if (!process) return;
     if (!in_table(*process))
     {
+        current.times.write({.since_ns = 0, .busy_ns = current.times.read().busy_ns});
         if (thread && thread->tid == tid && thread->on_cpu == cpu) thread->on_cpu = no_cpu;
         return;
     }
@@ -1202,13 +1203,11 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
-        if (const auto now = accounting_now(); now > current.since_ns)
-        {
-            const auto ran = now - current.since_ns;
-            slot.pcb.cpu_ns_ += ran;
-            __atomic_store_n(&current.busy_ns, current.busy_ns + ran, __ATOMIC_RELAXED);
-        }
-        __atomic_store_n(&current.since_ns, u64{0}, __ATOMIC_RELAXED);
+        const auto times = current.times.read();
+        const auto now = accounting_now();
+        const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
+        slot.pcb.cpu_ns_ += ran;
+        current.times.write({.since_ns = 0, .busy_ns = times.busy_ns + ran});
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running) thread->state = ProcessState::runnable;
@@ -1236,7 +1235,7 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock &process)
     for (const auto &thread : process.live_threads())
     {
         if (thread.on_cpu >= smp::max_cpus) continue;
-        const auto since = __atomic_load_n(&cpu_slots_[thread.on_cpu].since_ns, __ATOMIC_RELAXED);
+        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
         if (since && now > since) total += now - since;
     }
     return total;
@@ -1245,11 +1244,9 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock &process)
 u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
 {
     if (cpu >= cpu_slots_.size()) return 0;
-    const auto &current = cpu_slots_[cpu];
-    // Another CPU may switch between the two loads: off by that one stretch.
-    const auto busy = __atomic_load_n(&current.busy_ns, __ATOMIC_RELAXED);
-    const auto since = __atomic_load_n(&current.since_ns, __ATOMIC_RELAXED), now = accounting_now();
-    return since && now > since ? busy + (now - since) : busy;
+    const auto times = cpu_slots_[cpu].times.read();
+    const auto now = accounting_now();
+    return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock &process, ThreadControlBlock &thread)
@@ -1301,7 +1298,7 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot &slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
-    __atomic_store_n(&current.since_ns, accounting_now(), __ATOMIC_RELAXED);
+    current.times.write({.since_ns = accounting_now(), .busy_ns = current.times.read().busy_ns});
     ++current.dispatches;
     if (account_cpu) ++current.busy_dispatches;
 }
