@@ -26,7 +26,9 @@ inline constexpr usize max_process_children = 64;
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
 // and its guard page; a compositor adds client pools and shared buffers.
 inline constexpr usize max_memory_areas = 128;
-inline constexpr usize max_process_fds = 32;
+// Descriptors per process. libwayland duplicates the descriptor of every event
+// source, so a compositor holds two per input device and client connection.
+inline constexpr usize max_process_fds = 64;
 inline constexpr usize max_elf_load_segments = 8;
 
 struct SignalState
