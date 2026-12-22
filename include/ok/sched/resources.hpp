@@ -47,10 +47,13 @@ struct Session
     u64 id{0};
 };
 
-inline constexpr usize max_open_descriptions = 256;
+// The system-wide tables of open files. The desktop with one terminal, Settings
+// and the lock screen peaks at 66 descriptions, 24 endpoints and 18 stream
+// buffers; every further client adds a connection, two of each.
+inline constexpr usize max_open_descriptions = 512;
 inline constexpr u16 invalid_description = 0xffffu;
 
-inline constexpr usize max_unix_endpoints = 32;
+inline constexpr usize max_unix_endpoints = 128;
 inline constexpr usize max_unix_backlog = 4;
 struct UnixEndpointHandle
 {
@@ -387,7 +390,14 @@ inline void publish_native_space(ProcessResources &resources, const arch::execut
     }
 }
 
-inline constexpr usize max_process_pipes = 16;
+inline constexpr usize max_process_pipes = 128;
+// The last slots of each table are claimed only by system accounts
+// (user::is_system_uid), so that an ordinary user's programs cannot keep the
+// greeter, sessiond or PID1 from connecting: sixteen connections' worth.
+inline constexpr usize system_open_descriptions = 64;
+inline constexpr usize system_unix_endpoints = 32;
+inline constexpr usize system_process_pipes = 32;
+static_assert(system_unix_endpoints == system_process_pipes && system_open_descriptions >= system_unix_endpoints);
 inline constexpr usize pipe_capacity = 4096;
 inline constexpr usize max_unix_rights = 8;
 inline constexpr usize max_unix_records = 8;

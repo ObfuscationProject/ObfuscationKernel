@@ -22,6 +22,8 @@ inline constexpr UserId root_uid = 0;
 inline constexpr GroupId root_gid = 0;
 inline constexpr UserId default_user_uid = 1000;
 inline constexpr GroupId default_user_gid = 1000;
+// Accounts below the first ordinary user: root and the system services.
+[[nodiscard]] constexpr bool is_system_uid(UserId uid) { return uid < default_user_uid; }
 
 struct Credentials
 {

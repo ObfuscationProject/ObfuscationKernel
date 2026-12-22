@@ -792,6 +792,17 @@ class SchedulerState
     Status set_shared_memory_files(user::native::SharedMemoryFiles &service);
     [[nodiscard]] user::native::SharedMemoryFiles *shared_memory_files() const { return shared_memory_files_; }
     [[nodiscard]] net::NativeTcpStreamService *native_tcp_service() const { return native_tcp_service_; }
+    // The system-wide open-file tables: slots in use, the most ever in use and
+    // the claims refused for want of one.
+    struct OpenTableUsage
+    {
+        usize used{}, peak{}, refused{};
+    };
+    struct OpenTablesUsage
+    {
+        OpenTableUsage descriptions{}, unix_endpoints{}, pipes{};
+    };
+    [[nodiscard]] OpenTablesUsage open_tables_usage() const;
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
@@ -1645,6 +1656,23 @@ class SchedulerState
     Status release_unix_pending(u16 child);
     Result<i32> commit_unix_accept(UnixAccept &operation);
     void cancel_unix_accept(UnixAccept &operation);
+    // Whether the calling CPU's process may claim the reserved last slots of
+    // the open-file tables; without a process it is the kernel.
+    [[nodiscard]] bool claims_reserved_slots() const;
+    // The slots of a table that caller may claim, the lowest free one first.
+    [[nodiscard]] usize claimable(usize capacity, usize reserved) const
+    {
+        return claims_reserved_slots() ? capacity : capacity - reserved;
+    }
+    // Under ofd_table. Claims take the lowest free slot, so a claimed slot's
+    // index is how many others were in use: the highest gives the peak.
+    struct TableUse
+    {
+        usize peak{}, refused{};
+        void claimed(usize slot) { if (slot >= peak) peak = slot + 1; }
+    };
+    TableUse description_use_{}, endpoint_use_{}, pipe_use_{};
+    std::atomic<usize> rights_in_flight_{}; // Used rights records of all pipes.
     std::array<UnixEndpoint, max_unix_endpoints> unix_endpoints_{};
     u64 next_unix_endpoint_generation_{1};
     std::array<PipeBuffer, max_process_pipes> pipes_{};
@@ -1670,7 +1698,7 @@ class SchedulerState
     [[nodiscard]] bool pipe_endpoint_audit(u16 pipe, bool writable) const;
     // Rights records in the pipes (SCM_RIGHTS in flight), summed from the
     // per-pipe counts: the collection runs only while some are (spec 4.13).
-    [[nodiscard]] usize rights_in_flight() const;
+    [[nodiscard]] usize rights_in_flight() const { return rights_in_flight_.load(std::memory_order_acquire); }
     // A slot cleared under the files lock: the TCP close notice, then the release.
     Status retire_closed_slot(ProcessResources &resources, i32 fd, u16 description);
     u64 next_unix_receive_token_{1}; // ABI58 diagnostic name; shared by UNIX receive, TCP accept and fd installation.

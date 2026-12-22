@@ -193,7 +193,12 @@ void cycles_do_not_root_aliases()
         CHECK(!f.store.info(handle).value().description && same_frame(frame, f.store.page(handle, 0).value()));
         CHECK(f.store.release_alias(frame)); f.ledger(0, 0, 0);
         // Exact pipe vacancy is reusable after collection while no alias remains.
-        for (usize index = 0; index < sched::max_process_pipes / 2; ++index) CHECK(f.posix.unix_socketpair());
+        // Two descriptors a pair: the buffers outnumber one process's descriptors.
+        static std::array<sched::ProcessResources, sched::max_process_pipes / (sched::max_process_fds / 2) + 1> holders{};
+        for (usize index = 0; index < sched::max_process_pipes / 2; ++index)
+            CHECK(f.scheduler.create_unix_socketpair(holders[index / (sched::max_process_fds / 2)]));
+        CHECK(f.scheduler.create_unix_socketpair(holders.back()).status().code() == StatusCode::system_file_limit);
+        for (auto &holder : holders) CHECK(f.scheduler.drain_resources(holder));
     });
 }
 template<lu::Profile Profile, bool Native = false> void message_copy_faults()
