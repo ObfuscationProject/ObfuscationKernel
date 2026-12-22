@@ -1,6 +1,7 @@
 #include "ok/boot/acpi.hpp"
 
 #include "ok/boot/cpu_topology.hpp"
+#include "ok/time/rtc.hpp"
 
 #include <string_view>
 
@@ -431,6 +432,19 @@ Status parse_acpi_power(PhysicalReader reader, u64 rsdp_address, AcpiPowerContro
         control.s5 = sleep_type_s5(dsdt, control.s5_a, control.s5_b);
     }
     output = control;
+    return Status::success();
+}
+
+Status parse_acpi_cmos_clock(PhysicalReader reader, u64 rsdp_address, AcpiCmosClock &output)
+{
+    std::span<const std::byte> fadt;
+    if (auto status = find_table(reader, rsdp_address, "FACP", fadt); !status.ok())
+        return status;
+    if (fadt.size() < 116)
+        return invalid("ACPI FADT is too short for its CMOS clock fields");
+    const auto century = std::to_integer<u8>(fadt[108]);
+    output = {.absent = (le16(fadt.data() + 109) & (1u << 5)) != 0,
+              .century_index = time::mc146818_century_index(century) ? century : u8{0}};
     return Status::success();
 }
 

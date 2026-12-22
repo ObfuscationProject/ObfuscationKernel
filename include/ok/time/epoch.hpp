@@ -61,7 +61,7 @@ struct MonotonicPoint
     u64 generation{};
 };
 
-enum class EpochSource : u8 { unavailable, pl031, goldfish, ls7a };
+enum class EpochSource : u8 { unavailable, pl031, goldfish, ls7a, mc146818 };
 enum class AnchorState : u8 { uninitialized, unavailable, ready, invalidated };
 enum class Accuracy : u8 { unknown };
 
@@ -107,7 +107,7 @@ class EpochAnchor final
         if (info_.state != AnchorState::uninitialized)
             return status();
         if (reading.time.nanoseconds >= nanoseconds_per_second ||
-            reading.source == EpochSource::unavailable || reading.source > EpochSource::ls7a ||
+            reading.source == EpochSource::unavailable || reading.source > EpochSource::mc146818 ||
             !reading.resolution_ns || reading.resolution_ns > nanoseconds_per_second ||
             !before.generation || before.generation != after.generation || after.nanoseconds < before.nanoseconds)
             return reject(Status::invalid_argument("invalid epoch source or monotonic bracket"));

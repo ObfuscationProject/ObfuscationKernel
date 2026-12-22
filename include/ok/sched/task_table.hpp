@@ -422,6 +422,49 @@ struct RecordedThreadSlot
 // the kernel lock). The PCB/TCB pointers are the CPU's caller binding (spec
 // 3.5): valid while the thread occupies the CPU, because its slot is never
 // freed while it does.
+// Accounting-clock time of one CPU (SchedulerState::set_accounting_clock):
+// when the running thread was put on it (0: none), and all time threads spent
+// on it. Written by its CPU; a seqcount over 32-bit words, since half of the
+// profiles have no 64-bit atomics.
+class CpuTimes
+{
+public:
+    struct Sample
+    {
+        u64 since_ns{};
+        u64 busy_ns{};
+    };
+
+    void write(Sample value) noexcept
+    {
+        const auto start = __atomic_load_n(&sequence_, __ATOMIC_RELAXED);
+        __atomic_store_n(&sequence_, start + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        const u32 words[4]{static_cast<u32>(value.since_ns), static_cast<u32>(value.since_ns >> 32),
+                           static_cast<u32>(value.busy_ns), static_cast<u32>(value.busy_ns >> 32)};
+        for (usize i = 0; i < 4; ++i) __atomic_store_n(&words_[i], words[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&sequence_, start + 2, __ATOMIC_RELEASE);
+    }
+
+    [[nodiscard]] Sample read() const noexcept
+    {
+        for (;;)
+        {
+            const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
+            u32 words[4];
+            for (usize i = 0; i < 4; ++i) words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
+                return {words[0] | u64{words[1]} << 32, words[2] | u64{words[3]} << 32};
+            arch::ArchOperations::spin_pause();
+        }
+    }
+
+private:
+    u32 sequence_{};
+    u32 words_[4]{};
+};
+
 template <typename Pcb, typename Tcb> struct BasicCpuSlot
 {
     u64 pid{};
@@ -430,6 +473,7 @@ template <typename Pcb, typename Tcb> struct BasicCpuSlot
     Tcb *thread{};
     u64 dispatches{};
     u64 busy_dispatches{};
+    CpuTimes times{};
 
     [[nodiscard]] bool occupied() const { return tid != 0; }
 };

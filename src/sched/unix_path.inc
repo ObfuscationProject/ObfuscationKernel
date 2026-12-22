@@ -38,9 +38,11 @@ Result<UnixEndpointHandle> SchedulerState::reserve_unix_endpoint()
     const OfdGuard table(ofd_table_);
     if (next_unix_endpoint_generation_ == ~u64{0})
         return Status::overflow("UNIX endpoint generation cannot wrap");
-    for (usize index = 0; index < unix_endpoints_.size(); ++index)
+    const auto limit = claimable(unix_endpoints_.size(), system_unix_endpoints);
+    for (usize index = 0; index < limit; ++index)
         if (!unix_endpoints_[index].used)
         {
+            endpoint_use_.claimed(index);
             auto &endpoint = unix_endpoints_[index];
             endpoint.used = true;
             endpoint.generation = next_unix_endpoint_generation_++;
@@ -51,6 +53,7 @@ Result<UnixEndpointHandle> SchedulerState::reserve_unix_endpoint()
             endpoint.pending.fill(invalid_description);
             return UnixEndpointHandle{static_cast<u16>(index), endpoint.generation};
         }
+    ++endpoint_use_.refused;
     return Status::system_file_limit("pathname UNIX endpoint table is full");
 }
 usize SchedulerState::unix_endpoint_count() const

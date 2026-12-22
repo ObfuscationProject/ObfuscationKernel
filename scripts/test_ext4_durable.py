@@ -30,6 +30,9 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
    right after it (no unmount, no seal) is clean, has an empty journal and
    holds the data. Read-only durable and non-journalled volumes refuse it
    without a write.
+7. Reads: 1000 reads and listings of a maintained volume, minutes apart, stage
+   access times without a commit or FLUSH; journal pressure or the next
+   mutating operation commits them.
 """
 import argparse
 import hashlib
@@ -247,6 +250,17 @@ def age(app, tmp, mode):
     out = run([app, image, 'age'], mode=mode).stdout.strip()
     fsck_clean(image, f'age {mode}')
     print(f'{out} [{mode}]; e2fsck -fn clean', flush=True)
+
+
+def reads(app, tmp, block_size, mode):
+    # Reading alone does not commit: the access times wait for a commit.
+    image = tmp / f'reads-{block_size}-{mode}.img'
+    mkfs(image, block_size, PROFILES['csum-htree'], '16M')
+    out = run([app, image, 'reads'], mode=mode).stdout.strip()
+    fsck_clean(image, f'reads {block_size} {mode}')
+    dumped = run(['debugfs', '-R', 'stat /read0', image]).stdout
+    assert re.search(r'atime: 0x%08x' % (1700000000 + 250), dumped), dumped
+    print(f'{out} [{block_size} {mode}]; e2fsck -fn clean, access times home', flush=True)
 
 
 def attributes(app, tmp, block_size, profile):
@@ -507,6 +521,9 @@ def main():
         freeze(app, tmp, mode)
     for mode in ('batched', 'nocache'):
         age(app, tmp, mode)
+    for block_size in ('4096', '1024'):
+        for mode in ('batched', 'nocache', 'per-op'):
+            reads(app, tmp, block_size, mode)
     for block_size in ('1024', '4096'):
         for mode in ('batched', 'nocache', 'per-op'):
             persistent(app, tmp, block_size, mode)

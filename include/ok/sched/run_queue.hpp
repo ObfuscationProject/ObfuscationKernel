@@ -69,7 +69,44 @@ concept RunQueue = requires(Q &queue, const Q &view, typename Q::Entry ref, AnyT
     { view.size() } -> std::same_as<usize>;
 };
 
-// Bounded FIFO of thread names (identities or handles) owned by one CPU. A
+// CPU time is shared by time, not by turns. A turn ends at every trap, so with
+// plain FIFO turns a thread that computes for its whole 10 ms quantum paid one
+// turn for it, and a thread beside it one turn per system call or fault: a
+// program that needs a thousand of them to start took ten seconds and more.
+//
+// Each queue has a virtual clock that advances by the CPU time its threads
+// use, divided among them. A thread's position is its lag from that clock: it
+// grows by the time the thread runs and shrinks while it sleeps. A pop takes
+// the thread furthest behind; threads within `fair_granule_ns` of it take
+// turns in FIFO order, so short calls alternate as before.
+//
+// An entry's position is fixed while it waits and the clock passes it after a
+// bounded amount of others' work, so no thread that spins or keeps waking can
+// hold another back for good.
+inline constexpr i64 fair_granule_ns = 2'000'000;
+// How far a thread that slept may be behind the clock: it runs soon, and its
+// sleep is no store of CPU time.
+inline constexpr i64 fair_credit_ns = 5'000'000;
+// How far one long kernel operation (a journal commit on a slow disk) may put
+// a thread ahead of the others.
+inline constexpr i64 fair_debt_ns = 250'000'000;
+
+[[nodiscard]] constexpr i64 bounded_lag(i64 lag)
+{
+    return lag < -fair_credit_ns ? -fair_credit_ns : lag > fair_debt_ns ? fair_debt_ns : lag;
+}
+// The lag after `ns` more on the CPU, or after a sleep of `ns`.
+[[nodiscard]] constexpr i64 lag_after_run(i64 lag, u64 ns)
+{
+    return ns >= static_cast<u64>(2 * fair_debt_ns) ? fair_debt_ns : bounded_lag(lag + static_cast<i64>(ns));
+}
+[[nodiscard]] constexpr i64 lag_after_sleep(i64 lag, u64 ns)
+{
+    return ns >= static_cast<u64>(2 * fair_debt_ns) ? -fair_credit_ns : bounded_lag(lag - static_cast<i64>(ns));
+}
+
+// Bounded queue of thread names (identities or handles) owned by one CPU,
+// popped in the order above; entries pushed without a lag are plain FIFO. A
 // closed queue (its CPU is offline) refuses pushes; `size()` is an atomic
 // mirror of the entry count that idle checks and victim choice load without
 // the lock.
@@ -85,7 +122,7 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
 
     [[nodiscard]] static constexpr usize capacity() { return Capacity; }
 
-    Status push(Entry ref)
+    Status push(Entry ref, i64 lag = 0)
     {
         Guard guard{lock_};
         if (closed_.load(std::memory_order_relaxed))
@@ -94,16 +131,32 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         if (count == Capacity)
             return Status::overflow("CPU run queue is full");
         entries_[slot(count)] = ref;
+        positions_[slot(count)] = clock_ + bounded_lag(lag);
         count_.store(count + 1, std::memory_order_relaxed);
         return {};
     }
 
-    std::optional<Entry> pop()
+    std::optional<Entry> pop() { return pop(nullptr); }
+
+    // `lag`: receives the entry's lag. `served`: all CPU time this queue's CPU
+    // has given to threads (monotonic); the clock advances by what is new.
+    std::optional<Entry> pop(i64 *lag, u64 served = 0)
     {
         Guard guard{lock_};
-        if (count_.load(std::memory_order_relaxed) == 0)
+        const auto count = count_.load(std::memory_order_relaxed);
+        if (served > served_)
+        {
+            const u64 ran = served - served_;
+            served_ = served;
+            const auto share = static_cast<u32>(ran < static_cast<u64>(fair_debt_ns) ? ran : fair_debt_ns);
+            clock_ += share / static_cast<u32>(count + 1);
+        }
+        const auto index = next([](Entry) { return true; });
+        if (index == Capacity)
             return std::nullopt;
-        return take(0);
+        // An idle queue's clock follows the thread it runs next.
+        if (positions_[slot(index)] > clock_) clock_ = positions_[slot(index)];
+        return take(index, lag);
     }
 
     // O(n); the remaining entries keep their FIFO order.
@@ -117,22 +170,17 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         return true;
     }
 
-    // Removes the oldest entry accepted by `eligible`, which runs under this
-    // queue's lock. Returns nothing when the lock is contended.
+    // Removes the entry a pop would take among those `eligible` accepts; it
+    // runs under this queue's lock. Returns nothing when the lock is contended.
     template <typename Predicate>
         requires std::predicate<Predicate &, Entry>
-    std::optional<Entry> try_take_first(Predicate &&eligible)
+    std::optional<Entry> try_take_first(Predicate &&eligible, i64 *lag = nullptr)
     {
         if (!lock_.try_lock())
             return std::nullopt;
         std::optional<Entry> taken{};
-        const auto count = count_.load(std::memory_order_relaxed);
-        for (usize index = 0; index < count; ++index)
-            if (eligible(entries_[slot(index)]))
-            {
-                taken = take(index);
-                break;
-            }
+        if (const auto index = next(eligible); index != Capacity)
+            taken = take(index, lag);
         lock_.unlock();
         return taken;
     }
@@ -180,11 +228,31 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         return Capacity;
     }
 
+    // The oldest eligible entry within the granule of the one furthest behind.
+    // Caller holds the lock.
+    template <typename Predicate> [[nodiscard]] usize next(Predicate &&eligible) const
+    {
+        const auto count = count_.load(std::memory_order_relaxed);
+        usize best = Capacity;
+        for (usize index = 0; index < count; ++index)
+            if ((best == Capacity || positions_[slot(index)] < positions_[slot(best)]) &&
+                eligible(entries_[slot(index)]))
+                best = index;
+        if (best == Capacity)
+            return Capacity;
+        const i64 limit = positions_[slot(best)] + fair_granule_ns;
+        for (usize index = 0; index < best; ++index)
+            if (positions_[slot(index)] <= limit && eligible(entries_[slot(index)]))
+                return index;
+        return best;
+    }
+
     // Caller holds the lock and passes an occupied index.
-    Entry take(usize index)
+    Entry take(usize index, i64 *lag = nullptr)
     {
         const auto count = count_.load(std::memory_order_relaxed);
         const auto taken = entries_[slot(index)];
+        if (lag) *lag = positions_[slot(index)] - clock_;
         if (index == 0)
         {
             entries_[head_] = {};
@@ -192,8 +260,11 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         }
         else
         {
-            for (auto next = index + 1; next < count; ++next)
-                entries_[slot(next - 1)] = entries_[slot(next)];
+            for (auto later = index + 1; later < count; ++later)
+            {
+                entries_[slot(later - 1)] = entries_[slot(later)];
+                positions_[slot(later - 1)] = positions_[slot(later)];
+            }
             entries_[slot(count - 1)] = {};
         }
         count_.store(count - 1, std::memory_order_relaxed);
@@ -205,6 +276,10 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
     std::atomic<usize> count_{0};
     std::atomic<bool> closed_{false};
     std::array<Entry, Capacity> entries_{};
+    // Virtual clock and each entry's position on it, in nanoseconds.
+    i64 clock_{};
+    u64 served_{};
+    std::array<i64, Capacity> positions_{};
 };
 
 } // namespace ok::sched

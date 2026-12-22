@@ -46,6 +46,10 @@ inline constexpr ProcessId user_init_pid = 1;
 // Linux robust futex owner words reserve the upper two bits for state flags.
 inline constexpr u64 max_task_id = 0x3fffffffU;
 inline constexpr usize max_process_name = 32;
+// What procfs shows of the last exec (docs/modules/procfs.md): Linux's comm
+// (TASK_COMM_LEN, with its NUL) and the start of the argument strings.
+inline constexpr usize max_command_name = 16;
+inline constexpr usize max_command_line = 128;
 inline constexpr u8 scheduler_min_priority = 0;
 inline constexpr u8 scheduler_default_priority = 16;
 inline constexpr u8 scheduler_max_priority = 31;
@@ -148,6 +152,11 @@ struct ThreadControlBlock
     // number and is discarded, so the newer entry stays the only one.
     // Written under the task lock.
     u16 queue_sequence{};
+    // The thread's lag from its run queue's virtual clock (run_queue.hpp) and
+    // when it left its CPU blocked (0: it did not sleep since). Written under
+    // the task lock.
+    i64 fair_lag_ns{};
+    u64 fair_slept_ns{};
     // Whether this fixed slot holds a thread (task_table.hpp). A live slot's
     // state is never exited; an exited record keeps the slot until reused.
     // The per-thread affinity mask is a slot word: ProcessSlot::thread_affinity.
@@ -276,6 +285,15 @@ class ProcessControlBlock
     {
         return name_.view();
     }
+    // The last exec's file name (its last component) and arguments, NUL after
+    // each, cut at max_command_line; empty before the first exec. Fork inherits.
+    void set_command(std::string_view path, std::string_view arguments);
+    [[nodiscard]] std::string_view command_name() const { return command_name_.view(); }
+    [[nodiscard]] std::string_view command_line() const { return {command_line_.data(), command_line_size_}; }
+    // Accounting-clock times: creation, and CPU time up to the last switch
+    // (SchedulerState::process_cpu_ns adds the running part).
+    [[nodiscard]] u64 start_ns() const { return start_ns_; }
+    [[nodiscard]] u64 cpu_ns() const { return cpu_ns_; }
     // Only the lifecycle is stored: created, live (stored as runnable),
     // zombie or exited. A live process is running, runnable or blocked as
     // its live threads are (spec 4.1), so no thread transition rewrites it.
@@ -472,6 +490,11 @@ class ProcessControlBlock
     u8 termination_signal_{0};
     JobControlState job_{}; // Only the scheduler stops or continues a process.
     FixedString<max_process_name> name_{};
+    FixedString<max_command_name> command_name_{};
+    std::array<char, max_command_line> command_line_{};
+    u8 command_line_size_{};
+    u64 start_ns_{};
+    u64 cpu_ns_{};
     ProcessState state_{ProcessState::created};
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
@@ -792,6 +815,17 @@ class SchedulerState
     Status set_shared_memory_files(user::native::SharedMemoryFiles &service);
     [[nodiscard]] user::native::SharedMemoryFiles *shared_memory_files() const { return shared_memory_files_; }
     [[nodiscard]] net::NativeTcpStreamService *native_tcp_service() const { return native_tcp_service_; }
+    // The system-wide open-file tables: slots in use, the most ever in use and
+    // the claims refused for want of one.
+    struct OpenTableUsage
+    {
+        usize used{}, peak{}, refused{};
+    };
+    struct OpenTablesUsage
+    {
+        OpenTableUsage descriptions{}, unix_endpoints{}, pipes{};
+    };
+    [[nodiscard]] OpenTablesUsage open_tables_usage() const;
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
@@ -1364,6 +1398,9 @@ class SchedulerState
     // A pending exit of `pid`, read under its task lock.
     [[nodiscard]] std::optional<ExitRequest> pending_exit(ProcessId pid);
     [[nodiscard]] bool exit_pending(ProcessId pid) const;
+    // Returns once a completion another CPU was making in `process`'s waits is
+    // whole: a reader without the task lock that saw half of one looks again.
+    void settle_waits(const ProcessControlBlock &process) const;
     [[nodiscard]] bool frozen(ProcessId pid) const;
     [[nodiscard]] GroupTransition transition(ProcessId pid) const;
     // Fork publication (spec 4.12): under the task table, the parent's task
@@ -1435,6 +1472,15 @@ class SchedulerState
     {
         return cpu_count_;
     }
+    // CPU time (docs/modules/procfs.md): the time a thread occupies a CPU,
+    // charged when it leaves. The clock is monotonic nanoseconds, readable on
+    // every CPU without a lock; without one all times stay zero.
+    using AccountingClock = u64 (*)() noexcept;
+    void set_accounting_clock(AccountingClock clock) { accounting_clock_ = clock; }
+    // Everything charged to a process, and to a CPU, up to now.
+    [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock &process);
+    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const;
+    [[nodiscard]] u64 created_processes() const { return created_processes_; }
     // Processes in [live, zombie].
     [[nodiscard]] usize process_count() const { return processes().size(); }
     [[nodiscard]] usize background_process_count() const;
@@ -1645,6 +1691,23 @@ class SchedulerState
     Status release_unix_pending(u16 child);
     Result<i32> commit_unix_accept(UnixAccept &operation);
     void cancel_unix_accept(UnixAccept &operation);
+    // Whether the calling CPU's process may claim the reserved last slots of
+    // the open-file tables; without a process it is the kernel.
+    [[nodiscard]] bool claims_reserved_slots() const;
+    // The slots of a table that caller may claim, the lowest free one first.
+    [[nodiscard]] usize claimable(usize capacity, usize reserved) const
+    {
+        return claims_reserved_slots() ? capacity : capacity - reserved;
+    }
+    // Under ofd_table. Claims take the lowest free slot, so a claimed slot's
+    // index is how many others were in use: the highest gives the peak.
+    struct TableUse
+    {
+        usize peak{}, refused{};
+        void claimed(usize slot) { if (slot >= peak) peak = slot + 1; }
+    };
+    TableUse description_use_{}, endpoint_use_{}, pipe_use_{};
+    std::atomic<usize> rights_in_flight_{}; // Used rights records of all pipes.
     std::array<UnixEndpoint, max_unix_endpoints> unix_endpoints_{};
     u64 next_unix_endpoint_generation_{1};
     std::array<PipeBuffer, max_process_pipes> pipes_{};
@@ -1670,7 +1733,7 @@ class SchedulerState
     [[nodiscard]] bool pipe_endpoint_audit(u16 pipe, bool writable) const;
     // Rights records in the pipes (SCM_RIGHTS in flight), summed from the
     // per-pipe counts: the collection runs only while some are (spec 4.13).
-    [[nodiscard]] usize rights_in_flight() const;
+    [[nodiscard]] usize rights_in_flight() const { return rights_in_flight_.load(std::memory_order_acquire); }
     // A slot cleared under the files lock: the TCP close notice, then the release.
     Status retire_closed_slot(ProcessResources &resources, i32 fd, u16 description);
     u64 next_unix_receive_token_{1}; // ABI58 diagnostic name; shared by UNIX receive, TCP accept and fd installation.
@@ -1697,6 +1760,9 @@ class SchedulerState
     u64 next_address_space_id_{1};
     usize cpu_count_{1};
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
+    AccountingClock accounting_clock_{};
+    u64 created_processes_{};
+    [[nodiscard]] u64 accounting_now() const { return accounting_clock_ ? accounting_clock_() : 0; }
     // CPU 0 (configuration and the hotplug turn) is its single writer, by
     // store; selection on every CPU loads it without a lock (spec 6.6).
     std::atomic<u32> online_cpus_{1};

@@ -331,13 +331,25 @@ void Ext4FileSystem::cache_drop(Ext4Node &node)
 
 Status Ext4FileSystem::cache_reclaim()
 {
+    usize evicted = 0;
+    const auto evict = [&]() -> Status {
+        for (auto &node : nodes_)
+            if (node.cache_.bound())
+            {
+                auto pages = node.cache_.evict_clean();
+                if (!pages)
+                    return pages.status();
+                evicted += pages.value();
+            }
+        return Status::success();
+    };
+    // Clean pages equal their home blocks: a reader of more than the cache
+    // holds drops them without a commit. Only a mostly dirty cache flushes.
+    if (auto status = evict(); !status || evicted * 8 >= cache_account_.limit())
+        return status;
     if (auto status = data_flush(); !status)
         return status;
-    for (auto &node : nodes_)
-        if (node.cache_.bound())
-            if (auto evicted = node.cache_.evict_clean(); !evicted)
-                return evicted.status();
-    return Status::success();
+    return evict();
 }
 
 } // namespace ok::fs

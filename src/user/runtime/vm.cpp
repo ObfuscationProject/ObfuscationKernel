@@ -140,6 +140,20 @@ void emit_pool_stats()
     emit(" reserved_cells="); emit_number(files.reserved_cells); emit("\n");
     if (copy_on_write_fork) { emit("OK_NATIVE_COW version=1 shared="); emit_number(copy_on_write_stats.shared.load(std::memory_order_relaxed));
         emit(" copied="); emit_number(copy_on_write_stats.copied.load(std::memory_order_relaxed)); emit(" reused="); emit_number(copy_on_write_stats.reused.load(std::memory_order_relaxed)); emit("\n"); }
+    // Only after a refusal (ENFILE): a session that fits prints nothing new.
+    static usize reported{};
+    if (!runtime_kernel) return;
+    const auto tables = runtime_kernel->scheduler().open_tables_usage();
+    const auto refused = tables.descriptions.refused + tables.unix_endpoints.refused + tables.pipes.refused;
+    if (refused == reported) return;
+    reported = refused;
+    const auto table = [](std::string_view name, const sched::SchedulerState::OpenTableUsage &usage) {
+        emit(name); emit_number(usage.used); emit("/"); emit_number(usage.peak); emit("/"); emit_number(usage.refused);
+    };
+    emit("OK_NATIVE_OPEN_TABLES version=1 form=used/peak/refused");
+    table(" descriptions=", tables.descriptions);
+    table(" unix_endpoints=", tables.unix_endpoints);
+    table(" pipes=", tables.pipes); emit("\n");
 }
 Status activate_pool([[maybe_unused]] Kernel *kernel)
 {

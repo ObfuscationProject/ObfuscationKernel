@@ -132,7 +132,7 @@ reuse, pins against reap, exited-slot iteration).
 ## Per-CPU run queues
 
 `SchedulerState` owns one `CpuRunQueue` per CPU (`include/ok/sched/run_queue.hpp`):
-a bounded FIFO of `ThreadHandle{index, tid}` entries, never PCB/TCB addresses
+a bounded queue of `ThreadHandle{index, tid}` entries, never PCB/TCB addresses
 (see Task storage above). Each queue has its own `run_queue` lock (rank 56, a
 `RankedSpinLock` on every profile so that the exported layout is one),
 selected at build time through `SchedulerRunQueue` and constrained by the
@@ -140,6 +140,25 @@ selected at build time through `SchedulerRunQueue` and constrained by the
 holds two queue locks. A queue keeps an atomic mirror of its entry count,
 which idle checks and victim choice load without the lock, and a `closed`
 flag: the queue of an offline CPU refuses pushes.
+
+### Time fairness
+
+A step ends at every trap, so FIFO turns alone gave a thread that computes a
+10 ms quantum for each single system call or fault of a thread beside it: a
+program making a thousand of them to start took ten seconds. The queues share
+CPU time instead. Each has a virtual clock that advances by the time its CPU
+gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
+by the time it runs (system calls and device waits inside them included) and
+shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
+`fair_granule_ns` (2 ms) of it run in FIFO order, so short calls alternate. A
+sleeper is at most `fair_credit_ns` (5 ms) behind the clock when it wakes, and
+no single call puts a thread more than `fair_debt_ns` (250 ms) ahead. New
+threads and forked children start at their creator's lag. An entry's position
+does not move while it waits and the clock reaches it after a bounded amount of
+others' work, so no thread that spins, sleeps and wakes, or forks starves
+another. A steal takes the entry the victim would run next and carries its lag
+over. Without an accounting clock (the hosted models) the order is plain FIFO.
+There is no weight or priority: `priority` still orders kernel records only.
 
 ### Task locks and placement (smp-scaling WP4a)
 
@@ -262,7 +281,7 @@ transition. A syscall a frozen thread trapped stays pending with
 `syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
 
 The native step uses the queues on every profile, UP and `-smp 1` included
-(queue 0 only on one CPU), so threads run in FIFO order; the earlier `(pid,
+(queue 0 only on one CPU), in the order above; the earlier `(pid,
 tid)` scan and its `legacy_select` A/B option are gone (smp-scaling WP6).
 
 `python3 -B scripts/test_run_queues.py --sanitize` is the hosted queue model

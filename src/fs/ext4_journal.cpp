@@ -575,7 +575,13 @@ void Ext4FileSystem::undo_begin()
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
     undo_mutated_ = false;
+    undo_access_ = false;
     undo_active_ = true;
+}
+
+bool Ext4FileSystem::undo_changed() const
+{
+    return undo_mutated_ || transaction_count_ > undo_base_ || undo_count_ || undo_overflow_;
 }
 
 void Ext4FileSystem::undo_checkpoint()
@@ -664,8 +670,15 @@ bool Ext4FileSystem::batch_due() const
 // Ends a successful operation inside the running batch.
 Status Ext4FileSystem::batch_finish()
 {
-    const bool mutated =
-        undo_active_ && (undo_mutated_ || transaction_count_ > undo_base_ || undo_count_ || undo_overflow_);
+    // An operation that only read a file or directory staged its access time.
+    // That is no operation of the batch: it joins the running transaction and
+    // goes home with the next commit, but neither counts nor starts the
+    // batch's age, so reading alone never flushes the device (lazytime). Only
+    // journal pressure makes it commit, and a mount that commits every
+    // operation (batch_operations 1).
+    const bool access = undo_access_ && !undo_mutated_ && !undo_overflow_ &&
+                        transaction_count_ == undo_access_count_ && undo_count_ == undo_access_saved_;
+    const bool mutated = undo_active_ && !access && undo_changed();
     if (mutated)
     {
         // The batch's age counts from the last housekeeping time (at most

@@ -140,6 +140,7 @@ Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
 } // namespace ok::arch::execution
 
 namespace {
+constexpr uptr too_many = sched::max_process_fds + 1; // More entries than descriptors.
 template <lu::Profile P>
 void polls(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<int,5> slots)
 {
@@ -184,7 +185,7 @@ void polls(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<i
         fd(0,1,static_cast<u16>(4|write_normal));CHECK(invoke()==1 && get(134,2)==(4|write_normal));
         fd(0,1,2);CHECK(invoke()==0 && get(134,2)==0); // No priority data on console output.
         fd(0,1,write_normal);CHECK(invoke()==1 && get(134,2)==write_normal);
-        CHECK(invoke(33,0,0)==-22);CHECK(invoke(1,0,0)==-14);CHECK(invoke(0,0,0)==0);
+        CHECK(invoke(too_many,0,0)==-22);CHECK(invoke(1,0,0)==-14);CHECK(invoke(0,0,0)==0);
         if constexpr(C::profile.word_bytes==8) {
             fd(0,999,0);CHECK(invoke((u64{1}<<32)|1)==1 && get(134,2)==0x20);
             if(!precise)CHECK(invoke(1,u64{1}<<32)==1);
@@ -194,17 +195,17 @@ void polls(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<i
         mock::readonly_end=fds+8;
         fd(0,999,0);CHECK(invoke()==-14);mock::readonly_begin=mock::readonly_end=0;
         if(precise) {
-            stamp(-1,0,width);CHECK(invoke(33,0,0,0,0)==-22);
-            stamp(0,1000000000,width);CHECK(invoke(33,0,0,0,0)==-22);
-            CHECK(call(op,{0,33,0,mask,signal_bytes+1})==-22);
-            stamp(0,0,width);CHECK(invoke(33,0,0,mask,signal_bytes+1)==-22);
-            CHECK(invoke(33,0,0,1,signal_bytes)==-14);
-            CHECK(invoke(33,0,0,mask,signal_bytes)==-38);
+            stamp(-1,0,width);CHECK(invoke(too_many,0,0,0,0)==-22);
+            stamp(0,1000000000,width);CHECK(invoke(too_many,0,0,0,0)==-22);
+            CHECK(call(op,{0,too_many,0,mask,signal_bytes+1})==-22);
+            stamp(0,0,width);CHECK(invoke(too_many,0,0,mask,signal_bytes+1)==-22);
+            CHECK(invoke(too_many,0,0,1,signal_bytes)==-14);
+            CHECK(invoke(too_many,0,0,mask,signal_bytes)==-38);
             CHECK(invoke(0,0,0,0,~u64{0})==0); // Null mask ignores sigsetsize.
-            mock::forbidden=time+1;CHECK(invoke(33,0,0,mask,signal_bytes+1)==-14);mock::forbidden=0;
+            mock::forbidden=time+1;CHECK(invoke(too_many,0,0,mask,signal_bytes+1)==-14);mock::forbidden=0;
             fd(0,999,0);stamp(0,17,width);mock::clock_step=3;
             CHECK(invoke()==1 && get(1024,width)==0 && get(1024+width,width)==14);
-            stamp(0,17,width);CHECK(invoke(33,0,0)==-22 && get(1024+width,width)==14);
+            stamp(0,17,width);CHECK(invoke(too_many,0,0)==-22 && get(1024+width,width)==14);
             stamp(0,17,width);CHECK(invoke(1,0,0)==-14 && get(1024+width,width)==14);
             mock::clock_step=0;
             stamp(0,17,width);mock::readonly_begin=time;mock::readonly_end=time+2*width;
@@ -261,8 +262,8 @@ void runtime_poll(Kernel &kernel,sched::ProcessId pid)
     native::started=true;native::runtime_kernel=&kernel;mock::entries=0;mock::now=5000000000;
     auto pair=kernel.posix().pipe();CHECK(pair);const auto rd=pair.value()[0],wr=pair.value()[1];
     const auto reader=process->fd_table().entry(rd)->description,writer=process->fd_table().entry(wr)->description;
-    auto begin=[&](int count,i64 ns) {
-        const ok_pollfd item{rd,1,99};std::memcpy(mock::memory.data(),&item,sizeof(item));
+    auto begin=[&](int count,i64 ns,i32 fd=-1) {
+        const ok_pollfd item{fd<0?rd:fd,1,99};std::memcpy(mock::memory.data(),&item,sizeof(item));
         const posix::ClockTime time{0,ns};std::memcpy(mock::memory.data()+128,&time,sizeof(time));
         thread.native_frame={};thread.native_frame.registers[14]=271;thread.native_frame.registers[9]=hw::user_begin;
         thread.native_frame.registers[10]=count;thread.native_frame.registers[11]=hw::user_begin+128;
@@ -288,7 +289,30 @@ void runtime_poll(Kernel &kernel,sched::ProcessId pid)
     mock::now+=17;CHECK(native::step(kernel) && mock::entries==3 && !thread.syscall_pending);
     CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().error==14);
     std::memcpy(&remaining,mock::memory.data()+128,sizeof(remaining));CHECK(!remaining.seconds && !remaining.nanoseconds);
-    mock::readonly_begin=mock::readonly_end=0;CHECK(kernel.posix().activate(pid));begin(1,17);
+    mock::readonly_begin=mock::readonly_end=0;
+    // A woken poll whose source is ready again only at the check after its
+    // re-arm: a timerfd that expires at one clock read of the resume after
+    // another, so one of them is that check. The poll completes in the same
+    // step and the thread enters user mode; it was killed there while still
+    // marked runnable.
+    CHECK(kernel.posix().activate(pid));
+    const auto timer=native::desktop_timerfd_create(kernel,pid,1,true,true);CHECK(timer>=0);
+    const auto expiry=process->fd_table().entry(static_cast<i32>(timer))->description;
+    for (u64 read=1;read<=12;++read)
+    {
+        CHECK(kernel.posix().activate(pid));
+        CHECK(kernel.scheduler().timerfd_settime(expiry,mock::now,mock::now+read*1000-500,0));
+        begin(1,900000000,static_cast<i32>(timer));
+        CHECK(kernel.scheduler().complete_wait(thread.wait_registration.ticket(),sched::WaitCompletion::ready));
+        const auto entries=mock::entries;mock::clock_step=1000;
+        for (usize step=0;step<32 && mock::entries==entries;++step)
+            CHECK(native::step(kernel) && native::runtime_status() && kernel.scheduler().find(pid) && thread.native_active);
+        mock::clock_step=0;mock::now+=100000;
+        CHECK(mock::entries==entries+1 && !thread.syscall_pending);
+        CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().value==1);
+    }
+    CHECK(kernel.posix().activate(pid) && kernel.posix().close(static_cast<i32>(timer)));
+    begin(1,17);
     CHECK(kernel.scheduler().open_description(reader)->references==2);native::release_process(kernel,pid);
     CHECK(native::poll_waits[0].pid==0 && !thread.native_active && kernel.scheduler().open_description(reader)->references==1);
     CHECK(native::entry_stacks.accounting().leased_slots==0 && native::runtime_status());

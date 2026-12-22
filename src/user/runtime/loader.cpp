@@ -179,6 +179,18 @@ class Arguments final : private NonCopyable
     [[nodiscard]] usize argc() const { return argc_; }
     [[nodiscard]] usize envc() const { return envc_; }
     [[nodiscard]] std::string_view argv(usize index) const { return view(entries(false)[index]); }
+    // The strings in order with their NULs, cut at `out`: /proc/PID/cmdline.
+    [[nodiscard]] std::string_view command_line(std::span<char> out) const
+    {
+        usize size = 0;
+        for (usize i = 0; i < argc_; ++i)
+        {
+            for (const char value : argv(i))
+                if (size < out.size()) out[size++] = value;
+            if (size < out.size()) out[size++] = '\0';
+        }
+        return {out.data(), size};
+    }
     [[nodiscard]] std::string_view envp(usize index) const { return view(entries(true)[index]); }
     // String bytes including each NUL, as they are copied to the new stack.
     [[nodiscard]] usize string_bytes() const
@@ -1188,6 +1200,7 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
         return error(status);
     if (auto status = arguments_from_user(space, a[2], arguments, true); !status.ok())
         return error(status);
+    const auto command = path; // A script keeps its own name (Linux comm).
     if (auto status = resolve_scripts(kernel, path, arguments); !status.ok())
         return error(status);
     auto previous_image_retirement = ImageRetirementReservation::reserve();
@@ -1347,6 +1360,8 @@ i64 exec_image(Kernel &kernel, sched::ProcessId pid, sched::ProcessControlBlock 
         complete = false;
         return 0;
     }
+    std::array<char, sched::max_command_line> command_line;
+    process->set_command(command.view(), arguments.command_line(command_line));
     // The old image's module file mappings close (module-files.md row 15).
     if (auto status = module_mappings.detach(&process->resources()); !status && runtime_failure)
         runtime_failure = status;
@@ -1391,6 +1406,8 @@ Result<sched::ProcessId> install_init(Kernel &kernel, const fs::BootArchive &arc
     }
     auto *process = kernel.scheduler().find(pid.value());
     process->set_credentials(initial_credentials);
+    std::array<char, sched::max_command_line> command_line;
+    process->set_command(archive.initial_program, arguments.command_line(command_line));
     if (auto status = prepare_native_thread(process->leader()); !status)
     {
         finish(kernel, pid.value(), 127);

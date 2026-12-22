@@ -14,6 +14,23 @@
 namespace ok::sched
 {
 
+bool SchedulerState::claims_reserved_slots() const
+{
+    const auto &current = cpu_slots_[smp::current_cpu()];
+    return !current.occupied() || !current.process ||
+        user::is_system_uid(current.process->credential_word(ProcessControlBlock::CredentialWord::euid));
+}
+SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
+{
+    const OfdTableLock::Guard table(ofd_table_);
+    const auto use = [](const auto &entries, const TableUse &counted) {
+        OpenTableUsage usage{.peak = counted.peak, .refused = counted.refused};
+        for (const auto &entry : entries) usage.used += entry.used;
+        return usage;
+    };
+    return {.descriptions = use(descriptions_, description_use_), .unix_endpoints = use(unix_endpoints_, endpoint_use_),
+            .pipes = use(pipes_, pipe_use_)};
+}
 Result<u16> SchedulerState::allocate_description(OpenFileDescription description)
 {
     // The table under ofd_table, the providers under their own locks (WP7a:
@@ -77,9 +94,11 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
         if (description.native_tcp_handle && existing.used && existing.native_tcp_handle == description.native_tcp_handle)
             return Status::already_exists("TCP owner already belongs to an open description");
     }
-    for (usize i = 3; i < descriptions_.size(); ++i)
+    const auto limit = claimable(descriptions_.size(), system_open_descriptions);
+    for (usize i = 3; i < limit; ++i)
         if (!descriptions_[i].used)
         {
+            description_use_.claimed(i);
             description.used = true;
             description.references = 0;
             descriptions_[i] = description;
@@ -87,6 +106,7 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
                 unix_endpoints_[description.unix_endpoint.slot].description = static_cast<u16>(i);
             return static_cast<u16>(i);
         }
+    ++description_use_.refused;
     return Status::system_file_limit("open file description table full");
 }
 namespace
@@ -641,12 +661,6 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
         }
     return counted;
 }
-usize SchedulerState::rights_in_flight() const
-{
-    usize total{};
-    for (const auto &buffer : pipes_) total += buffer.rights_count;
-    return total;
-}
 Result<PipeReadiness> SchedulerState::pipe_readiness(u16 pipe) const
 {
     if (pipe >= pipes_.size())
@@ -661,12 +675,17 @@ Status SchedulerState::claim_pipes(std::span<u16> claimed)
 {
     const OfdGuard table(ofd_table_);
     usize found{};
-    for (usize i = 0; i < pipes_.size() && found != claimed.size(); ++i)
+    const auto limit = claimable(pipes_.size(), system_process_pipes);
+    for (usize i = 0; i < limit && found != claimed.size(); ++i)
         if (!pipes_[i].used) claimed[found++] = static_cast<u16>(i);
     if (found != claimed.size())
+    {
+        ++pipe_use_.refused;
         return Status::system_file_limit("pipe table full");
+    }
     for (const auto pipe : claimed)
     {
+        pipe_use_.claimed(pipe);
         const PipeGuard guard(pipe_locks_[pipe]);
         pipes_[pipe] = PipeBuffer{.used = true};
     }
@@ -694,7 +713,8 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(ProcessResources &resourc
     {
         const OfdGuard table(ofd_table_);
         usize count = 0;
-        for (usize i = 3; i < descriptions_.size(); ++i)
+        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
+        for (usize i = 3; i < limit; ++i)
             if (!descriptions_[i].used)
                 ++count;
         if (count < 2)
@@ -738,7 +758,8 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(ProcessResourc
     {
         const OfdGuard table(ofd_table_);
         usize free_descriptions = 0;
-        for (usize i = 3; i < descriptions_.size(); ++i)
+        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
+        for (usize i = 3; i < limit; ++i)
             if (!descriptions_[i].used) ++free_descriptions;
         if (free_descriptions < 2)
             return Status::system_file_limit("socket pair needs two open descriptions");

@@ -359,6 +359,13 @@ class LinuxAbiGeneratorTests(unittest.TestCase):
                      'musl/arch/generic/bits/errno.h'):
             self.assertIn(name, manifest['source_file_sha256'])
 
+    def test_pause_exists_only_on_the_older_abis(self):
+        manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
+        expected = {'i386': 29, 'x86_64': 34, 'aarch64': None, 'arm32': 29, 'rv64': None, 'rv32': None,
+                    'loongarch64': None, 'mips': 4029, 'mips64': 5033, 'ppc': 29}
+        self.assertEqual({row['architecture']: row['syscall_numbers']['pause'] for row in manifest['profiles']},
+                         expected)
+
     def test_signal_numbers_preserve_time64_and_legacy_absences(self):
         manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
         operations = ('kill', 'tkill', 'tgkill', 'rt_sigpending', 'rt_sigsuspend',

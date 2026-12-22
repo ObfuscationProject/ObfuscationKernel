@@ -206,6 +206,8 @@ Result<ProcessId> SchedulerState::create_process_with_pid(ProcessId pid, std::st
     auto &process = slot->pcb;
     process = ProcessControlBlock{pid, validated_name.view()};
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
+    process.start_ns_ = accounting_now();
+    ++created_processes_;
     process.threads_[0] = ThreadControlBlock{
         .tid = process.pid(),
         .owner = process.pid(),
@@ -638,10 +640,17 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot &slot, ThreadControlBlock 
     u32 allowed = effective_affinity(process, thread) & online_cpus();
     auto handle = handle_of(process, thread);
     handle.sequence = ++thread.queue_sequence;
+    if (thread.fair_slept_ns != 0)
+    {
+        const auto now = accounting_now();
+        thread.fair_lag_ns =
+            lag_after_sleep(thread.fair_lag_ns, now > thread.fair_slept_ns ? now - thread.fair_slept_ns : 0);
+        thread.fair_slept_ns = 0;
+    }
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
-        if (run_queues_.get(cpu).push(handle))
+        if (run_queues_.get(cpu).push(handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
             return cpu;
@@ -823,7 +832,8 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
     // Bounded by the entries present on entry; moved entries never return here.
     for (auto budget = own.size(); budget != 0; --budget)
     {
-        const auto handle = own.pop();
+        i64 lag{};
+        const auto handle = own.pop(&lag, cpu_slots_[cpu].times.read().busy_ns);
         if (!handle)
             break;
         if (!handle->valid() || handle->index >= max_thread_slots) continue;
@@ -838,6 +848,7 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
                 thread.queue_sequence != handle->sequence)
                 continue;
             set_queued_locked(slot, thread, no_cpu);
+            thread.fair_lag_ns = lag;
             if (thread.state != ProcessState::runnable || thread.on_cpu != no_cpu ||
                 process->state() == ProcessState::zombie || process->state() == ProcessState::exited ||
                 process->job_.stopped || slot.flagged(RunFlag::frozen))
@@ -866,14 +877,16 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
         if (victim == no_cpu)
             return std::nullopt;
         tried |= 1u << victim;
+        i64 lag{};
         const auto stolen = run_queues_.get(victim).try_take_first(
-            [&](ThreadHandle handle) { return eligible_on(handle, victim, cpu); });
+            [&](ThreadHandle handle) { return eligible_on(handle, victim, cpu); }, &lag);
         if (stolen)
         {
             auto &slot = slots_[stolen->index / max_threads_per_process];
             auto &thread = slot.pcb.threads_[stolen->index % max_threads_per_process];
             TaskHold hold{slot};
             set_queued_locked(slot, thread, no_cpu);
+            thread.fair_lag_ns = lag;
             return ThreadRef{thread.owner, thread.tid};
         }
     }
@@ -908,14 +921,16 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     // may add meanwhile); each other online queue is tried once.
     usize budget = own.size() + 1;
     u32 tried = 1u << cpu;
+    const u64 served = cpu_slots_[cpu].times.read().busy_ns;
     for (;;)
     {
         std::optional<ThreadHandle> handle{};
+        i64 lag{};
         smp::CpuId source = cpu;
         if (budget != 0)
         {
             --budget;
-            handle = own.pop();
+            handle = own.pop(&lag, served);
             if (!handle) budget = 0;
         }
         if (!handle)
@@ -933,7 +948,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             tried |= 1u << victim;
             source = victim;
             handle = run_queues_.get(victim).try_take_first(
-                [&](ThreadHandle entry) { return steal_eligible(entry, victim, cpu); });
+                [&](ThreadHandle entry) { return steal_eligible(entry, victim, cpu); }, &lag);
             if (!handle) continue;
         }
         if (!handle->valid() || handle->index >= max_thread_slots) continue;
@@ -950,6 +965,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             // after a forget carries a newer number).
             if (thread.queued_cpu != source || thread.queue_sequence != handle->sequence) continue;
             set_queued_locked(slot, thread, no_cpu);
+            thread.fair_lag_ns = lag;
             if (thread.on_cpu != no_cpu)
             {
                 smp::count_check(smp::KernelCheck::queue, "queued thread is on a CPU");
@@ -964,7 +980,10 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             // image) keeps its place behind the others, as does one the
             // affinity no longer admits here.
             if (!thread.native_active || !thread_admits(process, thread, cpu))
+            {
+                thread.fair_lag_ns = 2 * fair_granule_ns;
                 placed = enqueue_locked(slot, thread, true);
+            }
             else
             {
                 picked = Picked{{thread.owner, thread.tid}, thread.state == ProcessState::blocked};
@@ -1193,6 +1212,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     if (!process) return;
     if (!in_table(*process))
     {
+        current.times.write({.since_ns = 0, .busy_ns = current.times.read().busy_ns});
         if (thread && thread->tid == tid && thread->on_cpu == cpu) thread->on_cpu = no_cpu;
         return;
     }
@@ -1200,10 +1220,18 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
+        const auto times = current.times.read();
+        const auto now = accounting_now();
+        const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
+        slot.pcb.cpu_ns_ += ran;
+        current.times.write({.since_ns = 0, .busy_ns = times.busy_ns + ran});
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running) thread->state = ProcessState::runnable;
+            thread->fair_lag_ns = lag_after_run(thread->fair_lag_ns, ran);
             placed = enqueue_locked(slot, *thread);
+            // Off the queue it sleeps: its lag shrinks until it is queued again.
+            if (placed == no_cpu) thread->fair_slept_ns = now;
             // The last write to the thread: another CPU may pick it now.
             set_on_cpu_locked(slot, *thread, no_cpu);
         }
@@ -1214,6 +1242,31 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             ProcessPin::free_locked(slot);
     }
     notify_cpu(placed);
+}
+
+u64 SchedulerState::process_cpu_ns(const ProcessControlBlock &process)
+{
+    if (!in_table(process)) return process.cpu_ns_;
+    auto &slot = task_slot(process);
+    // Occupying and leaving a CPU hold this lock, so no part counts twice.
+    TaskHold hold{slot};
+    u64 total = process.cpu_ns_;
+    const auto now = accounting_now();
+    for (const auto &thread : process.live_threads())
+    {
+        if (thread.on_cpu >= smp::max_cpus) continue;
+        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
+        if (since && now > since) total += now - since;
+    }
+    return total;
+}
+
+u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
+{
+    if (cpu >= cpu_slots_.size()) return 0;
+    const auto times = cpu_slots_[cpu].times.read();
+    const auto now = accounting_now();
+    return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock &process, ThreadControlBlock &thread)
@@ -1265,6 +1318,7 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot &slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
+    current.times.write({.since_ns = accounting_now(), .busy_ns = current.times.read().busy_ns});
     ++current.dispatches;
     if (account_cpu) ++current.busy_dispatches;
 }
@@ -1282,10 +1336,16 @@ void SchedulerState::install_thread(ProcessControlBlock &process, ThreadControlB
     release_wait_links(process, slot_thread);
     // A thread created by a thread of its process (clone) starts with its
     // creator's mask, set before it is queued: it may be picked at once.
+    // It also starts where its creator is on the run queue's clock, so that
+    // creating threads yields no CPU time.
     u16 mask = cpu_affinity_any;
+    i64 lag = 0;
     if (const auto cpu = smp::current_cpu(); cpu < cpu_count_)
         if (const auto &creator = cpu_slots_[cpu]; creator.occupied() && creator.process == &process && creator.thread)
+        {
             mask = thread_affinity(process, *creator.thread);
+            lag = creator.thread->fair_lag_ns;
+        }
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
@@ -1295,6 +1355,7 @@ void SchedulerState::install_thread(ProcessControlBlock &process, ThreadControlB
         slot_thread = created;
         slot_thread.on_cpu = no_cpu;
         slot_thread.queued_cpu = no_cpu;
+        slot_thread.fair_lag_ns = lag;
         set_on_cpu_locked(slot, slot_thread, no_cpu);
         set_queued_locked(slot, slot_thread, no_cpu);
         store_thread_affinity(process, slot_thread, mask);
@@ -1883,6 +1944,9 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         return child_pid.status();
     }
     auto *child = find(child_pid.value());
+    child->command_name_ = source->command_name_;
+    child->command_line_ = source->command_line_;
+    child->command_line_size_ = source->command_line_size_;
     release_resources(child->resources());
     // Native runtime materializes distinct mappings and tables before it makes
     // the child runnable. Copy only the scalar and retained scheduler resources.
@@ -1926,6 +1990,8 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     task_slot(*child).affinity.store(source->cpu_affinity_mask(), std::memory_order_release);
     auto &child_thread = child->leader();
     child_thread.priority = calling_thread->priority;
+    // Forking yields no CPU time either (install_thread).
+    child_thread.fair_lag_ns = calling_thread->fair_lag_ns;
     child_thread.tls = calling_thread->tls;
     child_thread.native_signal_mask = calling_thread->native_signal_mask;
     store_thread_affinity(*child, child_thread, thread_affinity(*source, *calling_thread));
@@ -2756,6 +2822,11 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
     return thread.slot_state != ThreadSlotState::free && thread.tid == ticket.thread &&
            thread.owner == ticket.owner && thread.wait_registration.pending(ticket);
 }
+void SchedulerState::settle_waits(const ProcessControlBlock &process) const
+{
+    if (in_table(process)) TaskHold hold{const_cast<SchedulerState *>(this)->task_slot(process)};
+}
+
 bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion, WakeSource source, u32 &kicks)
 {
     // O(1): the ticket names the waiter's slot; a reused slot holds another

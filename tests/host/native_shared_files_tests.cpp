@@ -1,10 +1,15 @@
 #include "ok/user/native_shared_files.hpp"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 using namespace ok;
 using namespace ok::user::native;
-static usize checks{};
+static std::atomic<usize> checks{};
 #define CHECK(value) do { ++checks; if (!static_cast<bool>(value)) { \
     std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #value); std::abort(); } } while (false)
 static_assert(!std::is_copy_constructible_v<SharedMemoryFiles>);
@@ -146,14 +151,14 @@ int main()
     });
     test([](Fixture &f) {
         const auto handle = f.file();
-        CHECK(f.store.initialize_size(handle, 1).code() == StatusCode::unsupported);
         CHECK(f.store.initialize_size(handle, 64 * 4096).code() == StatusCode::no_memory);
         CHECK(f.store.info(handle).value().size == 0 && f.pool.user_count() == 0 && f.pool.object_count() == 1);
         CHECK(!f.store.ledger().reserved_cells && !f.store.ledger().retained_frames);
+        CHECK(f.store.initialize_size(handle, 1) && f.store.info(handle).value().pages == 1);
+        CHECK(f.store.initialize_size(handle, 0));
         CHECK(f.store.initialize_size(handle, 2 * 4096));
         CHECK(f.store.initialize_size(handle, 2 * 4096));
-        CHECK(f.store.initialize_size(handle, 4096).code() == StatusCode::unsupported);
-        CHECK(f.store.page(handle, 0).status().code() == StatusCode::unsupported);
+        CHECK(f.store.page(handle, 2).status().code() == StatusCode::invalid_argument);
         CHECK(!f.store.add_seals(handle, SharedMemoryFiles::seal_grow | 16));
         CHECK(f.store.info(handle).value().seals == 0);
         CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow | SharedMemoryFiles::seal_shrink));
@@ -279,6 +284,87 @@ int main()
         SharedMemoryFilesFaultProbe::final_release(f.store, false);
         CHECK(f.store.retry_retirement());
     });
+    // A write at or past the end grows the file (Linux memfd): the bytes
+    // between are zero, mapped pages keep their frames and aliases, and a
+    // refused growth changes nothing.
+    test([](Fixture &f) {
+        const auto handle = f.file();
+        std::array<std::byte, 3 * 4096> output{};
+        CHECK(f.store.write(handle, 0, bytes("hello")).value() == 5 && f.store.info(handle).value().size == 5);
+        CHECK(f.store.write(handle, 5, bytes(" memfd")).value() == 6 && f.store.info(handle).value().pages == 1);
+        const auto first = f.store.page(handle, 0).value();
+        CHECK(f.store.retain_alias(first));
+        CHECK(f.store.write(handle, 2 * 4096 - 2, bytes("abcd")).value() == 4);
+        const auto grown = f.store.info(handle).value();
+        CHECK(grown.size == 2 * 4096 + 2 && grown.pages == 3 && grown.aliases == 1);
+        CHECK(f.store.page(handle, 0).value().address == first.address && f.pool.reference_count(first.address) == 2);
+        // The mapping and the file are the same bytes.
+        reinterpret_cast<std::byte *>(first.address)[0] = std::byte{'J'};
+        CHECK(f.store.read(handle, 0, output).value() == grown.size);
+        CHECK(std::memcmp(output.data(), "Jello memfd", 11) == 0 && std::memcmp(output.data() + 2 * 4096 - 2, "abcd", 4) == 0);
+        for (usize index = 11; index < 2 * 4096 - 2; ++index) CHECK(output[index] == std::byte{});
+        CHECK(f.store.write(handle, 100 * 4096, bytes("x")).status().code() == StatusCode::no_memory);
+        CHECK(!f.store.write(handle, ~usize{0}, bytes("xy")) && !f.store.write(handle, ~usize{0} - 1, bytes("x")));
+        SharedMemoryFilesFaultProbe::allocation(f.store, 3);
+        CHECK(f.store.write(handle, 2 * 4096 + 2, std::span{output}).status().code() == StatusCode::no_memory);
+        CHECK(f.store.info(handle).value().size == grown.size && f.pool.user_count() == 3);
+        SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+        const auto appended = f.store.append(handle, bytes("end"));
+        CHECK(appended && appended.value().offset == grown.size && appended.value().count == 3);
+        CHECK(!f.store.append(handle, bytes("end"), grown.size + 5) && f.store.append(handle, bytes("end"), grown.size + 6));
+        CHECK(f.store.append(handle, {}).value().count == 0);
+        // F_SEAL_GROW: only bytes inside the file, page by page as in Linux.
+        CHECK(f.store.resize(handle, 2 * 4096 + 100) && f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
+        CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
+        CHECK(f.store.write(handle, 2 * 4096 + 98, bytes("xyz")).status().code() == StatusCode::permission);
+        CHECK(f.store.write(handle, 2 * 4096 + 97, bytes("xyz")).value() == 3);
+        CHECK(f.store.write(handle, 4096, {output.data(), 2 * 4096}).value() == 4096);
+        // F_SEAL_WRITE waits for the mapping, then refuses every write.
+        CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_write).code() == StatusCode::busy);
+        CHECK(f.store.release_alias(first) && f.store.add_seals(handle, SharedMemoryFiles::seal_write));
+        CHECK(f.store.write(handle, 0, bytes("x")).status().code() == StatusCode::permission);
+        CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
+        CHECK(f.store.info(handle).value().size == 2 * 4096 + 100 && f.store.release_description(handle));
+    });
+    // Writers that grow one file from several CPUs wait for each other: every
+    // append lands once and whole, no write reports a busy file, and a seal
+    // stops growth for good.
+    if constexpr (smp::concurrent_locks) test<Store<64, 20>>([](Store<64, 20> &f) {
+        const auto handle = f.file();
+        constexpr usize writers = 4, rounds = 400;
+        std::vector<std::thread> threads;
+        for (usize id = 0; id < writers; ++id)
+            threads.emplace_back([&, id] {
+                const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(id)};
+                const std::string record(100, static_cast<char>('a' + id));
+                for (usize round = 0; round < rounds; ++round)
+                    CHECK(f.store.append(handle, bytes(record)).value().count == record.size());
+            });
+        for (auto &thread : threads) thread.join();
+        threads.clear();
+        CHECK(f.store.info(handle).value().size == writers * rounds * 100);
+        std::array<usize, writers> seen{};
+        for (usize offset = 0; offset < writers * rounds * 100; offset += 100)
+        {
+            std::array<std::byte, 100> record{};
+            CHECK(f.store.read(handle, offset, record).value() == 100);
+            for (auto value : record) CHECK(value == record[0]);
+            ++seen[std::to_integer<usize>(record[0]) - 'a'];
+        }
+        for (auto count : seen) CHECK(count == rounds);
+        std::atomic<usize> sealed_size{};
+        threads.emplace_back([&] {
+            const smp::ScopedHostedCpu cpu{0};
+            while (f.store.append(handle, bytes("grow until sealed"))) {}
+        });
+        threads.emplace_back([&] {
+            const smp::ScopedHostedCpu cpu{1};
+            CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
+            sealed_size = f.store.info(handle).value().size;
+        });
+        for (auto &thread : threads) thread.join();
+        CHECK(f.store.info(handle).value().size == sealed_size && f.store.release_description(handle));
+    });
     // No fixed file count: the table grows past sixteen files, keeps every
     // handle valid and goes back to the pool once the last file retires.
     test<Store<24, 12>>([](Store<24, 12> &f) {
@@ -315,5 +401,5 @@ int main()
         CHECK(f.store.initialize_size(oversized, 96 * 4096).code() == StatusCode::no_memory);
         CHECK(f.pool.user_count() == 0 && f.store.release_description(oversized));
     });
-    std::printf("PASS shared file owner ledger: checks=%zu hosted=1 actual_native_alias=0 guest=0\n", checks);
+    std::printf("PASS shared file owner ledger: checks=%zu hosted=1 actual_native_alias=0 guest=0\n", checks.load());
 }

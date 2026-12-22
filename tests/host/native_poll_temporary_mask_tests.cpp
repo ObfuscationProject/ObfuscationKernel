@@ -86,7 +86,7 @@ void invoke(Kernel &kernel, Group g, i32 fd, bool select, bool timed=true, unsig
     else
     {
         put(output,static_cast<u32>(fd),4);put(output+4,OK_POLLIN,2);put(output+6,99,2);
-        f.registers[9]=output;f.registers[10]=error==3?33:1;f.registers[11]=timed?timeout:0;
+        f.registers[9]=output;f.registers[10]=error==3?sched::max_process_fds+1:1;f.registers[11]=timed?timeout:0;
         f.registers[5]=mask_address;f.registers[7]=error==1?16:8;
     }
     if(error==2)mock::forbidden=mask_address;

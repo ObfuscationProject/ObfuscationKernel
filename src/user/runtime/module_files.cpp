@@ -129,6 +129,9 @@ i64 restart_module_call(Kernel &kernel, sched::ProcessControlBlock &process, i32
     if (!thread || thread->owner != process.pid() || scheduler.exit_pending(process.pid()) ||
         scheduler.frozen(process.pid()) || process.resources().personality != sched::UserPersonality::linux)
         return eintr;
+    // A sibling's mmap moves the captured origin holding mm; this call may run
+    // without the kernel lock.
+    const sched::AddressSpaceGate::Hold space(process.resources().mm);
     const auto origin = syscall_origins.identity(process, *thread);
     const auto now = arch::monotonic_nanoseconds();
     if (!origin.capture || !now) return eintr;
@@ -370,10 +373,13 @@ bool module_file_vector_io(Kernel &kernel, sched::ProcessControlBlock &process, 
                 // A Linux read binds each wait of its re-dispatched call, so a
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
+                {
+                    const sched::AddressSpaceGate::Hold space(process.resources().mm);
                     if (const auto origin = syscall_origins.identity(process, *caller); origin.capture)
                         if (!syscall_origins.bind_module_call(origin, caller->native_frame,
                                                               {ticket.value(), static_cast<i32>(fd), key}))
                             syscall_origins.revoke(*caller);
+                }
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));

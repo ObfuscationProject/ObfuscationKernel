@@ -3,6 +3,7 @@
 #include "dispatch_policy.hpp"
 #include "step_lock.hpp"
 #include "ok/fs/page_cache.hpp"
+#include "ok/fs/procfs.hpp"
 
 extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem &) __attribute__((weak));
 extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService &) __attribute__((weak));
@@ -1022,6 +1023,7 @@ Status start(Kernel &kernel, fs::BootArchive archive)
         return status;
     // The distribution's root provider may cache file pages in kernel frames.
     fs::set_storage_page_memory(&kernel.memory());
+    kernel_procfs.attach(kernel_proc_source(kernel));
     if (ok_boot_filesystem != nullptr)
         if (auto status = ok_boot_filesystem(kernel.vfs()); !status.ok())
             return status;
@@ -1052,6 +1054,11 @@ Status start(Kernel &kernel, fs::BootArchive archive)
 #endif
     if (auto status = arch::initialize_clock(); !status.ok())
         return status;
+    // CPU time (docs/modules/procfs.md) counts from here on.
+    kernel.scheduler().set_accounting_clock([]() noexcept -> u64 {
+        const auto now = arch::monotonic_nanoseconds();
+        return now ? now.value() : 0;
+    });
     // A missing RTC does not prevent boot. The first anchor attempt is terminal
     // for this boot, and fork/exec never repeat it or substitute monotonic time.
     const auto realtime_status = arch::initialize_realtime();
@@ -1060,7 +1067,12 @@ Status start(Kernel &kernel, fs::BootArchive archive)
     emit(" source="); emit_number(static_cast<u32>(realtime_info.source));
     emit(" source_resolution_ns="); emit_number(realtime_info.source_resolution_ns);
     emit(" acquisition_span_ns="); emit_number(realtime_info.acquisition_span_ns);
-    emit(" accuracy=unknown available="); emit_number(realtime_status ? 1 : 0); emit("\n");
+    emit(" accuracy=unknown available="); emit_number(realtime_status ? 1 : 0);
+    if (const auto now = arch::realtime(); realtime_status && now)
+    {
+        emit(" epoch_seconds="); emit_number(static_cast<u64>(now.value().seconds));
+    }
+    emit("\n");
     auto pid = install_init(kernel, archive);
     if (!pid) return pid.status();
     auto *process = kernel.scheduler().find(pid.value());
@@ -1895,6 +1907,16 @@ bool idle()
            runtime_kernel->scheduler().run_queue(cpu).empty();
 }
 
+// Whether the process maps the page of `address` with execute permission.
+static bool executable_address(const sched::ProcessResources &resources, uptr address)
+{
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources &>(resources).mm);
+    for (const auto &page : resources.native_pages)
+        if (page.virtual_address == (address & ~uptr(hw::page_size - 1)))
+            return (page.flags & hw::page_execute) != 0;
+    return false;
+}
+
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
 // then the next thread from the run queues: its resume, its user entry, its
 // trap and its syscall, then put_prev. It runs without the big kernel lock
@@ -2044,6 +2066,10 @@ bool step(Kernel &kernel)
             }
         }
     }
+    // A poll that re-armed and was ready at arm_poll's own check completed its
+    // new wait, which leaves this thread runnable: it runs on here, so it is
+    // running again. One that stays armed is blocked, with its call pending.
+    static_cast<void>(kernel.scheduler().resume_current(cpu));
     // A syscall the frozen check kept (spec 4.8) is dispatched as the trap it
     // was: never with a stored result, and with that trap's delay-slot
     // exclusion.
@@ -2133,8 +2159,12 @@ bool step(Kernel &kernel)
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
         const bool ppc_linux = process->resources().personality == Personality::linux;
-        const bool ppc_capture_valid = !ppc_linux || (trap && !bad_capture && private_ppc_capture(*process, *running, view));
-        if (ppc_linux && !ppc_capture_valid) private_ppc_revoke(*running);
+        // A refused entry (a sibling unmapped the code this thread was preempted
+        // in) ran nothing, so it has no capture: that ends the process below,
+        // not the runtime. Every trap needs one.
+        const bool ppc_capture_valid = !ppc_linux || !trap ||
+            (!bad_capture && private_ppc_capture(*process, *running, view));
+        if (ppc_linux && (!trap || !ppc_capture_valid)) private_ppc_revoke(*running);
 #endif
         // Backends have restored the service stack and detached hardware/global
         // pointers before returning. Never dispatch or free an active lease.
@@ -2215,10 +2245,20 @@ bool step(Kernel &kernel)
         else if (!trap)
         {
             lock.take();
-            finish(kernel, chosen.pid, 127);
-            emit("OK_NATIVE scope=hardware enter=failed reason=");
-            emit(trap.status().message());
-            emit("\n");
+            if (!executable_address(process->resources(), running->native_frame.pc))
+            {
+                // The code went away while the thread was preempted: the fetch
+                // would fault, as in Linux.
+                emit("OK_NATIVE scope=hardware fault=contained\n");
+                finish(kernel, chosen.pid, 0, 11);
+            }
+            else
+            {
+                finish(kernel, chosen.pid, 127);
+                emit("OK_NATIVE scope=hardware enter=failed reason=");
+                emit(trap.status().message());
+                emit("\n");
+            }
         }
         else if (trap.value().kind == hw::TrapKind::syscall)
         {
