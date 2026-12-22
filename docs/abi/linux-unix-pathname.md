@@ -34,7 +34,8 @@ compile kernel source.
 
 ## Connections and ownership
 
-There are 128 endpoint owners and at most four queued children per listener. The
+There are 128 endpoint owners. A listener queues as many children as `listen`
+asked for, at least one and at most 16 (`sched::max_unix_backlog`). The
 128 transport buffers, shared with pipes and socket pairs, limit connected pairs
 to 64. The last 32 of each, and the last 64 of the 512 open file descriptions,
 are claimed only by a caller whose effective uid is below 1000: root and the
@@ -68,8 +69,21 @@ operation to the replacement description.
 
 ## Limits and evidence
 
-Operations run synchronously on the boot CPU. Empty accept and a full queue return
-would-block. Blocking connection waits, abstract names, datagrams, seqpacket,
+On a socket with `O_NONBLOCK`, an accept without a queued connection and a
+connect to a full queue return would-block. Otherwise they wait. The accepting
+thread parks on the listener's read channel. The connecting one parks on the
+listener's own channel (`unix_connect_wait_key`), which an accept that commits
+and the closing listener wake; a connect whose listener closed is refused. A
+wake runs the call again from its start, so of several waiters one succeeds and
+the others wait on. Two threads that accept at once no longer give one of them
+`EBUSY`: it waits for the other's outcome.
+
+A signal ends the wait with `EINTR`, or restarts the call when its handler has
+`SA_RESTART`, as for a pipe read. The same holds for a waiting `sendto` and
+`recvfrom`. The wait has no timeout: `SO_SNDTIMEO` and `SO_RCVTIMEO` are
+unsupported on these sockets.
+
+Abstract names, datagrams, seqpacket,
 persistent socket creation, SCM_CREDENTIALS, SO_PASSCRED and legacy pathname
 socketcall are unsupported. Pathnames must include a terminator and may contain
 at most 107 text bytes in a 110-byte sockaddr_un.
@@ -78,6 +92,9 @@ The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an
 ownership model. These tests do not prove native traps, address-space isolation,
 hardware, SMP, shutdown or power-loss behavior.
+`scripts/test_unix_pathname_models.py` builds and runs them. The waits, their
+signals and the race of several clients and acceptors on several CPUs are guest
+tests: ObfuscationOS `scripts/test_unix_waits.py`.
 
 The separate native and static-musl probes fork before creating sockets; the
 client execs a new image before creating its endpoint. They check actual peer
