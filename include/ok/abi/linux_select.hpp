@@ -11,15 +11,27 @@ struct SelectCodec
 {
     using C = Codec<Selected>;
     using Poll = PollCodec<Selected>;
-    static_assert(sched::max_process_fds == 32, "Select bitmap capacity must follow descriptor table growth");
+    static_assert(sched::max_process_fds <= 64, "Select bitmap capacity must follow descriptor table growth");
     static constexpr usize word_bytes = C::profile.word_bytes;
     static constexpr bool old_select = Selected == Profile::i386 || Selected == Profile::ppc;
     static constexpr usize old_argument_bytes = 5 * word_bytes;
     static constexpr usize signal_argument_bytes = 2 * word_bytes;
-    static constexpr usize mask_bytes(usize count) { return count ? word_bytes : 0; }
-    static constexpr u32 valid_bits(usize count)
+    static constexpr usize max_mask_bytes = 8;
+    // Whole words, as Linux's FDS_BYTES.
+    static constexpr usize mask_bytes(usize count)
     {
-        return count == 32 ? ~u32{0} : count ? (u32{1} << count) - 1 : 0;
+        return (count + 8 * word_bytes - 1) / (8 * word_bytes) * word_bytes;
+    }
+    static constexpr u64 valid_bits(usize count)
+    {
+        return count == 64 ? ~u64{0} : (u64{1} << count) - 1;
+    }
+    static u64 mask(std::span<const u8> bytes)
+    {
+        u64 result{};
+        for (usize at = 0; at < bytes.size(); at += word_bytes)
+            result |= Poll::word(bytes.subspan(at, word_bytes)) << (8 * at);
+        return result;
     }
     static i64 signed_word(u64 value)
     {
