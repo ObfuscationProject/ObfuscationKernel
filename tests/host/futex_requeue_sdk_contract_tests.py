@@ -172,6 +172,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
                        DECLARATIONS.replace('module_abi = 97', 'module_abi = 93'),
                        DECLARATIONS.replace('module_abi = 97', 'module_abi = 94'),
                        DECLARATIONS.replace('module_abi = 97', 'module_abi = 95'),
+                       DECLARATIONS.replace('module_abi = 97', 'module_abi = 96'),
                        DECLARATIONS.replace('module_abi = 97', 'module_abi = 98'),
                        DECLARATIONS.replace('native_futex_requeue_smp_atomic = 1', 'native_futex_requeue_smp_atomic = 0'),
                        DECLARATIONS.replace('native_futex_requeue_transfer_pin_owners_retained = 1', 'native_futex_requeue_transfer_pin_owners_retained = 0'),

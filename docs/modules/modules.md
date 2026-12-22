@@ -127,6 +127,17 @@ with OS `feat/ds-input`) changes exported declarations against ABI96
   `OK_INPUT_IOC_GET_AXIS`; every older record, request number and
   `OK_INPUT_UAPI_VERSION` stay. `OK_UAPI_VERSION_MINOR` is 19.
 
+ABI97 also carries the RAM namespace's capacity (`fix/ds-base`, paired with OS
+`feat/ds-base`), against ABI96: in `ok/fs/vfs.hpp` `max_ram_nodes` grows
+from 128 to 512 and `max_ram_file_buffers` from 32 to 48,
+`max_ram_link_entries` and `ram_runtime_reserve` are new, `RamNode` replaces
+its 64-entry child array with an embedded list record (so `RamNode`,
+`VirtualFileSystem` and `Kernel` change layout) and gains
+`filesystem_statistics`. Behaviour visible to native and Linux code: an
+exhausted RAM filesystem or full RAM directory reports ENOSPC instead of
+ENOMEM, and `statfs` works on RAM nodes (`filesystem.md`). No UAPI header
+changes for it.
+
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 97, refuse 84 to
 96 and 98, and keep refusing the older values they listed; the UAPI checks

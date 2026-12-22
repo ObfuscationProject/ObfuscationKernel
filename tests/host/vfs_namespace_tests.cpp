@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 
 #define CHECK(x)                                                                                                       \
     do                                                                                                                 \
@@ -173,6 +175,57 @@ void independent_buffer_reuse()
     CHECK(vfs.create("/tmp/reclaimed", NodeType::regular));
     CHECK(vfs.write_file("/tmp/reclaimed", bytes("new buffer")));
 }
+std::vector<std::string> names(VirtualFileSystem &vfs, std::string_view path)
+{
+    std::vector<std::string> out;
+    auto page = vfs.list(path); CHECK(page);
+    for (usize i = 0; i < page.value().count; ++i) out.emplace_back(page.value().entries[i].name.view());
+    return out;
+}
+// Entries are list records: a node's own for its first name, pooled ones for
+// further hard links. Names keep creation order across unlink, link and rename.
+void entry_records()
+{
+    using Names = std::vector<std::string>;
+    auto storage = std::make_unique<VirtualFileSystem>();
+    auto &vfs = *storage;
+    CHECK(vfs.create("/a", NodeType::directory) && vfs.create("/b", NodeType::directory));
+    for (auto path : {"/a/1", "/a/2", "/a/3"}) CHECK(vfs.create(path, NodeType::regular));
+    CHECK(vfs.link("/a/2", "/b/two") && vfs.link("/a/2", "/a/4"));
+    CHECK(vfs.stat("/b/two").value().link_count == 3);
+    CHECK(vfs.unlink("/a/2")); // The node's own record goes; the pooled ones stay.
+    CHECK((names(vfs, "/a") == Names{"1", "3", "4"}) && vfs.stat("/a/4").value().link_count == 2);
+    CHECK(vfs.link("/b/two", "/a/5")); // Takes the free own record again.
+    CHECK(vfs.rename("/a/1", "/b/one") && vfs.rename("/a/5", "/b/one"));
+    CHECK((names(vfs, "/a") == Names{"3", "4"}) && (names(vfs, "/b") == Names{"two", "one"}));
+    CHECK(vfs.unlink("/a/4") && vfs.unlink("/a/3") && names(vfs, "/a").empty());
+    CHECK(vfs.create("/a/last", NodeType::regular) && names(vfs, "/a") == Names{"last"});
+    CHECK(vfs.rename("/a", "/b/moved") && names(vfs, "/b/moved") == Names{"last"});
+    path(vfs, *vfs.lookup("/b/moved"), "/b/moved");
+    // The extra-link pool: exhaustion is ENOSPC without effect, a removal frees one.
+    CHECK(vfs.create("/links", NodeType::directory) && vfs.create("/source", NodeType::regular));
+    const auto name = [](usize i) { return "/links/l" + std::to_string(i); };
+    CHECK(vfs.stat("/b/one").value().link_count == 2); // One pooled record is in use here.
+    for (usize i = 0; i + 1 < max_ram_link_entries; ++i) CHECK(vfs.link("/source", name(i)));
+    CHECK(vfs.link("/source", "/b/more").code() == StatusCode::no_space);
+    CHECK(!vfs.lookup("/b/more") && vfs.stat("/source").value().link_count == max_ram_link_entries);
+    CHECK(vfs.rename(name(0), "/b/kept")); // A rename needs no record.
+    CHECK(vfs.unlink(name(1)) && vfs.link("/source", "/b/more"));
+}
+void statistics()
+{
+    auto storage = std::make_unique<VirtualFileSystem>();
+    auto &vfs = *storage;
+    const auto now = [&] { return vfs.lookup("/tmp")->filesystem_statistics().value(); };
+    const auto empty = now();
+    CHECK(empty.files == max_ram_nodes && empty.free_files == max_ram_nodes - 3 && empty.name_max == 31);
+    CHECK(empty.blocks == max_ram_file_buffers && empty.free_blocks == max_ram_file_buffers);
+    CHECK(vfs.create("/tmp/f", NodeType::regular) && vfs.create("/tmp/d", NodeType::directory));
+    CHECK(now().free_files == empty.free_files - 2 && now().free_blocks == empty.free_blocks - 1);
+    auto held = vfs.resolve({}, "/tmp/f"); CHECK(held);
+    CHECK(vfs.unlink("/tmp/f") && vfs.rmdir("/tmp/d") && now().free_files == empty.free_files - 1);
+    CHECK(held.value().release() && now().free_files == empty.free_files && now().free_blocks == empty.free_blocks);
+}
 void object_starts_and_root_boundaries()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
@@ -315,7 +368,9 @@ int main()
     links_and_replacement();
     directory_topology();
     mounts_and_capacity();
+    entry_records();
+    statistics();
     retained_provider_handoff_model();
     std::puts("PASS RAM namespace: hard links, retained replacement/unlink, inode reuse, directory moves, live paths, "
-              "mounts, capacity and retained provider handoff model");
+              "mounts, capacity, entry records, statistics and retained provider handoff model");
 }
