@@ -17,7 +17,7 @@ namespace ok::posix
 
 using Fd = i32;
 
-inline constexpr usize max_open_files = 32;
+inline constexpr usize max_open_files = 64;
 inline constexpr usize max_memory_mappings = 32;
 inline constexpr u32 o_RDONLY = 0x0000;
 inline constexpr u32 o_WRONLY = 0x0001;

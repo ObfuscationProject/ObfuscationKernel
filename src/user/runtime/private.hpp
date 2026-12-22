@@ -502,7 +502,7 @@ struct PollWait
     // An epoll instance's registrations evaluated as a descriptor: depth.
     u8 nesting{};
     SelectSets sets{};
-    std::array<u32, 3> ready_sets{};
+    std::array<u64, 3> ready_sets{};
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel

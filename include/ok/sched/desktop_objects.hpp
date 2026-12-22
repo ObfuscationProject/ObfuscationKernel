@@ -25,7 +25,7 @@ struct DesktopHandle
 };
 
 inline constexpr usize max_epoll_objects = 16;
-inline constexpr usize max_epoll_entries = 32; // max_process_fds: one registration per descriptor.
+inline constexpr usize max_epoll_entries = 64; // max_process_fds: one registration per descriptor.
 inline constexpr usize max_eventfd_objects = 32;
 inline constexpr usize max_flock_entries = 64;
 inline constexpr usize max_timerfd_objects = 16;

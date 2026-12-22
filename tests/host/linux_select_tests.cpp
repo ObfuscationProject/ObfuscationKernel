@@ -61,9 +61,15 @@ void selects(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
             [&](hw::Syscall c,bool &complete){return native::dispatch(kernel,pid,c,complete);});
     };
     auto retire=[&] {native::cancel_poll(kernel,pid);thread.wait_reason=sched::ThreadWaitReason::none;thread.wait_key=0;CHECK(kernel.scheduler().set_runnable(pid));CHECK(kernel.posix().activate(pid));};
+    // Descriptors 0-2: an idle input and two ready outputs. The process holds no
+    // console session here, so its console descriptors would report a hangup.
+    for(posix::Fd standard:{2,1,0})static_cast<void>(kernel.posix().close(standard));
+    auto standard=kernel.posix().pipe();CHECK(standard && standard.value()[0]==0 && standard.value()[1]==1);
+    CHECK(kernel.posix().duplicate_to(1,2));
     auto regular=kernel.posix().open("/select-model",posix::o_CREAT|posix::o_RDWR|posix::o_TRUNC,0600);CHECK(regular);
     const auto fd=regular.value();const u32 bit=u32{1}<<fd;
     CHECK(kernel.scheduler().install_descriptor(process->resources(),31,process->fd_table().entry(fd)->description));
+    CHECK(kernel.scheduler().install_descriptor(process->resources(),40,process->fd_table().entry(fd)->description));
     for(O op:{O::select,O::_newselect,O::pselect6,O::pselect6_time64}) {
         if(!C::syscall_number(op))continue;
         std::fprintf(stderr,"select model %s operation %u\n",C::profile.name,static_cast<unsigned>(op));
@@ -83,7 +89,17 @@ void selects(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
         for(usize i=0;i<w;++i)CHECK(mock::memory[s-hw::user_begin+i]==std::byte(i==(big?w-1:0)?2:0));
         sets(~u64{0},~u64{0},~u64{0});CHECK(invoke(0,1,1,1)==0 && done);CHECK(get(r,w)==(w==4?0xffffffffULL:~u64{0}));
         sets(0,(u64{1}<<31)|2,0);CHECK(invoke(31)==1 && get(s,w)==2);
-        sets(0,u64{1}<<31,0);CHECK(invoke(0x7fffffff)==1); // Clamp allocated table capacity.
+        // Beyond 32 descriptors a 32-bit target's set takes a second word.
+        auto wide=[&](uptr at){return w==8?get(at,8):get(at,4)|get(at+4,4)<<32;};
+        auto put_wide=[&](uptr at,u64 value){if constexpr(w==8)put(at,8,value);else{put(at,4,value&0xffffffffULL);put(at+4,4,value>>32);}};
+        auto wide_sets=[&](u64 read,u64 write,u64 except){put_wide(r,read);put_wide(s,write);put_wide(e,except);};
+        wide_sets(0,u64{1}<<31,0);CHECK(invoke(0x7fffffff)==1 && wide(s)==(u64{1}<<31)); // Clamp allocated table capacity.
+        wide_sets(u64{1}<<40,(u64{1}<<40)|2,0);CHECK(invoke(41)==3 && wide(r)==(u64{1}<<40) && wide(s)==((u64{1}<<40)|2) && wide(e)==0);
+        CHECK(get(s+8,1)==0x55);
+        // Independent byte goldens: bit40 is bit 8 of the second 32-bit word or of the 64-bit word's upper half.
+        for(usize i=0;i<8;++i)CHECK((mock::memory[s-hw::user_begin+i]&std::byte{1})==std::byte(i==(big?(w==4?6:2):5)?1:0));
+        wide_sets(0,(u64{1}<<40)|2,0);CHECK(invoke(40)==1 && wide(s)==2);
+        wide_sets(u64{1}<<63,2,0);CHECK(invoke(64)==-9);
         sets(0,2,0);CHECK(invoke(0xffffffffULL)==-22);if constexpr(w==8)CHECK(invoke((u64{1}<<32)|2)==1);
         sets(u64{1}<<30,2,0);CHECK(invoke()==-9 && get(s,w)==2);
         sets(0,2,u64{1}<<30);CHECK(invoke()==-9); // Invalid exception FD wins over ready stdout.

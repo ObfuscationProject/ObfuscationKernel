@@ -32,7 +32,7 @@ syscall number and the public UAPI is unchanged.
 
 An epoll instance or eventfd counter is an open description whose `desktop`
 handle (`ok/sched/desktop_objects.hpp`) names a slot of the scheduler's
-`DesktopObjects`: 16 epoll instances of up to 32 registrations (one per
+`DesktopObjects`: 16 epoll instances of up to 64 registrations (one per
 descriptor of a process), 32 eventfd counters and 64 flock locks. The table
 is open-description state under `ofd_table` (rank 32): every operation takes
 that lock briefly, and a description's last release, in its locked phase,

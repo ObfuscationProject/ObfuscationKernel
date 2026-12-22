@@ -116,7 +116,6 @@ QUARANTINE = {
                                'moved onto the page pool object reserve',
     'native_child_wait_signal': 'syscall-origin capture of the hosted child-wait trap is refused',
     'native_process_signal_waits': 'syscall-origin capture of the hosted child-wait trap is refused',
-    'linux_select': 'assumes console descriptors 0-2; the hosted process opens its model file as fd 0',
     'linux_udp_sockname': 'capture model: exact sockaddr copy check fails',
     'linux_udp_signal': 'captured decode model: access check fails',
     'ext4_directory_mode': 'with the generated clean image, change_mode_at("/alias/seed", 06754) is refused; '

@@ -1164,9 +1164,10 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         {
             request.sets.output[set] = static_cast<uptr>(arguments[set + 1]);
             if (!bytes_count || !request.sets.output[set]) continue;
-            std::array<u8, Select::word_bytes> bytes{};
+            std::array<u8, Select::max_mask_bytes> bytes{};
             if (!uaccess::copy_from_user(space, bytes.data(), request.sets.output[set], bytes_count)) return failed_select(-14);
-            request.sets.interests[set] = static_cast<u32>(Poll::word(bytes)) & Select::valid_bits(request.sets.count);
+            request.sets.interests[set] =
+                Select::mask(std::span<const u8>{bytes}.first(bytes_count)) & Select::valid_bits(request.sets.count);
         }
         return native::begin_select(kernel, pid, request, complete);
     }
