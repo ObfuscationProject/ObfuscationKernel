@@ -354,10 +354,10 @@ void roles_and_desktops()
     }
     CHECK(model.end(manager, home) && service.shown() == 0 && model.records == 0 && !service.desktop(home));
     CHECK(service.take_wake() == &alice && !service.take_wake());
-    CHECK(Service::readable(alice));
+    CHECK(service.readable(alice));
     const auto events = model.events(alice);
     CHECK(events.size() == 1 && events[0].type == OK_WINDOW_EVENT_DESKTOP_ENDED && events[0].window == 0);
-    CHECK(!Service::readable(alice));
+    CHECK(!service.readable(alice));
     CHECK(code(model.window(alice, toplevel()).status()) == StatusCode::no_device);
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_PROGRAM, home))) == StatusCode::busy);
     CHECK(!numbers.contains(model.desktop(manager, 1000))); // A number is not used again at once.
@@ -438,7 +438,7 @@ void windows()
     auto set = sized<ok_window_set>();
     set.window = first;
     CHECK(code(service.set_window(program, set)) == StatusCode::invalid_argument);
-    set.fields = 16;
+    set.fields = 32;
     CHECK(code(service.set_window(program, set)) == StatusCode::invalid_argument);
     set.fields = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_LIMITS;
     std::strcpy(set.title, "哄蒙");
@@ -568,7 +568,7 @@ void buffers()
     CHECK(service.present(program, show(window, a.buffer)));
     CHECK(code(service.present(program, show(window, a.buffer))) == StatusCode::busy);
     CHECK(code(model.destroy_buffer(program, a.buffer)) == StatusCode::busy);
-    CHECK(!Service::readable(program));
+    CHECK(!service.readable(program));
     auto present = show(window, b.buffer);
     present.serial = 2;
     CHECK(code(service.present(program, present)) == StatusCode::invalid_argument); // Never sent.
@@ -595,13 +595,13 @@ void buffers()
     CHECK(events.size() == 1 && events[0].values[0] == static_cast<i32>(b.buffer));
 
     // A mapping keeps the pages and their charge past the buffer and the desktop.
-    CHECK(code(service.map_buffer(program, a.offset + 4096, 4096).status()) == StatusCode::invalid_argument);
-    CHECK(code(service.map_buffer(program, b.offset, 8193).status()) == StatusCode::invalid_argument);
-    CHECK(code(service.map_buffer(program, b.offset, 0).status()) == StatusCode::invalid_argument);
-    CHECK(code(service.map_buffer(program, 0, 4096).status()) == StatusCode::no_device);
-    CHECK(code(service.map_buffer(program, ~u64{0}, 4096).status()) == StatusCode::no_device);
-    CHECK(code(service.map_buffer(model.other, b.offset, 4096).status()) == StatusCode::no_device);
-    auto* mapped = service.map_buffer(program, b.offset, 8192).value();
+    CHECK(code(service.map_buffer(program, a.offset + 4096, 4096, true).status()) == StatusCode::invalid_argument);
+    CHECK(code(service.map_buffer(program, b.offset, 8193, true).status()) == StatusCode::invalid_argument);
+    CHECK(code(service.map_buffer(program, b.offset, 0, true).status()) == StatusCode::invalid_argument);
+    CHECK(code(service.map_buffer(program, 0, 4096, true).status()) == StatusCode::no_device);
+    CHECK(code(service.map_buffer(program, ~u64{0}, 4096, true).status()) == StatusCode::no_device);
+    CHECK(code(service.map_buffer(model.other, b.offset, 4096, true).status()) == StatusCode::no_device);
+    auto* mapped = service.map_buffer(program, b.offset, 8192, true).value();
     Service::duplicate_mapping(*mapped);
     CHECK(model.destroy_buffer(program, b.buffer) && service.pages() == 6);
     model.unmap(*mapped);
@@ -748,6 +748,26 @@ struct Desk : Session
         CHECK(service.pointer_x() == x && service.pointer_y() == y);
     }
 
+    // What the compositor sees; the scene's record in `scene`.
+    ok_window_scene scene{};
+
+    std::vector<ok_window_scene_window> look(usize room = OK_WINDOW_MAX_DESKTOP_WINDOWS)
+    {
+        std::vector<ok_window_scene_window> windows(room);
+        scene = sized<ok_window_scene>();
+        CHECK(service.take_scene(compositor, scene, windows));
+        windows.resize(scene.count);
+        return windows;
+    }
+
+    Status done(u32 serial, u32 milliseconds = 0)
+    {
+        auto record = sized<ok_window_frame>();
+        record.serial = serial;
+        record.milliseconds = milliseconds;
+        return service.frame_done(compositor, record);
+    }
+
     void press(u32 code)
     {
         service.key(code, true, now);
@@ -836,7 +856,7 @@ void keys_and_focus()
     events = desk.events(desk.program);
     CHECK(events.size() == OK_WINDOW_MAX_QUEUED + 1 && events.back().type == OK_WINDOW_EVENT_SYNC_LOST);
     CHECK(events.back().window == first && events.back().modifiers == OK_WINDOW_MODIFIER_CONTROL);
-    CHECK(!Service::readable(desk.program));
+    CHECK(!service.readable(desk.program));
     desk.release(29);
     CHECK(desk.events(desk.program).size() == 1);
 
@@ -1123,6 +1143,264 @@ void lock_and_seat()
     desk.finish();
 }
 
+void scenes()
+{
+    Desk desk;
+    auto& service = desk.service;
+    CHECK(desk.events(desk.compositor).size() == 1 && !service.readable(desk.compositor));
+    const u32 low = desk.shown(desk.program, 100, 100);
+    const u32 high = desk.shown(desk.other, 120, 120, 160, 40);
+    auto events = desk.events(desk.compositor);
+    CHECK(events.size() == 1 && events[0].type == OK_WINDOW_EVENT_SCENE && events[0].window == 0);
+    auto windows = desk.look();
+    CHECK(desk.scene.desktop == desk.desktop_number && desk.scene.count == 2 && desk.scene.pointer_x == 125);
+    CHECK(windows[0].window == low && windows[0].x == 100 && windows[0].y == 100 && windows[0].width == 200);
+    CHECK(windows[0].height == 100 && windows[0].pitch == 800 && windows[0].length == 20 * 4096 && !windows[0].flags);
+    CHECK(windows[1].window == high && windows[1].flags == OK_WINDOW_SCENE_FOCUSED && windows[1].x == 120);
+    CHECK(windows[0].damage_count == 1 && windows[0].damage[0].width == 200 && windows[0].damage[0].height == 100);
+    CHECK(windows[0].picture != windows[1].picture && windows[0].offset == u64{windows[0].picture} << 28);
+    const u32 first = desk.scene.serial;
+
+    // Not everybody's to ask, and nothing is taken without room for all of it.
+    auto refused = sized<ok_window_scene>();
+    std::vector<ok_window_scene_window> room(2);
+    CHECK(code(service.take_scene(desk.program, refused, room)) == StatusCode::permission);
+    CHECK(code(service.take_scene(desk.compositor, refused, {room.data(), 1})) == StatusCode::no_space);
+    refused.reserved[1] = 1;
+    CHECK(code(service.take_scene(desk.compositor, refused, room)) == StatusCode::invalid_argument);
+    CHECK(code(desk.done(first + 1)) == StatusCode::invalid_argument);
+    CHECK(code(desk.done(0)) == StatusCode::invalid_argument);
+    auto frame = sized<ok_window_frame>();
+    frame.serial = first;
+    CHECK(code(service.frame_done(desk.program, frame)) == StatusCode::permission);
+
+    // FRAME says that a presented picture is on the screen, once.
+    CHECK(desk.events(desk.program).empty() && desk.done(first, 77));
+    events = desk.events(desk.program);
+    CHECK(events.size() == 1 && events[0].type == OK_WINDOW_EVENT_FRAME && events[0].window == low);
+    CHECK(events[0].milliseconds == 77 && desk.only(desk.other, OK_WINDOW_EVENT_FRAME).size() == 1);
+    CHECK(desk.done(first, 78) && desk.events(desk.program).empty());
+
+    // Damage gathers until it is read; too much of it is all of the picture.
+    std::array<ok_window_buffer, 2> own{
+        desk.buffer(desk.program, picture(low, 200, 100)).value(),
+        desk.buffer(desk.program, picture(low, 200, 100)).value()
+    };
+    const u32 shown_first = desk.at(low).content->number;
+    auto present = show(low, own[0].buffer);
+    present.damage_count = 2;
+    present.damage[0] = {1, 2, 3, 4};
+    present.damage[1] = {5, 6, 7, 8};
+    CHECK(service.present(desk.program, present) && service.readable(desk.compositor));
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_BUFFER_RELEASED).size() == 1); // In no scene any more.
+    CHECK(desk.destroy_buffer(desk.program, shown_first));
+    present.buffer = own[1].buffer;
+    present.damage_count = 1;
+    present.damage[0] = {9, 9, 1, 1};
+    CHECK(service.present(desk.program, present));
+    windows = desk.look();
+    CHECK(windows[0].damage_count == 3 && windows[0].damage[0].x == 1 && windows[0].damage[2].x == 9);
+    CHECK(windows[1].damage_count == 0 && !service.readable(desk.compositor));
+    CHECK(desk.look()[0].damage_count == 0);
+    static_cast<void>(desk.events(desk.program));
+
+    // The scene keeps its pictures: a replaced one comes back with FRAME_DONE,
+    // and the frame that came too late for it is not told yet.
+    windows = desk.look();
+    present.buffer = own[0].buffer;
+    present.damage_count = OK_WINDOW_MAX_DAMAGE;
+    for (auto& area : present.damage)
+    {
+        area = {0, 0, 1, 1};
+    }
+    CHECK(service.present(desk.program, present) && desk.events(desk.program).empty());
+    present.buffer = own[1].buffer;
+    CHECK(code(service.present(desk.program, present)) == StatusCode::busy);
+    CHECK(code(desk.destroy_buffer(desk.program, own[1].buffer)) == StatusCode::busy);
+    CHECK(desk.done(desk.scene.serial));
+    events = desk.events(desk.program);
+    CHECK(events.size() == 2 && events[0].type == OK_WINDOW_EVENT_BUFFER_RELEASED);
+    CHECK(events[0].values[0] == static_cast<i32>(own[1].buffer) && events[1].type == OK_WINDOW_EVENT_FRAME);
+    CHECK(service.present(desk.program, present)); // 16 more: all of it.
+    windows = desk.look();
+    CHECK(windows[0].damage_count == 1 && windows[0].damage[0].width == 200);
+    CHECK(desk.done(desk.scene.serial) && desk.only(desk.program, OK_WINDOW_EVENT_FRAME).size() == 1);
+
+    // Its pictures can be mapped, only to read, and only while it shows them.
+    windows = desk.look();
+    CHECK(code(service.map_buffer(desk.compositor, windows[0].offset, 4096, true).status()) == StatusCode::denied);
+    CHECK(
+        code(service.map_buffer(desk.compositor, windows[0].offset, windows[0].length + 1, false).status())
+        == StatusCode::invalid_argument
+    );
+    auto* mapped = service.map_buffer(desk.compositor, windows[0].offset, windows[0].length, false).value();
+    CHECK(mapped == desk.at(low).content);
+    CHECK(code(service.map_buffer(desk.compositor, u64{999} << 28, 4096, false).status()) == StatusCode::no_device);
+    present.buffer = own[0].buffer;
+    CHECK(service.present(desk.program, present));
+    auto* late = service.map_buffer(desk.compositor, windows[0].offset, 4096, false).value(); // Still in it.
+    CHECK(late == mapped && desk.done(desk.scene.serial));
+    CHECK(code(service.map_buffer(desk.compositor, windows[0].offset, 4096, false).status()) == StatusCode::no_device);
+
+    // A number is not used again while the old picture is mapped.
+    CHECK(desk.destroy_buffer(desk.program, own[1].buffer));
+    std::set<u32> numbers{windows[0].picture, desk.at(low).content->picture, desk.at(high).content->picture};
+    for (u32 i = 0; i < 70000; ++i)
+    {
+        const auto made = desk.buffer(desk.program, picture(low, 1, 1)).value();
+        const auto& window = desk.at(low);
+        const auto* found = *std::ranges::find_if(
+            window.buffers,
+            [&](const auto* each) { return each && each->number == made.buffer; }
+        );
+        CHECK(!numbers.contains(found->picture) && desk.destroy_buffer(desk.program, made.buffer));
+    }
+    desk.unmap(*mapped);
+    desk.unmap(*late);
+
+    // Titles are read apart, by the compositor only.
+    auto title = sized<ok_window_title>();
+    title.window = high;
+    windows = desk.look();
+    CHECK(windows[1].title == 0 && !service.readable(desk.compositor));
+    auto set = sized<ok_window_set>();
+    set.window = high;
+    set.fields = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_CURSOR;
+    set.cursor = OK_WINDOW_CURSOR_TEXT;
+    std::strcpy(set.title, "Notes");
+    CHECK(service.set_window(desk.other, set) && service.readable(desk.compositor));
+    windows = desk.look();
+    CHECK(service.read_title(desk.compositor, title) && title.serial == windows[1].title && title.serial);
+    CHECK(std::string_view(title.title) == "Notes");
+    CHECK(code(service.read_title(desk.program, title)) == StatusCode::permission);
+    title.window = 999;
+    CHECK(code(service.read_title(desk.compositor, title)) == StatusCode::no_device);
+    set.cursor = OK_WINDOW_CURSOR_HIDDEN + 1;
+    CHECK(code(service.set_window(desk.other, set)) == StatusCode::invalid_argument);
+
+    // The pointer's shape: the window's own, or what a frame's edge does.
+    const auto shape_at = [&](i32 x, i32 y)
+    {
+        desk.go(x, y);
+        static_cast<void>(desk.look());
+        CHECK(desk.scene.pointer_x == x && desk.scene.pointer_y == y);
+        return desk.scene.cursor;
+    };
+    CHECK(shape_at(160, 130) == OK_WINDOW_CURSOR_TEXT && shape_at(110, 190) == OK_WINDOW_CURSOR_ARROW);
+    CHECK(shape_at(700, 500) == OK_WINDOW_CURSOR_ARROW && shape_at(180, 100) == OK_WINDOW_CURSOR_ARROW);
+    CHECK(shape_at(98, 150) == OK_WINDOW_CURSOR_HORIZONTAL && shape_at(302, 150) == OK_WINDOW_CURSOR_HORIZONTAL);
+    CHECK(shape_at(200, 202) == OK_WINDOW_CURSOR_VERTICAL && shape_at(302, 202) == OK_WINDOW_CURSOR_DIAGONAL);
+    CHECK(shape_at(98, 202) == OK_WINDOW_CURSOR_ANTIDIAGONAL && shape_at(98, 68) == OK_WINDOW_CURSOR_DIAGONAL);
+    desk.go(302, 150);
+    desk.press(left_button);
+    CHECK(shape_at(500, 400) == OK_WINDOW_CURSOR_HORIZONTAL); // While it is dragged.
+    desk.release(left_button);
+
+    // Hidden windows are not in it, nor do they get a FRAME.
+    desk.drain();
+    set.fields = OK_WINDOW_SET_STATE;
+    set.state = OK_WINDOW_STATE_MINIMIZED;
+    set.cursor = 0;
+    CHECK(service.set_window(desk.other, set));
+    CHECK(desk.look().size() == 1);
+    desk.draw(desk.other, high, 160, 40);
+    CHECK(desk.done(desk.scene.serial) && desk.only(desk.other, OK_WINDOW_EVENT_FRAME).empty());
+    set.state = 0;
+    CHECK(service.set_window(desk.other, set) && desk.look().size() == 2);
+
+    // Another compositor finds every window; a frame nobody saw comes with it.
+    CHECK(desk.done(desk.scene.serial));
+    desk.draw(desk.other, high, 161, 40);
+    static_cast<void>(desk.look());
+    desk.drain();
+    service.seat_lost();
+    CHECK(code(service.take_scene(desk.compositor, refused, room)) == StatusCode::permission);
+    desk.close(desk.compositor);
+    desk.compositor = {};
+    CHECK(service.open(desk.compositor, 71, nullptr));
+    CHECK(service.connect(desk.compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+    CHECK(service.readable(desk.compositor) && desk.look().size() == 2 && desk.done(desk.scene.serial));
+    CHECK(desk.only(desk.other, OK_WINDOW_EVENT_FRAME).size() == 1);
+    desk.finish();
+}
+
+// LOCKED comes when the locked desktop's last picture has left the screen.
+void lock_and_frame()
+{
+    Desk desk;
+    auto& service = desk.service;
+    const auto locked = [&]
+    {
+        const bool readable = service.readable(desk.manager);
+        const auto events = desk.events(desk.manager);
+        CHECK(readable == !events.empty() && events.size() <= 1);
+        CHECK(events.empty() || events[0].type == OK_WINDOW_EVENT_LOCKED);
+        CHECK(events.empty() || events[0].values[0] == static_cast<i32>(desk.desktop_number));
+        return events.empty() ? -1 : events[0].values[1];
+    };
+    const auto lock = [&] { CHECK(service.lock_desktop(desk.manager, desk.desktop_number)); };
+    const auto open = [&]
+    {
+        CHECK(service.unlock_desktop(desk.manager, desk.desktop_number));
+        CHECK(service.show_desktop(desk.manager, desk.desktop_number));
+    };
+    constexpr u64 second = 1'000'000'000;
+    static_cast<void>(desk.shown(desk.program, 100, 100));
+    const auto windows = desk.look();
+    CHECK(windows.size() == 1 && !service.cover(5 * second));
+
+    // A frame whose scene was read before does not count.
+    lock();
+    CHECK(locked() == -1 && service.readable(desk.compositor));
+    CHECK(code(service.map_buffer(desk.compositor, windows[0].offset, 4096, false).status()) == StatusCode::no_device);
+    CHECK(desk.done(desk.scene.serial) && locked() == -1);
+    CHECK(desk.look().empty() && desk.scene.desktop == desk.greeter && locked() == -1);
+    CHECK(desk.done(desk.scene.serial) && locked() == 0 && !service.cover(100 * second));
+
+    // None comes: the screen goes black after a second, and what the
+    // compositor presents does not count before it has read a scene.
+    open();
+    static_cast<void>(desk.look());
+    lock();
+    CHECK(!service.cover(10 * second) && !service.cover(11 * second - 1) && locked() == -1);
+    CHECK(service.cover(11 * second) && locked() == 1 && service.covered() && !service.cover(12 * second));
+    CHECK(desk.done(desk.scene.serial) && service.covered() && locked() == -1);
+    static_cast<void>(desk.look());
+    CHECK(!service.covered());
+
+    // It read the scene and then hung: black once, later frames count.
+    open();
+    lock();
+    static_cast<void>(desk.look());
+    CHECK(!service.cover(20 * second) && service.cover(21 * second) && locked() == 1 && !service.covered());
+
+    // A lock while one waits: both wait for the newer frame.
+    open();
+    lock();
+    static_cast<void>(desk.look());
+    lock();
+    CHECK(desk.done(desk.scene.serial) && locked() == -1);
+    static_cast<void>(desk.look());
+    CHECK(desk.done(desk.scene.serial) && locked() == 0);
+
+    // Unlocked before anything came: nothing comes.
+    open();
+    lock();
+    open();
+    static_cast<void>(desk.look());
+    CHECK(desk.done(desk.scene.serial) && locked() == -1);
+
+    // The compositor goes, or there is none: nothing holds the screen.
+    lock();
+    CHECK(locked() == -1);
+    service.seat_lost();
+    CHECK(locked() == 0);
+    open();
+    lock();
+    CHECK(locked() == 0 && !service.cover(50 * second));
+    desk.finish();
+}
+
 ok_window_clipboard item(u32 length, u32 serial, std::string_view type = "text/plain")
 {
     auto record = sized<ok_window_clipboard>();
@@ -1199,7 +1477,7 @@ void clipboard()
     CHECK(code(service.read_clipboard(desk.other, record).status()) == StatusCode::invalid_argument);
     desk.release(30);
     desk.click(110, 110);
-    CHECK(service.focused()->number == mine && Service::readable(desk.program));
+    CHECK(service.focused()->number == mine && service.readable(desk.program));
     CHECK(told(desk.program) == 1 && told(desk.program) == 0);
     auto [first, pages] = get(desk.program);
     CHECK(first.length == 5000 && first.item == 1 && std::string_view(first.type) == "text/html" && pages);
@@ -1312,6 +1590,119 @@ void random_requests(u32 seed)
         u32 focus{};
     };
 
+    // The scene as the test derives it, and as the compositor last read it.
+    struct View
+    {
+        u32 desktop{};
+        i32 x{}, y{};
+        std::vector<std::array<i64, 7>> windows{};
+        bool operator==(const View&) const = default;
+    };
+
+    const auto view = [&]
+    {
+        View now{service.shown(), service.pointer_x(), service.pointer_y(), {}};
+        const auto* desktop = service.desktop(service.shown());
+        for (const auto* window = desktop ? desktop->bottom : nullptr; window; window = window->above)
+        {
+            i64 x = 0, y = 0;
+            bool hidden = false;
+            for (const auto* at = window; at; at = at->parent)
+            {
+                x += at->x;
+                y += at->y;
+                hidden |= !at->content || (at->state & OK_WINDOW_STATE_MINIMIZED);
+            }
+            if (!hidden)
+            {
+                now.windows.push_back(
+                    {window->number,
+                     x,
+                     y,
+                     window->content->picture,
+                     window->state,
+                     window->title_serial,
+                     service.focused() == window}
+                );
+            }
+        }
+        return now;
+    };
+    View seen{};
+    std::vector<ok_window_scene_window> scene(OK_WINDOW_MAX_DESKTOP_WINDOWS);
+    u32 scene_serial = 0;
+    // Desktops whose LOCKED is due, and whether a scene was read since.
+    std::set<i32> locking;
+    bool looked = false;
+    u64 clock = 1;
+    const auto settle_locks = [&](i32 blanked)
+    {
+        for (const auto& event : model.events(manager))
+        {
+            CHECK(event.type == OK_WINDOW_EVENT_LOCKED && event.values[1] == blanked);
+            CHECK(locking.erase(event.values[0]) == 1);
+        }
+        CHECK(locking.empty());
+    };
+    const auto compose = [&](u32 what)
+    {
+        clock += below(300) * 1'000'000;
+        if (what < 6)
+        {
+            auto record = sized<ok_window_scene>();
+            CHECK(service.take_scene(compositor, record, scene));
+            seen = view();
+            CHECK(record.serial != scene_serial && record.count == seen.windows.size());
+            scene_serial = record.serial;
+            looked = true;
+            std::set<u32> pictures;
+            for (u32 i = 0; i < record.count; ++i)
+            {
+                const auto& window = scene[i];
+                CHECK(window.window == seen.windows[i][0] && window.x == seen.windows[i][1]);
+                CHECK(window.y == seen.windows[i][2] && window.picture == seen.windows[i][3]);
+                CHECK(pictures.insert(window.picture).second && window.damage_count <= OK_WINDOW_MAX_DAMAGE);
+                for (u32 at = 0; at < window.damage_count; ++at)
+                {
+                    const auto& area = window.damage[at];
+                    CHECK(area.x + area.width <= window.width && area.y + area.height <= window.height);
+                }
+                if (below(8) == 0)
+                {
+                    mappings.push_back(service.map_buffer(compositor, window.offset, window.length, false).value());
+                }
+            }
+        }
+        else if (what < 11 && scene_serial)
+        {
+            auto record = sized<ok_window_frame>();
+            record.serial = scene_serial;
+            CHECK(service.frame_done(compositor, record));
+            if (looked)
+            {
+                settle_locks(0);
+            }
+        }
+        else if (what == 11)
+        {
+            if (service.cover(clock))
+            {
+                CHECK(!locking.empty() && service.covered() == !looked);
+                settle_locks(1);
+            }
+        }
+        else if (what == 12 && below(10) == 0)
+        {
+            model.close(compositor);
+            settle_locks(0);
+            compositor = {};
+            CHECK(service.open(compositor, 71, nullptr));
+            CHECK(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+            seen = {~0U, 0, 0, {}};
+            scene_serial = 0;
+        }
+        CHECK(looked || locking.empty() || !service.readable(manager));
+    };
     std::map<const Connection*, Told> told;
     const auto listen = [&](Connection& connection)
     {
@@ -1332,7 +1723,7 @@ void random_requests(u32 seed)
                 now.down.erase(event.values[1] ? 0 : event.values[0]);
             }
         }
-        CHECK(!Service::readable(connection));
+        CHECK(!service.readable(connection));
         const auto* focus = service.focused();
         CHECK(
             (focus && focus->connection == &connection)
@@ -1391,11 +1782,30 @@ void random_requests(u32 seed)
         if (below(100) == 0 && !desktops.empty())
         {
             const u32 number = desktops[below(static_cast<u32>(desktops.size()))];
-            CHECK(service.lock_desktop(manager, number) && service.unlock_desktop(manager, number));
+            CHECK(service.lock_desktop(manager, number));
+            locking.insert(static_cast<i32>(number));
+            looked = false;
+            if (below(4) == 0)
+            {
+                CHECK(service.unlock_desktop(manager, number));
+                locking.erase(static_cast<i32>(number));
+            }
+        }
+        compose(below(40));
+        if (below(20) == 0)
+        {
+            for (const u32 number : desktops)
+            {
+                if (service.desktop(number)->locked && !locking.contains(static_cast<i32>(number)))
+                {
+                    CHECK(service.unlock_desktop(manager, number));
+                }
+            }
         }
         if (below(20) == 0 && !desktops.empty())
         {
-            CHECK(service.show_desktop(manager, desktops[below(static_cast<u32>(desktops.size()))]));
+            const u32 number = desktops[below(static_cast<u32>(desktops.size()))];
+            CHECK(service.show_desktop(manager, number).ok() == !service.desktop(number)->locked);
         }
         const u32 what = below(100);
         if (what < 2 && desktops.size() < OK_WINDOW_MAX_DESKTOPS - 1)
@@ -1406,6 +1816,7 @@ void random_requests(u32 seed)
         {
             const u32 at = below(static_cast<u32>(desktops.size()));
             CHECK(model.end(manager, desktops[at]));
+            locking.erase(static_cast<i32>(desktops[at]));
             desktops.erase(desktops.begin() + at);
         }
         else if (what < 8 && !desktops.empty() && programs.size() < 40)
@@ -1461,7 +1872,7 @@ void random_requests(u32 seed)
                     static_cast<void>(service.present(program, show(window, buffer)));
                     break;
                 case 10:
-                    if (auto mapped = service.map_buffer(program, u64{buffer} << buffer_offset_shift, 1))
+                    if (auto mapped = service.map_buffer(program, u64{buffer} << buffer_offset_shift, 1, true))
                     {
                         mappings.push_back(mapped.value());
                     }
@@ -1540,6 +1951,8 @@ void random_requests(u32 seed)
                     {
                         shows |= buffer && buffer == window->content;
                         CHECK(!buffer || (buffer->state == BufferState::content) == (buffer == window->content));
+                        CHECK(!buffer || buffer->state != BufferState::screen || buffer->held);
+                        CHECK(!buffer || !buffer->release_unread || buffer->state == BufferState::program);
                         if (buffer)
                         {
                             live.insert(buffer);
@@ -1575,6 +1988,13 @@ void random_requests(u32 seed)
             CHECK(seen.size() == windows && desktop.pages <= 400);
         }
         live.insert(mappings.begin(), mappings.end());
+        std::set<u32> numbers;
+        for (const auto* buffer : live)
+        {
+            CHECK(!buffer->picture || numbers.insert(buffer->picture).second);
+        }
+        // Nothing changes on the screen without the compositor being told.
+        CHECK(service.readable(compositor) || view() == seen);
         for (const auto* buffer : live)
         {
             pages += buffer->pages;
@@ -1810,6 +2230,41 @@ public:
 
 FakeKeyboard keyboard;
 
+class FakeScreen final : public display::ScanoutDevice
+{
+public:
+    std::array<u32, 8> pixels{};
+    usize flushes{};
+
+    [[nodiscard]] display::ScanoutMode mode() const override
+    {
+        return {4, 2, 16, 0, false};
+    }
+
+    u32* framebuffer() override
+    {
+        return pixels.data();
+    }
+
+    Status activate() override
+    {
+        return {};
+    }
+
+    Status flush(u32, u32, u32, u32) override
+    {
+        ++flushes;
+        return {};
+    }
+
+    Status deactivate() override
+    {
+        return {};
+    }
+};
+
+FakeScreen fake_screen;
+
 // The seat's input goes to the windows while a compositor is connected, and to
 // /dev/input when none is.
 void through_the_seat(Machine& machine)
@@ -1891,6 +2346,79 @@ void through_the_seat(Machine& machine)
     copied = item(0, events[0].serial);
     CHECK(program(OK_WINDOW_IOC_SET_CLIPBOARD, copied) == 0 && machine.free() == before);
 
+    // The compositor's round: it reads the scene, maps the picture without
+    // being able to write it, and gives it back.
+    CHECK(compositor.read(events, sizeof(events)) == sizeof(events[0]) && events[0].type == OK_WINDOW_EVENT_SCENE);
+    CHECK(compositor.poll() == 0);
+    std::vector<ok_window_scene_window> windows(300);
+    const auto address = reinterpret_cast<uptr>(windows.data());
+    auto scene = sized<ok_window_scene>();
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_ENOSPC && machine.free() == before);
+    scene.capacity = 300;
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT);
+    scene.windows = address;
+    CHECK(manager(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EPERM && machine.free() == before);
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && machine.free() == before);
+    CHECK(scene.count == 1 && windows[0].window == window.window && windows[1].window == 0);
+    auto& operations = *compositor.file->operations;
+    ModuleMapping mapping{};
+    const auto& seen = windows[0];
+    CHECK(operations.mmap(*compositor.file, compositor.call, {seen.offset, seen.length, 3, 1}, mapping) == -OK_EACCES);
+    CHECK(operations.mmap(*compositor.file, compositor.call, {seen.offset, seen.length, 1, 1}, mapping) == 0);
+    ModuleFault fault{};
+    CHECK(mapping.read_only && operations.fault(*compositor.file, mapping.object, 0, fault) == 0);
+    operations.map_close(*compositor.file, mapping.object);
+    auto title = sized<ok_window_title>();
+    title.window = window.window;
+    CHECK(compositor(OK_WINDOW_IOC_GET_TITLE, title) == 0 && !title.title[0]);
+    CHECK(program(OK_WINDOW_IOC_GET_TITLE, title) == -OK_EPERM);
+    auto frame = sized<ok_window_frame>();
+    frame.serial = scene.serial + 1;
+    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, frame) == -OK_EINVAL);
+    frame.serial = scene.serial;
+    static_cast<void>(program.read(events, sizeof(events)));
+    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, frame) == 0);
+    CHECK(program.read(events, sizeof(events)) == sizeof(events[0]) && events[0].type == OK_WINDOW_EVENT_FRAME);
+
+    // A compositor that hangs while its desktop is locked: the kernel blanks the
+    // screen, and shows nothing that was composed before.
+    constexpr u64 second = 1'000'000'000;
+    desktop.uid = 0;
+    desktop.flags = OK_WINDOW_DESKTOP_GREETER;
+    const u32 user = desktop.desktop;
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0 && seat.add_scanout(fake_screen, "screen"));
+    auto* const pixels = seat.reserve_buffer(7, 0, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
+    CHECK(seat.commit_buffer(*pixels, {}));
+    std::array<u32, 8> picture_of_desktop;
+    picture_of_desktop.fill(0x123456);
+    const auto flip = [&](u64 now)
+    {
+        return seat.present(
+            7,
+            0,
+            pixels->handle,
+            0,
+            now,
+            [&](const display::BufferStorage&, usize)
+            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+        );
+    };
+    CHECK(flip(second) && fake_screen.pixels == picture_of_desktop);
+    CHECK(manager.number(OK_WINDOW_IOC_LOCK, user) == 0 && manager.poll() == 0);
+    CHECK(seat.service(2 * second) == 0 && flip(2 * second) && fake_screen.pixels == picture_of_desktop);
+    const usize flushes = fake_screen.flushes;
+    CHECK(seat.service(3 * second) == 0 && fake_screen.pixels == (std::array<u32, 8>{}));
+    CHECK(fake_screen.flushes == flushes + 1 && manager.poll() == module_poll_in);
+    CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && events[0].type == OK_WINDOW_EVENT_LOCKED);
+    CHECK(events[0].values[0] == static_cast<i32>(user) && events[0].values[1] == 1 && manager.poll() == 0);
+    CHECK(flip(4 * second) && fake_screen.pixels == (std::array<u32, 8>{}));
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && scene.count == 0 && scene.desktop == desktop.desktop);
+    CHECK(flip(5 * second) && fake_screen.pixels == picture_of_desktop && seat.service(6 * second) == 0);
+    CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0);
+    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
+    CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, user) == 0);
+    desktop.desktop = user;
+
     // The rescue chord takes the seat: the windows' input ends with it.
     keyboard.type(29, 1);
     keyboard.type(56, 1);
@@ -1931,7 +2459,7 @@ void race(Machine& machine)
     std::atomic<bool> stop{};
     std::atomic<usize> presents{};
     test::race(
-        4,
+        5,
         [&](unsigned cpu)
         {
             if (cpu == 1)
@@ -1951,6 +2479,41 @@ void race(Machine& machine)
                     CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, record.desktop) == 0);
                 }
                 stop = true;
+                return;
+            }
+            if (cpu == 3)
+            {
+                std::vector<ok_window_scene_window> windows(OK_WINDOW_MAX_DESKTOP_WINDOWS);
+                auto& operations = *compositor.file->operations;
+                while (!stop)
+                {
+                    auto scene = sized<ok_window_scene>();
+                    scene.capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS;
+                    scene.windows = reinterpret_cast<uptr>(windows.data());
+                    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
+                    for (u32 i = 0; i < scene.count; ++i)
+                    {
+                        ModuleMapping mapping{};
+                        ModuleFault fault{};
+                        const auto& window = windows[i];
+                        const auto mapped =
+                            operations
+                                .mmap(*compositor.file, compositor.call, {window.offset, window.length, 1, 1}, mapping);
+                        CHECK(mapped == 0 || mapped == -OK_ENXIO); // Its program may have left.
+                        if (mapped == 0)
+                        {
+                            CHECK(operations.fault(*compositor.file, mapping.object, 0, fault) == 0);
+                            operations.map_close(*compositor.file, mapping.object);
+                        }
+                    }
+                    auto frame = sized<ok_window_frame>();
+                    frame.serial = scene.serial;
+                    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, frame) == 0);
+                    ok_window_event event{};
+                    const auto got = compositor.read(&event, sizeof(event));
+                    CHECK(got == sizeof(event) || got == -OK_EAGAIN);
+                    std::this_thread::yield();
+                }
                 return;
             }
             if (cpu == 2)
@@ -2015,10 +2578,15 @@ int main()
 {
     CHECK(constant_service.pages() == 0);
     static_assert(sizeof(ok_window_connect) == 32 && sizeof(ok_window_desktop) == 16 && sizeof(ok_window_create) == 48);
-    static_assert(sizeof(ok_window_set) == 544 && sizeof(ok_window_buffer) == 48 && sizeof(ok_window_present) == 288);
+    static_assert(sizeof(ok_window_set) == 560 && sizeof(ok_window_buffer) == 48 && sizeof(ok_window_present) == 288);
     static_assert(
         sizeof(ok_window_event) == 48 && sizeof(ok_window_screen) == 32 && sizeof(ok_window_action) == 32
         && sizeof(ok_window_clipboard) == 96 && offsetof(ok_window_buffer, length) == 32
+    );
+    static_assert(
+        sizeof(ok_window_scene) == 48 && sizeof(ok_window_scene_window) == 336 && sizeof(ok_window_frame) == 16
+        && sizeof(ok_window_title) == 272 && offsetof(ok_window_scene, windows) == 8
+        && offsetof(ok_window_scene_window, length) == 48
     );
     roles_and_desktops();
     windows();
@@ -2026,6 +2594,8 @@ int main()
     keys_and_focus();
     pointer_and_frame();
     lock_and_seat();
+    scenes();
+    lock_and_frame();
     clipboard();
     decoding();
     for (u32 seed = 1; seed <= 20; ++seed)

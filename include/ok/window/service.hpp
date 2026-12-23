@@ -15,6 +15,10 @@
 // Keys, buttons and the focus are a history, so they wait in the connection's
 // bounded queue, in their order.
 //
+// The compositor reads the shown desktop as a scene and says when it is on the
+// screen. A program gets a picture back only when no scene shows it any more, and
+// a lock is complete only with a frame composed after it.
+//
 // Input comes from the seat's devices while a compositor is connected. It goes to
 // the shown desktop only: keys to the window with the focus, the pointer to the
 // window under it, and a release always to where its press went.
@@ -40,6 +44,8 @@ inline constexpr u32 user_connection_capacity = 128;
 inline constexpr usize pressed_capacity = 32;
 // Two presses on a title bar within this time are a double click.
 inline constexpr u32 double_click_milliseconds = 400;
+// How long a locked desktop's last picture may stay before the screen goes black.
+inline constexpr u64 cover_nanoseconds = 1'000'000'000;
 static_assert(u64{OK_WINDOW_MAX_EDGE} * OK_WINDOW_MAX_EDGE * 4 <= u64{1} << buffer_offset_shift);
 
 struct Connection;
@@ -60,6 +66,7 @@ enum class BufferState : u8
 {
     program, // The program may draw into it, present it or destroy it.
     content, // The window's picture; the service's until it is released.
+    screen,  // Replaced, but the compositor's scene still shows it.
 };
 
 struct Buffer
@@ -73,7 +80,9 @@ struct Buffer
     usize pages{};
     void* storage{}; // The node's: the pages themselves.
     BufferState state{BufferState::program};
+    bool held{}; // Part of the compositor's scene.
     bool release_unread{};
+    u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // The window's one and one per mapping.
     u32 desktop{};    // The number of the desktop it is charged to.
 };
@@ -96,9 +105,16 @@ struct Window
     u32 maximum_height{};
     Text title{};
     Text application{};
+    u32 title_serial{};
+    u32 cursor{}; // OK_WINDOW_CURSOR_*
 
     std::array<Buffer*, OK_WINDOW_MAX_BUFFERS> buffers{};
     Buffer* content{}; // Null until the first PRESENT and once dismissed.
+    // What changed in the picture since the compositor last looked.
+    std::array<ok_window_rectangle, OK_WINDOW_MAX_DAMAGE> damage{};
+    u32 damage_count{};
+    bool frame_wanted{};   // Presented, and in no scene yet.
+    bool frame_composed{}; // In a scene that is not on the screen yet.
     bool dismissed{};
     u32 born{}; // The newest press when it was created.
     // Its place and size before it was maximized.
@@ -120,6 +136,8 @@ struct Window
     i32 pointer_x{};
     i32 pointer_y{};
     u32 pointer_time{};
+    bool frame_unread{};
+    u32 frame_time{};
     i32 wheel_up{}; // Steps, both 0: read.
     i32 wheel_right{};
     u32 serial{}; // Of the newest CONFIGURE, with its size:
@@ -133,6 +151,9 @@ struct Desktop
     u32 uid{};
     bool greeter{};
     bool locked{};
+    bool cover_wanted{};  // Its last picture may still be on the screen.
+    bool locked_unread{}; // What the manager has not read, with:
+    bool blanked{};
     u32 connections{};
     u32 windows{};
     Window* bottom{}; // Stacking order, linked through above and below.
@@ -176,6 +197,7 @@ struct Connection
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or was told of.
     bool clipboard_unread{};
+    bool scene_unread{}; // The compositor's.
 
     std::array<QueuedEvent, OK_WINDOW_MAX_QUEUED> queue{};
     u32 queue_head{};
@@ -233,8 +255,9 @@ public:
     Status destroy_buffer(Connection& connection, uptr number, Retired& retired);
     Status present(Connection& connection, const ok_window_present& request);
 
-    // A mapping keeps the pages and their charge, not the buffer.
-    Result<Buffer*> map_buffer(Connection& connection, u64 offset, u64 length);
+    // A program's own buffer, or a picture of the compositor's scene, which it may
+    // not write. A mapping keeps the pages and their charge, not the buffer.
+    Result<Buffer*> map_buffer(Connection& connection, u64 offset, u64 length, bool write);
     static void duplicate_mapping(Buffer& buffer);
     void unmap_buffer(Buffer& buffer, Retired& retired);
 
@@ -253,6 +276,26 @@ public:
     Status set_screen(const Connection& compositor, const ok_window_screen& request);
     // The compositor lost the seat: its connection ends.
     void seat_lost();
+
+    // The shown desktop into `request` and `windows`, which has room for
+    // request.capacity; no_space when that is too little.
+    Status take_scene(
+        const Connection& compositor,
+        ok_window_scene& request,
+        std::span<ok_window_scene_window> windows
+    );
+    Status frame_done(const Connection& compositor, const ok_window_frame& request);
+    Status read_title(const Connection& compositor, ok_window_title& request);
+    // Called regularly while a compositor has the screen: whether it must go black
+    // now, because a locked desktop's picture stayed on it for too long.
+    bool cover(u64 nanoseconds);
+
+    // It went black and the compositor has not looked at the scene since: what it
+    // presents was composed before the lock.
+    [[nodiscard]] bool covered() const
+    {
+        return covered_;
+    }
 
     [[nodiscard]] bool takes_input() const
     {
@@ -273,7 +316,7 @@ public:
 
     // Whole events, as many as fit; would_block when none is due.
     Result<usize> read(Connection& connection, std::span<ok_window_event> out);
-    [[nodiscard]] static bool readable(const Connection& connection);
+    [[nodiscard]] bool readable(const Connection& connection) const;
     // The next connection with news, once per change.
     Connection* take_wake();
 
@@ -394,10 +437,23 @@ private:
     void offer_clipboard();
     void configure(Window& window, u32 width, u32 height);
     void notify(Connection& connection);
+    // The scene is not what the compositor last read.
+    void scene_changed();
+    void picture_changed(Window& window, const ok_window_present& request, bool size);
+    [[nodiscard]] u32 cursor() const;
+    // The service does not need the buffer any more; its program gets it back at
+    // once, or when the compositor lets go of it.
+    void give_back(Window& window, Buffer& buffer);
+    // The compositor's scene ends.
+    void let_go();
+    void compositor_gone();
+    [[nodiscard]] bool lock_waits() const;
+    void complete_lock(bool blanked);
+    [[nodiscard]] u32 next_picture();
 
     std::array<Desktop, OK_WINDOW_MAX_DESKTOPS> desktops_{};
     Connection* connections_{};
-    const Connection* manager_{};
+    Connection* manager_{};
     Connection* compositor_{};
     u32 shown_{};
     u32 last_desktop_{};
@@ -405,6 +461,13 @@ private:
     bool wake_{};
     usize pages_{};
     PageLimits limits_{};
+
+    u32 scene_{};             // The newest scene the compositor took.
+    bool lock_scene_{};       // It took one since the last LOCK.
+    u64 cover_nanoseconds_{}; // When a waiting LOCK blanks the screen; 0: not known yet.
+    bool covered_{};
+    u32 last_picture_{};
+    std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 
     ok_window_screen screen_{};
     i32 pointer_x_{};

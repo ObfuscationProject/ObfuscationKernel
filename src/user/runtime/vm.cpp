@@ -1992,7 +1992,8 @@ Result<uptr> native_mmap_module(
     ModuleFile* file,
     void* object,
     u64 first_page,
-    u8 flags
+    u8 flags,
+    bool read_only
 )
 {
     if (!size || (size & (hw::page_size - 1)))
@@ -2044,7 +2045,8 @@ Result<uptr> native_mmap_module(
             return Status::no_memory("native virtual address window exhausted");
         }
     }
-    auto added = module_mappings.add(&resources, address, size / hw::page_size, file, object, first_page, flags);
+    auto added =
+        module_mappings.add(&resources, address, size / hw::page_size, file, object, first_page, flags, read_only);
     if (!added)
     {
         return added.status();

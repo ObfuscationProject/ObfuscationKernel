@@ -12,8 +12,10 @@
  *   manager  effective uid 0, one in the system: creates, ends and shows
  *            desktops. Desktops outlive it, for the next manager.
  *   compositor  the holder of the seat lease, one: says how large the screen
- *            and its frames are. While it is connected, the seat's input goes to
- *            the shown desktop's windows and /dev/input delivers nothing.
+ *            and its frames are, reads the shown desktop's scene and composes its
+ *            pictures. While it is connected, the seat's input goes to the shown
+ *            desktop's windows and /dev/input delivers nothing. It may leave and
+ *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
  *
  * A window appears with its first OK_WINDOW_IOC_PRESENT. The kernel allocates
@@ -34,7 +36,7 @@
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
  * window or buffer, or the desktop has ended; EBUSY a role that is taken or a
  * buffer in use; EINVAL a malformed record; ENOSPC a limit below; ENOMEM no
- * memory.
+ * memory; EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>
@@ -97,9 +99,24 @@ struct ok_window_create
 #define OK_WINDOW_SET_APPLICATION 2U
 #define OK_WINDOW_SET_LIMITS 4U
 #define OK_WINDOW_SET_STATE 8U
+#define OK_WINDOW_SET_CURSOR 16U
 
 #define OK_WINDOW_STATE_MINIMIZED 1U
 #define OK_WINDOW_STATE_MAXIMIZED 2U
+
+/* What the pointer looks like. The kernel names the shape, the compositor has the
+ * pictures: a window's own over its content, a resize shape over an edge. */
+#define OK_WINDOW_CURSOR_ARROW 0U
+#define OK_WINDOW_CURSOR_TEXT 1U
+#define OK_WINDOW_CURSOR_HAND 2U
+#define OK_WINDOW_CURSOR_WAIT 3U
+#define OK_WINDOW_CURSOR_CROSS 4U
+#define OK_WINDOW_CURSOR_MOVE 5U
+#define OK_WINDOW_CURSOR_HORIZONTAL 6U   /* the left or right edge */
+#define OK_WINDOW_CURSOR_VERTICAL 7U     /* the top or bottom edge */
+#define OK_WINDOW_CURSOR_DIAGONAL 8U     /* the top left or bottom right corner */
+#define OK_WINDOW_CURSOR_ANTIDIAGONAL 9U /* the others */
+#define OK_WINDOW_CURSOR_HIDDEN 10U
 
 struct ok_window_set
 {
@@ -111,6 +128,8 @@ struct ok_window_set
     uint32_t minimum_height;
     uint32_t maximum_width;
     uint32_t maximum_height;
+    uint32_t cursor; /* OK_WINDOW_CURSOR_* */
+    uint32_t reserved[3];
     char title[OK_WINDOW_TEXT_CAPACITY];
     char application[OK_WINDOW_TEXT_CAPACITY];
 };
@@ -166,6 +185,12 @@ struct ok_window_present
          * window has the focus, or 0 */
 
 #define OK_WINDOW_EVENT_CLIPBOARD 12U /* window 0; there is another item, for the program with the focus */
+
+/* The picture last presented is on the screen: the time to draw the next one.
+ * milliseconds: since when. None comes while the window is hidden. */
+#define OK_WINDOW_EVENT_FRAME 13U
+#define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
+#define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
@@ -233,6 +258,66 @@ struct ok_window_clipboard
     char type[OK_WINDOW_TYPE_CAPACITY]; /* a media type: printable ASCII with a zero; GET: out */
 };
 
+/* One window of the scene that has a picture and is not hidden. */
+#define OK_WINDOW_SCENE_FOCUSED 1U
+
+struct ok_window_scene_window
+{
+    uint32_t window;
+    uint32_t kind;  /* OK_WINDOW_KIND_*: a toplevel has a frame around it */
+    uint32_t state; /* OK_WINDOW_STATE_* */
+    uint32_t flags; /* OK_WINDOW_SCENE_* */
+    int32_t x;      /* of the picture on the screen; the frame is outside it */
+    int32_t y;
+    uint32_t width; /* of the picture */
+    uint32_t height;
+    uint32_t format; /* OK_WINDOW_FORMAT_* */
+    uint32_t pitch;
+    uint32_t picture; /* its number, not used for another as long as it is mapped */
+    uint32_t title;   /* another number whenever the title changed */
+    uint64_t length;  /* to map it, read only, at `offset` of this descriptor */
+    uint64_t offset;
+    uint32_t damage_count; /* what changed in the picture since the scene before; 0: nothing */
+    uint32_t reserved[3];
+    struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE];
+};
+
+/* The compositor's view of the shown desktop, bottom to top. The pictures of a
+ * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
+ * programs get them back only then. */
+struct ok_window_scene
+{
+    uint32_t size;     /* sizeof(struct ok_window_scene) */
+    uint32_t capacity; /* the room at `windows`; ENOSPC and nothing taken when it is too small */
+    uint64_t windows;  /* the address of struct ok_window_scene_window[capacity] */
+    uint32_t serial;   /* out: the scene's */
+    uint32_t desktop;  /* out: 0 when none is shown */
+    uint32_t count;    /* out */
+    uint32_t cursor;   /* out: OK_WINDOW_CURSOR_* */
+    int32_t pointer_x; /* out */
+    int32_t pointer_y;
+    uint32_t reserved[2];
+};
+
+/* The newest scene is on the screen, all of it. */
+struct ok_window_frame
+{
+    uint32_t size;         /* sizeof(struct ok_window_frame) */
+    uint32_t serial;       /* of the scene */
+    uint32_t milliseconds; /* since when, on the clock of the display's events */
+    uint32_t reserved;
+};
+
+/* The compositor's: the title of a window of the shown desktop. */
+struct ok_window_title
+{
+    uint32_t size; /* sizeof(struct ok_window_title) */
+    uint32_t window;
+    uint32_t serial; /* out: as `title` of the scene */
+    uint32_t reserved;
+    char title[OK_WINDOW_TEXT_CAPACITY]; /* out */
+};
+
 /* ioctl requests in the 'oW' group. END_DESKTOP, SHOW_DESKTOP (0: none), LOCK
  * and UNLOCK (a desktop), DESTROY_WINDOW and DESTROY_BUFFER take a number by value; the others take a
  * pointer to the record. */
@@ -249,10 +334,15 @@ struct ok_window_clipboard
 #define OK_WINDOW_IOC_ACT 0x6f57000bU
 #define OK_WINDOW_IOC_SET_SCREEN 0x6f57000cU
 /* Manager. LOCK hides the desktop at once and shows the greeter's (ENXIO without
- * one); it cannot be shown again before UNLOCK, which does not show it. */
+ * one); it cannot be shown again before UNLOCK, which does not show it. The LOCKED
+ * event follows when its last picture has left the screen: a frame without it is
+ * there, or nobody holds the screen, or the kernel blanked it after a second. */
 #define OK_WINDOW_IOC_LOCK 0x6f57000dU
 #define OK_WINDOW_IOC_UNLOCK 0x6f57000eU
 #define OK_WINDOW_IOC_SET_CLIPBOARD 0x6f57000fU
 #define OK_WINDOW_IOC_GET_CLIPBOARD 0x6f570010U
+#define OK_WINDOW_IOC_GET_SCENE 0x6f570011U
+#define OK_WINDOW_IOC_FRAME_DONE 0x6f570012U
+#define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
 
 #endif

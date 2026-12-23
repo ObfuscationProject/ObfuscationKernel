@@ -462,7 +462,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   (`map_close` after its translations were cleared and quiesced); process
   exit and exec remove every area of the process; `fork` copies every area
   for the child (`map_open`; the child's space has no translation yet).
-  `mprotect` gives whole areas the new access and clears their
+  `mprotect` (writing refused with `EACCES` when the module's answer to `mmap`
+  was `read_only`) gives whole areas the new access and clears their
   translations (a range that cuts an area is `EINVAL`); `brk` and `mremap`
   never grow into an area. These run holding the process's `mm`, and their
   module calls run there too, in batches of sixteen (`ModulePendingCalls`).

@@ -1016,7 +1016,8 @@ Result<uptr> native_mmap_module(
     ModuleFile* file,
     void* object,
     u64 first_page,
-    u8 flags
+    u8 flags,
+    bool read_only = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.

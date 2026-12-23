@@ -636,7 +636,8 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         file.value(),
         mapping.object,
         mapping.first_page,
-        flags
+        flags,
+        mapping.read_only
     );
     if (!placed)
     {

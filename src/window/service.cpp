@@ -308,8 +308,7 @@ void Service::close(Connection& connection, Retired& retired)
     }
     if (compositor_ == &connection)
     {
-        drop_input();
-        compositor_ = nullptr;
+        compositor_gone();
     }
     settle();
     if (connection.desktop)
@@ -368,6 +367,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         }
         compositor_ = &connection;
         connection.role = request.role;
+        scene_changed();
         return Status::success();
     }
     if (request.role != OK_WINDOW_ROLE_PROGRAM)
@@ -512,6 +512,22 @@ Status Service::lock_desktop(const Connection& manager, uptr number)
     {
         show(greeter);
     }
+    if (!lock_waits())
+    {
+        cover_nanoseconds_ = 0;
+    }
+    // Even a desktop hidden before may be on the screen until the next frame.
+    desktop->cover_wanted = true;
+    desktop->locked_unread = false;
+    lock_scene_ = false;
+    if (compositor_)
+    {
+        scene_changed();
+    }
+    else
+    {
+        complete_lock(false);
+    }
     return Status::success();
 }
 
@@ -527,6 +543,8 @@ Status Service::unlock_desktop(const Connection& manager, uptr number)
         return Status::no_device("no such desktop");
     }
     desktop->locked = false;
+    desktop->cover_wanted = false;
+    desktop->locked_unread = false;
     return Status::success();
 }
 
@@ -610,8 +628,10 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     {
         return Status::no_device("no such window");
     }
-    constexpr u32 known = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION | OK_WINDOW_SET_LIMITS | OK_WINDOW_SET_STATE;
-    if (!request.fields || (request.fields & ~known))
+    constexpr u32 known = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION | OK_WINDOW_SET_LIMITS | OK_WINDOW_SET_STATE
+                          | OK_WINDOW_SET_CURSOR;
+    if (!request.fields || (request.fields & ~known) || !zero(request.reserved)
+        || ((request.fields & OK_WINDOW_SET_CURSOR) && request.cursor > OK_WINDOW_CURSOR_HIDDEN))
     {
         return Status::invalid_argument("window fields");
     }
@@ -638,6 +658,15 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     if (request.fields & OK_WINDOW_SET_TITLE)
     {
         take_text(request.title, window->title);
+        ++window->title_serial;
+    }
+    if (request.fields & OK_WINDOW_SET_CURSOR)
+    {
+        window->cursor = request.cursor;
+    }
+    if (connection.desktop->number == shown_)
+    {
+        scene_changed();
     }
     if (request.fields & OK_WINDOW_SET_APPLICATION)
     {
@@ -744,6 +773,7 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
         } while (own_buffer(connection, connection.last_buffer).window);
         record.number = connection.last_buffer;
         record.references = 1;
+        record.picture = next_picture();
         slot = &record;
         request.buffer = record.number;
         request.pitch = record.pitch;
@@ -822,9 +852,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
         {
             window->y += static_cast<i32>(old->height) - static_cast<i32>(buffer.height);
         }
-        window->content->state = BufferState::program;
-        window->content->release_unread = true;
-        notify(connection);
+        give_back(*window, *window->content);
     }
     // The last picture of a finished resize: the edges are free again.
     if (grab_.window != window
@@ -835,6 +863,8 @@ Status Service::present(Connection& connection, const ok_window_present& request
     buffer.state = BufferState::content;
     buffer.release_unread = false;
     window->content = &buffer;
+    window->frame_wanted = true;
+    picture_changed(*window, request, changed);
     if (!old && !window->parent)
     {
         appear(*window);
@@ -846,25 +876,45 @@ Status Service::present(Connection& connection, const ok_window_present& request
     return Status::success();
 }
 
-Result<Buffer*> Service::map_buffer(Connection& connection, u64 offset, u64 length)
+Result<Buffer*> Service::map_buffer(Connection& connection, u64 offset, u64 length, bool write)
 {
-    if (auto status = usable(connection); !status)
+    const u64 number = offset >> buffer_offset_shift;
+    Buffer* buffer{};
+    if (&connection == compositor_)
+    {
+        // Only what the scene shows, so nothing of a desktop that was hidden since.
+        const auto* desktop = find_desktop(shown_);
+        for (auto* window = desktop ? desktop->bottom : nullptr; window; window = window->above)
+        {
+            for (auto* each : window->buffers)
+            {
+                buffer = each && each->held && each->picture == number ? each : buffer;
+            }
+        }
+        if (buffer && write)
+        {
+            return Status::denied("the compositor only reads pictures");
+        }
+    }
+    else if (auto status = usable(connection); !status)
     {
         return status;
     }
-    const u64 number = offset >> buffer_offset_shift;
-    const auto owned = number <= last_buffer_number ? own_buffer(connection, static_cast<uptr>(number)) : Owned{};
-    if (!owned.window)
+    else if (number <= last_buffer_number)
+    {
+        const auto owned = own_buffer(connection, static_cast<uptr>(number));
+        buffer = owned.window ? *owned.slot : nullptr;
+    }
+    if (!buffer)
     {
         return Status::no_device("no such buffer");
     }
-    auto& buffer = **owned.slot;
-    if (offset != number << buffer_offset_shift || !length || length > u64{buffer.pages} * buffer_page_size)
+    if (offset != number << buffer_offset_shift || !length || length > u64{buffer->pages} * buffer_page_size)
     {
         return Status::invalid_argument("buffer range");
     }
-    ++buffer.references;
-    return &buffer;
+    ++buffer->references;
+    return buffer;
 }
 
 void Service::duplicate_mapping(Buffer& buffer)
@@ -940,12 +990,304 @@ void Service::dismiss_popup(Window& popup)
         window->dismissed_unread = true;
         if (window->content)
         {
-            window->content->state = BufferState::program;
-            window->content->release_unread = true;
+            give_back(*window, *window->content);
             window->content = nullptr;
         }
         notify(connection);
     }
+}
+
+// ---- The scene ---------------------------------------------------------------
+
+Status Service::take_scene(
+    const Connection& compositor,
+    ok_window_scene& request,
+    std::span<ok_window_scene_window> windows
+)
+{
+    if (compositor_ != &compositor)
+    {
+        return Status::permission("not the compositor");
+    }
+    if (!zero(request.reserved))
+    {
+        return Status::invalid_argument("scene record");
+    }
+    const auto* desktop = find_desktop(shown_);
+    auto* const bottom = desktop ? desktop->bottom : nullptr;
+    usize count = 0;
+    for (const auto* window = bottom; window; window = window->above)
+    {
+        count += visible(*window);
+    }
+    if (count > windows.size())
+    {
+        return Status::no_space("the scene's room");
+    }
+    let_go();
+    count = 0;
+    for (auto* window = bottom; window; window = window->above)
+    {
+        if (!visible(*window))
+        {
+            continue;
+        }
+        auto& picture = *window->content;
+        const auto area = content_area(*window);
+        auto& entry = windows[count++];
+        entry = {};
+        entry.window = window->number;
+        entry.kind = window->kind;
+        entry.state = window->state;
+        entry.flags = focused_ == window ? OK_WINDOW_SCENE_FOCUSED : 0U;
+        entry.x = area.x;
+        entry.y = area.y;
+        entry.width = picture.width;
+        entry.height = picture.height;
+        entry.format = picture.format;
+        entry.pitch = picture.pitch;
+        entry.picture = picture.picture;
+        entry.title = window->title_serial;
+        entry.length = u64{picture.pages} * buffer_page_size;
+        entry.offset = u64{picture.picture} << buffer_offset_shift;
+        entry.damage_count = window->damage_count;
+        for (u32 i = 0; i < window->damage_count; ++i)
+        {
+            entry.damage[i] = window->damage[i];
+        }
+        window->damage_count = 0;
+        window->frame_composed |= window->frame_wanted;
+        window->frame_wanted = false;
+        picture.held = true;
+    }
+    if (!++scene_)
+    {
+        ++scene_;
+    }
+    compositor_->scene_unread = false;
+    lock_scene_ = true;
+    covered_ = false;
+    request.serial = scene_;
+    request.desktop = shown_;
+    request.count = static_cast<u32>(count);
+    request.cursor = cursor();
+    request.pointer_x = pointer_x_;
+    request.pointer_y = pointer_y_;
+    return Status::success();
+}
+
+Status Service::frame_done(const Connection& compositor, const ok_window_frame& request)
+{
+    if (compositor_ != &compositor)
+    {
+        return Status::permission("not the compositor");
+    }
+    if (request.reserved || !request.serial || request.serial != scene_)
+    {
+        return Status::invalid_argument("not the newest scene");
+    }
+    let_go();
+    for (auto& desktop : desktops_)
+    {
+        for (auto* window = desktop.bottom; window; window = window->above)
+        {
+            if (window->frame_composed)
+            {
+                window->frame_composed = false;
+                window->frame_unread = true;
+                window->frame_time = request.milliseconds;
+                notify(*window->connection);
+            }
+        }
+    }
+    if (lock_scene_)
+    {
+        complete_lock(false);
+    }
+    return Status::success();
+}
+
+Status Service::read_title(const Connection& compositor, ok_window_title& request)
+{
+    if (compositor_ != &compositor)
+    {
+        return Status::permission("not the compositor");
+    }
+    const auto* window = find_window(request.window);
+    if (!window || window->connection->desktop->number != shown_)
+    {
+        return Status::no_device("no such window");
+    }
+    if (request.reserved)
+    {
+        return Status::invalid_argument("title record");
+    }
+    request.serial = window->title_serial;
+    for (usize at = 0; at < OK_WINDOW_TEXT_CAPACITY; ++at)
+    {
+        request.title[at] = window->title.bytes[at];
+    }
+    return Status::success();
+}
+
+bool Service::cover(u64 nanoseconds)
+{
+    if (!compositor_ || !lock_waits())
+    {
+        return false;
+    }
+    if (!cover_nanoseconds_)
+    {
+        cover_nanoseconds_ = nanoseconds + cover_nanoseconds;
+    }
+    if (nanoseconds < cover_nanoseconds_)
+    {
+        return false;
+    }
+    covered_ = !lock_scene_;
+    complete_lock(true);
+    return true;
+}
+
+bool Service::lock_waits() const
+{
+    bool waits = false;
+    for (const auto& desktop : desktops_)
+    {
+        waits |= desktop.cover_wanted;
+    }
+    return waits;
+}
+
+void Service::complete_lock(bool blanked)
+{
+    for (auto& desktop : desktops_)
+    {
+        if (desktop.cover_wanted)
+        {
+            desktop.cover_wanted = false;
+            desktop.locked_unread = true;
+            desktop.blanked = blanked;
+            if (manager_)
+            {
+                notify(*manager_);
+            }
+        }
+    }
+}
+
+void Service::scene_changed()
+{
+    if (compositor_ && !compositor_->scene_unread)
+    {
+        compositor_->scene_unread = true;
+        notify(*compositor_);
+    }
+}
+
+void Service::picture_changed(Window& window, const ok_window_present& request, bool size)
+{
+    if (size || !request.damage_count || window.damage_count + request.damage_count > OK_WINDOW_MAX_DAMAGE)
+    {
+        window.damage[0] = {0, 0, window.content->width, window.content->height};
+        window.damage_count = 1;
+    }
+    else
+    {
+        for (u32 i = 0; i < request.damage_count; ++i)
+        {
+            window.damage[window.damage_count++] = request.damage[i];
+        }
+    }
+    if (window.connection->desktop->number == shown_)
+    {
+        scene_changed();
+    }
+}
+
+u32 Service::cursor() const
+{
+    const auto target = grab_.part == Part::none ? hit() : Hit{grab_.window, grab_.part, grab_.edges};
+    if (target.part == Part::content)
+    {
+        return target.window->cursor;
+    }
+    if (target.part != Part::edge)
+    {
+        return OK_WINDOW_CURSOR_ARROW;
+    }
+    constexpr u32 across = OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    constexpr u32 along = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_BOTTOM;
+    if (!(target.edges & across) || !(target.edges & along))
+    {
+        return target.edges & across ? OK_WINDOW_CURSOR_HORIZONTAL : OK_WINDOW_CURSOR_VERTICAL;
+    }
+    const bool same = !(target.edges & OK_WINDOW_EDGE_LEFT) == !(target.edges & OK_WINDOW_EDGE_TOP);
+    return same ? OK_WINDOW_CURSOR_DIAGONAL : OK_WINDOW_CURSOR_ANTIDIAGONAL;
+}
+
+void Service::give_back(Window& window, Buffer& buffer)
+{
+    if (buffer.held)
+    {
+        buffer.state = BufferState::screen;
+        return;
+    }
+    buffer.state = BufferState::program;
+    buffer.release_unread = true;
+    notify(*window.connection);
+}
+
+void Service::let_go()
+{
+    for (auto& desktop : desktops_)
+    {
+        for (auto* window = desktop.bottom; window; window = window->above)
+        {
+            for (auto* buffer : window->buffers)
+            {
+                if (buffer && buffer->held)
+                {
+                    buffer->held = false;
+                    if (buffer->state == BufferState::screen)
+                    {
+                        give_back(*window, *buffer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Service::compositor_gone()
+{
+    drop_input();
+    compositor_->scene_unread = false;
+    compositor_ = nullptr;
+    let_go();
+    for (auto& desktop : desktops_)
+    {
+        for (auto* window = desktop.bottom; window; window = window->above)
+        {
+            // The next compositor's first frame shows it.
+            window->frame_wanted |= window->frame_composed;
+            window->frame_composed = false;
+        }
+    }
+    covered_ = false;
+    complete_lock(false);
+}
+
+// A number no other buffer has, a retired one that is still mapped included:
+// each takes a page or more, so there are always free ones.
+u32 Service::next_picture()
+{
+    do
+    {
+        last_picture_ = last_picture_ % last_buffer_number + 1;
+    } while (pictures_[last_picture_ / 64] >> (last_picture_ % 64) & 1);
+    pictures_[last_picture_ / 64] |= u64{1} << (last_picture_ % 64);
+    return last_picture_;
 }
 
 // ---- The screen, the pointer and the keys ------------------------------------
@@ -996,10 +1338,9 @@ void Service::seat_lost()
     {
         return;
     }
-    drop_input();
     compositor_->ended = true;
     notify(*compositor_);
-    compositor_ = nullptr;
+    compositor_gone();
     settle();
 }
 
@@ -1231,6 +1572,7 @@ void Service::place_pointer(u32 x, u32 y, u32 milliseconds)
 void Service::pointer_moved(u32 milliseconds)
 {
     now_ = milliseconds;
+    scene_changed();
     if (grab_.part == Part::content)
     {
         const auto area = content_area(*grab_.window);
@@ -1733,6 +2075,7 @@ void Service::show(Desktop* desktop)
 
 void Service::settle()
 {
+    scene_changed();
     auto* desktop = find_desktop(shown_);
     for (auto& each : desktops_)
     {
@@ -1828,6 +2171,22 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         put(connection.ended_unread, event_of(OK_WINDOW_EVENT_DESKTOP_ENDED, 0));
         return count;
     }
+    if (!connection.ended && connection.role == OK_WINDOW_ROLE_COMPOSITOR)
+    {
+        put(connection.scene_unread, event_of(OK_WINDOW_EVENT_SCENE, 0));
+        return count ? Result<usize>{count} : Status::would_block("no event");
+    }
+    if (connection.role == OK_WINDOW_ROLE_MANAGER)
+    {
+        for (auto& desktop : desktops_)
+        {
+            auto locked = event_of(OK_WINDOW_EVENT_LOCKED, 0);
+            locked.values[0] = static_cast<i32>(desktop.number);
+            locked.values[1] = desktop.blanked;
+            put(desktop.locked_unread, locked);
+        }
+        return count ? Result<usize>{count} : Status::would_block("no event");
+    }
     if (auto status = usable(connection); !status)
     {
         return status;
@@ -1849,6 +2208,9 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
                 put(buffer->release_unread, released);
             }
         }
+        auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
+        frame.milliseconds = window->frame_time;
+        put(window->frame_unread, frame);
         put(window->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, window->number));
         auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
         dismissed.serial = window->dismissed_serial;
@@ -1922,16 +2284,27 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     return count;
 }
 
-bool Service::readable(const Connection& connection)
+bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread)
+    if (connection.ended_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread
+        || connection.scene_unread)
     {
         return true;
     }
+    if (connection.role == OK_WINDOW_ROLE_MANAGER)
+    {
+        for (const auto& desktop : desktops_)
+        {
+            if (desktop.locked_unread)
+            {
+                return true;
+            }
+        }
+    }
     for (const auto* window = connection.windows; window; window = window->next)
     {
-        if (window->configure_unread || window->close_unread || window->dismissed_unread || window->pointer_unread
-            || window->wheel_up || window->wheel_right)
+        if (window->configure_unread || window->close_unread || window->dismissed_unread || window->frame_unread
+            || window->pointer_unread || window->wheel_up || window->wheel_right)
         {
             return true;
         }
@@ -2045,6 +2418,10 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
         return;
     }
     uncharge(buffer);
+    if (buffer.picture)
+    {
+        pictures_[buffer.picture / 64] &= ~(u64{1} << (buffer.picture % 64));
+    }
     buffer.next = retired.buffers;
     retired.buffers = &buffer;
 }

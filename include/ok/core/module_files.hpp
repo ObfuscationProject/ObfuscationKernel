@@ -101,11 +101,14 @@ struct ModuleMapRequest
 
 // What mmap answers: the object the mapping shows (passed back to fault,
 // map_open and map_close, and the key of native_module_unmap_mapping_range)
-// and the object page the mapping's first page shows.
+// and the object page the mapping's first page shows. A read-only one can not be
+// made writable by mprotect either (Linux's VM_MAYWRITE cleared); the module
+// refuses a writable request itself.
 struct ModuleMapping
 {
     void* object;
     u64 first_page;
+    bool read_only{false};
 };
 
 // What fault answers for one page: a module page frame (from

@@ -90,7 +90,10 @@ The window service takes the input instead of the holder's reads while its
 compositor is connected (`Seat::set_input_taker`): the pass hands it the queues
 under the kernel lock, after the check for the rescue chord, and tells it who
 holds the lease, so it ends with the lease. The service then takes its own lock;
-nothing takes the kernel lock under that one.
+nothing takes the kernel lock under that one. The same pass asks it whether the
+screens must go black now, because a locked desktop's picture stayed on them for
+too long (`InputTaker::blanks`), and a present asks whether what the holder shows
+was composed before that lock (`outdated`); it then shows black instead.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel

@@ -284,6 +284,27 @@ void mappings()
         CHECK(!installed(child, base + page));
     }
 
+    // A read-only area stays one, also behind a cut; other changes are fine.
+    {
+        const int reader{};
+        take();
+        CHECK(table.add(&reader, base, 3, &file, &object, 0, arch::execution::page_read, true));
+        CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                          { return table.remove(&reader, base + page, base + 2 * page, pending, cursor); }));
+        CHECK(table.areas_of(&reader) == 2);
+        Table::Pending pending;
+        constexpr u8 both = arch::execution::page_read | arch::execution::page_write;
+        for (const uptr at : {base, base + 2 * page})
+        {
+            CHECK(table.protect(&reader, at, at + page, both, pending).status().code() == StatusCode::denied);
+            CHECK(table.protect(&reader, at, at + page, 0, pending).value());
+            CHECK(table.protect(&reader, at, at + page, arch::execution::page_read, pending).value());
+        }
+        CHECK(pending.run(table.backend()) && table.detach(&reader));
+        buffer.opens -= 1; // The counts below are of the other processes.
+        buffer.closes -= 2;
+    }
+
     // An area in a third process, then exit (child) and exec (parent):
     // every remaining area closes exactly once.
     take();

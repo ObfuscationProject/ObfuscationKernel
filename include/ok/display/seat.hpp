@@ -65,6 +65,10 @@ public:
     virtual bool takes(SeatPid holder) = 0;
     // The absolute x and y ranges are empty for a device without them.
     virtual void input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
+    // While it takes the input, once per pass: whether the screens go black now.
+    virtual bool blanks(u64 now_ns) = 0;
+    // Whether what the holder presents is too old to be shown.
+    virtual bool outdated() = 0;
 
 protected:
     ~InputTaker() = default;
@@ -329,6 +333,17 @@ public:
             return 0;
         }
         taken_ = taker_ && taker_->takes(holder_);
+        if (taken_ && taker_->blanks(now_ns))
+        {
+            for (auto& slot : scanouts_)
+            {
+                if (slot.device && slot.active)
+                {
+                    blank(slot);
+                    static_cast<void>(slot.device->flush(0, 0, slot.mode.width, slot.mode.height));
+                }
+            }
+        }
         for (u32 index = 0; index < max_inputs; ++index)
         {
             auto& slot = inputs_[index];
@@ -641,7 +656,12 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        for (u32 row = 0; row < rows; ++row)
+        const bool outdated = taken_ && taker_->outdated();
+        if (outdated)
+        {
+            blank(slot); // As if presented: the holder goes on and looks again.
+        }
+        for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
             usize copied = 0;
@@ -962,6 +982,15 @@ private:
     {
         slot.events[(slot.event_head + slot.event_count) % slot.events.size()] = event;
         ++slot.event_count;
+    }
+
+    static void blank(ScanoutSlot& slot)
+    {
+        auto* pixels = slot.device->framebuffer();
+        for (usize at = 0; pixels && at < usize{slot.mode.pitch} / 4 * slot.mode.height; ++at)
+        {
+            pixels[at] = 0;
+        }
     }
 
     // Returns true when the rescue chord was pressed (its keys are queued like

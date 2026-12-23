@@ -222,6 +222,7 @@ public:
         u32 zap{};
         u8 flags{};
         bool used{};
+        bool read_only{}; // For good: protect() cannot add writing.
 
         [[nodiscard]] uptr end() const
         {
@@ -254,7 +255,8 @@ public:
         ModuleFile* file,
         void* object,
         u64 first_page,
-        u8 flags
+        u8 flags,
+        bool read_only = false
     )
     {
         if (!owner || !file || !pages || (begin & (hw::page_size - 1)) || pages > (~uptr{0} - begin) / hw::page_size)
@@ -271,7 +273,7 @@ public:
         {
             return Status::no_memory("module mapping table is full");
         }
-        *area = {owner, begin, pages, file, object, first_page, next_generation(), 0, flags, true};
+        *area = {owner, begin, pages, file, object, first_page, next_generation(), 0, flags, true, read_only};
         ++statistics_.made;
         return static_cast<u32>(area - areas_.data());
     }
@@ -502,7 +504,8 @@ public:
                     next_generation(),
                     0,
                     area.flags,
-                    true
+                    true,
+                    area.read_only
                 };
                 area.pages = (cut_begin - area.begin) / hw::page_size;
                 pending.add_call(area.file, area.object, true);
@@ -620,6 +623,10 @@ public:
                 if (area.begin < begin || area.end() > end)
                 {
                     return Status::invalid_argument("mprotect would split a module mapping");
+                }
+                if (area.read_only && (flags & hw::page_write))
+                {
+                    return Status::denied("the module only lets its pages be read");
                 }
                 met = true;
             }

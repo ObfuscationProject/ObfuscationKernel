@@ -432,6 +432,55 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
     return status ? store(call, argument, record) : status;
 }
 
+Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_scene record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const usize room =
+        record.capacity < OK_WINDOW_MAX_DESKTOP_WINDOWS ? record.capacity : OK_WINDOW_MAX_DESKTOP_WINDOWS;
+    const usize bytes = room * sizeof(ok_window_scene_window);
+    const auto address = static_cast<uptr>(record.windows);
+    // Checked first: what changed since the scene before is told once.
+    if (record.windows != address || (bytes && !native_module_user_range(call, address, bytes, true)))
+    {
+        return Status::fault("the scene's room");
+    }
+    ok_window_scene_window* windows{};
+    if (bytes)
+    {
+        auto memory = kernel_memory().allocate(memory::kernel_memory_slot, bytes, memory::AllocationContext::kernel);
+        if (!memory)
+        {
+            return memory.status();
+        }
+        windows = static_cast<ok_window_scene_window*>(memory.value());
+    }
+    auto status = run([&](Retired&) { return service.take_scene(connection, record, {windows, room}); });
+    if (status && record.count)
+    {
+        status = native_module_copy_to_user(call, address, windows, record.count * sizeof(*windows));
+    }
+    if (windows)
+    {
+        static_cast<void>(kernel_memory().free(memory::kernel_memory_slot, windows, bytes));
+    }
+    return status ? store(call, argument, record) : status;
+}
+
+Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_title record{};
+    auto status = load(call, argument, record);
+    if (status)
+    {
+        status = run([&](Retired&) { return service.read_title(connection, record); });
+    }
+    return status ? store(call, argument, record) : status;
+}
+
 class WindowNode final : public ModuleFileOperations
 {
 public:
@@ -528,6 +577,15 @@ public:
                 return result(set_clipboard(connection, call, argument));
             case OK_WINDOW_IOC_GET_CLIPBOARD:
                 return result(get_clipboard(connection, call, argument));
+            case OK_WINDOW_IOC_GET_SCENE:
+                return result(get_scene(connection, call, argument));
+            case OK_WINDOW_IOC_FRAME_DONE:
+                return with(
+                    ok_window_frame{},
+                    [&](const auto& record) { return service.frame_done(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_TITLE:
+                return result(get_title(connection, call, argument));
             case OK_WINDOW_IOC_LOCK:
                 return result(run([&](Retired&) { return service.lock_desktop(connection, argument); }));
             case OK_WINDOW_IOC_UNLOCK:
@@ -569,18 +627,20 @@ public:
     {
         const auto& connection = *static_cast<const Connection*>(file.private_data);
         const Guard guard(lock);
-        return (Service::readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
+        return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
     i64 mmap(ModuleFile& file, const ModuleCall&, const ModuleMapRequest& request, ModuleMapping& mapping) override
     {
+        auto& connection = *static_cast<Connection*>(file.private_data);
+        const bool write = request.protection & OK_PROT_WRITE;
         const Guard guard(lock);
-        auto buffer = service.map_buffer(*static_cast<Connection*>(file.private_data), request.offset, request.length);
+        auto buffer = service.map_buffer(connection, request.offset, request.length, write);
         if (!buffer)
         {
             return result(buffer.status());
         }
-        mapping = {buffer.value(), 0};
+        mapping = {buffer.value(), 0, connection.role == OK_WINDOW_ROLE_COMPOSITOR};
         return 0;
     }
 
@@ -638,6 +698,23 @@ public:
         }
         wake();
         return taken;
+    }
+
+    bool blanks(u64 nanoseconds) override
+    {
+        const bool blank = [&]
+        {
+            const Guard guard(lock);
+            return service.cover(nanoseconds);
+        }();
+        wake();
+        return blank;
+    }
+
+    bool outdated() override
+    {
+        const Guard guard(lock);
+        return service.covered();
     }
 
     void input(
