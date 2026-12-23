@@ -2949,7 +2949,7 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrinuse);
     }
-    else if (error == 98)
+    else if (error == 97)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_afnosupport);
     }

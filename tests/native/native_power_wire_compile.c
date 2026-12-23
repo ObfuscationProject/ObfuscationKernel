@@ -4,8 +4,8 @@
 #include <limits.h>
 
 _Static_assert(
-    OK_UAPI_VERSION_MAJOR == 0 && OK_UAPI_VERSION_MINOR == 19 && OK_UAPI_VERSION_PATCH == 0,
-    "native power requires the explicit UAPI0.19.0 SDK"
+    OK_UAPI_VERSION_MAJOR == 0 && OK_UAPI_VERSION_MINOR == 20 && OK_UAPI_VERSION_PATCH == 0,
+    "native power requires the explicit UAPI0.20.0 SDK"
 );
 _Static_assert(OK_NATIVE_POWER_VERSION == 1, "native power version");
 _Static_assert(

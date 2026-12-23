@@ -62,7 +62,10 @@ void regions()
         CHECK(table.register_region(0, major, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
     }
     CHECK(table.register_region(0, 512, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
-    CHECK(table.register_region(16, 226, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
+    CHECK(
+        table.register_region(fs::kernel_file_slot + 1, 226, 0, 1, "x", ops, nullptr).status().code()
+        == StatusCode::denied
+    );
     CHECK(table.register_region(0, 226, 0, 257, "x", ops, nullptr).status().code() == StatusCode::invalid_argument);
     CHECK(table.register_region(0, 226, 0, 1, "", ops, nullptr).status().code() == StatusCode::invalid_argument);
     auto drm = table.register_region(0, 226, 0, 64, "drm", ops, nullptr);
@@ -155,6 +158,19 @@ void files()
     CHECK(table.open_node(node, 2, caller).status().code() == StatusCode::no_device);
     CHECK(table.create_anonymous(3, ops, nullptr, 2, "[x]").status().code() == StatusCode::busy);
     table.end_unload(3);
+    // Only the kernel may name the window service's device.
+    CHECK(
+        table.register_region(3, fs::window_major, fs::window_minor, 1, "window", ops, nullptr).status().code()
+        == StatusCode::denied
+    );
+    CHECK(
+        table.register_region(fs::kernel_file_slot, fs::window_major, fs::seat_minor, 1, "x", ops, nullptr)
+            .status()
+            .code()
+        == StatusCode::denied
+    );
+    auto window = table.register_region(fs::kernel_file_slot, fs::window_major, fs::window_minor, 1, "w", ops, nullptr);
+    CHECK(window && table.unregister_region(fs::kernel_file_slot, window.value()));
     // Anonymous files: one reference for the module; the last put releases.
     auto anon = table.create_anonymous(3, ops, nullptr, 2, "[dma-buf]");
     CHECK(anon && anon.value()->major == 0 && !anon.value()->driver_data);
@@ -163,8 +179,8 @@ void files()
     CHECK(handle && table.name(handle.value()) == "[dma-buf]" && table.references(handle.value()).value() == 3);
     CHECK(table.put(anon.value()) && table.put(anon.value()) && ops.releases == 1);
     CHECK(table.put(anon.value()) && ops.releases == 2 && !table.handle_of(anon.value()));
-    // The table fills at 128 files.
-    std::array<ModuleFile*, fs::ModuleFileTable::file_capacity> all{};
+    // Modules together may hold 128 files.
+    std::array<ModuleFile*, fs::ModuleFileTable::module_file_capacity> all{};
     for (auto& slot : all)
     {
         auto made = table.create_anonymous(3, ops, nullptr, 2, "[fill]");
@@ -172,11 +188,14 @@ void files()
         slot = made.value();
     }
     CHECK(table.create_anonymous(3, ops, nullptr, 2, "[x]").status().code() == StatusCode::system_file_limit);
+    // The kernel's own services have a share the modules cannot take.
+    auto kernel = table.create_anonymous(fs::kernel_file_slot, ops, nullptr, 2, "[kernel]");
+    CHECK(kernel && table.put(kernel.value()) && ops.releases == 3);
     for (auto* slot : all)
     {
         CHECK(table.put(slot));
     }
-    CHECK(ops.releases == 2 + all.size() && table.statistics().files == 0);
+    CHECK(ops.releases == 3 + all.size() && table.statistics().files == 0);
     CHECK(table.unregister_region(3, drm.value()));
 }
 

@@ -12,6 +12,7 @@
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/user/runtime.hpp"
+#include "ok/window/node.hpp"
 
 #include <string_view>
 
@@ -303,6 +304,10 @@ extern "C" [[noreturn]] void kernel_main()
     if (status.ok())
     {
         status = ok::ok_kernel_entry(config);
+    }
+    if (status.ok() && ok_boot_archive != nullptr)
+    {
+        status = ok::window::start_service();
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {

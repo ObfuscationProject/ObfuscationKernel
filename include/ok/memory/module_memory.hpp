@@ -38,6 +38,9 @@ namespace ok::memory
 
 // Module slots with accounts; the loader's table has the same size.
 inline constexpr usize module_memory_slots = 16;
+// One more pair of accounts, for the kernel's own services that use the
+// interfaces modules use (the window service). No module can name it.
+inline constexpr usize kernel_memory_slot = module_memory_slots;
 // Page runs are 2^order frames, aligned to their size: 4 MiB at most.
 inline constexpr usize module_page_max_order = 10;
 // PageDescriptor::flags of a module page: the run's order, and this bit on
@@ -227,7 +230,7 @@ private:
     uptr direct_offset_{0};
     usize page_limit_{0};
     usize heap_limit_{0};
-    std::array<Account, module_memory_slots> accounts_{};
+    std::array<Account, module_memory_slots + 1> accounts_{};
 };
 
 template <DmaCachePolicy Cache>

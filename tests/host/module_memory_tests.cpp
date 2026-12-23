@@ -156,8 +156,8 @@ void binding()
     CHECK(pages_only.bind(fixture.frames, nullptr, 0).code() == StatusCode::busy); // A module holds memory.
     CHECK(pages_only.put_pages(run.value()));
     CHECK(pages_only.clean(0));
-    CHECK(pages_only.open(module_memory_slots).code() == StatusCode::invalid_argument);
-    CHECK(!pages_only.clean(module_memory_slots));
+    CHECK(pages_only.open(kernel_memory_slot + 1).code() == StatusCode::invalid_argument);
+    CHECK(!pages_only.clean(kernel_memory_slot + 1));
 }
 
 void heap()
@@ -184,7 +184,7 @@ void heap()
     CHECK(memory.allocate(0, 0, AllocationContext::kernel).status().code() == StatusCode::invalid_argument);
     CHECK(memory.allocate(0, 16, AllocationContext::boot).status().code() == StatusCode::invalid_argument);
     CHECK(
-        memory.allocate(module_memory_slots, 16, AllocationContext::kernel).status().code()
+        memory.allocate(kernel_memory_slot + 1, 16, AllocationContext::kernel).status().code()
         == StatusCode::invalid_argument
     );
     CHECK(memory.free(0, nullptr, 16).code() == StatusCode::invalid_argument);

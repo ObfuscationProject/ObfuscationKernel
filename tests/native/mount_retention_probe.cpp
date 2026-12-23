@@ -3,7 +3,7 @@
 #include "ok/sched/scheduler.hpp"
 
 #include <type_traits>
-static_assert(ok::kernel_module_abi_version == 98);
+static_assert(ok::kernel_module_abi_version == 99);
 static_assert(!std::is_copy_constructible_v<ok::fs::MountedRootReference>);
 static_assert(!std::is_move_assignable_v<ok::fs::MountedRootReference>);
 template class ok::fs::Ext4MountedMetadata<1>;

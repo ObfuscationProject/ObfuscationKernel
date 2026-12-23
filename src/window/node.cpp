@@ -1,0 +1,493 @@
+// /dev/windows (docs/modules/window-service.md): the window service's requests,
+// events and buffer mappings for user programs, and the memory of its records.
+// It is a module file of the kernel itself (docs/modules/module-files.md), so
+// both personalities, poll, fork, descriptor passing and process exit work as
+// they do for a driver's node.
+//
+// `lock` (rank window) guards the service. No memory is allocated, cleared or
+// freed, no user memory copied and nobody woken while it is held.
+
+#include "ok/window/node.hpp"
+
+#include "ok/core/module_files.hpp"
+#include "ok/core/module_loader.hpp"
+#include "ok/fs/module_file_table.hpp"
+#include "ok/syscall/linux.hpp"
+#include "ok/uapi/syscall.h"
+#include "ok/window/service.hpp"
+
+#include <new>
+
+namespace ok::window
+{
+namespace
+{
+using Lock = smp::FineLock<smp::LockRank::window>;
+using Guard = Lock::Guard;
+
+constinit Lock lock{};
+constinit Service service{};
+
+constexpr usize read_chunk = 16;
+// A buffer's storage is a table of table pages, each naming data pages.
+constexpr usize table_entries = buffer_page_size / sizeof(uptr);
+
+i64 result(const Status& status)
+{
+    return status ? 0 : -static_cast<i64>(syscall::ErrnoMapper::errno_for(status));
+}
+
+memory::ModuleMemory& kernel_memory()
+{
+    return native_module_loader().module_memory();
+}
+
+template <typename T>
+T* make()
+{
+    auto object = kernel_memory().allocate(memory::kernel_memory_slot, sizeof(T), memory::AllocationContext::kernel);
+    return object ? new (object.value()) T{} : nullptr;
+}
+
+template <typename T>
+void discard(T* object)
+{
+    static_cast<void>(kernel_memory().free(memory::kernel_memory_slot, object, sizeof(T)));
+}
+
+uptr make_page()
+{
+    auto page = kernel_memory().allocate_pages(memory::kernel_memory_slot, 0, memory::AllocationContext::kernel);
+    return page ? page.value().address : 0;
+}
+
+void discard_page(uptr address)
+{
+    if (auto page = kernel_memory().page_of(address))
+    {
+        static_cast<void>(kernel_memory().put_pages(page.value()));
+    }
+}
+
+usize storage_bytes(const Buffer& buffer)
+{
+    return (buffer.pages + table_entries - 1) / table_entries * sizeof(uptr);
+}
+
+uptr& page_entry(const Buffer& buffer, usize page)
+{
+    const uptr table = static_cast<uptr*>(buffer.storage)[page / table_entries];
+    return reinterpret_cast<uptr*>(table)[page % table_entries];
+}
+
+void discard_buffer(Buffer* buffer)
+{
+    if (buffer->storage)
+    {
+        // Tables are filled in order: the first empty entry ends them.
+        auto* const tables = static_cast<uptr*>(buffer->storage);
+        for (usize page = 0; page < buffer->pages && tables[page / table_entries]; ++page)
+        {
+            const uptr address = page_entry(*buffer, page);
+            if (!address)
+            {
+                break;
+            }
+            discard_page(address);
+        }
+        for (usize table = 0; table < storage_bytes(*buffer) / sizeof(uptr) && tables[table]; ++table)
+        {
+            discard_page(tables[table]);
+        }
+        static_cast<void>(kernel_memory().free(memory::kernel_memory_slot, buffer->storage, storage_bytes(*buffer)));
+    }
+    discard(buffer);
+}
+
+// The pages arrive cleared, so a program never sees another's picture.
+bool fill_buffer(Buffer& buffer)
+{
+    auto storage =
+        kernel_memory().allocate(memory::kernel_memory_slot, storage_bytes(buffer), memory::AllocationContext::kernel);
+    if (!storage)
+    {
+        return false;
+    }
+    buffer.storage = storage.value();
+    for (usize page = 0; page < buffer.pages; ++page)
+    {
+        auto& table = static_cast<uptr*>(buffer.storage)[page / table_entries];
+        if (!table && !(table = make_page()))
+        {
+            return false;
+        }
+        if (!(page_entry(buffer, page) = make_page()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void discard(Retired& retired)
+{
+    while (auto* window = retired.windows)
+    {
+        retired.windows = window->next;
+        discard(window);
+    }
+    while (auto* buffer = retired.buffers)
+    {
+        retired.buffers = buffer->next;
+        discard_buffer(buffer);
+    }
+}
+
+// Wakes the readers and polls of every connection that has news. The file
+// reference keeps a connection's file from being released before its wake.
+void wake()
+{
+    for (;;)
+    {
+        ModuleFile* file{};
+        {
+            const Guard guard(lock);
+            auto* connection = service.take_wake();
+            if (!connection)
+            {
+                return;
+            }
+            file = static_cast<ModuleFile*>(connection->file);
+            if (!fs::kernel_module_files.reference(file))
+            {
+                continue; // Its last descriptor is closing.
+            }
+        }
+        native_module_file_wake(file);
+        static_cast<void>(fs::kernel_module_files.put(file));
+    }
+}
+
+// Runs `request` under the lock, then frees what it retired and wakes.
+template <typename Request>
+Status run(Request&& request)
+{
+    Retired retired{};
+    const Status status = [&]
+    {
+        const Guard guard(lock);
+        return request(retired);
+    }();
+    discard(retired);
+    wake();
+    return status;
+}
+
+template <typename Record>
+Status load(const ModuleCall& call, uptr address, Record& record)
+{
+    u32 size{};
+    if (auto status = native_module_copy_from_user(call, &size, address, sizeof(size)); !status)
+    {
+        return status;
+    }
+    if (size != sizeof(record))
+    {
+        return Status::invalid_argument("record size");
+    }
+    if (auto status = native_module_copy_from_user(call, &record, address, sizeof(record)); !status)
+    {
+        return status;
+    }
+    // Another thread may have changed it between the copies.
+    return record.size == sizeof(record) ? Status::success() : Status::invalid_argument("record size");
+}
+
+template <typename Record>
+Status store(const ModuleCall& call, uptr address, const Record& record)
+{
+    return native_module_copy_to_user(call, address, &record, sizeof(record));
+}
+
+Status create_desktop(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_desktop record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record); }); !status)
+    {
+        return status;
+    }
+    const auto stored = store(call, argument, record);
+    if (!stored)
+    {
+        static_cast<void>(run([&](Retired& retired)
+                              { return service.end_desktop(connection, record.desktop, retired); }));
+    }
+    return stored;
+}
+
+Status create_window(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_create record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    auto* window = make<Window>();
+    if (!window)
+    {
+        return Status::no_memory("window record");
+    }
+    if (auto status = run([&](Retired&) { return service.create_window(connection, record, *window); }); !status)
+    {
+        discard(window);
+        return status;
+    }
+    const auto stored = store(call, argument, record);
+    if (!stored)
+    {
+        static_cast<void>(run([&](Retired& retired)
+                              { return service.destroy_window(connection, record.window, retired); }));
+    }
+    return stored;
+}
+
+Status create_buffer(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_buffer record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    auto* buffer = make<Buffer>();
+    if (!buffer)
+    {
+        return Status::no_memory("buffer record");
+    }
+    if (auto status = run([&](Retired&) { return service.reserve_buffer(connection, record, *buffer); }); !status)
+    {
+        discard(buffer);
+        return status;
+    }
+    const bool filled = fill_buffer(*buffer);
+    const auto attached = run(
+        [&](Retired&)
+        {
+            const auto status =
+                filled ? service.attach_buffer(connection, record, *buffer) : Status::no_memory("buffer pages");
+            if (!status)
+            {
+                service.cancel_buffer(*buffer);
+            }
+            return status;
+        }
+    );
+    if (!attached)
+    {
+        discard_buffer(buffer);
+        return attached;
+    }
+    const auto stored = store(call, argument, record);
+    if (!stored)
+    {
+        static_cast<void>(run([&](Retired& retired)
+                              { return service.destroy_buffer(connection, record.buffer, retired); }));
+    }
+    return stored;
+}
+
+class WindowNode final : public ModuleFileOperations
+{
+public:
+    Status open(ModuleFile& file, const ModuleCall& call) override
+    {
+        auto* connection = make<Connection>();
+        if (!connection)
+        {
+            return Status::no_memory("window connection");
+        }
+        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file); });
+        if (!status)
+        {
+            discard(connection);
+            return status;
+        }
+        file.private_data = connection;
+        return status;
+    }
+
+    void release(ModuleFile& file) override
+    {
+        auto* connection = static_cast<Connection*>(file.private_data);
+        static_cast<void>(run(
+            [&](Retired& retired)
+            {
+                service.close(*connection, retired);
+                return Status::success();
+            }
+        ));
+        discard(connection);
+    }
+
+    i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument) override
+    {
+        auto& connection = *static_cast<Connection*>(file.private_data);
+        // A request that only reads its record.
+        const auto with = [&]<typename Record>(Record record, auto&& request)
+        {
+            const auto status = load(call, argument, record);
+            return result(status ? run([&](Retired&) { return request(record); }) : status);
+        };
+        switch (command)
+        {
+            case OK_WINDOW_IOC_CONNECT:
+                return with(
+                    ok_window_connect{},
+                    [&](const auto& record) { return service.connect(connection, call.euid, record); }
+                );
+            case OK_WINDOW_IOC_CREATE_DESKTOP:
+                return result(create_desktop(connection, call, argument));
+            case OK_WINDOW_IOC_END_DESKTOP:
+                return result(run([&](Retired& retired)
+                                  { return service.end_desktop(connection, argument, retired); }));
+            case OK_WINDOW_IOC_SHOW_DESKTOP:
+                return result(run([&](Retired&) { return service.show_desktop(connection, argument); }));
+            case OK_WINDOW_IOC_CREATE_WINDOW:
+                return result(create_window(connection, call, argument));
+            case OK_WINDOW_IOC_DESTROY_WINDOW:
+                return result(run([&](Retired& retired)
+                                  { return service.destroy_window(connection, argument, retired); }));
+            case OK_WINDOW_IOC_SET_WINDOW:
+                return with(
+                    ok_window_set{},
+                    [&](const auto& record) { return service.set_window(connection, record); }
+                );
+            case OK_WINDOW_IOC_CREATE_BUFFER:
+                return result(create_buffer(connection, call, argument));
+            case OK_WINDOW_IOC_DESTROY_BUFFER:
+                return result(run([&](Retired& retired)
+                                  { return service.destroy_buffer(connection, argument, retired); }));
+            case OK_WINDOW_IOC_PRESENT:
+                return with(
+                    ok_window_present{},
+                    [&](const auto& record) { return service.present(connection, record); }
+                );
+            default:
+                return -OK_ENOTTY;
+        }
+    }
+
+    i64 read(ModuleFile& file, const ModuleCall& call, uptr address, usize size, u64&) override
+    {
+        std::array<ok_window_event, read_chunk> events{};
+        const usize room = size / sizeof(ok_window_event);
+        if (!room)
+        {
+            return -OK_EINVAL;
+        }
+        // Checked first: an event that was taken cannot be put back.
+        const usize wanted = room < events.size() ? room : events.size();
+        if (!native_module_user_range(call, address, wanted * sizeof(ok_window_event), true))
+        {
+            return -OK_EFAULT;
+        }
+        const auto count = [&]
+        {
+            const Guard guard(lock);
+            return service.read(*static_cast<Connection*>(file.private_data), {events.data(), wanted});
+        }();
+        if (!count)
+        {
+            return result(count.status());
+        }
+        const usize bytes = count.value() * sizeof(ok_window_event);
+        const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
+        return copied ? static_cast<i64>(bytes) : result(copied);
+    }
+
+    u32 poll(ModuleFile& file, const ModuleCall*) override
+    {
+        const auto& connection = *static_cast<const Connection*>(file.private_data);
+        const Guard guard(lock);
+        return (Service::readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
+    }
+
+    i64 mmap(ModuleFile& file, const ModuleCall&, const ModuleMapRequest& request, ModuleMapping& mapping) override
+    {
+        const Guard guard(lock);
+        auto buffer = service.map_buffer(*static_cast<Connection*>(file.private_data), request.offset, request.length);
+        if (!buffer)
+        {
+            return result(buffer.status());
+        }
+        mapping = {buffer.value(), 0};
+        return 0;
+    }
+
+    i64 fault(ModuleFile&, void* object, u64 page, ModuleFault& fault) override
+    {
+        // The mapping's reference keeps the buffer, and its pages never move.
+        const auto& buffer = *static_cast<const Buffer*>(object);
+        if (page >= buffer.pages)
+        {
+            return -OK_EFAULT;
+        }
+        auto frame = kernel_memory().page_of(page_entry(buffer, static_cast<usize>(page)));
+        if (!frame)
+        {
+            return result(frame.status());
+        }
+        fault = {frame.value(), memory::MappingAttribute::cached};
+        return 0;
+    }
+
+    void map_open(ModuleFile&, void* object) override
+    {
+        const Guard guard(lock);
+        Service::duplicate_mapping(*static_cast<Buffer*>(object));
+    }
+
+    void map_close(ModuleFile&, void* object) override
+    {
+        static_cast<void>(run(
+            [&](Retired& retired)
+            {
+                service.unmap_buffer(*static_cast<Buffer*>(object), retired);
+                return Status::success();
+            }
+        ));
+    }
+};
+
+constinit WindowNode node{};
+} // namespace
+
+Status start_service()
+{
+    const auto* frames = kernel_memory().frames();
+    if (!frames)
+    {
+        return Status::not_initialized("the window service needs kernel memory");
+    }
+    if (frames->page_size() != buffer_page_size)
+    {
+        return Status::unsupported("window buffers need 4 KiB pages");
+    }
+    // Half of the memory may hold pictures, a quarter those of one desktop;
+    // an eighth is kept for the login screen.
+    const usize total = frames->total_frames();
+    service.limit({total / 2, total / 4, total / 8});
+    auto& files = fs::kernel_module_files;
+    auto region =
+        files.register_region(fs::kernel_file_slot, fs::window_major, fs::window_minor, 1, "window", node, nullptr);
+    if (!region)
+    {
+        return region.status();
+    }
+    // Anyone may open it: what a connection may do depends on its role.
+    return files.add_node(fs::kernel_file_slot, region.value(), fs::window_minor, "windows", 0666);
+}
+} // namespace ok::window
