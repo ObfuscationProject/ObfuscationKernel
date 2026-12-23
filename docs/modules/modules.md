@@ -19,7 +19,7 @@ Each module exposes a `ModuleManifest` with:
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 100 with public UAPI 0.20.0 and SDK manifest
+The current contract is module ABI 101 with public UAPI 0.21.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,18 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI101 (`feat/window-input`) gives the window service the seat's input
+(`window-service.md`) against ABI100. Public UAPI 0.21.0.
+
+- `ok/uapi/window.h`: the compositor's role, `ACT`, `SET_SCREEN`, `LOCK`,
+  `UNLOCK`, `SET_CLIPBOARD`, `GET_CLIPBOARD`, their records and the events for
+  the focus, keys, buttons, the pointer, the wheel and the clipboard. The
+  reserved words of `ok_window_event` carry the modifiers and the time.
+- `ok/display/seat.hpp`: `InputTaker`; the layout of `Seat` changes.
+
+The markers, validators and contract tests move to 101 and refuse 84 to 100 and
+102. The OS requires 101 and 0.21.0.
 
 ABI100 (`fix/linux-write-and-net`) gives a process limits for its stack and open
 files besides memory, and a main stack that grows (`process-resources.md`):
