@@ -222,7 +222,7 @@ public:
             static_cast<void>(end_lease());
         }
         holder_ = pid;
-        recent_holder_.store(pid, std::memory_order_relaxed);
+        recent_holder_.store(static_cast<uptr>(pid), std::memory_order_relaxed);
         ++generation_;
         revoked_pid_ = 0;
         revoked_events_ = {};
@@ -1079,7 +1079,7 @@ private:
     std::array<InputSlot, max_inputs> inputs_{};
     std::array<BufferRecord, max_buffers> buffers_{};
     SeatPid holder_{0};
-    std::atomic<SeatPid> recent_holder_{0};
+    std::atomic<uptr> recent_holder_{0}; // A word: 32-bit profiles have no wider atomic.
     InputTaker* taker_{nullptr};
     bool taken_{false};
     u64 generation_{0};
