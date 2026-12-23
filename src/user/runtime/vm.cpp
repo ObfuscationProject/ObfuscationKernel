@@ -1607,8 +1607,8 @@ Result<uptr> native_mmap(
         {
             return Status::no_memory("native process page capacity exceeded");
         }
-        if (auto status = resources.memory_limits
-                              .admit(resources.native_pages.size() - removed + size / hw::page_size, hw::page_size);
+        if (auto status =
+                resources.limits.admit(resources.native_pages.size() - removed + size / hw::page_size, hw::page_size);
             !status)
         {
             return status;
@@ -2232,8 +2232,7 @@ Result<uptr> native_mremap(
         {
             return Status::no_memory("native process page capacity exceeded");
         }
-        if (auto status =
-                resources.memory_limits.admit(resources.native_pages.size() + added / hw::page_size, hw::page_size);
+        if (auto status = resources.limits.admit(resources.native_pages.size() + added / hw::page_size, hw::page_size);
             !status)
         {
             return status;
@@ -2342,7 +2341,7 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address)
     {
         return Status::no_memory("native program break outside heap window");
     }
-    if (address - resources.program_break_base > resources.memory_limits.data.current)
+    if (address - resources.program_break_base > resources.limits.data.current)
     {
         return Status::no_memory("process data quota exceeded");
     }

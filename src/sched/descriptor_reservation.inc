@@ -38,7 +38,7 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
     i32 fd = -1;
     {
         const FilesGuard files(resources.files_lock.lock());
-        for (i32 candidate = 3; candidate < static_cast<i32>(max_process_fds); ++candidate)
+        for (i32 candidate = 3; candidate < resources.limits.descriptors(); ++candidate)
             if (!resources.files.contains(candidate)) { fd = candidate; break; }
         if (fd >= 0)
         {

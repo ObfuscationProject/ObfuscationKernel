@@ -1298,28 +1298,31 @@ void test_unix_socketpair_lifetime_and_streams()
 void test_memory_limits_and_fork_inheritance()
 {
     // Quota rules: resource numbers, admission in pages, unprivileged updates.
-    sched::MemoryLimits limits;
-    CHECK(limits.find(9) == &limits.address_space && limits.find(2) == &limits.data && !limits.find(3));
+    sched::ResourceLimits limits;
+    CHECK(
+        limits.find(9) == &limits.address_space && limits.find(2) == &limits.data && limits.find(3) == &limits.stack
+        && limits.find(7) == &limits.open_files && !limits.find(4)
+    );
     CHECK(limits.admit(1u << 20, 4096));
-    CHECK(sched::MemoryLimits::update(limits.address_space, {64 * 4096, 128 * 4096}, false) == 0);
+    CHECK(limits.update(limits.address_space, {64 * 4096, 128 * 4096}, false) == 0);
     CHECK(limits.admit(64, 4096) && limits.admit(65, 4096).code() == StatusCode::no_memory);
-    CHECK(sched::MemoryLimits::update(limits.address_space, {256 * 4096, 512 * 4096}, false) == -1);
-    CHECK(sched::MemoryLimits::update(limits.address_space, {256 * 4096, 128 * 4096}, true) == -22);
+    CHECK(limits.update(limits.address_space, {256 * 4096, 512 * 4096}, false) == -1);
+    CHECK(limits.update(limits.address_space, {256 * 4096, 128 * 4096}, true) == -22);
     CHECK(limits.address_space.current == 64 * 4096 && limits.address_space.maximum == 128 * 4096);
-    CHECK(sched::MemoryLimits::update(limits.address_space, {128 * 4096, 128 * 4096}, false) == 0);
-    CHECK(sched::MemoryLimits::update(limits.address_space, {~u64{0}, ~u64{0}}, true) == 0);
+    CHECK(limits.update(limits.address_space, {128 * 4096, 128 * 4096}, false) == 0);
+    CHECK(limits.update(limits.address_space, {~u64{0}, ~u64{0}}, true) == 0);
 
     // Fork inherits the parent's quotas; the child changes its own.
     static Fixture f;
     const auto parent = f.create("limits");
     CHECK(f.posix.activate(parent));
-    auto& parent_limits = f.scheduler.find(parent)->resources().memory_limits;
-    CHECK(sched::MemoryLimits::update(parent_limits.data, {32 * 4096, 64 * 4096}, false) == 0);
+    auto& parent_limits = f.scheduler.find(parent)->resources().limits;
+    CHECK(parent_limits.update(parent_limits.data, {32 * 4096, 64 * 4096}, false) == 0);
     auto child = f.posix.fork();
     CHECK(child);
-    auto& child_limits = f.scheduler.find(child.value())->resources().memory_limits;
+    auto& child_limits = f.scheduler.find(child.value())->resources().limits;
     CHECK(child_limits.data.current == 32 * 4096 && child_limits.data.maximum == 64 * 4096);
-    CHECK(sched::MemoryLimits::update(child_limits.data, {4096, 4096}, false) == 0);
+    CHECK(child_limits.update(child_limits.data, {4096, 4096}, false) == 0);
     CHECK(parent_limits.data.current == 32 * 4096);
 }
 

@@ -272,7 +272,7 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(ProcessResources &resourc
     if (active_unix_receives_ == ~usize{0} || resources.unix_receive_operations == ~usize{0})
         return Status::overflow("UNIX accept operation count exhausted");
     i32 fd = -1;
-    for (i32 candidate = 0; candidate < static_cast<i32>(max_process_fds); ++candidate)
+    for (i32 candidate = 0; candidate < resources.limits.descriptors(); ++candidate)
         if (!resources.files.contains(candidate)) { fd = candidate; break; }
     if (fd < 0) return Status::process_file_limit("UNIX accept descriptor table is full");
     const auto child = endpoint->pending[0];

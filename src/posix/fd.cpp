@@ -907,7 +907,7 @@ Result<Fd> PosixService::duplicate(Fd fd, Fd minimum, u32 flags)
 
 Result<Fd> PosixService::duplicate_to(Fd fd, Fd target, u32 flags)
 {
-    if (target < 0 || static_cast<usize>(target) >= resources().files.entries().size())
+    if (target < 0 || target >= resources().limits.descriptors())
     {
         return Status::invalid_argument("target file descriptor out of range");
     }

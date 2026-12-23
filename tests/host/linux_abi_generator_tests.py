@@ -366,6 +366,16 @@ class LinuxAbiGeneratorTests(unittest.TestCase):
         self.assertEqual({row['architecture']: row['syscall_numbers']['pause'] for row in manifest['profiles']},
                          expected)
 
+    def test_resource_limit_calls(self):
+        manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
+        names = ('prlimit64', 'getrlimit', 'ugetrlimit', 'setrlimit')
+        expected = {'i386': (340, 76, 191, 75), 'x86_64': (302, 97, None, 160), 'aarch64': (261, 163, None, 164),
+                    'arm32': (369, None, 191, 75), 'rv64': (261, 163, None, 164), 'rv32': (261, None, None, None),
+                    'loongarch64': (261, None, None, None), 'mips': (4338, 4076, None, 4075),
+                    'mips64': (5297, 5095, None, 5155), 'ppc': (325, 76, 190, 75)}
+        self.assertEqual({row['architecture']: tuple(row['syscall_numbers'][name] for name in names)
+                          for row in manifest['profiles']}, expected)
+
     def test_signal_numbers_preserve_time64_and_legacy_absences(self):
         manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
         operations = ('kill', 'tkill', 'tgkill', 'rt_sigpending', 'rt_sigsuspend',

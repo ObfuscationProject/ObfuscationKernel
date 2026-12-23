@@ -359,7 +359,7 @@ Result<Fd> PosixService::allocate_fd(Fd minimum)
     {
         return Status::invalid_argument("negative minimum descriptor");
     }
-    for (usize i = static_cast<usize>(minimum); i < max_open_files; ++i)
+    for (usize i = static_cast<usize>(minimum); i < static_cast<usize>(resources().limits.descriptors()); ++i)
     {
         if (!resources().files.contains(static_cast<Fd>(i)))
         {

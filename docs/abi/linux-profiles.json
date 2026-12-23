@@ -451,7 +451,11 @@
         "sched_getaffinity": 242,
         "sched_setaffinity": 241,
         "getcpu": 318,
-        "pause": 29
+        "pause": 29,
+        "prlimit64": 340,
+        "getrlimit": 76,
+        "ugetrlimit": 191,
+        "setrlimit": 75
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -999,7 +1003,11 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "getrlimit",
+        "ugetrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1229,7 +1237,11 @@
         "sched_getaffinity": 204,
         "sched_setaffinity": 203,
         "getcpu": 309,
-        "pause": 34
+        "pause": 34,
+        "prlimit64": 302,
+        "getrlimit": 97,
+        "ugetrlimit": null,
+        "setrlimit": 160
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1741,7 +1753,10 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "getrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1971,7 +1986,11 @@
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
         "getcpu": 168,
-        "pause": null
+        "pause": null,
+        "prlimit64": 261,
+        "getrlimit": 163,
+        "ugetrlimit": null,
+        "setrlimit": 164
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2456,7 +2475,10 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "prlimit64",
+        "getrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2686,7 +2708,11 @@
         "sched_getaffinity": 242,
         "sched_setaffinity": 241,
         "getcpu": 345,
-        "pause": 29
+        "pause": 29,
+        "prlimit64": 369,
+        "getrlimit": null,
+        "ugetrlimit": 191,
+        "setrlimit": 75
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3230,7 +3256,10 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "ugetrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3460,7 +3489,11 @@
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
         "getcpu": 168,
-        "pause": null
+        "pause": null,
+        "prlimit64": 261,
+        "getrlimit": 163,
+        "ugetrlimit": null,
+        "setrlimit": 164
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3944,7 +3977,10 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "prlimit64",
+        "getrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4174,7 +4210,11 @@
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
         "getcpu": 168,
-        "pause": null
+        "pause": null,
+        "prlimit64": 261,
+        "getrlimit": null,
+        "ugetrlimit": null,
+        "setrlimit": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4656,7 +4696,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "prlimit64"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4886,7 +4927,11 @@
         "sched_getaffinity": 123,
         "sched_setaffinity": 122,
         "getcpu": 168,
-        "pause": null
+        "pause": null,
+        "prlimit64": 261,
+        "getrlimit": null,
+        "ugetrlimit": null,
+        "setrlimit": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5368,7 +5413,8 @@
         "timer_delete",
         "sched_getaffinity",
         "sched_setaffinity",
-        "getcpu"
+        "getcpu",
+        "prlimit64"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5598,7 +5644,11 @@
         "sched_getaffinity": 4240,
         "sched_setaffinity": 4239,
         "getcpu": 4312,
-        "pause": 4029
+        "pause": 4029,
+        "prlimit64": 4338,
+        "getrlimit": 4076,
+        "ugetrlimit": null,
+        "setrlimit": 4075
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6132,7 +6182,10 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "getrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6362,7 +6415,11 @@
         "sched_getaffinity": 5196,
         "sched_setaffinity": 5195,
         "getcpu": 5271,
-        "pause": 5033
+        "pause": 5033,
+        "prlimit64": 5297,
+        "getrlimit": 5095,
+        "ugetrlimit": null,
+        "setrlimit": 5155
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6876,7 +6933,10 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "getrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7106,7 +7166,11 @@
         "sched_getaffinity": 223,
         "sched_setaffinity": 222,
         "getcpu": 302,
-        "pause": 29
+        "pause": 29,
+        "prlimit64": 325,
+        "getrlimit": 76,
+        "ugetrlimit": 190,
+        "setrlimit": 75
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7637,7 +7701,11 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "pause"
+        "pause",
+        "prlimit64",
+        "getrlimit",
+        "ugetrlimit",
+        "setrlimit"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

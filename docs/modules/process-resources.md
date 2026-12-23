@@ -71,11 +71,16 @@ bootstrap stack.
 The service regression invokes real GUI callback boundaries with a host native
 execution stub and verifies that selected or blocked process identities survive.
 
-## Memory quotas
+## Resource limits
 
-`ProcessResources::memory_limits` holds the process's `RLIMIT_AS` and
-`RLIMIT_DATA` soft and hard values in bytes (default unlimited). Fork copies
-them and exec keeps them. Native mappings are eager, so the process's charge is
+`ProcessResources::limits` holds the process's own soft and hard values:
+`RLIMIT_AS` and `RLIMIT_DATA` in bytes (default unlimited), `RLIMIT_STACK`
+(8 MiB soft, no maximum) and `RLIMIT_NOFILE` (64, the size of the descriptor
+table, which no request may exceed). Fork copies them and exec keeps them.
+
+A new descriptor takes a number below the soft open-file limit, whichever call
+makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
+Lowering the limit closes nothing. Native mappings are eager, so the process's charge is
 its mapped user page count: `native_mmap` (and therefore brk), and the
 replacement image at exec, are admitted only while the result fits the soft
 address-space limit and the backend's per-space mapping capacity. brk growth
@@ -83,9 +88,17 @@ must also stay within the data limit. A failed admission returns `ENOMEM` and
 leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
 
-Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set both
-resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_AS` 9) and the
-`ok_rlimit` layout. A soft value above its maximum is `EINVAL`; raising a
-maximum requires effective UID 0 (`EPERM`). Other resources keep the static
-service values and remain read-only. Linux-personality processes are unchanged.
+Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
+resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,
+`RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
+its maximum is `EINVAL`; raising a maximum requires effective UID 0 (`EPERM`).
+Other resources keep the static service values and remain read-only.
+
+Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
+`setrlimit` on every profile that has the call, over the same limits and rules
+(`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently, and the
+word calls saturate). Resources nothing enforces read as unlimited, or as 0 for
+`RLIMIT_CORE`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`; a request may keep the soft
+value and gets `EINVAL` for another one, so no program is told of a bound that
+does not exist. Another process's pid is `ESRCH`.
 

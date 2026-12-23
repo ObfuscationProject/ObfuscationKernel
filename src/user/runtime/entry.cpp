@@ -339,11 +339,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     // Per-process memory quotas; other resources keep the static service table.
     if ((number == N::getrlimit || number == N::prlimit64) && process->resources().personality == Personality::native)
     {
-        if (auto* limit = process->resources().memory_limits.find(number == N::prlimit64 ? a[1] : a[0]))
+        if (auto* limit = process->resources().limits.find(number == N::prlimit64 ? a[1] : a[0]))
         {
             const bool prlimit = number == N::prlimit64, set = prlimit && a[2];
             const uptr previous = prlimit ? a[3] : a[1];
-            sched::MemoryLimit requested{}, saved = *limit;
+            sched::ResourceLimit requested{}, saved = *limit;
             if (prlimit && a[0] && a[0] != static_cast<uptr>(pid))
             {
                 return -3; // Only the caller's own limits.
@@ -360,7 +360,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -14;
             }
-            return set ? sched::MemoryLimits::update(*limit, requested, process->credentials().euid == 0) : 0;
+            return set ? sched::change_limit(process->resources(), *limit, requested, process->credentials().euid == 0)
+                       : 0;
         }
     }
     if (number == N::power_prepare || number == N::power_commit)

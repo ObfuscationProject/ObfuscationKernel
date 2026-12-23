@@ -2654,7 +2654,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_resources.program_break_limit = parent_resources.program_break_limit;
     child_resources.next_mapping_address = parent_resources.next_mapping_address;
     child_resources.file_mode_mask = parent_resources.file_mode_mask;
-    child_resources.memory_limits = parent_resources.memory_limits;
+    child_resources.limits = parent_resources.limits;
     child->set_parent(parent);
     child->group_ = source->group_;
     child->session_ = source->session_;

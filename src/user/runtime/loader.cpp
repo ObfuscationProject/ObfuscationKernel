@@ -1927,7 +1927,7 @@ i64 exec_image(
     {
         return error(image.status());
     }
-    if (auto status = process->resources().memory_limits.admit(image.value().pages.size(), hw::page_size); !status)
+    if (auto status = process->resources().limits.admit(image.value().pages.size(), hw::page_size); !status)
     {
         return error(status); // The quota survives exec.
     }

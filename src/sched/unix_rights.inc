@@ -284,7 +284,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(ProcessResources &resou
         {
             const auto &record = buffer.rights[operation.record_];
             const auto limit = descriptor_capacity < max_unix_rights ? descriptor_capacity : max_unix_rights;
-            for (i32 number = 0; number < static_cast<i32>(max_process_fds) &&
+            for (i32 number = 0; number < resources.limits.descriptors() &&
                 operation.held_count_ < record.count && operation.held_count_ < limit; ++number)
             {
                 auto *target = resources.files.entry(number);

@@ -10,6 +10,7 @@
 #include "ok/abi/linux_open.hpp"
 #include "ok/abi/linux_pipe.hpp"
 #include "ok/abi/linux_poll.hpp"
+#include "ok/abi/linux_rlimit.hpp"
 #include "ok/abi/linux_seek.hpp"
 #include "ok/abi/linux_select.hpp"
 #include "ok/abi/linux_sleep.hpp"
@@ -145,6 +146,74 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
     put(10 * word, info.process_count, 2);
     put(word == 8 ? 104 : 52, unit, 4);
     return uaccess::copy_to_user(space, output, bytes.data(), bytes.size()) ? 0 : -14;
+}
+
+// prlimit64, getrlimit, ugetrlimit and setrlimit of the caller. The process
+// has limits of its own for memory, the stack and open files. Nothing enforces
+// the others: they read as unlimited (no core file is ever written, no
+// priority may be raised) and a request may only keep the soft value.
+template <lu::Profile Profile>
+i64 linux_resource_limit(
+    sched::ProcessControlBlock& process,
+    const hw::AddressSpace& space,
+    lu::Operation operation,
+    const std::array<u64, 6>& a
+)
+{
+    using Limits = lu::ResourceLimitCodec<Profile>;
+    using Operation = lu::Operation;
+    const bool wide = operation == Operation::prlimit64;
+    const auto caller = static_cast<i32>(a[0]);
+    const auto resource = Limits::common(static_cast<u32>(wide ? a[1] : a[0]));
+    const auto input = static_cast<uptr>(wide ? a[2] : operation == Operation::setrlimit ? a[1] : 0);
+    const auto output = static_cast<uptr>(wide ? a[3] : operation == Operation::setrlimit ? 0 : a[1]);
+    std::array<u8, Limits::wide_bytes> bytes{};
+    const std::span<u8> record{bytes.data(), wide ? Limits::wide_bytes : Limits::legacy_bytes};
+    sched::ResourceLimit requested{};
+    if (input || operation == Operation::setrlimit)
+    {
+        if (!uaccess::copy_from_user(space, record.data(), input, record.size()))
+        {
+            return -14;
+        }
+        requested = Limits::decode(record);
+    }
+    if (wide && caller && static_cast<u64>(caller) != process.pid())
+    {
+        return -3; // Only the caller's own limits.
+    }
+    if (!resource)
+    {
+        return -22;
+    }
+    auto* own = process.resources().limits.find(*resource);
+    const bool none = *resource == 4 || *resource == 13 || *resource == 14; // CORE, NICE, RTPRIO
+    const auto saved = own ? *own : none ? sched::ResourceLimit{0, 0} : sched::ResourceLimit{};
+    if (input)
+    {
+        if (own)
+        {
+            if (const auto changed =
+                    sched::change_limit(process.resources(), *own, requested, process.credentials().euid == 0);
+                changed)
+            {
+                return changed;
+            }
+        }
+        else if (requested.current > requested.maximum || requested.current != saved.current)
+        {
+            return -22;
+        }
+    }
+    if (output || !(wide || input))
+    {
+        Limits::encode(record, saved, wide ? ~u64{0} : Limits::unlimited(operation == Operation::getrlimit));
+        if (!uaccess::copy_to_user(space, output, record.data(), record.size()))
+        {
+            return -14;
+        }
+    }
+    return 0;
 }
 
 // chown, lchown, fchown, their 32-bit-ID variants and fchownat. An ID of -1
@@ -1226,6 +1295,14 @@ i64 dispatch(
     {
         count = 1;
     }
+    else if (is(Operation::prlimit64))
+    {
+        count = 4;
+    }
+    else if (is(Operation::getrlimit) || is(Operation::ugetrlimit) || is(Operation::setrlimit))
+    {
+        count = 2;
+    }
     else if (is(Operation::sched_getaffinity) || is(Operation::sched_setaffinity) || is(Operation::getcpu))
     {
         count = 3;
@@ -2170,7 +2247,7 @@ i64 dispatch(
         const auto fd = static_cast<i32>(a[0]);
         const auto argument = static_cast<u32>(a[2]);
         const auto target = static_cast<i32>(a[1]);
-        constexpr auto capacity = static_cast<u32>(posix::max_open_files);
+        const auto capacity = static_cast<u32>(process->resources().limits.descriptors());
         // Linux dup3 validates flags and equality before looking up oldfd.
         if (is(Operation::dup3) && ((argument & ~Flags::cloexec) || fd == target))
         {
@@ -2312,6 +2389,14 @@ i64 dispatch(
     if (is(Operation::sysinfo))
     {
         return linux_sysinfo<Profile>(kernel, space, static_cast<uptr>(a[0]));
+    }
+    for (const auto operation :
+         {Operation::prlimit64, Operation::getrlimit, Operation::ugetrlimit, Operation::setrlimit})
+    {
+        if (is(operation))
+        {
+            return linux_resource_limit<Profile>(*process, space, operation, a);
+        }
     }
     if (is(Operation::vfork))
     {
