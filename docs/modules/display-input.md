@@ -57,7 +57,7 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
 | eventN | `GET_INFO` | Capabilities, queue capacity (512), queued and dropped counts, name. |
 | eventN | `GET_AXIS` | The range of one absolute axis (`ok_input_axis_info`: minimum, maximum, resolution), asked of the driver (`InputDevice::axis`). `ENOENT` when the device does not report the axis or answers an empty range; no lease needed. Kernels before UAPI 0.19.0 answer `ENOTTY`. |
-| eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+| eventN | `read` | Requires the lease. Delivers nothing while the holder is the window service's compositor: the input goes to the windows (`window-service.md`). Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
 
 Absolute devices (tablets, touch pads that report positions) send
 `OK_INPUT_TYPE_ABS` events in their own units. The kernel does not rescale
@@ -85,6 +85,12 @@ Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
 kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
 while a lease is held CPU 0's step keeps its pass going, for polled
 controllers (xHCI) and display events, which are due on the clock.
+
+The window service takes the input instead of the holder's reads while its
+compositor is connected (`Seat::set_input_taker`): the pass hands it the queues
+under the kernel lock, after the check for the rescue chord, and tells it who
+holds the lease, so it ends with the lease. The service then takes its own lock;
+nothing takes the kernel lock under that one.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel

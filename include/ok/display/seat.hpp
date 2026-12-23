@@ -17,6 +17,7 @@
 #include "ok/uapi/input.h"
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string_view>
 
@@ -54,6 +55,20 @@ inline constexpr u16 chord_left_ctrl = 29, chord_right_ctrl = 97, chord_left_alt
                      chord_key = 14;
 
 using SeatPid = u64;
+
+// Takes the seat's input instead of the lease holder's reads of /dev/input: the
+// window service (docs/modules/window-service.md). Called under the kernel lock.
+class InputTaker
+{
+public:
+    // Once per pass with the holder of the lease, and with 0 when it ends.
+    virtual bool takes(SeatPid holder) = 0;
+    // The absolute x and y ranges are empty for a device without them.
+    virtual void input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
+
+protected:
+    ~InputTaker() = default;
+};
 
 // What the runtime keeps per buffer to reach its pages; opaque here.
 struct BufferStorage
@@ -207,6 +222,7 @@ public:
             static_cast<void>(end_lease());
         }
         holder_ = pid;
+        recent_holder_.store(pid, std::memory_order_relaxed);
         ++generation_;
         revoked_pid_ = 0;
         revoked_events_ = {};
@@ -312,14 +328,31 @@ public:
         {
             return 0;
         }
-        for (auto& slot : inputs_)
+        taken_ = taker_ && taker_->takes(holder_);
+        for (u32 index = 0; index < max_inputs; ++index)
         {
+            auto& slot = inputs_[index];
             if (slot.device && drain(slot, now_ns))
             {
                 return revoke(now_ns);
             }
+            if (slot.device && taken_)
+            {
+                hand_over(index);
+            }
         }
         return 0;
+    }
+
+    void set_input_taker(InputTaker& taker)
+    {
+        taker_ = &taker;
+    }
+
+    // The holder for a caller without the kernel lock: may be a moment old.
+    [[nodiscard]] SeatPid recent_holder() const
+    {
+        return recent_holder_.load(std::memory_order_relaxed);
     }
 
     // Readiness for poll and for blocked reads; a caller without the lease is
@@ -355,7 +388,7 @@ public:
         {
             return true;
         }
-        return inputs_[index].count != 0;
+        return !taken_ && inputs_[index].count != 0;
     }
 
     // The earliest instant a blocked display read becomes ready, or 0.
@@ -732,7 +765,7 @@ public:
             static_cast<void>(revoke(now_ns));
             return Status::denied("the rescue chord revoked the seat lease");
         }
-        if (!slot.count)
+        if (!slot.count || taken_)
         {
             return Status::would_block("no input event is queued");
         }
@@ -979,6 +1012,29 @@ private:
         return chord;
     }
 
+    void hand_over(u32 index)
+    {
+        auto& slot = inputs_[index];
+        std::array<InputAxis, 2> axes{};
+        for (u32 code = 0; slot.count && code < axes.size(); ++code)
+        {
+            if (const auto axis = input_axis(index, code))
+            {
+                axes[code].minimum = axis.value().minimum;
+                axes[code].maximum = axis.value().maximum;
+            }
+        }
+        while (slot.count)
+        {
+            const usize until_end = slot.queue.size() - slot.head;
+            const usize count = slot.count < until_end ? slot.count : until_end;
+            taker_->input(index, {slot.queue.data() + slot.head, count}, axes);
+            slot.head = (slot.head + count) % slot.queue.size();
+            slot.count -= static_cast<decltype(slot.count)>(count);
+            slot.delivered += static_cast<decltype(slot.delivered)>(count);
+        }
+    }
+
     Status end_lease()
     {
         Status result{};
@@ -1010,6 +1066,12 @@ private:
             slot.event_head = slot.event_count = 0;
         }
         holder_ = 0;
+        recent_holder_.store(0, std::memory_order_relaxed);
+        taken_ = false;
+        if (taker_)
+        {
+            static_cast<void>(taker_->takes(0));
+        }
         return result;
     }
 
@@ -1017,6 +1079,9 @@ private:
     std::array<InputSlot, max_inputs> inputs_{};
     std::array<BufferRecord, max_buffers> buffers_{};
     SeatPid holder_{0};
+    std::atomic<SeatPid> recent_holder_{0};
+    InputTaker* taker_{nullptr};
+    bool taken_{false};
     u64 generation_{0};
     bool reclaim_{false};
     SeatPid revoked_pid_{0};

@@ -11,9 +11,11 @@
 
 #include "ok/core/module_files.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
+#include "ok/window/input.hpp"
 #include "ok/window/service.hpp"
 
 #include <new>
@@ -27,6 +29,8 @@ using Guard = Lock::Guard;
 
 constinit Lock lock{};
 constinit Service service{};
+u32 compositor_pid{}; // Who held the seat when it connected.
+constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
 // A buffer's storage is a table of table pages, each naming data pages.
@@ -299,6 +303,135 @@ Status create_buffer(Connection& connection, const ModuleCall& call, uptr argume
     return stored;
 }
 
+// Between a clipboard item's pages and the program; copy(kernel bytes, user address, size).
+template <typename Copy>
+Status copy_item(const Buffer& item, uptr address, usize bytes, Copy&& copy)
+{
+    for (usize at = 0; at < bytes; at += buffer_page_size)
+    {
+        const usize size = bytes - at < buffer_page_size ? bytes - at : buffer_page_size;
+        if (auto status = copy(reinterpret_cast<void*>(page_entry(item, at / buffer_page_size)), address + at, size);
+            !status)
+        {
+            return status;
+        }
+    }
+    return Status::success();
+}
+
+// The record's address and size name memory the program may use so.
+bool names_memory(const ModuleCall& call, const ok_window_clipboard& record, usize bytes, bool write)
+{
+    return record.data == static_cast<uptr>(record.data)
+           && (!bytes || native_module_user_range(call, static_cast<uptr>(record.data), bytes, write));
+}
+
+Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_clipboard record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    Buffer* item{};
+    if (record.length)
+    {
+        item = make<Buffer>();
+        if (!item)
+        {
+            return Status::no_memory("clipboard record");
+        }
+        if (auto status = run([&](Retired&) { return service.reserve_clipboard(connection, record, *item); }); !status)
+        {
+            discard(item);
+            return status;
+        }
+    }
+    auto status = Status::success();
+    if (!names_memory(call, record, record.length, false))
+    {
+        status = Status::fault("clipboard bytes");
+    }
+    else if (item && !fill_buffer(*item))
+    {
+        status = Status::no_memory("clipboard pages");
+    }
+    else if (item)
+    {
+        status = copy_item(
+            *item,
+            static_cast<uptr>(record.data),
+            record.length,
+            [&](void* bytes, uptr address, usize size)
+            { return native_module_copy_from_user(call, bytes, address, size); }
+        );
+    }
+    status = run(
+        [&](Retired& retired)
+        {
+            const auto set = status ? service.set_clipboard(connection, record, item, retired) : status;
+            if (!set && item)
+            {
+                service.cancel_buffer(*item);
+            }
+            return set;
+        }
+    );
+    if (!status)
+    {
+        if (item)
+        {
+            discard_buffer(item);
+        }
+        return status;
+    }
+    return store(call, argument, record);
+}
+
+Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_clipboard record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const usize room = record.length;
+    Buffer* item{};
+    auto status = run(
+        [&](Retired&)
+        {
+            auto read = service.read_clipboard(connection, record);
+            if (read)
+            {
+                item = read.value();
+            }
+            return read.status();
+        }
+    );
+    if (!item)
+    {
+        return status ? store(call, argument, record) : status;
+    }
+    const usize bytes = record.length < room ? record.length : room;
+    status = names_memory(call, record, bytes, true)
+                 ? copy_item(
+                       *item,
+                       static_cast<uptr>(record.data),
+                       bytes,
+                       [&](const void* from, uptr address, usize size)
+                       { return native_module_copy_to_user(call, address, from, size); }
+                   )
+                 : Status::fault("clipboard bytes");
+    static_cast<void>(run(
+        [&](Retired& retired)
+        {
+            service.unmap_buffer(*item, retired);
+            return Status::success();
+        }
+    ));
+    return status ? store(call, argument, record) : status;
+}
+
 class WindowNode final : public ModuleFileOperations
 {
 public:
@@ -346,7 +479,16 @@ public:
             case OK_WINDOW_IOC_CONNECT:
                 return with(
                     ok_window_connect{},
-                    [&](const auto& record) { return service.connect(connection, call.euid, record); }
+                    [&](const auto& record)
+                    {
+                        const bool seat = call.pid && display::seat().recent_holder() == call.pid;
+                        const auto status = service.connect(connection, call.euid, record, seat);
+                        if (status && record.role == OK_WINDOW_ROLE_COMPOSITOR)
+                        {
+                            compositor_pid = call.pid;
+                        }
+                        return status;
+                    }
                 );
             case OK_WINDOW_IOC_CREATE_DESKTOP:
                 return result(create_desktop(connection, call, argument));
@@ -375,6 +517,21 @@ public:
                     ok_window_present{},
                     [&](const auto& record) { return service.present(connection, record); }
                 );
+            case OK_WINDOW_IOC_ACT:
+                return with(ok_window_action{}, [&](const auto& record) { return service.act(connection, record); });
+            case OK_WINDOW_IOC_SET_SCREEN:
+                return with(
+                    ok_window_screen{},
+                    [&](const auto& record) { return service.set_screen(connection, record); }
+                );
+            case OK_WINDOW_IOC_SET_CLIPBOARD:
+                return result(set_clipboard(connection, call, argument));
+            case OK_WINDOW_IOC_GET_CLIPBOARD:
+                return result(get_clipboard(connection, call, argument));
+            case OK_WINDOW_IOC_LOCK:
+                return result(run([&](Retired&) { return service.lock_desktop(connection, argument); }));
+            case OK_WINDOW_IOC_UNLOCK:
+                return result(run([&](Retired&) { return service.unlock_desktop(connection, argument); }));
             default:
                 return -OK_ENOTTY;
         }
@@ -463,6 +620,44 @@ public:
 };
 
 constinit WindowNode node{};
+
+// The seat's input while a compositor is connected.
+class SeatInput final : public display::InputTaker
+{
+public:
+    bool takes(display::SeatPid holder) override
+    {
+        bool taken{};
+        {
+            const Guard guard(lock);
+            if (service.takes_input() && holder != compositor_pid)
+            {
+                service.seat_lost();
+            }
+            taken = service.takes_input();
+        }
+        wake();
+        return taken;
+    }
+
+    void input(
+        u32 device,
+        std::span<const ok_input_event> events,
+        const std::array<display::InputAxis, 2>& axes
+    ) override
+    {
+        {
+            const Guard guard(lock);
+            for (const auto& event : events)
+            {
+                decoders[device].feed(service, event, axes);
+            }
+        }
+        wake();
+    }
+};
+
+constinit SeatInput seat_input{};
 } // namespace
 
 Status start_service()
@@ -487,6 +682,7 @@ Status start_service()
     {
         return region.status();
     }
+    display::seat().set_input_taker(seat_input);
     // Anyone may open it: what a connection may do depends on its role.
     return files.add_node(fs::kernel_file_slot, region.value(), fs::window_minor, "windows", 0666);
 }
