@@ -20,7 +20,7 @@ struct ThreadRef
     ProcessId pid{};
     ThreadId tid{};
 
-    [[nodiscard]] constexpr bool operator==(const ThreadRef &) const = default;
+    [[nodiscard]] constexpr bool operator==(const ThreadRef&) const = default;
 };
 
 inline constexpr u16 invalid_thread_index = 0xffff;
@@ -37,15 +37,19 @@ struct ThreadHandle
     // when it was pushed); not part of the thread's identity.
     u16 sequence{};
 
-    [[nodiscard]] constexpr bool valid() const { return index != invalid_thread_index && tid != 0; }
-    [[nodiscard]] constexpr bool operator==(const ThreadHandle &other) const
+    [[nodiscard]] constexpr bool valid() const
+    {
+        return index != invalid_thread_index && tid != 0;
+    }
+
+    [[nodiscard]] constexpr bool operator==(const ThreadHandle& other) const
     {
         return index == other.index && tid == other.tid;
     }
 };
 
 template <typename T>
-concept RunQueueLock = requires(T &lock) {
+concept RunQueueLock = requires(T& lock) {
     lock.lock();
     lock.unlock();
     { lock.try_lock() } -> std::same_as<bool>;
@@ -53,14 +57,18 @@ concept RunQueueLock = requires(T &lock) {
 
 struct AnyThreadRef
 {
-    template <typename Entry> [[nodiscard]] constexpr bool operator()(Entry) const { return true; }
+    template <typename Entry>
+    [[nodiscard]] constexpr bool operator()(Entry) const
+    {
+        return true;
+    }
 };
 
 // Every operation takes only this queue's lock and releases it before
 // returning, so a caller never holds two queue locks. `try_take_first` is the
 // stealing edge: it never spins on a contended victim.
 template <typename Q>
-concept RunQueue = requires(Q &queue, const Q &view, typename Q::Entry ref, AnyThreadRef any) {
+concept RunQueue = requires(Q& queue, const Q& view, typename Q::Entry ref, AnyThreadRef any) {
     { queue.push(ref) } -> std::same_as<Status>;
     { queue.pop() } -> std::same_as<std::optional<typename Q::Entry>>;
     { queue.remove(ref) } -> std::same_as<bool>;
@@ -95,11 +103,13 @@ inline constexpr i64 fair_debt_ns = 250'000'000;
 {
     return lag < -fair_credit_ns ? -fair_credit_ns : lag > fair_debt_ns ? fair_debt_ns : lag;
 }
+
 // The lag after `ns` more on the CPU, or after a sleep of `ns`.
 [[nodiscard]] constexpr i64 lag_after_run(i64 lag, u64 ns)
 {
     return ns >= static_cast<u64>(2 * fair_debt_ns) ? fair_debt_ns : bounded_lag(lag + static_cast<i64>(ns));
 }
+
 [[nodiscard]] constexpr i64 lag_after_sleep(i64 lag, u64 ns)
 {
     return ns >= static_cast<u64>(2 * fair_debt_ns) ? -fair_credit_ns : bounded_lag(lag - static_cast<i64>(ns));
@@ -110,37 +120,48 @@ inline constexpr i64 fair_debt_ns = 250'000'000;
 // closed queue (its CPU is offline) refuses pushes; `size()` is an atomic
 // mirror of the entry count that idle checks and victim choice load without
 // the lock.
-template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType = ThreadRef> class CpuRunQueue final
+template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType = ThreadRef>
+class CpuRunQueue final
 {
     static_assert(Capacity != 0);
 
-  public:
+public:
     using Entry = EntryType;
     constexpr CpuRunQueue() = default;
-    CpuRunQueue(const CpuRunQueue &) = delete;
-    CpuRunQueue &operator=(const CpuRunQueue &) = delete;
+    CpuRunQueue(const CpuRunQueue&) = delete;
+    CpuRunQueue& operator=(const CpuRunQueue&) = delete;
 
-    [[nodiscard]] static constexpr usize capacity() { return Capacity; }
+    [[nodiscard]] static constexpr usize capacity()
+    {
+        return Capacity;
+    }
 
     Status push(Entry ref, i64 lag = 0)
     {
         Guard guard{lock_};
         if (closed_.load(std::memory_order_relaxed))
+        {
             return Status::denied("CPU run queue is closed");
+        }
         const auto count = count_.load(std::memory_order_relaxed);
         if (count == Capacity)
+        {
             return Status::overflow("CPU run queue is full");
+        }
         entries_[slot(count)] = ref;
         positions_[slot(count)] = clock_ + bounded_lag(lag);
         count_.store(count + 1, std::memory_order_relaxed);
         return {};
     }
 
-    std::optional<Entry> pop() { return pop(nullptr); }
+    std::optional<Entry> pop()
+    {
+        return pop(nullptr);
+    }
 
     // `lag`: receives the entry's lag. `served`: all CPU time this queue's CPU
     // has given to threads (monotonic); the clock advances by what is new.
-    std::optional<Entry> pop(i64 *lag, u64 served = 0)
+    std::optional<Entry> pop(i64* lag, u64 served = 0)
     {
         Guard guard{lock_};
         const auto count = count_.load(std::memory_order_relaxed);
@@ -153,9 +174,14 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         }
         const auto index = next([](Entry) { return true; });
         if (index == Capacity)
+        {
             return std::nullopt;
+        }
         // An idle queue's clock follows the thread it runs next.
-        if (positions_[slot(index)] > clock_) clock_ = positions_[slot(index)];
+        if (positions_[slot(index)] > clock_)
+        {
+            clock_ = positions_[slot(index)];
+        }
         return take(index, lag);
     }
 
@@ -165,7 +191,9 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         Guard guard{lock_};
         const auto index = find(ref);
         if (index == Capacity)
+        {
             return false;
+        }
         static_cast<void>(take(index));
         return true;
     }
@@ -173,14 +201,18 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
     // Removes the entry a pop would take among those `eligible` accepts; it
     // runs under this queue's lock. Returns nothing when the lock is contended.
     template <typename Predicate>
-        requires std::predicate<Predicate &, Entry>
-    std::optional<Entry> try_take_first(Predicate &&eligible, i64 *lag = nullptr)
+    requires std::predicate<Predicate&, Entry>
+    std::optional<Entry> try_take_first(Predicate&& eligible, i64* lag = nullptr)
     {
         if (!lock_.try_lock())
+        {
             return std::nullopt;
+        }
         std::optional<Entry> taken{};
         if (const auto index = next(eligible); index != Capacity)
+        {
             taken = take(index, lag);
+        }
         lock_.unlock();
         return taken;
     }
@@ -192,8 +224,15 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
     }
 
     // A snapshot; exact only while the owner serializes queue mutation.
-    [[nodiscard]] usize size() const { return count_.load(std::memory_order_relaxed); }
-    [[nodiscard]] bool empty() const { return size() == 0; }
+    [[nodiscard]] usize size() const
+    {
+        return count_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool empty() const
+    {
+        return size() == 0;
+    }
 
     // Closing does not drain: the caller pops the remaining entries and
     // places them again. A push that raced the close was refused.
@@ -202,57 +241,91 @@ template <usize Capacity, RunQueueLock Lock = smp::SpinLock, typename EntryType 
         Guard guard{lock_};
         closed_.store(closed, std::memory_order_relaxed);
     }
-    [[nodiscard]] bool closed() const { return closed_.load(std::memory_order_relaxed); }
 
-  private:
+    [[nodiscard]] bool closed() const
+    {
+        return closed_.load(std::memory_order_relaxed);
+    }
+
+private:
     class Guard final
     {
-      public:
-        explicit Guard(Lock &lock) : lock_(lock) { lock_.lock(); }
-        ~Guard() { lock_.unlock(); }
-        Guard(const Guard &) = delete;
-        Guard &operator=(const Guard &) = delete;
+    public:
+        explicit Guard(Lock& lock)
+            : lock_(lock)
+        {
+            lock_.lock();
+        }
 
-      private:
-        Lock &lock_;
+        ~Guard()
+        {
+            lock_.unlock();
+        }
+
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+
+    private:
+        Lock& lock_;
     };
 
-    [[nodiscard]] usize slot(usize index) const { return (head_ + index) % Capacity; }
+    [[nodiscard]] usize slot(usize index) const
+    {
+        return (head_ + index) % Capacity;
+    }
 
     [[nodiscard]] usize find(Entry ref) const
     {
         const auto count = count_.load(std::memory_order_relaxed);
         for (usize index = 0; index < count; ++index)
+        {
             if (entries_[slot(index)] == ref)
+            {
                 return index;
+            }
+        }
         return Capacity;
     }
 
     // The oldest eligible entry within the granule of the one furthest behind.
     // Caller holds the lock.
-    template <typename Predicate> [[nodiscard]] usize next(Predicate &&eligible) const
+    template <typename Predicate>
+    [[nodiscard]] usize next(Predicate&& eligible) const
     {
         const auto count = count_.load(std::memory_order_relaxed);
         usize best = Capacity;
         for (usize index = 0; index < count; ++index)
-            if ((best == Capacity || positions_[slot(index)] < positions_[slot(best)]) &&
-                eligible(entries_[slot(index)]))
+        {
+            if ((best == Capacity || positions_[slot(index)] < positions_[slot(best)])
+                && eligible(entries_[slot(index)]))
+            {
                 best = index;
+            }
+        }
         if (best == Capacity)
+        {
             return Capacity;
+        }
         const i64 limit = positions_[slot(best)] + fair_granule_ns;
         for (usize index = 0; index < best; ++index)
+        {
             if (positions_[slot(index)] <= limit && eligible(entries_[slot(index)]))
+            {
                 return index;
+            }
+        }
         return best;
     }
 
     // Caller holds the lock and passes an occupied index.
-    Entry take(usize index, i64 *lag = nullptr)
+    Entry take(usize index, i64* lag = nullptr)
     {
         const auto count = count_.load(std::memory_order_relaxed);
         const auto taken = entries_[slot(index)];
-        if (lag) *lag = positions_[slot(index)] - clock_;
+        if (lag)
+        {
+            *lag = positions_[slot(index)] - clock_;
+        }
         if (index == 0)
         {
             entries_[head_] = {};

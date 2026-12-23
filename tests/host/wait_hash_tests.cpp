@@ -22,18 +22,19 @@
 
 using namespace ok;
 using namespace ok::sched;
+
 namespace
 {
 std::atomic<usize> checks{};
-#define CHECK(condition)                                                                                              \
-    do                                                                                                                \
-    {                                                                                                                 \
-        checks.fetch_add(1, std::memory_order_relaxed);                                                               \
-        if (!static_cast<bool>(condition))                                                                            \
-        {                                                                                                             \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                      \
-            std::abort();                                                                                             \
-        }                                                                                                             \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        checks.fetch_add(1, std::memory_order_relaxed);                                                                \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 constexpr usize cpus = 4;
@@ -42,6 +43,7 @@ constexpr auto never = DeadlineHeap<deadline_keys>::never;
 using SmallHash = WaitHash<4, 8, smp::RankedSpinLock<smp::LockRank::wait_hash>>;
 
 constexpr u16 none = 0xffff;
+
 WaitHashTicket ticket(u64 thread, u64 generation = 1)
 {
     return {static_cast<u32>(thread), static_cast<u32>(generation), static_cast<u16>(thread)};
@@ -49,7 +51,10 @@ WaitHashTicket ticket(u64 thread, u64 generation = 1)
 
 void expect_clean_checks()
 {
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) CHECK(smp::lock_violation_count(cpu) == 0);
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        CHECK(smp::lock_violation_count(cpu) == 0);
+    }
     CHECK(smp::check_total(smp::KernelCheck::queue) == 0);
     CHECK(smp::check_total(smp::KernelCheck::pin) == 0);
     CHECK(smp::check_total(smp::KernelCheck::audit_repairs) == 0);
@@ -60,14 +65,22 @@ struct Keys
 {
     u64 first{}, collides{}, apart{};
 };
-template <typename Hash> Keys colliding_keys()
+
+template <typename Hash>
+Keys colliding_keys()
 {
     Keys keys{1, 0, 0};
     const auto bucket = Hash::bucket_of(pipe_read, keys.first);
     for (u64 key = 2; !keys.collides || !keys.apart; ++key)
     {
-        if (!keys.collides && Hash::bucket_of(pipe_read, key) == bucket) keys.collides = key;
-        if (!keys.apart && Hash::bucket_of(pipe_read, key) != bucket) keys.apart = key;
+        if (!keys.collides && Hash::bucket_of(pipe_read, key) == bucket)
+        {
+            keys.collides = key;
+        }
+        if (!keys.apart && Hash::bucket_of(pipe_read, key) != bucket)
+        {
+            keys.apart = key;
+        }
     }
     return keys;
 }
@@ -135,7 +148,10 @@ void hash_exhaustion()
     CHECK(!hash->release(entries[3]));
     const auto again = hash->insert(pipe_read, 99, ticket(9));
     CHECK(again == entries[3]);
-    for (usize i = 0; i < entries.size(); ++i) static_cast<void>(hash->release(entries[i]));
+    for (usize i = 0; i < entries.size(); ++i)
+    {
+        static_cast<void>(hash->release(entries[i]));
+    }
     CHECK(hash->claimed() == 0);
 }
 
@@ -147,7 +163,10 @@ void hash_batches()
     auto hash = std::make_unique<Hash>();
     const auto keys = colliding_keys<Hash>();
     std::vector<u16> entries;
-    for (u64 i = 1; i <= 40; ++i) entries.push_back(hash->insert(pipe_read, keys.first, ticket(i)));
+    for (u64 i = 1; i <= 40; ++i)
+    {
+        entries.push_back(hash->insert(pipe_read, keys.first, ticket(i)));
+    }
     const auto other = hash->insert(pipe_read, keys.collides, ticket(99));
     std::array<WaitHashTicket, Hash::wake_batch> out{};
     u64 next = 1;
@@ -156,20 +175,29 @@ void hash_batches()
     {
         const auto taken = hash->take(pipe_read, keys.first, out);
         ++passes;
-        for (usize i = 0; i < taken.count; ++i) CHECK(out[i] == ticket(next++));
+        for (usize i = 0; i < taken.count; ++i)
+        {
+            CHECK(out[i] == ticket(next++));
+        }
         CHECK(taken.more == (next <= 40));
-        if (!taken.more) break;
+        if (!taken.more)
+        {
+            break;
+        }
     }
     CHECK(next == 41 && passes == 3);
     CHECK(hash->linked(pipe_read, keys.collides) == 1 && hash->claimed() == 41);
-    for (const auto entry : entries) CHECK(!hash->release(entry));
+    for (const auto entry : entries)
+    {
+        CHECK(!hash->release(entry));
+    }
     CHECK(hash->release(other) && hash->claimed() == 0);
 }
 
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
 
     Fixture()
@@ -178,6 +206,7 @@ struct Fixture
         CHECK(scheduler.set_online_cpus((1u << cpus) - 1));
         scheduler.set_native_userland(true);
     }
+
     ProcessId process()
     {
         auto pid = scheduler.create_user_process("hash", context);
@@ -186,12 +215,22 @@ struct Fixture
         CHECK(scheduler.set_runnable(pid.value()));
         return pid.value();
     }
-    ThreadControlBlock &thread(ProcessId pid) { return *scheduler.find_thread(pid, pid); }
-    u16 index(ProcessId pid) { return scheduler.find(pid)->thread_index(thread(pid)); }
+
+    ThreadControlBlock& thread(ProcessId pid)
+    {
+        return *scheduler.find_thread(pid, pid);
+    }
+
+    u16 index(ProcessId pid)
+    {
+        return scheduler.find(pid)->thread_index(thread(pid));
+    }
+
     usize linked(u64 key, ThreadWaitReason reason = ThreadWaitReason::pipe_read)
     {
         return scheduler.wait_channels().linked(static_cast<u8>(reason), key);
     }
+
     // CPU `cpu` runs `pid` (its leader is the only queued thread).
     void run(ProcessId pid, smp::CpuId cpu = 0)
     {
@@ -269,7 +308,7 @@ void scheduler_exhaustion()
     Fixture f;
     const smp::ScopedHostedCpu cpu{0};
     const auto pid = f.process();
-    auto &channels = f.scheduler.wait_channels();
+    auto& channels = f.scheduler.wait_channels();
     std::vector<u16> fillers;
     for (usize i = 0; i < wait_hash_entries; ++i)
     {
@@ -294,7 +333,10 @@ void scheduler_exhaustion()
     CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::ready);
     CHECK(f.thread(pid).state == ProcessState::runnable && f.thread(pid).queued_cpu != no_cpu);
     CHECK(f.scheduler.earliest_deadline() == never);
-    for (const auto entry : fillers) CHECK(channels.release(entry));
+    for (const auto entry : fillers)
+    {
+        CHECK(channels.release(entry));
+    }
     CHECK(channels.claimed() == 0);
     // Entries are back: the next arm links again.
     f.run(pid);
@@ -346,8 +388,12 @@ void scheduler_poll_audit()
 // One gate per round: every party arrives, then all leave together.
 class Barrier
 {
-  public:
-    explicit Barrier(usize parties) : parties_(parties) {}
+public:
+    explicit Barrier(usize parties)
+        : parties_(parties)
+    {
+    }
+
     void arrive_and_wait()
     {
         const auto generation = generation_.load(std::memory_order_acquire);
@@ -357,10 +403,13 @@ class Barrier
             generation_.store(generation + 1, std::memory_order_release);
             return;
         }
-        while (generation_.load(std::memory_order_acquire) == generation) std::this_thread::yield();
+        while (generation_.load(std::memory_order_acquire) == generation)
+        {
+            std::this_thread::yield();
+        }
     }
 
-  private:
+private:
     usize parties_;
     std::atomic<usize> arrived_{0};
     std::atomic<usize> generation_{0};
@@ -379,6 +428,7 @@ void a3_insert_then_check()
     const auto pid = f.process();
     test::CoverageRounds rounds{20000, 200000};
     constexpr u64 key = 77;
+
     // A round's plan, published by the poller before the round's first gate.
     enum : u8
     {
@@ -387,30 +437,48 @@ void a3_insert_then_check()
         poller_late = 4, // The poller is nudged before it arms.
         waker_late = 8,  // The waker is nudged before it sets the condition.
     };
+
     std::atomic<u8> plan{0};
     smp::RankedSpinLock<smp::LockRank::pipe> object_lock{};
     bool condition = false; // Guarded by object_lock.
     Barrier barrier{2};
     std::atomic<u64> linked{0};
     std::atomic<usize> checked{0}, woken{0}, lost{0};
-    std::thread waker([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 1;; ++round)
+    std::thread waker(
+        [&]
         {
-            barrier.arrive_and_wait();
-            const auto step = plan.load(std::memory_order_acquire);
-            if (!(step & run)) break;
-            if (step & link_first)
-                while (linked.load(std::memory_order_acquire) != round) std::this_thread::yield();
-            for (usize spin = 0; spin < (round % 7) * 30; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-            if (step & waker_late) test::nudge();
-            object_lock.lock();
-            condition = true;
-            f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, key);
-            object_lock.unlock();
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 1;; ++round)
+            {
+                barrier.arrive_and_wait();
+                const auto step = plan.load(std::memory_order_acquire);
+                if (!(step & run))
+                {
+                    break;
+                }
+                if (step & link_first)
+                {
+                    while (linked.load(std::memory_order_acquire) != round)
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+                for (usize spin = 0; spin < (round % 7) * 30; ++spin)
+                {
+                    std::atomic_signal_fence(std::memory_order_seq_cst);
+                }
+                if (step & waker_late)
+                {
+                    test::nudge();
+                }
+                object_lock.lock();
+                condition = true;
+                f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, key);
+                object_lock.unlock();
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 1;; ++round)
@@ -421,12 +489,24 @@ void a3_insert_then_check()
             // while no poll saw the condition (the waker can then finish
             // before the link), else the waker after the link.
             u8 step = more ? run : 0;
-            if (rounds.nudged()) step |= checked.load() == 0 ? poller_late : waker_late | link_first;
-            else if (round % 2) step |= link_first;
+            if (rounds.nudged())
+            {
+                step |= checked.load() == 0 ? poller_late : waker_late | link_first;
+            }
+            else if (round % 2)
+            {
+                step |= link_first;
+            }
             plan.store(step, std::memory_order_release);
             barrier.arrive_and_wait();
-            if (!more) break;
-            if (step & poller_late) test::nudge();
+            if (!more)
+            {
+                break;
+            }
+            if (step & poller_late)
+            {
+                test::nudge();
+            }
             f.run(pid);
             auto wait = f.scheduler.register_current_wait(ThreadWaitReason::poll, 0);
             CHECK(wait);
@@ -434,20 +514,31 @@ void a3_insert_then_check()
             // the wait complete and nothing to watch: still true.
             CHECK(f.scheduler.watch_channel(wait.value(), ThreadWaitReason::pipe_read, key));
             linked.store(round, std::memory_order_release);
-            for (usize spin = 0; spin < (round % 5) * 40; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+            for (usize spin = 0; spin < (round % 5) * 40; ++spin)
+            {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
             object_lock.lock();
             const bool seen = condition;
             object_lock.unlock();
             // Ready at the check: the owner completes its own ticket (a waker
             // that got there first leaves it completed already).
             if (seen && f.scheduler.complete_wait(wait.value(), WaitCompletion::ready))
+            {
                 checked.fetch_add(1, std::memory_order_relaxed);
+            }
             f.scheduler.put_prev(0);
             barrier.arrive_and_wait();
-            const auto &thread = f.thread(pid);
-            if (thread.wait_registration.pending(wait.value())) lost.fetch_add(1, std::memory_order_relaxed);
+            const auto& thread = f.thread(pid);
+            if (thread.wait_registration.pending(wait.value()))
+            {
+                lost.fetch_add(1, std::memory_order_relaxed);
+            }
             // Not seen at the check: only the waker's take can have completed it.
-            else if (!seen) woken.fetch_add(1, std::memory_order_relaxed);
+            else if (!seen)
+            {
+                woken.fetch_add(1, std::memory_order_relaxed);
+            }
             CHECK(!thread.wait_registration.pending(wait.value()));
             // The next round starts from a clean channel and a queued thread.
             object_lock.lock();
@@ -460,8 +551,14 @@ void a3_insert_then_check()
         }
     }
     waker.join();
-    std::printf("a3_insert_then_check rounds=%zu min_rounds=%zu self_completed=%zu woken=%zu lost=%zu\n",
-                rounds.rounds(), rounds.minimum(), checked.load(), woken.load(), lost.load());
+    std::printf(
+        "a3_insert_then_check rounds=%zu min_rounds=%zu self_completed=%zu woken=%zu lost=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        checked.load(),
+        woken.load(),
+        lost.load()
+    );
     std::fflush(stdout);
     CHECK(lost.load() == 0);
     CHECK(f.scheduler.wait_channels().claimed() == 0);
@@ -482,29 +579,53 @@ void wake_versus_release()
     std::atomic<usize> owner_unlinks{0}, taken{0};
     std::vector<std::thread> threads;
     for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
-        threads.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            u64 generation = 1;
-            while (!stop.load(std::memory_order_acquire))
+    {
+        threads.emplace_back(
+            [&, cpu]
             {
-                const auto entry = hash->insert(pipe_read, 5, ticket(cpu + 1, generation++));
-                CHECK(entry != none);
-                for (int spin = 0; spin < 16; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-                if (hash->release(entry)) owner_unlinks.fetch_add(1, std::memory_order_relaxed);
+                const smp::ScopedHostedCpu hosted{cpu};
+                u64 generation = 1;
+                while (!stop.load(std::memory_order_acquire))
+                {
+                    const auto entry = hash->insert(pipe_read, 5, ticket(cpu + 1, generation++));
+                    CHECK(entry != none);
+                    for (int spin = 0; spin < 16; ++spin)
+                    {
+                        std::atomic_signal_fence(std::memory_order_seq_cst);
+                    }
+                    if (hash->release(entry))
+                    {
+                        owner_unlinks.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
             }
-        });
+        );
+    }
     for (smp::CpuId cpu = cpus; cpu < cpus + 2; ++cpu)
-        threads.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            std::array<WaitHashTicket, WaitChannels::wake_batch> out{};
-            while (!stop.load(std::memory_order_acquire))
-                taken.fetch_add(hash->take(pipe_read, 5, out).count, std::memory_order_relaxed);
-        });
+    {
+        threads.emplace_back(
+            [&, cpu]
+            {
+                const smp::ScopedHostedCpu hosted{cpu};
+                std::array<WaitHashTicket, WaitChannels::wake_batch> out{};
+                while (!stop.load(std::memory_order_acquire))
+                {
+                    taken.fetch_add(hash->take(pipe_read, 5, out).count, std::memory_order_relaxed);
+                }
+            }
+        );
+    }
     // Until both detach paths occurred (race_coverage.hpp).
-    const auto ran = test::run_until_covered(std::chrono::milliseconds(1500), std::chrono::seconds(30),
-                                             [&] { return owner_unlinks.load() > 0 && taken.load() > 0; });
+    const auto ran = test::run_until_covered(
+        std::chrono::milliseconds(1500),
+        std::chrono::seconds(30),
+        [&] { return owner_unlinks.load() > 0 && taken.load() > 0; }
+    );
     stop.store(true, std::memory_order_release);
-    for (auto &thread : threads) thread.join();
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
     std::printf("wake_vs_release ms=%zu owner_unlinks=%zu taken=%zu\n", ran, owner_unlinks.load(), taken.load());
     std::fflush(stdout);
     CHECK(hash->claimed() == 0 && hash->linked(pipe_read, 5) == 0);
@@ -523,6 +644,11 @@ int main()
     scheduler_poll_audit();
     a3_insert_then_check();
     wake_versus_release();
-    std::printf("OK_WAIT_HASH scope=model checks=%zu buckets=%zu entries=%zu model_cpus=%zu guest=0 hardware_smp=0\n",
-                checks.load(), wait_hash_buckets, wait_hash_entries, cpus + 2);
+    std::printf(
+        "OK_WAIT_HASH scope=model checks=%zu buckets=%zu entries=%zu model_cpus=%zu guest=0 hardware_smp=0\n",
+        checks.load(),
+        wait_hash_buckets,
+        wait_hash_entries,
+        cpus + 2
+    );
 }

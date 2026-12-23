@@ -23,7 +23,8 @@
 namespace ok::arch
 {
 
-template <Architecture A> struct DmaTraits
+template <Architecture A>
+struct DmaTraits
 {
     static constexpr bool mips = A == Architecture::mips || A == Architecture::mips64;
     static constexpr bool coherent = !mips;
@@ -62,17 +63,17 @@ inline void dma_line([[maybe_unused]] memory::CacheOperation operation, [[maybe_
 #endif
     switch (operation)
     {
-    case memory::CacheOperation::writeback: // Hit_Writeback_D
-        asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x19, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
-        break;
-    case memory::CacheOperation::invalidate: // Hit_Invalidate_D
-        asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x11, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
-        break;
-    case memory::CacheOperation::writeback_invalidate: // Hit_Writeback_Inv_D
-        asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x15, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
-        break;
-    case memory::CacheOperation::none:
-        break;
+        case memory::CacheOperation::writeback: // Hit_Writeback_D
+            asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x19, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
+            break;
+        case memory::CacheOperation::invalidate: // Hit_Invalidate_D
+            asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x11, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
+            break;
+        case memory::CacheOperation::writeback_invalidate: // Hit_Writeback_Inv_D
+            asm volatile(".set push\n\t" OK_DMA_MIPS_ISA "cache 0x15, 0(%0)\n\t.set pop" ::"r"(address) : "memory");
+            break;
+        case memory::CacheOperation::none:
+            break;
     }
 #undef OK_DMA_MIPS_ISA
 #endif
@@ -110,7 +111,9 @@ inline usize dma_maintain(memory::CacheOperation operation, uptr address, usize 
 {
     const uptr step = detail::dma_line_step();
     if (operation == memory::CacheOperation::none || size == 0 || step == 0)
+    {
         return 0;
+    }
     const uptr end = address + size;
     const uptr first = address & ~(step - 1);
     usize lines = 0;
@@ -118,7 +121,9 @@ inline usize dma_maintain(memory::CacheOperation operation, uptr address, usize 
     {
         auto applied = operation;
         if (operation == memory::CacheOperation::invalidate && (line < address || line + step > end))
+        {
             applied = memory::CacheOperation::writeback_invalidate;
+        }
         detail::dma_line(applied, line);
     }
     dma_barrier();
@@ -126,7 +131,8 @@ inline usize dma_maintain(memory::CacheOperation operation, uptr address, usize 
 }
 
 // The DmaCachePolicy (ok/memory/module_memory.hpp) of profile A.
-template <Architecture A> struct DmaCache
+template <Architecture A>
+struct DmaCache
 {
     using Traits = DmaTraits<A>;
     static constexpr bool coherent = Traits::coherent;
@@ -134,32 +140,43 @@ template <Architecture A> struct DmaCache
     static Result<uptr> uncached_alias(uptr address)
     {
         if constexpr (Traits::coherent)
+        {
             return address;
+        }
         else
         {
             const u64 at = static_cast<u64>(address);
             if (at < Traits::cached_window || at - Traits::cached_window >= Traits::window_size)
+            {
                 return Status::unsupported("address has no uncached alias");
+            }
             return static_cast<uptr>(at + Traits::uncached_offset);
         }
     }
+
     static Result<uptr> cached_alias(uptr address)
     {
         if constexpr (Traits::coherent)
+        {
             return address;
+        }
         else
         {
             const u64 at = static_cast<u64>(address);
             const u64 uncached = Traits::cached_window + Traits::uncached_offset;
             if (at < uncached || at - uncached >= Traits::window_size)
+            {
                 return Status::invalid_argument("address is not an uncached alias");
+            }
             return static_cast<uptr>(at - Traits::uncached_offset);
         }
     }
+
     static void maintain(memory::CacheOperation operation, uptr address, usize size)
     {
         static_cast<void>(dma_maintain(operation, address, size));
     }
+
     static void barrier()
     {
         dma_barrier();

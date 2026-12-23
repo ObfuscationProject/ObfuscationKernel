@@ -58,20 +58,24 @@ u64 read_msr(u32 index)
     asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(index));
     return (u64{high} << 32) | low;
 }
+
 void write_msr(u32 index, u64 value)
 {
     asm volatile("wrmsr" : : "c"(index), "a"(static_cast<u32>(value)), "d"(static_cast<u32>(value >> 32)) : "memory");
 }
+
 u64 read_tsc()
 {
     u32 low, high;
     asm volatile("rdtsc" : "=a"(low), "=d"(high) : : "memory");
     return (u64{high} << 32) | low;
 }
+
 void outw(u16 port, u16 value)
 {
     asm volatile("outw %0, %1" : : "a"(value), "Nd"(port) : "memory");
 }
+
 u8 inb(u16 port)
 {
     u8 value;
@@ -85,15 +89,19 @@ void delay_ns(u64 nanoseconds)
     const u64 cycles = clock_frequency() / 1000 * nanoseconds / 1'000'000 + 1;
     const u64 start = read_tsc();
     while (read_tsc() - start < cycles)
+    {
         ArchOperations::spin_pause();
+    }
 }
 
 // Firmware tables are read through the boot identity map, which ends at 1 GiB.
-std::span<const std::byte> identity_window(void *, u64 physical, usize size)
+std::span<const std::byte> identity_window(void*, u64 physical, usize size)
 {
     if (physical == 0 || physical >= identity_limit || size > identity_limit - physical)
+    {
         return {};
-    return {reinterpret_cast<const std::byte *>(static_cast<uptr>(physical)), size};
+    }
+    return {reinterpret_cast<const std::byte*>(static_cast<uptr>(physical)), size};
 }
 
 // QEMU's FW_CFG_NB_CPUS, or 0 without fw_cfg.
@@ -101,7 +109,9 @@ u16 fw_cfg_cpu_count()
 {
     outw(0x510, 0x0000);
     if (inb(0x511) != 'Q' || inb(0x511) != 'E' || inb(0x511) != 'M' || inb(0x511) != 'U')
+    {
         return 0;
+    }
     outw(0x510, 0x0005);
     const u16 low = inb(0x511);
     return static_cast<u16>(low | (u16{inb(0x511)} << 8));
@@ -110,11 +120,15 @@ u16 fw_cfg_cpu_count()
 void send_icr(u64 apic_id, u32 command)
 {
     while ((lapic::reg(lapic::icr_low) & lapic::delivery_pending) != 0)
+    {
         ArchOperations::spin_pause();
+    }
     lapic::reg(lapic::icr_high) = static_cast<u32>(apic_id) << 24;
     lapic::reg(lapic::icr_low) = command;
     while ((lapic::reg(lapic::icr_low) & lapic::delivery_pending) != 0)
+    {
         ArchOperations::spin_pause();
+    }
 }
 
 // Counts the divide-by-16 timer over 10 ms of TSC.
@@ -122,17 +136,23 @@ Status calibrate_timer()
 {
     const u64 window = clock_frequency() / 100;
     if (window == 0)
+    {
         return Status::not_initialized("local APIC timer calibration needs the TSC clock");
+    }
     lapic::reg(lapic::timer_divide) = timer_divide_16;
     lapic::reg(lapic::lvt_timer) = lapic::lvt_masked | lapic::timer_vector;
     lapic::reg(lapic::timer_initial) = ~u32{0};
     const u64 start = read_tsc();
     while (read_tsc() - start < window)
+    {
         ArchOperations::spin_pause();
+    }
     const u32 remaining = lapic::reg(lapic::timer_current);
     lapic::reg(lapic::timer_initial) = 0;
     if (remaining == 0 || remaining == ~u32{0})
+    {
         return Status::io_error("local APIC timer did not count");
+    }
     lapic::timer_period = ~u32{0} - remaining;
     return Status::success();
 }
@@ -194,6 +214,7 @@ struct TscChannel
     std::atomic<u32> answer{};            // sequence << 1 | refused
     std::atomic<u64> reading{};
 };
+
 constinit TscChannel tsc_channels[ok::smp::max_cpus]{};
 u32 boot_tsc_features{};
 // Boot CPU only: which CPUs the handshake ran for, and their verdicts.
@@ -207,27 +228,33 @@ constinit std::string_view start_failures[ok::smp::max_cpus]{};
 [[nodiscard]] constexpr std::string_view unsynced_reason(bool joined, tsc::Failure failure) noexcept
 {
     if (!joined)
+    {
         return "tsc-absent";
+    }
     switch (failure)
     {
-    case tsc::Failure::silent:
-        return "tsc-silent";
-    case tsc::Failure::loose:
-        return "tsc-loose";
-    case tsc::Failure::refused:
-        return "tsc-refused";
-    case tsc::Failure::none:
-    case tsc::Failure::uncorrected:
-        break;
+        case tsc::Failure::silent:
+            return "tsc-silent";
+        case tsc::Failure::loose:
+            return "tsc-loose";
+        case tsc::Failure::refused:
+            return "tsc-refused";
+        case tsc::Failure::none:
+        case tsc::Failure::uncorrected:
+            break;
     }
     return "tsc-uncorrected";
 }
-static_assert(unsynced_reason(false, tsc::Failure::none) == "tsc-absent" &&
-              unsynced_reason(true, tsc::Failure::loose) == "tsc-loose");
+
+static_assert(
+    unsynced_reason(false, tsc::Failure::none) == "tsc-absent"
+    && unsynced_reason(true, tsc::Failure::loose) == "tsc-loose"
+);
 
 u32 tsc_features() noexcept
 {
-    const auto cpuid = [](u32 leaf, u32 &b, u32 &d) {
+    const auto cpuid = [](u32 leaf, u32& b, u32& d)
+    {
         u32 a = leaf, c = 0;
         asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
         return a;
@@ -265,38 +292,47 @@ u64 handshake_counter() noexcept
 // The boot CPU's side of tsc::SyncLink.
 class BootLink
 {
-  public:
-    BootLink(TscChannel &channel, bool can_adjust, u64 timeout) noexcept
-        : channel_(channel), can_adjust_(can_adjust), timeout_(timeout)
+public:
+    BootLink(TscChannel& channel, bool can_adjust, u64 timeout) noexcept
+        : channel_(channel)
+        , can_adjust_(can_adjust)
+        , timeout_(timeout)
     {
     }
-    bool round(tsc::Round &round) noexcept
+
+    bool round(tsc::Round& round) noexcept
     {
         round.before = handshake_counter();
         if (post(sync_sample, 0) != tsc::Reply::done)
+        {
             return false;
+        }
         round.after = handshake_counter();
         round.remote = channel_.reading.load(std::memory_order_relaxed);
         return true;
     }
+
     [[nodiscard]] bool can_adjust() const noexcept
     {
         return can_adjust_;
     }
+
     tsc::Reply adjust(i64 delta) noexcept
     {
         return post(sync_adjust, static_cast<u64>(delta));
     }
+
     tsc::Reply add_offset(i64 offset) noexcept
     {
         return post(sync_add_offset, static_cast<u64>(offset));
     }
+
     bool admit() noexcept
     {
         return post(sync_finish, 0) == tsc::Reply::done;
     }
 
-  private:
+private:
     // Waits for the answer on the raw TSC: the boot CPU's offset is zero.
     tsc::Reply post(SyncOp op, u64 argument) noexcept
     {
@@ -308,25 +344,34 @@ class BootLink
         {
             const u32 answer = channel_.answer.load(std::memory_order_acquire);
             if (answer >> 1 == sequence)
+            {
                 return (answer & 1) != 0 ? tsc::Reply::refused : tsc::Reply::done;
+            }
             if (read_tsc() - start >= timeout_)
+            {
                 return tsc::Reply::silent;
+            }
             ArchOperations::spin_pause();
         }
     }
 
-    TscChannel &channel_;
+    TscChannel& channel_;
     bool can_adjust_{};
     u64 timeout_{};
     u32 sequence_{};
 };
+
 static_assert(tsc::SyncLink<BootLink>);
 
 void console(std::string_view text) noexcept
 {
     if (ok_platform_console_write_char != nullptr)
+    {
         for (const char value : text)
+        {
             ok_platform_console_write_char(value);
+        }
+    }
 }
 
 void console_signed(i64 value) noexcept
@@ -340,15 +385,19 @@ void console_signed(i64 value) noexcept
         rest /= 10;
     } while (rest != 0);
     if (value < 0)
+    {
         console("-");
+    }
     while (count != 0)
+    {
         console({&digits[--count], 1});
+    }
 }
 
 // One line per started CPU, in TSC cycles: the first measurement, the
 // corrections, the last measurement and what it was allowed beyond its bound.
 // A CPU that never joined reports only its result.
-void report_tsc(ok::smp::CpuId cpu, u32 features, const tsc::Outcome &outcome, const tsc::Policy &policy) noexcept
+void report_tsc(ok::smp::CpuId cpu, u32 features, const tsc::Outcome& outcome, const tsc::Policy& policy) noexcept
 {
     console("OK_TSC_SYNC scope=hardware cpu=");
     console_signed(cpu);
@@ -360,7 +409,8 @@ void report_tsc(ok::smp::CpuId cpu, u32 features, const tsc::Outcome &outcome, c
     console(" skew_test=");
     console((features & skew_tsc) != 0 ? "tsc" : (features & skew_software) != 0 ? "software" : "none");
 #endif
-    const auto field = [](std::string_view name, i64 value) {
+    const auto field = [](std::string_view name, i64 value)
+    {
         console(name);
         console_signed(value);
     };
@@ -387,17 +437,21 @@ void report_tsc(ok::smp::CpuId cpu, u32 features, const tsc::Outcome &outcome, c
 // to enter the kernel; any other finds its channel closed and parks.
 tsc::Verdict synchronize_tsc(ok::smp::CpuId cpu) noexcept
 {
-    auto &channel = tsc_channels[cpu];
+    auto& channel = tsc_channels[cpu];
     const u64 timeout = cycles_for(sync_answer_timeout_ns);
     const u64 ready_timeout = cycles_for(sync_ready_timeout_ns);
-    const tsc::Policy policy{.rounds = 64,
-                             .attempts = 16,
-                             .slack = cycles_for(sync_slack_ns),
-                             .max_error = cycles_for(sync_max_error_ns)};
+    const tsc::Policy policy{
+        .rounds = 64,
+        .attempts = 16,
+        .slack = cycles_for(sync_slack_ns),
+        .max_error = cycles_for(sync_max_error_ns)
+    };
     const u64 start = read_tsc();
     u32 ready = 0;
     while ((ready = channel.ready.load(std::memory_order_acquire)) == 0 && read_tsc() - start < ready_timeout)
+    {
         ArchOperations::spin_pause();
+    }
     tsc::Outcome outcome{};
     u32 features = ready;
     if (ready != 0)
@@ -416,7 +470,9 @@ tsc::Verdict synchronize_tsc(ok::smp::CpuId cpu) noexcept
     channel.open.store(0, std::memory_order_release);
     // One line per CPU: a hotplug restart repeats the handshake silently.
     if ((tsc_measured & (u32{1} << cpu)) == 0)
+    {
         report_tsc(cpu, features, outcome, policy);
+    }
     tsc_measured |= u32{1} << cpu;
     tsc_verdicts[cpu] = outcome.verdict;
     return outcome.verdict;
@@ -430,14 +486,18 @@ tsc::Verdict synchronize_tsc(ok::smp::CpuId cpu) noexcept
 u32 inject_skew(ok::smp::CpuId cpu) noexcept
 {
     if (cpu != 1)
+    {
         return 0;
+    }
     constexpr u32 msr_tsc = 0x10;
     constexpr u64 rewound = 0x10;
     const u64 before = execution::x86::read_tsc_ordered();
     write_msr(msr_tsc, rewound);
     const u64 after = execution::x86::read_tsc_ordered();
     if (after < before / 2)
+    {
         return skew_tsc;
+    }
     execution::x86::this_cpu().tsc_offset = after - rewound;
     return skew_software;
 }
@@ -447,9 +507,11 @@ u32 inject_skew(ok::smp::CpuId cpu) noexcept
 // admits this CPU (true) or closes the channel (false).
 bool follow_tsc_sync(ok::smp::CpuId cpu) noexcept
 {
-    auto &channel = tsc_channels[cpu];
+    auto& channel = tsc_channels[cpu];
     if (channel.open.load(std::memory_order_acquire) == 0)
+    {
         return false;
+    }
     u32 features = tsc_features();
 #if defined(OK_X86_TSC_SKEW_TEST)
     features |= inject_skew(cpu);
@@ -462,35 +524,45 @@ bool follow_tsc_sync(ok::smp::CpuId cpu) noexcept
         while ((command = channel.command.load(std::memory_order_acquire)) >> 3 == seen)
         {
             if (channel.open.load(std::memory_order_acquire) == 0)
+            {
                 return false;
+            }
             ArchOperations::spin_pause();
         }
         if (channel.open.load(std::memory_order_acquire) == 0)
+        {
             return false;
+        }
         seen = command >> 3;
         bool refused = false;
         const auto argument = channel.argument.load(std::memory_order_relaxed);
         switch (command & 7)
         {
-        case sync_sample:
-            channel.reading.store(handshake_counter(), std::memory_order_relaxed);
-            break;
-        case sync_adjust:
-            // TSC_ADJUST moves the TSC by the same amount it changes by.
-            if ((features & feature_tsc_adjust) != 0)
-                write_msr(msr_tsc_adjust, read_msr(msr_tsc_adjust) + argument);
-            else
-                refused = true;
-            break;
-        case sync_add_offset:
-            execution::x86::this_cpu().tsc_offset += argument;
-            break;
-        default:
-            break;
+            case sync_sample:
+                channel.reading.store(handshake_counter(), std::memory_order_relaxed);
+                break;
+            case sync_adjust:
+                // TSC_ADJUST moves the TSC by the same amount it changes by.
+                if ((features & feature_tsc_adjust) != 0)
+                {
+                    write_msr(msr_tsc_adjust, read_msr(msr_tsc_adjust) + argument);
+                }
+                else
+                {
+                    refused = true;
+                }
+                break;
+            case sync_add_offset:
+                execution::x86::this_cpu().tsc_offset += argument;
+                break;
+            default:
+                break;
         }
         channel.answer.store(seen << 1 | (refused ? 1u : 0u), std::memory_order_release);
         if ((command & 7) == sync_finish)
+        {
             return true;
+        }
     }
 }
 
@@ -503,14 +575,17 @@ constinit std::atomic<bool> parked_cpus[ok::smp::max_cpus]{};
 {
     parked_cpus[cpu].store(true, std::memory_order_release);
     for (;;)
+    {
         asm volatile("cli; hlt" : : : "memory");
+    }
 }
 
 } // namespace
 
-Status discover(boot::CpuTopologyMap &map)
+Status discover(boot::CpuTopologyMap& map)
 {
-    const auto up = [&](std::string_view reason) {
+    const auto up = [&](std::string_view reason)
+    {
         map = {};
         map.count = 1;
         map.cpus[0] = {.hardware_id = current_hardware_id(), .enabled = true, .boot = true};
@@ -521,43 +596,57 @@ Status discover(boot::CpuTopologyMap &map)
     const boot::PhysicalReader reader{&identity_window, nullptr};
     u64 rsdp = 0;
     if (!boot::find_acpi_rsdp(reader, rsdp))
+    {
         return up("acpi-absent");
+    }
     boot::CpuTopologyMap parsed{};
     boot::MadtInterrupts interrupts{};
     if (auto status = boot::parse_acpi_madt(reader, rsdp, parsed, &interrupts); !status)
+    {
         return status;
+    }
     // Only the xAPIC page boot.S maps can start and interrupt CPUs, and only
     // then can the interrupt service route through the I/O APIC, on
     // uniprocessor boots too.
     const u64 apic_base = read_msr(0x1b);
-    const bool xapic = parsed.local_apic_address == lapic::base && (apic_base & ~u64{0xfff}) == lapic::base &&
-                       (apic_base & (u64{1} << 11)) != 0 && (apic_base & (u64{1} << 10)) == 0;
+    const bool xapic = parsed.local_apic_address == lapic::base && (apic_base & ~u64{0xfff}) == lapic::base
+                       && (apic_base & (u64{1} << 11)) != 0 && (apic_base & (u64{1} << 10)) == 0;
     if (xapic)
     {
         x86::ioapic::firmware = interrupts;
         x86::ioapic::described = true;
     }
     if (parsed.method != boot::CpuStartMethod::x86_sipi)
+    {
         return up(parsed.up_reason.empty() ? std::string_view{"single-cpu"} : parsed.up_reason);
+    }
     if (!xapic)
+    {
         return up("xapic-unavailable");
+    }
     for (usize i = 0; i < parsed.count; ++i)
+    {
         if (parsed.cpus[i].enabled && parsed.cpus[i].hardware_id > 0xfe)
+        {
             return up("x2apic-id");
+        }
+    }
     // A sanity bound only: the MADT stays the description.
     if (const auto firmware = fw_cfg_cpu_count(); firmware != 0 && parsed.enabled_count() > firmware)
+    {
         return up("madt-exceeds-fw-cfg");
+    }
     static_cast<void>(boot::mark_boot_cpu(parsed, current_hardware_id()));
     map = parsed;
     return Status::success();
 }
 
-std::string_view start_method_name(const boot::CpuTopologyMap &map) noexcept
+std::string_view start_method_name(const boot::CpuTopologyMap& map) noexcept
 {
     return map.method == boot::CpuStartMethod::x86_sipi ? std::string_view{"sipi"} : std::string_view{"unsupported"};
 }
 
-Status prepare_boot_cpu(const boot::CpuTopologyMap &)
+Status prepare_boot_cpu(const boot::CpuTopologyMap&)
 {
     execution::x86::ok_x86_cpu_locals[0].apic_id = current_hardware_id();
     boot_tsc_features = tsc_features();
@@ -585,20 +674,29 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     uptr cr0, cr3, cr4;
     asm volatile("mov %%cr0, %0; mov %%cr3, %1; mov %%cr4, %2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
     if (hardware_id > 0xfe || cpu == 0 || cpu >= ok::smp::max_cpus)
+    {
         return Status::invalid_argument("x86 secondary start needs an xAPIC id and a secondary slot");
+    }
     start_failures[cpu] = {};
     if ((cr3 >> 32) != 0)
+    {
         return Status::unsupported("the boot PML4 lies above the trampoline's 4 GiB reach");
+    }
     if (stack_top > identity_limit || (stack_top & 15) != 0)
+    {
         return Status::invalid_argument("x86 secondary stack lies outside the boot identity map");
+    }
     execution::x86::prepare_cpu(cpu, static_cast<u32>(hardware_id));
 
     const usize size = static_cast<usize>(ok_x86_smp_trampoline_end - ok_x86_smp_trampoline);
-    auto *page = reinterpret_cast<volatile u8 *>(trampoline_base);
+    auto* page = reinterpret_cast<volatile u8*>(trampoline_base);
     for (usize i = 0; i < size; ++i)
+    {
         page[i] = ok_x86_smp_trampoline[i];
-    auto &parameters = *reinterpret_cast<volatile TrampolineParameters *>(
-        trampoline_base + static_cast<uptr>(ok_x86_smp_trampoline_parameters - ok_x86_smp_trampoline));
+    }
+    auto& parameters = *reinterpret_cast<volatile TrampolineParameters*>(
+        trampoline_base + static_cast<uptr>(ok_x86_smp_trampoline_parameters - ok_x86_smp_trampoline)
+    );
     parameters.arrived = 0;
     parameters.cr0 = cr0;
     parameters.cr3 = cr3;
@@ -610,7 +708,7 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     parameters.apic_id = hardware_id + 1;
     parameters.stack = stack_top;
     parameters.cpu = cpu;
-    auto &channel = tsc_channels[cpu];
+    auto& channel = tsc_channels[cpu];
     channel.command.store(0, std::memory_order_relaxed);
     channel.ready.store(0, std::memory_order_relaxed);
     channel.answer.store(0, std::memory_order_relaxed);
@@ -652,11 +750,17 @@ std::string_view clock_sync_name() noexcept
 {
     const u32 mask = tsc_measured & ok::smp::online_mask();
     if (mask == 0)
+    {
         return {};
+    }
     auto worst = tsc::Verdict::sync;
     for (ok::smp::CpuId cpu = 0; cpu < ok::smp::max_cpus; ++cpu)
+    {
         if ((mask & (u32{1} << cpu)) != 0)
+        {
             worst = tsc::worse(worst, tsc_verdicts[cpu]);
+        }
+    }
     return tsc::name(worst);
 }
 
@@ -700,7 +804,9 @@ void abandon(ok::smp::CpuId cpu, u64 hardware_id) noexcept
     send_icr(hardware_id, delivery_init_assert);
     send_icr(hardware_id, delivery_init_deassert);
     if (cpu < ok::smp::max_cpus)
+    {
         parked_cpus[cpu].store(true, std::memory_order_release);
+    }
 }
 
 } // namespace ok::arch::smp
@@ -712,7 +818,9 @@ extern "C" [[noreturn]] void ok_x86_smp_secondary_entry(ok::smp::CpuId cpu)
     asm volatile("fninit; ldmxcsr %0" : : "m"(mxcsr) : "memory");
     ok::arch::execution::x86::load_cpu(cpu);
     if (!ok::arch::smp::follow_tsc_sync(cpu))
+    {
         ok::arch::smp::park(cpu);
+    }
     ok::arch::smp::prepare_secondary_apic();
     ok_smp_secondary_main(cpu);
 }

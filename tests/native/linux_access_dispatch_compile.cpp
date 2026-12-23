@@ -8,14 +8,18 @@ static_assert(lu::Codec<profile>::syscall_number(lu::Operation::faccessat2).has_
 static_assert(sizeof(uptr) == lu::Codec<profile>::profile.word_bytes);
 static_assert(lu::AccessCallAdapter<profile>::argument_count(lu::AccessCall::faccessat) == 3);
 
-i64 compile_access_dispatch(Kernel &kernel, sched::ProcessId pid,
-                           arch::execution::UserFrame &frame, bool &done,
-                           i64 (*native)(arch::execution::Syscall, bool &))
+i64 compile_access_dispatch(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    arch::execution::UserFrame& frame,
+    bool& done,
+    i64 (*native)(arch::execution::Syscall, bool&)
+)
 {
     return user::linux_bootstrap::dispatch<profile>(kernel, pid, frame, done, native);
 }
 
-Status compile_access_completion(arch::execution::UserFrame &frame, i64 result)
+Status compile_access_completion(arch::execution::UserFrame& frame, i64 result)
 {
     return user::linux_bootstrap::complete<profile>(frame, result);
 }

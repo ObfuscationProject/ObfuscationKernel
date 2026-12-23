@@ -28,12 +28,13 @@ struct PageCacheAccounting
 // caller, like the allocators it uses.
 class FilePageCache final : private NonCopyable
 {
-  public:
+public:
     FilePageCache() = default;
     ~FilePageCache();
 
     // Binds the allocators; the page account limits the cache's frames.
-    Status bind(memory::MemoryManager &memory, memory::ChargeAccount &pages);
+    Status bind(memory::MemoryManager& memory, memory::ChargeAccount& pages);
+
     [[nodiscard]] bool bound() const
     {
         return memory_ != nullptr;
@@ -41,8 +42,10 @@ class FilePageCache final : private NonCopyable
 
     Result<memory::PhysicalFrame> lookup(u64 index) const;
     // Existing page or a new zeroed one that is not uptodate.
-    Result<memory::PhysicalFrame> obtain(u64 index,
-                                         memory::AllocationContext context = memory::AllocationContext::kernel);
+    Result<memory::PhysicalFrame> obtain(
+        u64 index,
+        memory::AllocationContext context = memory::AllocationContext::kernel
+    );
     Status mark_uptodate(u64 index);
     Status mark_dirty(u64 index);
     Status mark_clean(u64 index);
@@ -59,23 +62,24 @@ class FilePageCache final : private NonCopyable
 
     [[nodiscard]] PageCacheAccounting accounting() const;
 
-  private:
+private:
     struct Entry
     {
         u64 index{};
         memory::PhysicalFrame frame{};
     };
+
     static constexpr u8 uptodate_flag = 1, dirty_flag = 2;
 
     [[nodiscard]] usize position(u64 index) const;
-    [[nodiscard]] memory::PageDescriptor *state(u64 index) const;
+    [[nodiscard]] memory::PageDescriptor* state(u64 index) const;
     Status grow(memory::AllocationContext context);
     Status remove_at(usize position);
 
-    memory::MemoryManager *memory_{};
-    memory::ChargeAccount *pages_{};
+    memory::MemoryManager* memory_{};
+    memory::ChargeAccount* pages_{};
     memory::ChargeAccount objects_{};
-    Entry *entries_{};
+    Entry* entries_{};
     usize count_{};
     usize capacity_{};
 };
@@ -83,8 +87,8 @@ class FilePageCache final : private NonCopyable
 // The allocator a storage provider may use for its file pages. The kernel
 // registers its memory manager before the distribution mounts its root
 // (ok_boot_filesystem); null means no binding is offered.
-void set_storage_page_memory(memory::MemoryManager *memory);
-[[nodiscard]] memory::MemoryManager *storage_page_memory();
+void set_storage_page_memory(memory::MemoryManager* memory);
+[[nodiscard]] memory::MemoryManager* storage_page_memory();
 
 // Periodic work of the storage provider (the durable ext4 root commits an
 // idle batch by age and writes dirty pages home). One hook; the kernel main
@@ -92,9 +96,9 @@ void set_storage_page_memory(memory::MemoryManager *memory);
 // runs at most once per interval. A failing hook is reported once (returned)
 // and dropped: the provider has quarantined itself and its next caller sees
 // the error too. Registration and calls are serialized by the main loop.
-using StorageHousekeeping = Status (*)(void *context, u64 now_ns);
+using StorageHousekeeping = Status (*)(void* context, u64 now_ns);
 inline constexpr u64 storage_housekeeping_interval_ns = 1'000'000'000u;
-void set_storage_housekeeping(StorageHousekeeping hook, void *context);
+void set_storage_housekeeping(StorageHousekeeping hook, void* context);
 [[nodiscard]] Status run_storage_housekeeping(u64 now_ns);
 
 } // namespace ok::fs

@@ -17,6 +17,7 @@ struct [[gnu::packed]] TaskState
     u16 reserved3{};
     u16 io_bitmap_offset{sizeof(TaskState)};
 };
+
 static_assert(sizeof(TaskState) == 104);
 
 // One CPU's entry, trap and syscall state. In kernel mode GS_BASE holds the
@@ -24,12 +25,12 @@ static_assert(sizeof(TaskState) == 104);
 // offset (checked in execution.cpp), ops.cpp reads `logical`.
 struct alignas(64) CpuLocal
 {
-    CpuLocal *self{};
+    CpuLocal* self{};
     u64 logical{};
     uptr resume_rsp{};
     uptr user_rsp{};
     uptr stack_top{}; // SYSCALL stack, the entry's TSS.rsp0
-    UserFrame *active_frame{};
+    UserFrame* active_frame{};
     u64 kernel_fs{};
     u64 apic_id{};
     alignas(16) u8 kernel_fp[512]{};
@@ -43,13 +44,14 @@ struct alignas(64) CpuLocal
     // PCIDs this CPU gives user spaces; untagged without CR4.PCIDE.
     ok::arch::detail::CpuTlbTags tlb_tags{};
 };
+
 inline constexpr usize cpu_logical_offset = 8;
 
 extern "C" CpuLocal ok_x86_cpu_locals[ok::smp::max_cpus];
 
-[[nodiscard]] inline CpuLocal &this_cpu() noexcept
+[[nodiscard]] inline CpuLocal& this_cpu() noexcept
 {
-    CpuLocal *self;
+    CpuLocal* self;
     asm volatile("mov %%gs:0, %0" : "=r"(self));
     return *self;
 }

@@ -20,34 +20,38 @@ struct Clint
         asm volatile("csrr %0, mhartid" : "=r"(hart));
         return hart;
     }
+
     // Normal-memory stores before it (the IPI reasons) reach the target first.
     static void raise_software(uptr hart)
     {
         asm volatile("fence" : : : "memory");
-        *reinterpret_cast<volatile u32 *>(msip_base + 4 * hart) = 1;
+        *reinterpret_cast<volatile u32*>(msip_base + 4 * hart) = 1;
     }
+
     // Cleared before the reasons are read, so a later raise is not lost.
     static void clear_software()
     {
-        *reinterpret_cast<volatile u32 *>(msip_base + 4 * hart_id()) = 0;
+        *reinterpret_cast<volatile u32*>(msip_base + 4 * hart_id()) = 0;
         asm volatile("fence" : : : "memory");
     }
+
     static void set_compare(u64 value)
     {
         const uptr address = mtimecmp_base + 8 * hart_id();
 #if __riscv_xlen == 32
-        auto *compare = reinterpret_cast<volatile u32 *>(address);
+        auto* compare = reinterpret_cast<volatile u32*>(address);
         compare[0] = 0xffffffffu; // Never below the current time while the halves change.
         compare[1] = static_cast<u32>(value >> 32);
         compare[0] = static_cast<u32>(value);
 #else
-        *reinterpret_cast<volatile u64 *>(address) = value;
+        *reinterpret_cast<volatile u64*>(address) = value;
 #endif
     }
+
     static u64 time()
     {
 #if __riscv_xlen == 32
-        const auto *counter = reinterpret_cast<volatile u32 *>(mtime);
+        const auto* counter = reinterpret_cast<volatile u32*>(mtime);
         u32 high, low;
         do
         {
@@ -56,7 +60,7 @@ struct Clint
         } while (counter[1] != high);
         return (u64{high} << 32) | low;
 #else
-        return *reinterpret_cast<volatile u64 *>(mtime);
+        return *reinterpret_cast<volatile u64*>(mtime);
 #endif
     }
 };

@@ -1,7 +1,6 @@
-#include "roadmap_tests.hpp"
-
 #include "ok/interrupt/interrupt.hpp"
 #include "ok/smp/preempt.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 
@@ -12,7 +11,7 @@ namespace
 
 struct InterruptTestContext
 {
-    interrupt::InterruptDispatcher *dispatcher{nullptr};
+    interrupt::InterruptDispatcher* dispatcher{nullptr};
     usize divide_by_zero{0};
     usize page_fault{0};
     usize syscall{0};
@@ -20,9 +19,9 @@ struct InterruptTestContext
     usize max_nested_depth{0};
 };
 
-Status nested_irq_callback(void *raw, arch::TrapFrame &)
+Status nested_irq_callback(void* raw, arch::TrapFrame&)
 {
-    auto *context = static_cast<InterruptTestContext *>(raw);
+    auto* context = static_cast<InterruptTestContext*>(raw);
     ++context->nested_entries;
     if (context->nested_entries > context->max_nested_depth)
     {
@@ -32,9 +31,9 @@ Status nested_irq_callback(void *raw, arch::TrapFrame &)
     return Status::success();
 }
 
-Status page_fault_callback(void *raw, arch::TrapFrame &)
+Status page_fault_callback(void* raw, arch::TrapFrame&)
 {
-    auto *context = static_cast<InterruptTestContext *>(raw);
+    auto* context = static_cast<InterruptTestContext*>(raw);
     ++context->page_fault;
     ++context->nested_entries;
     if (context->nested_entries > context->max_nested_depth)
@@ -50,7 +49,7 @@ Status page_fault_callback(void *raw, arch::TrapFrame &)
     return Status::success();
 }
 
-Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
+Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
 {
     smp::CpuTopology topology;
     if (topology.initialize(0).code() != StatusCode::invalid_argument)
@@ -69,7 +68,7 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
             {
                 return status;
             }
-            const auto *starting = topology.cpu(cpu);
+            const auto* starting = topology.cpu(cpu);
             if (starting == nullptr || starting->state != smp::CpuState::starting)
             {
                 return Status::fault("AP startup state validation failed");
@@ -109,7 +108,7 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
     {
         return status;
     }
-    auto &ops = arch::arch_operations(kernel.arch().architecture());
+    auto& ops = arch::arch_operations(kernel.arch().architecture());
     for (usize i = 0; i < 4; ++i)
     {
         auto process = scheduler.create_process("smp-thread", ops.make_kernel_context(0x1000 + i, 0x8000 + i));
@@ -195,8 +194,8 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
         return extra_thread.status();
     }
     auto high_pick = advanced.schedule_next_on_cpu(0);
-    if (!high_pick || high_pick.value() != high.value() || advanced.current_tid(0) == 0 ||
-        advanced.cpu_usage_percent(0) == 0)
+    if (!high_pick || high_pick.value() != high.value() || advanced.current_tid(0) == 0
+        || advanced.cpu_usage_percent(0) == 0)
     {
         return Status::fault("priority scheduler did not select high priority multi-thread process");
     }
@@ -205,21 +204,23 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
     {
         return Status::fault("CPU affinity did not keep high priority process off CPU1");
     }
-    auto module = advanced.spawn(sched::ScheduleRequest{
-        .name = "worker:external",
-        .initial_context = ops.make_kernel_context(0x7000, 0xe000),
-        .priority = 25,
-        .cpu_affinity_mask = 0x2,
-        .credentials = user::kernel_credentials(),
-        .background = true,
-    });
+    auto module = advanced.spawn(
+        sched::ScheduleRequest{
+            .name = "worker:external",
+            .initial_context = ops.make_kernel_context(0x7000, 0xe000),
+            .priority = 25,
+            .cpu_affinity_mask = 0x2,
+            .credentials = user::kernel_credentials(),
+            .background = true,
+        }
+    );
     if (!module)
     {
         return module.status();
     }
-    const auto *module_process = advanced.find(module.value());
-    if (module_process == nullptr || !module_process->background() || module_process->priority() != 25 ||
-        module_process->cpu_affinity_mask() != 0x2)
+    const auto* module_process = advanced.find(module.value());
+    if (module_process == nullptr || !module_process->background() || module_process->priority() != 25
+        || module_process->cpu_affinity_mask() != 0x2)
     {
         return Status::fault("generic scheduler spawn interface did not apply process policy");
     }
@@ -238,15 +239,17 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
     {
         return status;
     }
-    auto passive = accounting.spawn(sched::ScheduleRequest{
-        .name = "drv:passive",
-        .initial_context = ops.make_kernel_context(0x9000, 0x10000),
-        .priority = sched::scheduler_default_priority,
-        .cpu_affinity_mask = sched::cpu_affinity_any,
-        .credentials = user::kernel_credentials(),
-        .background = true,
-        .cpu_accounting = sched::ProcessCpuAccounting::passive,
-    });
+    auto passive = accounting.spawn(
+        sched::ScheduleRequest{
+            .name = "drv:passive",
+            .initial_context = ops.make_kernel_context(0x9000, 0x10000),
+            .priority = sched::scheduler_default_priority,
+            .cpu_affinity_mask = sched::cpu_affinity_any,
+            .credentials = user::kernel_credentials(),
+            .background = true,
+            .cpu_accounting = sched::ProcessCpuAccounting::passive,
+        }
+    );
     if (!passive)
     {
         return passive.status();
@@ -258,8 +261,8 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
             return Status::fault("passive CPU accounting scheduler did not dispatch");
         }
     }
-    if (accounting.cpu_usage_percent(0) != 0 || accounting.process_usage_percent(idle.value()) != 0 ||
-        accounting.process_usage_percent(passive.value()) != 0)
+    if (accounting.cpu_usage_percent(0) != 0 || accounting.process_usage_percent(idle.value()) != 0
+        || accounting.process_usage_percent(passive.value()) != 0)
     {
         return Status::fault("idle or passive kernel daemon was counted as CPU work");
     }
@@ -279,8 +282,8 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
             return Status::fault("active CPU accounting scheduler did not dispatch");
         }
     }
-    if (accounting.cpu_usage_percent(0) == 0 || accounting.process_usage_percent(active.value()) == 0 ||
-        accounting.process_usage_percent(passive.value()) != 0)
+    if (accounting.cpu_usage_percent(0) == 0 || accounting.process_usage_percent(active.value()) == 0
+        || accounting.process_usage_percent(passive.value()) != 0)
     {
         return Status::fault("active CPU accounting did not isolate passive daemon usage");
     }
@@ -288,7 +291,7 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel &kernel)
     return Status::success();
 }
 
-Status test_interrupt_paths(Kernel &kernel)
+Status test_interrupt_paths(Kernel& kernel)
 {
     interrupt::SimulatedInterruptController controller;
     if (controller.enable(32).code() != StatusCode::not_initialized)
@@ -309,8 +312,8 @@ Status test_interrupt_paths(Kernel &kernel)
     {
         return status;
     }
-    if (!controller.enabled(32) || kernel.interrupts().handled_count(32) != before + 1 ||
-        !kernel.interrupts().has_handler(32))
+    if (!controller.enabled(32) || kernel.interrupts().handled_count(32) != before + 1
+        || !kernel.interrupts().has_handler(32))
     {
         return Status::fault("timer IRQ validation failed");
     }
@@ -325,11 +328,16 @@ Status test_interrupt_paths(Kernel &kernel)
 
     interrupt::InterruptDispatcher dispatcher;
     InterruptTestContext context{.dispatcher = &dispatcher};
-    if (auto status = dispatcher.register_callback(0, "divide-by-zero", &context,
-                                                   [](void *raw, arch::TrapFrame &) {
-                                                       ++static_cast<InterruptTestContext *>(raw)->divide_by_zero;
-                                                       return Status::success();
-                                                   });
+    if (auto status = dispatcher.register_callback(
+            0,
+            "divide-by-zero",
+            &context,
+            [](void* raw, arch::TrapFrame&)
+            {
+                ++static_cast<InterruptTestContext*>(raw)->divide_by_zero;
+                return Status::success();
+            }
+        );
         !status.ok())
     {
         return status;
@@ -342,11 +350,16 @@ Status test_interrupt_paths(Kernel &kernel)
     {
         return status;
     }
-    if (auto status = dispatcher.register_callback(128, "syscall", &context,
-                                                   [](void *raw, arch::TrapFrame &) {
-                                                       ++static_cast<InterruptTestContext *>(raw)->syscall;
-                                                       return Status::success();
-                                                   });
+    if (auto status = dispatcher.register_callback(
+            128,
+            "syscall",
+            &context,
+            [](void* raw, arch::TrapFrame&)
+            {
+                ++static_cast<InterruptTestContext*>(raw)->syscall;
+                return Status::success();
+            }
+        );
         !status.ok())
     {
         return status;
@@ -359,8 +372,8 @@ Status test_interrupt_paths(Kernel &kernel)
     {
         return Status::fault("controlled interrupt dispatch failed");
     }
-    if (context.divide_by_zero != 1 || context.page_fault != 1 || context.syscall != 1 ||
-        dispatcher.handled_count(33) != 1 || context.nested_entries != 0 || context.max_nested_depth != 2)
+    if (context.divide_by_zero != 1 || context.page_fault != 1 || context.syscall != 1
+        || dispatcher.handled_count(33) != 1 || context.nested_entries != 0 || context.max_nested_depth != 2)
     {
         return Status::fault("exception/syscall/nested interrupt validation failed");
     }
@@ -370,7 +383,7 @@ Status test_interrupt_paths(Kernel &kernel)
 
 Status test_preemption()
 {
-    auto &ops = arch::arch_operations(arch::configured_architecture());
+    auto& ops = arch::arch_operations(arch::configured_architecture());
 
     static sched::Scheduler idle_scheduler;
     if (auto status = idle_scheduler.configure_cpus(1); !status.ok())
@@ -481,7 +494,7 @@ Status test_preemption()
 
 } // namespace
 
-Status run_smp_irq_preempt_roadmap_tests(Kernel &kernel, KernelTestReport &report)
+Status run_smp_irq_preempt_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     if (auto status = test_smp_topology_and_per_cpu_scheduling(kernel); !status.ok())
     {

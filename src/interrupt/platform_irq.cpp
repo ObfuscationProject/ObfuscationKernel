@@ -1,6 +1,6 @@
-#include "ok/interrupt/platform.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -62,12 +62,14 @@ struct MaltaPortIo
 #endif
     static u8 in(u16 port)
     {
-        return *reinterpret_cast<volatile u8 *>(window + port);
+        return *reinterpret_cast<volatile u8*>(window + port);
     }
+
     static void out(u16 port, u8 value)
     {
-        *reinterpret_cast<volatile u8 *>(window + port) = value;
+        *reinterpret_cast<volatile u8*>(window + port) = value;
     }
+
     // GT_PCI0_IACK: one read runs the 8259's acknowledge cycle. The GT-64120's
     // internal registers are little-endian.
     static u8 acknowledge_vector()
@@ -77,13 +79,14 @@ struct MaltaPortIo
 #else
         constexpr uptr iack = 0xbbe00c34;
 #endif
-        u32 value = *reinterpret_cast<volatile u32 *>(iack);
+        u32 value = *reinterpret_cast<volatile u32*>(iack);
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         value = __builtin_bswap32(value);
 #endif
         return static_cast<u8>(value);
     }
 };
+
 using PlatformIrqChip = Pic8259<MaltaPortIo, false>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__powerpc__) || defined(__PPC__))
 using PlatformIrqChip = arch::ppc::Mpic;
@@ -124,20 +127,23 @@ struct alignas(64) CpuInterrupts
     // it an IPI; other lines do not.
     std::atomic<u32> waiting_line{};
 };
+
 constexpr u32 waiting_any = ~u32{0};
+
 [[nodiscard]] constexpr u32 waiting_value(IrqLine line)
 {
     return static_cast<u32>(line) + 1;
 }
+
 constinit std::array<CpuInterrupts, smp::max_cpus> cpu_interrupts{};
 
-CpuInterrupts &local_interrupts()
+CpuInterrupts& local_interrupts()
 {
     return cpu_interrupts[smp::current_cpu() < smp::max_cpus ? smp::current_cpu() : 0];
 }
 
 // Owner-written counters: a load and a store, no read-modify-write atomic.
-void bump(std::atomic<usize> &counter, usize amount = 1)
+void bump(std::atomic<usize>& counter, usize amount = 1)
 {
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
@@ -154,11 +160,14 @@ void wake_waiters(smp::CpuId self, IrqLine line)
 {
     const u32 others = smp::online_mask() & ~(u32{1} << self);
     if (others == 0)
+    {
         return;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     usize woken = 0;
     smp::CpuId waiter = 0;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
         if (const auto waits = cpu_interrupts[cpu].waiting_line.load(std::memory_order_relaxed);
             (others & (u32{1} << cpu)) != 0 && (waits == waiting_any || waits == waiting_value(line)))
         {
@@ -166,8 +175,11 @@ void wake_waiters(smp::CpuId self, IrqLine line)
             waiter = cpu;
             ++woken;
         }
+    }
     if (woken == 1)
+    {
         static_cast<void>(router.follow(line, waiter));
+    }
 }
 
 // Routing policy: the (line mod N)-th of the N online CPUs in `allowed`, in
@@ -178,13 +190,21 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
     allowed &= smp::online_mask();
     usize count = 0;
     for (u32 mask = allowed; mask != 0; mask &= mask - 1)
+    {
         ++count;
+    }
     if (count == 0)
+    {
         return 0;
+    }
     usize index = line % count;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
         if ((allowed & (u32{1} << cpu)) != 0 && index-- == 0)
+        {
             return cpu;
+        }
+    }
     return 0;
 }
 
@@ -200,6 +220,7 @@ u64 idle_tick_late()
     const u64 compare = (u64{compare_high} << 32) | compare_low, count = (u64{count_high} << 32) | count_low;
     return count > compare ? count - compare : 0;
 }
+
 void arm_idle_tick()
 {
     u32 frequency;
@@ -207,6 +228,7 @@ void arm_idle_tick()
     const u32 ticks = frequency / 100, enable = 1;
     asm volatile("mcr p15, 0, %0, c14, c2, 0\nmcr p15, 0, %1, c14, c2, 1\nisb" ::"r"(ticks), "r"(enable) : "memory");
 }
+
 void disarm_idle_tick()
 {
     const u32 disable = 0;
@@ -220,12 +242,14 @@ u64 idle_tick_late()
     asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count) : : "memory");
     return count > compare ? count - compare : 0;
 }
+
 void arm_idle_tick()
 {
     u64 frequency;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(frequency / 100), "r"(u64{1}) : "memory");
 }
+
 void disarm_idle_tick()
 {
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
@@ -259,7 +283,9 @@ void halt_until_interrupt()
     const u32 acknowledge = PlatformIrqChip::claim();
     const u32 id = acknowledge & 0x3ff;
     if (id == PlatformIrqChip::spurious_id)
+    {
         return;
+    }
     disarm_idle_tick();
     if (id < 16)
     {
@@ -282,9 +308,13 @@ void halt_until_interrupt()
         ok_interrupt_tick();
     }
     else if (id >= 32 && id < 1020)
+    {
         ok_interrupt_top_half(static_cast<IrqLine>(id));
+    }
     else if (id < 1020)
+    {
         PlatformIrqChip::complete(acknowledge);
+    }
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
     // In M-mode WFI wakes when mip & mie is nonzero whatever mstatus.MIE says;
     // MIE stays clear, so nothing traps and the wait claims from the PLIC.
@@ -305,7 +335,9 @@ void halt_until_interrupt()
     if (pending & mie_meie)
     {
         if (const u32 source = PlatformIrqChip::claim(); source != 0)
+        {
             ok_interrupt_top_half(static_cast<IrqLine>(source));
+        }
     }
     else if ((pending & mie_mtie) && smp::current_cpu() != 0)
     {
@@ -348,7 +380,9 @@ void halt_until_interrupt()
     if (estat & PlatformIrqChip::hwi0)
     {
         if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
+        }
     }
     else if (estat & (uptr{1} << 11))
     {
@@ -373,7 +407,9 @@ void halt_until_interrupt()
     if (cause & 0x400)
     {
         if (const u32 line = PlatformIrqChip::poll(); line < 16)
+        {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
+        }
     }
     else if (cause & 0x8000)
     {
@@ -397,9 +433,14 @@ void halt_until_interrupt()
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
     u32 tsr;
     asm volatile("mfspr %0, 336" : "=r"(tsr));
-    asm volatile("mtspr 340, %0\n\tmtspr 336, %1\n\tmtspr 1008, %2\n\tisync" : : "r"(tcr), "r"(dis), "r"(hid0) : "memory");
+    asm volatile("mtspr 340, %0\n\tmtspr 336, %1\n\tmtspr 1008, %2\n\tisync"
+                 :
+                 : "r"(tcr), "r"(dis), "r"(hid0)
+                 : "memory");
     if (const u32 vector = PlatformIrqChip::claim(); vector < 256)
+    {
         ok_interrupt_top_half(static_cast<IrqLine>(vector));
+    }
     else if (tsr & dis)
     {
         const u64 now = timebase();
@@ -416,12 +457,18 @@ void halt_until_interrupt()
 Status start_platform_irqs()
 {
     if (started.load(std::memory_order_relaxed))
+    {
         return Status::success();
+    }
     if (auto status = chip.initialize(); !status.ok())
+    {
         return status;
+    }
     started.store(true, std::memory_order_release);
     if (ok_platform_bind_irqs != nullptr)
+    {
         return ok_platform_bind_irqs();
+    }
     return Status::success();
 }
 
@@ -439,16 +486,18 @@ bool platform_irqs_supported()
 #endif
 }
 
-Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void *context)
+Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
 {
     // Binding is driver attach work (spec 1.2): it stays under the kernel lock.
     static_cast<void>(smp::require_bkl("bind_platform_irq"));
     if (!platform_irqs_started())
+    {
         return Status::not_initialized("platform interrupts are not started");
+    }
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}));
 }
 
-Status unbind_platform_irq(IrqLine line, IrqHandler handler, void *context)
+Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
 {
     return router.unbind(line, handler, context);
 }
@@ -475,7 +524,9 @@ smp::CpuId platform_irq_target(IrqLine line)
 Status retarget_platform_irq(IrqLine line, smp::CpuId cpu)
 {
     if (cpu >= smp::max_cpus || (smp::online_mask() & (u32{1} << cpu)) == 0)
+    {
         return Status::invalid_argument("interrupt target CPU is not online");
+    }
     return router.retarget(line, cpu);
 }
 
@@ -487,7 +538,9 @@ namespace
 [[nodiscard]] bool local_device_interrupt_accepted()
 {
     if (!platform_irqs_started() || !secondary_device_lines())
+    {
         return false;
+    }
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__aarch64__)
     u64 status;
     asm volatile("mrs %0, isr_el1" : "=r"(status));
@@ -512,15 +565,21 @@ usize retarget_platform_irqs_away(smp::CpuId cpu)
     // runs its top half here. Bounded: a line still routed here (no other
     // CPU online) may keep asserting.
     if (cpu == smp::current_cpu())
+    {
         for (usize round = 0; round < 64 && local_device_interrupt_accepted(); ++round)
+        {
             serve_local_interrupts();
+        }
+    }
     return moved;
 }
 
 void serve_local_interrupts()
 {
     if (!secondary_device_lines())
+    {
         return;
+    }
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__aarch64__)
     // ISR_EL1.I shows a pending IRQ whatever the mask, without touching the
     // GIC; only then is the interrupt claimed. A few claims per call bound it.
@@ -529,11 +588,15 @@ void serve_local_interrupts()
         u64 status;
         asm volatile("mrs %0, isr_el1" : "=r"(status));
         if ((status & 0x80) == 0)
+        {
             return;
+        }
         const u32 acknowledge = PlatformIrqChip::claim();
         const u32 id = acknowledge & 0x3ff;
         if (id >= 1020)
+        {
             return;
+        }
         if (id < 16)
         {
             asm volatile("dmb ish" : : : "memory");
@@ -541,13 +604,17 @@ void serve_local_interrupts()
             static_cast<void>(smp::receive_ipi());
         }
         else if (id >= 32 && platform_irqs_started())
+        {
             ok_interrupt_top_half(static_cast<IrqLine>(id));
+        }
         else
         {
             // A timer left running (it is disarmed outside waits and user
             // entries) or an unused PPI.
             if (id == PlatformIrqChip::timer_ppi)
+            {
                 disarm_idle_tick();
+            }
             PlatformIrqChip::complete(acknowledge);
         }
     }
@@ -566,8 +633,12 @@ void serve_local_interrupts()
         static_cast<void>(smp::receive_ipi());
     }
     if ((pending & mie_meie) && platform_irqs_started())
+    {
         if (const u32 source = PlatformIrqChip::claim(); source != 0)
+        {
             ok_interrupt_top_half(static_cast<IrqLine>(source));
+        }
+    }
 #endif
 }
 
@@ -581,7 +652,9 @@ void lock_kernel_serving_interrupts()
         return;
     }
     if (smp::bkl_try_lock())
+    {
         return;
+    }
     const smp::SpinningScope spinning;
     do
     {
@@ -601,14 +674,22 @@ void claim_platform_irq()
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__mips__)
     if (!platform_irqs_started())
+    {
         return;
+    }
     if (const u32 line = PlatformIrqChip::poll(); line < 16)
+    {
         ok_interrupt_top_half(static_cast<IrqLine>(line));
+    }
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__powerpc__) || defined(__PPC__))
     if (!platform_irqs_started())
+    {
         return;
+    }
     if (const u32 vector = PlatformIrqChip::claim(); vector < 256)
+    {
         ok_interrupt_top_half(static_cast<IrqLine>(vector));
+    }
 #endif
 }
 
@@ -619,7 +700,7 @@ namespace
 // for the kernel loop's idle.
 bool wait_here(u32 waits)
 {
-    auto &self = local_interrupts();
+    auto& self = local_interrupts();
     // Published before the pending check, against a top half on another CPU
     // that stores pending and then reads `waiting_line`. A wake that arrives
     // after the publication is an IPI still pending at this CPU's controller,
@@ -641,7 +722,9 @@ bool wait_here(u32 waits)
     // A tick, a top half or an IPI sets the flag; any other wake (an NMI, a
     // spurious claim) halts again rather than returning with nothing to do.
     while (!self.woken.load(std::memory_order_relaxed))
+    {
         halt_until_interrupt();
+    }
     self.waiting_line.store(0, std::memory_order_relaxed);
     return true;
 }
@@ -654,9 +737,11 @@ bool wait_device(u32 waits)
     // halves itself (WP7a).
     // Where device lines reach CPU 0 only, a secondary CPU waiting for a
     // device (a driver inside a syscall, holding the kernel lock) polls.
-    if (!platform_irqs_started() || !platform_irqs_supported() ||
-        (smp::current_cpu() != 0 && !secondary_device_lines()))
+    if (!platform_irqs_started() || !platform_irqs_supported()
+        || (smp::current_cpu() != 0 && !secondary_device_lines()))
+    {
         return false;
+    }
     // A halt that keeps the kernel lock is a wait, not kernel work.
     const smp::SpinningScope spinning;
     return wait_here(waits);
@@ -676,7 +761,9 @@ bool wait_for_line(IrqLine line)
 bool idle_until_interrupt()
 {
     if (!platform_irqs_started() || !platform_irqs_supported())
+    {
         return false;
+    }
     return wait_here(0);
 }
 
@@ -701,11 +788,15 @@ Result<PlatformLine> virtio_mmio_line(usize slot)
     // 32 transports at 0x0a000000 + 0x200 * slot on SPIs 16..47 (IDs 48..79),
     // rising edge in the board's device tree.
     if (slot < 32)
+    {
         return PlatformLine{static_cast<IrqLine>(48 + slot), IrqTrigger::edge};
+    }
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
     // 8 transports at 0x10001000 + 0x1000 * slot on PLIC sources 1..8.
     if (slot < 8)
+    {
         return PlatformLine{static_cast<IrqLine>(1 + slot), IrqTrigger::level};
+    }
 #else
     static_cast<void>(slot);
 #endif
@@ -715,7 +806,9 @@ Result<PlatformLine> virtio_mmio_line(usize slot)
 Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
 {
     if (pin < 1 || pin > 4 || device >= 32)
+    {
         return Status::invalid_argument("PCI interrupt pin or device out of range");
+    }
     const unsigned intx = pin - 1u;
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
     // SeaBIOS routes the PIIX3 PIRQs and records the ISA IRQ in 0x3c; through
@@ -723,7 +816,9 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
     static_cast<void>(device);
     static_cast<void>(intx);
     if (interrupt_line == 0 || interrupt_line >= 16 || interrupt_line == 2)
+    {
         return Status::not_found("firmware left the PCI interrupt line unrouted");
+    }
 #if defined(__x86_64__)
     if (arch::x86::ioapic::active())
     {
@@ -746,13 +841,21 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
     static_cast<void>(interrupt_line);
     unsigned pirq = intx;
     if (device == 10)
+    {
         pirq = 3;
+    }
     else if (device == 11)
+    {
         pirq = 1;
+    }
     else if (device == 12)
+    {
         pirq = 2;
+    }
     else if (device >= 18 && device <= 21)
+    {
         pirq = ((device - 18u) + intx) & 3u;
+    }
     constexpr IrqLine routed[4] = {10, 10, 11, 11};
     return PlatformLine{routed[pirq], IrqTrigger::level};
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__powerpc__) || defined(__PPC__))
@@ -771,14 +874,18 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
 Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger)
 {
     if (irq >= 16 || irq == 0 || irq == 2)
+    {
         return Status::invalid_argument("ISA IRQ is the tick, the cascade or out of range");
+    }
 #if defined(__x86_64__)
     if (arch::x86::ioapic::active())
     {
-        const auto &firmware = arch::x86::ioapic::firmware;
+        const auto& firmware = arch::x86::ioapic::firmware;
         const auto wiring = firmware.isa_irq(irq);
         if (firmware.overridden[irq])
+        {
             trigger = wiring.level ? IrqTrigger::level : IrqTrigger::edge;
+        }
         return PlatformLine{static_cast<IrqLine>(wiring.gsi), trigger};
     }
 #endif
@@ -809,9 +916,13 @@ void post_event(EventSource source)
 {
     const auto index = static_cast<usize>(source);
     if (events[index].driven)
+    {
         ++events[index].posted;
+    }
     if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+    {
         smp::send_ipi(event_consumer, smp::ipi_device);
+    }
 }
 
 bool take_event(EventSource source)
@@ -824,7 +935,9 @@ bool take_event(EventSource source)
         return true;
     }
     if (!posted[index].exchange(false, std::memory_order_acq_rel))
+    {
         return false;
+    }
     ++events[index].served;
     return true;
 }
@@ -842,8 +955,12 @@ bool event_driven(EventSource source)
 bool events_posted()
 {
     for (usize index = 0; index < event_source_count; ++index)
+    {
         if (posted[index].load(std::memory_order_acquire))
+        {
             return true;
+        }
+    }
     return false;
 }
 
@@ -863,11 +980,13 @@ namespace
 // counted per CPU by the waiting driver, under the kernel lock or inside a
 // section, and summed on read.
 constinit std::array<time::LatencyHistogram, 2> timer_latencies{};
+
 struct alignas(64) CpuDeviceWaits
 {
     std::array<std::atomic<usize>, device_wait_count> interrupt{};
     std::array<std::atomic<usize>, device_wait_count> polled{};
 };
+
 constinit std::array<CpuDeviceWaits, smp::max_cpus> device_waits{};
 } // namespace
 
@@ -876,7 +995,7 @@ void record_timer_latency(TimerWake wake, u64 late, u64 frequency)
     timer_latencies[static_cast<usize>(wake)].record(time::ticks_to_nanoseconds(late, frequency));
 }
 
-const time::LatencyHistogram &timer_latency(TimerWake wake)
+const time::LatencyHistogram& timer_latency(TimerWake wake)
 {
     return timer_latencies[static_cast<usize>(wake)];
 }
@@ -886,8 +1005,10 @@ void count_device_wait(DeviceWait device, bool interrupt)
     const auto index = static_cast<usize>(device);
     const auto cpu = smp::current_cpu();
     if (index >= device_wait_count || cpu >= smp::max_cpus)
+    {
         return;
-    auto &waits = device_waits[cpu];
+    }
+    auto& waits = device_waits[cpu];
     bump(interrupt ? waits.interrupt[index] : waits.polled[index]);
 }
 
@@ -896,8 +1017,10 @@ DeviceWaitStatistics device_wait_statistics(DeviceWait device)
     const auto index = static_cast<usize>(device);
     DeviceWaitStatistics result{};
     if (index >= device_wait_count)
+    {
         return result;
-    for (const auto &waits : device_waits)
+    }
+    for (const auto& waits : device_waits)
     {
         result.interrupt += waits.interrupt[index].load(std::memory_order_relaxed);
         result.polled += waits.polled[index].load(std::memory_order_relaxed);
@@ -908,8 +1031,10 @@ DeviceWaitStatistics device_wait_statistics(DeviceWait device)
 IrqStatistics platform_irq_cpu_statistics(smp::CpuId cpu)
 {
     if (cpu >= smp::max_cpus)
+    {
         return {};
-    const auto &record = cpu_interrupts[cpu];
+    }
+    const auto& record = cpu_interrupts[cpu];
     return {
         .waits = record.waits.load(std::memory_order_relaxed),
         .ticks = record.ticks.load(std::memory_order_relaxed),
@@ -944,16 +1069,18 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
     // Top halves take only ranks from irq_router up (top_half_asserts).
     const ok::smp::TopHalfScope top_half;
     const bool pending = router.top_half(line);
-    auto &self = local_interrupts();
+    auto& self = local_interrupts();
     bump(self.delivered);
     self.woken.store(true, std::memory_order_relaxed);
     if (pending)
+    {
         wake_waiters(ok::smp::current_cpu(), line);
+    }
 }
 
 extern "C" void ok_interrupt_tick()
 {
-    auto &self = ok::interrupt::local_interrupts();
+    auto& self = ok::interrupt::local_interrupts();
     ok::interrupt::bump(self.ticks);
     self.woken.store(true, std::memory_order_relaxed);
 }

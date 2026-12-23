@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+
 #include <type_traits>
 
 namespace ok::block
@@ -9,8 +10,8 @@ namespace ok::block
 using SessionCounter = u64;
 
 template <typename Counter>
-concept SessionCounterPolicy = std::is_unsigned_v<Counter> &&
-    !std::is_same_v<std::remove_cv_t<Counter>, bool> && sizeof(Counter) <= sizeof(SessionCounter);
+concept SessionCounterPolicy = std::is_unsigned_v<Counter> && !std::is_same_v<std::remove_cv_t<Counter>, bool>
+                               && sizeof(Counter) <= sizeof(SessionCounter);
 
 template <SessionCounterPolicy Counter = SessionCounter>
 inline constexpr SessionCounter session_counter_limit = SessionCounter(Counter(~Counter{0}));

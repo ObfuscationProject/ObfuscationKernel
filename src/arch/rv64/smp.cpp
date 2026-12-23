@@ -1,12 +1,12 @@
-#include "ok/arch/code_publication.hpp"
 #include "ok/arch/smp.hpp"
 
+#include "../riscv_common/clint.hpp"
+#include "../riscv_common/plic.hpp"
+#include "ok/arch/code_publication.hpp"
 #include "ok/boot/fdt.hpp"
 #include "ok/boot/raw_handoff.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
-#include "../riscv_common/clint.hpp"
-#include "../riscv_common/plic.hpp"
 
 #include <atomic>
 #include <span>
@@ -24,6 +24,7 @@ struct HartMailbox
     uptr thread_pointer;
     uptr cpu;
 };
+
 static_assert(sizeof(HartMailbox) == 32);
 } // namespace ok::arch::smp
 
@@ -54,31 +55,37 @@ constexpr usize fdt_header_bytes = 40;
 // The idle wake, like the boot hart's: 10 ms of the 10 MHz virt timebase.
 constexpr u64 local_tick_interval = 100000;
 
-u32 be32(const std::byte *bytes)
+u32 be32(const std::byte* bytes)
 {
-    return (std::to_integer<u32>(bytes[0]) << 24) | (std::to_integer<u32>(bytes[1]) << 16) |
-           (std::to_integer<u32>(bytes[2]) << 8) | std::to_integer<u32>(bytes[3]);
+    return (std::to_integer<u32>(bytes[0]) << 24) | (std::to_integer<u32>(bytes[1]) << 16)
+           | (std::to_integer<u32>(bytes[2]) << 8) | std::to_integer<u32>(bytes[3]);
 }
 } // namespace
 
-Status discover(boot::CpuTopologyMap &map)
+Status discover(boot::CpuTopologyMap& map)
 {
     // The DTB stays reserved in boot memory and is reached untranslated.
-    const auto &handoff = boot::raw_boot_handoff();
+    const auto& handoff = boot::raw_boot_handoff();
     const uptr address = handoff.captured ? handoff.arguments[1] : 0;
     if (address == 0 || (address & 7) != 0)
+    {
         return Status::not_found("no device tree in the boot handoff");
-    const auto *blob = reinterpret_cast<const std::byte *>(address);
+    }
+    const auto* blob = reinterpret_cast<const std::byte*>(address);
     const u32 size = be32(blob + 4);
     if (be32(blob) != fdt_magic || size < fdt_header_bytes || size > boot::max_fdt_bytes)
+    {
         return Status::invalid_argument("boot handoff device tree header invalid");
+    }
     if (auto status = boot::parse_fdt_cpus({blob, size}, boot::FdtCpuFlavor::riscv, map); !status)
+    {
         return status;
+    }
     static_cast<void>(boot::mark_boot_cpu(map, current_hardware_id()));
     return Status::success();
 }
 
-std::string_view start_method_name(const boot::CpuTopologyMap &) noexcept
+std::string_view start_method_name(const boot::CpuTopologyMap&) noexcept
 {
     return "clint-msip";
 }
@@ -88,10 +95,12 @@ std::string_view clock_sync_name() noexcept
     return {}; // Every hart reads the one CLINT mtime.
 }
 
-Status prepare_boot_cpu(const boot::CpuTopologyMap &map)
+Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
 {
     if (map.method != boot::CpuStartMethod::riscv_msip)
+    {
         return Status::unsupported("harts are released through CLINT MSIP only");
+    }
     Clint::clear_software();
     return Status::success();
 }
@@ -104,10 +113,14 @@ u64 current_hardware_id() noexcept
 Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
 {
     if (hardware_id >= ok::smp::max_cpus)
+    {
         return Status::unsupported("hart id has no start mailbox entry");
-    auto &mailbox = ok_rv64_hart_mailbox[hardware_id];
+    }
+    auto& mailbox = ok_rv64_hart_mailbox[hardware_id];
     if (mailbox.entry.load(std::memory_order_acquire) != 0)
+    {
         return Status::already_exists("hart was already released");
+    }
     mailbox.stack_top = stack_top;
     mailbox.thread_pointer = ok_rv64_cpu_block(cpu, hardware_id);
     mailbox.cpu = cpu;
@@ -141,10 +154,16 @@ void wait_local() noexcept
         static_cast<void>(ok::smp::receive_ipi());
     }
     if (devices && (pending & mie_meie))
+    {
         if (const u32 source = riscv::Plic::claim(); source != 0)
+        {
             ok_interrupt_top_half(static_cast<ok::interrupt::IrqLine>(source));
+        }
+    }
     if (pending & mie_mtie)
+    {
         ok::smp::local_tick();
+    }
 }
 
 void stop_local() noexcept
@@ -161,7 +180,9 @@ void park_self(ok::smp::CpuId) noexcept
 
 // M-mode harts cannot be stopped from outside: an abandoned one idles
 // outside the online mask, and its mailbox entry keeps it from a restart.
-void abandon(ok::smp::CpuId, u64) noexcept {}
+void abandon(ok::smp::CpuId, u64) noexcept
+{
+}
 
 std::string_view start_failure(ok::smp::CpuId) noexcept
 {
@@ -170,8 +191,8 @@ std::string_view start_failure(ok::smp::CpuId) noexcept
 
 bool parked(ok::smp::CpuId, u64 hardware_id) noexcept
 {
-    return hardware_id < ok::smp::max_cpus &&
-           ok_rv64_hart_mailbox[hardware_id].entry.load(std::memory_order_acquire) == 0;
+    return hardware_id < ok::smp::max_cpus
+           && ok_rv64_hart_mailbox[hardware_id].entry.load(std::memory_order_acquire) == 0;
 }
 
 } // namespace ok::arch::smp

@@ -1,4 +1,5 @@
 #include "ok/user/native_shared_files.hpp"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -10,396 +11,579 @@
 using namespace ok;
 using namespace ok::user::native;
 static std::atomic<usize> checks{};
-#define CHECK(value) do { ++checks; if (!static_cast<bool>(value)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #value); std::abort(); } } while (false)
+#define CHECK(value)                                                                                                   \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(value))                                                                                 \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #value);                                           \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 static_assert(!std::is_copy_constructible_v<SharedMemoryFiles>);
 static_assert(!std::is_move_constructible_v<SharedMemoryFiles>);
 static_assert(!std::is_copy_constructible_v<SharedMemoryFiles::Reservation>);
 static_assert(std::is_nothrow_move_constructible_v<SharedMemoryFiles::Reservation>);
+
 namespace ok::user::native
 {
 struct SharedMemoryFilesFaultProbe
 {
-    static void allocation(SharedMemoryFiles &store, usize after) { store.refuse_allocation_after_ = after; }
-    static void staged_release(SharedMemoryFiles &store, bool refuse) { store.refuse_staged_release_ = refuse; }
-    static void final_release(SharedMemoryFiles &store, bool refuse) { store.refuse_final_release_ = refuse; }
+    static void allocation(SharedMemoryFiles& store, usize after)
+    {
+        store.refuse_allocation_after_ = after;
+    }
+
+    static void staged_release(SharedMemoryFiles& store, bool refuse)
+    {
+        store.refuse_staged_release_ = refuse;
+    }
+
+    static void final_release(SharedMemoryFiles& store, bool refuse)
+    {
+        store.refuse_final_release_ = refuse;
+    }
 };
-}
+} // namespace ok::user::native
+
 // Tables, page indexes and the ledger are object runs: the reserve covers them.
-template <usize Pages = 16, usize Reserve = 6> struct Store
+template <usize Pages = 16, usize Reserve = 6>
+struct Store
 {
     alignas(4096) std::array<std::byte, Pages * 4096> backing{};
     memory::FrameAllocator frames;
     memory::FrameMetadataStorage<2048> frames_metadata;
     NativePagePool pool;
     SharedMemoryFiles store;
+
     Store()
     {
-        const memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+        const memory::MemoryRegion region{
+            reinterpret_cast<uptr>(backing.data()),
+            backing.size(),
+            memory::RegionType::usable
+        };
         CHECK(frames.initialize({&region, 1}, 4096, frames_metadata.bytes));
         CHECK(pool.activate(frames, NativePagePool::Source::linker_reserved, Reserve));
         CHECK(store.bind(pool));
     }
+
     ~Store()
     {
         const auto ledger = store.ledger();
         CHECK(!ledger.files && !ledger.aliases && !ledger.retained_frames && !ledger.reserved_cells);
         CHECK(pool.used_count() == 0 && pool.free_count() == Pages);
     }
+
     SharedFileHandle file()
     {
-        auto reservation = store.reserve("English buffer"); CHECK(reservation);
-        auto handle = reservation.value().publish(); CHECK(handle);
+        auto reservation = store.reserve("English buffer");
+        CHECK(reservation);
+        auto handle = reservation.value().publish();
+        CHECK(handle);
         CHECK(!reservation.value().publish());
         return handle.value();
     }
 };
+
 using Fixture = Store<>;
-template<class Kind = Fixture, class Function> void test(Function function)
+
+template <class Kind = Fixture, class Function>
+void test(Function function)
 {
     alignas(Kind) static std::array<std::byte, sizeof(Kind)> storage{};
-    auto &fixture = *::new(storage.data()) Kind;
+    auto& fixture = *::new (storage.data()) Kind;
     function(fixture);
     fixture.~Kind();
 }
+
 std::span<const std::byte> bytes(std::string_view text)
-{ return {reinterpret_cast<const std::byte *>(text.data()), text.size()}; }
+{
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
+}
 
 int main()
 {
-    test([](Fixture &f) {
-        const auto handle = f.file(); CHECK(f.store.initialize_size(handle, 4096));
-        CHECK(f.store.write(handle, 0, bytes("English Notes snapshot")).value() == 22);
-        CHECK(f.store.add_seals(handle, 6));
-        const auto frame = f.store.page(handle, 0).value();
-        CHECK(f.store.retain_alias(frame) && f.store.retain_alias(frame));
-        CHECK(f.store.check_mapping_write(frame));
-        // Alias ownership, rather than current protection bits, is the gate.
-        CHECK(f.store.add_seals(handle, 8 | 1).code() == StatusCode::busy);
-        CHECK(f.store.info(handle).value().seals == 6);
-        CHECK(f.store.release_alias(frame));
-        CHECK(f.store.add_seals(handle, 8).code() == StatusCode::busy);
-        CHECK(f.store.info(handle).value().seals == 6);
-        CHECK(f.store.release_alias(frame));
-        CHECK(f.store.add_seals(handle, 8 | 16).code() == StatusCode::unsupported);
-        CHECK(f.store.info(handle).value().seals == 6);
-        CHECK(f.store.add_seals(handle, 8));
-        CHECK(f.store.check_write(handle, 1).code() == StatusCode::permission);
-        CHECK(f.store.write(handle, 0, bytes("Changed")).status().code() == StatusCode::permission);
-        CHECK(f.store.check_write(handle, 0) && f.store.write(handle, 4096, {}).value() == 0);
-        std::array<std::byte, 22> output{};
-        CHECK(f.store.read(handle, 0, output).value() == output.size());
-        CHECK((std::string_view{reinterpret_cast<const char *>(output.data()), output.size()} == "English Notes snapshot"));
-        CHECK(f.store.retain_alias(frame));
-        CHECK(f.store.add_seals(handle, 8));
-        CHECK(f.store.info(handle).value().seals == 14);
-        CHECK(f.store.check_mapping_write(frame).code() == StatusCode::denied);
-        auto stale = frame; ++stale.generation;
-        CHECK(f.store.check_mapping_write(stale).code() == StatusCode::bad_descriptor);
-        CHECK(f.store.add_seals(handle, 1));
-        CHECK(f.store.add_seals(handle, 8).code() == StatusCode::permission);
-        CHECK(f.store.info(handle).value().seals == 15);
-        CHECK(f.store.release_description(handle));
-        CHECK(f.store.check_mapping_write(frame).code() == StatusCode::denied);
-        CHECK(f.store.read(handle, 0, output).value() == output.size());
-        CHECK(f.store.release_alias(frame));
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file(); CHECK(f.store.initialize_size(handle, 2 * 4096));
-        CHECK(f.store.add_seals(handle, 6));
-        const auto first = f.store.page(handle, 0).value();
-        const auto second = f.store.page(handle, 1).value();
-        CHECK(f.pool.pin_count(first).value() == 0 && f.pool.pin_count(second).value() == 0);
-        auto stale = first; ++stale.generation;
-        CHECK(f.pool.pin_count(stale).status().code() == StatusCode::invalid_argument);
-        auto foreign = first; foreign.owner = nullptr;
-        CHECK(!f.pool.pin_count(foreign));
-        auto changed = first; changed.address = second.address;
-        CHECK(!f.pool.pin_count(changed));
-        // A fully discharged mapping can leave independent hardware-table
-        // pins. Check every canonical file page before publishing any seal.
-        CHECK(f.pool.pin(first) && f.pool.pin(second) && f.pool.pin(second));
-        CHECK(f.store.info(handle).value().aliases == 0);
-        CHECK(f.store.add_seals(handle, 8 | 1).code() == StatusCode::busy);
-        CHECK(f.store.info(handle).value().seals == 6);
-        CHECK(f.pool.unpin(first) && f.pool.unpin(second));
-        CHECK(f.pool.pin_count(first).value() == 0 && f.pool.pin_count(second).value() == 1);
-        CHECK(f.store.add_seals(handle, 8).code() == StatusCode::busy);
-        CHECK(f.store.info(handle).value().seals == 6);
-        CHECK(f.pool.unpin(second));
-        CHECK(f.store.add_seals(handle, 8));
-        CHECK(f.store.info(handle).value().seals == 14);
-        CHECK(f.store.retain_alias(second) && f.pool.pin(second));
-        CHECK(f.store.add_seals(handle, 8));
-        CHECK(f.store.add_seals(handle, 1));
-        CHECK(f.store.info(handle).value().seals == 15);
-        CHECK(f.pool.unpin(second) && f.store.release_alias(second));
-        CHECK(f.store.release_description(handle));
-        CHECK(!f.pool.pin_count(first) && !f.pool.pin_count(second));
-    });
-    test([](Fixture &f) {
-        auto reservation = f.store.reserve("cancel"); CHECK(reservation);
-        const auto stale = reservation.value().handle();
-        SharedMemoryFiles::Reservation moved{std::move(reservation.value())};
-        CHECK(!reservation.value().publish());
-        moved.cancel(); moved.cancel(); CHECK(!f.store.valid(stale));
-        const auto handle = f.file();
-        CHECK(handle.slot == stale.slot && handle.generation != stale.generation);
-        auto foreign = handle; ++foreign.owner; CHECK(!f.store.info(foreign));
-        CHECK(!f.store.info(stale));
-        CHECK(f.store.release_description(handle)); CHECK(!f.store.valid(handle));
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file();
-        CHECK(f.store.initialize_size(handle, 64 * 4096).code() == StatusCode::no_memory);
-        CHECK(f.store.info(handle).value().size == 0 && f.pool.user_count() == 0 && f.pool.object_count() == 1);
-        CHECK(!f.store.ledger().reserved_cells && !f.store.ledger().retained_frames);
-        CHECK(f.store.initialize_size(handle, 1) && f.store.info(handle).value().pages == 1);
-        CHECK(f.store.initialize_size(handle, 0));
-        CHECK(f.store.initialize_size(handle, 2 * 4096));
-        CHECK(f.store.initialize_size(handle, 2 * 4096));
-        CHECK(f.store.page(handle, 2).status().code() == StatusCode::invalid_argument);
-        CHECK(!f.store.add_seals(handle, SharedMemoryFiles::seal_grow | 16));
-        CHECK(f.store.info(handle).value().seals == 0);
-        CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow | SharedMemoryFiles::seal_shrink));
-        CHECK(f.store.initialize_size(handle, 4096).code() == StatusCode::permission);
-        CHECK(f.store.initialize_size(handle, 3 * 4096).code() == StatusCode::permission);
-        CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_seal));
-        CHECK(f.store.add_seals(handle, 0).code() == StatusCode::permission);
-        CHECK(f.store.release_description(handle));
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file(); CHECK(f.store.initialize_size(handle, 2 * 4096));
-        CHECK(f.store.add_seals(handle, 6));
-        const auto page = f.store.page(handle, 0).value();
-        const auto second = f.store.page(handle, 1).value();
-        CHECK(f.store.owns(page) && f.store.retain_alias(page) && f.store.retain_alias(page));
-        CHECK(f.pool.reference_count(page.address) == 3 && f.store.info(handle).value().aliases == 2);
-        auto *alias = reinterpret_cast<std::byte *>(page.address);
-        alias[0] = std::byte{'A'};
-        std::array<std::byte, 8> output{};
-        CHECK(f.store.read(handle, 0, output).value() == output.size() && output[0] == std::byte{'A'});
-        CHECK(f.store.write(handle, 4094, bytes("abcd")).value() == 4);
-        CHECK(alias[4094] == std::byte{'a'} && alias[4095] == std::byte{'b'});
-        CHECK(reinterpret_cast<const std::byte *>(second.address)[0] == std::byte{'c'});
-        CHECK(f.store.write(handle, 8191, bytes("tail")).value() == 1);
-        CHECK(f.store.read(handle, 8192, output).value() == 0);
-        CHECK(f.store.write(handle, 8192, bytes("x")).status().code() == StatusCode::permission);
-        auto changed = page; ++changed.generation;
-        CHECK(!f.store.retain_alias(changed) && !f.store.release_alias(changed));
-        CHECK(f.store.release_description(handle));
-        CHECK(f.store.info(handle).value().aliases == 2 && !f.store.info(handle).value().description);
-        CHECK(f.store.release_alias(page) && f.pool.reference_count(page.address) == 2);
-        CHECK(f.store.release_alias(page) && !f.store.valid(handle));
-        CHECK(!f.store.release_alias(page));
-        const auto successor = f.file(); CHECK(f.store.initialize_size(successor, 4096));
-        CHECK(f.store.add_seals(successor, 6));
-        const auto reused = f.store.page(successor, 0).value();
-        CHECK(reused.address == page.address && reused.generation != page.generation);
-        CHECK(!f.store.owns(page) && !f.store.release_alias(page));
-        CHECK(f.store.release_description(successor));
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file();
-        SharedMemoryFilesFaultProbe::allocation(f.store, 2);
-        SharedMemoryFilesFaultProbe::staged_release(f.store, true);
-        CHECK(f.store.initialize_size(handle, 3 * 4096).code() == StatusCode::no_memory);
-        CHECK(f.store.info(handle).value().size == 0 && f.store.info(handle).value().description);
-        CHECK(f.store.ledger().retained_frames == 2 && !f.store.ledger().reserved_cells);
-        CHECK(f.pool.user_count() == 2);
-        usize seen{};
-        for (usize index = 0; index < f.store.ledger_capacity(); ++index)
-            if (const auto *frame = f.store.retained_frame(index))
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 4096));
+            CHECK(f.store.write(handle, 0, bytes("English Notes snapshot")).value() == 22);
+            CHECK(f.store.add_seals(handle, 6));
+            const auto frame = f.store.page(handle, 0).value();
+            CHECK(f.store.retain_alias(frame) && f.store.retain_alias(frame));
+            CHECK(f.store.check_mapping_write(frame));
+            // Alias ownership, rather than current protection bits, is the gate.
+            CHECK(f.store.add_seals(handle, 8 | 1).code() == StatusCode::busy);
+            CHECK(f.store.info(handle).value().seals == 6);
+            CHECK(f.store.release_alias(frame));
+            CHECK(f.store.add_seals(handle, 8).code() == StatusCode::busy);
+            CHECK(f.store.info(handle).value().seals == 6);
+            CHECK(f.store.release_alias(frame));
+            CHECK(f.store.add_seals(handle, 8 | 16).code() == StatusCode::unsupported);
+            CHECK(f.store.info(handle).value().seals == 6);
+            CHECK(f.store.add_seals(handle, 8));
+            CHECK(f.store.check_write(handle, 1).code() == StatusCode::permission);
+            CHECK(f.store.write(handle, 0, bytes("Changed")).status().code() == StatusCode::permission);
+            CHECK(f.store.check_write(handle, 0) && f.store.write(handle, 4096, {}).value() == 0);
+            std::array<std::byte, 22> output{};
+            CHECK(f.store.read(handle, 0, output).value() == output.size());
+            CHECK(
+                (std::string_view{reinterpret_cast<const char*>(output.data()), output.size()}
+                 == "English Notes snapshot")
+            );
+            CHECK(f.store.retain_alias(frame));
+            CHECK(f.store.add_seals(handle, 8));
+            CHECK(f.store.info(handle).value().seals == 14);
+            CHECK(f.store.check_mapping_write(frame).code() == StatusCode::denied);
+            auto stale = frame;
+            ++stale.generation;
+            CHECK(f.store.check_mapping_write(stale).code() == StatusCode::bad_descriptor);
+            CHECK(f.store.add_seals(handle, 1));
+            CHECK(f.store.add_seals(handle, 8).code() == StatusCode::permission);
+            CHECK(f.store.info(handle).value().seals == 15);
+            CHECK(f.store.release_description(handle));
+            CHECK(f.store.check_mapping_write(frame).code() == StatusCode::denied);
+            CHECK(f.store.read(handle, 0, output).value() == output.size());
+            CHECK(f.store.release_alias(frame));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 2 * 4096));
+            CHECK(f.store.add_seals(handle, 6));
+            const auto first = f.store.page(handle, 0).value();
+            const auto second = f.store.page(handle, 1).value();
+            CHECK(f.pool.pin_count(first).value() == 0 && f.pool.pin_count(second).value() == 0);
+            auto stale = first;
+            ++stale.generation;
+            CHECK(f.pool.pin_count(stale).status().code() == StatusCode::invalid_argument);
+            auto foreign = first;
+            foreign.owner = nullptr;
+            CHECK(!f.pool.pin_count(foreign));
+            auto changed = first;
+            changed.address = second.address;
+            CHECK(!f.pool.pin_count(changed));
+            // A fully discharged mapping can leave independent hardware-table
+            // pins. Check every canonical file page before publishing any seal.
+            CHECK(f.pool.pin(first) && f.pool.pin(second) && f.pool.pin(second));
+            CHECK(f.store.info(handle).value().aliases == 0);
+            CHECK(f.store.add_seals(handle, 8 | 1).code() == StatusCode::busy);
+            CHECK(f.store.info(handle).value().seals == 6);
+            CHECK(f.pool.unpin(first) && f.pool.unpin(second));
+            CHECK(f.pool.pin_count(first).value() == 0 && f.pool.pin_count(second).value() == 1);
+            CHECK(f.store.add_seals(handle, 8).code() == StatusCode::busy);
+            CHECK(f.store.info(handle).value().seals == 6);
+            CHECK(f.pool.unpin(second));
+            CHECK(f.store.add_seals(handle, 8));
+            CHECK(f.store.info(handle).value().seals == 14);
+            CHECK(f.store.retain_alias(second) && f.pool.pin(second));
+            CHECK(f.store.add_seals(handle, 8));
+            CHECK(f.store.add_seals(handle, 1));
+            CHECK(f.store.info(handle).value().seals == 15);
+            CHECK(f.pool.unpin(second) && f.store.release_alias(second));
+            CHECK(f.store.release_description(handle));
+            CHECK(!f.pool.pin_count(first) && !f.pool.pin_count(second));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            auto reservation = f.store.reserve("cancel");
+            CHECK(reservation);
+            const auto stale = reservation.value().handle();
+            SharedMemoryFiles::Reservation moved{std::move(reservation.value())};
+            CHECK(!reservation.value().publish());
+            moved.cancel();
+            moved.cancel();
+            CHECK(!f.store.valid(stale));
+            const auto handle = f.file();
+            CHECK(handle.slot == stale.slot && handle.generation != stale.generation);
+            auto foreign = handle;
+            ++foreign.owner;
+            CHECK(!f.store.info(foreign));
+            CHECK(!f.store.info(stale));
+            CHECK(f.store.release_description(handle));
+            CHECK(!f.store.valid(handle));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 64 * 4096).code() == StatusCode::no_memory);
+            CHECK(f.store.info(handle).value().size == 0 && f.pool.user_count() == 0 && f.pool.object_count() == 1);
+            CHECK(!f.store.ledger().reserved_cells && !f.store.ledger().retained_frames);
+            CHECK(f.store.initialize_size(handle, 1) && f.store.info(handle).value().pages == 1);
+            CHECK(f.store.initialize_size(handle, 0));
+            CHECK(f.store.initialize_size(handle, 2 * 4096));
+            CHECK(f.store.initialize_size(handle, 2 * 4096));
+            CHECK(f.store.page(handle, 2).status().code() == StatusCode::invalid_argument);
+            CHECK(!f.store.add_seals(handle, SharedMemoryFiles::seal_grow | 16));
+            CHECK(f.store.info(handle).value().seals == 0);
+            CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow | SharedMemoryFiles::seal_shrink));
+            CHECK(f.store.initialize_size(handle, 4096).code() == StatusCode::permission);
+            CHECK(f.store.initialize_size(handle, 3 * 4096).code() == StatusCode::permission);
+            CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_seal));
+            CHECK(f.store.add_seals(handle, 0).code() == StatusCode::permission);
+            CHECK(f.store.release_description(handle));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 2 * 4096));
+            CHECK(f.store.add_seals(handle, 6));
+            const auto page = f.store.page(handle, 0).value();
+            const auto second = f.store.page(handle, 1).value();
+            CHECK(f.store.owns(page) && f.store.retain_alias(page) && f.store.retain_alias(page));
+            CHECK(f.pool.reference_count(page.address) == 3 && f.store.info(handle).value().aliases == 2);
+            auto* alias = reinterpret_cast<std::byte*>(page.address);
+            alias[0] = std::byte{'A'};
+            std::array<std::byte, 8> output{};
+            CHECK(f.store.read(handle, 0, output).value() == output.size() && output[0] == std::byte{'A'});
+            CHECK(f.store.write(handle, 4094, bytes("abcd")).value() == 4);
+            CHECK(alias[4094] == std::byte{'a'} && alias[4095] == std::byte{'b'});
+            CHECK(reinterpret_cast<const std::byte*>(second.address)[0] == std::byte{'c'});
+            CHECK(f.store.write(handle, 8191, bytes("tail")).value() == 1);
+            CHECK(f.store.read(handle, 8192, output).value() == 0);
+            CHECK(f.store.write(handle, 8192, bytes("x")).status().code() == StatusCode::permission);
+            auto changed = page;
+            ++changed.generation;
+            CHECK(!f.store.retain_alias(changed) && !f.store.release_alias(changed));
+            CHECK(f.store.release_description(handle));
+            CHECK(f.store.info(handle).value().aliases == 2 && !f.store.info(handle).value().description);
+            CHECK(f.store.release_alias(page) && f.pool.reference_count(page.address) == 2);
+            CHECK(f.store.release_alias(page) && !f.store.valid(handle));
+            CHECK(!f.store.release_alias(page));
+            const auto successor = f.file();
+            CHECK(f.store.initialize_size(successor, 4096));
+            CHECK(f.store.add_seals(successor, 6));
+            const auto reused = f.store.page(successor, 0).value();
+            CHECK(reused.address == page.address && reused.generation != page.generation);
+            CHECK(!f.store.owns(page) && !f.store.release_alias(page));
+            CHECK(f.store.release_description(successor));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            SharedMemoryFilesFaultProbe::allocation(f.store, 2);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, true);
+            CHECK(f.store.initialize_size(handle, 3 * 4096).code() == StatusCode::no_memory);
+            CHECK(f.store.info(handle).value().size == 0 && f.store.info(handle).value().description);
+            CHECK(f.store.ledger().retained_frames == 2 && !f.store.ledger().reserved_cells);
+            CHECK(f.pool.user_count() == 2);
+            usize seen{};
+            for (usize index = 0; index < f.store.ledger_capacity(); ++index)
             {
-                CHECK(frame->owner == &f.frames && frame->generation && f.pool.reference_count(frame->address) == 1);
-                CHECK(!f.store.owns(*frame) && !f.store.retain_alias(*frame)); ++seen;
+                if (const auto* frame = f.store.retained_frame(index))
+                {
+                    CHECK(
+                        frame->owner == &f.frames && frame->generation && f.pool.reference_count(frame->address) == 1
+                    );
+                    CHECK(!f.store.owns(*frame) && !f.store.retain_alias(*frame));
+                    ++seen;
+                }
             }
-        CHECK(seen == 2);
-        SharedMemoryFilesFaultProbe::staged_release(f.store, false);
-        CHECK(f.store.retry_retirement()); CHECK(f.pool.user_count() == 0 && !f.store.ledger_capacity());
-        SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
-        CHECK(f.store.initialize_size(handle, 4096));
-        CHECK(f.store.release_description(handle));
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file();
-        // Ledger and page-index growth draw on the object reserve first.
-        std::array<NativePagePool::Lease, 8> held{};
-        usize count{};
-        for (auto lease = f.pool.allocate_kernel_page(); lease; lease = f.pool.allocate_kernel_page())
-            held[count++] = std::move(lease.value());
-        const auto objects = f.pool.object_count();
-        CHECK(f.store.initialize_size(handle, 4096).code() == StatusCode::no_memory);
-        CHECK(f.store.info(handle).value().size == 0 && f.pool.user_count() == 0 && f.pool.object_count() == objects);
-        CHECK(!f.store.ledger().reserved_cells && !f.store.ledger().retained_frames);
-        while (count) CHECK(f.pool.release_kernel_page(held[--count]));
-        CHECK(f.store.initialize_size(handle, 4096));
-        SharedMemoryFilesFaultProbe::final_release(f.store, true);
-        CHECK(!f.store.release_description(handle)); CHECK(!f.store.valid(handle));
-        CHECK(f.store.ledger().retiring_files == 1 && f.pool.user_count() == 1);
-        const auto next = f.file(); CHECK(next.slot != handle.slot); CHECK(f.store.release_description(next));
-        CHECK(!f.store.retry_retirement()); CHECK(f.store.ledger().retiring_files == 1);
-        SharedMemoryFilesFaultProbe::final_release(f.store, false);
-        CHECK(f.store.retry_retirement()); CHECK(f.pool.used_count() == 0);
-    });
-    test([](Fixture &f) {
-        const auto handle = f.file(); CHECK(f.store.initialize_size(handle, 4096));
-        CHECK(f.store.add_seals(handle, 6)); const auto page = f.store.page(handle, 0).value();
-        CHECK(f.store.retain_alias(page)); CHECK(f.pool.pin(page));
-        CHECK(f.store.release_description(handle)); CHECK(f.store.release_alias(page));
-        CHECK(!f.store.valid(handle) && f.pool.pending_count() == 1 && f.pool.pinned_count() == 1);
-        CHECK(f.pool.unpin(page)); CHECK(f.pool.used_count() == 0);
-    });
+            CHECK(seen == 2);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, false);
+            CHECK(f.store.retry_retirement());
+            CHECK(f.pool.user_count() == 0 && !f.store.ledger_capacity());
+            SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+            CHECK(f.store.initialize_size(handle, 4096));
+            CHECK(f.store.release_description(handle));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            // Ledger and page-index growth draw on the object reserve first.
+            std::array<NativePagePool::Lease, 8> held{};
+            usize count{};
+            for (auto lease = f.pool.allocate_kernel_page(); lease; lease = f.pool.allocate_kernel_page())
+            {
+                held[count++] = std::move(lease.value());
+            }
+            const auto objects = f.pool.object_count();
+            CHECK(f.store.initialize_size(handle, 4096).code() == StatusCode::no_memory);
+            CHECK(
+                f.store.info(handle).value().size == 0 && f.pool.user_count() == 0 && f.pool.object_count() == objects
+            );
+            CHECK(!f.store.ledger().reserved_cells && !f.store.ledger().retained_frames);
+            while (count)
+            {
+                CHECK(f.pool.release_kernel_page(held[--count]));
+            }
+            CHECK(f.store.initialize_size(handle, 4096));
+            SharedMemoryFilesFaultProbe::final_release(f.store, true);
+            CHECK(!f.store.release_description(handle));
+            CHECK(!f.store.valid(handle));
+            CHECK(f.store.ledger().retiring_files == 1 && f.pool.user_count() == 1);
+            const auto next = f.file();
+            CHECK(next.slot != handle.slot);
+            CHECK(f.store.release_description(next));
+            CHECK(!f.store.retry_retirement());
+            CHECK(f.store.ledger().retiring_files == 1);
+            SharedMemoryFilesFaultProbe::final_release(f.store, false);
+            CHECK(f.store.retry_retirement());
+            CHECK(f.pool.used_count() == 0);
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 4096));
+            CHECK(f.store.add_seals(handle, 6));
+            const auto page = f.store.page(handle, 0).value();
+            CHECK(f.store.retain_alias(page));
+            CHECK(f.pool.pin(page));
+            CHECK(f.store.release_description(handle));
+            CHECK(f.store.release_alias(page));
+            CHECK(!f.store.valid(handle) && f.pool.pending_count() == 1 && f.pool.pinned_count() == 1);
+            CHECK(f.pool.unpin(page));
+            CHECK(f.pool.used_count() == 0);
+        }
+    );
     for (usize boundary = 0; boundary < 4; ++boundary)
+    {
         for (bool retained : {false, true})
-            test([&](Fixture &f) {
-                const auto handle = f.file();
-                SharedMemoryFilesFaultProbe::allocation(f.store, boundary);
-                SharedMemoryFilesFaultProbe::staged_release(f.store, retained);
-                CHECK(f.store.initialize_size(handle, 4 * 4096).code() == StatusCode::no_memory);
-                CHECK(f.store.info(handle).value().size == 0 && f.store.info(handle).value().description);
-                CHECK(!f.store.ledger().reserved_cells);
-                CHECK(f.store.ledger().retained_frames == (retained ? boundary : 0));
-                CHECK(f.pool.user_count() == (retained ? boundary : 0));
-                SharedMemoryFilesFaultProbe::staged_release(f.store, false);
-                CHECK(f.store.retry_retirement());
-                SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
-                CHECK(f.store.initialize_size(handle, 4 * 4096));
-                std::array<std::byte, 4 * 4096> output{};
-                output.fill(std::byte{0xff});
-                CHECK(f.store.read(handle, 0, output).value() == output.size());
-                for (auto value : output) CHECK(value == std::byte{});
-                CHECK(f.store.release_description(handle));
-            });
-    test([](Fixture &f) {
-        const auto handle = f.file(); CHECK(f.store.initialize_size(handle, 4096));
-        CHECK(f.store.add_seals(handle, 6)); const auto page = f.store.page(handle, 0).value();
-        CHECK(f.store.retain_alias(page)); CHECK(f.store.release_description(handle));
-        SharedMemoryFilesFaultProbe::final_release(f.store, true);
-        bool consumed{};
-        CHECK(!f.store.release_alias(page, consumed) && consumed);
-        CHECK(f.store.ledger().aliases == 0 && f.store.ledger().retiring_files == 1);
-        consumed = true;
-        CHECK(!f.store.release_alias(page, consumed) && !consumed);
-        SharedMemoryFilesFaultProbe::final_release(f.store, false);
-        CHECK(f.store.retry_retirement());
-    });
+        {
+            test(
+                [&](Fixture& f)
+                {
+                    const auto handle = f.file();
+                    SharedMemoryFilesFaultProbe::allocation(f.store, boundary);
+                    SharedMemoryFilesFaultProbe::staged_release(f.store, retained);
+                    CHECK(f.store.initialize_size(handle, 4 * 4096).code() == StatusCode::no_memory);
+                    CHECK(f.store.info(handle).value().size == 0 && f.store.info(handle).value().description);
+                    CHECK(!f.store.ledger().reserved_cells);
+                    CHECK(f.store.ledger().retained_frames == (retained ? boundary : 0));
+                    CHECK(f.pool.user_count() == (retained ? boundary : 0));
+                    SharedMemoryFilesFaultProbe::staged_release(f.store, false);
+                    CHECK(f.store.retry_retirement());
+                    SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+                    CHECK(f.store.initialize_size(handle, 4 * 4096));
+                    std::array<std::byte, 4 * 4096> output{};
+                    output.fill(std::byte{0xff});
+                    CHECK(f.store.read(handle, 0, output).value() == output.size());
+                    for (auto value : output)
+                    {
+                        CHECK(value == std::byte{});
+                    }
+                    CHECK(f.store.release_description(handle));
+                }
+            );
+        }
+    }
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 4096));
+            CHECK(f.store.add_seals(handle, 6));
+            const auto page = f.store.page(handle, 0).value();
+            CHECK(f.store.retain_alias(page));
+            CHECK(f.store.release_description(handle));
+            SharedMemoryFilesFaultProbe::final_release(f.store, true);
+            bool consumed{};
+            CHECK(!f.store.release_alias(page, consumed) && consumed);
+            CHECK(f.store.ledger().aliases == 0 && f.store.ledger().retiring_files == 1);
+            consumed = true;
+            CHECK(!f.store.release_alias(page, consumed) && !consumed);
+            SharedMemoryFilesFaultProbe::final_release(f.store, false);
+            CHECK(f.store.retry_retirement());
+        }
+    );
     // A write at or past the end grows the file (Linux memfd): the bytes
     // between are zero, mapped pages keep their frames and aliases, and a
     // refused growth changes nothing.
-    test([](Fixture &f) {
-        const auto handle = f.file();
-        std::array<std::byte, 3 * 4096> output{};
-        CHECK(f.store.write(handle, 0, bytes("hello")).value() == 5 && f.store.info(handle).value().size == 5);
-        CHECK(f.store.write(handle, 5, bytes(" memfd")).value() == 6 && f.store.info(handle).value().pages == 1);
-        const auto first = f.store.page(handle, 0).value();
-        CHECK(f.store.retain_alias(first));
-        CHECK(f.store.write(handle, 2 * 4096 - 2, bytes("abcd")).value() == 4);
-        const auto grown = f.store.info(handle).value();
-        CHECK(grown.size == 2 * 4096 + 2 && grown.pages == 3 && grown.aliases == 1);
-        CHECK(f.store.page(handle, 0).value().address == first.address && f.pool.reference_count(first.address) == 2);
-        // The mapping and the file are the same bytes.
-        reinterpret_cast<std::byte *>(first.address)[0] = std::byte{'J'};
-        CHECK(f.store.read(handle, 0, output).value() == grown.size);
-        CHECK(std::memcmp(output.data(), "Jello memfd", 11) == 0 && std::memcmp(output.data() + 2 * 4096 - 2, "abcd", 4) == 0);
-        for (usize index = 11; index < 2 * 4096 - 2; ++index) CHECK(output[index] == std::byte{});
-        CHECK(f.store.write(handle, 100 * 4096, bytes("x")).status().code() == StatusCode::no_memory);
-        CHECK(!f.store.write(handle, ~usize{0}, bytes("xy")) && !f.store.write(handle, ~usize{0} - 1, bytes("x")));
-        SharedMemoryFilesFaultProbe::allocation(f.store, 3);
-        CHECK(f.store.write(handle, 2 * 4096 + 2, std::span{output}).status().code() == StatusCode::no_memory);
-        CHECK(f.store.info(handle).value().size == grown.size && f.pool.user_count() == 3);
-        SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
-        const auto appended = f.store.append(handle, bytes("end"));
-        CHECK(appended && appended.value().offset == grown.size && appended.value().count == 3);
-        CHECK(!f.store.append(handle, bytes("end"), grown.size + 5) && f.store.append(handle, bytes("end"), grown.size + 6));
-        CHECK(f.store.append(handle, {}).value().count == 0);
-        // F_SEAL_GROW: only bytes inside the file, page by page as in Linux.
-        CHECK(f.store.resize(handle, 2 * 4096 + 100) && f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
-        CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
-        CHECK(f.store.write(handle, 2 * 4096 + 98, bytes("xyz")).status().code() == StatusCode::permission);
-        CHECK(f.store.write(handle, 2 * 4096 + 97, bytes("xyz")).value() == 3);
-        CHECK(f.store.write(handle, 4096, {output.data(), 2 * 4096}).value() == 4096);
-        // F_SEAL_WRITE waits for the mapping, then refuses every write.
-        CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_write).code() == StatusCode::busy);
-        CHECK(f.store.release_alias(first) && f.store.add_seals(handle, SharedMemoryFiles::seal_write));
-        CHECK(f.store.write(handle, 0, bytes("x")).status().code() == StatusCode::permission);
-        CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
-        CHECK(f.store.info(handle).value().size == 2 * 4096 + 100 && f.store.release_description(handle));
-    });
+    test(
+        [](Fixture& f)
+        {
+            const auto handle = f.file();
+            std::array<std::byte, 3 * 4096> output{};
+            CHECK(f.store.write(handle, 0, bytes("hello")).value() == 5 && f.store.info(handle).value().size == 5);
+            CHECK(f.store.write(handle, 5, bytes(" memfd")).value() == 6 && f.store.info(handle).value().pages == 1);
+            const auto first = f.store.page(handle, 0).value();
+            CHECK(f.store.retain_alias(first));
+            CHECK(f.store.write(handle, 2 * 4096 - 2, bytes("abcd")).value() == 4);
+            const auto grown = f.store.info(handle).value();
+            CHECK(grown.size == 2 * 4096 + 2 && grown.pages == 3 && grown.aliases == 1);
+            CHECK(
+                f.store.page(handle, 0).value().address == first.address && f.pool.reference_count(first.address) == 2
+            );
+            // The mapping and the file are the same bytes.
+            reinterpret_cast<std::byte*>(first.address)[0] = std::byte{'J'};
+            CHECK(f.store.read(handle, 0, output).value() == grown.size);
+            CHECK(
+                std::memcmp(output.data(), "Jello memfd", 11) == 0
+                && std::memcmp(output.data() + 2 * 4096 - 2, "abcd", 4) == 0
+            );
+            for (usize index = 11; index < 2 * 4096 - 2; ++index)
+            {
+                CHECK(output[index] == std::byte{});
+            }
+            CHECK(f.store.write(handle, 100 * 4096, bytes("x")).status().code() == StatusCode::no_memory);
+            CHECK(!f.store.write(handle, ~usize{0}, bytes("xy")) && !f.store.write(handle, ~usize{0} - 1, bytes("x")));
+            SharedMemoryFilesFaultProbe::allocation(f.store, 3);
+            CHECK(f.store.write(handle, 2 * 4096 + 2, std::span{output}).status().code() == StatusCode::no_memory);
+            CHECK(f.store.info(handle).value().size == grown.size && f.pool.user_count() == 3);
+            SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+            const auto appended = f.store.append(handle, bytes("end"));
+            CHECK(appended && appended.value().offset == grown.size && appended.value().count == 3);
+            CHECK(
+                !f.store.append(handle, bytes("end"), grown.size + 5)
+                && f.store.append(handle, bytes("end"), grown.size + 6)
+            );
+            CHECK(f.store.append(handle, {}).value().count == 0);
+            // F_SEAL_GROW: only bytes inside the file, page by page as in Linux.
+            CHECK(f.store.resize(handle, 2 * 4096 + 100) && f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
+            CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
+            CHECK(f.store.write(handle, 2 * 4096 + 98, bytes("xyz")).status().code() == StatusCode::permission);
+            CHECK(f.store.write(handle, 2 * 4096 + 97, bytes("xyz")).value() == 3);
+            CHECK(f.store.write(handle, 4096, {output.data(), 2 * 4096}).value() == 4096);
+            // F_SEAL_WRITE waits for the mapping, then refuses every write.
+            CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_write).code() == StatusCode::busy);
+            CHECK(f.store.release_alias(first) && f.store.add_seals(handle, SharedMemoryFiles::seal_write));
+            CHECK(f.store.write(handle, 0, bytes("x")).status().code() == StatusCode::permission);
+            CHECK(f.store.append(handle, bytes("x")).status().code() == StatusCode::permission);
+            CHECK(f.store.info(handle).value().size == 2 * 4096 + 100 && f.store.release_description(handle));
+        }
+    );
     // Writers that grow one file from several CPUs wait for each other: every
     // append lands once and whole, no write reports a busy file, and a seal
     // stops growth for good.
-    if constexpr (smp::concurrent_locks) test<Store<64, 20>>([](Store<64, 20> &f) {
-        const auto handle = f.file();
-        constexpr usize writers = 4, rounds = 400;
-        std::vector<std::thread> threads;
-        for (usize id = 0; id < writers; ++id)
-            threads.emplace_back([&, id] {
-                const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(id)};
-                const std::string record(100, static_cast<char>('a' + id));
-                for (usize round = 0; round < rounds; ++round)
-                    CHECK(f.store.append(handle, bytes(record)).value().count == record.size());
-            });
-        for (auto &thread : threads) thread.join();
-        threads.clear();
-        CHECK(f.store.info(handle).value().size == writers * rounds * 100);
-        std::array<usize, writers> seen{};
-        for (usize offset = 0; offset < writers * rounds * 100; offset += 100)
-        {
-            std::array<std::byte, 100> record{};
-            CHECK(f.store.read(handle, offset, record).value() == 100);
-            for (auto value : record) CHECK(value == record[0]);
-            ++seen[std::to_integer<usize>(record[0]) - 'a'];
-        }
-        for (auto count : seen) CHECK(count == rounds);
-        std::atomic<usize> sealed_size{};
-        threads.emplace_back([&] {
-            const smp::ScopedHostedCpu cpu{0};
-            while (f.store.append(handle, bytes("grow until sealed"))) {}
-        });
-        threads.emplace_back([&] {
-            const smp::ScopedHostedCpu cpu{1};
-            CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
-            sealed_size = f.store.info(handle).value().size;
-        });
-        for (auto &thread : threads) thread.join();
-        CHECK(f.store.info(handle).value().size == sealed_size && f.store.release_description(handle));
-    });
+    if constexpr (smp::concurrent_locks)
+    {
+        test<Store<64, 20>>(
+            [](Store<64, 20>& f)
+            {
+                const auto handle = f.file();
+                constexpr usize writers = 4, rounds = 400;
+                std::vector<std::thread> threads;
+                for (usize id = 0; id < writers; ++id)
+                {
+                    threads.emplace_back(
+                        [&, id]
+                        {
+                            const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(id)};
+                            const std::string record(100, static_cast<char>('a' + id));
+                            for (usize round = 0; round < rounds; ++round)
+                            {
+                                CHECK(f.store.append(handle, bytes(record)).value().count == record.size());
+                            }
+                        }
+                    );
+                }
+                for (auto& thread : threads)
+                {
+                    thread.join();
+                }
+                threads.clear();
+                CHECK(f.store.info(handle).value().size == writers * rounds * 100);
+                std::array<usize, writers> seen{};
+                for (usize offset = 0; offset < writers * rounds * 100; offset += 100)
+                {
+                    std::array<std::byte, 100> record{};
+                    CHECK(f.store.read(handle, offset, record).value() == 100);
+                    for (auto value : record)
+                    {
+                        CHECK(value == record[0]);
+                    }
+                    ++seen[std::to_integer<usize>(record[0]) - 'a'];
+                }
+                for (auto count : seen)
+                {
+                    CHECK(count == rounds);
+                }
+                std::atomic<usize> sealed_size{};
+                threads.emplace_back(
+                    [&]
+                    {
+                        const smp::ScopedHostedCpu cpu{0};
+                        while (f.store.append(handle, bytes("grow until sealed")))
+                        {
+                        }
+                    }
+                );
+                threads.emplace_back(
+                    [&]
+                    {
+                        const smp::ScopedHostedCpu cpu{1};
+                        CHECK(f.store.add_seals(handle, SharedMemoryFiles::seal_grow));
+                        sealed_size = f.store.info(handle).value().size;
+                    }
+                );
+                for (auto& thread : threads)
+                {
+                    thread.join();
+                }
+                CHECK(f.store.info(handle).value().size == sealed_size && f.store.release_description(handle));
+            }
+        );
+    }
     // No fixed file count: the table grows past sixteen files, keeps every
     // handle valid and goes back to the pool once the last file retires.
-    test<Store<24, 12>>([](Store<24, 12> &f) {
-        std::array<SharedFileHandle, 40> handles{};
-        for (auto &handle : handles) handle = f.file();
-        CHECK(f.store.ledger().files == handles.size() && f.pool.user_count() == 0 && f.pool.object_count());
-        for (usize index = 0; index < handles.size(); ++index)
+    test<Store<24, 12>>(
+        [](Store<24, 12>& f)
         {
-            CHECK(f.store.valid(handles[index]) && handles[index].slot == index);
-            if (index) CHECK(handles[index].generation > handles[index - 1].generation);
+            std::array<SharedFileHandle, 40> handles{};
+            for (auto& handle : handles)
+            {
+                handle = f.file();
+            }
+            CHECK(f.store.ledger().files == handles.size() && f.pool.user_count() == 0 && f.pool.object_count());
+            for (usize index = 0; index < handles.size(); ++index)
+            {
+                CHECK(f.store.valid(handles[index]) && handles[index].slot == index);
+                if (index)
+                {
+                    CHECK(handles[index].generation > handles[index - 1].generation);
+                }
+            }
+            for (auto handle : handles)
+            {
+                CHECK(f.store.release_description(handle));
+            }
+            CHECK(f.pool.object_count() == 0);
+            for (auto handle : handles)
+            {
+                CHECK(!f.store.valid(handle));
+            }
+            const auto successor = f.file();
+            CHECK(successor.slot == 0 && successor.generation > handles.back().generation);
+            CHECK(f.store.release_description(successor));
         }
-        for (auto handle : handles) CHECK(f.store.release_description(handle));
-        CHECK(f.pool.object_count() == 0);
-        for (auto handle : handles) CHECK(!f.store.valid(handle));
-        const auto successor = f.file();
-        CHECK(successor.slot == 0 && successor.generation > handles.back().generation);
-        CHECK(f.store.release_description(successor));
-    });
+    );
     // No fixed page count: a file larger than the former 64-page bound maps,
     // reads back zeroed and retires every page and its index.
-    test<Store<96, 8>>([](Store<96, 8> &f) {
-        const auto handle = f.file();
-        CHECK(f.store.initialize_size(handle, 80 * 4096));
-        CHECK(f.store.info(handle).value().pages == 80 && f.pool.user_count() == 80);
-        CHECK(f.store.add_seals(handle, 6));
-        const auto last = f.store.page(handle, 79).value();
-        CHECK(f.store.retain_alias(last) && f.store.write(handle, 79 * 4096, bytes("tail")).value() == 4);
-        std::array<std::byte, 4> output{};
-        CHECK(f.store.read(handle, 79 * 4096, output).value() == 4 && output[0] == std::byte{'t'});
-        CHECK(f.store.release_description(handle) && f.store.valid(handle));
-        CHECK(f.store.release_alias(last) && !f.store.valid(handle));
-        // A size the user quota cannot hold is refused before any allocation.
-        const auto oversized = f.file();
-        CHECK(f.store.initialize_size(oversized, 96 * 4096).code() == StatusCode::no_memory);
-        CHECK(f.pool.user_count() == 0 && f.store.release_description(oversized));
-    });
+    test<Store<96, 8>>(
+        [](Store<96, 8>& f)
+        {
+            const auto handle = f.file();
+            CHECK(f.store.initialize_size(handle, 80 * 4096));
+            CHECK(f.store.info(handle).value().pages == 80 && f.pool.user_count() == 80);
+            CHECK(f.store.add_seals(handle, 6));
+            const auto last = f.store.page(handle, 79).value();
+            CHECK(f.store.retain_alias(last) && f.store.write(handle, 79 * 4096, bytes("tail")).value() == 4);
+            std::array<std::byte, 4> output{};
+            CHECK(f.store.read(handle, 79 * 4096, output).value() == 4 && output[0] == std::byte{'t'});
+            CHECK(f.store.release_description(handle) && f.store.valid(handle));
+            CHECK(f.store.release_alias(last) && !f.store.valid(handle));
+            // A size the user quota cannot hold is refused before any allocation.
+            const auto oversized = f.file();
+            CHECK(f.store.initialize_size(oversized, 96 * 4096).code() == StatusCode::no_memory);
+            CHECK(f.pool.user_count() == 0 && f.store.release_description(oversized));
+        }
+    );
     std::printf("PASS shared file owner ledger: checks=%zu hosted=1 actual_native_alias=0 guest=0\n", checks.load());
 }

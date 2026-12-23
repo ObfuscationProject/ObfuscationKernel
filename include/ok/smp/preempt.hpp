@@ -11,18 +11,18 @@ namespace ok::smp
 
 class PreemptionController final
 {
-  public:
+public:
     Status initialize(usize cpu_count);
     void disable(CpuId cpu);
     Status enable(CpuId cpu);
-    Status tick(CpuId cpu, sched::Scheduler &scheduler);
+    Status tick(CpuId cpu, sched::Scheduler& scheduler);
     Status sleep_current(CpuId cpu, u64 ticks);
     Status wake_sleepers(u64 now_ticks);
     [[nodiscard]] bool preemptible(CpuId cpu) const;
     [[nodiscard]] u64 ticks(CpuId cpu) const;
     [[nodiscard]] u64 switches(CpuId cpu) const;
 
-  private:
+private:
     struct CpuPreemptState
     {
         u32 disable_depth{0};

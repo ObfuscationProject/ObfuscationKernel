@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ok/arch/code_publication.hpp"
-
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -15,8 +14,8 @@ namespace ok::smp
 // (free kernel work, ok/smp/kernel_work.hpp); it serializes only boot and CPU
 // configuration, modules and driver attach, mount topology, power and
 // shutdown, CPU 0's rescue loop and kernel GUI, and the syscalls still marked
-// bkl_required (docs/modules/locking.md). Finer locks rank after it. Take and release it only through bkl_lock, bkl_try_lock,
-// bkl_unlock and BklGuard, which keep this CPU's mode bits and accounting.
+// bkl_required (docs/modules/locking.md). Finer locks rank after it. Take and release it only through bkl_lock,
+// bkl_try_lock, bkl_unlock and BklGuard, which keep this CPU's mode bits and accounting.
 inline constinit RankedSpinLock<LockRank::big_kernel> kernel_lock{};
 
 // One CPU's kernel lock accounting. Only that CPU writes it (a load and a
@@ -30,6 +29,7 @@ struct alignas(64) BklCpu
     // bkl_mark_work. An idle scan that found nothing to serve does not count.
     std::atomic<uptr> done{};
 };
+
 inline constinit std::array<BklCpu, max_cpus> bkl_cpus{};
 
 namespace detail
@@ -37,10 +37,14 @@ namespace detail
 inline void bkl_acquired(CpuId cpu, bool waited) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return;
+    }
     owner_add(bkl_cpus[cpu].acquired);
     if (waited)
+    {
         owner_add(bkl_cpus[cpu].contended);
+    }
     set_cpu_mode(cpu, cpu_mode_bkl_held);
 }
 } // namespace detail
@@ -57,7 +61,9 @@ inline void bkl_lock() noexcept
 [[nodiscard]] inline bool bkl_try_lock(bool waited = false) noexcept
 {
     if (!kernel_lock.try_lock())
+    {
         return false;
+    }
     detail::bkl_acquired(current_cpu(), waited);
     arch::synchronize_published_code();
     return true;
@@ -67,7 +73,9 @@ inline void bkl_lock() noexcept
 inline void bkl_count_done(CpuId cpu) noexcept
 {
     if (cpu < max_cpus)
+    {
         detail::owner_add(bkl_cpus[cpu].done);
+    }
 }
 
 // Marks this CPU's current kernel-lock stretch as work for the overlap
@@ -76,7 +84,9 @@ inline void bkl_count_done(CpuId cpu) noexcept
 inline void bkl_mark_work() noexcept
 {
     if (kernel_lock.owned_by_current_cpu())
+    {
         set_cpu_mode(current_cpu(), cpu_mode_kernel_work);
+    }
 }
 
 inline void bkl_unlock() noexcept
@@ -85,7 +95,9 @@ inline void bkl_unlock() noexcept
     const bool worked = (cpu_mode(cpu) & cpu_mode_kernel_work) != 0;
     clear_cpu_mode(cpu, cpu_mode_bkl_held | cpu_mode_kernel_work);
     if (worked)
+    {
         bkl_count_done(cpu);
+    }
     kernel_lock.unlock();
 }
 
@@ -111,18 +123,19 @@ inline constinit TryToken housekeeping{};
 
 class BklGuard final
 {
-  public:
+public:
     BklGuard() noexcept
     {
         bkl_lock();
     }
+
     ~BklGuard()
     {
         bkl_unlock();
     }
 
-    BklGuard(const BklGuard &) = delete;
-    BklGuard &operator=(const BklGuard &) = delete;
+    BklGuard(const BklGuard&) = delete;
+    BklGuard& operator=(const BklGuard&) = delete;
 };
 
 } // namespace ok::smp

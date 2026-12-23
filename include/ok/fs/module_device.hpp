@@ -11,7 +11,12 @@ struct ModuleDevice
     u32 major{};
     u32 minor{};
     u16 node{0xffffu};
-    [[nodiscard]] constexpr explicit operator bool() const { return node != 0xffffu; }
-    constexpr bool operator==(const ModuleDevice &) const = default;
+
+    [[nodiscard]] constexpr explicit operator bool() const
+    {
+        return node != 0xffffu;
+    }
+
+    constexpr bool operator==(const ModuleDevice&) const = default;
 };
 } // namespace ok::fs

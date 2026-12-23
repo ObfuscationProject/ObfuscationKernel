@@ -28,36 +28,56 @@ int failures = 0;
 struct Memory
 {
     Bytes bytes = Bytes(0x20000);
-    static std::span<const std::byte> window(void *context, u64 physical, usize size)
+
+    static std::span<const std::byte> window(void* context, u64 physical, usize size)
     {
-        auto &memory = *static_cast<Memory *>(context);
+        auto& memory = *static_cast<Memory*>(context);
         if (physical > memory.bytes.size() || size > memory.bytes.size() - physical)
+        {
             return {};
+        }
         return {memory.bytes.data() + physical, size};
     }
-    void put(u64 address, const Bytes &data) { std::memcpy(bytes.data() + address, data.data(), data.size()); }
-    boot::PhysicalReader reader() { return {&Memory::window, this}; }
+
+    void put(u64 address, const Bytes& data)
+    {
+        std::memcpy(bytes.data() + address, data.data(), data.size());
+    }
+
+    boot::PhysicalReader reader()
+    {
+        return {&Memory::window, this};
+    }
 };
 
-void le(Bytes &out, u64 value, unsigned count)
+void le(Bytes& out, u64 value, unsigned count)
 {
     for (unsigned i = 0; i < count; ++i)
+    {
         out.push_back(std::byte(value >> (8 * i)));
+    }
 }
-void text(Bytes &out, std::string_view value)
+
+void text(Bytes& out, std::string_view value)
 {
     for (char c : value)
+    {
         out.push_back(std::byte(c));
+    }
 }
-void checksum(Bytes &out, usize position, usize begin = 0, usize end = 0)
+
+void checksum(Bytes& out, usize position, usize begin = 0, usize end = 0)
 {
     end = end ? end : out.size();
     u8 sum = 0;
     out[position] = std::byte{0};
     for (usize i = begin; i < end; ++i)
+    {
         sum = static_cast<u8>(sum + std::to_integer<u8>(out[i]));
+    }
     out[position] = std::byte(static_cast<u8>(-sum));
 }
+
 Bytes rsdp(u32 rsdt)
 {
     Bytes out;
@@ -69,7 +89,8 @@ Bytes rsdp(u32 rsdt)
     checksum(out, 8);
     return out;
 }
-Bytes sdt(std::string_view signature, const Bytes &body, u8 revision = 1)
+
+Bytes sdt(std::string_view signature, const Bytes& body, u8 revision = 1)
 {
     Bytes out;
     text(out, signature);
@@ -84,36 +105,48 @@ Bytes sdt(std::string_view signature, const Bytes &body, u8 revision = 1)
     checksum(out, 9);
     return out;
 }
+
 // A FADT body (everything after the 36-byte header) of `size` bytes.
 Bytes fadt_body(usize size, u32 dsdt, u32 pm1a, u32 flags)
 {
     Bytes body(size - 36);
-    auto put32 = [&](usize offset, u32 value) {
+    auto put32 = [&](usize offset, u32 value)
+    {
         for (int i = 0; i < 4; ++i)
+        {
             body[offset - 36 + i] = std::byte(value >> (8 * i));
+        }
     };
     put32(40, dsdt);
     put32(64, pm1a);
     if (size >= 116)
+    {
         put32(112, flags);
+    }
     return body;
 }
-void gas(Bytes &body, usize offset, u8 space, u8 bits, u8 access, u64 address)
+
+void gas(Bytes& body, usize offset, u8 space, u8 bits, u8 access, u64 address)
 {
     body[offset - 36] = std::byte(space);
     body[offset - 36 + 1] = std::byte(bits);
     body[offset - 36 + 3] = std::byte(access);
     for (int i = 0; i < 8; ++i)
+    {
         body[offset - 36 + 4 + i] = std::byte(address >> (8 * i));
+    }
 }
+
 // DefinitionBlock with Name (_S5, Package (4) { a, b, 0, 0 }) in the given encodings.
-Bytes dsdt(const Bytes &a, const Bytes &b, bool root_prefix = false)
+Bytes dsdt(const Bytes& a, const Bytes& b, bool root_prefix = false)
 {
     Bytes body;
     text(body, "\x10\x05_SB_"); // unrelated scope noise
     body.push_back(std::byte{0x08});
     if (root_prefix)
+    {
         body.push_back(std::byte{'\\'});
+    }
     text(body, "_S5_");
     body.push_back(std::byte{0x12});
     body.push_back(std::byte(static_cast<u8>(2 + a.size() + b.size() + 2)));
@@ -129,7 +162,8 @@ struct Layout
 {
     Memory memory;
     u64 rsdp_address = 0x100, rsdt = 0x200, fadt = 0x1000, dsdt_address = 0x2000;
-    void install(const Bytes &fadt_table, const Bytes &dsdt_table)
+
+    void install(const Bytes& fadt_table, const Bytes& dsdt_table)
     {
         Bytes root_body;
         le(root_body, fadt, 4);
@@ -149,8 +183,10 @@ int main()
         l.install(sdt("FACP", fadt_body(116, 0x2000, 0x604, 0)), dsdt(zero, zero));
         boot::AcpiPowerControl c{};
         CHECK(boot::parse_acpi_power(l.memory.reader(), l.rsdp_address, c).ok());
-        CHECK(c.pm1a_control.present && c.pm1a_control.space == boot::AcpiSpace::io &&
-              c.pm1a_control.address == 0x604 && c.pm1a_control.width == 2);
+        CHECK(
+            c.pm1a_control.present && c.pm1a_control.space == boot::AcpiSpace::io && c.pm1a_control.address == 0x604
+            && c.pm1a_control.width == 2
+        );
         CHECK(!c.pm1b_control.present && !c.reset.present && c.s5 && c.s5_a == 0 && c.s5_b == 0);
     }
     { // FADT 3+: X_PM1a GAS wins, RESET_REG with RESET_REG_SUP, BytePrefix and OneOp S5 values, \ prefix.
@@ -181,15 +217,17 @@ int main()
         l.install(sdt("FACP", body, 6), dsdt(five, five));
         boot::AcpiPowerControl c{};
         CHECK(boot::parse_acpi_power(l.memory.reader(), l.rsdp_address, c).ok());
-        CHECK(c.hardware_reduced && !c.pm1a_control.present && c.sleep_control.present &&
-              c.sleep_control.space == boot::AcpiSpace::memory && c.sleep_control.address == 0x100e001c &&
-              c.sleep_control.width == 1 && c.s5_a == 5);
+        CHECK(
+            c.hardware_reduced && !c.pm1a_control.present && c.sleep_control.present
+            && c.sleep_control.space == boot::AcpiSpace::memory && c.sleep_control.address == 0x100e001c
+            && c.sleep_control.width == 1 && c.s5_a == 5
+        );
     }
     { // Unusable spaces and an I/O address above 64 KiB stay absent.
         Layout l;
         auto body = fadt_body(244, 0x2000, 0, 1u << 10);
-        gas(body, 116, 2, 8, 1, 0xcf9);      // PCI configuration space
-        gas(body, 172, 1, 16, 2, 0x10000);   // I/O beyond the port space
+        gas(body, 116, 2, 8, 1, 0xcf9);    // PCI configuration space
+        gas(body, 172, 1, 16, 2, 0x10000); // I/O beyond the port space
         l.install(sdt("FACP", body, 3), dsdt(zero, zero));
         boot::AcpiPowerControl c{};
         CHECK(boot::parse_acpi_power(l.memory.reader(), l.rsdp_address, c).ok());
@@ -214,7 +252,8 @@ int main()
         CHECK(boot::parse_acpi_power(m.memory.reader(), m.rsdp_address, c).code() == StatusCode::not_found);
     }
     { // The CMOS clock: CENTURY (108) inside CMOS RAM only, the NO_CMOS_RTC flag (IAPC_BOOT_ARCH bit 5), refusals.
-        const auto parse = [&](u8 century, u16 boot_flags, usize size, boot::AcpiCmosClock &clock) {
+        const auto parse = [&](u8 century, u16 boot_flags, usize size, boot::AcpiCmosClock& clock)
+        {
             Layout l;
             auto body = fadt_body(size, 0x2000, 0x604, 0);
             body[108 - 36] = std::byte(century);
@@ -228,16 +267,25 @@ int main()
         CHECK(parse(0, 0xffdf, 116, clock).ok() && !clock.absent && clock.century_index == 0);
         CHECK(parse(0x7f, 0x20, 244, clock).ok() && clock.absent && clock.century_index == 0x7f);
         for (u8 outside : {u8{0x09}, u8{0x0d}, u8{0x80}, u8{0xff}})
+        {
             CHECK(parse(outside, 0, 116, clock).ok() && clock.century_index == 0);
+        }
         clock = {.absent = true, .century_index = 0x37};
         CHECK(!parse(0x32, 0, 112, clock).ok() && clock.absent && clock.century_index == 0x37);
         Layout missing;
         missing.install(sdt("APIC", Bytes(8)), dsdt(zero, zero));
-        CHECK(boot::parse_acpi_cmos_clock(missing.memory.reader(), missing.rsdp_address, clock).code() ==
-              StatusCode::not_found);
+        CHECK(
+            boot::parse_acpi_cmos_clock(missing.memory.reader(), missing.rsdp_address, clock).code()
+            == StatusCode::not_found
+        );
     }
     if (failures)
+    {
         return 1;
-    std::puts("PASS hosted ACPI power controls: PM1 blocks, reset register, sleep control, \\_S5_ forms, the CMOS clock, refusals");
+    }
+    std::puts(
+        "PASS hosted ACPI power controls: PM1 blocks, reset register, sleep control, \\_S5_ forms, the CMOS clock, "
+        "refusals"
+    );
     return 0;
 }

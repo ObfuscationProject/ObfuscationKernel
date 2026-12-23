@@ -9,9 +9,15 @@
 using namespace ok;
 using namespace ok::fs;
 
-#define CHECK(...) do { if (!(__VA_ARGS__)) { \
-    std::fprintf(stderr, "socket VFS:%d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
-} } while (false)
+#define CHECK(...)                                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(__VA_ARGS__))                                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "socket VFS:%d: %s\n", __LINE__, #__VA_ARGS__);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 static_assert(!std::is_copy_constructible_v<SocketPathReference>);
 static_assert(std::is_move_constructible_v<SocketPathReference>);
@@ -28,7 +34,7 @@ ResolveContext ids(u32 uid, u32 gid)
 void metadata_permissions_and_rebind()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     auto mount = vfs.mount_ram_owned("/run", 02777, 0, 42);
     CHECK(mount && vfs.ram_mount_count() == 1);
@@ -101,38 +107,101 @@ void metadata_permissions_and_rebind()
 
 class ForeignNode final : public Node
 {
-  public:
-    explicit ForeignNode(NodeType type = NodeType::directory) : type(type) {}
+public:
+    explicit ForeignNode(NodeType type = NodeType::directory)
+        : type(type)
+    {
+    }
+
     NodeType type;
-    ForeignNode *child{};
-    ForeignNode *created{}; // returned retained by create_child_retained when set
+    ForeignNode* child{};
+    ForeignNode* created{}; // returned retained by create_child_retained when set
     usize pins{}, creates{}, writes{};
     mutable usize queries{};
     usize fail_query{};
-    std::string_view name() const override { return type == NodeType::directory ? "/" : "socket"; }
-    Metadata metadata() const override { return {.type = type, .mode = mode_for(type, 0777)}; }
+
+    std::string_view name() const override
+    {
+        return type == NodeType::directory ? "/" : "socket";
+    }
+
+    Metadata metadata() const override
+    {
+        return {.type = type, .mode = mode_for(type, 0777)};
+    }
+
     Result<Metadata> query_metadata() const override
-    { return ++queries == fail_query ? Result<Metadata>{Status::io_error("foreign metadata failure")}
-                                    : Result<Metadata>{metadata()}; }
-    const void *filesystem_identity() const override { return this; }
-    Status retain() override { ++pins; return {}; }
-    Status release() override { CHECK(pins); --pins; return {}; }
-    Status expose_borrowed_identity() override { return {}; }
-    Node *lookup(std::string_view name) override
-    { return name == "." || name == ".." ? this : name == "socket" ? child : nullptr; }
-    Result<FileBuffer> read(usize, usize) const override { return Status::unsupported(); }
-    Status write(usize, std::span<const std::byte>) override { ++writes; return {}; }
-    Status create(std::string_view, NodeType) override { ++creates; return {}; }
-    Result<Node *> create_child_retained(std::string_view, const InitialNodeAttributes &attributes) override
+    {
+        return ++queries == fail_query ? Result<Metadata>{Status::io_error("foreign metadata failure")}
+                                       : Result<Metadata>{metadata()};
+    }
+
+    const void* filesystem_identity() const override
+    {
+        return this;
+    }
+
+    Status retain() override
+    {
+        ++pins;
+        return {};
+    }
+
+    Status release() override
+    {
+        CHECK(pins);
+        --pins;
+        return {};
+    }
+
+    Status expose_borrowed_identity() override
+    {
+        return {};
+    }
+
+    Node* lookup(std::string_view name) override
+    {
+        return name == "." || name == ".." ? this : name == "socket" ? child : nullptr;
+    }
+
+    Result<FileBuffer> read(usize, usize) const override
+    {
+        return Status::unsupported();
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        ++writes;
+        return {};
+    }
+
+    Status create(std::string_view, NodeType) override
     {
         ++creates;
-        if (!created || attributes.type != NodeType::socket) return Status::fault("foreign socket creation failed");
+        return {};
+    }
+
+    Result<Node*> create_child_retained(std::string_view, const InitialNodeAttributes& attributes) override
+    {
+        ++creates;
+        if (!created || attributes.type != NodeType::socket)
+        {
+            return Status::fault("foreign socket creation failed");
+        }
         ++created->pins;
         child = created;
-        return static_cast<Node *>(created);
+        return static_cast<Node*>(created);
     }
-    Status chmod(u32) override { return {}; }
-    Status chown(u32, u32) override { return {}; }
+
+    Status chmod(u32) override
+    {
+        return {};
+    }
+
+    Status chown(u32, u32) override
+    {
+        return {};
+    }
 };
 
 // A provider that stores socket inodes (ext4) holds AF_UNIX bindings: the
@@ -142,7 +211,7 @@ void provider_socket_inodes()
     ForeignNode provider, socket(NodeType::socket), made(NodeType::socket);
     provider.child = &socket;
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/foreign", NodeType::directory));
     CHECK(vfs.mount_borrowed("/foreign", provider));
     // A failed provider creation publishes nothing.
@@ -176,22 +245,27 @@ void provider_socket_inodes()
 void publication_cleanup_and_stale_mounts()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     CHECK(vfs.create("/run/covered", NodeType::regular));
-    auto underlying = vfs.stat("/run/covered"); CHECK(underlying);
+    auto underlying = vfs.stat("/run/covered");
+    CHECK(underlying);
     CHECK(!vfs.mount_ram_owned("/missing"));
     CHECK(!vfs.mount_ram_owned("/run/covered"));
     CHECK(!vfs.ram_mount_count() && !vfs.ram_detach_count());
-    auto mount = vfs.mount_ram_owned("/run", 0777); CHECK(mount);
+    auto mount = vfs.mount_ram_owned("/run", 0777);
+    CHECK(mount);
     CHECK(!vfs.resolve({}, "/run/covered"));
     CHECK(vfs.create("/run/sub", NodeType::directory));
-    auto file = vfs.create_file({}, "/run/sub/held", 0600, 0, 0, false); CHECK(file);
+    auto file = vfs.create_file({}, "/run/sub/held", 0600, 0, 0, false);
+    CHECK(file);
     const std::array<std::byte, 1> data{std::byte{'x'}};
     CHECK(file.value().node()->write(0, data));
-    auto directory = vfs.resolve({}, "/run/sub"); CHECK(directory);
+    auto directory = vfs.resolve({}, "/run/sub");
+    CHECK(directory);
     const auto stale = directory.value().handle();
-    auto socket = vfs.create_socket(ids(100, 100), "/run/service", 0600); CHECK(socket);
+    auto socket = vfs.create_socket(ids(100, 100), "/run/service", 0600);
+    CHECK(socket);
     CHECK(vfs.detach(mount.value()).code() == StatusCode::busy);
     CHECK(socket.value().release());
     CHECK(vfs.detach(mount.value()));
@@ -205,7 +279,8 @@ void publication_cleanup_and_stale_mounts()
     CHECK(vfs.detach(mount.value()).code() == StatusCode::bad_descriptor);
     for (usize id = 2; id <= 8; ++id)
     {
-        auto next = vfs.mount_ram_owned("/run"); CHECK(next && next.value().id() == id);
+        auto next = vfs.mount_ram_owned("/run");
+        CHECK(next && next.value().id() == id);
         CHECK(vfs.detach(next.value()));
     }
     CHECK(vfs.mount_ram_owned("/run").status().code() == StatusCode::no_memory);
@@ -216,27 +291,33 @@ void publication_cleanup_and_stale_mounts()
 void sockets_do_not_use_file_buffers_and_failed_creation_reclaims()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
-    auto mount = vfs.mount_ram_owned("/run"); CHECK(mount);
+    auto mount = vfs.mount_ram_owned("/run");
+    CHECK(mount);
     for (usize i = 0; i < max_ram_file_buffers; ++i)
     {
-        char path[32]; std::snprintf(path, sizeof(path), "/tmp/f%zu", i);
+        char path[32];
+        std::snprintf(path, sizeof(path), "/tmp/f%zu", i);
         CHECK(vfs.create(path, NodeType::regular));
     }
     CHECK(!vfs.create("/tmp/no-buffer", NodeType::regular));
     CHECK(vfs.create("/run/sub", NodeType::directory));
     for (usize i = 0; i < max_child_nodes - 1; ++i)
     {
-        char path[32]; std::snprintf(path, sizeof(path), "/run/s%zu", i);
-        auto socket = vfs.create_socket({}, path, 0600); CHECK(socket && socket.value().release());
+        char path[32];
+        std::snprintf(path, sizeof(path), "/run/s%zu", i);
+        auto socket = vfs.create_socket({}, path, 0600);
+        CHECK(socket && socket.value().release());
     }
     CHECK(vfs.create_socket({}, "/run/overflow", 0600).status().code() == StatusCode::no_space);
     CHECK(!vfs.socket_path_reference_count());
     for (usize i = 0; i < 16; ++i)
     {
-        char path[32]; std::snprintf(path, sizeof(path), "/run/sub/s%zu", i);
-        auto socket = vfs.create_socket({}, path, 0600); CHECK(socket && socket.value().release());
+        char path[32];
+        std::snprintf(path, sizeof(path), "/run/sub/s%zu", i);
+        auto socket = vfs.create_socket({}, path, 0600);
+        CHECK(socket && socket.value().release());
     }
     CHECK(vfs.detach(mount.value()));
     CHECK(!vfs.socket_path_reference_count() && !vfs.ram_mount_count());
@@ -247,7 +328,7 @@ void sockets_do_not_use_file_buffers_and_failed_creation_reclaims()
 void exhausted_node_publication_has_no_namespace_effect()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     const auto inode = vfs.stat("/run").value().attributes.inode;
     // Full directories of max_child_nodes entries: /tmp/d0 holds d0's 64, and so on.
@@ -255,8 +336,10 @@ void exhausted_node_publication_has_no_namespace_effect()
     CHECK(free == max_ram_nodes - 4);
     for (usize i = 0; free; ++i)
     {
-        char path[32]; std::snprintf(path, sizeof(path), "/tmp/d%zu", i);
-        CHECK(vfs.create(path, NodeType::directory)); --free;
+        char path[32];
+        std::snprintf(path, sizeof(path), "/tmp/d%zu", i);
+        CHECK(vfs.create(path, NodeType::directory));
+        --free;
         for (usize j = 0; free && j < max_child_nodes; ++j, --free)
         {
             std::snprintf(path, sizeof(path), "/tmp/d%zu/e%zu", i, j);
@@ -270,7 +353,8 @@ void exhausted_node_publication_has_no_namespace_effect()
     CHECK(!vfs.ram_mount_count() && !vfs.ram_detach_count() && !vfs.socket_path_reference_count());
     CHECK(vfs.stat("/run").value().attributes.inode == inode);
     CHECK(vfs.rmdir("/tmp/d0/e0"));
-    auto mounted = vfs.mount_ram_owned("/run"); CHECK(mounted && mounted.value().id() == 1);
+    auto mounted = vfs.mount_ram_owned("/run");
+    CHECK(mounted && mounted.value().id() == 1);
     CHECK(vfs.detach(mounted.value()));
 }
 
@@ -278,7 +362,7 @@ void exhausted_node_publication_has_no_namespace_effect()
 void directories_and_files_change_owner()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     auto mount = vfs.mount_ram_owned("/run", 0755, 0, 0);
     CHECK(mount);
@@ -287,12 +371,14 @@ void directories_and_files_change_owner()
     CHECK(vfs.create("/run/1001", NodeType::directory) && vfs.chmod("/run/1001", 0700));
     auto directory = vfs.resolve({}, "/run/1001");
     CHECK(directory);
-    auto *node = directory.value().node();
+    auto* node = directory.value().node();
     CHECK(vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600).status().code() == StatusCode::denied);
     CHECK(node->change_owner(1001, 1001, owner).status().code() == StatusCode::permission);
     CHECK(node->metadata().uid == 0 && node->metadata().gid == 0);
     CHECK(node->change_owner(1001, 1001, root).ok());
-    CHECK(node->metadata().uid == 1001 && node->metadata().gid == 1001 && node->metadata().mode == (mode_directory | 0700));
+    CHECK(
+        node->metadata().uid == 1001 && node->metadata().gid == 1001 && node->metadata().mode == (mode_directory | 0700)
+    );
     CHECK(node->change_owner(1002, ~u32{0}, owner).status().code() == StatusCode::permission);
     auto socket = vfs.create_socket(ids(1001, 1001), "/run/1001/wayland-0", 0600);
     CHECK(socket && socket.value().release());

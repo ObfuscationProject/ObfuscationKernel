@@ -5,8 +5,8 @@
 #include "ok/sched/scheduler.hpp"
 
 #include <array>
-#include <optional>
 #include <concepts>
+#include <optional>
 #include <string_view>
 
 namespace ok::syscall
@@ -175,7 +175,7 @@ struct Response
     Status status{Status::success()};
 };
 
-using Callback = Response (*)(void *context, const Request &request);
+using Callback = Response (*)(void* context, const Request& request);
 
 inline constexpr usize direct_syscall_limit = 512;
 
@@ -192,55 +192,58 @@ inline constinit std::array<sched::ProcessId, smp::max_cpus> dispatch_callers{};
 
 class Handler
 {
-  public:
+public:
     virtual ~Handler() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
-    virtual Response invoke(const Request &request) = 0;
+    virtual Response invoke(const Request& request) = 0;
 };
 
 template <typename F>
-concept SyscallCallable = requires(F function, const Request &request) {
+concept SyscallCallable = requires(F function, const Request& request) {
     { function(request) } -> std::same_as<Response>;
 };
 
 class Table final
 {
-  public:
+public:
     void set_mode(DispatchMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] DispatchMode mode() const
     {
         return mode_;
     }
-    Status register_handler(Number number, Handler &handler);
-    Status register_callback(Number number, std::string_view name, void *context, Callback callback);
-    Response dispatch(const Request &request);
+
+    Status register_handler(Number number, Handler& handler);
+    Status register_callback(Number number, std::string_view name, void* context, Callback callback);
+    Response dispatch(const Request& request);
     // A free syscall's dispatch (WP7a): the direct handlers only, which never
     // change once registered (registration publishes an entry with release
     // order and nothing unregisters). A number without one is nullopt: the
     // caller retries under the kernel lock.
-    [[nodiscard]] std::optional<Response> dispatch_free(const Request &request);
+    [[nodiscard]] std::optional<Response> dispatch_free(const Request& request);
     [[nodiscard]] bool has_handler(Number number) const;
+
     [[nodiscard]] usize handler_count() const
     {
         return handlers_.size();
     }
 
-  private:
+private:
     struct Entry
     {
         u64 number{0};
         std::string_view name{};
-        Handler *handler{nullptr};
-        void *context{nullptr};
+        Handler* handler{nullptr};
+        void* context{nullptr};
         Callback callback{nullptr};
     };
 
     DispatchMode mode_{DispatchMode::trap};
     StaticVector<Entry, 128> handlers_;
-    std::array<Entry *, direct_syscall_limit> direct_handlers_{};
+    std::array<Entry*, direct_syscall_limit> direct_handlers_{};
 };
 
 } // namespace ok::syscall

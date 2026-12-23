@@ -39,9 +39,10 @@ struct LinuxSyscallFrame
 
 class LinuxSyscallAbi final
 {
-  public:
-    [[nodiscard]] Request decode_x86_64(const LinuxSyscallFrame &frame, sched::ProcessId caller) const;
-    void encode_return(LinuxSyscallFrame &frame, i64 value) const
+public:
+    [[nodiscard]] Request decode_x86_64(const LinuxSyscallFrame& frame, sched::ProcessId caller) const;
+
+    void encode_return(LinuxSyscallFrame& frame, i64 value) const
     {
         frame.return_value = value;
     }
@@ -49,25 +50,28 @@ class LinuxSyscallAbi final
 
 class ErrnoMapper final
 {
-  public:
+public:
     [[nodiscard]] static i64 errno_for(Status status);
     [[nodiscard]] static i64 result_for(Response response);
 };
 
 class LinuxSyscallDispatcher final
 {
-  public:
-    explicit LinuxSyscallDispatcher(Table *table = nullptr) : table_(table)
+public:
+    explicit LinuxSyscallDispatcher(Table* table = nullptr)
+        : table_(table)
     {
     }
-    void attach(Table &table)
+
+    void attach(Table& table)
     {
         table_ = &table;
     }
-    [[nodiscard]] i64 dispatch_x86_64(LinuxSyscallFrame &frame, sched::ProcessId caller) const;
 
-  private:
-    Table *table_{nullptr};
+    [[nodiscard]] i64 dispatch_x86_64(LinuxSyscallFrame& frame, sched::ProcessId caller) const;
+
+private:
+    Table* table_{nullptr};
     LinuxSyscallAbi abi_{};
 };
 
@@ -89,61 +93,69 @@ struct LinuxInitialStack
 
 class LinuxAuxvBuilder final
 {
-  public:
+public:
     Status add(u64 type, u64 value);
+
     [[nodiscard]] std::span<const LinuxAuxvEntry> entries() const
     {
         return {entries_.begin(), entries_.size()};
     }
 
-  private:
+private:
     StaticVector<LinuxAuxvEntry, 16> entries_;
 };
 
 class LinuxInitialStackBuilder final
 {
-  public:
-    Result<LinuxInitialStack> build(uptr stack_top, std::span<const std::string_view> argv,
-                                    std::span<const std::string_view> envp,
-                                    std::span<const LinuxAuxvEntry> auxv);
+public:
+    Result<LinuxInitialStack> build(
+        uptr stack_top,
+        std::span<const std::string_view> argv,
+        std::span<const std::string_view> envp,
+        std::span<const LinuxAuxvEntry> auxv
+    );
+
     [[nodiscard]] std::span<const u64> words() const
     {
         return {words_.begin(), word_count_};
     }
 
-  private:
+private:
     std::array<u64, 64> words_{};
     usize word_count_{0};
 };
 
 class LinuxCompatProcess final
 {
-  public:
+public:
     void set_tls_base(uptr address)
     {
         tls_base_ = address;
     }
+
     [[nodiscard]] uptr tls_base() const
     {
         return tls_base_;
     }
-    [[nodiscard]] LinuxAuxvBuilder &auxv()
+
+    [[nodiscard]] LinuxAuxvBuilder& auxv()
     {
         return auxv_;
     }
 
-  private:
+private:
     uptr tls_base_{0};
     LinuxAuxvBuilder auxv_;
 };
 
 class LinuxVdsoPlaceholder final
 {
-  public:
+public:
     [[nodiscard]] uptr base() const
     {
         return 0;
     }
+
     [[nodiscard]] bool enabled() const
     {
         return false;

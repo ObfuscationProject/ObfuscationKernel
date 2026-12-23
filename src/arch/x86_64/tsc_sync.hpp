@@ -45,11 +45,13 @@ struct Estimate
 // bound. A round whose boot-CPU readings run backwards is discarded.
 class Estimator
 {
-  public:
-    constexpr void add(const Round &round) noexcept
+public:
+    constexpr void add(const Round& round) noexcept
     {
         if (round.after < round.before)
+        {
             return;
+        }
         const u64 width = round.after - round.before;
         const u64 error = width - width / 2;
         ++best_.rounds;
@@ -65,7 +67,7 @@ class Estimator
         return best_;
     }
 
-  private:
+private:
     Estimate best_{};
 };
 
@@ -82,14 +84,14 @@ enum class Verdict : u8
 {
     switch (verdict)
     {
-    case Verdict::sync:
-        return "sync";
-    case Verdict::adjusted:
-        return "adjusted";
-    case Verdict::offset:
-        return "offset";
-    case Verdict::unsynced:
-        break;
+        case Verdict::sync:
+            return "sync";
+        case Verdict::adjusted:
+            return "adjusted";
+        case Verdict::offset:
+            return "offset";
+        case Verdict::unsynced:
+            break;
     }
     return "unsynced";
 }
@@ -109,16 +111,16 @@ enum class Failure : u8
 {
     switch (failure)
     {
-    case Failure::none:
-        return "none";
-    case Failure::silent:
-        return "silent";
-    case Failure::loose:
-        return "loose";
-    case Failure::refused:
-        return "refused";
-    case Failure::uncorrected:
-        break;
+        case Failure::none:
+            return "none";
+        case Failure::silent:
+            return "silent";
+        case Failure::loose:
+            return "loose";
+        case Failure::refused:
+            return "refused";
+        case Failure::uncorrected:
+            break;
     }
     return "uncorrected";
 }
@@ -134,7 +136,7 @@ enum class Failure : u8
 }
 
 // No measurable offset: zero lies within the estimate's bound plus `slack`.
-[[nodiscard]] constexpr bool within(const Estimate &estimate, u64 slack) noexcept
+[[nodiscard]] constexpr bool within(const Estimate& estimate, u64 slack) noexcept
 {
     return estimate.valid() && magnitude(estimate.offset) <= saturating_add(estimate.error, slack);
 }
@@ -162,7 +164,7 @@ enum class Reply : u8
 // - add_offset(value): the target's clock reads subtract `value` more from
 //   then on.
 template <typename Link>
-concept SyncLink = requires(Link &link, Round &round, i64 value) {
+concept SyncLink = requires(Link& link, Round& round, i64 value) {
     { link.round(round) } -> std::same_as<bool>;
     { link.can_adjust() } -> std::same_as<bool>;
     { link.adjust(value) } -> std::same_as<Reply>;
@@ -183,7 +185,8 @@ struct Outcome
 // The tightest round over up to `attempts` measurements of `rounds` rounds,
 // stopping at the first one within `max_error`; invalid if the target
 // stopped answering.
-template <SyncLink Link> [[nodiscard]] Estimate measure(Link &link, const Policy &policy)
+template <SyncLink Link>
+[[nodiscard]] Estimate measure(Link& link, const Policy& policy)
 {
     Estimator estimator{};
     for (u32 attempt = 0; attempt == 0 || attempt < policy.attempts; ++attempt)
@@ -192,11 +195,15 @@ template <SyncLink Link> [[nodiscard]] Estimate measure(Link &link, const Policy
         {
             Round round{};
             if (!link.round(round))
+            {
                 return {};
+            }
             estimator.add(round);
         }
         if (estimator.estimate().error <= policy.max_error)
+        {
             break;
+        }
     }
     return estimator.estimate();
 }
@@ -208,16 +215,19 @@ template <SyncLink Link> [[nodiscard]] Estimate measure(Link &link, const Policy
 // tolerates that bound on top of the slack. A measurement looser than
 // `max_error` or a correction left unanswered ends it unsynced: nothing more
 // is sent, and the caller must not trust the target's clock.
-template <SyncLink Link> [[nodiscard]] Outcome synchronize(Link &link, const Policy &policy)
+template <SyncLink Link>
+[[nodiscard]] Outcome synchronize(Link& link, const Policy& policy)
 {
     Outcome outcome{};
-    const auto tight = [&](const Estimate &estimate) { return estimate.valid() && estimate.error <= policy.max_error; };
+    const auto tight = [&](const Estimate& estimate) { return estimate.valid() && estimate.error <= policy.max_error; };
     // An estimate that proves nothing: no answer, or no round tight enough.
-    const auto unproven = [&](const Estimate &estimate) {
+    const auto unproven = [&](const Estimate& estimate)
+    {
         outcome.failure = estimate.valid() ? Failure::loose : Failure::silent;
         return outcome;
     };
-    const auto verified = [&](const Estimate &basis) {
+    const auto verified = [&](const Estimate& basis)
+    {
         outcome.final = measure(link, policy);
         outcome.tolerance = saturating_add(policy.slack, basis.error);
         return tight(outcome.final) && within(outcome.final, outcome.tolerance);
@@ -225,7 +235,9 @@ template <SyncLink Link> [[nodiscard]] Outcome synchronize(Link &link, const Pol
     outcome.initial = outcome.final = measure(link, policy);
     outcome.tolerance = policy.slack;
     if (!tight(outcome.initial))
+    {
         return unproven(outcome.initial);
+    }
     if (within(outcome.initial, policy.slack))
     {
         outcome.verdict = Verdict::sync;
@@ -251,7 +263,9 @@ template <SyncLink Link> [[nodiscard]] Outcome synchronize(Link &link, const Pol
                 return outcome;
             }
             if (!tight(outcome.final))
+            {
                 return unproven(outcome.final);
+            }
             basis = outcome.final;
         }
     }
@@ -268,11 +282,17 @@ template <SyncLink Link> [[nodiscard]] Outcome synchronize(Link &link, const Pol
         return outcome;
     }
     if (verified(basis))
+    {
         outcome.verdict = Verdict::offset;
+    }
     else if (!tight(outcome.final))
+    {
         return unproven(outcome.final);
+    }
     else
+    {
         outcome.failure = Failure::uncorrected;
+    }
     return outcome;
 }
 

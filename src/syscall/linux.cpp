@@ -3,7 +3,7 @@
 namespace ok::syscall
 {
 
-Request LinuxSyscallAbi::decode_x86_64(const LinuxSyscallFrame &frame, sched::ProcessId caller) const
+Request LinuxSyscallAbi::decode_x86_64(const LinuxSyscallFrame& frame, sched::ProcessId caller) const
 {
     return Request{
         .number = static_cast<Number>(frame.syscall_number),
@@ -16,75 +16,75 @@ i64 ErrnoMapper::errno_for(Status status)
 {
     switch (status.code())
     {
-    case StatusCode::not_terminal:
-        return 25;
-    case StatusCode::exec_format:
-        return 8;
-    case StatusCode::argument_list_too_long:
-        return 7;
-    case StatusCode::no_device:
-        return 6;
-    case StatusCode::no_process:
-        return 3;
-    case StatusCode::name_too_long:
-        return 36;
-    case StatusCode::message_size:
-        return 90;
-    case StatusCode::connection_refused:
-        return 111;
-    case StatusCode::process_file_limit:
-        return 24;
-    case StatusCode::system_file_limit:
-        return 23;
-    case StatusCode::cross_device:
-        return 18;
-    case StatusCode::not_directory:
-        return 20;
-    case StatusCode::is_directory:
-        return 21;
-    case StatusCode::not_empty:
-        return 39;
-    case StatusCode::too_many_symlinks:
-        return 40;
-    case StatusCode::link_limit:
-        return 31;
-    case StatusCode::no_space:
-        return 28;
-    case StatusCode::permission:
-        return 1;
-    case StatusCode::ok:
-        return 0;
-    case StatusCode::bad_descriptor:
-        return linux_EBADF;
-    case StatusCode::not_seekable:
-        return linux_ESPIPE;
-    case StatusCode::broken_pipe:
-        return 32;
-    case StatusCode::invalid_argument:
-        return linux_EINVAL;
-    case StatusCode::no_memory:
-        return linux_ENOMEM;
-    case StatusCode::not_found:
-        return linux_ENOENT;
-    case StatusCode::already_exists:
-        return linux_EEXIST;
-    case StatusCode::busy:
-        return 16;
-    case StatusCode::would_block:
-        return linux_EAGAIN;
-    case StatusCode::denied:
-        return linux_EACCES;
-    case StatusCode::unsupported:
-        return linux_ENOSYS;
-    case StatusCode::overflow:
-        return linux_EOVERFLOW;
-    case StatusCode::fault:
-        return linux_EFAULT;
-    case StatusCode::interrupted:
-        return linux_EAGAIN;
-    case StatusCode::not_initialized:
-    case StatusCode::io_error:
-        return linux_EIO;
+        case StatusCode::not_terminal:
+            return 25;
+        case StatusCode::exec_format:
+            return 8;
+        case StatusCode::argument_list_too_long:
+            return 7;
+        case StatusCode::no_device:
+            return 6;
+        case StatusCode::no_process:
+            return 3;
+        case StatusCode::name_too_long:
+            return 36;
+        case StatusCode::message_size:
+            return 90;
+        case StatusCode::connection_refused:
+            return 111;
+        case StatusCode::process_file_limit:
+            return 24;
+        case StatusCode::system_file_limit:
+            return 23;
+        case StatusCode::cross_device:
+            return 18;
+        case StatusCode::not_directory:
+            return 20;
+        case StatusCode::is_directory:
+            return 21;
+        case StatusCode::not_empty:
+            return 39;
+        case StatusCode::too_many_symlinks:
+            return 40;
+        case StatusCode::link_limit:
+            return 31;
+        case StatusCode::no_space:
+            return 28;
+        case StatusCode::permission:
+            return 1;
+        case StatusCode::ok:
+            return 0;
+        case StatusCode::bad_descriptor:
+            return linux_EBADF;
+        case StatusCode::not_seekable:
+            return linux_ESPIPE;
+        case StatusCode::broken_pipe:
+            return 32;
+        case StatusCode::invalid_argument:
+            return linux_EINVAL;
+        case StatusCode::no_memory:
+            return linux_ENOMEM;
+        case StatusCode::not_found:
+            return linux_ENOENT;
+        case StatusCode::already_exists:
+            return linux_EEXIST;
+        case StatusCode::busy:
+            return 16;
+        case StatusCode::would_block:
+            return linux_EAGAIN;
+        case StatusCode::denied:
+            return linux_EACCES;
+        case StatusCode::unsupported:
+            return linux_ENOSYS;
+        case StatusCode::overflow:
+            return linux_EOVERFLOW;
+        case StatusCode::fault:
+            return linux_EFAULT;
+        case StatusCode::interrupted:
+            return linux_EAGAIN;
+        case StatusCode::not_initialized:
+        case StatusCode::io_error:
+            return linux_EIO;
     }
     return linux_EIO;
 }
@@ -98,7 +98,7 @@ i64 ErrnoMapper::result_for(Response response)
     return -errno_for(response.status);
 }
 
-i64 LinuxSyscallDispatcher::dispatch_x86_64(LinuxSyscallFrame &frame, sched::ProcessId caller) const
+i64 LinuxSyscallDispatcher::dispatch_x86_64(LinuxSyscallFrame& frame, sched::ProcessId caller) const
 {
     if (table_ == nullptr)
     {
@@ -117,9 +117,12 @@ Status LinuxAuxvBuilder::add(u64 type, u64 value)
     return entries_.push_back(LinuxAuxvEntry{.type = type, .value = value});
 }
 
-Result<LinuxInitialStack> LinuxInitialStackBuilder::build(uptr stack_top, std::span<const std::string_view> argv,
-                                                          std::span<const std::string_view> envp,
-                                                          std::span<const LinuxAuxvEntry> auxv)
+Result<LinuxInitialStack> LinuxInitialStackBuilder::build(
+    uptr stack_top,
+    std::span<const std::string_view> argv,
+    std::span<const std::string_view> envp,
+    std::span<const LinuxAuxvEntry> auxv
+)
 {
     if (stack_top == 0)
     {
@@ -175,7 +178,7 @@ Result<LinuxInitialStack> LinuxInitialStackBuilder::build(uptr stack_top, std::s
     }
     words_[word_count_++] = 0;
     const auto auxv_pointer = stack_pointer + static_cast<uptr>(word_count_ * sizeof(u64));
-    for (const auto &entry : auxv)
+    for (const auto& entry : auxv)
     {
         words_[word_count_++] = entry.type;
         words_[word_count_++] = entry.value;

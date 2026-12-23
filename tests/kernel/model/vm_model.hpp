@@ -23,7 +23,6 @@ struct PageTableEntry
     bool present{false};
 };
 
-
 enum class PageFaultKind : u8
 {
     not_present,
@@ -44,7 +43,8 @@ struct CopyResult
     }
 };
 
-template <typename T> struct UserPtr
+template <typename T>
+struct UserPtr
 {
     uptr address{0};
 
@@ -54,7 +54,8 @@ template <typename T> struct UserPtr
     }
 };
 
-template <typename T> struct UserSlice
+template <typename T>
+struct UserSlice
 {
     uptr address{0};
     usize count{0};
@@ -67,7 +68,7 @@ template <typename T> struct UserSlice
 
 class AddressSpace
 {
-  public:
+public:
     virtual ~AddressSpace() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
     virtual Status map(uptr virtual_address, PhysicalFrame frame, usize flags) = 0;
@@ -76,19 +77,21 @@ class AddressSpace
 
 class LinearAddressSpace final : public AddressSpace
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "linear-address-space";
     }
+
     Status map(uptr virtual_address, PhysicalFrame frame, usize flags) override;
     Status unmap(uptr virtual_address) override;
+
     [[nodiscard]] usize mapping_count() const
     {
         return mappings_.size();
     }
 
-  private:
+private:
     struct Mapping
     {
         uptr virtual_address;
@@ -101,71 +104,80 @@ class LinearAddressSpace final : public AddressSpace
 
 class PageTable final
 {
-  public:
+public:
     Status map(uptr virtual_address, PhysicalFrame frame, usize permissions);
     Status unmap(uptr virtual_address);
-    [[nodiscard]] PageTableEntry *lookup(uptr virtual_address);
-    [[nodiscard]] const PageTableEntry *lookup(uptr virtual_address) const;
+    [[nodiscard]] PageTableEntry* lookup(uptr virtual_address);
+    [[nodiscard]] const PageTableEntry* lookup(uptr virtual_address) const;
+
     [[nodiscard]] usize mapping_count() const
     {
         return entries_.size();
     }
-    [[nodiscard]] StaticVector<PageTableEntry, max_virtual_mappings> &entries()
-    {
-        return entries_;
-    }
-    [[nodiscard]] const StaticVector<PageTableEntry, max_virtual_mappings> &entries() const
+
+    [[nodiscard]] StaticVector<PageTableEntry, max_virtual_mappings>& entries()
     {
         return entries_;
     }
 
-  private:
+    [[nodiscard]] const StaticVector<PageTableEntry, max_virtual_mappings>& entries() const
+    {
+        return entries_;
+    }
+
+private:
     StaticVector<PageTableEntry, max_virtual_mappings> entries_;
 };
 
 class KernelAddressSpace final
 {
-  public:
+public:
     Status map_page(uptr virtual_address, PhysicalFrame frame, usize permissions);
     Status unmap_page(uptr virtual_address);
-    [[nodiscard]] const PageTableEntry *lookup(uptr virtual_address) const
+
+    [[nodiscard]] const PageTableEntry* lookup(uptr virtual_address) const
     {
         return table_.lookup(virtual_address);
     }
+
     [[nodiscard]] usize mapping_count() const
     {
         return table_.mapping_count();
     }
 
-  private:
+private:
     PageTable table_;
 };
 
 class UserAddressSpace final
 {
-  public:
+public:
     Status map_page(uptr virtual_address, PhysicalFrame frame, usize permissions);
     Status unmap_page(uptr virtual_address);
-    Status clone_metadata_from(const UserAddressSpace &source);
+    Status clone_metadata_from(const UserAddressSpace& source);
     Status mark_copy_on_write(uptr virtual_address);
-    [[nodiscard]] const PageTableEntry *lookup(uptr virtual_address) const
+
+    [[nodiscard]] const PageTableEntry* lookup(uptr virtual_address) const
     {
         return table_.lookup(virtual_address);
     }
+
     [[nodiscard]] bool valid(UserSlice<const std::byte> slice, usize required_permissions) const;
     CopyResult copy_from_user(UserSlice<const std::byte> source, std::span<std::byte> destination) const;
     CopyResult copy_to_user(UserSlice<std::byte> destination, std::span<const std::byte> source);
     Result<FixedString<256>> copy_c_string_from_user(UserPtr<const char> source, usize max_length) const;
 
-    template <typename T> CopyResult copy_vector_from_user(UserSlice<const T> source, std::span<T> destination) const
+    template <typename T>
+    CopyResult copy_vector_from_user(UserSlice<const T> source, std::span<T> destination) const
     {
         const usize requested = source.count < destination.size() ? source.count : destination.size();
-        return copy_from_user(UserSlice<const std::byte>{.address = source.address, .count = requested * sizeof(T)},
-                              std::span<std::byte>{reinterpret_cast<std::byte *>(destination.data()),
-                                                   requested * sizeof(T)});
+        return copy_from_user(
+            UserSlice<const std::byte>{.address = source.address, .count = requested * sizeof(T)},
+            std::span<std::byte>{reinterpret_cast<std::byte*>(destination.data()), requested * sizeof(T)}
+        );
     }
 
-  private:
+private:
     struct UserPage
     {
         bool used{false};
@@ -174,8 +186,8 @@ class UserAddressSpace final
         std::array<std::byte, vm_test_page_size> data{};
     };
 
-    [[nodiscard]] UserPage *page_for(uptr address);
-    [[nodiscard]] const UserPage *page_for(uptr address) const;
+    [[nodiscard]] UserPage* page_for(uptr address);
+    [[nodiscard]] const UserPage* page_for(uptr address) const;
     [[nodiscard]] Status validate_range(uptr address, usize size, usize required_permissions) const;
 
     PageTable table_;
@@ -184,30 +196,31 @@ class UserAddressSpace final
 
 class VirtualMemoryManager final
 {
-  public:
-    Status initialize(FrameAllocator &frames);
+public:
+    Status initialize(FrameAllocator& frames);
     Result<PhysicalFrame> allocate_user_frame();
-    [[nodiscard]] KernelAddressSpace &kernel_space()
+
+    [[nodiscard]] KernelAddressSpace& kernel_space()
     {
         return kernel_space_;
     }
-    [[nodiscard]] UserAddressSpace &user_space()
+
+    [[nodiscard]] UserAddressSpace& user_space()
     {
         return user_space_;
     }
 
-  private:
-    FrameAllocator *frames_{nullptr};
+private:
+    FrameAllocator* frames_{nullptr};
     KernelAddressSpace kernel_space_;
     UserAddressSpace user_space_;
 };
 
-[[nodiscard]] PageFaultKind classify_page_fault(bool present, bool write, bool user, bool execute,
-                                                usize permissions);
+[[nodiscard]] PageFaultKind classify_page_fault(bool present, bool write, bool user, bool execute, usize permissions);
 
 inline Status LinearAddressSpace::map(uptr virtual_address, PhysicalFrame frame, usize flags)
 {
-    for (const auto &mapping : mappings_)
+    for (const auto& mapping : mappings_)
     {
         if (mapping.virtual_address == virtual_address)
         {
@@ -250,19 +263,21 @@ inline Status PageTable::map(uptr virtual_address, PhysicalFrame frame, usize pe
     {
         return Status::invalid_argument("virtual address is not page aligned");
     }
-    for (const auto &entry : entries_)
+    for (const auto& entry : entries_)
     {
         if (entry.present && entry.virtual_address == virtual_address)
         {
             return Status::already_exists("page is already mapped");
         }
     }
-    return entries_.push_back(PageTableEntry{
-        .virtual_address = virtual_address,
-        .frame = frame,
-        .permissions = permissions,
-        .present = true,
-    });
+    return entries_.push_back(
+        PageTableEntry{
+            .virtual_address = virtual_address,
+            .frame = frame,
+            .permissions = permissions,
+            .present = true,
+        }
+    );
 }
 
 inline Status PageTable::unmap(uptr virtual_address)
@@ -278,10 +293,10 @@ inline Status PageTable::unmap(uptr virtual_address)
     return Status::not_found("page is not mapped");
 }
 
-inline PageTableEntry *PageTable::lookup(uptr virtual_address)
+inline PageTableEntry* PageTable::lookup(uptr virtual_address)
 {
     const auto base = detail::page_base(virtual_address);
-    for (auto &entry : entries_)
+    for (auto& entry : entries_)
     {
         if (entry.present && entry.virtual_address == base)
         {
@@ -291,10 +306,10 @@ inline PageTableEntry *PageTable::lookup(uptr virtual_address)
     return nullptr;
 }
 
-inline const PageTableEntry *PageTable::lookup(uptr virtual_address) const
+inline const PageTableEntry* PageTable::lookup(uptr virtual_address) const
 {
     const auto base = detail::page_base(virtual_address);
-    for (const auto &entry : entries_)
+    for (const auto& entry : entries_)
     {
         if (entry.present && entry.virtual_address == base)
         {
@@ -314,10 +329,10 @@ inline Status KernelAddressSpace::unmap_page(uptr virtual_address)
     return table_.unmap(virtual_address);
 }
 
-inline UserAddressSpace::UserPage *UserAddressSpace::page_for(uptr address)
+inline UserAddressSpace::UserPage* UserAddressSpace::page_for(uptr address)
 {
     const auto base = detail::page_base(address);
-    for (auto &page : pages_)
+    for (auto& page : pages_)
     {
         if (page.used && page.virtual_address == base)
         {
@@ -327,10 +342,10 @@ inline UserAddressSpace::UserPage *UserAddressSpace::page_for(uptr address)
     return nullptr;
 }
 
-inline const UserAddressSpace::UserPage *UserAddressSpace::page_for(uptr address) const
+inline const UserAddressSpace::UserPage* UserAddressSpace::page_for(uptr address) const
 {
     const auto base = detail::page_base(address);
-    for (const auto &page : pages_)
+    for (const auto& page : pages_)
     {
         if (page.used && page.virtual_address == base)
         {
@@ -350,7 +365,7 @@ inline Status UserAddressSpace::map_page(uptr virtual_address, PhysicalFrame fra
     {
         return status;
     }
-    for (auto &page : pages_)
+    for (auto& page : pages_)
     {
         if (!page.used)
         {
@@ -365,7 +380,7 @@ inline Status UserAddressSpace::map_page(uptr virtual_address, PhysicalFrame fra
 inline Status UserAddressSpace::unmap_page(uptr virtual_address)
 {
     const auto base = detail::page_base(virtual_address);
-    for (auto &page : pages_)
+    for (auto& page : pages_)
     {
         if (page.used && page.virtual_address == base)
         {
@@ -376,11 +391,11 @@ inline Status UserAddressSpace::unmap_page(uptr virtual_address)
     return Status::not_found("user page is not mapped");
 }
 
-inline Status UserAddressSpace::clone_metadata_from(const UserAddressSpace &source)
+inline Status UserAddressSpace::clone_metadata_from(const UserAddressSpace& source)
 {
     table_ = {};
     pages_ = {};
-    for (const auto &entry : source.table_.entries())
+    for (const auto& entry : source.table_.entries())
     {
         if (!entry.present)
         {
@@ -396,8 +411,8 @@ inline Status UserAddressSpace::clone_metadata_from(const UserAddressSpace &sour
 
 inline Status UserAddressSpace::mark_copy_on_write(uptr virtual_address)
 {
-    auto *entry = table_.lookup(virtual_address);
-    auto *page = page_for(virtual_address);
+    auto* entry = table_.lookup(virtual_address);
+    auto* page = page_for(virtual_address);
     if (entry == nullptr || page == nullptr)
     {
         return Status::not_found("copy-on-write page is not mapped");
@@ -420,7 +435,7 @@ inline Status UserAddressSpace::validate_range(uptr address, usize size, usize r
     for (usize cursor = 0; cursor < size;)
     {
         const auto current = address + cursor;
-        const auto *page = page_for(current);
+        const auto* page = page_for(current);
         if (page == nullptr)
         {
             return Status::fault("user pointer is unmapped");
@@ -441,8 +456,10 @@ inline bool UserAddressSpace::valid(UserSlice<const std::byte> slice, usize requ
     return validate_range(slice.address, slice.count, required_permissions).ok();
 }
 
-inline CopyResult UserAddressSpace::copy_from_user(UserSlice<const std::byte> source,
-                                            std::span<std::byte> destination) const
+inline CopyResult UserAddressSpace::copy_from_user(
+    UserSlice<const std::byte> source,
+    std::span<std::byte> destination
+) const
 {
     const usize count = source.count < destination.size() ? source.count : destination.size();
     if (auto status = validate_range(source.address, count, page_read); !status.ok())
@@ -452,7 +469,7 @@ inline CopyResult UserAddressSpace::copy_from_user(UserSlice<const std::byte> so
     for (usize copied = 0; copied < count;)
     {
         const auto current = source.address + copied;
-        const auto *page = page_for(current);
+        const auto* page = page_for(current);
         const usize offset = detail::page_offset(current);
         const usize available = vm_test_page_size - offset;
         const usize step = (count - copied) < available ? (count - copied) : available;
@@ -475,7 +492,7 @@ inline CopyResult UserAddressSpace::copy_to_user(UserSlice<std::byte> destinatio
     for (usize copied = 0; copied < count;)
     {
         const auto current = destination.address + copied;
-        auto *page = page_for(current);
+        auto* page = page_for(current);
         const usize offset = detail::page_offset(current);
         const usize available = vm_test_page_size - offset;
         const usize step = (count - copied) < available ? (count - copied) : available;
@@ -488,7 +505,10 @@ inline CopyResult UserAddressSpace::copy_to_user(UserSlice<std::byte> destinatio
     return CopyResult{.bytes = count, .status = Status::success()};
 }
 
-inline Result<FixedString<256>> UserAddressSpace::copy_c_string_from_user(UserPtr<const char> source, usize max_length) const
+inline Result<FixedString<256>> UserAddressSpace::copy_c_string_from_user(
+    UserPtr<const char> source,
+    usize max_length
+) const
 {
     if (source.null())
     {
@@ -503,7 +523,7 @@ inline Result<FixedString<256>> UserAddressSpace::copy_c_string_from_user(UserPt
         {
             return status;
         }
-        const auto *page = page_for(current);
+        const auto* page = page_for(current);
         const char value = static_cast<char>(page->data[detail::page_offset(current)]);
         if (value == '\0')
         {
@@ -517,7 +537,7 @@ inline Result<FixedString<256>> UserAddressSpace::copy_c_string_from_user(UserPt
     return Status::overflow("user string is not nul-terminated within bound");
 }
 
-inline Status VirtualMemoryManager::initialize(FrameAllocator &frames)
+inline Status VirtualMemoryManager::initialize(FrameAllocator& frames)
 {
     frames_ = &frames;
     return Status::success();

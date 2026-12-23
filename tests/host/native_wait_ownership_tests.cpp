@@ -1,21 +1,23 @@
 // Actual runtime continuations with hosted copy, clock and trap backends.
 #include "native_clock_model.hpp"
 
-using sched::WaitCompletion;
 using sched::ThreadWaitReason;
+using sched::WaitCompletion;
 
 int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    auto created = kernel.scheduler().create_user_process("wait-owner", kernel.arch().make_user_context(
-        {hw::user_begin, hw::user_end - 4096}));
+    auto created = kernel.scheduler().create_user_process(
+        "wait-owner",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
     CHECK(created);
     const auto pid = created.value();
     CHECK(kernel.posix().activate(pid));
-    auto *process = kernel.scheduler().find(pid);
-    auto &thread = process->leader();
+    auto* process = kernel.scheduler().find(pid);
+    auto& thread = process->leader();
     CHECK(native::prepare_native_thread(thread));
     thread.native_active = true;
     native::started = true;
@@ -75,15 +77,18 @@ int main()
     // Runtime cleanup finds the exact thread, even when it is not leader().
     std::array<std::byte, 1> consumed{};
     CHECK(kernel.scheduler().read_pipe(kernel.scheduler().open_description(reader)->pipe, consumed, true));
-    auto second = kernel.scheduler().create_thread_prepared(pid, thread.context,
-        [](sched::ThreadControlBlock &created) { return native::prepare_native_thread(created); });
+    auto second = kernel.scheduler().create_thread_prepared(
+        pid,
+        thread.context,
+        [](sched::ThreadControlBlock& created) { return native::prepare_native_thread(created); }
+    );
     CHECK(second);
     CHECK(kernel.posix().activate(pid));
     CHECK(kernel.scheduler().current_tid(0) == thread.tid);
     CHECK(kernel.scheduler().block_current(ThreadWaitReason::console_read, 99));
     CHECK(kernel.posix().activate(pid));
     CHECK(kernel.scheduler().current_tid(0) == second.value());
-    auto *peer = kernel.scheduler().find_thread(pid, second.value());
+    auto* peer = kernel.scheduler().find_thread(pid, second.value());
     CHECK(peer);
     thread.native_active = false;
     peer->native_active = true;
@@ -113,5 +118,8 @@ int main()
     CHECK(native::entry_stacks.accounting().leased_slots == 0 && native::runtime_status());
     CHECK(kernel.scheduler().terminate_process(pid, 9));
     CHECK(!kernel.scheduler().complete_wait(peer_ticket, WaitCompletion::ready));
-    std::puts("PASS hosted runtime wait ownership: stale cleanup, single completion, ready/timeout ordering, exact thread and teardown");
+    std::puts(
+        "PASS hosted runtime wait ownership: stale cleanup, single completion, ready/timeout ordering, exact thread "
+        "and teardown"
+    );
 }

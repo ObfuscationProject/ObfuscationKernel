@@ -14,23 +14,38 @@ void detached_progress_table()
     using Stage = BirthProgress::Stage;
     unsigned identity{};
     for (Stage stage : {Stage::unused, Stage::proving, Stage::global, Stage::target})
+    {
         for (bool global : {false, true})
+        {
             for (bool target : {false, true})
             {
                 Birth seal;
                 BirthProgress progress;
                 progress.stage_ = stage;
-                if (stage != Stage::unused) { progress.child_ = &identity; progress.seal_ = &seal; }
-                seal.global_minted_ = global; seal.target_minted_ = target;
-                const bool expected = stage == Stage::unused || stage == Stage::proving ? !global && !target :
-                    stage == Stage::global ? global && !target : global && target;
-                CHECK(Validator::completed_birth_progress_exact(seal, progress, &identity) == expected);
-                CHECK(Validator::completed_birth_uncaptured(seal, progress, &identity) ==
-                    (expected && (stage == Stage::unused || stage == Stage::proving)));
                 if (stage != Stage::unused)
+                {
+                    progress.child_ = &identity;
+                    progress.seal_ = &seal;
+                }
+                seal.global_minted_ = global;
+                seal.target_minted_ = target;
+                const bool expected = stage == Stage::unused || stage == Stage::proving ? !global && !target
+                                      : stage == Stage::global                          ? global && !target
+                                                                                        : global && target;
+                CHECK(Validator::completed_birth_progress_exact(seal, progress, &identity) == expected);
+                CHECK(
+                    Validator::completed_birth_uncaptured(seal, progress, &identity)
+                    == (expected && (stage == Stage::unused || stage == Stage::proving))
+                );
+                if (stage != Stage::unused)
+                {
                     CHECK(!Validator::completed_birth_progress_exact(seal, progress, &seal));
+                }
             }
+        }
+    }
 }
+
 int main()
 {
     detached_progress_table();
@@ -45,7 +60,14 @@ int main()
             run(true, true, cross, 0, mask, false);
         }
     }
-    std::printf("COMPLETED_OWNERSHIP_BIRTH_SAFE fixtures=%zu checks=%zu comparisons=%zu global_callbacks=%zu target_callbacks=%zu detached_stage_cases=16\n",
-        fixtures, checks, comparisons, global_callbacks, target_callbacks);
+    std::printf(
+        "COMPLETED_OWNERSHIP_BIRTH_SAFE fixtures=%zu checks=%zu comparisons=%zu global_callbacks=%zu "
+        "target_callbacks=%zu detached_stage_cases=16\n",
+        fixtures,
+        checks,
+        comparisons,
+        global_callbacks,
+        target_callbacks
+    );
     return 0;
 }

@@ -37,8 +37,8 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_started();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
-Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void *context);
-Status unbind_platform_irq(IrqLine line, IrqHandler handler, void *context);
+Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
+Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
 // Runs pending bottom halves; the caller holds the kernel lock. Inside a
 // kernel section it runs nothing (and bind_platform_irq refuses).
 usize drain_platform_irqs();
@@ -110,6 +110,7 @@ enum class EventSource : u8
     network,
 };
 inline constexpr usize event_source_count = 3;
+
 struct EventStatistics
 {
     bool driven{false};
@@ -117,6 +118,7 @@ struct EventStatistics
     usize served{0}; // Passes that served a post.
     usize polled{0}; // Passes that polled the source before it was driven.
 };
+
 // The CPU whose kernel loop serves the event sources.
 inline constexpr smp::CpuId event_consumer = 0;
 void drive_events(EventSource source);
@@ -145,7 +147,7 @@ enum class TimerWake : u8
     user,
 };
 void record_timer_latency(TimerWake wake, u64 late, u64 frequency);
-[[nodiscard]] const time::LatencyHistogram &timer_latency(TimerWake wake);
+[[nodiscard]] const time::LatencyHistogram& timer_latency(TimerWake wake);
 
 // Driver waits for a device (a block or entropy request, a blocking transmit)
 // by how they waited: on the device's bound line, reading the device once and
@@ -160,11 +162,13 @@ enum class DeviceWait : u8
     transmit,
 };
 inline constexpr usize device_wait_count = 3;
+
 struct DeviceWaitStatistics
 {
     usize interrupt{0};
     usize polled{0};
 };
+
 void count_device_wait(DeviceWait device, bool interrupt);
 [[nodiscard]] DeviceWaitStatistics device_wait_statistics(DeviceWait device);
 
@@ -174,6 +178,7 @@ struct PlatformLine
     IrqLine line{};
     IrqTrigger trigger{IrqTrigger::level};
 };
+
 // QEMU virt's virtio-mmio transport `slot` (arm32, aarch64, rv64, rv32).
 [[nodiscard]] Result<PlatformLine> virtio_mmio_line(usize slot);
 // PCI bus 0 device `device`, interrupt pin `pin` (1 = INTA .. 4 = INTD).

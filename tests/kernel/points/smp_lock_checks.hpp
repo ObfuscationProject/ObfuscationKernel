@@ -10,7 +10,7 @@ namespace detail
 inline constinit u32 ranked_lock_reports = 0;
 inline constinit smp::LockViolation ranked_lock_report{};
 
-inline void record_ranked_lock_report(const smp::LockViolation &violation) noexcept
+inline void record_ranked_lock_report(const smp::LockViolation& violation) noexcept
 {
     ++ranked_lock_reports;
     ranked_lock_report = violation;
@@ -40,30 +40,37 @@ inline Status check_ranked_lock_order()
     ordered = ordered && lower.owned_by_current_cpu() && higher.owned_by_current_cpu();
     higher.unlock();
     lower.unlock();
-    ordered = ordered && detail::ranked_lock_reports == 0 && !outer.owned_by_current_cpu() &&
-              !inner.owned_by_current_cpu() && !lower.owned_by_current_cpu() && !higher.owned_by_current_cpu();
+    ordered = ordered && detail::ranked_lock_reports == 0 && !outer.owned_by_current_cpu()
+              && !inner.owned_by_current_cpu() && !lower.owned_by_current_cpu() && !higher.owned_by_current_cpu();
     inner.lock();
     outer.lock();
     const auto reports = detail::ranked_lock_reports;
     const auto report = detail::ranked_lock_report;
     outer.unlock();
     inner.unlock();
-    const bool released = !outer.owned_by_current_cpu() && !inner.owned_by_current_cpu() &&
-                          detail::ranked_lock_reports == reports;
+    const bool released =
+        !outer.owned_by_current_cpu() && !inner.owned_by_current_cpu() && detail::ranked_lock_reports == reports;
     smp::lock_violation_handler = previous;
     if (!ordered)
+    {
         return Status::fault("ranked locks taken in order were not owned and released cleanly");
+    }
     if constexpr (smp::lock_debug_enabled)
     {
-        if (reports != 1 || report.kind != smp::LockViolationKind::order ||
-            report.held != smp::LockRank::run_queue || report.wanted != smp::LockRank::task ||
-            report.lock != &outer)
+        if (reports != 1 || report.kind != smp::LockViolationKind::order || report.held != smp::LockRank::run_queue
+            || report.wanted != smp::LockRank::task || report.lock != &outer)
+        {
             return Status::fault("reverse lock order was not reported");
+        }
     }
     else if (reports != 0)
+    {
         return Status::fault("release lock checks reported a violation");
+    }
     if (!released)
+    {
         return Status::fault("reverse-order locks were not released");
+    }
     return Status::success();
 }
 
@@ -79,15 +86,19 @@ inline Status check_fine_lock_selection()
     constexpr bool smp_profile = false;
 #endif
     using Fine = smp::FineLock<smp::LockRank::task>;
-    if (smp::concurrent_locks != smp_profile ||
-        std::is_same_v<Fine, smp::RankedSpinLock<smp::LockRank::task>> != smp_profile)
+    if (smp::concurrent_locks != smp_profile
+        || std::is_same_v<Fine, smp::RankedSpinLock<smp::LockRank::task>> != smp_profile)
+    {
         return Status::fault("fine locks do not match the profile's secondary-CPU start");
+    }
     Fine lock;
     lock.lock();
     const bool held = lock.owned_by_current_cpu() && !lock.try_lock();
     lock.unlock();
     if (!held || lock.owned_by_current_cpu())
+    {
         return Status::fault("a fine lock's try or owner answer is wrong");
+    }
     return Status::success();
 }
 } // namespace ok::tests

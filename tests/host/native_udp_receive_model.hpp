@@ -1,6 +1,7 @@
 #pragma once
 // Derived native x86_64 runtime model; hosted flat mappings and synthetic backend stack only.
 #include "native_runtime_units.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@ namespace lu = ok::abi::linux_user;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
 namespace mock
 {
 #ifndef OK_NATIVE_MODEL_MEMORY_BYTES
@@ -51,9 +53,9 @@ usize syscall_decodes{}; // Observes genuine calls to the hosted architecture sy
 hw::UserFrame last_frame{};
 #ifdef OK_SYSCALL_ORIGIN_MODEL
 hw::Trap entry_trap{hw::TrapKind::timer};
-void (*owned_hook)(hw::AddressSpace &, hw::UserFrame &, const hw::KernelEntryStackView &){};
+void (*owned_hook)(hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&){};
 #ifdef OK_LINUX_UDP_RESTART_CAPTURE_MODEL
-void (*backend_result_hook)(hw::AddressSpace &, hw::UserFrame &, const hw::KernelEntryStackView &, hw::Trap &){};
+void (*backend_result_hook)(hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&, hw::Trap&){};
 #endif
 bool invalid_capture{};
 bool spaces_enabled{};
@@ -61,22 +63,32 @@ u32 space_generation{100};
 uptr fail_destroy_root{};
 #endif
 } // namespace mock
+
 namespace ok::arch
 {
-Status initialize_realtime() { return Status::not_initialized("hosted RTC unavailable"); }
+Status initialize_realtime()
+{
+    return Status::not_initialized("hosted RTC unavailable");
+}
+
 Result<time::MonotonicPoint> monotonic_sample()
 {
     auto value = monotonic_nanoseconds();
     return value ? Result<time::MonotonicPoint>(time::MonotonicPoint{value.value(), 1})
                  : Result<time::MonotonicPoint>(value.status());
 }
+
 Status set_realtime(time::EpochTime epoch, time::MonotonicPoint point)
 {
     ++mock::setting_calls;
     if (!mock::setting_enabled)
+    {
         return Status::unsupported("this hosted regression does not exercise clock setting");
+    }
     if (!mock::setting_status)
+    {
         return mock::setting_status;
+    }
     mock::last_setting = epoch;
     mock::setting_point = point;
     return Status::success();
@@ -88,39 +100,60 @@ Status set_realtime_now(time::EpochTime epoch)
     return time::commit_realtime_setting(epoch, [] { return monotonic_sample(); }, set_realtime);
 }
 
-time::AnchorInfo realtime_info() { return {}; }
+time::AnchorInfo realtime_info()
+{
+    return {};
+}
+
 Result<time::EpochTime> realtime()
 {
     ++mock::realtime_reads;
-    if (mock::realtime_fail) return Status{mock::realtime_failure};
+    if (mock::realtime_fail)
+    {
+        return Status{mock::realtime_failure};
+    }
     return mock::epoch;
 }
+
 Status initialize_clock()
 {
     return Status::success();
 }
+
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
     return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(mock::now);
 }
+
 u64 clock_resolution_ns()
 {
     return mock::clock_fail ? 0 : 1;
 }
 } // namespace ok::arch
+
 namespace ok::arch::execution
 {
 bool supported() noexcept
 {
     return false;
 }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
 Status initialize()
 {
     return Status::unsupported();
 }
+
 Result<AddressSpace> create_space(MappingView)
 {
 #ifdef OK_SYSCALL_ORIGIN_MODEL
@@ -132,37 +165,60 @@ Result<AddressSpace> create_space(MappingView)
 #endif
     return Status::unsupported();
 }
-Status destroy_space(AddressSpace &space)
+
+Status destroy_space(AddressSpace& space)
 {
 #ifdef OK_SYSCALL_ORIGIN_MODEL
     if (space.root && space.root == mock::fail_destroy_root)
-    { mock::fail_destroy_root = 0; return Status::io_error("hosted table retirement control"); }
+    {
+        mock::fail_destroy_root = 0;
+        return Status::io_error("hosted table retirement control");
+    }
 #endif
     space = {};
     return Status::success();
 }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
     auto result = enter(space, frame);
-    if (result) result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    if (result)
+    {
+        result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    }
 #ifdef OK_SYSCALL_ORIGIN_MODEL
-    if (result && mock::invalid_capture) result.value().kernel_stack_pointer = view.top() + 8;
+    if (result && mock::invalid_capture)
+    {
+        result.value().kernel_stack_pointer = view.top() + 8;
+    }
 #ifdef OK_LINUX_UDP_RESTART_CAPTURE_MODEL
-    if (result && mock::backend_result_hook) mock::backend_result_hook(space, frame, view, result.value());
+    if (result && mock::backend_result_hook)
+    {
+        mock::backend_result_hook(space, frame, view, result.value());
+    }
 #endif
-    if (mock::owned_hook) mock::owned_hook(space, frame, view);
+    if (mock::owned_hook)
+    {
+        mock::owned_hook(space, frame, view);
+    }
 #endif
     return result;
 }
-Result<Trap> enter(AddressSpace &, UserFrame &frame)
+
+Result<Trap> enter(AddressSpace&, UserFrame& frame)
 {
-    ++mock::entries; mock::last_frame=frame;
+    ++mock::entries;
+    mock::last_frame = frame;
 #ifdef OK_SYSCALL_ORIGIN_MODEL
     return mock::entry_trap;
 #endif
     return Trap{TrapKind::timer};
 }
+
 UserFrame initial_frame(uptr pc, uptr sp)
 {
     UserFrame f{};
@@ -170,56 +226,88 @@ UserFrame initial_frame(uptr pc, uptr sp)
     f.sp = sp;
     return f;
 }
-Syscall syscall(const UserFrame &frame)
+
+Syscall syscall(const UserFrame& frame)
 {
     ++mock::syscall_decodes;
-    return {frame.registers[14], {frame.registers[9], frame.registers[10], frame.registers[11],
-            frame.registers[5], frame.registers[7], frame.registers[6]}};
+    return {
+        frame.registers[14],
+        {frame.registers[9],
+         frame.registers[10],
+         frame.registers[11],
+         frame.registers[5],
+         frame.registers[7],
+         frame.registers[6]}
+    };
 }
-void set_return_value(UserFrame &f, i64 v)
+
+void set_return_value(UserFrame& f, i64 v)
 {
     f.registers[14] = static_cast<uptr>(v);
 }
-bool user_range(const AddressSpace &, uptr address, usize size, bool write)
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool write)
 {
-    return !size || (address >= user_begin && address - user_begin < mock::memory.size() &&
-                     size <= mock::memory.size() - (address - user_begin) &&
-                     (!write || !mock::write_forbidden || address > mock::write_forbidden || size <= mock::write_forbidden - address) &&
-                     (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
+    return !size
+           || (address >= user_begin && address - user_begin < mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin)
+               && (!write || !mock::write_forbidden || address > mock::write_forbidden
+                   || size <= mock::write_forbidden - address)
+               && (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
 }
-Status copy_from_user(const AddressSpace &s, void *out, uptr address, usize size)
+
+Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
     ++mock::copies;
     mock::now += mock::copy_clock_step;
-    mock::last_input=address; mock::last_input_size=size;
+    mock::last_input = address;
+    mock::last_input_size = size;
     if (!user_range(s, address, size, false))
+    {
         return Status::fault();
+    }
     if (size)
+    {
         std::memcpy(out, mock::memory.data() + address - user_begin, size);
-    if (mock::after_usercopy) mock::after_usercopy();
+    }
+    if (mock::after_usercopy)
+    {
+        mock::after_usercopy();
+    }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &s, uptr address, const void *in, usize size)
+
+Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
     ++mock::outputs;
     if (!user_range(s, address, size, true))
+    {
         return Status::fault();
+    }
     if (mock::partial_output)
     {
         std::memcpy(mock::memory.data() + address - user_begin, in, mock::partial_output);
         return Status::fault();
     }
     if (size)
+    {
         std::memcpy(mock::memory.data() + address - user_begin, in, size);
-    if (mock::after_usercopy) mock::after_usercopy();
+    }
+    if (mock::after_usercopy)
+    {
+        mock::after_usercopy();
+    }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 {
     // A word access stands in for the copy it replaced: a read counts and
     // advances the clock like copy_from_user, a write counts as an output.
     if (write)
+    {
         ++mock::outputs;
+    }
     else
     {
         ++mock::copies;
@@ -228,9 +316,13 @@ Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
         mock::last_input_size = sizeof(u32);
     }
     if (address % sizeof(u32))
+    {
         return Status::invalid_argument();
+    }
     if (!user_range(s, address, sizeof(u32), write))
+    {
         return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
 }
 } // namespace ok::arch::execution

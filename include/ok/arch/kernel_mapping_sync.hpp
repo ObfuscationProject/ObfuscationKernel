@@ -29,7 +29,9 @@ inline void flush_kernel_mappings_local() noexcept
     uptr cr4;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
     if ((cr4 & kernel_mapping_cr4_pge) != 0)
+    {
         asm volatile("mov %0, %%cr4; mov %1, %%cr4" : : "r"(cr4 & ~kernel_mapping_cr4_pge), "r"(cr4) : "memory");
+    }
     else
     {
         uptr cr3;
@@ -47,10 +49,14 @@ inline void synchronize_kernel_mappings() noexcept
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
     const auto cpu = ::ok::smp::current_cpu();
     if (cpu >= ::ok::smp::max_cpus)
+    {
         return;
+    }
     const auto generation = detail::kernel_mapping_generation.load(std::memory_order_acquire);
     if (detail::kernel_mapping_flushed[cpu].load(std::memory_order_relaxed) >= generation)
+    {
         return;
+    }
     flush_kernel_mappings_local();
     detail::kernel_mapping_flushed[cpu].store(generation, std::memory_order_release);
 #endif

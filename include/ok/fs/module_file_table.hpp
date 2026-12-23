@@ -34,8 +34,8 @@ struct ModuleCharRegion
     u32 first_minor{};
     u32 count{};
     std::string_view name{};
-    ModuleFileOperations *operations{};
-    void *driver_data{};
+    ModuleFileOperations* operations{};
+    void* driver_data{};
     u32 open_files{};
     bool has_sysfs{};
     ModuleSysfsDevice sysfs{};
@@ -66,19 +66,27 @@ inline constexpr u64 anonymous_module_file_inode = 0x0a110000;
 // "." or "..".
 [[nodiscard]] constexpr bool module_node_component(std::string_view name)
 {
-    if (name.empty() || name.size() >= module_name_capacity || name == "." || name == "..") return false;
+    if (name.empty() || name.size() >= module_name_capacity || name == "." || name == "..")
+    {
+        return false;
+    }
     for (const char c : name)
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
-              c == '-'))
+    {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+              || c == '-'))
+        {
             return false;
+        }
+    }
     return true;
 }
+
 static_assert(module_node_component("renderD128") && !module_node_component("") && !module_node_component(".."));
 static_assert(!module_node_component("a/b") && !module_node_component("card 0"));
 
 class ModuleFileTable final
 {
-  public:
+public:
     static constexpr usize region_capacity = 8;
     static constexpr usize node_capacity = 16;
     static constexpr usize directory_capacity = 4;
@@ -99,11 +107,13 @@ class ModuleFileTable final
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
     };
+
     struct DirectoryView
     {
         bool used{};
         FixedString<module_name_capacity> name{};
     };
+
     // A copy of one region's sysfs description and node names (row 16).
     struct SysfsView
     {
@@ -112,9 +122,10 @@ class ModuleFileTable final
         ModuleSysfsDevice device{};
         usize nodes{};
         std::array<u32, node_capacity> minors{};
-        std::array<FixedString<module_name_capacity>, node_capacity> names{};    // Last path component.
+        std::array<FixedString<module_name_capacity>, node_capacity> names{};     // Last path component.
         std::array<FixedString<2 * module_name_capacity>, node_capacity> paths{}; // DEVNAME, "dri/card0".
     };
+
     // One region's description alone (the sysfs device part reads it often).
     struct SysfsRegion
     {
@@ -122,23 +133,31 @@ class ModuleFileTable final
         u32 major{};
         ModuleSysfsDevice device{};
     };
+
     struct Statistics
     {
         usize regions{}, nodes{}, files{}, opens{}, anonymous{}, releases{}, refused_opens{};
     };
 
     constexpr ModuleFileTable() = default;
-    ModuleFileTable(const ModuleFileTable &) = delete;
-    ModuleFileTable &operator=(const ModuleFileTable &) = delete;
+    ModuleFileTable(const ModuleFileTable&) = delete;
+    ModuleFileTable& operator=(const ModuleFileTable&) = delete;
 
     // ---- Regions and nodes (row 12) -------------------------------------
-    Result<ModuleCharRegion *> register_region(u16 owner, u32 major, u32 first_minor, u32 count, std::string_view name,
-                                               ModuleFileOperations &operations, void *driver_data);
-    Status unregister_region(u16 owner, ModuleCharRegion *region);
-    [[nodiscard]] Result<u32> region_major(const ModuleCharRegion *region) const;
-    Status add_node(u16 owner, ModuleCharRegion *region, u32 minor, std::string_view path, u32 mode);
-    Status remove_node(u16 owner, ModuleCharRegion *region, u32 minor);
-    Status set_sysfs(u16 owner, ModuleCharRegion *region, const ModuleSysfsDevice &device);
+    Result<ModuleCharRegion*> register_region(
+        u16 owner,
+        u32 major,
+        u32 first_minor,
+        u32 count,
+        std::string_view name,
+        ModuleFileOperations& operations,
+        void* driver_data
+    );
+    Status unregister_region(u16 owner, ModuleCharRegion* region);
+    [[nodiscard]] Result<u32> region_major(const ModuleCharRegion* region) const;
+    Status add_node(u16 owner, ModuleCharRegion* region, u32 minor, std::string_view path, u32 mode);
+    Status remove_node(u16 owner, ModuleCharRegion* region, u32 minor);
+    Status set_sysfs(u16 owner, ModuleCharRegion* region, const ModuleSysfsDevice& device);
 
     // ---- The device filesystem's view --------------------------------------
     [[nodiscard]] NodeView node(u16 index) const;
@@ -161,18 +180,23 @@ class ModuleFileTable final
     // A path open of node `node`: allocates the file, calls the region's open
     // with no lock held and returns the file with one reference (the caller's
     // open description's). `flags`: access mode and O_NONBLOCK.
-    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall &call);
+    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall& call);
     // An anonymous file holding one reference for its module.
-    Result<ModuleFile *> create_anonymous(u16 owner, ModuleFileOperations &operations, void *private_data, u32 flags,
-                                          std::string_view name);
+    Result<ModuleFile*> create_anonymous(
+        u16 owner,
+        ModuleFileOperations& operations,
+        void* private_data,
+        u32 flags,
+        std::string_view name
+    );
     // A reference on a live file; the pointer stays valid until it is put.
-    Result<ModuleFile *> acquire(sched::ModuleFileHandle handle);
-    Status reference(ModuleFile *file);
+    Result<ModuleFile*> acquire(sched::ModuleFileHandle handle);
+    Status reference(ModuleFile* file);
     // Drops a reference; the last calls release (no lock held) and frees the
     // record.
-    Status put(ModuleFile *file);
+    Status put(ModuleFile* file);
     Status put(sched::ModuleFileHandle handle);
-    [[nodiscard]] Result<sched::ModuleFileHandle> handle_of(const ModuleFile *file) const;
+    [[nodiscard]] Result<sched::ModuleFileHandle> handle_of(const ModuleFile* file) const;
     [[nodiscard]] Result<u32> references(sched::ModuleFileHandle handle) const;
     // The file's name (anonymous files) or its region's.
     [[nodiscard]] std::string_view name(sched::ModuleFileHandle handle) const;
@@ -187,7 +211,7 @@ class ModuleFileTable final
 
     [[nodiscard]] Statistics statistics() const;
 
-  private:
+private:
     // A RankedSpinLock on every profile, not a FineLock: FineLock's type
     // follows OK_ARCH_SMP_START, which the kernel defines and the SDK does
     // not, and the distribution's boot glue includes this header (through
@@ -206,6 +230,7 @@ class ModuleFileTable final
         u32 references{};
         std::string_view name{};
     };
+
     struct NodeRecord
     {
         bool used{};
@@ -216,11 +241,13 @@ class ModuleFileTable final
         FixedString<module_name_capacity> name{};
         FixedString<16> number{};
     };
+
     struct DirectoryRecord
     {
         u32 nodes{};
         FixedString<module_name_capacity> name{};
     };
+
     struct SlotRecord
     {
         u32 files{};
@@ -228,14 +255,14 @@ class ModuleFileTable final
         bool unloading{};
     };
 
-    ModuleCharRegion *region_record(const ModuleCharRegion *region, u16 owner);
-    FileRecord *file_record(const ModuleFile *file);
-    const FileRecord *file_record(const ModuleFile *file) const;
-    FileRecord *file_record(sched::ModuleFileHandle handle);
-    FileRecord *allocate_file();
+    ModuleCharRegion* region_record(const ModuleCharRegion* region, u16 owner);
+    FileRecord* file_record(const ModuleFile* file);
+    const FileRecord* file_record(const ModuleFile* file) const;
+    FileRecord* file_record(sched::ModuleFileHandle handle);
+    FileRecord* allocate_file();
     usize root_entries() const;
     void remove_node_locked(usize index);
-    Status finish_put(FileRecord &record, bool last);
+    Status finish_put(FileRecord& record, bool last);
 
     mutable Lock lock_{};
     u32 next_generation_{1};
@@ -264,103 +291,174 @@ struct NodePath
     std::string_view name{};
     bool valid{};
 };
+
 inline NodePath split(std::string_view path)
 {
     const auto slash = path.find('/');
-    if (slash == std::string_view::npos) return {{}, path, module_node_component(path)};
+    if (slash == std::string_view::npos)
+    {
+        return {{}, path, module_node_component(path)};
+    }
     const auto directory = path.substr(0, slash), name = path.substr(slash + 1);
     return {directory, name, module_node_component(directory) && module_node_component(name)};
 }
 } // namespace module_file_detail
+
 using module_file_detail::NodePath;
 
-inline ModuleCharRegion *ModuleFileTable::region_record(const ModuleCharRegion *region, u16 owner)
+inline ModuleCharRegion* ModuleFileTable::region_record(const ModuleCharRegion* region, u16 owner)
 {
-    for (auto &record : regions_)
-        if (&record == region && record.used && record.owner == owner) return &record;
+    for (auto& record : regions_)
+    {
+        if (&record == region && record.used && record.owner == owner)
+        {
+            return &record;
+        }
+    }
     return nullptr;
 }
 
-inline ModuleFileTable::FileRecord *ModuleFileTable::file_record(const ModuleFile *file)
+inline ModuleFileTable::FileRecord* ModuleFileTable::file_record(const ModuleFile* file)
 {
-    return const_cast<FileRecord *>(static_cast<const ModuleFileTable *>(this)->file_record(file));
+    return const_cast<FileRecord*>(static_cast<const ModuleFileTable*>(this)->file_record(file));
 }
 
-inline const ModuleFileTable::FileRecord *ModuleFileTable::file_record(const ModuleFile *file) const
+inline const ModuleFileTable::FileRecord* ModuleFileTable::file_record(const ModuleFile* file) const
 {
     const auto address = reinterpret_cast<uptr>(file), base = reinterpret_cast<uptr>(files_.data());
-    if (address < base || address >= base + sizeof(files_) || (address - base) % sizeof(FileRecord)) return nullptr;
-    const auto &record = files_[(address - base) / sizeof(FileRecord)];
+    if (address < base || address >= base + sizeof(files_) || (address - base) % sizeof(FileRecord))
+    {
+        return nullptr;
+    }
+    const auto& record = files_[(address - base) / sizeof(FileRecord)];
     return record.used ? &record : nullptr;
 }
 
-inline ModuleFileTable::FileRecord *ModuleFileTable::file_record(sched::ModuleFileHandle handle)
+inline ModuleFileTable::FileRecord* ModuleFileTable::file_record(sched::ModuleFileHandle handle)
 {
-    if (!handle || handle.slot >= files_.size()) return nullptr;
-    auto &record = files_[handle.slot];
+    if (!handle || handle.slot >= files_.size())
+    {
+        return nullptr;
+    }
+    auto& record = files_[handle.slot];
     return record.used && record.generation == handle.generation ? &record : nullptr;
 }
 
-inline ModuleFileTable::FileRecord *ModuleFileTable::allocate_file()
+inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file()
 {
-    for (auto &record : files_)
+    for (auto& record : files_)
+    {
         if (!record.used)
         {
             record = {};
             record.used = true;
             record.generation = next_generation_++;
-            if (!next_generation_) next_generation_ = 1;
+            if (!next_generation_)
+            {
+                next_generation_ = 1;
+            }
             return &record;
         }
+    }
     return nullptr;
 }
 
 inline usize ModuleFileTable::root_entries() const
 {
     usize count = 0;
-    for (const auto &node : nodes_) count += node.used && node.directory < 0;
-    for (const auto &directory : directories_) count += directory.nodes != 0;
+    for (const auto& node : nodes_)
+    {
+        count += node.used && node.directory < 0;
+    }
+    for (const auto& directory : directories_)
+    {
+        count += directory.nodes != 0;
+    }
     return count;
 }
 
-inline Result<ModuleCharRegion *> ModuleFileTable::register_region(u16 owner, u32 major, u32 first_minor, u32 count,
-                                                            std::string_view name, ModuleFileOperations &operations,
-                                                            void *driver_data)
+inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
+    u16 owner,
+    u32 major,
+    u32 first_minor,
+    u32 count,
+    std::string_view name,
+    ModuleFileOperations& operations,
+    void* driver_data
+)
 {
-    if (owner >= slots_.size()) return Status::denied("region owner is not a module slot");
+    if (owner >= slots_.size())
+    {
+        return Status::denied("region owner is not a module slot");
+    }
     if (count == 0 || count > 256 || first_minor > 0xfffffU - count + 1)
+    {
         return Status::invalid_argument("a region holds 1 to 256 minors");
-    if (major > 511 || kernel_owned_major(major)) return Status::denied("major is not available to modules");
-    if (name.empty() || name.size() >= module_name_capacity) return Status::invalid_argument("region name length");
+    }
+    if (major > 511 || kernel_owned_major(major))
+    {
+        return Status::denied("major is not available to modules");
+    }
+    if (name.empty() || name.size() >= module_name_capacity)
+    {
+        return Status::invalid_argument("region name length");
+    }
     const Guard guard(lock_);
-    if (slots_[owner].unloading) return Status::busy("module is unloading");
-    const auto overlaps = [&](u32 candidate) {
-        for (const auto &region : regions_)
-            if (region.used && region.major == candidate && first_minor < region.first_minor + region.count &&
-                region.first_minor < first_minor + count)
+    if (slots_[owner].unloading)
+    {
+        return Status::busy("module is unloading");
+    }
+    const auto overlaps = [&](u32 candidate)
+    {
+        for (const auto& region : regions_)
+        {
+            if (region.used && region.major == candidate && first_minor < region.first_minor + region.count
+                && region.first_minor < first_minor + count)
+            {
                 return true;
+            }
+        }
         return false;
     };
     if (major == 0)
     {
-        for (u32 candidate = module_file_detail::dynamic_first; candidate >= module_file_detail::dynamic_last && !major; --candidate)
+        for (u32 candidate = module_file_detail::dynamic_first; candidate >= module_file_detail::dynamic_last && !major;
+             --candidate)
         {
-            if (kernel_owned_major(candidate)) continue;
+            if (kernel_owned_major(candidate))
+            {
+                continue;
+            }
             bool taken = false;
-            for (const auto &region : regions_) taken |= region.used && region.major == candidate;
-            if (!taken) major = candidate;
+            for (const auto& region : regions_)
+            {
+                taken |= region.used && region.major == candidate;
+            }
+            if (!taken)
+            {
+                major = candidate;
+            }
         }
-        if (!major) return Status::no_space("no dynamic character major is free");
+        if (!major)
+        {
+            return Status::no_space("no dynamic character major is free");
+        }
     }
     else if (overlaps(major))
+    {
         return Status::already_exists("the minor range overlaps a registered region");
-    for (auto &region : regions_)
+    }
+    for (auto& region : regions_)
+    {
         if (!region.used)
         {
             region = {};
             region.used = true;
             region.generation = next_generation_++;
-            if (!next_generation_) next_generation_ = 1;
+            if (!next_generation_)
+            {
+                next_generation_ = 1;
+            }
             region.owner = owner;
             region.major = major;
             region.first_minor = first_minor;
@@ -372,86 +470,150 @@ inline Result<ModuleCharRegion *> ModuleFileTable::register_region(u16 owner, u3
             ++statistics_.regions;
             return &region;
         }
+    }
     return Status::overflow("module character region table is full");
 }
 
 inline void ModuleFileTable::remove_node_locked(usize index)
 {
-    auto &node = nodes_[index];
-    if (node.directory >= 0) --directories_[static_cast<usize>(node.directory)].nodes;
+    auto& node = nodes_[index];
+    if (node.directory >= 0)
+    {
+        --directories_[static_cast<usize>(node.directory)].nodes;
+    }
     node = {};
     --statistics_.nodes;
 }
 
-inline Status ModuleFileTable::unregister_region(u16 owner, ModuleCharRegion *region)
+inline Status ModuleFileTable::unregister_region(u16 owner, ModuleCharRegion* region)
 {
     const Guard guard(lock_);
-    auto *record = region_record(region, owner);
-    if (!record) return Status::invalid_argument("not a region of this module");
-    if (record->open_files) return Status::busy("a file of the region is open");
+    auto* record = region_record(region, owner);
+    if (!record)
+    {
+        return Status::invalid_argument("not a region of this module");
+    }
+    if (record->open_files)
+    {
+        return Status::busy("a file of the region is open");
+    }
     const auto index = static_cast<u16>(record - regions_.data());
     for (usize node = 0; node < nodes_.size(); ++node)
-        if (nodes_[node].used && nodes_[node].region == index) remove_node_locked(node);
+    {
+        if (nodes_[node].used && nodes_[node].region == index)
+        {
+            remove_node_locked(node);
+        }
+    }
     *record = {};
     --slots_[owner].regions;
     --statistics_.regions;
     return Status::success();
 }
 
-inline Result<u32> ModuleFileTable::region_major(const ModuleCharRegion *region) const
+inline Result<u32> ModuleFileTable::region_major(const ModuleCharRegion* region) const
 {
     const Guard guard(lock_);
-    for (const auto &record : regions_)
-        if (&record == region && record.used) return record.major;
+    for (const auto& record : regions_)
+    {
+        if (&record == region && record.used)
+        {
+            return record.major;
+        }
+    }
     return Status::invalid_argument("not a registered region");
 }
 
-inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion *region, u32 minor, std::string_view path, u32 mode)
+inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion* region, u32 minor, std::string_view path, u32 mode)
 {
     const auto parts = module_file_detail::split(path);
-    if (!parts.valid) return Status::invalid_argument("node path is NAME or DIR/NAME of [A-Za-z0-9_.-]");
+    if (!parts.valid)
+    {
+        return Status::invalid_argument("node path is NAME or DIR/NAME of [A-Za-z0-9_.-]");
+    }
     const Guard guard(lock_);
-    auto *record = region_record(region, owner);
-    if (!record) return Status::invalid_argument("not a region of this module");
+    auto* record = region_record(region, owner);
+    if (!record)
+    {
+        return Status::invalid_argument("not a region of this module");
+    }
     if (minor < record->first_minor || minor - record->first_minor >= record->count)
+    {
         return Status::invalid_argument("minor is outside the region");
+    }
     const auto index = static_cast<u16>(record - regions_.data());
     i32 directory = -1;
     bool new_directory = false;
     if (!parts.directory.empty())
     {
         for (usize d = 0; d < directories_.size(); ++d)
-            if (directories_[d].nodes && directories_[d].name.view() == parts.directory) directory = static_cast<i32>(d);
+        {
+            if (directories_[d].nodes && directories_[d].name.view() == parts.directory)
+            {
+                directory = static_cast<i32>(d);
+            }
+        }
         if (directory < 0)
         {
             for (usize d = 0; d < directories_.size() && directory < 0; ++d)
-                if (!directories_[d].nodes) directory = static_cast<i32>(d);
-            if (directory < 0) return Status::overflow("module node directory table is full");
+            {
+                if (!directories_[d].nodes)
+                {
+                    directory = static_cast<i32>(d);
+                }
+            }
+            if (directory < 0)
+            {
+                return Status::overflow("module node directory table is full");
+            }
             new_directory = true;
         }
     }
-    for (const auto &node : nodes_)
+    for (const auto& node : nodes_)
     {
-        if (!node.used) continue;
-        if (node.region == index && node.minor == minor) return Status::already_exists("the minor has a node");
-        const bool same_directory = parts.directory.empty() ? node.directory < 0
-            : node.directory >= 0 && directories_[static_cast<usize>(node.directory)].name.view() == parts.directory;
-        if (same_directory && node.name.view() == parts.name) return Status::already_exists("the path has a node");
+        if (!node.used)
+        {
+            continue;
+        }
+        if (node.region == index && node.minor == minor)
+        {
+            return Status::already_exists("the minor has a node");
+        }
+        const bool same_directory =
+            parts.directory.empty()
+                ? node.directory < 0
+                : node.directory >= 0
+                      && directories_[static_cast<usize>(node.directory)].name.view() == parts.directory;
+        if (same_directory && node.name.view() == parts.name)
+        {
+            return Status::already_exists("the path has a node");
+        }
         // A top-level node may not take a directory's name, nor the reverse.
-        if (node.directory < 0 && (node.name.view() == parts.directory)) return Status::already_exists("path is a node");
-        if (parts.directory.empty() && node.directory >= 0 &&
-            directories_[static_cast<usize>(node.directory)].name.view() == parts.name)
+        if (node.directory < 0 && (node.name.view() == parts.directory))
+        {
+            return Status::already_exists("path is a node");
+        }
+        if (parts.directory.empty() && node.directory >= 0
+            && directories_[static_cast<usize>(node.directory)].name.view() == parts.name)
+        {
             return Status::already_exists("path is a directory");
+        }
     }
     if ((parts.directory.empty() || new_directory) && root_entries() >= root_entry_capacity)
+    {
         return Status::overflow("too many top-level module nodes");
-    for (auto &node : nodes_)
+    }
+    for (auto& node : nodes_)
+    {
         if (!node.used)
         {
             if (directory >= 0)
             {
-                auto &entry = directories_[static_cast<usize>(directory)];
-                if (new_directory && !entry.name.assign(parts.directory)) return Status::invalid_argument("directory name");
+                auto& entry = directories_[static_cast<usize>(directory)];
+                if (new_directory && !entry.name.assign(parts.directory))
+                {
+                    return Status::invalid_argument("directory name");
+                }
                 ++entry.nodes;
             }
             node.used = true;
@@ -461,12 +623,18 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion *region, u32
             node.directory = directory;
             static_cast<void>(node.name.assign(parts.name));
             node.number = {};
-            const auto decimal = [&](u32 value) {
+            const auto decimal = [&](u32 value)
+            {
                 char digits[10];
                 usize count = 0;
-                do digits[count++] = static_cast<char>('0' + value % 10);
-                while ((value /= 10) != 0);
-                while (count) static_cast<void>(node.number.append(digits[--count]));
+                do
+                {
+                    digits[count++] = static_cast<char>('0' + value % 10);
+                } while ((value /= 10) != 0);
+                while (count)
+                {
+                    static_cast<void>(node.number.append(digits[--count]));
+                }
             };
             decimal(record->major);
             static_cast<void>(node.number.append(':'));
@@ -474,48 +642,73 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion *region, u32
             ++statistics_.nodes;
             return Status::success();
         }
+    }
     return Status::overflow("module node table is full");
 }
 
-inline Status ModuleFileTable::remove_node(u16 owner, ModuleCharRegion *region, u32 minor)
+inline Status ModuleFileTable::remove_node(u16 owner, ModuleCharRegion* region, u32 minor)
 {
     const Guard guard(lock_);
-    auto *record = region_record(region, owner);
-    if (!record) return Status::invalid_argument("not a region of this module");
+    auto* record = region_record(region, owner);
+    if (!record)
+    {
+        return Status::invalid_argument("not a region of this module");
+    }
     const auto index = static_cast<u16>(record - regions_.data());
     for (usize node = 0; node < nodes_.size(); ++node)
+    {
         if (nodes_[node].used && nodes_[node].region == index && nodes_[node].minor == minor)
         {
             remove_node_locked(node);
             return Status::success();
         }
+    }
     return Status::not_found("the minor has no node");
 }
 
-inline Status ModuleFileTable::set_sysfs(u16 owner, ModuleCharRegion *region, const ModuleSysfsDevice &device)
+inline Status ModuleFileTable::set_sysfs(u16 owner, ModuleCharRegion* region, const ModuleSysfsDevice& device)
 {
     const bool pci = device.bus == ModuleBus::pci;
     if (device.bus != ModuleBus::pci && device.bus != ModuleBus::virtio && device.bus != ModuleBus::platform)
+    {
         return Status::invalid_argument("unknown bus");
-    if (device.name.empty() || device.name.size() >= module_name_capacity || (!pci && !module_node_component(device.name)) ||
-        device.driver.size() >= module_name_capacity || (!device.driver.empty() && !module_node_component(device.driver)))
+    }
+    if (device.name.empty() || device.name.size() >= module_name_capacity
+        || (!pci && !module_node_component(device.name)) || device.driver.size() >= module_name_capacity
+        || (!device.driver.empty() && !module_node_component(device.driver)))
+    {
         return Status::invalid_argument("device or driver name");
+    }
     if (pci)
     {
         // "dddd:bb:ss.f", hex digits.
         const auto name = device.name;
         const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
         if (name.size() != 12 || name[4] != ':' || name[7] != ':' || name[10] != '.')
+        {
             return Status::invalid_argument("PCI slot name is dddd:bb:ss.f");
+        }
         for (usize i = 0; i < name.size(); ++i)
-            if (i != 4 && i != 7 && i != 10 && !hex(name[i])) return Status::invalid_argument("PCI slot name digits");
+        {
+            if (i != 4 && i != 7 && i != 10 && !hex(name[i]))
+            {
+                return Status::invalid_argument("PCI slot name digits");
+            }
+        }
     }
     const Guard guard(lock_);
-    auto *record = region_record(region, owner);
-    if (!record) return Status::invalid_argument("not a region of this module");
-    for (const auto &other : regions_)
+    auto* record = region_record(region, owner);
+    if (!record)
+    {
+        return Status::invalid_argument("not a region of this module");
+    }
+    for (const auto& other : regions_)
+    {
         if (&other != record && other.used && other.has_sysfs && other.sysfs.name == device.name)
+        {
             return Status::already_exists("another region describes this device");
+        }
+    }
     record->sysfs = device;
     record->has_sysfs = true;
     return Status::success();
@@ -523,31 +716,46 @@ inline Status ModuleFileTable::set_sysfs(u16 owner, ModuleCharRegion *region, co
 
 inline ModuleFileTable::NodeView ModuleFileTable::node(u16 index) const
 {
-    if (index >= nodes_.size()) return {};
+    if (index >= nodes_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
-    const auto &node = nodes_[index];
-    if (!node.used) return {};
-    const auto &region = regions_[node.region];
+    const auto& node = nodes_[index];
+    if (!node.used)
+    {
+        return {};
+    }
+    const auto& region = regions_[node.region];
     return {true, node.region, region.major, node.minor, node.mode, node.directory, node.name};
 }
 
 inline ModuleFileTable::DirectoryView ModuleFileTable::directory(u16 index) const
 {
-    if (index >= directories_.size()) return {};
+    if (index >= directories_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
     return directories_[index].nodes ? DirectoryView{true, directories_[index].name} : DirectoryView{};
 }
 
 inline std::string_view ModuleFileTable::node_name(u16 index) const
 {
-    if (index >= nodes_.size()) return {};
+    if (index >= nodes_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
     return nodes_[index].used ? nodes_[index].name.view() : std::string_view{};
 }
 
 inline std::string_view ModuleFileTable::directory_name(u16 index) const
 {
-    if (index >= directories_.size()) return {};
+    if (index >= directories_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
     return directories_[index].nodes ? directories_[index].name.view() : std::string_view{};
 }
@@ -556,8 +764,12 @@ inline std::optional<u16> ModuleFileTable::find_node(i32 directory, std::string_
 {
     const Guard guard(lock_);
     for (usize index = 0; index < nodes_.size(); ++index)
+    {
         if (nodes_[index].used && nodes_[index].directory == directory && nodes_[index].name.view() == name)
+        {
             return static_cast<u16>(index);
+        }
+    }
     return std::nullopt;
 }
 
@@ -565,23 +777,37 @@ inline std::optional<u16> ModuleFileTable::find_directory(std::string_view name)
 {
     const Guard guard(lock_);
     for (usize index = 0; index < directories_.size(); ++index)
-        if (directories_[index].nodes && directories_[index].name.view() == name) return static_cast<u16>(index);
+    {
+        if (directories_[index].nodes && directories_[index].name.view() == name)
+        {
+            return static_cast<u16>(index);
+        }
+    }
     return std::nullopt;
 }
 
 inline ModuleFileTable::SysfsView ModuleFileTable::sysfs(u16 region) const
 {
     SysfsView view{};
-    if (region >= regions_.size()) return view;
+    if (region >= regions_.size())
+    {
+        return view;
+    }
     const Guard guard(lock_);
-    const auto &record = regions_[region];
-    if (!record.used || !record.has_sysfs) return view;
+    const auto& record = regions_[region];
+    if (!record.used || !record.has_sysfs)
+    {
+        return view;
+    }
     view.used = true;
     view.major = record.major;
     view.device = record.sysfs;
-    for (const auto &node : nodes_)
+    for (const auto& node : nodes_)
     {
-        if (!node.used || node.region != region) continue;
+        if (!node.used || node.region != region)
+        {
+            continue;
+        }
         const auto at = view.nodes++;
         view.minors[at] = node.minor;
         view.names[at] = node.name;
@@ -597,16 +823,25 @@ inline ModuleFileTable::SysfsView ModuleFileTable::sysfs(u16 region) const
 
 inline ModuleFileTable::SysfsRegion ModuleFileTable::sysfs_region(u16 region) const
 {
-    if (region >= regions_.size()) return {};
+    if (region >= regions_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
-    const auto &record = regions_[region];
-    if (!record.used || !record.has_sysfs) return {};
+    const auto& record = regions_[region];
+    if (!record.used || !record.has_sysfs)
+    {
+        return {};
+    }
     return {true, record.major, record.sysfs};
 }
 
 inline std::string_view ModuleFileTable::node_number(u16 index) const
 {
-    if (index >= nodes_.size()) return {};
+    if (index >= nodes_.size())
+    {
+        return {};
+    }
     const Guard guard(lock_);
     return nodes_[index].used ? nodes_[index].number.view() : std::string_view{};
 }
@@ -616,41 +851,60 @@ inline std::optional<u16> ModuleFileTable::region_of_device(u32 major, u32 minor
     const Guard guard(lock_);
     for (usize node = 0; node < nodes_.size(); ++node)
     {
-        if (!nodes_[node].used) continue;
-        const auto &region = regions_[nodes_[node].region];
-        if (region.major == major && nodes_[node].minor == minor && region.has_sysfs) return nodes_[node].region;
+        if (!nodes_[node].used)
+        {
+            continue;
+        }
+        const auto& region = regions_[nodes_[node].region];
+        if (region.major == major && nodes_[node].minor == minor && region.has_sysfs)
+        {
+            return nodes_[node].region;
+        }
     }
     return std::nullopt;
 }
 
-inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 flags, const ModuleCall &call)
+inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 flags, const ModuleCall& call)
 {
-    if (node >= nodes_.size()) return Status::no_device("not a module node");
-    FileRecord *record{};
-    ModuleFileOperations *operations{};
+    if (node >= nodes_.size())
+    {
+        return Status::no_device("not a module node");
+    }
+    FileRecord* record{};
+    ModuleFileOperations* operations{};
     {
         const Guard guard(lock_);
-        const auto &entry = nodes_[node];
+        const auto& entry = nodes_[node];
         if (!entry.used || !regions_[entry.region].used)
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module node was withdrawn");
         }
-        auto &region = regions_[entry.region];
+        auto& region = regions_[entry.region];
         if (slots_[region.owner].unloading)
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module is unloading");
         }
         record = allocate_file();
-        if (!record) return Status::system_file_limit("module file table is full");
+        if (!record)
+        {
+            return Status::system_file_limit("module file table is full");
+        }
         operations = region.operations;
         record->owner = region.owner;
         record->region = entry.region;
         record->references = 1;
         record->name = region.name;
-        record->file = {operations, nullptr, region.driver_data, region.major, entry.minor,
-                        flags & (module_file_detail::access_mask | module_file_detail::nonblock), 0};
+        record->file = {
+            operations,
+            nullptr,
+            region.driver_data,
+            region.major,
+            entry.minor,
+            flags & (module_file_detail::access_mask | module_file_detail::nonblock),
+            0
+        };
         ++region.open_files;
         ++slots_[region.owner].files;
         ++statistics_.files;
@@ -673,50 +927,87 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
     return handle;
 }
 
-inline Result<ModuleFile *> ModuleFileTable::create_anonymous(u16 owner, ModuleFileOperations &operations, void *private_data,
-                                                       u32 flags, std::string_view name)
+inline Result<ModuleFile*> ModuleFileTable::create_anonymous(
+    u16 owner,
+    ModuleFileOperations& operations,
+    void* private_data,
+    u32 flags,
+    std::string_view name
+)
 {
-    if (owner >= slots_.size()) return Status::denied("file owner is not a module slot");
-    if (name.size() >= module_name_capacity) return Status::invalid_argument("anonymous file name length");
+    if (owner >= slots_.size())
+    {
+        return Status::denied("file owner is not a module slot");
+    }
+    if (name.size() >= module_name_capacity)
+    {
+        return Status::invalid_argument("anonymous file name length");
+    }
     const Guard guard(lock_);
-    if (slots_[owner].unloading) return Status::busy("module is unloading");
-    auto *record = allocate_file();
-    if (!record) return Status::system_file_limit("module file table is full");
+    if (slots_[owner].unloading)
+    {
+        return Status::busy("module is unloading");
+    }
+    auto* record = allocate_file();
+    if (!record)
+    {
+        return Status::system_file_limit("module file table is full");
+    }
     record->owner = owner;
     record->references = 1;
     record->name = name;
-    record->file = {&operations, private_data, nullptr, 0, 0, flags & (module_file_detail::access_mask | module_file_detail::nonblock), 0};
+    record->file = {
+        &operations,
+        private_data,
+        nullptr,
+        0,
+        0,
+        flags & (module_file_detail::access_mask | module_file_detail::nonblock),
+        0
+    };
     ++slots_[owner].files;
     ++statistics_.files;
     ++statistics_.anonymous;
     return &record->file;
 }
 
-inline Result<ModuleFile *> ModuleFileTable::acquire(sched::ModuleFileHandle handle)
+inline Result<ModuleFile*> ModuleFileTable::acquire(sched::ModuleFileHandle handle)
 {
     const Guard guard(lock_);
-    auto *record = file_record(handle);
-    if (!record || record->releasing || !record->references) return Status::bad_descriptor("module file is gone");
+    auto* record = file_record(handle);
+    if (!record || record->releasing || !record->references)
+    {
+        return Status::bad_descriptor("module file is gone");
+    }
     ++record->references;
     return &record->file;
 }
 
-inline Status ModuleFileTable::reference(ModuleFile *file)
+inline Status ModuleFileTable::reference(ModuleFile* file)
 {
     const Guard guard(lock_);
-    auto *record = file_record(file);
-    if (!record || record->releasing || !record->references) return Status::invalid_argument("not a live module file");
+    auto* record = file_record(file);
+    if (!record || record->releasing || !record->references)
+    {
+        return Status::invalid_argument("not a live module file");
+    }
     ++record->references;
     return Status::success();
 }
 
-inline Status ModuleFileTable::finish_put(FileRecord &record, bool last)
+inline Status ModuleFileTable::finish_put(FileRecord& record, bool last)
 {
-    if (!last) return Status::success();
+    if (!last)
+    {
+        return Status::success();
+    }
     // The last reference: release with no lock held, then free the record.
     record.file.operations->release(record.file);
     const Guard guard(lock_);
-    if (record.region != no_region) --regions_[record.region].open_files;
+    if (record.region != no_region)
+    {
+        --regions_[record.region].open_files;
+    }
     --slots_[record.owner].files;
     --statistics_.files;
     ++statistics_.releases;
@@ -724,14 +1015,17 @@ inline Status ModuleFileTable::finish_put(FileRecord &record, bool last)
     return Status::success();
 }
 
-inline Status ModuleFileTable::put(ModuleFile *file)
+inline Status ModuleFileTable::put(ModuleFile* file)
 {
-    FileRecord *record{};
+    FileRecord* record{};
     bool last{};
     {
         const Guard guard(lock_);
         record = file_record(file);
-        if (!record || record->releasing || !record->references) return Status::invalid_argument("not a live module file");
+        if (!record || record->releasing || !record->references)
+        {
+            return Status::invalid_argument("not a live module file");
+        }
         last = --record->references == 0;
         record->releasing = last;
     }
@@ -740,67 +1034,91 @@ inline Status ModuleFileTable::put(ModuleFile *file)
 
 inline Status ModuleFileTable::put(sched::ModuleFileHandle handle)
 {
-    FileRecord *record{};
+    FileRecord* record{};
     bool last{};
     {
         const Guard guard(lock_);
         record = file_record(handle);
-        if (!record || record->releasing || !record->references) return Status::bad_descriptor("module file is gone");
+        if (!record || record->releasing || !record->references)
+        {
+            return Status::bad_descriptor("module file is gone");
+        }
         last = --record->references == 0;
         record->releasing = last;
     }
     return finish_put(*record, last);
 }
 
-inline Result<sched::ModuleFileHandle> ModuleFileTable::handle_of(const ModuleFile *file) const
+inline Result<sched::ModuleFileHandle> ModuleFileTable::handle_of(const ModuleFile* file) const
 {
     const Guard guard(lock_);
-    const auto *record = file_record(file);
-    if (!record || record->releasing) return Status::invalid_argument("not a live module file");
+    const auto* record = file_record(file);
+    if (!record || record->releasing)
+    {
+        return Status::invalid_argument("not a live module file");
+    }
     return sched::ModuleFileHandle{static_cast<u16>(record - files_.data()), record->generation};
 }
 
 inline Result<u32> ModuleFileTable::references(sched::ModuleFileHandle handle) const
 {
     const Guard guard(lock_);
-    auto *record = const_cast<ModuleFileTable *>(this)->file_record(handle);
-    if (!record) return Status::not_found("module file is gone");
+    auto* record = const_cast<ModuleFileTable*>(this)->file_record(handle);
+    if (!record)
+    {
+        return Status::not_found("module file is gone");
+    }
     return record->references;
 }
 
 inline std::string_view ModuleFileTable::name(sched::ModuleFileHandle handle) const
 {
     const Guard guard(lock_);
-    const auto *record = const_cast<ModuleFileTable *>(this)->file_record(handle);
+    const auto* record = const_cast<ModuleFileTable*>(this)->file_record(handle);
     return record ? record->name : std::string_view{};
 }
 
 inline Status ModuleFileTable::begin_unload(u16 slot)
 {
-    if (slot >= slots_.size()) return Status::invalid_argument("not a module slot");
+    if (slot >= slots_.size())
+    {
+        return Status::invalid_argument("not a module slot");
+    }
     const Guard guard(lock_);
-    if (slots_[slot].files) return Status::busy("native module files are open");
+    if (slots_[slot].files)
+    {
+        return Status::busy("native module files are open");
+    }
     slots_[slot].unloading = true;
     return Status::success();
 }
 
 inline void ModuleFileTable::end_unload(u16 slot)
 {
-    if (slot >= slots_.size()) return;
+    if (slot >= slots_.size())
+    {
+        return;
+    }
     const Guard guard(lock_);
     slots_[slot].unloading = false;
 }
 
 inline usize ModuleFileTable::regions_of(u16 slot) const
 {
-    if (slot >= slots_.size()) return 0;
+    if (slot >= slots_.size())
+    {
+        return 0;
+    }
     const Guard guard(lock_);
     return slots_[slot].regions;
 }
 
 inline usize ModuleFileTable::files_of(u16 slot) const
 {
-    if (slot >= slots_.size()) return 0;
+    if (slot >= slots_.size())
+    {
+        return 0;
+    }
     const Guard guard(lock_);
     return slots_[slot].files;
 }
@@ -815,22 +1133,26 @@ inline ModuleFileTable::Statistics ModuleFileTable::statistics() const
 namespace ok::posix
 {
 class PosixService;
-}
+} // namespace ok::posix
+
 namespace ok::sched
 {
 class SchedulerState;
-}
+} // namespace ok::sched
+
 namespace ok
 {
 // The POSIX service and scheduler the module file exports use for the
 // calling process's descriptors and wakes (Kernel::boot binds them).
 struct ModuleFileBinding
 {
-    posix::PosixService *posix{};
-    sched::SchedulerState *scheduler{};
+    posix::PosixService* posix{};
+    sched::SchedulerState* scheduler{};
 };
+
 OK_KERNEL_STATE ModuleFileBinding module_file_binding OK_KERNEL_STATE_INIT({});
-inline void bind_module_files(posix::PosixService &posix, sched::SchedulerState &scheduler)
+
+inline void bind_module_files(posix::PosixService& posix, sched::SchedulerState& scheduler)
 {
     module_file_binding = {&posix, &scheduler};
 }

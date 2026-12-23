@@ -31,7 +31,7 @@ struct SlabAccounting
     std::array<SlabClassAccounting, 7> classes{};
     usize large_allocations{};
     usize large_pages{};
-    usize pages{};      // All frames charged to the allocator.
+    usize pages{}; // All frames charged to the allocator.
     usize peak_pages{};
     std::array<u64, allocation_context_count> allocations{};
     u64 releases{};
@@ -57,31 +57,34 @@ struct SlabAccounting
 // misaligned and double releases fail without changing any state.
 class SlabAllocator final : private NonCopyable
 {
-  public:
+public:
     static constexpr std::array<usize, 7> size_classes{16, 32, 64, 128, 256, 512, 1024};
     static constexpr usize large_threshold = size_classes.back();
 
-    Status initialize(FrameAllocator &frames, usize page_limit, usize reserve_frames);
-    Result<void *> allocate(usize size, ChargeAccount &owner, AllocationContext context = AllocationContext::kernel);
-    Status release(void *object, usize size, ChargeAccount &owner);
+    Status initialize(FrameAllocator& frames, usize page_limit, usize reserve_frames);
+    Result<void*> allocate(usize size, ChargeAccount& owner, AllocationContext context = AllocationContext::kernel);
+    Status release(void* object, usize size, ChargeAccount& owner);
 
     [[nodiscard]] bool initialized() const
     {
         return frames_ != nullptr;
     }
+
     [[nodiscard]] usize reserve_frames() const
     {
         return reserve_;
     }
-    [[nodiscard]] const ChargeAccount &page_account() const
+
+    [[nodiscard]] const ChargeAccount& page_account() const
     {
         return pages_;
     }
+
     [[nodiscard]] SlabAccounting accounting() const;
     // Bytes an allocation of `size` charges to its owner; zero when unsupported.
     [[nodiscard]] usize charge_for(usize size) const;
 
-  private:
+private:
     struct Class
     {
         uptr partial{}; // Head of the doubly linked list of pages with free slots.
@@ -93,18 +96,18 @@ class SlabAllocator final : private NonCopyable
     using Guard = Lock::Guard;
 
     [[nodiscard]] static usize class_index(usize size);
-    Result<void *> allocate_locked(usize size, ChargeAccount &owner, AllocationContext context);
-    Status release_locked(void *object, usize size, ChargeAccount &owner);
+    Result<void*> allocate_locked(usize size, ChargeAccount& owner, AllocationContext context);
+    Status release_locked(void* object, usize size, ChargeAccount& owner);
     Result<uptr> new_page(usize index, AllocationContext context);
     Status reserve_frames_for(usize count, AllocationContext context) const;
     Result<PhysicalFrame> owned_page(uptr address, PageKind kind) const;
     void unlink(usize index, uptr page);
     void push(usize index, uptr page);
-    Result<void *> allocate_large(usize size, ChargeAccount &owner, AllocationContext context);
-    Status release_large(void *object, usize size, ChargeAccount &owner);
+    Result<void*> allocate_large(usize size, ChargeAccount& owner, AllocationContext context);
+    Status release_large(void* object, usize size, ChargeAccount& owner);
 
     mutable Lock lock_{};
-    FrameAllocator *frames_{};
+    FrameAllocator* frames_{};
     usize reserve_{};
     ChargeAccount pages_{};
     std::array<Class, size_classes.size()> classes_{};

@@ -1,9 +1,11 @@
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
 #include <unistd.h>
 #define CHECK(x)                                                                                                       \
     do                                                                                                                 \
@@ -15,70 +17,89 @@
         }                                                                                                              \
     } while (0)
 using namespace ok;
+
 class FileDevice final : public driver::BlockDevice
 {
-  public:
-    explicit FileDevice(const char *path)
+public:
+    explicit FileDevice(const char* path)
     {
         file = std::fopen(path, "r+b");
         CHECK(file);
         std::fseek(file, 0, SEEK_END);
         size = std::ftell(file);
     }
+
     ~FileDevice() override
     {
         std::fclose(file);
     }
+
     driver::BlockGeometry geometry() const override
     {
         return {size / 512, 512, true};
     }
+
     Status read_blocks(u64 first, std::span<std::byte> out) override
     {
         if (first > size / 512 || out.size() % 512 || out.size() > size - first * 512)
+        {
             return Status::fault();
-        if (std::fseek(file, static_cast<long>(first * 512), SEEK_SET) ||
-            std::fread(out.data(), 1, out.size(), file) != out.size())
+        }
+        if (std::fseek(file, static_cast<long>(first * 512), SEEK_SET)
+            || std::fread(out.data(), 1, out.size(), file) != out.size())
+        {
             return Status::fault();
+        }
         return Status::success();
     }
+
     Status write_blocks(u64 first, std::span<const std::byte> in) override
     {
         if (first > size / 512 || in.size() % 512 || in.size() > size - first * 512)
+        {
             return Status::fault();
-        if (std::fseek(file, static_cast<long>(first * 512), SEEK_SET) ||
-            std::fwrite(in.data(), 1, in.size(), file) != in.size())
+        }
+        if (std::fseek(file, static_cast<long>(first * 512), SEEK_SET)
+            || std::fwrite(in.data(), 1, in.size(), file) != in.size())
+        {
             return Status::fault();
+        }
         return Status::success();
     }
+
     Status flush() override
     {
         return !std::fflush(file) && !::fsync(::fileno(file)) ? Status::success() : Status::fault();
     }
 
-  private:
-    std::FILE *file;
+private:
+    std::FILE* file;
     u64 size;
 };
-std::span<const std::byte> bytes(const char *s)
+
+std::span<const std::byte> bytes(const char* s)
 {
-    return {reinterpret_cast<const std::byte *>(s), std::strlen(s)};
+    return {reinterpret_cast<const std::byte*>(s), std::strlen(s)};
 }
-void check_content(fs::Node &node, const char *expected)
+
+void check_content(fs::Node& node, const char* expected)
 {
     auto value = node.read(0, fs::max_file_data);
     CHECK(value && value.value().size == std::strlen(expected));
     CHECK(std::memcmp(value.value().data.data(), expected, value.value().size) == 0);
 }
-void symlink_content(fs::Node &parent, const char *name, usize length, char fill, bool owned = false)
+
+void symlink_content(fs::Node& parent, const char* name, usize length, char fill, bool owned = false)
 {
-    auto *link = parent.lookup(name);
+    auto* link = parent.lookup(name);
     CHECK(link && link->metadata().type == fs::NodeType::symlink);
     const auto metadata = link->metadata();
     CHECK(metadata.size == length && metadata.mode == (fs::mode_symlink | 0777));
     CHECK(metadata.blocks == (length < 60 ? 0 : metadata.block_size / 512));
     if (owned)
+    {
         CHECK(metadata.uid == 0x12345678 && metadata.gid == 0x87654321);
+    }
     const std::string target(length, fill);
     check_content(*link, target.c_str());
     auto part = link->read(length - 1, 16);
@@ -89,7 +110,8 @@ void symlink_content(fs::Node &parent, const char *name, usize length, char fill
     CHECK(part && part.value().size == 0);
     CHECK(!link->write(0, bytes("overwrite")) && !link->truncate(0));
 }
-void symlinks(fs::Node &root, bool write)
+
+void symlinks(fs::Node& root, bool write)
 {
     const auto block_size = root.metadata().block_size;
     for (const auto length : {usize{1}, usize{59}, usize{60}, usize{255}, usize{block_size - 1}})
@@ -98,7 +120,9 @@ void symlinks(fs::Node &root, bool write)
         std::snprintf(name, sizeof(name), "s%zu", length);
         const std::string target(length, 's');
         if (write)
+        {
             CHECK(root.create_symlink(name, target, 0x12345678, 0x87654321));
+        }
         symlink_content(root, name, length, 's', true);
     }
     symlink_content(root, "upstream59", 59, 'u');
@@ -108,7 +132,7 @@ void symlinks(fs::Node &root, bool write)
     if (!write)
     {
         CHECK(!root.lookup("legacy-drop"));
-        auto *persistent = root.lookup("symlink-renamed");
+        auto* persistent = root.lookup("symlink-renamed");
         CHECK(persistent && root.lookup("symlink-alias") == persistent && persistent->metadata().link_count == 2);
         check_content(*persistent, "../persist/notes");
         return;
@@ -118,7 +142,7 @@ void symlinks(fs::Node &root, bool write)
     CHECK(!root.create_symlink("nul", std::string_view("a\0b", 3), 0, 0));
     CHECK(!root.create_symlink("oversized", std::string(block_size, 'x'), 0, 0));
     CHECK(root.create_symlink("symlink-original", "../persist/notes", 0, 0));
-    auto *source = root.lookup("symlink-original");
+    auto* source = root.lookup("symlink-original");
     CHECK(source && root.link("symlink-alias", *source));
     CHECK(root.rename("symlink-original", root, "symlink-renamed"));
     CHECK(!root.lookup("symlink-original") && source->metadata().link_count == 2);
@@ -126,7 +150,7 @@ void symlinks(fs::Node &root, bool write)
     {
         const std::string target(length, 't');
         CHECK(root.create_symlink("temporary-link", target, 0, 0));
-        auto *victim = root.lookup("temporary-link");
+        auto* victim = root.lookup("temporary-link");
         CHECK(victim && victim->retain());
         CHECK(root.create_symlink("replacement-link", "replacement", 0, 0));
         CHECK(root.rename("replacement-link", root, "temporary-link"));
@@ -144,27 +168,28 @@ void symlinks(fs::Node &root, bool write)
         CHECK(root.rename("replacement-link", root, "temporary-link"));
         CHECK(root.remove("temporary-link", false));
     }
-    auto *legacy = root.lookup("legacy60");
+    auto* legacy = root.lookup("legacy60");
     CHECK(legacy && root.link("legacy-alias", *legacy));
     CHECK(root.rename("legacy-alias", root, "legacy-renamed"));
     CHECK(root.remove("legacy-renamed", false) && legacy->metadata().link_count == 1);
     symlink_content(root, "legacy-drop", 60, 'l');
-    auto *legacy_drop = root.lookup("legacy-drop");
+    auto* legacy_drop = root.lookup("legacy-drop");
     CHECK(legacy_drop && legacy_drop->retain() && root.remove("legacy-drop", false));
     check_content(*legacy_drop, std::string(60, 'l').c_str());
     CHECK(legacy_drop->release());
 }
-void namespace_mutations(fs::Node &root)
+
+void namespace_mutations(fs::Node& root)
 {
     CHECK(root.create("namespace", fs::NodeType::directory));
-    auto *parent = root.lookup("namespace");
+    auto* parent = root.lookup("namespace");
     CHECK(parent);
     CHECK(parent->create("left", fs::NodeType::directory));
     CHECK(parent->create("right", fs::NodeType::directory));
     auto *left = parent->lookup("left"), *right = parent->lookup("right");
     CHECK(left && right);
     CHECK(left->create("source", fs::NodeType::regular));
-    auto *source = left->lookup("source");
+    auto* source = left->lookup("source");
     CHECK(source && source->retain());
     CHECK(source->write(0, bytes("source")));
     CHECK(left->link("alias", *source));
@@ -173,7 +198,7 @@ void namespace_mutations(fs::Node &root)
     CHECK(left->rename("source", *left, "alias"));
     CHECK(left->lookup("source") == source && left->lookup("alias") == source);
     CHECK(right->create("victim", fs::NodeType::regular));
-    auto *victim = right->lookup("victim");
+    auto* victim = right->lookup("victim");
     CHECK(victim && victim->retain());
     CHECK(victim->write(0, bytes("victim")));
     CHECK(left->rename("source", *right, "victim"));
@@ -199,10 +224,10 @@ void namespace_mutations(fs::Node &root)
     CHECK(source->metadata().link_count == 2);
 
     CHECK(left->create("sub", fs::NodeType::directory));
-    auto *sub = left->lookup("sub");
+    auto* sub = left->lookup("sub");
     CHECK(sub && sub->retain());
     CHECK(sub->create("child", fs::NodeType::directory));
-    auto *child = sub->lookup("child");
+    auto* child = sub->lookup("child");
     CHECK(child && child->retain());
     CHECK(left->metadata().link_count == 3 && right->metadata().link_count == 2);
     CHECK(left->rename("sub", *left, "longer-directory-name"));
@@ -215,7 +240,7 @@ void namespace_mutations(fs::Node &root)
     CHECK(!parent->rename("right", *child, "cycle"));
     CHECK(parent->lookup("right") == right && right->lookup("moved") == sub);
     CHECK(left->create("empty", fs::NodeType::directory));
-    auto *empty = left->lookup("empty");
+    auto* empty = left->lookup("empty");
     CHECK(empty && empty->retain());
     CHECK(right->rename("moved", *left, "empty"));
     CHECK(empty->metadata().link_count == 0 && !empty->directory_path(root));
@@ -224,7 +249,7 @@ void namespace_mutations(fs::Node &root)
     path = child->directory_path(root);
     CHECK(path && path.value().view() == "/namespace/left/empty/child");
     CHECK(right->create("nonempty", fs::NodeType::directory));
-    auto *nonempty = right->lookup("nonempty");
+    auto* nonempty = right->lookup("nonempty");
     CHECK(nonempty);
     CHECK(nonempty->create("file", fs::NodeType::regular));
     CHECK(left->rename("empty", *right, "nonempty").code() == StatusCode::not_empty);
@@ -248,28 +273,38 @@ void namespace_mutations(fs::Node &root)
     CHECK(right->remove("two", true));
     CHECK(right->metadata().link_count == 2);
 }
-void namespace_reopened(fs::Node &root)
+
+void namespace_reopened(fs::Node& root)
 {
-    auto *parent = root.lookup("namespace");
+    auto* parent = root.lookup("namespace");
     CHECK(parent);
     auto *left = parent->lookup("left"), *right = parent->lookup("right");
     CHECK(left && right);
-    auto *durable = right->lookup("durable");
+    auto* durable = right->lookup("durable");
     CHECK(durable && right->lookup("alias") == durable);
     CHECK(durable->metadata().link_count == 2);
     check_content(*durable, "persistent aliases");
     CHECK(!left->lookup("durable") && !right->lookup("remote") && !right->lookup("victim"));
-    auto *sub = left->lookup("empty");
+    auto* sub = left->lookup("empty");
     CHECK(sub && sub->lookup("child"));
     CHECK(sub->lookup("..") == left && sub->metadata().link_count == 3);
     CHECK(left->metadata().link_count == 3 && right->metadata().link_count == 2);
     auto path = sub->lookup("child")->directory_path(root);
     CHECK(path && path.value().view() == "/namespace/left/empty/child");
 }
-int main(int argc, char **argv)
+
+int main(int argc, char** argv)
 {
     testing::ext4_clock::reset();
-    struct LegacyClockGuard { ~LegacyClockGuard() { CHECK(testing::ext4_clock::calls() == 0); } } legacy_clock_guard;
+
+    struct LegacyClockGuard
+    {
+        ~LegacyClockGuard()
+        {
+            CHECK(testing::ext4_clock::calls() == 0);
+        }
+    } legacy_clock_guard;
+
     CHECK(argc == 3);
     FileDevice disk(argv[1]);
     fs::Ext4FileSystem filesystem;
@@ -281,9 +316,11 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!mounted)
+    {
         std::fprintf(stderr, "%.*s\n", int(mounted.message().size()), mounted.message().data());
+    }
     CHECK(mounted);
-    auto *root = filesystem.root();
+    auto* root = filesystem.root();
     CHECK(root);
     if (std::strcmp(argv[2], "readonly") == 0)
     {
@@ -292,7 +329,7 @@ int main(int argc, char **argv)
         CHECK(!root->create_symlink("forbidden", "target", 0, 0));
         symlinks(*root, false);
         CHECK(!root->chmod(0700));
-        auto *directory = root->lookup("persist");
+        auto* directory = root->lookup("persist");
         CHECK(directory && !root->link("forbidden", *directory->lookup("notes")));
         CHECK(!directory->rename("notes", *directory, "renamed"));
         std::puts("PASS read-only ext4 mount rejects mutation");
@@ -300,9 +337,9 @@ int main(int argc, char **argv)
     }
     if (std::strcmp(argv[2], "verify") == 0)
     {
-        auto *dir = root->lookup("persist");
+        auto* dir = root->lookup("persist");
         CHECK(dir);
-        auto *file = dir->lookup("notes");
+        auto* file = dir->lookup("notes");
         CHECK(file);
         auto result = file->read(0, 4096);
         CHECK(result && result.value().size == 4096);
@@ -318,10 +355,10 @@ int main(int argc, char **argv)
         return 0;
     }
     CHECK(root->create("persist", fs::NodeType::directory));
-    auto *dir = root->lookup("persist");
+    auto* dir = root->lookup("persist");
     CHECK(dir);
     CHECK(dir->create("notes", fs::NodeType::regular));
-    auto *file = dir->lookup("notes");
+    auto* file = dir->lookup("notes");
     CHECK(file);
     CHECK(file->write(0, bytes("abcdef")));
     CHECK(file->write(0, bytes("X")));
@@ -334,9 +371,11 @@ int main(int argc, char **argv)
     read = file->read(4000, 4096);
     CHECK(read && read.value().size == 4096);
     for (usize i = 0; i < read.value().size; ++i)
+    {
         CHECK(read.value().data[i] == std::byte{0});
+    }
     CHECK(dir->create("gone", fs::NodeType::regular));
-    auto *gone = dir->lookup("gone");
+    auto* gone = dir->lookup("gone");
     CHECK(gone);
     CHECK(gone->retain());
     CHECK(gone->write(0, bytes("open unlink")));
@@ -346,7 +385,7 @@ int main(int argc, char **argv)
     CHECK(read && read.value().size == 11);
     CHECK(gone->release());
     CHECK(dir->create("sub", fs::NodeType::directory));
-    auto *sub = dir->lookup("sub");
+    auto* sub = dir->lookup("sub");
     CHECK(sub);
     CHECK(sub->create("child", fs::NodeType::regular));
     CHECK(!dir->remove("sub", true));
@@ -357,14 +396,16 @@ int main(int argc, char **argv)
         CHECK(dir->create("reuse", fs::NodeType::regular));
         auto retained = dir->lookup_child_retained("reuse");
         CHECK(retained);
-        auto *n = retained.value();
+        auto* n = retained.value();
         CHECK(n->write(0, bytes("old")));
         CHECK(n->truncate(1));
         CHECK(n->truncate(64));
         read = n->read(1, 63);
         CHECK(read && read.value().size == 63);
         for (usize j = 0; j < 63; ++j)
+        {
             CHECK(read.value().data[j] == std::byte{0});
+        }
         CHECK(dir->remove("reuse", false));
         CHECK(n->release());
     }
@@ -374,16 +415,19 @@ int main(int argc, char **argv)
     {
         auto many = root->create_child_retained("many", {fs::NodeType::directory, 0755, 0, 0});
         CHECK(many);
-        auto *held = many.value();
+        auto* held = many.value();
         constexpr int directories = 8, per_directory = 40;
         std::array<u64, directories * per_directory> inodes{};
         for (int d = 0; d < directories; ++d)
         {
-            char name[8]; std::snprintf(name, sizeof(name), "d%d", d);
-            auto sub = held->create_child_retained(name, {fs::NodeType::directory, 0755, 0, 0}); CHECK(sub);
+            char name[8];
+            std::snprintf(name, sizeof(name), "d%d", d);
+            auto sub = held->create_child_retained(name, {fs::NodeType::directory, 0755, 0, 0});
+            CHECK(sub);
             for (int f = 0; f < per_directory; ++f)
             {
-                char leaf[8]; std::snprintf(leaf, sizeof(leaf), "f%d", f);
+                char leaf[8];
+                std::snprintf(leaf, sizeof(leaf), "f%d", f);
                 auto created = sub.value()->create_child_retained(leaf, {fs::NodeType::regular, 0644, 0, 0});
                 CHECK(created);
                 inodes[d * per_directory + f] = created.value()->query_metadata().value().attributes.inode;
@@ -393,12 +437,16 @@ int main(int argc, char **argv)
         }
         for (int d = 0; d < directories; ++d)
         {
-            char name[8]; std::snprintf(name, sizeof(name), "d%d", d);
-            auto sub = held->lookup_child_retained(name); CHECK(sub);
+            char name[8];
+            std::snprintf(name, sizeof(name), "d%d", d);
+            auto sub = held->lookup_child_retained(name);
+            CHECK(sub);
             for (int f = 0; f < per_directory; ++f)
             {
-                char leaf[8]; std::snprintf(leaf, sizeof(leaf), "f%d", f);
-                auto found = sub.value()->lookup_child_retained(leaf); CHECK(found);
+                char leaf[8];
+                std::snprintf(leaf, sizeof(leaf), "f%d", f);
+                auto found = sub.value()->lookup_child_retained(leaf);
+                CHECK(found);
                 CHECK(found.value()->query_metadata().value().attributes.inode == inodes[d * per_directory + f]);
                 CHECK(found.value()->release());
             }
@@ -411,6 +459,8 @@ int main(int argc, char **argv)
     symlinks(*root, true);
     CHECK(file->sync());
     CHECK(filesystem.sync());
-    std::puts("PASS ext4 write: overwrite, holes, zero write, truncate, open unlink, mkdir/rmdir, inode/block reuse, "
-              "links, replacement, directory topology, inline/extent/direct-block symlinks");
+    std::puts(
+        "PASS ext4 write: overwrite, holes, zero write, truncate, open unlink, mkdir/rmdir, inode/block reuse, "
+        "links, replacement, directory topology, inline/extent/direct-block symlinks"
+    );
 }

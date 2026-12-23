@@ -1,4 +1,5 @@
 #include "../kernel/points/directory_checks.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -15,7 +16,14 @@ int main()
         bool(ok::tests::check_directory_codec<Profile::loongarch64>()),
         bool(ok::tests::check_directory_codec<Profile::mips>()),
         bool(ok::tests::check_directory_codec<Profile::mips64>()),
-        bool(ok::tests::check_directory_codec<Profile::ppc>())};
-    for (bool value : passed) if (!value) std::abort();
+        bool(ok::tests::check_directory_codec<Profile::ppc>())
+    };
+    for (bool value : passed)
+    {
+        if (!value)
+        {
+            std::abort();
+        }
+    }
     std::puts("PASS hosted directory debug point: ten ABI codecs and free/slack relocation; scope=model");
 }

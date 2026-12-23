@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ok/core/types.hpp"
 #include "ok/arch/kernel_entry_stack.hpp"
+#include "ok/core/types.hpp"
 
 #include <array>
 #include <span>
@@ -52,7 +52,10 @@ struct PageMapping
 // uncached; the rest map RAM pages cached (their memory map decides).
 [[nodiscard]] constexpr u8 device_page_attribute(u8 requested)
 {
-    if (requested > 2) return 2;
+    if (requested > 2)
+    {
+        return 2;
+    }
 #if defined(__x86_64__) || defined(__aarch64__) || defined(__powerpc__) || defined(__PPC__) || defined(__loongarch64)
     return requested;
 #elif defined(__mips__)
@@ -69,42 +72,95 @@ struct PageMapping
 // acquire a user translation.
 struct MappingView
 {
-    const PageMapping *records{};
+    const PageMapping* records{};
     usize count{};
 
     constexpr MappingView() = default;
+
     constexpr MappingView(std::span<const PageMapping> contiguous)
-        : records(contiguous.data()), count(contiguous.size()) {}
-    constexpr MappingView(const PageMapping *data, usize size) : records(data), count(size) {}
-    template <usize N> constexpr MappingView(const std::array<PageMapping, N> &data)
-        : MappingView(data.data(), N) {}
-    template <usize N> constexpr MappingView(const PageMapping (&data)[N])
-        : MappingView(data, N) {}
-    [[nodiscard]] constexpr usize size() const { return count; }
-    [[nodiscard]] constexpr bool empty() const { return count == 0; }
+        : records(contiguous.data())
+        , count(contiguous.size())
+    {
+    }
+
+    constexpr MappingView(const PageMapping* data, usize size)
+        : records(data)
+        , count(size)
+    {
+    }
+
+    template <usize N>
+    constexpr MappingView(const std::array<PageMapping, N>& data)
+        : MappingView(data.data(), N)
+    {
+    }
+
+    template <usize N>
+    constexpr MappingView(const PageMapping (&data)[N])
+        : MappingView(data, N)
+    {
+    }
+
+    [[nodiscard]] constexpr usize size() const
+    {
+        return count;
+    }
+
+    [[nodiscard]] constexpr bool empty() const
+    {
+        return count == 0;
+    }
+
     // Validate the public directory before a backend indexes it: bounded by
     // the user window, present when nonempty and strictly ascending, which
     // also excludes duplicate pages.
     [[nodiscard]] constexpr bool valid() const
     {
-        if (count > user_window_pages || (count && !records)) return false;
+        if (count > user_window_pages || (count && !records))
+        {
+            return false;
+        }
         for (usize index = 1; index < count; ++index)
-            if (records[index].virtual_address <= records[index - 1].virtual_address) return false;
+        {
+            if (records[index].virtual_address <= records[index - 1].virtual_address)
+            {
+                return false;
+            }
+        }
         return true;
     }
-    [[nodiscard]] constexpr const PageMapping &operator[](usize index) const { return records[index]; }
-    [[nodiscard]] constexpr const PageMapping *begin() const { return records; }
-    [[nodiscard]] constexpr const PageMapping *end() const { return records + count; }
+
+    [[nodiscard]] constexpr const PageMapping& operator[](usize index) const
+    {
+        return records[index];
+    }
+
+    [[nodiscard]] constexpr const PageMapping* begin() const
+    {
+        return records;
+    }
+
+    [[nodiscard]] constexpr const PageMapping* end() const
+    {
+        return records + count;
+    }
+
     // The record of the page holding `address`, or null.
-    [[nodiscard]] constexpr const PageMapping *find(uptr address) const
+    [[nodiscard]] constexpr const PageMapping* find(uptr address) const
     {
         const uptr page = address & ~uptr{page_size - 1};
         usize low = 0, high = count;
         while (low < high)
         {
             const usize middle = low + (high - low) / 2;
-            if (records[middle].virtual_address < page) low = middle + 1;
-            else high = middle;
+            if (records[middle].virtual_address < page)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
         }
         return low < count && records[low].virtual_address == page ? &records[low] : nullptr;
     }
@@ -186,7 +242,7 @@ Status initialize();
 [[nodiscard]] Result<uptr> allocate_table_pages(usize pages, usize alignment = page_size);
 Status release_table_pages(uptr address, usize pages);
 Result<AddressSpace> create_space(MappingView mappings);
-Status destroy_space(AddressSpace &space);
+Status destroy_space(AddressSpace& space);
 // Re-synchronizes one present translation with its record after the runtime
 // changed that record in place (physical frame and/or flags). The handle stays
 // valid; only accessible records with an existing translation qualify. Not
@@ -198,12 +254,12 @@ Status destroy_space(AddressSpace &space);
 // page is unmapped meanwhile, so no CPU reaches the old and the new frame at
 // the same time. A user access in that gap faults and a kernel copy fails;
 // the runtime resumes the one and retries the other holding mm.
-Status remap(const AddressSpace &space, const PageMapping &mapping);
+Status remap(const AddressSpace& space, const PageMapping& mapping);
 // remap() for every record of `mappings` whose access the runtime changed in
 // place (the same frames; fork withholds write access), with one quiesce.
 // Records without access (PROT_NONE) are skipped; every other one needs its
 // translation. The same writer contract as remap().
-Status protect(const AddressSpace &space, MappingView mappings);
+Status protect(const AddressSpace& space, MappingView mappings);
 
 // Driver-backed user pages (GPU plan K2 row 15, docs/modules/module-files.md):
 // translations that no record describes, for frames a native module supplies
@@ -232,43 +288,46 @@ Status protect(const AddressSpace &space, MappingView mappings);
 // refill or user copies (arm32, rv32, loongarch64, mips, mips64, ppc) keep
 // these pages in a small per-backend cache (DevicePageCache); a full cache
 // evicts its oldest page, which faults again when touched.
-Status insert_device_page(const AddressSpace &space, const PageMapping &page);
-Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages);
+Status insert_device_page(const AddressSpace& space, const PageMapping& page);
+Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize pages);
 
 // Execute at user privilege until a real syscall, hardware timer interrupt or
 // CPU exception. Return to the original kernel call stack with the boot address
 // space restored. The caller owns scheduling, syscall policy and process exit.
 // The unowned entry is retained only for standalone diagnostic fixtures.
-Result<Trap> enter(AddressSpace &space, UserFrame &frame);
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &stack);
+Result<Trap> enter(AddressSpace& space, UserFrame& frame);
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack);
 // A caller that entered on `from`, a copy of the thread's frame, and has
 // written the copy back to `to` moves the backend's private-signal capture
 // there. The MIPS o32, MIPS64 n64 and PPC32 captures name their frame by
 // address; every other backend publishes none.
-#if defined(OK_NATIVE_SIGNAL_RUNTIME) &&                                                                               \
-    (defined(__mips__) || ((defined(__powerpc__) || defined(__PPC__)) && __SIZEOF_POINTER__ == 4 &&                    \
-                           __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__))
+#if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
+    && (defined(__mips__)                                                                                              \
+        || ((defined(__powerpc__) || defined(__PPC__)) && __SIZEOF_POINTER__ == 4                                      \
+            && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__))
 #define OK_ARCH_FRAME_BOUND_CAPTURE 1
-void rebind_owned_capture(const UserFrame &from, const UserFrame &to) noexcept;
+void rebind_owned_capture(const UserFrame& from, const UserFrame& to) noexcept;
 #else
-inline void rebind_owned_capture(const UserFrame &, const UserFrame &) noexcept {}
+inline void rebind_owned_capture(const UserFrame&, const UserFrame&) noexcept
+{
+}
 #endif
 [[nodiscard]] UserFrame initial_frame(uptr entry, uptr stack);
-[[nodiscard]] Syscall syscall(const UserFrame &frame);
-void set_return_value(UserFrame &frame, i64 value);
+[[nodiscard]] Syscall syscall(const UserFrame& frame);
+void set_return_value(UserFrame& frame, i64 value);
 
 // User accesses. Each walks the translation tables inside a kernel window
 // (ok/smp/bringup.hpp) and never calls back into the runtime: a page whose
 // write access the runtime withholds (copy-on-write) is refused like any
 // unwritable page. Runtime callers go through ok/user/uaccess.hpp, which
 // resolves such a page outside the window and retries.
-[[nodiscard]] bool user_range(const AddressSpace &space, uptr address, usize size, bool write = false);
-Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size);
-Status copy_to_user(const AddressSpace &space, uptr destination, const void *source, usize size);
+[[nodiscard]] bool user_range(const AddressSpace& space, uptr address, usize size, bool write = false);
+Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size);
+Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size);
 #if defined(OK_NATIVE_PROBE_HOOKS)
 // Native probes only: called between a copy's range check and its own lookup
 // of the space (the rv64 retired-space regression test).
-extern void (*copy_after_range_hook)(const AddressSpace &space);
+extern void (*copy_after_range_hook)(const AddressSpace& space);
 #endif
 // The kernel pointer to the aligned 32-bit user word at `address` in its
 // backing frame, for single atomic accesses (futex words). Validates like
@@ -276,6 +335,6 @@ extern void (*copy_after_range_hook)(const AddressSpace &space);
 // misaligned, fault if not accessible. The pointer is valid only while the
 // mapping cannot change: the caller holds the owning mm, or keeps a kernel
 // window open around the access (uaccess::with_user_word).
-[[nodiscard]] Result<u32 *> user_word(const AddressSpace &space, uptr address, bool write);
+[[nodiscard]] Result<u32*> user_word(const AddressSpace& space, uptr address, bool write);
 
 } // namespace ok::arch::execution

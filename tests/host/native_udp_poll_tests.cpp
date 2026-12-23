@@ -1,4 +1,5 @@
 #include "ok/net/native_udp_poll.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -9,9 +10,22 @@ using namespace ok;
 using namespace ok::net;
 using Events = posix::ReadyEvents;
 usize checks{};
-#define CHECK(expression) do { ++checks; if (!(expression)) { \
-    std::fprintf(stderr, "NATIVE_UDP_POLL_MODEL_FAIL line=%d checks=%zu: %s\n", __LINE__, checks, #expression); \
-    std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(                                                                                              \
+                stderr,                                                                                                \
+                "NATIVE_UDP_POLL_MODEL_FAIL line=%d checks=%zu: %s\n",                                                 \
+                __LINE__,                                                                                              \
+                checks,                                                                                                \
+                #expression                                                                                            \
+            );                                                                                                         \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 struct Vector
 {
@@ -42,7 +56,7 @@ void event_vectors()
         {1, 8, false, true, false, true, true, 2, 0},
         {1, 8, true, true, false, true, true, 2, 8},
     };
-    for (const auto &vector : vectors)
+    for (const auto& vector : vectors)
     {
         NativeUdpReceiveReadiness snapshot{};
         snapshot.receive = {vector.queued, 123, vector.terminal};
@@ -50,8 +64,12 @@ void event_vectors()
         snapshot.executor.failed = vector.failed;
         snapshot.executor.transmit_credit = vector.credit;
         snapshot.executor.readiness_sequence = 456;
-        auto result = native_udp_descriptor_readiness(snapshot, vector.readable, vector.writable,
-            static_cast<Events>(vector.requested));
+        auto result = native_udp_descriptor_readiness(
+            snapshot,
+            vector.readable,
+            vector.writable,
+            static_cast<Events>(vector.requested)
+        );
         CHECK(result.ok());
         CHECK(static_cast<u16>(result.value().events) == vector.expected);
         CHECK(!result.value().console_input);
@@ -68,30 +86,37 @@ struct Transport
 {
     usize reaps{}, receives{}, transmits{};
     Status failure{};
+
     Result<NativeUdpTransmitState> reap(usize budget)
     {
         CHECK(budget == 8);
         ++reaps;
-        if (!failure) return failure;
+        if (!failure)
+        {
+            return failure;
+        }
         return NativeUdpTransmitState{0, 8};
     }
+
     Result<usize> receive(std::span<std::byte>)
     {
         ++receives;
         return Status::would_block("ordinary model receive queue empty");
     }
+
     Status try_transmit(std::span<const std::byte>)
     {
         ++transmits;
         return Status::success();
     }
 };
+
 static_assert(NativeUdpTransport<Transport>);
 
 void ordinary_query_purity_and_drain()
 {
-    constexpr NativeUdpLink link{{2, 0x11, 0x22, 0x33, 0x44, 0x55},
-        {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
+    constexpr NativeUdpLink
+        link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
     NativeUdpService service, peer;
     NativeUdpExecutor executor;
     Transport transport;
@@ -121,20 +146,27 @@ void ordinary_query_purity_and_drain()
     }
     transport.failure = Status::fault("ordinary device retirement");
     CHECK(executor.poll(service, transport).code() == StatusCode::io_error);
-    auto terminal = native_udp_descriptor_readiness(executor.readiness(service, receiver.value()),
-        true, true, Events::readable | Events::writable);
+    auto terminal = native_udp_descriptor_readiness(
+        executor.readiness(service, receiver.value()),
+        true,
+        true,
+        Events::readable | Events::writable
+    );
     CHECK(terminal.ok() && static_cast<u16>(terminal.value().events) == 9);
     CHECK(service.consume(receiver.value()).ok());
-    terminal = native_udp_descriptor_readiness(executor.readiness(service, receiver.value()),
-        true, true, Events::none);
+    terminal = native_udp_descriptor_readiness(executor.readiness(service, receiver.value()), true, true, Events::none);
     CHECK(terminal.ok() && static_cast<u16>(terminal.value().events) == 8);
     CHECK(service.close(receiver.value()).ok() && service.active_sockets() == 0);
-    auto invalid = native_udp_descriptor_readiness(executor.readiness(service, receiver.value()),
-        true, true, Events::readable | Events::writable);
+    auto invalid = native_udp_descriptor_readiness(
+        executor.readiness(service, receiver.value()),
+        true,
+        true,
+        Events::readable | Events::writable
+    );
     CHECK(invalid.ok() && static_cast<u16>(invalid.value().events) == 32);
     CHECK(peer.close(sender.value()).ok());
 }
-}
+} // namespace
 
 int main()
 {

@@ -1,4 +1,5 @@
 #include "ok/fs/vfs.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,27 +18,31 @@
     } while (0)
 using namespace ok;
 using namespace ok::fs;
-std::span<const std::byte> bytes(const char *s)
+
+std::span<const std::byte> bytes(const char* s)
 {
-    return {reinterpret_cast<const std::byte *>(s), std::strlen(s)};
+    return {reinterpret_cast<const std::byte*>(s), std::strlen(s)};
 }
-void content(Node &node, const char *s)
+
+void content(Node& node, const char* s)
 {
     auto data = node.read(0, max_file_data);
     CHECK(data && data.value().size == std::strlen(s));
     CHECK(std::memcmp(data.value().data.data(), s, data.value().size) == 0);
 }
-void path(VirtualFileSystem &vfs, Node &node, std::string_view expected)
+
+void path(VirtualFileSystem& vfs, Node& node, std::string_view expected)
 {
     auto result = vfs.directory_path(node);
     CHECK(result && result.value().view() == expected);
 }
+
 void links_and_replacement()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/tmp/a", NodeType::regular));
-    auto *source = vfs.lookup("/tmp/a");
+    auto* source = vfs.lookup("/tmp/a");
     CHECK(source && source->retain());
     CHECK(source->write(0, bytes("source")));
     CHECK(vfs.link("/tmp/a", "/tmp/b"));
@@ -46,7 +51,7 @@ void links_and_replacement()
     CHECK(vfs.rename("/tmp/a", "/tmp/b")); // Same inode keeps both names.
     CHECK(vfs.lookup("/tmp/a") == source && vfs.lookup("/tmp/b") == source);
     CHECK(vfs.create("/tmp/d", NodeType::regular));
-    auto *victim = vfs.lookup("/tmp/d");
+    auto* victim = vfs.lookup("/tmp/d");
     CHECK(victim && victim->retain());
     CHECK(victim->write(0, bytes("victim")));
     CHECK(vfs.rename("/tmp/a", "/tmp/d"));
@@ -79,10 +84,11 @@ void links_and_replacement()
     }
     CHECK(!vfs.link("/tmp", "/alias"));
 }
+
 void directory_topology()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/a", NodeType::directory));
     CHECK(vfs.create("/b", NodeType::directory));
     auto *a = vfs.lookup("/a"), *b = vfs.lookup("/b");
@@ -102,7 +108,7 @@ void directory_topology()
     CHECK(!vfs.rename("/b", "/b/moved/child/cycle"));
     CHECK(vfs.lookup("/b/moved") == sub);
     CHECK(vfs.create("/a/empty", NodeType::directory));
-    auto *empty = vfs.lookup("/a/empty");
+    auto* empty = vfs.lookup("/a/empty");
     CHECK(empty->retain());
     CHECK(vfs.rename("/b/moved", "/a/empty"));
     CHECK(empty->metadata().link_count == 0 && !vfs.directory_path(*empty));
@@ -123,16 +129,17 @@ void directory_topology()
     CHECK(sub->release());
     CHECK(empty->release());
 }
+
 void mounts_and_capacity()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     auto foreign_storage = std::make_unique<VirtualFileSystem>();
-    auto &foreign = *foreign_storage;
+    auto& foreign = *foreign_storage;
     CHECK(vfs.create("/parent", NodeType::directory));
     CHECK(vfs.create("/parent/mount", NodeType::directory));
     CHECK(vfs.create("/other", NodeType::directory));
-    auto *covered = vfs.lookup("/parent/mount");
+    auto* covered = vfs.lookup("/parent/mount");
     CHECK(covered->retain());
     CHECK(foreign.create("/file", NodeType::regular));
     CHECK(foreign.create("/dir", NodeType::directory));
@@ -159,10 +166,11 @@ void mounts_and_capacity()
     CHECK(!vfs.lookup("/full/d0") && vfs.lookup("/full/renamed"));
     CHECK(covered->release());
 }
+
 void independent_buffer_reuse()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/tmp/early-directory", NodeType::directory));
     for (unsigned i = 0; i < max_ram_file_buffers; ++i)
     {
@@ -175,22 +183,31 @@ void independent_buffer_reuse()
     CHECK(vfs.create("/tmp/reclaimed", NodeType::regular));
     CHECK(vfs.write_file("/tmp/reclaimed", bytes("new buffer")));
 }
-std::vector<std::string> names(VirtualFileSystem &vfs, std::string_view path)
+
+std::vector<std::string> names(VirtualFileSystem& vfs, std::string_view path)
 {
     std::vector<std::string> out;
-    auto page = vfs.list(path); CHECK(page);
-    for (usize i = 0; i < page.value().count; ++i) out.emplace_back(page.value().entries[i].name.view());
+    auto page = vfs.list(path);
+    CHECK(page);
+    for (usize i = 0; i < page.value().count; ++i)
+    {
+        out.emplace_back(page.value().entries[i].name.view());
+    }
     return out;
 }
+
 // Entries are list records: a node's own for its first name, pooled ones for
 // further hard links. Names keep creation order across unlink, link and rename.
 void entry_records()
 {
     using Names = std::vector<std::string>;
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/a", NodeType::directory) && vfs.create("/b", NodeType::directory));
-    for (auto path : {"/a/1", "/a/2", "/a/3"}) CHECK(vfs.create(path, NodeType::regular));
+    for (auto path : {"/a/1", "/a/2", "/a/3"})
+    {
+        CHECK(vfs.create(path, NodeType::regular));
+    }
     CHECK(vfs.link("/a/2", "/b/two") && vfs.link("/a/2", "/a/4"));
     CHECK(vfs.stat("/b/two").value().link_count == 3);
     CHECK(vfs.unlink("/a/2")); // The node's own record goes; the pooled ones stay.
@@ -206,30 +223,36 @@ void entry_records()
     CHECK(vfs.create("/links", NodeType::directory) && vfs.create("/source", NodeType::regular));
     const auto name = [](usize i) { return "/links/l" + std::to_string(i); };
     CHECK(vfs.stat("/b/one").value().link_count == 2); // One pooled record is in use here.
-    for (usize i = 0; i + 1 < max_ram_link_entries; ++i) CHECK(vfs.link("/source", name(i)));
+    for (usize i = 0; i + 1 < max_ram_link_entries; ++i)
+    {
+        CHECK(vfs.link("/source", name(i)));
+    }
     CHECK(vfs.link("/source", "/b/more").code() == StatusCode::no_space);
     CHECK(!vfs.lookup("/b/more") && vfs.stat("/source").value().link_count == max_ram_link_entries);
     CHECK(vfs.rename(name(0), "/b/kept")); // A rename needs no record.
     CHECK(vfs.unlink(name(1)) && vfs.link("/source", "/b/more"));
 }
+
 void statistics()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     const auto now = [&] { return vfs.lookup("/tmp")->filesystem_statistics().value(); };
     const auto empty = now();
     CHECK(empty.files == max_ram_nodes && empty.free_files == max_ram_nodes - 3 && empty.name_max == 31);
     CHECK(empty.blocks == max_ram_file_buffers && empty.free_blocks == max_ram_file_buffers);
     CHECK(vfs.create("/tmp/f", NodeType::regular) && vfs.create("/tmp/d", NodeType::directory));
     CHECK(now().free_files == empty.free_files - 2 && now().free_blocks == empty.free_blocks - 1);
-    auto held = vfs.resolve({}, "/tmp/f"); CHECK(held);
+    auto held = vfs.resolve({}, "/tmp/f");
+    CHECK(held);
     CHECK(vfs.unlink("/tmp/f") && vfs.rmdir("/tmp/d") && now().free_files == empty.free_files - 1);
     CHECK(held.value().release() && now().free_files == empty.free_files && now().free_blocks == empty.free_blocks);
 }
+
 void object_starts_and_root_boundaries()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/jail", NodeType::directory));
     CHECK(vfs.create("/jail/child", NodeType::directory));
     CHECK(vfs.create("/jail/data", NodeType::regular));
@@ -272,9 +295,18 @@ void object_starts_and_root_boundaries()
 // Its attempted reuse in that handoff is rejected while the reference lives.
 class RetainedLookupNode final : public Node
 {
-  public:
-    explicit RetainedLookupNode(std::string_view name, NodeType type) : name_(name), type_(type) {}
-    std::string_view name() const override { return name_; }
+public:
+    explicit RetainedLookupNode(std::string_view name, NodeType type)
+        : name_(name)
+        , type_(type)
+    {
+    }
+
+    std::string_view name() const override
+    {
+        return name_;
+    }
+
     Metadata metadata() const override
     {
         Metadata result{};
@@ -283,53 +315,108 @@ class RetainedLookupNode final : public Node
         result.link_count = 1;
         return result;
     }
+
     Result<Metadata> query_metadata() const override
     {
-        if (requires_retain && !references) return Status::fault("recycled node was read without a retain");
+        if (requires_retain && !references)
+        {
+            return Status::fault("recycled node was read without a retain");
+        }
         return metadata();
     }
-    Result<FileBuffer> read(usize, usize) const override { return FileBuffer{}; }
-    Status write(usize, std::span<const std::byte>) override { return Status::unsupported("model is read-only"); }
-    Status retain() override { ++references; return {}; }
+
+    Result<FileBuffer> read(usize, usize) const override
+    {
+        return FileBuffer{};
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        return Status::unsupported("model is read-only");
+    }
+
+    Status retain() override
+    {
+        ++references;
+        return {};
+    }
+
     Status release() override
     {
-        if (!references) return Status::bad_descriptor("model node not retained");
-        --references; return {};
+        if (!references)
+        {
+            return Status::bad_descriptor("model node not retained");
+        }
+        --references;
+        return {};
     }
-    Node *lookup(std::string_view child) override
+
+    Node* lookup(std::string_view child) override
     {
         ++bare_lookups;
         return find(child);
     }
-    Result<Node *> lookup_child_retained(std::string_view child) override
+
+    Result<Node*> lookup_child_retained(std::string_view child) override
     {
         ++retained_lookups;
-        auto *node = find(child);
-        if (!node) return Status::not_found("model child absent");
-        if (auto status = node->retain(); !status) return status;
-        auto &target = static_cast<RetainedLookupNode &>(*node);
+        auto* node = find(child);
+        if (!node)
+        {
+            return Status::not_found("model child absent");
+        }
+        if (auto status = node->retain(); !status)
+        {
+            return status;
+        }
+        auto& target = static_cast<RetainedLookupNode&>(*node);
         ++target.reuse_attempts;
-        if (!target.references) ++target.unsafe_reuses;
+        if (!target.references)
+        {
+            ++target.unsafe_reuses;
+        }
         return node;
     }
-    Status create(std::string_view, NodeType) override { return Status::unsupported("model is read-only"); }
-    Status chmod(u32) override { return Status::unsupported("model is read-only"); }
-    Status chown(u32, u32) override { return Status::unsupported("model is read-only"); }
 
-    RetainedLookupNode *parent{};
-    RetainedLookupNode *sub{};
-    RetainedLookupNode *file{};
+    Status create(std::string_view, NodeType) override
+    {
+        return Status::unsupported("model is read-only");
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported("model is read-only");
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported("model is read-only");
+    }
+
+    RetainedLookupNode* parent{};
+    RetainedLookupNode* sub{};
+    RetainedLookupNode* file{};
     bool requires_retain{};
     usize references{}, retained_lookups{}, bare_lookups{}, reuse_attempts{}, unsafe_reuses{};
 
-  private:
-    Node *find(std::string_view child)
+private:
+    Node* find(std::string_view child)
     {
-        if (child == "..") return parent ? parent : this;
-        if (child == "sub") return sub;
-        if (child == "file") return file;
+        if (child == "..")
+        {
+            return parent ? parent : this;
+        }
+        if (child == "sub")
+        {
+            return sub;
+        }
+        if (child == "file")
+        {
+            return file;
+        }
         return nullptr;
     }
+
     std::string_view name_;
     NodeType type_;
 };
@@ -337,13 +424,16 @@ class RetainedLookupNode final : public Node
 void retained_provider_handoff_model()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
-    auto &vfs = *storage;
+    auto& vfs = *storage;
     CHECK(vfs.create("/mount", NodeType::directory));
     RetainedLookupNode root("/", NodeType::directory);
     RetainedLookupNode sub("sub", NodeType::directory);
     RetainedLookupNode file("file", NodeType::regular);
-    root.parent = &root; root.sub = &sub; root.file = &file;
-    sub.parent = &root; sub.requires_retain = true;
+    root.parent = &root;
+    root.sub = &sub;
+    root.file = &file;
+    sub.parent = &root;
+    sub.requires_retain = true;
     file.requires_retain = true;
     CHECK(vfs.mount("/mount", root));
     {
@@ -371,6 +461,8 @@ int main()
     entry_records();
     statistics();
     retained_provider_handoff_model();
-    std::puts("PASS RAM namespace: hard links, retained replacement/unlink, inode reuse, directory moves, live paths, "
-              "mounts, capacity, entry records, statistics and retained provider handoff model");
+    std::puts(
+        "PASS RAM namespace: hard links, retained replacement/unlink, inode reuse, directory moves, live paths, "
+        "mounts, capacity, entry records, statistics and retained provider handoff model"
+    );
 }

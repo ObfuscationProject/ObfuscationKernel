@@ -9,8 +9,9 @@ inline u64 timebase()
 {
     u32 high, low, checked;
     do
+    {
         asm volatile("mfspr %0, 269; mfspr %1, 268; mfspr %2, 269" : "=r"(high), "=r"(low), "=r"(checked));
-    while (high != checked);
+    } while (high != checked);
     return (u64{high} << 32) | low;
 }
 
@@ -28,7 +29,9 @@ inline u64 arm_decrementer(u32 count)
         asm volatile("mtspr 22, %0" : : "r"(count) : "memory");
         asm volatile("mtspr 336, %0\n\tisync" : : "r"(u32{0x08000000}) : "memory");
         if (timebase() < deadline)
+        {
             return deadline;
+        }
     }
 }
 

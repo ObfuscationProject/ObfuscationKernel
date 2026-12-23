@@ -13,53 +13,58 @@ Status PciBusDriver::start()
     started_ = true;
     if (devices_.empty())
     {
-        if (auto status = add_emulated_device(PciDevice{
-                .bus = 0,
-                .slot = 20,
-                .function = 0,
-                .id =
-                    PciDeviceId{
-                        .vendor_id = 0x1b36,
-                        .device_id = 0x000d,
-                        .class_code = 0x0c,
-                        .subclass = 0x03,
-                        .programming_interface = 0x30,
-                    },
-            });
+        if (auto status = add_emulated_device(
+                PciDevice{
+                    .bus = 0,
+                    .slot = 20,
+                    .function = 0,
+                    .id =
+                        PciDeviceId{
+                            .vendor_id = 0x1b36,
+                            .device_id = 0x000d,
+                            .class_code = 0x0c,
+                            .subclass = 0x03,
+                            .programming_interface = 0x30,
+                        },
+                }
+            );
             !status.ok())
         {
             return status;
         }
-        if (auto status = add_emulated_device(PciDevice{
-                .bus = 0,
-                .slot = 3,
-                .function = 0,
-                .id =
-                    PciDeviceId{
-                        .vendor_id = 0x1af4,
-                        .device_id = 0x1042,
-                        .class_code = 0x01,
-                        .subclass = 0x00,
-                        .programming_interface = 0x00,
-                    },
-            });
+        if (auto status = add_emulated_device(
+                PciDevice{
+                    .bus = 0,
+                    .slot = 3,
+                    .function = 0,
+                    .id =
+                        PciDeviceId{
+                            .vendor_id = 0x1af4,
+                            .device_id = 0x1042,
+                            .class_code = 0x01,
+                            .subclass = 0x00,
+                            .programming_interface = 0x00,
+                        },
+                }
+            );
             !status.ok())
         {
             return status;
         }
-        return add_emulated_device(PciDevice{
-            .bus = 0,
-            .slot = 2,
-            .function = 0,
-            .id =
-                PciDeviceId{
+        return add_emulated_device(
+            PciDevice{
+                .bus = 0,
+                .slot = 2,
+                .function = 0,
+                .id = PciDeviceId{
                     .vendor_id = 0x1af4,
                     .device_id = 0x1050,
                     .class_code = 0x03,
                     .subclass = 0x00,
                     .programming_interface = 0x00,
                 },
-        });
+            }
+        );
     }
     return Status::success();
 }
@@ -79,12 +84,12 @@ Status PciBusDriver::add_emulated_device(PciDevice device)
     return devices_.push_back(device);
 }
 
-const PciDevice *PciBusDriver::find_class(u8 class_code, u8 subclass, u8 programming_interface) const
+const PciDevice* PciBusDriver::find_class(u8 class_code, u8 subclass, u8 programming_interface) const
 {
-    for (const auto &device : devices_)
+    for (const auto& device : devices_)
     {
-        if (device.id.class_code == class_code && device.id.subclass == subclass &&
-            device.id.programming_interface == programming_interface)
+        if (device.id.class_code == class_code && device.id.subclass == subclass
+            && device.id.programming_interface == programming_interface)
         {
             return &device;
         }
@@ -205,24 +210,28 @@ Status UsbXhciControllerDriver::start()
     started_ = true;
     if (devices_.empty())
     {
-        if (auto status = attach_device(UsbDevice{
-                .address = 1,
-                .speed = UsbSpeed::full,
-                .device_class = UsbDeviceClass::hid,
-                .subclass = 1,
-                .protocol = 1,
-            });
+        if (auto status = attach_device(
+                UsbDevice{
+                    .address = 1,
+                    .speed = UsbSpeed::full,
+                    .device_class = UsbDeviceClass::hid,
+                    .subclass = 1,
+                    .protocol = 1,
+                }
+            );
             !status.ok())
         {
             return status;
         }
-        return attach_device(UsbDevice{
-            .address = 2,
-            .speed = UsbSpeed::full,
-            .device_class = UsbDeviceClass::hid,
-            .subclass = 1,
-            .protocol = 2,
-        });
+        return attach_device(
+            UsbDevice{
+                .address = 2,
+                .speed = UsbSpeed::full,
+                .device_class = UsbDeviceClass::hid,
+                .subclass = 1,
+                .protocol = 2,
+            }
+        );
     }
     return Status::success();
 }
@@ -242,9 +251,9 @@ Status UsbXhciControllerDriver::attach_device(UsbDevice device)
     return devices_.push_back(device);
 }
 
-const UsbDevice *UsbXhciControllerDriver::find_device(UsbDeviceClass device_class, u8 subclass, u8 protocol) const
+const UsbDevice* UsbXhciControllerDriver::find_device(UsbDeviceClass device_class, u8 subclass, u8 protocol) const
 {
-    for (const auto &device : devices_)
+    for (const auto& device : devices_)
     {
         if (device.device_class == device_class && device.subclass == subclass && device.protocol == protocol)
         {
@@ -356,13 +365,15 @@ Status UsbHidMouseDriver::feed_report(UsbMouseReport report)
     {
         return Status::not_initialized("USB HID mouse not started");
     }
-    return packets_.push(MousePacket{
-        .delta_x = report.delta_x,
-        .delta_y = report.delta_y,
-        .left_button = (report.buttons & 0x01u) != 0,
-        .right_button = (report.buttons & 0x02u) != 0,
-        .middle_button = (report.buttons & 0x04u) != 0,
-    });
+    return packets_.push(
+        MousePacket{
+            .delta_x = report.delta_x,
+            .delta_y = report.delta_y,
+            .left_button = (report.buttons & 0x01u) != 0,
+            .right_button = (report.buttons & 0x02u) != 0,
+            .middle_button = (report.buttons & 0x04u) != 0,
+        }
+    );
 }
 
 Result<MousePacket> UsbHidMouseDriver::read_packet()

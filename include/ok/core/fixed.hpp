@@ -9,10 +9,12 @@
 namespace ok
 {
 
-template <usize Capacity> class FixedString final
+template <usize Capacity>
+class FixedString final
 {
-  public:
+public:
     constexpr FixedString() = default;
+
     constexpr explicit FixedString(std::string_view value)
     {
         assign(value);
@@ -78,59 +80,71 @@ template <usize Capacity> class FixedString final
     {
         return {data_.data(), size_};
     }
-    [[nodiscard]] constexpr const char *c_str() const
+
+    [[nodiscard]] constexpr const char* c_str() const
     {
         return data_.data();
     }
+
     [[nodiscard]] constexpr usize size() const
     {
         return size_;
     }
+
     [[nodiscard]] constexpr bool empty() const
     {
         return size_ == 0;
     }
 
-  private:
+private:
     std::array<char, Capacity> data_{};
     usize size_{0};
 };
 
-template <typename T, usize Capacity> class StaticVector final
+template <typename T, usize Capacity>
+class StaticVector final
 {
-  public:
+public:
     constexpr StaticVector() = default;
 
     [[nodiscard]] constexpr usize size() const
     {
         return size_;
     }
+
     [[nodiscard]] constexpr usize capacity() const
     {
         return Capacity;
     }
+
     [[nodiscard]] constexpr bool empty() const
     {
         return size_ == 0;
     }
+
     [[nodiscard]] constexpr bool full() const
     {
         return size_ == Capacity;
     }
+
     constexpr void clear()
     {
         size_ = 0;
     }
+
     constexpr Status pop_back()
     {
         if (!size_)
+        {
             return Status::invalid_argument("static vector is empty");
+        }
         --size_;
         values_[size_] = T{};
         return Status::success();
     }
+
     // Reserves an existing storage slot; the caller must fully initialize it.
-    constexpr Result<T *> push_back_slot()
+    constexpr Result<T*> push_back_slot()
     {
         if (full())
         {
@@ -139,7 +153,7 @@ template <typename T, usize Capacity> class StaticVector final
         return &values_[size_++];
     }
 
-    constexpr Status push_back(const T &value)
+    constexpr Status push_back(const T& value)
     {
         if (full())
         {
@@ -163,56 +177,63 @@ template <typename T, usize Capacity> class StaticVector final
         return Status::success();
     }
 
-    [[nodiscard]] constexpr T &operator[](usize index)
-    {
-        return values_[index];
-    }
-    [[nodiscard]] constexpr const T &operator[](usize index) const
+    [[nodiscard]] constexpr T& operator[](usize index)
     {
         return values_[index];
     }
 
-    [[nodiscard]] constexpr T *begin()
+    [[nodiscard]] constexpr const T& operator[](usize index) const
+    {
+        return values_[index];
+    }
+
+    [[nodiscard]] constexpr T* begin()
     {
         return values_.data();
     }
-    [[nodiscard]] constexpr T *end()
-    {
-        return values_.data() + size_;
-    }
-    [[nodiscard]] constexpr const T *begin() const
-    {
-        return values_.data();
-    }
-    [[nodiscard]] constexpr const T *end() const
+
+    [[nodiscard]] constexpr T* end()
     {
         return values_.data() + size_;
     }
 
-  private:
+    [[nodiscard]] constexpr const T* begin() const
+    {
+        return values_.data();
+    }
+
+    [[nodiscard]] constexpr const T* end() const
+    {
+        return values_.data() + size_;
+    }
+
+private:
     std::array<T, Capacity> values_{};
     usize size_{0};
 };
 
-template <typename T, usize Capacity> class StaticQueue final
+template <typename T, usize Capacity>
+class StaticQueue final
 {
-  public:
+public:
     constexpr StaticQueue() = default;
 
     [[nodiscard]] constexpr usize size() const
     {
         return size_;
     }
+
     [[nodiscard]] constexpr bool empty() const
     {
         return size_ == 0;
     }
+
     [[nodiscard]] constexpr bool full() const
     {
         return size_ == Capacity;
     }
 
-    constexpr Status push(const T &value)
+    constexpr Status push(const T& value)
     {
         if (full())
         {
@@ -236,22 +257,24 @@ template <typename T, usize Capacity> class StaticQueue final
         return value;
     }
 
-  private:
+private:
     std::array<T, Capacity> values_{};
     usize head_{0};
     usize tail_{0};
     usize size_{0};
 };
 
-template <typename T, usize N> constexpr void fill_span(std::span<T, N> span, T value)
+template <typename T, usize N>
+constexpr void fill_span(std::span<T, N> span, T value)
 {
-    for (auto &item : span)
+    for (auto& item : span)
     {
         item = value;
     }
 }
 
-template <typename T> constexpr void copy_span(std::span<T> destination, std::span<const T> source)
+template <typename T>
+constexpr void copy_span(std::span<T> destination, std::span<const T> source)
 {
     const auto count = destination.size() < source.size() ? destination.size() : source.size();
     for (usize i = 0; i < count; ++i)

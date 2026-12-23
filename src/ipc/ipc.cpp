@@ -41,7 +41,7 @@ Result<ChannelId> IpcRouter::create_channel(usize capacity)
 
 Status IpcRouter::send(ChannelId channel, Message message)
 {
-    for (auto &item : channels_)
+    for (auto& item : channels_)
     {
         if (item.id() == channel)
         {
@@ -53,7 +53,7 @@ Status IpcRouter::send(ChannelId channel, Message message)
 
 Result<Message> IpcRouter::receive(ChannelId channel)
 {
-    for (auto &item : channels_)
+    for (auto& item : channels_)
     {
         if (item.id() == channel)
         {

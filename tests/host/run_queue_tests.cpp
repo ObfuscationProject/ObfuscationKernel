@@ -13,8 +13,16 @@
 using namespace ok;
 using namespace ok::sched;
 static usize checks;
-#define CHECK(condition) do { ++checks; if (!static_cast<bool>(condition)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 // A lock whose state is visible, so a contended try_lock can be forced. Only
 // one queue in this suite uses it.
@@ -22,11 +30,24 @@ struct ObservedLock
 {
     static inline bool held{};
     static inline usize acquisitions{};
-    void lock() { held = true; ++acquisitions; }
-    void unlock() { held = false; }
+
+    void lock()
+    {
+        held = true;
+        ++acquisitions;
+    }
+
+    void unlock()
+    {
+        held = false;
+    }
+
     bool try_lock()
     {
-        if (held) return false;
+        if (held)
+        {
+            return false;
+        }
         lock();
         return true;
     }
@@ -48,7 +69,9 @@ void test_queue_fifo_overflow_and_removal()
     auto queue = std::make_unique<CpuRunQueue<4, ObservedLock>>();
     CHECK(queue->empty() && !queue->pop());
     for (u64 id = 1; id <= 4; ++id)
+    {
         CHECK(queue->push({id, id * 10}));
+    }
     CHECK(queue->push({5, 50}).code() == StatusCode::overflow);
     CHECK(queue->size() == 4 && !queue->contains({5, 50}));
     CHECK(queue->contains({3, 30}) && !queue->contains({3, 31}));
@@ -67,7 +90,7 @@ void test_queue_fifo_overflow_and_removal()
     CHECK(queue->push({41, 410}) && queue->push({42, 420}));
     CHECK(queue->remove({40, 400}));
     std::array<u64, 3> order{};
-    for (auto &pid : order)
+    for (auto& pid : order)
     {
         const auto popped = queue->pop();
         CHECK(popped);
@@ -91,7 +114,7 @@ void test_queue_fifo_overflow_and_removal()
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
 
     explicit Fixture(usize cpus = 4, u32 online = 0xf)
@@ -99,6 +122,7 @@ struct Fixture
         CHECK(scheduler.configure_cpus(cpus));
         CHECK(scheduler.set_online_cpus(online));
     }
+
     // Unless `fresh`, the thread has a history on CPU 0, which placement
     // prefers while its affinity allows CPU 0.
     ProcessId create(u16 affinity = cpu_affinity_any, bool fresh = false)
@@ -107,11 +131,16 @@ struct Fixture
         CHECK(process);
         CHECK(scheduler.set_runnable(process.value()));
         if (affinity != cpu_affinity_any)
+        {
             CHECK(scheduler.set_cpu_affinity(process.value(), affinity));
+        }
         if (!fresh)
+        {
             thread(process.value()).dispatch_count = 1;
+        }
         return process.value();
     }
+
     // A thread confined by its own mask (sched_setaffinity); the process mask
     // stays every CPU, so offlining a CPU breaks the thread's affinity
     // instead of being refused.
@@ -121,49 +150,73 @@ struct Fixture
         CHECK(scheduler.set_thread_affinity(*scheduler.find(pid), thread(pid), thread_mask));
         return pid;
     }
+
     // A further thread with a history on CPU 0, like create().
     Result<ThreadId> create_thread(ProcessId pid)
     {
         auto created = scheduler.create_thread(pid, context);
         if (created)
+        {
             thread(pid, created.value()).dispatch_count = 1;
+        }
         return created;
     }
-    ThreadControlBlock &thread(ProcessId pid, ThreadId tid = 0)
+
+    ThreadControlBlock& thread(ProcessId pid, ThreadId tid = 0)
     {
-        auto *found = scheduler.find_thread(pid, tid ? tid : pid);
+        auto* found = scheduler.find_thread(pid, tid ? tid : pid);
         CHECK(found);
         return *found;
     }
+
     // The thread's own mask (a process slot word).
-    u16 mask(ProcessId pid, ThreadId tid = 0) { return scheduler.thread_affinity(*scheduler.find(pid), thread(pid, tid)); }
+    u16 mask(ProcessId pid, ThreadId tid = 0)
+    {
+        return scheduler.thread_affinity(*scheduler.find(pid), thread(pid, tid));
+    }
+
     smp::CpuId enqueue(ProcessId pid, ThreadId tid = 0)
     {
         CHECK(scheduler.enqueue_thread(pid, tid ? tid : pid));
         return thread(pid, tid).queued_cpu;
     }
+
     ProcessId dequeue(smp::CpuId cpu)
     {
         const auto ref = scheduler.dequeue_thread(cpu);
-        if (!ref) return 0;
+        if (!ref)
+        {
+            return 0;
+        }
         CHECK(thread(ref->pid, ref->tid).queued_cpu == no_cpu);
         return ref->pid;
     }
-    usize length(smp::CpuId cpu) const { return scheduler.run_queue(cpu).size(); }
+
+    usize length(smp::CpuId cpu) const
+    {
+        return scheduler.run_queue(cpu).size();
+    }
+
     // Every live queue entry is recorded by its thread, and every recorded entry exists once.
     void check_consistent()
     {
         usize entries = 0;
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+        {
             entries += length(cpu);
+        }
         usize recorded = 0;
-        for (const auto &process : scheduler.processes())
-            for (const auto &thread : process.thread_records())
+        for (const auto& process : scheduler.processes())
+        {
+            for (const auto& thread : process.thread_records())
+            {
                 if (thread.queued_cpu != no_cpu)
                 {
                     ++recorded;
                     CHECK(scheduler.queued_on(thread.queued_cpu, {process.pid(), thread.tid}));
                 }
+            }
+        }
         CHECK(recorded == entries);
     }
 };
@@ -171,7 +224,7 @@ struct Fixture
 void test_online_mask()
 {
     auto owned = std::make_unique<Scheduler>();
-    auto &scheduler = *owned;
+    auto& scheduler = *owned;
     CHECK(scheduler.online_cpus() == 1);
     CHECK(scheduler.configure_cpus(4) && scheduler.online_cpus() == 1);
     CHECK(scheduler.set_online_cpus(0x2).code() == StatusCode::invalid_argument);
@@ -230,7 +283,9 @@ void test_placement()
     // Threads that never ran spread over the online queues.
     Fixture fresh;
     for (unsigned i = 0; i < 4; ++i)
+    {
         CHECK(fresh.enqueue(fresh.create(cpu_affinity_any, true)) == i);
+    }
     CHECK(fresh.length(0) == 1 && fresh.length(1) == 1 && fresh.length(2) == 1 && fresh.length(3) == 1);
 }
 
@@ -252,7 +307,7 @@ void test_stealing()
 
     // The longest victim is tried first; an ineligible one falls back to the next.
     std::array<ProcessId, 3> crowd{};
-    for (auto &pid : crowd)
+    for (auto& pid : crowd)
     {
         pid = f.create(0x4);
         CHECK(f.enqueue(pid) == 2);
@@ -262,7 +317,9 @@ void test_stealing()
     CHECK(f.scheduler.set_cpu_affinity(lone, cpu_affinity_any));
     CHECK(f.dequeue(1) == lone && f.length(2) == 3);
     for (const auto pid : crowd)
+    {
         CHECK(f.scheduler.set_cpu_affinity(pid, cpu_affinity_any));
+    }
     CHECK(f.dequeue(1) == crowd[0] && f.length(2) == 2);
     // Offline queues are never victims.
     CHECK(f.scheduler.set_online_cpus(0x3));
@@ -320,7 +377,7 @@ void test_exit_and_erase_clean_queues()
     // moves nothing under live entries.
     const auto survivor = f.create();
     CHECK(f.enqueue(survivor) == 0);
-    const auto *kept = f.scheduler.find(survivor);
+    const auto* kept = f.scheduler.find(survivor);
     CHECK(f.scheduler.exit_process(group, 0));
     CHECK(f.length(0) == 1 && !f.scheduler.queued_on(0, {group, group}));
     CHECK(f.scheduler.reap_process(group));
@@ -354,7 +411,9 @@ void test_exit_and_erase_clean_queues()
     // An affinity naming no configured CPU runs on CPU 0.
     CHECK(f.scheduler.dequeue_thread(1).value_or(ThreadRef{}).pid != far);
     while (const auto ref = f.scheduler.dequeue_thread(0))
+    {
         CHECK(ref->pid == far || ref->pid == near || ref->pid == host);
+    }
     CHECK(f.scheduler.mark_on_cpu(far, far, 0));
     f.check_consistent();
 }
@@ -366,7 +425,7 @@ void test_mark_on_cpu()
     const auto rival = f.create();
     CHECK(f.enqueue(owner) == 0);
     CHECK(f.scheduler.mark_on_cpu(owner, owner, 1));
-    auto &thread = f.thread(owner);
+    auto& thread = f.thread(owner);
     CHECK(thread.on_cpu == 1 && thread.last_cpu == 1 && thread.queued_cpu == no_cpu && f.length(0) == 0);
     CHECK(thread.state == ProcessState::running && f.scheduler.find(owner)->state() == ProcessState::running);
     CHECK(f.scheduler.current_pid(1) == owner && f.scheduler.current_tid(1) == owner);
@@ -464,7 +523,9 @@ void test_stopped_processes()
     CHECK(f.scheduler.stop_process(far, 19));
     CHECK(f.scheduler.offline_cpu(3) && f.thread(far).queued_cpu == no_cpu);
     for (smp::CpuId cpu = 0; cpu < 4; ++cpu)
+    {
         CHECK(f.length(cpu) == 0);
+    }
     CHECK(f.scheduler.online_cpu(3));
     f.check_consistent();
 
@@ -494,9 +555,13 @@ void test_hotplug()
     // Thread masks do not refuse: such a thread's affinity breaks instead.
     std::vector<ProcessId> all{};
     for (const u16 affinity : {cpu_affinity_any, u16{0x8}, u16{0xc}, u16{0x2}, cpu_affinity_any, u16{0x8}})
+    {
         all.push_back(f.create_pinned(affinity, true));
+    }
     for (const auto pid : all)
+    {
         CHECK(f.enqueue(pid) < 4);
+    }
     const auto pinned = all[1];
     CHECK(f.thread(pinned).queued_cpu == 3 && f.length(3) >= 2);
     // A thread running on the leaving CPU keeps its slot until it vacates it.
@@ -510,7 +575,9 @@ void test_hotplug()
     CHECK(f.scheduler.offline_cpu(3) && f.scheduler.online_cpus() == 0x7);
     CHECK(f.length(3) == 0 && f.thread(stale).queued_cpu == no_cpu);
     for (const auto pid : all)
+    {
         CHECK(f.thread(pid).queued_cpu < 3);
+    }
     // The two threads confined to CPU 3 lost their only CPU: their masks reset
     // and each is recorded once; the CPU 2-3 thread keeps CPU 2. The blocked
     // one breaks only when it is placed again.
@@ -538,16 +605,20 @@ void test_hotplug()
     {
         progress = false;
         for (smp::CpuId cpu = 0; cpu < 3; ++cpu)
+        {
             if (const auto pid = f.dequeue(cpu))
             {
                 taken.push_back(pid);
                 progress = true;
             }
+        }
     }
     std::sort(taken.begin(), taken.end());
     CHECK(std::adjacent_find(taken.begin(), taken.end()) == taken.end() && taken.size() == all.size() + 1);
     for (smp::CpuId cpu = 0; cpu < 4; ++cpu)
+    {
         CHECK(f.length(cpu) == 0);
+    }
     f.check_consistent();
 
     // Back online: CPU 3 starts empty; the reset masks stay reset.
@@ -560,7 +631,9 @@ void test_hotplug()
     Fixture g;
     std::vector<ProcessId> threads{};
     for (unsigned i = 0; i < 24; ++i)
+    {
         threads.push_back(g.create_pinned(i % 5 == 0 ? u16(1u << (i % 4)) : cpu_affinity_any, i % 3 == 0));
+    }
     u32 online = 0xf;
     unsigned seed = 7;
     std::vector<ProcessId> running_set{};
@@ -580,6 +653,7 @@ void test_hotplug()
         }
         CHECK(g.scheduler.online_cpus() == online);
         for (const auto pid : threads)
+        {
             if (std::find(running_set.begin(), running_set.end(), pid) == running_set.end())
             {
                 CHECK(g.scheduler.enqueue_thread(pid, pid));
@@ -587,14 +661,22 @@ void test_hotplug()
                 CHECK(placed < 4 && (online & (1u << placed)) != 0);
                 CHECK((online & (1u << g.scheduler.select_cpu(*g.scheduler.find(pid), g.thread(pid)))) != 0);
             }
+        }
         for (smp::CpuId other = 0; other < 4; ++other)
+        {
             if ((online & (1u << other)) == 0)
+            {
                 CHECK(g.length(other) == 0 && !g.scheduler.dequeue_thread(other));
+            }
+        }
         g.check_consistent();
         // Run a few, then return them; each dequeued thread was queued once.
         for (smp::CpuId other = 0; other < 4; ++other)
+        {
             if (g.scheduler.current_tid(other) != 0)
+            {
                 continue;
+            }
             else if (const auto pid = g.dequeue(other))
             {
                 CHECK((online & (1u << other)) != 0);
@@ -602,15 +684,20 @@ void test_hotplug()
                 CHECK(g.scheduler.mark_on_cpu(pid, pid, other));
                 running_set.push_back(pid);
             }
+        }
         usize queued = 0;
         for (const auto pid : threads)
+        {
             queued += g.thread(pid).queued_cpu != no_cpu;
+        }
         CHECK(queued + running_set.size() == threads.size());
         // Every other round the running threads leave their CPUs, offline or not.
         if (round % 2 == 1)
         {
             for (const auto pid : running_set)
+            {
                 CHECK(g.scheduler.clear_on_cpu(pid, pid, g.thread(pid).on_cpu));
+            }
             running_set.clear();
         }
     }
@@ -626,7 +713,7 @@ void test_thread_affinity()
     const auto second = f.create_thread(pid);
     CHECK(second);
     auto &main = f.thread(pid), &other = f.thread(pid, second.value());
-    auto &process = *f.scheduler.find(pid);
+    auto& process = *f.scheduler.find(pid);
     CHECK(f.mask(pid) == cpu_affinity_any && f.mask(pid, second.value()) == cpu_affinity_any);
     // A mask with no online CPU the process allows is refused and changes nothing.
     CHECK(f.scheduler.set_cpu_affinity(pid, 0x7));
@@ -676,7 +763,12 @@ void test_thread_affinity()
     // Every queued thread is dequeued once, by an online CPU.
     usize taken = 0;
     for (smp::CpuId cpu : {0, 1, 3})
-        while (g.dequeue(cpu)) ++taken;
+    {
+        while (g.dequeue(cpu))
+        {
+            ++taken;
+        }
+    }
     CHECK(taken == 2 && !g.scheduler.dequeue_thread(2));
     g.check_consistent();
     // A thread mask breaks; a process mask that still has an online CPU does not.
@@ -686,9 +778,15 @@ void test_thread_affinity()
     // The ring keeps the last 16 records; the count keeps every one.
     Fixture h;
     std::vector<ProcessId> many{};
-    for (unsigned i = 0; i < 20; ++i) many.push_back(h.create_pinned(0x2));
+    for (unsigned i = 0; i < 20; ++i)
+    {
+        many.push_back(h.create_pinned(0x2));
+    }
     CHECK(h.scheduler.offline_cpu(1));
-    for (const auto pid : many) CHECK(h.enqueue(pid) != 1);
+    for (const auto pid : many)
+    {
+        CHECK(h.enqueue(pid) != 1);
+    }
     CHECK(h.scheduler.affinity_broken() == 20);
     usize reported = 0;
     while (const auto broken = h.scheduler.take_affinity_broken())
@@ -737,44 +835,67 @@ void test_contention()
     std::array<std::vector<ThreadRef>, workers> taken{};
     std::array<std::thread, workers> threads{};
     for (usize worker = 0; worker < workers; ++worker)
-        threads[worker] = std::thread([&, worker] {
-            auto &own = queues->get(static_cast<smp::CpuId>(worker));
-            u64 next = 0;
-            while (taken_total.load(std::memory_order_acquire) < workers * per_worker)
+    {
+        threads[worker] = std::thread(
+            [&, worker]
             {
-                for (usize burst = 0; burst < 2 && next < per_worker; ++burst)
-                    if (own.push({worker + 1, next + 1}))
-                        ++next;
-                auto ref = own.pop();
-                for (usize victim = 1; !ref && victim < workers; ++victim)
-                    ref = queues->get(static_cast<smp::CpuId>((worker + victim) % workers)).try_take_first(AnyThreadRef{});
-                if (ref)
+                auto& own = queues->get(static_cast<smp::CpuId>(worker));
+                u64 next = 0;
+                while (taken_total.load(std::memory_order_acquire) < workers * per_worker)
                 {
-                    taken[worker].push_back(*ref);
-                    taken_total.fetch_add(1, std::memory_order_acq_rel);
+                    for (usize burst = 0; burst < 2 && next < per_worker; ++burst)
+                    {
+                        if (own.push({worker + 1, next + 1}))
+                        {
+                            ++next;
+                        }
+                    }
+                    auto ref = own.pop();
+                    for (usize victim = 1; !ref && victim < workers; ++victim)
+                    {
+                        ref = queues->get(static_cast<smp::CpuId>((worker + victim) % workers))
+                                  .try_take_first(AnyThreadRef{});
+                    }
+                    if (ref)
+                    {
+                        taken[worker].push_back(*ref);
+                        taken_total.fetch_add(1, std::memory_order_acq_rel);
+                    }
                 }
             }
-        });
-    for (auto &thread : threads)
+        );
+    }
+    for (auto& thread : threads)
+    {
         thread.join();
+    }
     std::vector<ThreadRef> all{};
     usize stolen = 0;
     for (usize worker = 0; worker < workers; ++worker)
     {
         for (const auto ref : taken[worker])
+        {
             stolen += ref.pid != worker + 1;
+        }
         all.insert(all.end(), taken[worker].begin(), taken[worker].end());
     }
     CHECK(all.size() == workers * per_worker);
-    std::sort(all.begin(), all.end(), [](ThreadRef left, ThreadRef right) {
-        return left.pid != right.pid ? left.pid < right.pid : left.tid < right.tid;
-    });
+    std::sort(
+        all.begin(),
+        all.end(),
+        [](ThreadRef left, ThreadRef right)
+        { return left.pid != right.pid ? left.pid < right.pid : left.tid < right.tid; }
+    );
     usize exact = 0;
     for (usize index = 0; index < all.size(); ++index)
+    {
         exact += all[index] == (ThreadRef{index / per_worker + 1, index % per_worker + 1});
+    }
     CHECK(exact == workers * per_worker);
     for (usize worker = 0; worker < workers; ++worker)
+    {
         CHECK(queues->get(static_cast<smp::CpuId>(worker)).empty());
+    }
     std::printf("contention refs=%zu stolen=%zu\n", all.size(), stolen);
 }
 
@@ -783,6 +904,7 @@ void test_contention()
 // (a trap or the 10 ms tick ends the turn), on one accounting clock.
 u64 model_now;
 constexpr u64 us = 1'000, ms = 1'000'000;
+
 struct TimeModel
 {
     struct Turn
@@ -790,6 +912,7 @@ struct TimeModel
         u64 run{};
         u64 sleep{}; // Then blocks for so long; 0: stays runnable.
     };
+
     struct Program
     {
         ProcessId pid{};
@@ -797,20 +920,24 @@ struct TimeModel
         u64 used{}, last{}, gap{}, wake{};
         WaitTicket wait{};
     };
+
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
     usize cpus;
     std::vector<Program> programs{};
+
     struct Running
     {
-        Program *program{};
+        Program* program{};
         Turn turn{};
         u64 until{};
     };
+
     std::array<Running, smp::max_cpus> running{};
 
-    explicit TimeModel(usize count) : cpus(count)
+    explicit TimeModel(usize count)
+        : cpus(count)
     {
         model_now = ms;
         programs.reserve(64);
@@ -818,7 +945,8 @@ struct TimeModel
         scheduler.set_native_userland(true);
         scheduler.set_accounting_clock([]() noexcept -> u64 { return model_now; });
     }
-    Program &add(std::function<Turn()> next)
+
+    Program& add(std::function<Turn()> next)
     {
         const smp::ScopedHostedCpu cpu{0};
         auto pid = scheduler.create_user_process("timed", context);
@@ -828,8 +956,9 @@ struct TimeModel
         programs.push_back({.pid = pid.value(), .next = std::move(next), .last = model_now});
         return programs.back();
     }
+
     // Runs until `end` or until `done` holds after a turn.
-    void run(u64 end, const std::function<bool()> &done = [] { return false; })
+    void run(u64 end, const std::function<bool()>& done = [] { return false; })
     {
         while (model_now < end && !done())
         {
@@ -837,10 +966,10 @@ struct TimeModel
             for (usize cpu = 0; cpu < cpus; ++cpu)
             {
                 const smp::ScopedHostedCpu bound{static_cast<smp::CpuId>(cpu)};
-                auto &slot = running[cpu];
+                auto& slot = running[cpu];
                 if (slot.program && slot.until <= model_now)
                 {
-                    auto &program = *slot.program;
+                    auto& program = *slot.program;
                     if (slot.turn.sleep)
                     {
                         auto wait = scheduler.register_current_wait(ThreadWaitReason::deadline, 1);
@@ -854,7 +983,8 @@ struct TimeModel
                     slot = {};
                 }
             }
-            for (auto &program : programs)
+            for (auto& program : programs)
+            {
                 if (program.wake && program.wake <= model_now)
                 {
                     const smp::ScopedHostedCpu bound{0};
@@ -862,23 +992,38 @@ struct TimeModel
                     program.last = model_now;
                     CHECK(scheduler.complete_wait(program.wait, WaitCompletion::timeout));
                 }
+            }
             for (usize cpu = 0; cpu < cpus; ++cpu)
             {
                 const smp::ScopedHostedCpu bound{static_cast<smp::CpuId>(cpu)};
-                auto &slot = running[cpu];
+                auto& slot = running[cpu];
                 if (!slot.program)
+                {
                     if (const auto picked = scheduler.pick(static_cast<smp::CpuId>(cpu)))
-                        for (auto &program : programs)
+                    {
+                        for (auto& program : programs)
+                        {
                             if (program.pid == picked->ref.pid)
                             {
                                 program.gap = std::max(program.gap, model_now - program.last);
                                 const auto turn = program.next();
                                 slot = {&program, turn, model_now + turn.run};
                             }
-                if (slot.program) at = std::min(at, slot.until);
+                        }
+                    }
+                }
+                if (slot.program)
+                {
+                    at = std::min(at, slot.until);
+                }
             }
-            for (const auto &program : programs)
-                if (program.wake) at = std::min(at, program.wake);
+            for (const auto& program : programs)
+            {
+                if (program.wake)
+                {
+                    at = std::min(at, program.wake);
+                }
+            }
             CHECK(at > model_now || at == end);
             model_now = at;
         }
@@ -894,18 +1039,36 @@ void test_time_fairness(usize cpus)
         // beside as many programs that only compute as there are CPUs. With
         // turns instead of time it waits a tick for each call: 10 s.
         TimeModel model(cpus);
-        for (usize i = 0; i < cpus; ++i) model.add(hog);
+        for (usize i = 0; i < cpus; ++i)
+        {
+            model.add(hog);
+        }
         usize calls = 0;
-        auto &starter = model.add([&] { ++calls; return Turn{10 * us, 0}; });
+        auto& starter = model.add(
+            [&]
+            {
+                ++calls;
+                return Turn{10 * us, 0};
+            }
+        );
         model.run(60'000 * ms, [&] { return calls > 1000; });
         CHECK(calls > 1000 && model_now < 60 * ms && starter.gap <= 21 * ms);
     }
     {
         // The same with programs that spin on system calls: turns alternate.
         TimeModel model(cpus);
-        for (usize i = 0; i < 2 * cpus; ++i) model.add([] { return Turn{2 * us, 0}; });
+        for (usize i = 0; i < 2 * cpus; ++i)
+        {
+            model.add([] { return Turn{2 * us, 0}; });
+        }
         usize calls = 0;
-        auto &starter = model.add([&] { ++calls; return Turn{10 * us, 0}; });
+        auto& starter = model.add(
+            [&]
+            {
+                ++calls;
+                return Turn{10 * us, 0};
+            }
+        );
         model.run(60'000 * ms, [&] { return calls > 1000; });
         CHECK(calls > 1000 && model_now < 60 * ms && starter.gap <= 5 * ms);
     }
@@ -922,15 +1085,20 @@ void test_time_fairness(usize cpus)
         }
         const auto start = model_now;
         model.run(start + 30'000 * ms);
-        for (const auto &program : model.programs)
+        for (const auto& program : model.programs)
+        {
             CHECK(program.used > 8'000 * ms && program.used < 12'000 * ms && program.gap <= 600 * ms);
+        }
     }
     {
         // Threads that sleep and wake together ask for all the CPU time and
         // more; their wakes never hold back one that only computes.
         TimeModel model(cpus);
-        for (usize i = 0; i < 12 * cpus; ++i) model.add([] { return Turn{1 * ms, 9 * ms}; });
-        auto &computes = model.add(hog);
+        for (usize i = 0; i < 12 * cpus; ++i)
+        {
+            model.add([] { return Turn{1 * ms, 9 * ms}; });
+        }
+        auto& computes = model.add(hog);
         const auto start = model_now;
         model.run(start + 10'000 * ms);
         CHECK(computes.used > 400 * ms && computes.gap <= 500 * ms);
@@ -940,16 +1108,27 @@ void test_time_fairness(usize cpus)
         // tick, and its sleep is no store of time: it cannot then keep others
         // waiting.
         TimeModel model(cpus);
-        for (usize i = 0; i < 2 * cpus; ++i) model.add(hog);
+        for (usize i = 0; i < 2 * cpus; ++i)
+        {
+            model.add(hog);
+        }
         bool slept = false;
-        auto &sleeper = model.add([&] {
-            if (slept) return Turn{10 * us, 0};
-            slept = true;
-            return Turn{1 * ms, 5'000 * ms};
-        });
+        auto& sleeper = model.add(
+            [&]
+            {
+                if (slept)
+                {
+                    return Turn{10 * us, 0};
+                }
+                slept = true;
+                return Turn{1 * ms, 5'000 * ms};
+            }
+        );
         model.run(model_now + 5'500 * ms);
-        for (const auto &program : model.programs)
+        for (const auto& program : model.programs)
+        {
             CHECK(program.gap <= (&program == &sleeper ? 41 * ms : 60 * ms));
+        }
     }
 }
 

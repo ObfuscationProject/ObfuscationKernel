@@ -6,14 +6,14 @@
 using namespace ok;
 using namespace ok::fs::jbd2;
 
-extern "C" u32 ext2fs_crc32c_le(u32, const void *, usize);
+extern "C" u32 ext2fs_crc32c_le(u32, const void*, usize);
 
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (!static_cast<bool>(condition))                                                                              \
+        if (!static_cast<bool>(condition))                                                                             \
         {                                                                                                              \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                         \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
@@ -76,7 +76,10 @@ struct Reader
         return Status::success();
     }
 
-    Block &at(u32 position) { return blocks[position - 1008]; }
+    Block& at(u32 position)
+    {
+        return blocks[position - 1008];
+    }
 };
 
 struct Workspace
@@ -87,7 +90,11 @@ struct Workspace
     std::array<Revocation, 64> revocations{};
     const std::array<BlockRange, 1> ranges{{{32, 64}}};
     TargetDomain domain{1024, ranges};
-    PlanStorage storage() { return {record, payload, actions, revocations}; }
+
+    PlanStorage storage()
+    {
+        return {record, payload, actions, revocations};
+    }
 };
 
 Codec codec(Block superblock = golden[0])
@@ -105,13 +112,18 @@ void golden_tests()
     CHECK(parsed.superblock().features == 17);
     CHECK(parsed.superblock().uuid == uuid);
     usize tags = 0;
-    CHECK(parsed.descriptor(golden[1], 0xffffffffU, [&](const Tag &tag) {
-        CHECK(tag.target_block == 40 + tags);
-        CHECK(tag.restore_magic == (tags == 1));
-        CHECK(parsed.payload(golden[2 + tags], 0xffffffffU, tag));
-        ++tags;
-        return Status::success();
-    }));
+    CHECK(parsed.descriptor(
+        golden[1],
+        0xffffffffU,
+        [&](const Tag& tag)
+        {
+            CHECK(tag.target_block == 40 + tags);
+            CHECK(tag.restore_magic == (tags == 1));
+            CHECK(parsed.payload(golden[2 + tags], 0xffffffffU, tag));
+            ++tags;
+            return Status::success();
+        }
+    ));
     CHECK(tags == 2);
     auto commit = parsed.commit(golden[4], 0xffffffffU);
     CHECK(commit && commit.value().seconds == 100 && commit.value().nanoseconds == 123456789);
@@ -120,7 +132,7 @@ void golden_tests()
     const auto before = reader.blocks;
     auto result = build_replay_plan(parsed, reader, workspace.domain, workspace.storage());
     CHECK(result);
-    const auto &plan = result.value();
+    const auto& plan = result.value();
     CHECK(plan.committed_transactions == 2 && plan.next_sequence == 1 && plan.scanned_blocks == 9);
     CHECK(plan.revoked_actions == 1 && plan.revoke_records == 1 && !plan.incomplete_tail && !plan.empty_log);
     CHECK(plan.actions.size() == 2);
@@ -147,11 +159,18 @@ void superblock_tests()
         block[offset] ^= 1;
         CHECK(!Codec::open(block, 1024, uuid));
     }
-    struct Invalid { usize offset; u32 value; };
-    for (const auto item : std::array<Invalid, 21>{{
-             {4, 3}, {12, 512}, {12, 8192}, {16, 1023}, {16, 1025}, {20, 0}, {20, 1024},
-             {28, 1007}, {28, 1024}, {32, 5}, {36, 1}, {40, 1}, {40, 25}, {40, 21},
-             {40, 49}, {40, 0x80000011U}, {44, 1}, {64, 0}, {64, 2}, {68, 1}, {84, 1}}})
+
+    struct Invalid
+    {
+        usize offset;
+        u32 value;
+    };
+
+    for (const auto item :
+         std::array<Invalid, 21>{{{4, 3},     {12, 512},  {12, 8192}, {16, 1023},        {16, 1025}, {20, 0},
+                                  {20, 1024}, {28, 1007}, {28, 1024}, {32, 5},           {36, 1},    {40, 1},
+                                  {40, 25},   {40, 21},   {40, 49},   {40, 0x80000011U}, {44, 1},    {64, 0},
+                                  {64, 2},    {68, 1},    {84, 1}}})
     {
         auto block = golden[0];
         put(block, item.offset, item.value);
@@ -197,13 +216,22 @@ void descriptor_tests()
 {
     const auto parsed = codec();
     usize visits = 0;
-    const auto visitor = [&](const Tag &) { ++visits; return Status::success(); };
+    const auto visitor = [&](const Tag&)
+    {
+        ++visits;
+        return Status::success();
+    };
     CHECK(!parsed.descriptor(std::span<const u8>{golden[1]}.first(1023), 0xffffffffU, visitor));
     CHECK(!parsed.descriptor(golden[1], 0, visitor));
-    CHECK(parsed.descriptor(golden[1], 0xffffffffU, [&](const Tag &tag) {
-        CHECK(!parsed.payload(std::span<const u8>{golden[2]}.first(1023), 0xffffffffU, tag));
-        return Status::success();
-    }));
+    CHECK(parsed.descriptor(
+        golden[1],
+        0xffffffffU,
+        [&](const Tag& tag)
+        {
+            CHECK(!parsed.payload(std::span<const u8>{golden[2]}.first(1023), 0xffffffffU, tag));
+            return Status::success();
+        }
+    ));
     for (const auto flags : {2U, 4U, 16U, 0x100U})
     {
         auto block = golden[1];
@@ -234,28 +262,49 @@ void descriptor_tests()
     seal(block, 1020);
     CHECK(!parsed.descriptor(block, 0xffffffffU, visitor));
     CHECK(visits == 0); // Structural failure must not publish a partial descriptor.
-    CHECK(!parsed.descriptor(golden[1], 0xffffffffU, [](const Tag &) { return Status::no_memory(); }));
+    CHECK(!parsed.descriptor(golden[1], 0xffffffffU, [](const Tag&) { return Status::no_memory(); }));
     auto payload = golden[2];
     payload[600] ^= 1;
-    CHECK(parsed.descriptor(golden[1], 0xffffffffU, [&](const Tag &tag) {
-        CHECK(!parsed.payload(payload, 0xffffffffU, tag));
-        return Status::success();
-    }));
+    CHECK(parsed.descriptor(
+        golden[1],
+        0xffffffffU,
+        [&](const Tag& tag)
+        {
+            CHECK(!parsed.payload(payload, 0xffffffffU, tag));
+            return Status::success();
+        }
+    ));
     block = golden[1];
     put(block, 16, 1); // ESCAPE on an unescaped, correctly checksummed payload.
     seal(block, 1020);
-    CHECK(parsed.descriptor(block, 0xffffffffU, [&](const Tag &tag) {
-        if (tag.target_block == 40) { CHECK(!parsed.payload(golden[2], 0xffffffffU, tag)); }
-        return Status::success();
-    }));
+    CHECK(parsed.descriptor(
+        block,
+        0xffffffffU,
+        [&](const Tag& tag)
+        {
+            if (tag.target_block == 40)
+            {
+                CHECK(!parsed.payload(golden[2], 0xffffffffU, tag));
+            }
+            return Status::success();
+        }
+    ));
     payload = golden[2];
     put(payload, 0, magic);
     block = golden[1];
     payload_checksum(block, 12, 0xffffffffU, payload);
-    CHECK(parsed.descriptor(block, 0xffffffffU, [&](const Tag &tag) {
-        if (tag.target_block == 40) { CHECK(!parsed.payload(payload, 0xffffffffU, tag)); }
-        return Status::success();
-    }));
+    CHECK(parsed.descriptor(
+        block,
+        0xffffffffU,
+        [&](const Tag& tag)
+        {
+            if (tag.target_block == 40)
+            {
+                CHECK(!parsed.payload(payload, 0xffffffffU, tag));
+            }
+            return Status::success();
+        }
+    ));
 }
 
 void revoke_commit_tests()
@@ -264,11 +313,16 @@ void revoke_commit_tests()
     usize count = 0;
     CHECK(!parsed.revoke(std::span<const u8>{golden[5]}.first(1023), 0, [](u64) { return Status::success(); }));
     CHECK(!parsed.commit(std::span<const u8>{golden[4]}.first(1023), 0xffffffffU));
-    CHECK(parsed.revoke(golden[5], 0, [&](u64 target) {
-        CHECK(target == 40);
-        ++count;
-        return Status::success();
-    }));
+    CHECK(parsed.revoke(
+        golden[5],
+        0,
+        [&](u64 target)
+        {
+            CHECK(target == 40);
+            ++count;
+            return Status::success();
+        }
+    ));
     CHECK(count == 1);
     for (const auto invalid : {0U, 15U, 17U, 19U, 1021U, 1024U, 0xffffffffU})
     {
@@ -448,26 +502,37 @@ void revoke_record_count_tests()
     put(reader.at(1010), 16, 43);
     seal(reader.at(1010), 1020);
     auto nonsuppressing = build_replay_plan(parsed, reader, workspace.domain, workspace.storage());
-    CHECK(nonsuppressing && nonsuppressing.value().revoke_records == 1 &&
-          nonsuppressing.value().revoked_actions == 0 && nonsuppressing.value().actions.size() == 3);
+    CHECK(
+        nonsuppressing && nonsuppressing.value().revoke_records == 1 && nonsuppressing.value().revoked_actions == 0
+        && nonsuppressing.value().actions.size() == 3
+    );
     reader = Reader{};
     put(reader.at(1010), 12, 16);
-    for (usize at = 16; at < 1020; ++at) reader.at(1010)[at] = 0;
+    for (usize at = 16; at < 1020; ++at)
+    {
+        reader.at(1010)[at] = 0;
+    }
     seal(reader.at(1010), 1020);
     auto empty = build_replay_plan(parsed, reader, workspace.domain, workspace.storage());
-    CHECK(empty && empty.value().revoke_records == 1 && empty.value().revoked_actions == 0 &&
-          empty.value().actions.size() == 3 && !empty.value().incomplete_tail);
+    CHECK(
+        empty && empty.value().revoke_records == 1 && empty.value().revoked_actions == 0
+        && empty.value().actions.size() == 3 && !empty.value().incomplete_tail
+    );
     reader.at(1013).fill(0);
     auto pending = build_replay_plan(parsed, reader, workspace.domain, workspace.storage());
-    CHECK(pending && pending.value().revoke_records == 1 && pending.value().revoked_actions == 0 &&
-          pending.value().incomplete_tail && pending.value().committed_transactions == 1);
+    CHECK(
+        pending && pending.value().revoke_records == 1 && pending.value().revoked_actions == 0
+        && pending.value().incomplete_tail && pending.value().committed_transactions == 1
+    );
     reader = Reader{};
     reader.at(1010) = golden[5];
     put(reader.at(1010), 8, 0xffffffffU); // A validated stale boundary is not active.
     seal(reader.at(1010), 1020);
     auto stale = build_replay_plan(parsed, reader, workspace.domain, workspace.storage());
-    CHECK(stale && stale.value().revoke_records == 0 && stale.value().revoked_actions == 0 &&
-          stale.value().committed_transactions == 1 && !stale.value().incomplete_tail);
+    CHECK(
+        stale && stale.value().revoke_records == 0 && stale.value().revoked_actions == 0
+        && stale.value().committed_transactions == 1 && !stale.value().incomplete_tail
+    );
 }
 
 void wide_target_tests()
@@ -495,10 +560,10 @@ void wide_target_tests()
     CHECK(!build_replay_plan(parsed, reader, TargetDomain{0x100000400ULL, ranges}, workspace.storage()));
 }
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     CHECK(argc == 2);
-    auto *file = std::fopen(argv[1], "rb");
+    auto* file = std::fopen(argv[1], "rb");
     CHECK(file != nullptr);
     CHECK(std::fread(golden.data(), sizeof(Block), golden.size(), file) == golden.size());
     CHECK(std::fgetc(file) == EOF);

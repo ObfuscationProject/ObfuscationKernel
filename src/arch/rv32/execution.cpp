@@ -1,6 +1,7 @@
+#include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
-#include "ok/arch/clock.hpp"
+
 #include <cstddef>
 
 namespace ok::arch::execution
@@ -9,18 +10,21 @@ namespace
 {
 constexpr u32 pte_valid = 1, pte_read = 2, pte_write = 4, pte_execute = 8, pte_user = 16, pte_accessed = 64,
               pte_dirty = 128;
+
 struct alignas(page_size) Table
 {
     std::array<u32, 1024> entries{};
 };
+
 // Each space owns a root table and one leaf table per 4 MiB of user window it
 // maps, all from table storage the M-mode kernel reaches untranslated.
 struct Space
 {
-    Table *root{};
+    Table* root{};
     MappingView mappings{};
     usize leaves{};
 };
+
 constinit SpaceTable<Space> spaces;
 // Driver-backed pages (execution.hpp), keyed by their space's root table: the
 // leaves hold their translations and user copies find them here.
@@ -28,75 +32,104 @@ constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{false};
 bool entering{false};
 
-Space *lookup(const AddressSpace &space)
+Space* lookup(const AddressSpace& space)
 {
     return spaces.find(space);
 }
-const PageMapping *mapping(const Space &space, uptr address)
+
+const PageMapping* mapping(const Space& space, uptr address)
 {
-    const auto *page = space.mappings.find(address);
-    if (page && page->flags) return page;
+    const auto* page = space.mappings.find(address);
+    if (page && page->flags)
+    {
+        return page;
+    }
     return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.root), address);
 }
-u32 table_entry(const Table &table)
+
+u32 table_entry(const Table& table)
 {
     return (reinterpret_cast<uptr>(&table) >> 2) | pte_valid;
 }
-Result<Table *> allocate_table()
+
+Result<Table*> allocate_table()
 {
     auto page = allocate_table_pages(1);
-    if (!page) return page.status();
-    return reinterpret_cast<Table *>(page.value());
+    if (!page)
+    {
+        return page.status();
+    }
+    return reinterpret_cast<Table*>(page.value());
 }
+
 // Leaf tables first, then the fixed tables; the first refused release is
 // reported.
-Status release_tables(Space &space)
+Status release_tables(Space& space)
 {
     Status result{};
-    auto release = [&](Table *&table) {
-        if (!table) return;
-        if (auto status = release_table_pages(reinterpret_cast<uptr>(table), 1); !status && result) result = status;
+    auto release = [&](Table*& table)
+    {
+        if (!table)
+        {
+            return;
+        }
+        if (auto status = release_table_pages(reinterpret_cast<uptr>(table), 1); !status && result)
+        {
+            result = status;
+        }
         table = nullptr;
     };
     if (space.root)
+    {
         for (usize index = user_begin >> 22; index <= (user_end - 1) >> 22; ++index)
-            if (auto &entry = space.root->entries[index]; entry & pte_valid)
+        {
+            if (auto& entry = space.root->entries[index]; entry & pte_valid)
             {
-                auto *leaf = reinterpret_cast<Table *>((entry >> 10) << 12);
+                auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
                 release(leaf);
                 entry = 0;
                 --space.leaves;
             }
+        }
+    }
     release(space.root);
     return result;
 }
-bool admissible(const PageMapping &page)
+
+bool admissible(const PageMapping& page)
 {
-    return page.virtual_address >= user_begin && page.virtual_address < user_end &&
-           (page.virtual_address & (page_size - 1)) == 0 && page.physical_address != 0 &&
-           (page.physical_address & (page_size - 1)) == 0 &&
-           (page.flags == 0 || (page.flags & page_read) != 0) &&
-           (page.flags & (page_write | page_execute)) != (page_write | page_execute) &&
-           (page.flags & ~(page_read | page_write | page_execute)) == 0;
+    return page.virtual_address >= user_begin && page.virtual_address < user_end
+           && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address != 0
+           && (page.physical_address & (page_size - 1)) == 0 && (page.flags == 0 || (page.flags & page_read) != 0)
+           && (page.flags & (page_write | page_execute)) != (page_write | page_execute)
+           && (page.flags & ~(page_read | page_write | page_execute)) == 0;
 }
-u32 leaf_entry(const PageMapping &page)
+
+u32 leaf_entry(const PageMapping& page)
 {
     u32 flags = pte_valid | pte_user | pte_accessed | pte_dirty;
     if (page.flags & page_read)
+    {
         flags |= pte_read;
+    }
     if (page.flags & page_write)
+    {
         flags |= pte_write;
+    }
     if (page.flags & page_execute)
+    {
         flags |= pte_execute;
+    }
     return static_cast<u32>(page.physical_address >> 2) | flags;
 }
-extern "C" void ok_rv32_enter_native(UserFrame *frame, uptr satp, Trap *trap, uptr stack_top);
+
+extern "C" void ok_rv32_enter_native(UserFrame* frame, uptr satp, Trap* trap, uptr stack_top);
 // mie for user mode, read by the entry assembly, which records the user
 // quantum's mtimecmp expiry.
 extern "C"
 {
-constinit uptr ok_rv_user_mie = 0x80;
-constinit u64 ok_rv_user_deadline = 0;
+    constinit uptr ok_rv_user_mie = 0x80;
+    constinit u64 ok_rv_user_deadline = 0;
 }
 static_assert(offsetof(UserFrame, pc) == 128);
 static_assert(offsetof(UserFrame, sp) == 132);
@@ -112,6 +145,7 @@ bool supported() noexcept
 {
     return true;
 }
+
 // A growable table already went back with its last space.
 Status release_idle_tables() noexcept
 {
@@ -122,73 +156,103 @@ OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};
     report.executing = entering;
-    spaces.each([&](const Space &space, uptr root) {
-        ++report.address_spaces;
-        report.table_pages += 1 + space.leaves;
-        if (!space.root || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty() ||
-            !space.mappings.valid())
-            report.failure = Status::io_error("native backend has an inconsistent mapping owner");
-    });
+    spaces.each(
+        [&](const Space& space, uptr root)
+        {
+            ++report.address_spaces;
+            report.table_pages += 1 + space.leaves;
+            if (!space.root || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty()
+                || !space.mappings.valid())
+            {
+                report.failure = Status::io_error("native backend has an inconsistent mapping owner");
+            }
+        }
+    );
     report.table_pages += spaces.pages();
     if (!initialized && (report.address_spaces || report.executing))
+    {
         report.failure = Status::io_error("uninitialized native backend retains owners");
+    }
     return report;
 }
 
 Status initialize()
 {
     if (initialized)
+    {
         return Status::success();
+    }
     // The virt kernel remains in M-mode. U-mode uses Sv32 and returns directly
     // to the machine trap vector; no supervisor kernel mapping is exposed.
     uptr hart = 0;
     asm volatile("csrr %0, mhartid" : "=r"(hart));
     if (hart != 0)
+    {
         return Status::unsupported("native virt execution currently uses the boot hart");
+    }
     const uptr all_memory = ~uptr{0};
     const uptr permission = 0x1f; // PMP NAPOT region, R/W/X; PTEs enforce U access.
     asm volatile("csrw pmpaddr0, %0\ncsrw pmpcfg0, %1" ::"r"(all_memory), "r"(permission) : "memory");
     initialized = true;
     return Status::success();
 }
+
 Result<AddressSpace> create_space(MappingView mappings)
 {
     if (!initialized)
+    {
         return Status::not_initialized("native execution is not initialized");
+    }
     if (!mappings.valid() || mappings.empty())
+    {
         return Status::invalid_argument("invalid user mapping directory");
-    for (const auto &page : mappings)
+    }
+    for (const auto& page : mappings)
+    {
         if (!admissible(page))
+        {
             return Status::invalid_argument("invalid Sv32 user mapping");
+        }
+    }
     auto entry = spaces.acquire();
     if (!entry)
+    {
         return entry.status();
-    auto &space = entry.value()->space;
-    auto fail = [&](Status status) {
+    }
+    auto& space = entry.value()->space;
+    auto fail = [&](Status status)
+    {
         static_cast<void>(release_tables(space));
         static_cast<void>(spaces.release(space));
         return status;
     };
-    for (Table **table : {&space.root})
+    for (Table** table : {&space.root})
     {
         auto allocated = allocate_table();
         if (!allocated)
+        {
             return fail(allocated.status());
+        }
         *table = allocated.value();
     }
-    for (const auto &page : mappings)
+    for (const auto& page : mappings)
     {
-        if (!page.flags) continue; // PROT_NONE has no user translation.
-        auto &directory_entry = space.root->entries[page.virtual_address >> 22];
+        if (!page.flags)
+        {
+            continue; // PROT_NONE has no user translation.
+        }
+        auto& directory_entry = space.root->entries[page.virtual_address >> 22];
         if (directory_entry == 0)
         {
             auto table = allocate_table();
             if (!table)
+            {
                 return fail(table.status());
+            }
             directory_entry = table_entry(*table.value());
             ++space.leaves;
         }
-        auto *leaf = reinterpret_cast<Table *>((directory_entry >> 10) << 12);
+        auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 1023u] = leaf_entry(page);
     }
     space.mappings = mappings;
@@ -196,99 +260,151 @@ Result<AddressSpace> create_space(MappingView mappings)
     entry.value()->root = reinterpret_cast<uptr>(space.root);
     return spaces.handle(*entry.value());
 }
+
 // One CPU runs this profile, so each record simply goes through remap().
-Status protect(const AddressSpace &space, MappingView mappings)
+Status protect(const AddressSpace& space, MappingView mappings)
 {
-    for (const auto &mapping : mappings)
+    for (const auto& mapping : mappings)
+    {
         if (mapping.flags != 0)
-            if (auto status = remap(space, mapping); !status) return status;
+        {
+            if (auto status = remap(space, mapping); !status)
+            {
+                return status;
+            }
+        }
+    }
     return Status::success();
 }
-Status remap(const AddressSpace &space, const PageMapping &mapping)
+
+Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
-    auto *stored = lookup(space);
+    auto* stored = lookup(space);
     if (stored == nullptr)
+    {
         return Status::invalid_argument("stale native address space");
+    }
     if (entering)
+    {
         return Status::busy("cannot remap an executing address space");
+    }
     if (!admissible(mapping) || mapping.flags == 0)
+    {
         return Status::invalid_argument("invalid Sv32 user remap");
+    }
     const auto middle = stored->root->entries[mapping.virtual_address >> 22];
     if ((middle & pte_valid) == 0)
+    {
         return Status::not_found("native user page has no translation");
-    auto &entry = reinterpret_cast<Table *>((middle >> 10) << 12)->entries[(mapping.virtual_address >> 12) & 1023u];
+    }
+    auto& entry = reinterpret_cast<Table*>((middle >> 10) << 12)->entries[(mapping.virtual_address >> 12) & 1023u];
     if ((entry & pte_valid) == 0)
+    {
         return Status::not_found("native user page has no translation");
+    }
     // Native entry executes sfence.vma before it switches to U-mode.
     entry = leaf_entry(mapping);
     asm volatile("fence rw,rw\nfence.i" ::: "memory");
     return Status::success();
 }
+
 // The leaf entry of a user page under `root`, allocating its leaf table when
 // `leaves` is given; nullptr if it has none.
-static u32 *leaf_slot(Table &root, uptr address, usize *leaves)
+static u32* leaf_slot(Table& root, uptr address, usize* leaves)
 {
-    auto &directory_entry = root.entries[address >> 22];
+    auto& directory_entry = root.entries[address >> 22];
     if ((directory_entry & pte_valid) == 0)
     {
-        if (!leaves) return nullptr;
+        if (!leaves)
+        {
+            return nullptr;
+        }
         auto table = allocate_table();
-        if (!table) return nullptr;
+        if (!table)
+        {
+            return nullptr;
+        }
         directory_entry = table_entry(*table.value());
         ++*leaves;
     }
-    return &reinterpret_cast<Table *>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
+    return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
 }
-static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry &entry)
+
+static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry& entry)
 {
-    if (auto *leaf = leaf_slot(*reinterpret_cast<Table *>(entry.key), entry.page.virtual_address, nullptr))
+    if (auto* leaf = leaf_slot(*reinterpret_cast<Table*>(entry.key), entry.page.virtual_address, nullptr))
+    {
         *leaf = 0;
+    }
 }
+
 // Driver-backed pages (execution.hpp). The leaf takes the translation and the
 // cache the record user copies read; native entry executes sfence.vma. Sv32
 // has no page attribute: RAM pages are cached.
-Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
-    auto *stored = lookup(space);
+    auto* stored = lookup(space);
     if (stored == nullptr)
+    {
         return Status::invalid_argument("stale native address space");
+    }
     if (!admissible(page) || page.flags == 0)
+    {
         return Status::invalid_argument("invalid driver-backed user page");
+    }
     if (stored->mappings.find(page.virtual_address))
+    {
         return Status::already_exists("a record describes this user page");
+    }
     if (device_pages.find(reinterpret_cast<uptr>(stored->root), page.virtual_address))
+    {
         return Status::already_exists("driver-backed user page already has a translation");
-    auto *leaf = leaf_slot(*stored->root, page.virtual_address, &stored->leaves);
+    }
+    auto* leaf = leaf_slot(*stored->root, page.virtual_address, &stored->leaves);
     if (leaf == nullptr)
+    {
         return Status::no_memory("driver-backed user page has no leaf table");
+    }
     const auto displaced = device_pages.insert(reinterpret_cast<uptr>(stored->root), page);
-    if (displaced.key) clear_device_leaf(displaced);
+    if (displaced.key)
+    {
+        clear_device_leaf(displaced);
+    }
     *leaf = leaf_entry(page);
     asm volatile("fence rw,rw" ::: "memory");
     return Status::success();
 }
-Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+
+Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize pages)
 {
-    auto *stored = lookup(space);
+    auto* stored = lookup(space);
     if (stored == nullptr || pages == 0)
+    {
         return usize{0};
+    }
     const auto cleared = device_pages.clear(reinterpret_cast<uptr>(stored->root), address, pages, clear_device_leaf);
     asm volatile("fence rw,rw" ::: "memory");
     return cleared;
 }
-Status destroy_space(AddressSpace &space)
+
+Status destroy_space(AddressSpace& space)
 {
     if (entering)
+    {
         return Status::busy("cannot destroy an executing address space");
-    auto *stored = lookup(space);
+    }
+    auto* stored = lookup(space);
     if (stored == nullptr)
+    {
         return Status::invalid_argument("stale native address space");
-    device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto &) {});
+    }
+    device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto&) {});
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);
     space = {};
     return !released ? released : retired;
 }
+
 UserFrame initial_frame(uptr entry, uptr stack)
 {
     UserFrame frame{};
@@ -297,10 +413,11 @@ UserFrame initial_frame(uptr entry, uptr stack)
     frame.registers[2] = stack;
     return frame;
 }
+
 // CLINT mtime, the counter mtimecmp compares against.
 u64 machine_time()
 {
-    const auto *time = reinterpret_cast<volatile u32 *>(uptr{0x200bff8});
+    const auto* time = reinterpret_cast<volatile u32*>(uptr{0x200bff8});
     u32 high, low;
     do
     {
@@ -309,43 +426,61 @@ u64 machine_time()
     } while (time[1] != high);
     return (u64{high} << 32) | low;
 }
+
 // A device interrupt in user mode: claim the PLIC source and run its top half
 // once the interrupt service owns the PLIC, otherwise only complete it.
-void complete_irq(Trap &trap)
+void complete_irq(Trap& trap)
 {
     if (trap.kind == TrapKind::timer)
     {
         const u64 now = machine_time();
-        interrupt::record_timer_latency(interrupt::TimerWake::user,
-                                        now > ok_rv_user_deadline ? now - ok_rv_user_deadline : 0,
-                                        arch::clock_frequency());
+        interrupt::record_timer_latency(
+            interrupt::TimerWake::user,
+            now > ok_rv_user_deadline ? now - ok_rv_user_deadline : 0,
+            arch::clock_frequency()
+        );
         ok_interrupt_tick();
     }
     if (trap.kind != TrapKind::interrupt)
+    {
         return;
-    auto &claim = *reinterpret_cast<volatile u32 *>(uptr{0x0c200004});
+    }
+    auto& claim = *reinterpret_cast<volatile u32*>(uptr{0x0c200004});
     const u32 source = claim;
     trap.vector = source;
     if (source == 0)
+    {
         return;
+    }
     if (interrupt::platform_irqs_started())
+    {
         ok_interrupt_top_half(static_cast<interrupt::IrqLine>(source));
+    }
     else
+    {
         claim = source;
+    }
 }
-static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack_top)
+
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
 {
-    auto *stored = lookup(space);
+    auto* stored = lookup(space);
     if (!initialized || stored == nullptr)
+    {
         return Status::not_initialized("native address space is unavailable");
+    }
     if (entering)
+    {
         return Status::busy("nested native entry is unsupported");
-    const auto *entry = mapping(*stored, frame.pc);
+    }
+    const auto* entry = mapping(*stored, frame.pc);
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
-    if (entry == nullptr || !(entry->flags & page_execute) || (frame.pc & 1) != 0 || frame.sp <= user_begin ||
-        frame.sp > user_end)
+    if (entry == nullptr || !(entry->flags & page_execute) || (frame.pc & 1) != 0 || frame.sp <= user_begin
+        || frame.sp > user_end)
+    {
         return Status::invalid_argument("invalid user entry frame");
+    }
     uptr saved_status;
     asm volatile("csrrc %0, mstatus, %1" : "=r"(saved_status) : "r"(uptr{8}) : "memory");
     entering = true;
@@ -362,94 +497,126 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     return trap;
 }
 
-Result<Trap> enter(AddressSpace &space, UserFrame &frame)
+Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 {
     return enter_impl(space, frame, 0);
 }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &stack)
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) ||
-        stack.top() <= stack.lower() || stack.top() - stack.lower() < 4096)
+    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
+        || stack.top() - stack.lower() < 4096)
+    {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
+    }
     auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer &&
-        (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    if (result && result.value().kernel_stack_pointer
+        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    {
         return Status::fault("privileged capture escaped the owned kernel stack");
+    }
     return result;
 }
 
-Syscall syscall(const UserFrame &frame)
+Syscall syscall(const UserFrame& frame)
 {
     Syscall call{.number = frame.registers[17]};
     for (usize i = 0; i < call.arguments.size(); ++i)
+    {
         call.arguments[i] = frame.registers[10 + i];
+    }
     return call;
 }
-void set_return_value(UserFrame &frame, i64 value)
+
+void set_return_value(UserFrame& frame, i64 value)
 {
     frame.registers[10] = static_cast<uptr>(value);
 }
-bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
+
+bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 {
-    const auto *stored = lookup(space);
+    const auto* stored = lookup(space);
     if (stored == nullptr)
+    {
         return false;
+    }
     if (size == 0)
+    {
         return true;
+    }
     if (address < user_begin || address >= user_end || size > user_end - address)
+    {
         return false;
+    }
     for (uptr cursor = address; cursor < address + size;)
     {
-        const auto *page = mapping(*stored, cursor);
+        const auto* page = mapping(*stored, cursor);
         if (page == nullptr || !(page->flags & (write ? page_write : page_read)))
+        {
             return false;
+        }
         const auto next = (cursor & ~(page_size - 1)) + page_size;
         cursor = next < address + size ? next : address + size;
     }
     return true;
 }
-Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size)
+
+Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     if ((destination == nullptr && size != 0) || !user_range(space, source, size))
+    {
         return Status::fault("invalid user read range");
-    const auto *stored = lookup(space);
-    auto *output = static_cast<std::byte *>(destination);
+    }
+    const auto* stored = lookup(space);
+    auto* output = static_cast<std::byte*>(destination);
     for (usize i = 0; i < size;)
     {
-        const auto *page = mapping(*stored, source + i);
+        const auto* page = mapping(*stored, source + i);
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        const auto *input = reinterpret_cast<const std::byte *>(page->physical_address + offset);
+        const auto* input = reinterpret_cast<const std::byte*>(page->physical_address + offset);
         for (usize j = 0; j < chunk; ++j)
+        {
             output[i + j] = input[j];
+        }
         i += chunk;
     }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &space, uptr destination, const void *source, usize size)
+
+Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size)
 {
     if ((source == nullptr && size != 0) || !user_range(space, destination, size, true))
+    {
         return Status::fault("invalid user write range");
-    const auto *stored = lookup(space);
-    const auto *input = static_cast<const std::byte *>(source);
+    }
+    const auto* stored = lookup(space);
+    const auto* input = static_cast<const std::byte*>(source);
     for (usize i = 0; i < size;)
     {
-        const auto *page = mapping(*stored, destination + i);
+        const auto* page = mapping(*stored, destination + i);
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        auto *output = reinterpret_cast<std::byte *>(page->physical_address + offset);
+        auto* output = reinterpret_cast<std::byte*>(page->physical_address + offset);
         for (usize j = 0; j < chunk; ++j)
+        {
             output[j] = input[i + j];
+        }
         i += chunk;
     }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &space, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
 {
     if (address % sizeof(u32))
+    {
         return Status::invalid_argument("user word is misaligned");
+    }
     if (!user_range(space, address, sizeof(u32), write))
+    {
         return Status::fault("user word is not mapped with the requested access");
-    return reinterpret_cast<u32 *>(mapping(*lookup(space), address)->physical_address + (address & (page_size - 1)));
+    }
+    return reinterpret_cast<u32*>(mapping(*lookup(space), address)->physical_address + (address & (page_size - 1)));
 }
 } // namespace ok::arch::execution

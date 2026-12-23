@@ -1,17 +1,18 @@
-#include "ok/fs/module_file_table.hpp"
 #include "ok/core/kernel.hpp"
-#include "ok/core/module_loader.hpp"
-#include "ok/net/service_gate.hpp"
-#include "ok/smp/bringup.hpp"
+
+#include "../user/native_lifecycle.hpp"
+#include "ok/arch/clock.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
-#include "ok/net/native_udp_sdk_profile.hpp"
-#include "ok/user/native_futex_wake_operation_sdk_profile.hpp"
-#include "ok/arch/clock.hpp"
+#include "ok/core/module_loader.hpp"
+#include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/net/native_udp_sdk_profile.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/sched/process.hpp"
+#include "ok/smp/bringup.hpp"
+#include "ok/user/native_futex_wake_operation_sdk_profile.hpp"
 #include "ok/user/runtime.hpp"
-#include "../user/native_lifecycle.hpp"
 
 // Weak like the runtime's: hosted builds of this unit have no console.
 extern "C" void ok_platform_console_write_char(char) __attribute__((weak));
@@ -24,19 +25,25 @@ namespace
 #ifndef OK_KERNEL_FREESTANDING
 // Hosted model builds only: bookkeeping over addresses that are never touched.
 constexpr memory::MemoryRegion synthetic_memory{
-    .base = 0x0010'0000, .size = 64 * 1024 * 1024, .type = memory::RegionType::usable};
+    .base = 0x0010'0000,
+    .size = 64 * 1024 * 1024,
+    .type = memory::RegionType::usable
+};
 memory::FrameMetadataStorage<synthetic_memory.size / 4096> synthetic_frame_metadata;
 #endif
 
-Status initialize_memory(memory::MemoryManager &memory, const KernelConfig &config, usize page_size)
+Status initialize_memory(memory::MemoryManager& memory, const KernelConfig& config, usize page_size)
 {
     if (config.physical_memory != nullptr)
     {
         if (!config.physical_memory->product_grade())
+        {
             return Status::invalid_argument("boot memory map is synthetic or not normalized");
-        if (auto status = memory.initialize(*config.physical_memory, page_size, config.direct_map_offset);
-            !status.ok())
+        }
+        if (auto status = memory.initialize(*config.physical_memory, page_size, config.direct_map_offset); !status.ok())
+        {
             return status;
+        }
         return memory.initialize_objects();
     }
 #ifdef OK_KERNEL_FREESTANDING
@@ -50,30 +57,30 @@ driver::DisplayBackend display_backend_for_arch(arch::Architecture architecture)
 {
     switch (architecture)
     {
-    case arch::Architecture::i386:
-    case arch::Architecture::x86_64:
-        return driver::DisplayBackend::virtio_gpu_pci;
-    case arch::Architecture::aarch64:
-    case arch::Architecture::rv64:
-        return driver::DisplayBackend::ramfb;
-    case arch::Architecture::arm32:
-    case arch::Architecture::rv32:
-    case arch::Architecture::loongarch64:
-    case arch::Architecture::mips:
-    case arch::Architecture::mips64:
-    case arch::Architecture::ppc:
-        return driver::DisplayBackend::memory_framebuffer;
+        case arch::Architecture::i386:
+        case arch::Architecture::x86_64:
+            return driver::DisplayBackend::virtio_gpu_pci;
+        case arch::Architecture::aarch64:
+        case arch::Architecture::rv64:
+            return driver::DisplayBackend::ramfb;
+        case arch::Architecture::arm32:
+        case arch::Architecture::rv32:
+        case arch::Architecture::loongarch64:
+        case arch::Architecture::mips:
+        case arch::Architecture::mips64:
+        case arch::Architecture::ppc:
+            return driver::DisplayBackend::memory_framebuffer;
     }
     return driver::DisplayBackend::memory_framebuffer;
 }
 
-std::string_view user_label_for(const user::UserSpaceManager &users, user::Credentials credentials)
+std::string_view user_label_for(const user::UserSpaceManager& users, user::Credentials credentials)
 {
     if (credentials.kernel_space)
     {
         return "kernel";
     }
-    if (const auto *account = users.users().find_by_uid(credentials.euid); account != nullptr)
+    if (const auto* account = users.users().find_by_uid(credentials.euid); account != nullptr)
     {
         return account->name.view();
     }
@@ -82,7 +89,7 @@ std::string_view user_label_for(const user::UserSpaceManager &users, user::Crede
 
 std::span<const std::byte> bytes_for(std::string_view text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
 bool cpu_accepts_work(smp::CpuState state)
@@ -92,7 +99,8 @@ bool cpu_accepts_work(smp::CpuState state)
 
 constexpr u64 task_manager_refresh_interval_ticks = 8;
 
-template <usize Capacity> Status append_unsigned(FixedString<Capacity> &out, u64 value)
+template <usize Capacity>
+Status append_unsigned(FixedString<Capacity>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -148,11 +156,13 @@ net::tcp::TableIdentity allocate_tcp_identity()
     static u64 last{};
     return {last == ~u64{0} ? 0 : ++last};
 }
-}
+} // namespace
 
-Kernel::Kernel() : arch_(&arch::arch_operations(arch::configured_architecture())),
-    native_tcp_(allocate_tcp_identity()), native_tcp_operations_(scheduler_, native_tcp_),
-    native_tcp_waits_(scheduler_, native_tcp_)
+Kernel::Kernel()
+    : arch_(&arch::arch_operations(arch::configured_architecture()))
+    , native_tcp_(allocate_tcp_identity())
+    , native_tcp_operations_(scheduler_, native_tcp_)
+    , native_tcp_waits_(scheduler_, native_tcp_)
 {
     static_cast<void>(native_udp_.attach_interface(network_interface_));
     static_cast<void>(scheduler_.set_native_udp_service(native_udp_));
@@ -169,24 +179,48 @@ Kernel::~Kernel()
 
 Status Kernel::boot(KernelConfig config)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
-    if (booted_) return Status::already_exists("kernel instance is already booted");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
+    if (booted_)
+    {
+        return Status::already_exists("kernel instance is already booted");
+    }
     if (native_udp_executor_.activated())
+    {
         return Status::busy("native UDP executor cannot be reset after link activation");
+    }
     if (native_udp_.configured() || !native_udp_.status())
+    {
         return Status::busy("native UDP readiness owner cannot be reset after configuration or retirement");
+    }
     if (native_udp_.active_sockets())
+    {
         return Status::busy("native UDP endpoints must be retired before boot reset");
+    }
     const auto protocol = native_tcp_.endpoints().pools();
-    if (native_tcp_clock_generation_ || native_tcp_.active_streams() || native_tcp_waits_.records() ||
-        protocol.connections || protocol.listeners || protocol.prepared || protocol.retired)
+    if (native_tcp_clock_generation_ || native_tcp_.active_streams() || native_tcp_waits_.records()
+        || protocol.connections || protocol.listeners || protocol.prepared || protocol.retired)
+    {
         return Status::busy("native TCP owners and protocol state prohibit boot reset");
+    }
     if (auto status = scheduler_.set_native_udp_service(native_udp_); !status.ok())
+    {
         return status;
+    }
     if (auto status = scheduler_.set_native_tcp_service(native_tcp_); !status)
+    {
         return status;
-    if (auto status = native_tcp_.endpoints().status(); !status) return status;
-    if (auto status = native_tcp_waits_.status(); !status) return status;
+    }
+    if (auto status = native_tcp_.endpoints().status(); !status)
+    {
+        return status;
+    }
+    if (auto status = native_tcp_waits_.status(); !status)
+    {
+        return status;
+    }
     if (auto status = arch::validate_architecture(config.architecture); !status.ok())
     {
         return status;
@@ -298,14 +332,14 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
-    if (const auto *block = pci_bus_driver_.find_class(0x01, 0x00, 0x00); block != nullptr)
+    if (const auto* block = pci_bus_driver_.find_class(0x01, 0x00, 0x00); block != nullptr)
     {
         if (auto status = virtio_block_driver_.bind(*block); !status.ok())
         {
             return status;
         }
     }
-    if (const auto *gpu = pci_bus_driver_.find_class(0x03, 0x00, 0x00); gpu != nullptr)
+    if (const auto* gpu = pci_bus_driver_.find_class(0x03, 0x00, 0x00); gpu != nullptr)
     {
         if (auto status = virtio_gpu_driver_.bind(*gpu); !status.ok())
         {
@@ -326,8 +360,10 @@ Status Kernel::boot(KernelConfig config)
     }
     for (usize cpu = 1; cpu < topology_.cpu_count(); ++cpu)
     {
-        const auto cpu_context = arch_->make_kernel_context(0x1000 + static_cast<uptr>(cpu) * 0x100,
-                                                            0x8000 + static_cast<uptr>(cpu) * 0x1000);
+        const auto cpu_context = arch_->make_kernel_context(
+            0x1000 + static_cast<uptr>(cpu) * 0x100,
+            0x8000 + static_cast<uptr>(cpu) * 0x1000
+        );
         if (auto thread = scheduler_.create_thread(idle.value(), cpu_context); !thread)
         {
             return thread.status();
@@ -455,18 +491,23 @@ Status Kernel::boot(KernelConfig config)
 
 Status Kernel::handle_gui_mouse(i32 delta_x, i32 delta_y, bool left_button)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (compositor.state() != gui::GuiState::running)
     {
         return Status::not_initialized("GUI compositor is not running");
     }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
 
     const bool click = left_button && !gui_mouse_left_down_;
     if (auto status = compositor.handle_mouse_delta(delta_x, delta_y, left_button); !status.ok())
@@ -532,8 +573,8 @@ Status Kernel::handle_gui_mouse(i32 delta_x, i32 delta_y, bool left_button)
         if (auto manager = find_file_manager_by_surface(active))
         {
             active_file_manager_index_ = manager.value();
-            if (auto status = file_managers_[manager.value()].handle_mouse(compositor, vfs_, compositor.pointer_x(),
-                                                                           compositor.pointer_y(), true);
+            if (auto status = file_managers_[manager.value()]
+                                  .handle_mouse(compositor, vfs_, compositor.pointer_x(), compositor.pointer_y(), true);
                 !status.ok())
             {
                 gui_mouse_left_down_ = left_button;
@@ -547,12 +588,15 @@ Status Kernel::handle_gui_mouse(i32 delta_x, i32 delta_y, bool left_button)
 
 Status Kernel::handle_gui_mouse_position(i32 x, i32 y, bool left_button)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (compositor.state() != gui::GuiState::running)
     {
         return Status::not_initialized("GUI compositor is not running");
@@ -566,18 +610,23 @@ Status Kernel::handle_gui_mouse_position(i32 x, i32 y, bool left_button)
 
 Status Kernel::handle_gui_scroll(i32 rows)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (compositor.state() != gui::GuiState::running)
     {
         return Status::not_initialized("GUI compositor is not running");
     }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
     const auto active = compositor.active_surface();
     if (auto monitor = find_task_manager_by_surface(active))
     {
@@ -593,18 +642,23 @@ Status Kernel::handle_gui_scroll(i32 rows)
 
 Status Kernel::handle_gui_key(int key)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (compositor.state() != gui::GuiState::running)
     {
         return Status::not_initialized("GUI compositor is not running");
     }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
 
     const auto active = compositor.active_surface();
     if (config_.extension != nullptr)
@@ -643,8 +697,8 @@ Status Kernel::handle_gui_key(int key)
     if (auto monitor = find_task_manager_by_surface(active))
     {
         active_task_manager_index_ = monitor.value();
-        if (key == 0x03 && task_managers_[monitor.value()].process_id() != 0 &&
-            debug_shell_.foreground_process_id() == task_managers_[monitor.value()].process_id())
+        if (key == 0x03 && task_managers_[monitor.value()].process_id() != 0
+            && debug_shell_.foreground_process_id() == task_managers_[monitor.value()].process_id())
         {
             return debug_shell_.interrupt_foreground_process();
         }
@@ -665,26 +719,29 @@ Status Kernel::handle_gui_taskbar_launcher(gui::TaskbarApp app)
 {
     switch (app)
     {
-    case gui::TaskbarApp::debug_shell:
-        if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface()); !status.ok())
-        {
-            return status;
-        }
-        return debug_shell_.show_gui();
-    case gui::TaskbarApp::file_manager:
-        if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface()); !status.ok())
-        {
-            return status;
-        }
-        return open_file_manager(posix_.getcwd(), false);
-    case gui::TaskbarApp::task_monitor:
-        if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface()); !status.ok())
-        {
-            return status;
-        }
-        return open_task_manager();
-    case gui::TaskbarApp::none:
-        return Status::success();
+        case gui::TaskbarApp::debug_shell:
+            if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface());
+                !status.ok())
+            {
+                return status;
+            }
+            return debug_shell_.show_gui();
+        case gui::TaskbarApp::file_manager:
+            if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface());
+                !status.ok())
+            {
+                return status;
+            }
+            return open_file_manager(posix_.getcwd(), false);
+        case gui::TaskbarApp::task_monitor:
+            if (auto status = sync_gui_credentials_from_surface(gui_module_.compositor().active_surface());
+                !status.ok())
+            {
+                return status;
+            }
+            return open_task_manager();
+        case gui::TaskbarApp::none:
+            return Status::success();
     }
     return Status::success();
 }
@@ -692,26 +749,35 @@ Status Kernel::handle_gui_taskbar_launcher(gui::TaskbarApp app)
 bool Kernel::flush_transmit_backlog_locked()
 {
     smp::check_held(net_stack_, "Kernel::flush_transmit_backlog_locked");
-    auto *owner = extension();
-    if (!owner) return transmit_backlog_.empty();
-    return transmit_backlog_.flush([&](std::span<const std::byte> frame) {
-        return owner->network_try_transmit(*this, frame);
-    });
+    auto* owner = extension();
+    if (!owner)
+    {
+        return transmit_backlog_.empty();
+    }
+    return transmit_backlog_.flush([&](std::span<const std::byte> frame)
+                                   { return owner->network_try_transmit(*this, frame); });
 }
 
 Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 {
-    auto *owner = extension();
-    if (!owner) return Status::not_initialized("native UDP transmitter is unavailable");
+    auto* owner = extension();
+    if (!owner)
+    {
+        return Status::not_initialized("native UDP transmitter is unavailable");
+    }
     {
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        const auto offered = transmit_backlog_.offer(frame, [&](std::span<const std::byte> bytes) {
-            return owner->network_try_transmit(*this, bytes);
-        });
+        const auto offered = transmit_backlog_.offer(
+            frame,
+            [&](std::span<const std::byte> bytes) { return owner->network_try_transmit(*this, bytes); }
+        );
         // Sent, refused by the NIC for good, or the backlog full: nothing waits.
-        if (!offered || !transmit_backlog_.size()) return offered;
+        if (!offered || !transmit_backlog_.size())
+        {
+            return offered;
+        }
     }
     // The poller offers the backlog again on its next pass.
     interrupt::post_event(interrupt::EventSource::network);
@@ -723,20 +789,37 @@ Status Kernel::poll_network()
     // The link poller is network service work (net/service_gate.hpp): it runs
     // without the kernel lock once native userland started (WP7a).
     const net::ServiceScope net_service;
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
-    if (network_poll_active_) return Status::busy("Ethernet poll is not reentrant");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
+    if (network_poll_active_)
+    {
+        return Status::busy("Ethernet poll is not reentrant");
+    }
     {
         // Frames a send could not hand to the NIC go first, in order; what
         // the ring still refuses is offered again after this pass reaped it.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
     }
+
     struct PollScope
     {
-        bool &active;
-        explicit PollScope(bool &value) : active(value) { active = true; }
-        ~PollScope() { active = false; }
+        bool& active;
+
+        explicit PollScope(bool& value)
+            : active(value)
+        {
+            active = true;
+        }
+
+        ~PollScope()
+        {
+            active = false;
+        }
     } scope{network_poll_active_};
+
     // A pass that cannot serve the link (retired, or not configured yet) drops
     // the network source's post: a NIC interrupt or a receive backlog would
     // otherwise leave it pending and keep the kernel loop from idling again.
@@ -759,7 +842,10 @@ Status Kernel::poll_network()
         // at the first pass, before any socket call would.
         network_probe_queried_ = true;
         auto plan = extension()->network_probe(*this);
-        if (plan && activate_network()) network_probe_.arm(plan.value());
+        if (plan && activate_network())
+        {
+            network_probe_.arm(plan.value());
+        }
     }
     if (!native_udp_.configured())
     {
@@ -770,44 +856,61 @@ Status Kernel::poll_network()
     if (native_tcp_clock_generation_)
     {
         auto sampled = native_tcp_now();
-        if (!sampled) return sampled.status();
+        if (!sampled)
+        {
+            return sampled.status();
+        }
         now = sampled.value();
     }
+
     struct Transport
     {
-        Kernel &kernel;
+        Kernel& kernel;
+
         Result<net::NativeUdpTransmitState> reap(usize budget)
         {
-            auto *extension = kernel.extension();
-            return extension ? extension->network_poll_transmit(kernel, budget)
-                : Result<net::NativeUdpTransmitState>{Status::unsupported("native UDP extension is absent")};
+            auto* extension = kernel.extension();
+            return extension
+                       ? extension->network_poll_transmit(kernel, budget)
+                       : Result<net::NativeUdpTransmitState>{Status::unsupported("native UDP extension is absent")};
         }
+
         Result<usize> receive(std::span<std::byte> frame)
         {
             return kernel.extension()->network_receive(kernel, frame);
         }
+
         Status try_transmit(std::span<const std::byte> frame)
         {
             return kernel.extension()->network_try_transmit(kernel, frame);
         }
     } transport{*this};
+
     struct Iss
     {
-        Kernel &kernel;
+        Kernel& kernel;
+
         Result<u32> operator()(net::tcp::Endpoint local, net::tcp::Endpoint peer)
-        { return kernel.native_tcp_iss(local, peer); }
+        {
+            return kernel.native_tcp_iss(local, peer);
+        }
     } iss{*this};
+
     // Once the NIC driver bound its line, its interrupt posts the network
     // source and only those passes touch the TX ledger and RX queue; a pass
     // that stopped at its receive budget posts it again.
     using interrupt::EventSource;
-    const net::LinkPass pass{interrupt::take_event(EventSource::network),
-                             interrupt::event_wake_source(EventSource::network)};
-    const auto result = native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now,
-                                                       pass);
+    const net::LinkPass pass{
+        interrupt::take_event(EventSource::network),
+        interrupt::event_wake_source(EventSource::network)
+    };
+    const auto result =
+        native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
     const auto state = native_ethernet_executor_.state();
     if (state.receive_backlog)
+    {
         interrupt::post_event(EventSource::network);
+    }
     {
         // The pass reaped finished transmits: the backlog gets the freed
         // ring slots now. Frames the ring still refuses wait for the next
@@ -816,17 +919,36 @@ Status Kernel::poll_network()
         static_cast<void>(flush_transmit_backlog_locked());
     }
     if (network_probe_.armed() && !state.retired)
-        network_probe_.step(network_interface_, native_tcp_, now, iss,
-                            [](std::string_view text) {
-                                if (ok_platform_console_write_char) for (char c : text) ok_platform_console_write_char(c);
-                            });
-    const auto observed = native_udp_executor_.observe_shared_link(state.credit, state.controls, state.dropped_control,
-        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{});
+    {
+        network_probe_.step(
+            network_interface_,
+            native_tcp_,
+            now,
+            iss,
+            [](std::string_view text)
+            {
+                if (ok_platform_console_write_char)
+                {
+                    for (char c : text)
+                    {
+                        ok_platform_console_write_char(c);
+                    }
+                }
+            }
+        );
+    }
+    const auto observed = native_udp_executor_.observe_shared_link(
+        state.credit,
+        state.controls,
+        state.dropped_control,
+        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
+    );
     if (!observed)
     {
         const auto failure = native_udp_executor_.state();
-        return retire_native_link(failure.failed
-            ? Status{failure.failure_cause, "UDP shared link observer is retired"} : observed);
+        return retire_native_link(
+            failure.failed ? Status{failure.failure_cause, "UDP shared link observer is retired"} : observed
+        );
     }
     return result;
 }
@@ -836,11 +958,20 @@ Status Kernel::retire_native_link(Status cause)
     // Repeated clock/poll failures preserve the original terminal owner/cause.
     const auto existing = native_ethernet_executor_.state();
     const auto observer = native_udp_executor_.state();
-    if (existing.retired) cause = Status{existing.cause, "common Ethernet link was already retired"};
-    else if (observer.failed) cause = Status{observer.failure_cause, "UDP shared link observer was already retired"};
-    if (cause) cause = Status::io_error("common Ethernet link retirement requires a failure cause");
+    if (existing.retired)
+    {
+        cause = Status{existing.cause, "common Ethernet link was already retired"};
+    }
+    else if (observer.failed)
+    {
+        cause = Status{observer.failure_cause, "UDP shared link observer was already retired"};
+    }
+    if (cause)
+    {
+        cause = Status::io_error("common Ethernet link retirement requires a failure cause");
+    }
     const auto retired = existing.retired ? Status::io_error("TCP Ethernet executor is retired")
-        : native_ethernet_executor_.retire(native_tcp_, native_tcp_waits_, cause);
+                                          : native_ethernet_executor_.retire(native_tcp_, native_tcp_waits_, cause);
     const auto state = native_ethernet_executor_.state();
     const auto observed = native_udp_executor_.observe_shared_link(0, 0, state.dropped_control, cause);
     return !observed ? observed : retired;
@@ -849,12 +980,17 @@ Status Kernel::retire_native_link(Status cause)
 Result<u64> Kernel::native_tcp_now()
 {
     auto sampled = arch::monotonic_sample();
-    if (!sampled) return retire_native_link(sampled.status());
+    if (!sampled)
+    {
+        return retire_native_link(sampled.status());
+    }
     const auto point = sampled.value();
     const u64 now = point.nanoseconds / 1000000;
-    if (!point.generation || (native_tcp_clock_generation_ && point.generation != native_tcp_clock_generation_) ||
-        point.nanoseconds < native_tcp_last_nanoseconds_ || now < native_tcp_.now())
+    if (!point.generation || (native_tcp_clock_generation_ && point.generation != native_tcp_clock_generation_)
+        || point.nanoseconds < native_tcp_last_nanoseconds_ || now < native_tcp_.now())
+    {
         return retire_native_link(Status::io_error("TCP monotonic clock continuity was lost"));
+    }
     native_tcp_clock_generation_ = point.generation;
     native_tcp_last_nanoseconds_ = point.nanoseconds;
     return now;
@@ -862,29 +998,60 @@ Result<u64> Kernel::native_tcp_now()
 
 Status Kernel::activate_native_tcp()
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
-    if (auto status = native_udp_executor_.status(); !status) return status;
-    if (auto status = native_tcp_.endpoints().status(); !status) return status;
-    if (auto status = activate_network(); !status) return status;
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
+    if (auto status = native_udp_executor_.status(); !status)
+    {
+        return status;
+    }
+    if (auto status = native_tcp_.endpoints().status(); !status)
+    {
+        return status;
+    }
+    if (auto status = activate_network(); !status)
+    {
+        return status;
+    }
     auto now = native_tcp_now();
     return now ? Status{} : now.status();
 }
 
 Status Kernel::activate_network()
 {
-    if (native_udp_.configured()) return Status::success();
-    auto *active = extension();
-    if (!active) return Status::unsupported("network extension is absent");
+    if (native_udp_.configured())
+    {
+        return Status::success();
+    }
+    auto* active = extension();
+    if (!active)
+    {
+        return Status::unsupported("network extension is absent");
+    }
     auto config = active->network_interface(*this);
     Status configured{};
-    if (config) configured = native_udp_.configure(config.value());
-    else if (config.status().code() != StatusCode::unsupported) return config.status();
+    if (config)
+    {
+        configured = native_udp_.configure(config.value());
+    }
+    else if (config.status().code() != StatusCode::unsupported)
+    {
+        return config.status();
+    }
     else
     {
-        auto link = active->network_link(*this); if (!link) return link.status();
+        auto link = active->network_link(*this);
+        if (!link)
+        {
+            return link.status();
+        }
         configured = native_udp_.configure(link.value());
     }
-    if (!configured) return configured;
+    if (!configured)
+    {
+        return configured;
+    }
     // Neighbour, address and protocol timers run on the network clock from
     // the first pass on, whichever socket family brought the link up.
     auto now = native_tcp_now();
@@ -893,42 +1060,69 @@ Status Kernel::activate_network()
 
 Result<u32> Kernel::native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer)
 {
-    static_cast<void>(local); static_cast<void>(peer);
+    static_cast<void>(local);
+    static_cast<void>(peer);
     std::array<std::byte, 4> bytes{};
     auto acquired = posix_.getrandom(bytes);
-    if (!acquired) return acquired.status();
-    if (acquired.value() != bytes.size()) return Status::would_block("TCP ISS entropy acquisition was incomplete");
+    if (!acquired)
+    {
+        return acquired.status();
+    }
+    if (acquired.value() != bytes.size())
+    {
+        return Status::would_block("TCP ISS entropy acquisition was incomplete");
+    }
     u32 value{};
-    for (const auto byte : bytes) value = (value << 8) | std::to_integer<u8>(byte);
+    for (const auto byte : bytes)
+    {
+        value = (value << 8) | std::to_integer<u8>(byte);
+    }
     return value;
 }
 
 Status Kernel::publish_cpu_topology(usize discovered, u32 online_mask)
 {
-    if (discovered == 0 || discovered > smp::max_cpus || (online_mask & 1) == 0 ||
-        (discovered < 32 && (online_mask >> discovered) != 0))
+    if (discovered == 0 || discovered > smp::max_cpus || (online_mask & 1) == 0
+        || (discovered < 32 && (online_mask >> discovered) != 0))
+    {
         return Status::invalid_argument("CPU topology does not hold the online CPUs");
+    }
     if (auto status = topology_.initialize(discovered); !status.ok())
+    {
         return status;
+    }
     for (usize cpu = 0; cpu < discovered; ++cpu)
     {
         if ((online_mask & (u32{1} << cpu)) == 0)
+        {
             continue;
+        }
         const auto id = static_cast<smp::CpuId>(cpu);
         if (cpu != 0)
+        {
             if (auto status = topology_.mark_starting(id); !status.ok())
+            {
                 return status;
+            }
+        }
         if (auto status = topology_.mark_online(id); !status.ok())
+        {
             return status;
+        }
     }
     if (auto status = scheduler_.configure_cpus(discovered); !status.ok())
+    {
         return status;
+    }
     return scheduler_.set_online_cpus(online_mask);
 }
 
 Status Kernel::tick()
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
@@ -940,9 +1134,8 @@ Status Kernel::tick()
     for (usize i = 0; i < topology_.cpu_count(); ++i)
     {
         const auto cpu = static_cast<smp::CpuId>(i);
-        const auto *info = topology_.cpu(cpu);
-        if (info == nullptr || !cpu_accepts_work(info->state) ||
-            (smp::online_cpus() > 1 && cpu != smp::current_cpu()))
+        const auto* info = topology_.cpu(cpu);
+        if (info == nullptr || !cpu_accepts_work(info->state) || (smp::online_cpus() > 1 && cpu != smp::current_cpu()))
         {
             continue;
         }
@@ -963,7 +1156,9 @@ Status Kernel::tick()
 
     // Scheduling records do not make GUI callbacks execute as that process.
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
     if (auto status = debug_shell_.tick(); !status.ok())
     {
         return status;
@@ -976,8 +1171,8 @@ Status Kernel::tick()
         }
         for (usize i = 0; i < task_managers_.size(); ++i)
         {
-            if (task_managers_[i].surface_id() == 0 || task_managers_[i].process_id() == 0 ||
-                scheduler_.find(task_managers_[i].process_id()) == nullptr)
+            if (task_managers_[i].surface_id() == 0 || task_managers_[i].process_id() == 0
+                || scheduler_.find(task_managers_[i].process_id()) == nullptr)
             {
                 continue;
             }
@@ -1027,43 +1222,43 @@ Status Kernel::handle_gui_window_event(gui::WindowEvent event)
 {
     switch (event.kind)
     {
-    case gui::WindowEventKind::none:
-        return Status::success();
-    case gui::WindowEventKind::close_request:
-        return handle_gui_close_request(event.surface_id);
-    case gui::WindowEventKind::resized:
-    case gui::WindowEventKind::maximized:
-    case gui::WindowEventKind::restored:
-        return handle_gui_surface_changed(event.surface_id);
-    case gui::WindowEventKind::minimized:
-        clear_gui_close_attempt(event.surface_id);
-        if (debug_shell_.owns_surface(event.surface_id))
-        {
-            return debug_shell_.handle_surface_changed(event.surface_id);
-        }
-        if (auto manager = find_file_manager_by_surface(event.surface_id))
-        {
-            active_file_manager_index_ = manager.value();
-            return file_managers_[manager.value()].handle_surface_changed(gui_module_.compositor(), vfs_);
-        }
-        if (auto monitor = find_task_manager_by_surface(event.surface_id))
-        {
-            active_task_manager_index_ = monitor.value();
-            return gui_module_.compositor().present();
-        }
-        if (auto status = extension_surface_action(event.surface_id, ExtensionSurfaceAction::refresh);
-            status.code() != StatusCode::not_found)
-        {
-            return status;
-        }
-        return Status::success();
+        case gui::WindowEventKind::none:
+            return Status::success();
+        case gui::WindowEventKind::close_request:
+            return handle_gui_close_request(event.surface_id);
+        case gui::WindowEventKind::resized:
+        case gui::WindowEventKind::maximized:
+        case gui::WindowEventKind::restored:
+            return handle_gui_surface_changed(event.surface_id);
+        case gui::WindowEventKind::minimized:
+            clear_gui_close_attempt(event.surface_id);
+            if (debug_shell_.owns_surface(event.surface_id))
+            {
+                return debug_shell_.handle_surface_changed(event.surface_id);
+            }
+            if (auto manager = find_file_manager_by_surface(event.surface_id))
+            {
+                active_file_manager_index_ = manager.value();
+                return file_managers_[manager.value()].handle_surface_changed(gui_module_.compositor(), vfs_);
+            }
+            if (auto monitor = find_task_manager_by_surface(event.surface_id))
+            {
+                active_task_manager_index_ = monitor.value();
+                return gui_module_.compositor().present();
+            }
+            if (auto status = extension_surface_action(event.surface_id, ExtensionSurfaceAction::refresh);
+                status.code() != StatusCode::not_found)
+            {
+                return status;
+            }
+            return Status::success();
     }
     return Status::success();
 }
 
 Status Kernel::handle_gui_close_request(gui::SurfaceId surface)
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (!compositor.surface_info(surface))
     {
         clear_gui_close_attempt(surface);
@@ -1083,8 +1278,10 @@ Status Kernel::handle_gui_close_request(gui::SurfaceId surface)
     {
         status = close_task_manager_at(monitor.value(), true, true);
     }
-    else if (auto handled = extension_surface_action(surface, ExtensionSurfaceAction::close);
-             handled.code() != StatusCode::not_found)
+    else if (
+        auto handled = extension_surface_action(surface, ExtensionSurfaceAction::close);
+        handled.code() != StatusCode::not_found
+    )
     {
         status = handled;
     }
@@ -1152,7 +1349,7 @@ Status Kernel::force_close_gui_surface(gui::SurfaceId surface)
     {
         return status;
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (compositor.surface_info(surface))
     {
         if (auto status = compositor.close_surface(surface); !status.ok())
@@ -1166,7 +1363,7 @@ Status Kernel::force_close_gui_surface(gui::SurfaceId surface)
 
 Status Kernel::note_ignored_gui_close(gui::SurfaceId surface)
 {
-    for (auto &attempt : gui_close_attempts_)
+    for (auto& attempt : gui_close_attempts_)
     {
         if (attempt.surface == surface)
         {
@@ -1195,36 +1392,57 @@ Result<fs::FileBuffer> Kernel::read_external_module_file(std::string_view path)
     }
     return config_.extension->read_package(*this, path);
 }
+
 Status Kernel::start_extension()
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
+    {
         return Status::not_initialized("kernel is not booted");
+    }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
     return config_.extension == nullptr ? gui_module_.compositor().present() : config_.extension->start(*this);
 }
 
 Status Kernel::refresh_extension(bool focus)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
     return config_.extension == nullptr ? gui_module_.compositor().present() : config_.extension->refresh(*this, focus);
 }
 
 Status Kernel::extension_surface_action(gui::SurfaceId surface, ExtensionSurfaceAction action)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (auto status = posix_.activate(0); !status.ok())
+    {
         return status;
+    }
     return config_.extension == nullptr ? Status::not_found("surface is not extension-owned")
                                         : config_.extension->surface_action(*this, surface, action);
 }
 
 Status Kernel::load_external_kernel_module(std::string_view path)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (arch_ == nullptr)
     {
         return Status::not_initialized("kernel architecture is not selected");
@@ -1235,7 +1453,9 @@ Status Kernel::load_external_kernel_module(std::string_view path)
     {
         auto loaded = native_module_loader().load_file(path);
         if (!loaded && loaded.status().code() == StatusCode::exec_format)
+        {
             return Status::unsupported("ELF image is not a native module of this kernel");
+        }
         return loaded.status();
     }
     auto file = read_external_module_file(path);
@@ -1263,16 +1483,18 @@ Status Kernel::load_external_kernel_module(std::string_view path)
 
 Status Kernel::show_force_close_prompt(gui::SurfaceId surface)
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     auto desktop = compositor.desktop_bounds();
     if (!desktop)
     {
         return desktop.status();
     }
-    const gui::Rect bounds{.x = static_cast<i32>(desktop.value().width > 260 ? (desktop.value().width - 260) / 2 : 8),
-                           .y = static_cast<i32>(desktop.value().height > 70 ? (desktop.value().height - 70) / 2 : 8),
-                           .width = desktop.value().width > 260 ? 260u : desktop.value().width,
-                           .height = desktop.value().height > 70 ? 70u : desktop.value().height};
+    const gui::Rect bounds{
+        .x = static_cast<i32>(desktop.value().width > 260 ? (desktop.value().width - 260) / 2 : 8),
+        .y = static_cast<i32>(desktop.value().height > 70 ? (desktop.value().height - 70) / 2 : 8),
+        .width = desktop.value().width > 260 ? 260u : desktop.value().width,
+        .height = desktop.value().height > 70 ? 70u : desktop.value().height
+    };
     auto prompt = compositor.create_surface(bounds, "force-close");
     if (!prompt)
     {
@@ -1293,7 +1515,7 @@ Status Kernel::show_force_close_prompt(gui::SurfaceId surface)
     {
         return status;
     }
-    for (auto &attempt : gui_close_attempts_)
+    for (auto& attempt : gui_close_attempts_)
     {
         if (attempt.surface == surface)
         {
@@ -1306,7 +1528,7 @@ Status Kernel::show_force_close_prompt(gui::SurfaceId surface)
 
 void Kernel::clear_gui_close_attempt(gui::SurfaceId surface)
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     for (usize i = 0; i < gui_close_attempts_.size();)
     {
         if (gui_close_attempts_[i].surface != surface && gui_close_attempts_[i].prompt_surface != surface)
@@ -1315,8 +1537,8 @@ void Kernel::clear_gui_close_attempt(gui::SurfaceId surface)
             continue;
         }
         const auto prompt = gui_close_attempts_[i].prompt_surface;
-        if (prompt != 0 && prompt != surface && compositor.state() == gui::GuiState::running &&
-            compositor.surface_info(prompt))
+        if (prompt != 0 && prompt != surface && compositor.state() == gui::GuiState::running
+            && compositor.surface_info(prompt))
         {
             static_cast<void>(compositor.destroy_surface(prompt));
         }
@@ -1324,17 +1546,29 @@ void Kernel::clear_gui_close_attempt(gui::SurfaceId surface)
     }
 }
 
-Result<sched::ProcessId> Kernel::create_ui_process(std::string_view name, uptr entry, uptr stack_top,
-                                                   user::Credentials credentials)
+Result<sched::ProcessId> Kernel::create_ui_process(
+    std::string_view name,
+    uptr entry,
+    uptr stack_top,
+    user::Credentials credentials
+)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     auto process = credentials.kernel_space
                        ? scheduler_.create_process(name, arch_->make_kernel_context(entry, stack_top))
-                       : scheduler_.create_user_process(name, arch_->make_user_context(arch::UserEntry{
-                                                                  .instruction_pointer = entry,
-                                                                  .stack_pointer = stack_top,
-                                                                  .argument = 0,
-                                                              }));
+                       : scheduler_.create_user_process(
+                             name,
+                             arch_->make_user_context(
+                                 arch::UserEntry{
+                                     .instruction_pointer = entry,
+                                     .stack_pointer = stack_top,
+                                     .argument = 0,
+                                 }
+                             )
+                         );
     if (!process)
     {
         return process.status();
@@ -1406,7 +1640,7 @@ Status Kernel::close_file_manager_at(usize index, bool kill_process, bool notify
     {
         return Status::invalid_argument("file manager window index out of range");
     }
-    auto &manager = file_managers_[index];
+    auto& manager = file_managers_[index];
     const auto process = manager.process_id();
     const auto surface = manager.surface_id();
     if (surface != 0)
@@ -1470,7 +1704,7 @@ Status Kernel::close_all_file_managers()
 
 Status Kernel::reconcile_file_managers()
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     for (usize i = 0; i < file_managers_.size();)
     {
         const auto surface = file_managers_[i].surface_id();
@@ -1514,7 +1748,7 @@ Status Kernel::reconcile_file_managers()
 
 Status Kernel::reconcile_task_managers()
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     for (usize i = 0; i < task_managers_.size();)
     {
         const auto surface = task_managers_[i].surface_id();
@@ -1559,7 +1793,10 @@ Status Kernel::reconcile_task_managers()
 
 Status Kernel::open_file_manager(std::string_view path, bool foreground_shell_child)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
@@ -1618,7 +1855,10 @@ Status Kernel::open_file_manager(std::string_view path, bool foreground_shell_ch
 
 Status Kernel::open_task_manager(bool foreground_shell_child, std::string_view program_name)
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     if (!booted_)
     {
         return Status::not_initialized("kernel is not booted");
@@ -1703,7 +1943,7 @@ Status Kernel::close_task_manager_at(usize index, bool kill_process, bool notify
     {
         return Status::invalid_argument("task monitor window index out of range");
     }
-    auto &manager = task_managers_[index];
+    auto& manager = task_managers_[index];
     const auto process = manager.process_id();
     const auto surface = manager.surface_id();
     if (surface != 0)
@@ -1778,13 +2018,13 @@ Status Kernel::focus_file_manager()
 
 Status Kernel::focus_file_manager_at(usize index)
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (index >= file_managers_.size())
     {
         return Status::invalid_argument("file manager window index out of range");
     }
     active_file_manager_index_ = index;
-    auto &manager = file_managers_[index];
+    auto& manager = file_managers_[index];
     const auto surface = manager.surface_id();
     if (surface == 0)
     {
@@ -1820,13 +2060,13 @@ Status Kernel::focus_task_manager()
 
 Status Kernel::focus_task_manager_at(usize index)
 {
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (index >= task_managers_.size())
     {
         return Status::invalid_argument("task monitor window index out of range");
     }
     active_task_manager_index_ = index;
-    auto &manager = task_managers_[index];
+    auto& manager = task_managers_[index];
     const auto surface = manager.surface_id();
     if (surface == 0)
     {
@@ -1865,7 +2105,7 @@ Status Kernel::close_debug_gui()
     {
         return status;
     }
-    auto &compositor = gui_module_.compositor();
+    auto& compositor = gui_module_.compositor();
     if (!shutdown_admission_closed_ && compositor.state() == gui::GuiState::running)
     {
         return refresh_extension(true);
@@ -1875,9 +2115,11 @@ Status Kernel::close_debug_gui()
 
 Status Kernel::request_power_action(SystemPowerAction action)
 {
-    if (action != SystemPowerAction::halt && action != SystemPowerAction::poweroff &&
-        action != SystemPowerAction::reboot)
+    if (action != SystemPowerAction::halt && action != SystemPowerAction::poweroff
+        && action != SystemPowerAction::reboot)
+    {
         return Status::invalid_argument("invalid power action");
+    }
     // The native shutdown adapter must prove retirement and storage sealing.
     return Status::unsupported("synchronized shutdown is not available");
 }
@@ -1888,16 +2130,20 @@ Status Kernel::kill_process(sched::ProcessId pid)
     {
         return Status::invalid_argument("process id must be non-zero");
     }
-    const auto *process = scheduler_.find(pid);
-    bool native_resources = process && (process->resources().native_space.root ||
-                                       !process->resources().native_pages.empty());
+    const auto* process = scheduler_.find(pid);
+    bool native_resources =
+        process && (process->resources().native_space.root || !process->resources().native_pages.empty());
     if (process)
-        for (const auto &thread : process->thread_records())
+    {
+        for (const auto& thread : process->thread_records())
+        {
             native_resources |= thread.native_active || thread.entry_stack.pool || thread.kernel_stack_top;
-    const bool native_linux = process && process->resources().personality == sched::UserPersonality::linux &&
-        process->state() != sched::ProcessState::created;
-    const bool native_owner = process && process->execution() == sched::ProcessExecution::user_process &&
-        process->state() != sched::ProcessState::created && native_resources;
+        }
+    }
+    const bool native_linux = process && process->resources().personality == sched::UserPersonality::linux
+                              && process->state() != sched::ProcessState::created;
+    const bool native_owner = process && process->execution() == sched::ProcessExecution::user_process
+                              && process->state() != sched::ProcessState::created && native_resources;
     const bool shell_process = debug_shell_.owns_process(pid);
     const auto file_manager_process = find_file_manager_by_process(pid);
     const auto task_manager_process = find_task_manager_by_process(pid);
@@ -1906,11 +2152,19 @@ Status Kernel::kill_process(sched::ProcessId pid)
         // A group with a thread on a CPU, or a transition in flight, exits by
         // itself (the kill never waits): its parent or the orphan sweep reaps it.
         const auto terminated = user::native::terminate_native_process(*this, pid, 9);
-        if (!terminated && terminated.code() != StatusCode::interrupted) return terminated;
+        if (!terminated && terminated.code() != StatusCode::interrupted)
+        {
+            return terminated;
+        }
         // Native administrative cleanup retains its immediate-erase policy,
         // after the checked completion has rebound adopted child lineage.
         if (terminated && !native_linux)
-            if (auto status = scheduler_.reap_process(pid); !status) return status;
+        {
+            if (auto status = scheduler_.reap_process(pid); !status)
+            {
+                return status;
+            }
+        }
     }
     else
     {
@@ -1919,9 +2173,15 @@ Status Kernel::kill_process(sched::ProcessId pid)
             // A failed native service must not block unrelated GUI/model tasks.
             // Native owners still require checked cleanup before immediate erase.
             user::native::release_process(*this, pid);
-            if (auto status = user::native::runtime_status(); !status) return status;
+            if (auto status = user::native::runtime_status(); !status)
+            {
+                return status;
+            }
         }
-        if (auto status = scheduler_.kill_process(pid); !status) return status;
+        if (auto status = scheduler_.kill_process(pid); !status)
+        {
+            return status;
+        }
     }
 
     if (shell_process)
@@ -1961,13 +2221,16 @@ Status Kernel::kill_process(sched::ProcessId pid)
 
 Status Kernel::supervise_daemons()
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission is closed");
+    }
     StaticVector<driver::DriverManager::DriverProcessRestart, driver::max_drivers> driver_restarts;
     if (auto status = drivers_.supervise_kernel_processes(driver_restarts); !status.ok())
     {
         return status;
     }
-    for (const auto &restart : driver_restarts)
+    for (const auto& restart : driver_restarts)
     {
         if (auto status = log_daemon_restart("driver", restart.process_name.view(), restart.previous_pid, restart.pid);
             !status.ok())
@@ -1981,7 +2244,7 @@ Status Kernel::supervise_daemons()
     {
         return status;
     }
-    for (const auto &restart : module_restarts)
+    for (const auto& restart : module_restarts)
     {
         if (auto status = log_daemon_restart("module", restart.process_name.view(), restart.previous_pid, restart.pid);
             !status.ok())
@@ -2069,8 +2332,12 @@ Status Kernel::log_boot_line(std::string_view line)
     return display_driver_.write_line(line);
 }
 
-Status Kernel::log_daemon_restart(std::string_view kind, std::string_view process_name, sched::ProcessId previous_pid,
-                                  sched::ProcessId pid)
+Status Kernel::log_daemon_restart(
+    std::string_view kind,
+    std::string_view process_name,
+    sched::ProcessId previous_pid,
+    sched::ProcessId pid
+)
 {
     FixedString<160> line;
     if (auto status = line.assign("[ daemon ] "); !status.ok())
@@ -2108,79 +2375,156 @@ Status Kernel::log_daemon_restart(std::string_view kind, std::string_view proces
     return log_boot_line(line.view());
 }
 
-Status Kernel::register_builtin_interrupts(driver::TimerDriver &timer)
+Status Kernel::register_builtin_interrupts(driver::TimerDriver& timer)
 {
-    return interrupts_.register_callback(32, "timer", &timer, [](void *context, arch::TrapFrame &) {
-        static_cast<driver::TimerDriver *>(context)->tick();
-        return Status::success();
-    });
+    return interrupts_.register_callback(
+        32,
+        "timer",
+        &timer,
+        [](void* context, arch::TrapFrame&)
+        {
+            static_cast<driver::TimerDriver*>(context)->tick();
+            return Status::success();
+        }
+    );
 }
 
 Status Kernel::shutdown_preflight_producers()
 {
-    if (!booted_) return Status::not_initialized("shutdown kernel is not booted");
-    if (shutdown_admission_closed_) return Status::busy("kernel producer boundary is unavailable");
+    if (!booted_)
+    {
+        return Status::not_initialized("shutdown kernel is not booted");
+    }
+    if (shutdown_admission_closed_)
+    {
+        return Status::busy("kernel producer boundary is unavailable");
+    }
     {
         const net::ServiceScope net_service;
-        if (network_poll_active_) return Status::busy("kernel producer boundary is unavailable");
+        if (network_poll_active_)
+        {
+            return Status::busy("kernel producer boundary is unavailable");
+        }
         // A configured link, an activated observer, the network clock and idle
         // UDP endpoints are state, not work: closing admission stops the
         // poller, native retirement and the resource drain close endpoints
         // (shutdown_verify_producers_stopped), and the extension answers for
         // its NIC in its own preflight.
         if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
+        {
             return Status::unsupported("a retired network link is not shutdown-qualified");
+        }
         const auto tcp = native_tcp_.endpoints().pools();
-        if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners ||
-            tcp.prepared || tcp.retired)
+        if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners
+            || tcp.prepared || tcp.retired)
+        {
             return Status::unsupported("active TCP owners are not shutdown-qualified");
+        }
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        if (!transmit_backlog_.empty()) return Status::busy("accepted datagrams still wait for the NIC");
+        if (!transmit_backlog_.empty())
+        {
+            return Status::busy("accepted datagrams still wait for the NIC");
+        }
     }
-    driver::Driver *const expected[]{&console_driver_, &timer_driver_, &null_block_driver_,
-        &ram_block_driver_, &virtio_block_driver_, &display_driver_, &virtio_gpu_driver_,
-        &keyboard_driver_, &mouse_driver_, &pci_bus_driver_, &usb_xhci_driver_,
-        &usb_keyboard_driver_, &usb_mouse_driver_};
-    if (auto status = drivers_.shutdown_preflight(expected); !status) return status;
-    if (auto status = kernel_modules_.shutdown_preflight(); !status) return status;
+    driver::Driver* const expected[]{
+        &console_driver_,
+        &timer_driver_,
+        &null_block_driver_,
+        &ram_block_driver_,
+        &virtio_block_driver_,
+        &display_driver_,
+        &virtio_gpu_driver_,
+        &keyboard_driver_,
+        &mouse_driver_,
+        &pci_bus_driver_,
+        &usb_xhci_driver_,
+        &usb_keyboard_driver_,
+        &usb_mouse_driver_
+    };
+    if (auto status = drivers_.shutdown_preflight(expected); !status)
+    {
+        return status;
+    }
+    if (auto status = kernel_modules_.shutdown_preflight(); !status)
+    {
+        return status;
+    }
     return extension() ? extension()->shutdown_preflight(*this) : Status{};
 }
+
 Status Kernel::shutdown_close_admission()
 {
-    if (shutdown_admission_closed_) return Status::denied("kernel shutdown admission was already closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("kernel shutdown admission was already closed");
+    }
     // Qualified execution is serialized on the boot CPU. Stop asynchronous
     // interrupt delivery before any owner is consumed; polled storage remains.
-    if (auto status = arch::close_shutdown_interrupt_admission(); !status) return status;
+    if (auto status = arch::close_shutdown_interrupt_admission(); !status)
+    {
+        return status;
+    }
     shutdown_admission_closed_ = true;
-    if (auto status = drivers_.close_shutdown_admission(); !status) return status;
-    if (auto status = kernel_modules_.close_shutdown_admission(); !status) return status;
+    if (auto status = drivers_.close_shutdown_admission(); !status)
+    {
+        return status;
+    }
+    if (auto status = kernel_modules_.close_shutdown_admission(); !status)
+    {
+        return status;
+    }
     return scheduler_.close_shutdown_admission();
 }
+
 Status Kernel::shutdown_stop_producers()
 {
     if (!shutdown_admission_closed_ || shutdown_stop_started_)
+    {
         return Status::denied("kernel producer retirement is not admitted");
+    }
     shutdown_stop_started_ = true;
-    if (auto *active = extension())
-        if (auto status = active->shutdown_stop_producers(*this); !status) return status;
-    if (auto status = close_debug_gui(); !status) return status;
+    if (auto* active = extension())
+    {
+        if (auto status = active->shutdown_stop_producers(*this); !status)
+        {
+            return status;
+        }
+    }
+    if (auto status = close_debug_gui(); !status)
+    {
+        return status;
+    }
     // Stop each registered module once. shutdown_all would call stop again in
     // current modules, which cannot be used as a second cleanup attempt.
-    if (auto status = kernel_modules_.stop_all(); !status) return status;
-    if (auto status = drivers_.stop_shutdown_producers(); !status) return status;
+    if (auto status = kernel_modules_.stop_all(); !status)
+    {
+        return status;
+    }
+    if (auto status = drivers_.stop_shutdown_producers(); !status)
+    {
+        return status;
+    }
     shutdown_producers_stopped_ = true;
     return {};
 }
+
 Status Kernel::shutdown_verify_producers_stopped() const
 {
     if (!shutdown_admission_closed_ || !shutdown_producers_stopped_ || network_poll_active_)
+    {
         return Status::busy("kernel producers have not retired");
+    }
     {
         const net::ServiceScope net_service;
-        if (native_udp_.active_sockets()) return Status::busy("UDP endpoints outlived resource drain");
+        if (native_udp_.active_sockets())
+        {
+            return Status::busy("UDP endpoints outlived resource drain");
+        }
     }
     if (!scheduler_.shutdown_admission_closed())
+    {
         return Status::busy("scheduler admission remains open");
+    }
     return {};
 }
 

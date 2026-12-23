@@ -10,6 +10,7 @@
 #include "ok/abi/linux_udp_data.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/net/ip.hpp"
+
 #include <optional>
 #include <span>
 
@@ -17,10 +18,28 @@ namespace ok::abi::linux_user
 {
 enum class InterfaceIoctl : u8
 {
-    add_route, delete_route, get_name, get_config, get_flags, set_flags, get_address, set_address,
-    get_broadcast, get_netmask, set_netmask, get_mtu, get_hardware_address, get_index,
+    add_route,
+    delete_route,
+    get_name,
+    get_config,
+    get_flags,
+    set_flags,
+    get_address,
+    set_address,
+    get_broadcast,
+    get_netmask,
+    set_netmask,
+    get_mtu,
+    get_hardware_address,
+    get_index,
     // Linux implements these; the kernel refuses them with EOPNOTSUPP.
-    get_destination, set_destination, set_broadcast, get_metric, set_metric, set_mtu, set_hardware_address,
+    get_destination,
+    set_destination,
+    set_broadcast,
+    get_metric,
+    set_metric,
+    set_mtu,
+    set_hardware_address,
     count
 };
 inline constexpr usize interface_ioctl_supported = static_cast<usize>(InterfaceIoctl::get_destination);
@@ -31,7 +50,8 @@ inline constexpr usize interface_ioctl_supported = static_cast<usize>(InterfaceI
 // SIOCSIFHWADDR.
 inline constexpr std::array<u32, static_cast<usize>(InterfaceIoctl::count)> interface_ioctl_numbers{
     0x890bU, 0x890cU, 0x8910U, 0x8912U, 0x8913U, 0x8914U, 0x8915U, 0x8916U, 0x8919U, 0x891bU, 0x891cU,
-    0x8921U, 0x8927U, 0x8933U, 0x8917U, 0x8918U, 0x891aU, 0x891dU, 0x891eU, 0x8922U, 0x8924U};
+    0x8921U, 0x8927U, 0x8933U, 0x8917U, 0x8918U, 0x891aU, 0x891dU, 0x891eU, 0x8922U, 0x8924U
+};
 inline constexpr usize interface_name_size = 16; // IFNAMSIZ
 inline constexpr u16 iff_up = 0x1U, iff_broadcast = 0x2U, iff_running = 0x40U, iff_multicast = 0x1000U;
 inline constexpr u16 rtf_up = 0x1U, rtf_gateway = 0x2U, rtf_host = 0x4U, rtf_reject = 0x200U;
@@ -42,12 +62,17 @@ inline constexpr u16 arphrd_ether = 1U;
 {
     const u32 value = static_cast<u32>(request);
     for (usize i = 0; i < interface_ioctl_numbers.size(); ++i)
-        if (interface_ioctl_numbers[i] == value) return static_cast<InterfaceIoctl>(i);
+    {
+        if (interface_ioctl_numbers[i] == value)
+        {
+            return static_cast<InterfaceIoctl>(i);
+        }
+    }
     return std::nullopt;
 }
 
 template <Profile Selected>
-    requires SupportedProfile<Selected>
+requires SupportedProfile<Selected>
 struct InterfaceIoctlLayout final
 {
     static constexpr usize word = Codec<Selected>::profile.word_bytes;
@@ -70,35 +95,69 @@ struct InterfaceIoctlLayout final
         return big_endian ? static_cast<u16>((u16{bytes[at]} << 8) | bytes[at + 1])
                           : static_cast<u16>((u16{bytes[at + 1]} << 8) | bytes[at]);
     }
+
     static constexpr void store16(std::span<u8> bytes, usize at, u16 value)
     {
         bytes[at + (big_endian ? 0 : 1)] = static_cast<u8>(value >> 8);
         bytes[at + (big_endian ? 1 : 0)] = static_cast<u8>(value);
     }
+
     [[nodiscard]] static constexpr u64 load(std::span<const u8> bytes, usize at, usize width)
     {
         u64 value{};
-        for (usize i = 0; i < width; ++i) value |= u64{bytes[at + i]} << (8 * (big_endian ? width - 1 - i : i));
+        for (usize i = 0; i < width; ++i)
+        {
+            value |= u64{bytes[at + i]} << (8 * (big_endian ? width - 1 - i : i));
+        }
         return value;
     }
+
     static constexpr void store(std::span<u8> bytes, usize at, usize width, u64 value)
     {
-        for (usize i = 0; i < width; ++i) bytes[at + i] = static_cast<u8>(value >> (8 * (big_endian ? width - 1 - i : i)));
+        for (usize i = 0; i < width; ++i)
+        {
+            bytes[at + i] = static_cast<u8>(value >> (8 * (big_endian ? width - 1 - i : i)));
+        }
     }
+
     [[nodiscard]] static constexpr i32 load_int(std::span<const u8> bytes, usize at)
-    { return static_cast<i32>(static_cast<u32>(load(bytes, at, 4))); }
-    static constexpr void store_int(std::span<u8> bytes, usize at, i32 value) { store(bytes, at, 4, static_cast<u32>(value)); }
-    [[nodiscard]] static constexpr u64 load_word(std::span<const u8> bytes, usize at) { return load(bytes, at, word); }
+    {
+        return static_cast<i32>(static_cast<u32>(load(bytes, at, 4)));
+    }
+
+    static constexpr void store_int(std::span<u8> bytes, usize at, i32 value)
+    {
+        store(bytes, at, 4, static_cast<u32>(value));
+    }
+
+    [[nodiscard]] static constexpr u64 load_word(std::span<const u8> bytes, usize at)
+    {
+        return load(bytes, at, word);
+    }
+
     // A struct sockaddr slot holding a sockaddr_in: family in host order,
     // port, address, zero padding.
-    [[nodiscard]] static constexpr u16 family(std::span<const u8> bytes, usize at) { return load16(bytes, at); }
-    [[nodiscard]] static constexpr net::wire::Ipv4 ipv4(std::span<const u8> bytes, usize at)
-    { return {bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]}; }
-    static constexpr void put_ipv4(std::span<u8> bytes, usize at, const net::wire::Ipv4 &address)
+    [[nodiscard]] static constexpr u16 family(std::span<const u8> bytes, usize at)
     {
-        for (usize i = 0; i < 16; ++i) bytes[at + i] = 0;
+        return load16(bytes, at);
+    }
+
+    [[nodiscard]] static constexpr net::wire::Ipv4 ipv4(std::span<const u8> bytes, usize at)
+    {
+        return {bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]};
+    }
+
+    static constexpr void put_ipv4(std::span<u8> bytes, usize at, const net::wire::Ipv4& address)
+    {
+        for (usize i = 0; i < 16; ++i)
+        {
+            bytes[at + i] = 0;
+        }
         store16(bytes, at, static_cast<u16>(udp_af_inet));
-        for (usize i = 0; i < 4; ++i) bytes[at + 4 + i] = address[i];
+        for (usize i = 0; i < 4; ++i)
+        {
+            bytes[at + 4 + i] = address[i];
+        }
     }
 };
 } // namespace ok::abi::linux_user

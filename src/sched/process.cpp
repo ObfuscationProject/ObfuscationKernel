@@ -27,29 +27,29 @@ u16 elf_machine_for(arch::Architecture architecture)
 {
     switch (architecture)
     {
-    case arch::Architecture::x86_64:
-        return 0x3e;
-    case arch::Architecture::i386:
-        return 0x03;
-    case arch::Architecture::aarch64:
-        return 0xb7;
-    case arch::Architecture::arm32:
-        return 0x28;
-    case arch::Architecture::rv64:
-    case arch::Architecture::rv32:
-        return 0xf3;
-    case arch::Architecture::mips:
-    case arch::Architecture::mips64:
-        return 0x08;
-    case arch::Architecture::ppc:
-        return 0x14;
-    case arch::Architecture::loongarch64:
-        return 0x102;
+        case arch::Architecture::x86_64:
+            return 0x3e;
+        case arch::Architecture::i386:
+            return 0x03;
+        case arch::Architecture::aarch64:
+            return 0xb7;
+        case arch::Architecture::arm32:
+            return 0x28;
+        case arch::Architecture::rv64:
+        case arch::Architecture::rv32:
+            return 0xf3;
+        case arch::Architecture::mips:
+        case arch::Architecture::mips64:
+            return 0x08;
+        case arch::Architecture::ppc:
+            return 0x14;
+        case arch::Architecture::loongarch64:
+            return 0x102;
     }
     return 0;
 }
 
-bool range_end(uptr base, usize length, uptr &end)
+bool range_end(uptr base, usize length, uptr& end)
 {
     if (length == 0)
     {
@@ -92,45 +92,65 @@ usize elf_segment_permissions(u32 flags)
 
 Status FileDescriptorTable::open_slot(FdLike fd)
 {
-    auto *slot = entry(fd);
+    auto* slot = entry(fd);
     if (slot == nullptr || slot->reservation)
+    {
         return Status::invalid_argument("file descriptor is out of range");
+    }
     slot->used = true;
     return Status::success();
 }
+
 Status FileDescriptorTable::close_slot(FdLike fd)
 {
-    auto *slot = entry(fd);
+    auto* slot = entry(fd);
     if (slot == nullptr || !slot->used)
+    {
         return Status::not_found("file descriptor is not open");
+    }
     if (slot->description != invalid_description)
+    {
         return Status::invalid_argument("managed descriptors must be closed by the scheduler");
+    }
     *slot = {};
     return Status::success();
 }
-Status FileDescriptorTable::clone_from(const FileDescriptorTable &source)
+
+Status FileDescriptorTable::clone_from(const FileDescriptorTable& source)
 {
     if (this == &source)
+    {
         return Status::success();
+    }
     for (usize i = 0; i < entries_.size(); ++i)
-        if (entries_[i].reservation || source.entries_[i].reservation ||
-            (entries_[i].used && entries_[i].description != invalid_description) ||
-            (source.entries_[i].used && source.entries_[i].description != invalid_description))
+    {
+        if (entries_[i].reservation || source.entries_[i].reservation
+            || (entries_[i].used && entries_[i].description != invalid_description)
+            || (source.entries_[i].used && source.entries_[i].description != invalid_description))
+        {
             return Status::invalid_argument("managed descriptors must be cloned by the scheduler");
+        }
+    }
     entries_ = source.entries_;
     return Status::success();
 }
+
 bool FileDescriptorTable::contains(FdLike fd) const
 {
-    const auto *slot = entry(fd);
+    const auto* slot = entry(fd);
     return slot != nullptr && (slot->used || slot->reservation);
 }
+
 usize FileDescriptorTable::open_count() const
 {
     usize count = 0;
-    for (const auto &slot : entries_)
+    for (const auto& slot : entries_)
+    {
         if (slot.used)
+        {
             ++count;
+        }
+    }
     return count;
 }
 
@@ -145,7 +165,7 @@ Status MemoryMap::add_area(memory::VmArea area)
     {
         return Status::invalid_argument("memory map area wraps address space");
     }
-    for (const auto &existing : areas_)
+    for (const auto& existing : areas_)
     {
         if (ranges_overlap(existing, area))
         {
@@ -155,10 +175,10 @@ Status MemoryMap::add_area(memory::VmArea area)
     return areas_.push_back(area);
 }
 
-Status MemoryMap::clone_from(const MemoryMap &source)
+Status MemoryMap::clone_from(const MemoryMap& source)
 {
     areas_ = {};
-    for (const auto &area : source.areas_)
+    for (const auto& area : source.areas_)
     {
         if (auto status = areas_.push_back(area); !status.ok())
         {
@@ -172,19 +192,21 @@ Status MemoryMap::replace_with(memory::VmArea area)
 {
     MemoryMap replacement;
     if (auto status = replacement.add_area(area); !status.ok())
+    {
         return status;
+    }
     areas_ = replacement.areas_;
     return Status::success();
 }
 
-const memory::VmArea *MemoryMap::area(usize index) const
+const memory::VmArea* MemoryMap::area(usize index) const
 {
     return index < areas_.size() ? &areas_[index] : nullptr;
 }
 
 bool MemoryMap::contains(uptr address, usize length) const
 {
-    for (const auto &area : areas_)
+    for (const auto& area : areas_)
     {
         if (area.contains(address, length))
         {
@@ -196,10 +218,10 @@ bool MemoryMap::contains(uptr address, usize length) const
 
 bool MemoryMap::allows_user_access(uptr address, usize length, usize permissions) const
 {
-    for (const auto &area : areas_)
+    for (const auto& area : areas_)
     {
-        if (area.contains(address, length) && (area.permissions & memory::page_user) != 0 &&
-            (area.permissions & permissions) == permissions)
+        if (area.contains(address, length) && (area.permissions & memory::page_user) != 0
+            && (area.permissions & permissions) == permissions)
         {
             return true;
         }
@@ -273,46 +295,77 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
 
 void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
 {
-    if (const auto slash = path.rfind('/'); slash != std::string_view::npos) path.remove_prefix(slash + 1);
+    if (const auto slash = path.rfind('/'); slash != std::string_view::npos)
+    {
+        path.remove_prefix(slash + 1);
+    }
     static_cast<void>(command_name_.assign(path.substr(0, max_command_name - 1)));
     const usize size = arguments.size() < max_command_line ? arguments.size() : max_command_line;
-    for (usize i = 0; i < size; ++i) command_line_[i] = arguments[i];
+    for (usize i = 0; i < size; ++i)
+    {
+        command_line_[i] = arguments[i];
+    }
     // A cut last argument still ends with its NUL.
-    if (size) command_line_[size - 1] = '\0';
+    if (size)
+    {
+        command_line_[size - 1] = '\0';
+    }
     command_line_size_ = static_cast<u8>(size);
 }
 
 Status ProcessControlBlock::add_thread(ThreadId tid, arch::CpuContext context, TaskState state)
 {
-    auto *slot = free_thread_slot();
-    if (!slot) return Status::overflow("thread table capacity exceeded");
-    *slot = ThreadControlBlock{.tid = tid, .owner = pid_, .state = state, .context = context,
-                               .slot_state = state == TaskState::exited ? ThreadSlotState::exited : ThreadSlotState::live};
+    auto* slot = free_thread_slot();
+    if (!slot)
+    {
+        return Status::overflow("thread table capacity exceeded");
+    }
+    *slot = ThreadControlBlock{
+        .tid = tid,
+        .owner = pid_,
+        .state = state,
+        .context = context,
+        .slot_state = state == TaskState::exited ? ThreadSlotState::exited : ThreadSlotState::live
+    };
     return Status::success();
 }
 
-ThreadControlBlock *ProcessControlBlock::main_thread()
+ThreadControlBlock* ProcessControlBlock::main_thread()
 {
-    return const_cast<ThreadControlBlock *>(static_cast<const ProcessControlBlock &>(*this).main_thread());
+    return const_cast<ThreadControlBlock*>(static_cast<const ProcessControlBlock&>(*this).main_thread());
 }
 
 ProcessState ProcessControlBlock::derived_state() const
 {
-    if (state_ == TaskState::created || state_ == TaskState::zombie || state_ == TaskState::exited) return state_;
-    bool runnable = false;
-    for (const auto &thread : live_threads())
+    if (state_ == TaskState::created || state_ == TaskState::zombie || state_ == TaskState::exited)
     {
-        if (thread.state == TaskState::running) return TaskState::running;
+        return state_;
+    }
+    bool runnable = false;
+    for (const auto& thread : live_threads())
+    {
+        if (thread.state == TaskState::running)
+        {
+            return TaskState::running;
+        }
         runnable |= thread.state == TaskState::runnable || thread.state == TaskState::created;
     }
     return runnable ? TaskState::runnable : TaskState::blocked;
 }
 
-const ThreadControlBlock *ProcessControlBlock::main_thread() const
+const ThreadControlBlock* ProcessControlBlock::main_thread() const
 {
-    if (threads_[0].slot_state == ThreadSlotState::live && threads_[0].tid == pid_) return &threads_[0];
-    for (const auto &thread : threads_)
-        if (thread.slot_state == ThreadSlotState::live) return &thread;
+    if (threads_[0].slot_state == ThreadSlotState::live && threads_[0].tid == pid_)
+    {
+        return &threads_[0];
+    }
+    for (const auto& thread : threads_)
+    {
+        if (thread.slot_state == ThreadSlotState::live)
+        {
+            return &thread;
+        }
+    }
     return nullptr;
 }
 
@@ -345,90 +398,146 @@ Result<LoadedElf> ElfLoader::load(std::span<const std::byte> image, arch::Archit
     return load_prefix(image, image.size(), architecture);
 }
 
-Result<LoadedElf> ElfLoader::load_prefix(std::span<const std::byte> image, usize file_bytes,
-                                        arch::Architecture architecture) const
+Result<LoadedElf> ElfLoader::load_prefix(
+    std::span<const std::byte> image,
+    usize file_bytes,
+    arch::Architecture architecture
+) const
 {
     if (image.size() > file_bytes)
+    {
         return Status::invalid_argument("ELF prefix exceeds file size");
+    }
     if (image.size() < 52)
+    {
         return Status::invalid_argument("ELF image is too small");
+    }
     if (byte_at(image, 0) != 0x7f || byte_at(image, 1) != 'E' || byte_at(image, 2) != 'L' || byte_at(image, 3) != 'F')
+    {
         return Status::invalid_argument("ELF magic is invalid");
+    }
     const bool elf64 = byte_at(image, 4) == 2;
     if (!elf64 && byte_at(image, 4) != 1)
+    {
         return Status::invalid_argument("ELF class is invalid");
+    }
     const usize header_size = elf64 ? 64 : 52;
     if (image.size() < header_size)
+    {
         return Status::invalid_argument("ELF header is truncated");
+    }
     const auto encoding = byte_at(image, 5);
     if (encoding != 1 && encoding != 2)
+    {
         return Status::invalid_argument("ELF byte order is invalid");
+    }
     const bool big_endian = encoding == 2;
     auto read16 = [&](usize offset) { return read_integer(image, offset, 2, big_endian); };
     auto read32 = [&](usize offset) { return read_integer(image, offset, 4, big_endian); };
     auto read64 = [&](usize offset) { return read_integer(image, offset, 8, big_endian); };
     if (byte_at(image, 6) != 1 || read32(20) != 1 || read16(elf64 ? 52 : 40) != header_size)
+    {
         return Status::invalid_argument("ELF version or header size is invalid");
+    }
     if (read16(18) != elf_machine_for(architecture))
+    {
         return Status::invalid_argument("ELF architecture mismatch");
+    }
     const auto type = read16(16);
     if (type != 2 && type != 3)
+    {
         return Status::unsupported("ELF image is not executable");
+    }
     const auto entry = elf64 ? read64(24) : read32(24);
     const auto phoff64 = elf64 ? read64(32) : read32(28);
     const auto phentsize = read16(elf64 ? 54 : 42);
     const auto phnum = read16(elf64 ? 56 : 44);
     constexpr u64 max_address = static_cast<u64>(~uptr{0});
     if (entry == 0 || entry > max_address)
+    {
         return Status::invalid_argument("ELF entry is invalid");
-    if (phnum == 0 || phentsize < (elf64 ? 56u : 32u) || phoff64 < header_size || phoff64 > image.size() ||
-        phnum > (image.size() - static_cast<usize>(phoff64)) / phentsize)
+    }
+    if (phnum == 0 || phentsize < (elf64 ? 56u : 32u) || phoff64 < header_size || phoff64 > image.size()
+        || phnum > (image.size() - static_cast<usize>(phoff64)) / phentsize)
+    {
         return Status::invalid_argument("ELF program header table is out of range");
-    LoadedElf loaded{.entry = static_cast<uptr>(entry),
-                     .stack_pointer = static_cast<uptr>(0x800000),
-                     .static_executable = type == 2};
+    }
+    LoadedElf loaded{
+        .entry = static_cast<uptr>(entry),
+        .stack_pointer = static_cast<uptr>(0x800000),
+        .static_executable = type == 2
+    };
     bool entry_executable = false;
     for (usize i = 0; i < phnum; ++i)
     {
         const auto offset = static_cast<usize>(phoff64) + i * static_cast<usize>(phentsize);
         if (read32(offset) == 2 || read32(offset) == 3)
+        {
             loaded.static_executable = false;
+        }
         if (read32(offset) != 1)
+        {
             continue;
+        }
         const auto flags = static_cast<u32>(read32(offset + (elf64 ? 4 : 24)));
         const auto file_offset = elf64 ? read64(offset + 8) : read32(offset + 4);
         const auto virtual_address = elf64 ? read64(offset + 16) : read32(offset + 8);
         const auto file_size = elf64 ? read64(offset + 32) : read32(offset + 16);
         const auto memory_size = elf64 ? read64(offset + 40) : read32(offset + 20);
         const auto alignment = elf64 ? read64(offset + 48) : read32(offset + 28);
-        if (memory_size < file_size || file_offset > file_bytes || file_size > file_bytes - file_offset ||
-            virtual_address > max_address || memory_size > max_address - virtual_address)
+        if (memory_size < file_size || file_offset > file_bytes || file_size > file_bytes - file_offset
+            || virtual_address > max_address || memory_size > max_address - virtual_address)
+        {
             return Status::invalid_argument("ELF load segment is out of range");
-        if (alignment > 1 && ((alignment & (alignment - 1)) != 0 ||
-                              (virtual_address & (alignment - 1)) != (file_offset & (alignment - 1))))
+        }
+        if (alignment > 1
+            && ((alignment & (alignment - 1)) != 0
+                || (virtual_address & (alignment - 1)) != (file_offset & (alignment - 1))))
+        {
             return Status::invalid_argument("ELF segment alignment is invalid");
+        }
         if (memory_size == 0)
+        {
             continue;
-        const memory::VmArea area{.base = static_cast<uptr>(virtual_address),
-                                  .length = static_cast<usize>(memory_size),
-                                  .permissions = elf_segment_permissions(flags)};
-        for (const auto &segment : loaded.segments)
+        }
+        const memory::VmArea area{
+            .base = static_cast<uptr>(virtual_address),
+            .length = static_cast<usize>(memory_size),
+            .permissions = elf_segment_permissions(flags)
+        };
+        for (const auto& segment : loaded.segments)
+        {
             if (ranges_overlap(area, memory::VmArea{.base = segment.virtual_address, .length = segment.memory_size}))
+            {
                 return Status::invalid_argument("ELF load segments overlap");
-        if (auto status = loaded.segments.push_back(LoadedElf::Segment{.virtual_address = area.base,
-                                                                       .memory_size = area.length,
-                                                                       .file_size = static_cast<usize>(file_size),
-                                                                       .file_offset = static_cast<usize>(file_offset),
-                                                                       .permissions = area.permissions});
+            }
+        }
+        if (auto status = loaded.segments.push_back(
+                LoadedElf::Segment{
+                    .virtual_address = area.base,
+                    .memory_size = area.length,
+                    .file_size = static_cast<usize>(file_size),
+                    .file_offset = static_cast<usize>(file_offset),
+                    .permissions = area.permissions
+                }
+            );
             !status.ok())
+        {
             return status;
+        }
         if ((flags & 1u) && entry >= virtual_address && entry - virtual_address < memory_size)
+        {
             entry_executable = true;
+        }
     }
     if (loaded.segments.empty())
+    {
         return Status::invalid_argument("ELF image has no loadable segments");
+    }
     if (!entry_executable)
+    {
         return Status::invalid_argument("ELF entry is not in an executable segment");
+    }
     loaded.load_segments = loaded.segments.size();
     return loaded;
 }
@@ -437,7 +546,9 @@ Result<ProcessId> ProcessManager::create_kernel_thread(std::string_view name, ar
 {
     auto pid = scheduler_->create_process(name, context);
     if (!pid)
+    {
         return pid.status();
+    }
     if (auto status = scheduler_->set_runnable(pid.value()); !status.ok())
     {
         static_cast<void>(scheduler_->kill_process(pid.value()));
@@ -448,37 +559,56 @@ Result<ProcessId> ProcessManager::create_kernel_thread(std::string_view name, ar
 
 namespace
 {
-Result<MemoryMap> elf_memory_map(const LoadedElf &loaded)
+Result<MemoryMap> elf_memory_map(const LoadedElf& loaded)
 {
     MemoryMap map;
-    for (const auto &segment : loaded.segments)
+    for (const auto& segment : loaded.segments)
     {
-        if (auto status = map.add_area(memory::VmArea{
-                .base = segment.virtual_address, .length = segment.memory_size, .permissions = segment.permissions});
+        if (auto status = map.add_area(
+                memory::VmArea{
+                    .base = segment.virtual_address,
+                    .length = segment.memory_size,
+                    .permissions = segment.permissions
+                }
+            );
             !status.ok())
+        {
             return status;
+        }
     }
     return map;
 }
 } // namespace
 
-Result<ProcessId> ProcessManager::create_user_process(std::string_view name, std::span<const std::byte> elf_image,
-                                                      arch::Architecture architecture)
+Result<ProcessId> ProcessManager::create_user_process(
+    std::string_view name,
+    std::span<const std::byte> elf_image,
+    arch::Architecture architecture
+)
 {
     if (auto status = arch::validate_architecture(architecture); !status.ok())
+    {
         return status;
+    }
     auto loaded = elf_loader_.load(elf_image, architecture);
     if (!loaded)
+    {
         return loaded.status();
+    }
     auto map = elf_memory_map(loaded.value());
     if (!map)
+    {
         return map.status();
+    }
     const auto context = arch::configured_arch_operations().make_user_context(
-        arch::UserEntry{.instruction_pointer = loaded.value().entry, .stack_pointer = loaded.value().stack_pointer});
+        arch::UserEntry{.instruction_pointer = loaded.value().entry, .stack_pointer = loaded.value().stack_pointer}
+    );
     auto pid = scheduler_->create_user_process(name, context);
     if (!pid)
+    {
         return pid.status();
-    auto *process = find(pid.value());
+    }
+    auto* process = find(pid.value());
     process->memory_map() = map.value();
     process->set_credentials(user::default_user_credentials());
     static_cast<void>(scheduler_->set_runnable(pid.value()));
@@ -488,9 +618,12 @@ Result<ProcessId> ProcessManager::create_user_process(std::string_view name, std
 Result<ThreadId> ProcessManager::create_user_thread(ProcessId pid, arch::CpuContext context)
 {
     if (context.mode != arch::PrivilegeMode::user)
+    {
         return Status::invalid_argument("user thread context must use user privilege");
+    }
     return scheduler_->create_thread(pid, context);
 }
+
 Result<ProcessId> ProcessManager::fork(ProcessId parent, bool publish)
 {
     return scheduler_->fork_process(parent, publish);
@@ -499,57 +632,79 @@ Result<ProcessId> ProcessManager::fork(ProcessId parent, bool publish)
 Status ProcessManager::execve(ProcessId pid, std::span<const std::byte> elf_image, arch::Architecture architecture)
 {
     if (auto status = arch::validate_architecture(architecture); !status.ok())
+    {
         return status;
+    }
     if (find(pid) == nullptr)
+    {
         return Status::not_found("process not found");
+    }
     auto loaded = elf_loader_.load(elf_image, architecture);
     if (!loaded)
+    {
         return loaded.status();
+    }
     auto map = elf_memory_map(loaded.value());
     if (!map)
+    {
         return map.status();
+    }
     const auto context = arch::configured_arch_operations().make_user_context(
-        arch::UserEntry{.instruction_pointer = loaded.value().entry, .stack_pointer = loaded.value().stack_pointer});
+        arch::UserEntry{.instruction_pointer = loaded.value().entry, .stack_pointer = loaded.value().stack_pointer}
+    );
     return scheduler_->replace_image(pid, context, map.value());
 }
+
 Status ProcessManager::set_credentials(ProcessId pid, user::Credentials credentials)
 {
     return scheduler_->set_credentials(pid, credentials);
 }
+
 Status ProcessManager::exit(ProcessId pid, i32 code)
 {
     return scheduler_->exit_process(pid, code);
 }
+
 Status ProcessManager::exit_group(ProcessId pid, i32 code)
 {
     return exit(pid, code);
 }
+
 Result<i32> ProcessManager::wait4(ProcessId parent, ProcessId child)
 {
     return scheduler_->wait_process(parent, child);
 }
+
 Status ProcessManager::reparent_children(ProcessId from, ProcessId to)
 {
     return scheduler_->reparent_children(from, to);
 }
+
 Status ProcessManager::cleanup_zombie(ProcessId pid)
 {
     return scheduler_->reap_process(pid);
 }
-Process *ProcessManager::find(ProcessId pid)
+
+Process* ProcessManager::find(ProcessId pid)
 {
     return scheduler_->find(pid);
 }
-const Process *ProcessManager::find(ProcessId pid) const
+
+const Process* ProcessManager::find(ProcessId pid) const
 {
     return scheduler_->find(pid);
 }
+
 usize ProcessManager::zombie_count() const
 {
     usize count = 0;
-    for (const auto &process : scheduler_->processes())
+    for (const auto& process : scheduler_->processes())
+    {
         if (process.state() == TaskState::zombie)
+        {
             ++count;
+        }
+    }
     return count;
 }
 
@@ -557,18 +712,18 @@ std::string_view task_state_name(TaskState state)
 {
     switch (state)
     {
-    case TaskState::created:
-        return "created";
-    case TaskState::runnable:
-        return "runnable";
-    case TaskState::running:
-        return "running";
-    case TaskState::blocked:
-        return "blocked";
-    case TaskState::zombie:
-        return "zombie";
-    case TaskState::exited:
-        return "exited";
+        case TaskState::created:
+            return "created";
+        case TaskState::runnable:
+            return "runnable";
+        case TaskState::running:
+            return "running";
+        case TaskState::blocked:
+            return "blocked";
+        case TaskState::zombie:
+            return "zombie";
+        case TaskState::exited:
+            return "exited";
     }
     return "unknown";
 }

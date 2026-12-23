@@ -13,6 +13,7 @@
 // (and with them the module ABI) do not change.
 
 #include "ok/core/types.hpp"
+
 #include <atomic>
 #include <string_view>
 
@@ -33,14 +34,18 @@ inline constexpr std::string_view journal_commit = "journal_commit";
 
 class LatchRecord
 {
-  public:
+public:
     static constexpr usize reason_capacity = 96;
 
     struct Cause
     {
         std::string_view site{};
         std::string_view reason{};
-        [[nodiscard]] explicit operator bool() const { return !site.empty(); }
+
+        [[nodiscard]] explicit operator bool() const
+        {
+            return !site.empty();
+        }
     };
 
     // Keeps the first cause and ignores later ones. The reason is copied (a
@@ -49,7 +54,10 @@ class LatchRecord
     {
         // An exchange, not a compare-exchange: i386 has no CMPXCHG and a
         // freestanding kernel links no libatomic.
-        if (claimed_.exchange(true, std::memory_order_acquire)) return;
+        if (claimed_.exchange(true, std::memory_order_acquire))
+        {
+            return;
+        }
         site_ = site;
         usize length = reason.size() < reason_capacity ? reason.size() : reason_capacity;
         for (usize i = 0; i < length; ++i)
@@ -60,11 +68,16 @@ class LatchRecord
         length_ = length;
         published_.store(true, std::memory_order_release);
     }
+
     [[nodiscard]] Cause first() const
     {
-        if (!published_.load(std::memory_order_acquire)) return {};
+        if (!published_.load(std::memory_order_acquire))
+        {
+            return {};
+        }
         return {site_, {reason_, length_}};
     }
+
     // True exactly once, after the first cause is published: the report
     // prints the cause on its first pass that sees it and never again.
     [[nodiscard]] bool claim_report()
@@ -72,7 +85,7 @@ class LatchRecord
         return published_.load(std::memory_order_acquire) && !reported_.exchange(true, std::memory_order_acq_rel);
     }
 
-  private:
+private:
     std::atomic<bool> claimed_{false}, published_{false}, reported_{false};
     std::string_view site_{};
     char reason_[reason_capacity]{};

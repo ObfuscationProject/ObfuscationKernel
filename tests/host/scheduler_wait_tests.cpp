@@ -8,14 +8,23 @@
 using namespace ok;
 using namespace ok::sched;
 static usize checks;
-#define CHECK(condition) do { ++checks; if (!static_cast<bool>(condition)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
+
     ProcessId create()
     {
         auto process = scheduler.create_process("wait-owner", context);
@@ -23,10 +32,11 @@ struct Fixture
         CHECK(scheduler.set_runnable(process.value()));
         return process.value();
     }
+
     WaitTicket wait(ProcessId pid, ThreadWaitReason reason = ThreadWaitReason::poll, u64 key = 17)
     {
         CHECK(scheduler.activate(pid));
-        auto *thread = scheduler.current_thread();
+        auto* thread = scheduler.current_thread();
         CHECK(thread && thread->owner == pid);
         auto ticket = scheduler.register_current_wait(reason, key);
         CHECK(ticket);
@@ -44,7 +54,7 @@ void test_identity_rearm_and_completion_order()
     CHECK(!f.scheduler.register_current_wait(ThreadWaitReason::poll, 0));
     const auto owner = f.create(), other = f.create();
     const auto ticket = f.wait(owner);
-    auto *thread = f.scheduler.find_thread(ticket.owner, ticket.thread);
+    auto* thread = f.scheduler.find_thread(ticket.owner, ticket.thread);
     CHECK(thread && f.scheduler.current_thread() == thread);
     CHECK(!f.scheduler.register_current_wait(ThreadWaitReason::poll, 18));
     auto forged = ticket;
@@ -138,7 +148,7 @@ void test_current_thread_exec_and_fork()
     CHECK(f.scheduler.current_thread()->tid == first_tid);
     const auto child = f.scheduler.fork_process(parent);
     CHECK(child);
-    auto &child_thread = f.scheduler.find(child.value())->leader();
+    auto& child_thread = f.scheduler.find(child.value())->leader();
     CHECK(child_thread.tid != first_tid && child_thread.owner == child.value());
     CHECK(!child_thread.wait_registration.pending(second_wait.value()));
     CHECK(child_thread.wait_reason == ThreadWaitReason::none && !child_thread.native_deadline.armed());
@@ -154,8 +164,10 @@ void test_current_thread_exec_and_fork()
     CHECK(f.scheduler.replace_image(parent, f.context, empty));
     CHECK(f.scheduler.find(parent)->record_count() == 1);
     // The new leader keeps the caller's CPU until the step's put_prev.
-    CHECK(f.scheduler.current_thread() && f.scheduler.current_thread()->tid == first_tid &&
-          f.scheduler.current_thread()->state == ProcessState::runnable);
+    CHECK(
+        f.scheduler.current_thread() && f.scheduler.current_thread()->tid == first_tid
+        && f.scheduler.current_thread()->state == ProcessState::runnable
+    );
     f.scheduler.put_prev(0);
     CHECK(!f.scheduler.current_thread());
     CHECK(!f.scheduler.complete_wait(second_again, WaitCompletion::ready));
@@ -168,7 +180,9 @@ void test_current_thread_exec_and_fork()
     const auto parent_pending = f.wait(parent);
     const auto clone = f.scheduler.fork_process(parent);
     CHECK(clone);
-    CHECK(f.scheduler.find_thread(parent_pending.owner, parent_pending.thread)->wait_registration.pending(parent_pending));
+    CHECK(
+        f.scheduler.find_thread(parent_pending.owner, parent_pending.thread)->wait_registration.pending(parent_pending)
+    );
     const auto clone_wait = f.wait(clone.value());
     CHECK(clone_wait.owner != parent_pending.owner && clone_wait.thread != parent_pending.thread);
     CHECK(f.scheduler.complete_wait(clone_wait, WaitCompletion::ready));
@@ -181,7 +195,8 @@ void test_pipe_readiness_and_peer_exit()
     const auto reader = f.create();
     auto pipe = f.scheduler.create_pipe(f.scheduler.find(reader)->resources());
     CHECK(pipe);
-    const auto pipe_id = f.scheduler.open_description(f.scheduler.find(reader)->fd_table().entry(pipe.value()[0])->description)->pipe;
+    const auto pipe_id =
+        f.scheduler.open_description(f.scheduler.find(reader)->fd_table().entry(pipe.value()[0])->description)->pipe;
     const auto writer_result = f.scheduler.fork_process(reader);
     CHECK(writer_result);
     const auto writer = writer_result.value();
@@ -217,7 +232,8 @@ void test_pipe_writer_peer_exit()
     const auto reader = f.create();
     auto pipe = f.scheduler.create_pipe(f.scheduler.find(reader)->resources());
     CHECK(pipe);
-    const auto pipe_id = f.scheduler.open_description(f.scheduler.find(reader)->fd_table().entry(pipe.value()[0])->description)->pipe;
+    const auto pipe_id =
+        f.scheduler.open_description(f.scheduler.find(reader)->fd_table().entry(pipe.value()[0])->description)->pipe;
     auto writer_result = f.scheduler.fork_process(reader);
     CHECK(writer_result);
     const auto writer = writer_result.value();
@@ -268,13 +284,17 @@ void test_finite_wait_capacity()
     {
         const auto pid = f.create();
         for (usize thread = 1; thread < max_threads_per_process; ++thread)
+        {
             CHECK(f.scheduler.create_thread(pid, f.context));
+        }
         CHECK(!f.scheduler.create_thread(pid, f.context));
         for (usize thread = 0; thread < max_threads_per_process; ++thread)
         {
             tickets[count] = f.wait(pid, ThreadWaitReason::pipe_read, 101);
             for (usize old = count - thread; old < count; ++old)
+            {
                 CHECK(tickets[old].thread != tickets[count].thread);
+            }
             ++count;
         }
         CHECK(f.scheduler.find(pid)->state() == ProcessState::blocked);
@@ -290,15 +310,16 @@ void test_finite_wait_capacity()
     CHECK(f.scheduler.unqueued_waits() == capacity - linked);
     f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 101);
     CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), 101) == 0);
-    for (usize pass = 0; pass < capacity && f.scheduler.earliest_deadline() != DeadlineHeap<deadline_keys>::never; ++pass)
+    for (usize pass = 0; pass < capacity && f.scheduler.earliest_deadline() != DeadlineHeap<deadline_keys>::never;
+         ++pass)
     {
         std::array<u16, max_processes> due{};
         CHECK(f.scheduler.expire_deadlines(1'000'000'000, due) == 0);
     }
     CHECK(f.scheduler.earliest_deadline() == DeadlineHeap<deadline_keys>::never);
-    for (const auto &ticket : tickets)
+    for (const auto& ticket : tickets)
     {
-        auto *thread = f.scheduler.find_thread(ticket.owner, ticket.thread);
+        auto* thread = f.scheduler.find_thread(ticket.owner, ticket.thread);
         CHECK(thread && thread->state == ProcessState::runnable);
         CHECK(!thread->wait_registration.pending(ticket));
         CHECK(!f.scheduler.complete_wait(ticket, WaitCompletion::timeout));
@@ -317,7 +338,7 @@ void test_signal_termination_range()
         CHECK(child);
         const auto ticket = f.wait(parent, ThreadWaitReason::child, child.value());
         CHECK(f.scheduler.terminate_process(child.value(), static_cast<u8>(signal)));
-        const auto *dead = f.scheduler.find(child.value());
+        const auto* dead = f.scheduler.find(child.value());
         CHECK(dead && dead->state() == ProcessState::zombie);
         // Preserve the raw Linux-compatible word; 128 aliases the core bit.
         CHECK(dead->wait_status() == static_cast<i32>(signal));
@@ -345,13 +366,15 @@ void test_signal_termination_range()
 struct QueueFixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
+
     explicit QueueFixture(usize cpus = 1)
     {
         CHECK(scheduler.configure_cpus(cpus));
         CHECK(scheduler.set_online_cpus((1u << cpus) - 1));
     }
+
     ProcessId user()
     {
         auto pid = scheduler.create_user_process("queued-user", context);
@@ -360,7 +383,12 @@ struct QueueFixture
         CHECK(scheduler.set_runnable(pid.value()));
         return pid.value();
     }
-    ThreadControlBlock &thread(ProcessId pid, ThreadId tid = 0) { return *scheduler.find_thread(pid, tid ? tid : pid); }
+
+    ThreadControlBlock& thread(ProcessId pid, ThreadId tid = 0)
+    {
+        return *scheduler.find_thread(pid, tid ? tid : pid);
+    }
+
     // Picks on `cpu` and checks the identity.
     void run(ProcessId pid, ThreadId tid = 0, smp::CpuId cpu = 0)
     {
@@ -399,10 +427,15 @@ void test_queue_path_transitions()
     CHECK(f.thread(pid).queued_cpu == 0 && f.scheduler.run_queue(0).size() == 1);
     CHECK(f.scheduler.wakes(WakeSource::timer) == 1 && f.scheduler.wakes(WakeSource::thread) == 1);
     // A clone is queued at creation, after the queued leader (FIFO).
-    auto sibling = f.scheduler.create_thread_prepared(pid, f.context, [](ThreadControlBlock &created) {
-        created.native_active = true;
-        return Status::success();
-    });
+    auto sibling = f.scheduler.create_thread_prepared(
+        pid,
+        f.context,
+        [](ThreadControlBlock& created)
+        {
+            created.native_active = true;
+            return Status::success();
+        }
+    );
     CHECK(sibling && f.thread(pid, sibling.value()).queued_cpu == 0 && f.scheduler.run_queue(0).size() == 2);
     f.run(pid);
     f.scheduler.put_prev(0);
@@ -445,7 +478,9 @@ void test_queue_path_transitions()
     f.thread(pid).state = ProcessState::runnable;
     const auto repairs = smp::check_total(smp::KernelCheck::audit_repairs);
     CHECK(f.scheduler.audit_queues() == 2 && f.thread(pid).queued_cpu == 0);
-    CHECK(f.thread(pid, sibling.value()).state == ProcessState::runnable && f.thread(pid, sibling.value()).queued_cpu == 0);
+    CHECK(
+        f.thread(pid, sibling.value()).state == ProcessState::runnable && f.thread(pid, sibling.value()).queued_cpu == 0
+    );
     CHECK(smp::check_total(smp::KernelCheck::audit_repairs) == repairs + 2 && f.scheduler.audit_queues() == 0);
     CHECK(smp::check_total(smp::KernelCheck::queue) == 0 && smp::check_total(smp::KernelCheck::pin) == 0);
 }
@@ -474,8 +509,10 @@ void test_queue_path_two_cpus()
     // Without concurrent locks (a UP build) only the own queue counts and no
     // CPU is ever woken by another.
     constexpr bool concurrent = smp::concurrent_locks;
-    CHECK(f.scheduler.enter_idle(0) ==
-          (concurrent ? SchedulerState::IdleCheck::steal_hint : SchedulerState::IdleCheck::halt));
+    CHECK(
+        f.scheduler.enter_idle(0)
+        == (concurrent ? SchedulerState::IdleCheck::steal_hint : SchedulerState::IdleCheck::halt)
+    );
     {
         const smp::ScopedHostedCpu cpu{1};
         f.run(pid, 0, 1);
@@ -517,14 +554,21 @@ void test_queue_path_exec_from_sibling()
     for (const bool leader_exited : {false, true})
     {
         const auto pid = f.user();
-        auto sibling = f.scheduler.create_thread_prepared(pid, f.context, [](ThreadControlBlock &created) {
-            created.native_active = true;
-            return Status::success();
-        });
+        auto sibling = f.scheduler.create_thread_prepared(
+            pid,
+            f.context,
+            [](ThreadControlBlock& created)
+            {
+                created.native_active = true;
+                return Status::success();
+            }
+        );
         CHECK(sibling);
         f.run(pid);
         if (leader_exited)
+        {
             CHECK(f.scheduler.exit_thread(pid, pid, 0));
+        }
         else
         {
             CHECK(f.scheduler.register_current_wait(ThreadWaitReason::futex, 6));

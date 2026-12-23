@@ -24,9 +24,11 @@ inline void spin_pause_hint() noexcept
 }
 
 // Native instruction entry points are selected by template argument, never by a vtable.
-template <Architecture A> struct NativeInstructions;
+template <Architecture A>
+struct NativeInstructions;
 
-template <> struct NativeInstructions<Architecture::i386>
+template <>
+struct NativeInstructions<Architecture::i386>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -35,14 +37,17 @@ template <> struct NativeInstructions<Architecture::i386>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::x86_64>
+template <>
+struct NativeInstructions<Architecture::x86_64>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -51,14 +56,17 @@ template <> struct NativeInstructions<Architecture::x86_64>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::aarch64>
+template <>
+struct NativeInstructions<Architecture::aarch64>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -67,10 +75,12 @@ template <> struct NativeInstructions<Architecture::aarch64>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     // Inline for the same reason: the logical id heads the per-CPU block that
     // TPIDR_EL1 names from boot.S on (src/arch/aarch64/execution.cpp).
     static u32 cpu_index() noexcept
@@ -79,14 +89,15 @@ template <> struct NativeInstructions<Architecture::aarch64>
         uptr block;
         asm("mrs %0, tpidr_el1" : "=r"(block));
         // Images without the native backend have no block.
-        return block != 0 ? *reinterpret_cast<const u32 *>(block) : 0;
+        return block != 0 ? *reinterpret_cast<const u32*>(block) : 0;
 #else
         return 0;
 #endif
     }
 };
 
-template <> struct NativeInstructions<Architecture::arm32>
+template <>
+struct NativeInstructions<Architecture::arm32>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -95,14 +106,17 @@ template <> struct NativeInstructions<Architecture::arm32>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::rv64>
+template <>
+struct NativeInstructions<Architecture::rv64>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -111,14 +125,17 @@ template <> struct NativeInstructions<Architecture::rv64>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::rv32>
+template <>
+struct NativeInstructions<Architecture::rv32>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -127,14 +144,17 @@ template <> struct NativeInstructions<Architecture::rv32>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::loongarch64>
+template <>
+struct NativeInstructions<Architecture::loongarch64>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -143,14 +163,17 @@ template <> struct NativeInstructions<Architecture::loongarch64>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::mips>
+template <>
+struct NativeInstructions<Architecture::mips>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -159,14 +182,17 @@ template <> struct NativeInstructions<Architecture::mips>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::mips64>
+template <>
+struct NativeInstructions<Architecture::mips64>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -175,14 +201,17 @@ template <> struct NativeInstructions<Architecture::mips64>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 
-template <> struct NativeInstructions<Architecture::ppc>
+template <>
+struct NativeInstructions<Architecture::ppc>
 {
     static u64 read_cycle_counter() noexcept;
     static void memory_fence() noexcept;
@@ -191,10 +220,12 @@ template <> struct NativeInstructions<Architecture::ppc>
     static void halt() noexcept;
     static uptr save_and_disable_interrupts() noexcept;
     static void restore_interrupts(uptr saved) noexcept;
+
     static void spin_pause() noexcept
     {
         spin_pause_hint();
     }
+
     static u32 cpu_index() noexcept;
 };
 

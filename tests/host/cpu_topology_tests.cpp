@@ -23,42 +23,57 @@ using Bytes = std::vector<std::byte>;
 
 // The kernel runs no dynamic initializers: the map must be constant-initialized.
 constinit CpuTopologyMap constant_map{};
-static_assert([] {
-    CpuTopologyMap map{};
-    map.count = 2;
-    map.cpus[0] = {5, true, false};
-    map.cpus[1] = {6, true, false};
-    map.method = CpuStartMethod::x86_sipi;
-    return boot::mark_boot_cpu(map, 6) && map.boot_index == 1 && map.cpus[1].boot && map.enabled_count() == 2 &&
-           !boot::mark_boot_cpu(map, 7) && map.method == CpuStartMethod::none;
-}());
+static_assert(
+    []
+    {
+        CpuTopologyMap map{};
+        map.count = 2;
+        map.cpus[0] = {5, true, false};
+        map.cpus[1] = {6, true, false};
+        map.method = CpuStartMethod::x86_sipi;
+        return boot::mark_boot_cpu(map, 6) && map.boot_index == 1 && map.cpus[1].boot && map.enabled_count() == 2
+               && !boot::mark_boot_cpu(map, 7) && map.method == CpuStartMethod::none;
+    }()
+);
 
 static unsigned fdt_cases = 0;
 static unsigned acpi_cases = 0;
 static unsigned prefixes = 0;
 
-static void word(Bytes &out, u32 value)
+static void word(Bytes& out, u32 value)
 {
     for (int shift = 24; shift >= 0; shift -= 8)
+    {
         out.push_back(std::byte(value >> shift));
+    }
 }
-static void write32(Bytes &out, usize position, u32 value)
+
+static void write32(Bytes& out, usize position, u32 value)
 {
     for (unsigned i = 0; i < 4; ++i)
+    {
         out[position + i] = std::byte(value >> (24 - i * 8));
+    }
 }
-static void align(Bytes &out, usize boundary)
+
+static void align(Bytes& out, usize boundary)
 {
     while (out.size() % boundary)
+    {
         out.push_back(std::byte{0});
+    }
 }
+
 static Bytes cells(std::initializer_list<u32> values)
 {
     Bytes result;
     for (auto value : values)
+    {
         word(result, value);
+    }
     return result;
 }
+
 // One or more NUL-terminated strings, as in compatible or enable-method.
 static Bytes strings(std::initializer_list<std::string_view> texts)
 {
@@ -66,7 +81,9 @@ static Bytes strings(std::initializer_list<std::string_view> texts)
     for (auto text : texts)
     {
         for (auto character : text)
+        {
             result.push_back(std::byte(character));
+        }
         result.push_back(std::byte{0});
     }
     return result;
@@ -76,6 +93,7 @@ struct Tree
 {
     Bytes structure, strings_block;
     u32 boot_cpu{};
+
     void begin(std::string_view name)
     {
         word(structure, 1);
@@ -83,8 +101,13 @@ struct Tree
         structure.insert(structure.end(), value.begin(), value.end());
         align(structure, 4);
     }
-    void end() { word(structure, 2); }
-    void prop(std::string_view name, const Bytes &value)
+
+    void end()
+    {
+        word(structure, 2);
+    }
+
+    void prop(std::string_view name, const Bytes& value)
     {
         word(structure, 3);
         word(structure, static_cast<u32>(value.size()));
@@ -94,11 +117,14 @@ struct Tree
         structure.insert(structure.end(), value.begin(), value.end());
         align(structure, 4);
     }
+
     Bytes blob() const
     {
         Bytes out(40);
         for (unsigned i = 0; i < 4; ++i)
+        {
             word(out, 0);
+        }
         const auto structure_offset = out.size();
         out.insert(out.end(), structure.begin(), structure.end());
         word(out, 9);
@@ -121,7 +147,7 @@ struct Tree
 struct ArmShape
 {
     u32 cpus{4};
-    std::string_view conduit{"hvc"}; // Empty omits the method property.
+    std::string_view conduit{"hvc"};                                                // Empty omits the method property.
     std::vector<std::string_view> psci{"arm,psci-1.0", "arm,psci-0.2", "arm,psci"}; // Empty omits /psci.
     bool cpu_on{};
     bool enable_method{true};
@@ -133,7 +159,7 @@ struct ArmShape
     u32 boot{};
 };
 
-static void arm_cpu(Tree &tree, const ArmShape &shape, u32 index)
+static void arm_cpu(Tree& tree, const ArmShape& shape, u32 index)
 {
     const u32 mpidr = (index / 4) << 8 | index % 4;
     char name[32];
@@ -143,17 +169,25 @@ static void arm_cpu(Tree &tree, const ArmShape &shape, u32 index)
     tree.prop("compatible", strings({"arm,cortex-a57"}));
     tree.prop("device_type", strings({"cpu"}));
     if (shape.two_cells)
+    {
         tree.prop("reg", cells({index ? shape.aff3 : 0, mpidr}));
+    }
     else
+    {
         tree.prop("reg", cells({mpidr}));
+    }
     if (shape.enable_method)
+    {
         tree.prop("enable-method", strings({index ? shape.secondary_method : shape.boot_method}));
+    }
     if (static_cast<int>(index) == shape.disabled)
+    {
         tree.prop("status", strings({"disabled"}));
+    }
     tree.end();
 }
 
-static Tree arm_tree(const ArmShape &shape)
+static Tree arm_tree(const ArmShape& shape)
 {
     Tree tree;
     tree.boot_cpu = shape.boot;
@@ -172,9 +206,13 @@ static Tree arm_tree(const ArmShape &shape)
         }
         tree.prop("compatible", compatible);
         if (!shape.conduit.empty())
+        {
             tree.prop("method", strings({shape.conduit}));
+        }
         if (shape.cpu_on)
+        {
             tree.prop("cpu_on", cells({0x84000003}));
+        }
         tree.end();
     }
     tree.begin("memory@40000000");
@@ -195,7 +233,9 @@ static Tree arm_tree(const ArmShape &shape)
     tree.end();
     tree.end();
     for (u32 index = 0; index < shape.cpus; ++index)
+    {
         arm_cpu(tree, shape, index);
+    }
     tree.end();
     tree.end();
     return tree;
@@ -211,7 +251,7 @@ struct RiscvShape
     u32 boot{};
 };
 
-static Tree riscv_tree(const RiscvShape &shape)
+static Tree riscv_tree(const RiscvShape& shape)
 {
     Tree tree;
     tree.boot_cpu = shape.boot;
@@ -222,7 +262,9 @@ static Tree riscv_tree(const RiscvShape &shape)
     tree.prop("#address-cells", cells({1}));
     tree.prop("#size-cells", cells({0}));
     if (shape.timebase)
+    {
         tree.prop("timebase-frequency", shape.timebase64 ? cells({0, 10000000}) : cells({10000000}));
+    }
     for (u32 hart = 0; hart < shape.harts; ++hart)
     {
         char name[32];
@@ -232,10 +274,14 @@ static Tree riscv_tree(const RiscvShape &shape)
         tree.prop("reg", cells({hart}));
         tree.prop("status", strings({"okay"}));
         if (!shape.isa_only)
+        {
             tree.prop("compatible", strings({"riscv"}));
+        }
         tree.prop("riscv,isa", strings({"rv64imafdc"}));
         if (shape.per_hart_timebase)
+        {
             tree.prop("timebase-frequency", cells({shape.per_hart_timebase + hart}));
+        }
         tree.begin("interrupt-controller");
         tree.prop("compatible", strings({"riscv,cpu-intc"}));
         tree.end();
@@ -246,14 +292,20 @@ static Tree riscv_tree(const RiscvShape &shape)
     return tree;
 }
 
-static CpuTopologyMap parsed(const Bytes &blob, FdtCpuFlavor flavor)
+static CpuTopologyMap parsed(const Bytes& blob, FdtCpuFlavor flavor)
 {
     ++fdt_cases;
     CpuTopologyMap map{};
     const auto status = boot::parse_fdt_cpus(blob, flavor, map);
     if (!status)
-        std::fprintf(stderr, "unexpected FDT failure: %.*s\n", static_cast<int>(status.message().size()),
-                     status.message().data());
+    {
+        std::fprintf(
+            stderr,
+            "unexpected FDT failure: %.*s\n",
+            static_cast<int>(status.message().size()),
+            status.message().data()
+        );
+    }
     assert(status);
     assert(map.count <= map.cpus.size());
     assert(map.up_reason.empty() == (map.method != CpuStartMethod::none));
@@ -283,47 +335,65 @@ static boot::MadtInterrupts poisoned_interrupts()
     return interrupts;
 }
 
-static bool same(const boot::MadtInterrupts &a, const boot::MadtInterrupts &b)
+static bool same(const boot::MadtInterrupts& a, const boot::MadtInterrupts& b)
 {
-    if (a.io_apic_count != b.io_apic_count || a.pcat_compat != b.pcat_compat || a.truncated != b.truncated ||
-        a.rejected != b.rejected)
+    if (a.io_apic_count != b.io_apic_count || a.pcat_compat != b.pcat_compat || a.truncated != b.truncated
+        || a.rejected != b.rejected)
+    {
         return false;
+    }
     for (usize i = 0; i < a.io_apics.size(); ++i)
-        if (a.io_apics[i].id != b.io_apics[i].id || a.io_apics[i].address != b.io_apics[i].address ||
-            a.io_apics[i].gsi_base != b.io_apics[i].gsi_base)
+    {
+        if (a.io_apics[i].id != b.io_apics[i].id || a.io_apics[i].address != b.io_apics[i].address
+            || a.io_apics[i].gsi_base != b.io_apics[i].gsi_base)
+        {
             return false;
+        }
+    }
     for (usize i = 0; i < a.isa.size(); ++i)
-        if (a.overridden[i] != b.overridden[i] || a.isa[i].gsi != b.isa[i].gsi || a.isa[i].level != b.isa[i].level ||
-            a.isa[i].active_low != b.isa[i].active_low)
+    {
+        if (a.overridden[i] != b.overridden[i] || a.isa[i].gsi != b.isa[i].gsi || a.isa[i].level != b.isa[i].level
+            || a.isa[i].active_low != b.isa[i].active_low)
+        {
             return false;
+        }
+    }
     return true;
 }
 
-static bool same(const CpuTopologyMap &a, const CpuTopologyMap &b)
+static bool same(const CpuTopologyMap& a, const CpuTopologyMap& b)
 {
-    if (a.count != b.count || a.boot_index != b.boot_index || a.boot_known != b.boot_known || a.method != b.method ||
-        a.psci_cpu_on != b.psci_cpu_on || a.timebase_hz != b.timebase_hz ||
-        a.local_apic_address != b.local_apic_address || a.truncated != b.truncated || a.up_reason != b.up_reason)
+    if (a.count != b.count || a.boot_index != b.boot_index || a.boot_known != b.boot_known || a.method != b.method
+        || a.psci_cpu_on != b.psci_cpu_on || a.timebase_hz != b.timebase_hz
+        || a.local_apic_address != b.local_apic_address || a.truncated != b.truncated || a.up_reason != b.up_reason)
+    {
         return false;
+    }
     for (usize i = 0; i < a.cpus.size(); ++i)
-        if (a.cpus[i].hardware_id != b.cpus[i].hardware_id || a.cpus[i].enabled != b.cpus[i].enabled ||
-            a.cpus[i].boot != b.cpus[i].boot)
+    {
+        if (a.cpus[i].hardware_id != b.cpus[i].hardware_id || a.cpus[i].enabled != b.cpus[i].enabled
+            || a.cpus[i].boot != b.cpus[i].boot)
+        {
             return false;
+        }
+    }
     return true;
 }
 
-static void fdt_rejects(const Bytes &blob, FdtCpuFlavor flavor, StatusCode expected = StatusCode::ok)
+static void fdt_rejects(const Bytes& blob, FdtCpuFlavor flavor, StatusCode expected = StatusCode::ok)
 {
     auto map = poisoned();
     const auto before = map;
     const auto status = boot::parse_fdt_cpus(blob, flavor, map);
     assert(!status);
     if (expected != StatusCode::ok)
+    {
         assert(status.code() == expected);
+    }
     assert(same(map, before));
 }
 
-static void fdt_fails(const Bytes &blob, FdtCpuFlavor flavor, StatusCode expected = StatusCode::ok)
+static void fdt_fails(const Bytes& blob, FdtCpuFlavor flavor, StatusCode expected = StatusCode::ok)
 {
     ++fdt_cases;
     fdt_rejects(blob, flavor, expected);
@@ -365,8 +435,10 @@ static void fdt_checks()
     assert(parsed(arm_tree({.psci = {"arm,psci"}}).blob(), FdtCpuFlavor::arm).up_reason == "psci-0.1-unsupported");
     assert(parsed(arm_tree({.conduit = ""}).blob(), FdtCpuFlavor::arm).up_reason == "psci-method-missing");
     assert(parsed(arm_tree({.conduit = "svc"}).blob(), FdtCpuFlavor::arm).up_reason == "psci-method-unsupported");
-    assert(parsed(arm_tree({.secondary_method = "spin-table"}).blob(), FdtCpuFlavor::arm).up_reason ==
-           "enable-method-not-psci");
+    assert(
+        parsed(arm_tree({.secondary_method = "spin-table"}).blob(), FdtCpuFlavor::arm).up_reason
+        == "enable-method-not-psci"
+    );
     assert(parsed(arm_tree({.enable_method = false}).blob(), FdtCpuFlavor::arm).up_reason == "enable-method-not-psci");
     map = parsed(arm_tree({.psci = {"arm,psci-0.2"}}).blob(), FdtCpuFlavor::arm);
     assert(map.method == CpuStartMethod::psci_hvc);
@@ -375,7 +447,9 @@ static void fdt_checks()
     map = parsed(arm_tree({.boot = 9}).blob(), FdtCpuFlavor::arm);
     assert(!map.boot_known && map.method == CpuStartMethod::psci_hvc);
     for (usize i = 0; i < map.count; ++i)
+    {
         assert(!map.cpus[i].boot);
+    }
     assert(boot::mark_boot_cpu(map, 2) && map.boot_known && map.boot_index == 2 && map.cpus[2].boot);
     assert(map.method == CpuStartMethod::psci_hvc);
     assert(boot::mark_boot_cpu(map, 1) && map.boot_index == 1 && !map.cpus[2].boot);
@@ -385,7 +459,9 @@ static void fdt_checks()
     // turns out to be the boot CPU it becomes a secondary that must name psci.
     map = parsed(arm_tree({.boot_method = "spin-table"}).blob(), FdtCpuFlavor::arm);
     assert(map.method == CpuStartMethod::psci_hvc && !map.cpus[0].startable);
-    assert(boot::mark_boot_cpu(map, 1) && map.method == CpuStartMethod::none && map.up_reason == "enable-method-not-psci");
+    assert(
+        boot::mark_boot_cpu(map, 1) && map.method == CpuStartMethod::none && map.up_reason == "enable-method-not-psci"
+    );
     map = parsed(arm_tree({.cpus = 3, .disabled = 2}).blob(), FdtCpuFlavor::arm);
     assert(!boot::mark_boot_cpu(map, 2) && map.method == CpuStartMethod::none); // A disabled CPU cannot be running.
 
@@ -418,7 +494,8 @@ static void fdt_checks()
     fdt_fails(riscv_tree({}).blob(), FdtCpuFlavor::arm, StatusCode::unsupported);
 
     // Structural failures.
-    auto cpus_with = [](auto &&cpu_props, u32 address_cells = 1, u32 size_cells = 0) {
+    auto cpus_with = [](auto&& cpu_props, u32 address_cells = 1, u32 size_cells = 0)
+    {
         Tree tree;
         tree.begin("");
         tree.begin("cpus");
@@ -429,50 +506,91 @@ static void fdt_checks()
         tree.end();
         return tree.blob();
     };
-    auto cpu = [](Tree &tree, const Bytes &reg) {
+    auto cpu = [](Tree& tree, const Bytes& reg)
+    {
         tree.begin("cpu");
         tree.prop("device_type", strings({"cpu"}));
         tree.prop("reg", reg);
         tree.end();
     };
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0})); }, 1, 1), FdtCpuFlavor::arm, StatusCode::unsupported);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0})); }, 3), FdtCpuFlavor::arm, StatusCode::unsupported);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0, 1})); }), FdtCpuFlavor::arm, StatusCode::unsupported);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0})); }, 2), FdtCpuFlavor::arm, StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, {}); }), FdtCpuFlavor::arm, StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0})); cpu(t, cells({0})); }), FdtCpuFlavor::arm,
-              StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0x01000000})); }), FdtCpuFlavor::arm, StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) { cpu(t, cells({0x100, 0})); }, 2), FdtCpuFlavor::arm,
-              StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) {
-                  t.begin("cpu");
-                  t.prop("device_type", strings({"cpu"}));
-                  t.prop("reg", cells({0}));
-                  t.prop("reg", cells({1}));
-                  t.end();
-              }),
-              FdtCpuFlavor::arm, StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) {
-                  t.begin("cpu");
-                  t.prop("device_type", strings({"cpu"}));
-                  t.prop("reg", cells({0}));
-                  t.prop("enable-method", Bytes{std::byte{'p'}});
-                  t.end();
-              }),
-              FdtCpuFlavor::arm, StatusCode::invalid_argument);
-    fdt_fails(cpus_with([&](Tree &t) {
-                  t.prop("timebase-frequency", cells({0}));
-                  cpu(t, cells({0}));
-              }),
-              FdtCpuFlavor::arm, StatusCode::invalid_argument);
+    fdt_fails(cpus_with([&](Tree& t) { cpu(t, cells({0})); }, 1, 1), FdtCpuFlavor::arm, StatusCode::unsupported);
+    fdt_fails(cpus_with([&](Tree& t) { cpu(t, cells({0})); }, 3), FdtCpuFlavor::arm, StatusCode::unsupported);
+    fdt_fails(cpus_with([&](Tree& t) { cpu(t, cells({0, 1})); }), FdtCpuFlavor::arm, StatusCode::unsupported);
+    fdt_fails(cpus_with([&](Tree& t) { cpu(t, cells({0})); }, 2), FdtCpuFlavor::arm, StatusCode::invalid_argument);
+    fdt_fails(cpus_with([&](Tree& t) { cpu(t, {}); }), FdtCpuFlavor::arm, StatusCode::invalid_argument);
+    fdt_fails(
+        cpus_with(
+            [&](Tree& t)
+            {
+                cpu(t, cells({0}));
+                cpu(t, cells({0}));
+            }
+        ),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
+    fdt_fails(
+        cpus_with([&](Tree& t) { cpu(t, cells({0x01000000})); }),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
+    fdt_fails(
+        cpus_with([&](Tree& t) { cpu(t, cells({0x100, 0})); }, 2),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
+    fdt_fails(
+        cpus_with(
+            [&](Tree& t)
+            {
+                t.begin("cpu");
+                t.prop("device_type", strings({"cpu"}));
+                t.prop("reg", cells({0}));
+                t.prop("reg", cells({1}));
+                t.end();
+            }
+        ),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
+    fdt_fails(
+        cpus_with(
+            [&](Tree& t)
+            {
+                t.begin("cpu");
+                t.prop("device_type", strings({"cpu"}));
+                t.prop("reg", cells({0}));
+                t.prop("enable-method", Bytes{std::byte{'p'}});
+                t.end();
+            }
+        ),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
+    fdt_fails(
+        cpus_with(
+            [&](Tree& t)
+            {
+                t.prop("timebase-frequency", cells({0}));
+                cpu(t, cells({0}));
+            }
+        ),
+        FdtCpuFlavor::arm,
+        StatusCode::invalid_argument
+    );
     // Children of /cpus without device_type "cpu" are not CPUs.
-    fdt_fails(cpus_with([&](Tree &t) {
-                  t.begin("cpu-map");
-                  t.prop("reg", cells({0}));
-                  t.end();
-              }),
-              FdtCpuFlavor::arm, StatusCode::not_found);
+    fdt_fails(
+        cpus_with(
+            [&](Tree& t)
+            {
+                t.begin("cpu-map");
+                t.prop("reg", cells({0}));
+                t.end();
+            }
+        ),
+        FdtCpuFlavor::arm,
+        StatusCode::not_found
+    );
     Tree empty;
     empty.begin("");
     empty.end();
@@ -509,7 +627,9 @@ static void fdt_checks()
         disabled_copy.prop("#address-cells", cells({1}));
         disabled_copy.prop("#size-cells", cells({0}));
         for (u32 index = 0; index < 2; ++index)
+        {
             arm_cpu(disabled_copy, ArmShape{}, index);
+        }
         disabled_copy.end();
         disabled_copy.end();
         assert(parsed(disabled_copy.blob(), FdtCpuFlavor::arm).method == CpuStartMethod::psci_hvc);
@@ -518,7 +638,9 @@ static void fdt_checks()
     // Every truncated prefix and a hostile-byte corpus: sanitizer coverage and
     // failure-atomic publication.
     for (usize size = 0; size < hvc_blob.size(); ++size, ++prefixes)
+    {
         fdt_rejects(Bytes(hvc_blob.begin(), hvc_blob.begin() + size), FdtCpuFlavor::arm);
+    }
     u64 random = 0x5eed1234;
     for (unsigned i = 0; i < 10000; ++i)
     {
@@ -546,62 +668,88 @@ struct Region
     u64 base{};
     Bytes bytes;
 };
+
 struct Memory
 {
     std::vector<Region> regions;
     unsigned reads{};
-    Region &at(u64 base, usize size)
+
+    Region& at(u64 base, usize size)
     {
         regions.push_back({base, Bytes(size)});
         return regions.back();
     }
-    void put(u64 address, const Bytes &data)
+
+    void put(u64 address, const Bytes& data)
     {
-        for (auto &region : regions)
+        for (auto& region : regions)
+        {
             if (address >= region.base && address - region.base + data.size() <= region.bytes.size())
             {
                 std::memcpy(region.bytes.data() + (address - region.base), data.data(), data.size());
                 return;
             }
+        }
         assert(false && "synthetic write outside every region");
     }
+
     std::span<std::byte> view(u64 address, usize size)
     {
-        for (auto &region : regions)
-            if (address >= region.base && address - region.base <= region.bytes.size() &&
-                size <= region.bytes.size() - (address - region.base))
+        for (auto& region : regions)
+        {
+            if (address >= region.base && address - region.base <= region.bytes.size()
+                && size <= region.bytes.size() - (address - region.base))
+            {
                 return {region.bytes.data() + (address - region.base), size};
+            }
+        }
         return {};
     }
-    static std::span<const std::byte> window(void *context, u64 physical, usize size)
+
+    static std::span<const std::byte> window(void* context, u64 physical, usize size)
     {
-        auto &memory = *static_cast<Memory *>(context);
+        auto& memory = *static_cast<Memory*>(context);
         ++memory.reads;
         return memory.view(physical, size);
     }
-    boot::PhysicalReader reader() { return {&Memory::window, this}; }
+
+    boot::PhysicalReader reader()
+    {
+        return {&Memory::window, this};
+    }
 };
 
-static void le(Bytes &out, u64 value, unsigned bytes)
+static void le(Bytes& out, u64 value, unsigned bytes)
 {
     for (unsigned i = 0; i < bytes; ++i)
+    {
         out.push_back(std::byte(value >> (8 * i)));
+    }
 }
-static void text(Bytes &out, std::string_view value)
+
+static void text(Bytes& out, std::string_view value)
 {
     for (auto character : value)
+    {
         out.push_back(std::byte(character));
+    }
 }
-static void fix_checksum(Bytes &out, usize position, usize begin = 0, usize end = 0)
+
+static void fix_checksum(Bytes& out, usize position, usize begin = 0, usize end = 0)
 {
     if (!end)
+    {
         end = out.size();
+    }
     u8 sum = 0;
     out[position] = std::byte{0};
     for (usize i = begin; i < end; ++i)
+    {
         sum = static_cast<u8>(sum + std::to_integer<u8>(out[i]));
+    }
     out[position] = std::byte(static_cast<u8>(-sum));
 }
+
 static Bytes rsdp(u8 revision, u32 rsdt, u64 xsdt = 0)
 {
     Bytes out;
@@ -619,10 +767,13 @@ static Bytes rsdp(u8 revision, u32 rsdt, u64 xsdt = 0)
         fix_checksum(out, 32);
     }
     else
+    {
         fix_checksum(out, 8);
+    }
     return out;
 }
-static Bytes sdt(std::string_view signature, const Bytes &body)
+
+static Bytes sdt(std::string_view signature, const Bytes& body)
 {
     Bytes out;
     text(out, signature);
@@ -637,14 +788,18 @@ static Bytes sdt(std::string_view signature, const Bytes &body)
     fix_checksum(out, 9);
     return out;
 }
+
 static Bytes root_table(bool extended, std::initializer_list<u64> entries)
 {
     Bytes body;
     for (auto entry : entries)
+    {
         le(body, entry, extended ? 8 : 4);
+    }
     return sdt(extended ? "XSDT" : "RSDT", body);
 }
-static void lapic(Bytes &out, u8 uid, u8 id, u32 flags)
+
+static void lapic(Bytes& out, u8 uid, u8 id, u32 flags)
 {
     le(out, 0, 1);
     le(out, 8, 1);
@@ -652,7 +807,8 @@ static void lapic(Bytes &out, u8 uid, u8 id, u32 flags)
     le(out, id, 1);
     le(out, flags, 4);
 }
-static void x2apic(Bytes &out, u32 id, u32 flags, u32 uid)
+
+static void x2apic(Bytes& out, u32 id, u32 flags, u32 uid)
 {
     le(out, 9, 1);
     le(out, 16, 1);
@@ -661,7 +817,8 @@ static void x2apic(Bytes &out, u32 id, u32 flags, u32 uid)
     le(out, flags, 4);
     le(out, uid, 4);
 }
-static void io_apic(Bytes &out, u8 id, u32 address, u32 gsi_base)
+
+static void io_apic(Bytes& out, u8 id, u32 address, u32 gsi_base)
 {
     le(out, 1, 1);
     le(out, 12, 1);
@@ -670,7 +827,8 @@ static void io_apic(Bytes &out, u8 id, u32 address, u32 gsi_base)
     le(out, address, 4);
     le(out, gsi_base, 4);
 }
-static void source_override(Bytes &out, u8 source, u32 gsi, u16 flags, u8 bus = 0)
+
+static void source_override(Bytes& out, u8 source, u32 gsi, u16 flags, u8 bus = 0)
 {
     le(out, 2, 1);
     le(out, 10, 1);
@@ -679,6 +837,7 @@ static void source_override(Bytes &out, u8 source, u32 gsi, u16 flags, u8 bus = 
     le(out, gsi, 4);
     le(out, flags, 2);
 }
+
 // What QEMU's pc machine describes: one I/O APIC at 0xfec00000 from GSI 0,
 // the PIT's IRQ 0 on GSI 2, and the PCI-routable ISA IRQs level active high.
 static Bytes qemu_pc_interrupts()
@@ -687,10 +846,13 @@ static Bytes qemu_pc_interrupts()
     io_apic(entries, 0, 0xfec00000, 0);
     source_override(entries, 0, 2, 0);
     for (u8 irq : {5, 9, 10, 11})
+    {
         source_override(entries, irq, irq, 0xd);
+    }
     return entries;
 }
-static Bytes madt(const Bytes &entries, u32 local_apic = 0xfee00000, u32 flags = 1)
+
+static Bytes madt(const Bytes& entries, u32 local_apic = 0xfee00000, u32 flags = 1)
 {
     Bytes body;
     le(body, local_apic, 4);
@@ -698,11 +860,14 @@ static Bytes madt(const Bytes &entries, u32 local_apic = 0xfee00000, u32 flags =
     body.insert(body.end(), entries.begin(), entries.end());
     return sdt("APIC", body);
 }
+
 static Bytes enabled_lapics(unsigned count)
 {
     Bytes entries;
     for (unsigned i = 0; i < count; ++i)
+    {
         lapic(entries, static_cast<u8>(i), static_cast<u8>(i), 1);
+    }
     return entries;
 }
 
@@ -720,8 +885,9 @@ static Memory machine()
     memory.put(0x40e, {std::byte(0xc0), std::byte(0x9f)}); // Segment 0x9fc0.
     return memory;
 }
+
 // RSDP v1 in the EBDA, RSDT, a FACP stand-in and the MADT.
-static Memory rsdt_machine(const Bytes &madt_table)
+static Memory rsdt_machine(const Bytes& madt_table)
 {
     auto memory = machine();
     memory.put(ebda + 0x40, rsdp(0, tables));
@@ -731,7 +897,7 @@ static Memory rsdt_machine(const Bytes &madt_table)
     return memory;
 }
 
-static CpuTopologyMap acpi_parsed(Memory &memory)
+static CpuTopologyMap acpi_parsed(Memory& memory)
 {
     ++acpi_cases;
     u64 found = 0;
@@ -740,8 +906,14 @@ static CpuTopologyMap acpi_parsed(Memory &memory)
     CpuTopologyMap map{};
     status = boot::parse_acpi_madt(memory.reader(), found, map);
     if (!status)
-        std::fprintf(stderr, "unexpected ACPI failure: %.*s\n", static_cast<int>(status.message().size()),
-                     status.message().data());
+    {
+        std::fprintf(
+            stderr,
+            "unexpected ACPI failure: %.*s\n",
+            static_cast<int>(status.message().size()),
+            status.message().data()
+        );
+    }
     assert(status);
     assert(map.count <= map.cpus.size() && !map.boot_known);
     assert(map.up_reason.empty() == (map.method != CpuStartMethod::none));
@@ -750,7 +922,7 @@ static CpuTopologyMap acpi_parsed(Memory &memory)
 
 // A malformed I/O APIC or override entry: the CPU map still parses (two
 // CPUs, SIPI) and the interrupt description is rejected and empty.
-static void acpi_interrupts_rejected(Memory &memory, u64 rsdp_address)
+static void acpi_interrupts_rejected(Memory& memory, u64 rsdp_address)
 {
     ++acpi_cases;
     auto map = poisoned();
@@ -763,7 +935,7 @@ static void acpi_interrupts_rejected(Memory &memory, u64 rsdp_address)
     assert(same(interrupts, expected));
 }
 
-static void acpi_fails(Memory &memory, u64 rsdp_address, StatusCode expected)
+static void acpi_fails(Memory& memory, u64 rsdp_address, StatusCode expected)
 {
     ++acpi_cases;
     auto map = poisoned();
@@ -773,9 +945,16 @@ static void acpi_fails(Memory &memory, u64 rsdp_address, StatusCode expected)
     const auto status = boot::parse_acpi_madt(memory.reader(), rsdp_address, map, &interrupts);
     assert(same(interrupts, interrupts_before));
     if (status || status.code() != expected)
-        std::fprintf(stderr, "ACPI expected code %u, got %u (%.*s)\n", static_cast<unsigned>(expected),
-                     static_cast<unsigned>(status.code()), static_cast<int>(status.message().size()),
-                     status.message().data());
+    {
+        std::fprintf(
+            stderr,
+            "ACPI expected code %u, got %u (%.*s)\n",
+            static_cast<unsigned>(expected),
+            static_cast<unsigned>(status.code()),
+            static_cast<int>(status.message().size()),
+            status.message().data()
+        );
+    }
     assert(!status && status.code() == expected);
     assert(same(map, before));
 }
@@ -809,10 +988,10 @@ static void acpi_checks()
     Bytes entries;
     x2apic(entries, 0, 1, 0);
     x2apic(entries, 0x100, 1, 1);
-    x2apic(entries, 0x101, 2, 2);  // Online capable, not enabled.
-    x2apic(entries, 0x102, 0, 3);  // Unusable: not recorded.
+    x2apic(entries, 0x101, 2, 2); // Online capable, not enabled.
+    x2apic(entries, 0x102, 0, 3); // Unusable: not recorded.
     x2apic(entries, 0xffffffff, 1, 4);
-    lapic(entries, 5, 0xff, 1);    // Broadcast id: not a CPU.
+    lapic(entries, 5, 0xff, 1); // Broadcast id: not a CPU.
     lapic(entries, 6, 7, 1);
     le(entries, 5, 1); // Local APIC address override.
     le(entries, 12, 1);
@@ -830,8 +1009,10 @@ static void acpi_checks()
     assert(map.cpus[1].hardware_id == 0x100 && !map.cpus[2].enabled && map.cpus[2].hardware_id == 0x101);
     assert(map.cpus[3].hardware_id == 7 && map.local_apic_address == (0xfee00000ULL | (1ULL << 32)));
     assert(boot::mark_boot_cpu(map, 0x100) && map.boot_index == 1);
-    assert(!boot::mark_boot_cpu(map, 0x101) && map.method == CpuStartMethod::none &&
-           map.up_reason == "boot-cpu-not-described");
+    assert(
+        !boot::mark_boot_cpu(map, 0x101) && map.method == CpuStartMethod::none
+        && map.up_reason == "boot-cpu-not-described"
+    );
 
     // Revision 2 without an XSDT address falls back to the RSDT.
     memory = machine();
@@ -877,7 +1058,7 @@ static void acpi_checks()
         acpi_cases += 1;
         memory.put(at, rsdp(0, 0));
         acpi_fails(memory, at, StatusCode::invalid_argument);
-        acpi_fails(memory, 0xfffff, StatusCode::fault); // RSDP straddles the end of readable memory.
+        acpi_fails(memory, 0xfffff, StatusCode::fault);     // RSDP straddles the end of readable memory.
         acpi_fails(memory, ~u64{0} - 4, StatusCode::fault); // Wraps.
         auto v2 = rsdp(2, tables, high_tables);
         v2[20] = std::byte{200}; // Extended length now disagrees with the checksum.
@@ -890,7 +1071,8 @@ static void acpi_checks()
         memory.put(at, v2);
         acpi_fails(memory, at, StatusCode::invalid_argument);
     }
-    auto with_root = [&](const Bytes &root, const Bytes &madt_table, u64 madt_at = tables + 0x200) {
+    auto with_root = [&](const Bytes& root, const Bytes& madt_table, u64 madt_at = tables + 0x200)
+    {
         auto result = machine();
         result.put(at, rsdp(0, tables));
         result.put(tables, root);
@@ -949,7 +1131,8 @@ static void acpi_checks()
         memory = with_root(overlapping, good_madt);
         acpi_fails(memory, at, StatusCode::invalid_argument);
     }
-    auto madt_variant = [&](auto &&edit) {
+    auto madt_variant = [&](auto&& edit)
+    {
         auto table = madt(enabled_lapics(2));
         edit(table);
         table[4] = std::byte(table.size());
@@ -957,51 +1140,66 @@ static void acpi_checks()
         fix_checksum(table, 9);
         return with_root(good_root, table);
     };
-    memory = madt_variant([](Bytes &t) { t.resize(40); });
+    memory = madt_variant([](Bytes& t) { t.resize(40); });
     acpi_fails(memory, at, StatusCode::invalid_argument); // Shorter than the MADT header.
-    memory = madt_variant([](Bytes &t) { t.push_back(std::byte{0}); });
+    memory = madt_variant([](Bytes& t) { t.push_back(std::byte{0}); });
     acpi_fails(memory, at, StatusCode::invalid_argument); // One-byte trailing entry.
-    memory = madt_variant([](Bytes &t) { t[44 + 1] = std::byte{0}; });
+    memory = madt_variant([](Bytes& t) { t[44 + 1] = std::byte{0}; });
     acpi_fails(memory, at, StatusCode::invalid_argument); // Zero entry length.
-    memory = madt_variant([](Bytes &t) { t[44 + 8 + 1] = std::byte{9}; });
+    memory = madt_variant([](Bytes& t) { t[44 + 8 + 1] = std::byte{9}; });
     acpi_fails(memory, at, StatusCode::invalid_argument); // Entry runs past the table.
-    memory = madt_variant([](Bytes &t) { t.resize(t.size() - 2); });
+    memory = madt_variant([](Bytes& t) { t.resize(t.size() - 2); });
     acpi_fails(memory, at, StatusCode::invalid_argument); // Truncated final entry.
-    memory = madt_variant([](Bytes &t) {
-        t[44 + 1] = std::byte{6};
-        t.resize(t.size() - 2);
-    });
-    acpi_fails(memory, at, StatusCode::invalid_argument); // Short local APIC entry.
-    memory = madt_variant([](Bytes &t) {
-        Bytes short_x2apic{std::byte{9}, std::byte{12}};
-        short_x2apic.resize(12);
-        t.insert(t.end(), short_x2apic.begin(), short_x2apic.end());
-    });
-    acpi_fails(memory, at, StatusCode::invalid_argument); // Short x2APIC entry.
-    memory = madt_variant([](Bytes &t) {
-        for (unsigned i = 0; i < 2; ++i)
+    memory = madt_variant(
+        [](Bytes& t)
         {
-            le(t, 5, 1);
-            le(t, 12, 1);
-            le(t, 0, 2);
-            le(t, 0xfee00000, 8);
+            t[44 + 1] = std::byte{6};
+            t.resize(t.size() - 2);
         }
-    });
+    );
+    acpi_fails(memory, at, StatusCode::invalid_argument); // Short local APIC entry.
+    memory = madt_variant(
+        [](Bytes& t)
+        {
+            Bytes short_x2apic{std::byte{9}, std::byte{12}};
+            short_x2apic.resize(12);
+            t.insert(t.end(), short_x2apic.begin(), short_x2apic.end());
+        }
+    );
+    acpi_fails(memory, at, StatusCode::invalid_argument); // Short x2APIC entry.
+    memory = madt_variant(
+        [](Bytes& t)
+        {
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                le(t, 5, 1);
+                le(t, 12, 1);
+                le(t, 0, 2);
+                le(t, 0xfee00000, 8);
+            }
+        }
+    );
     acpi_fails(memory, at, StatusCode::invalid_argument); // Two address overrides.
-    memory = madt_variant([](Bytes &t) { lapic(t, 9, 1, 1); });
+    memory = madt_variant([](Bytes& t) { lapic(t, 9, 1, 1); });
     acpi_fails(memory, at, StatusCode::invalid_argument); // Duplicate APIC id.
-    memory = madt_variant([](Bytes &t) { x2apic(t, 1, 1, 9); x2apic(t, 1, 1, 10); });
+    memory = madt_variant(
+        [](Bytes& t)
+        {
+            x2apic(t, 1, 1, 9);
+            x2apic(t, 1, 1, 10);
+        }
+    );
     acpi_fails(memory, at, StatusCode::invalid_argument); // Duplicate x2APIC entries.
     {
         // A Local APIC CPU also listed as an x2APIC entry stays one CPU.
-        memory = madt_variant([](Bytes &t) { x2apic(t, 1, 1, 9); });
+        memory = madt_variant([](Bytes& t) { x2apic(t, 1, 1, 9); });
         boot::CpuTopologyMap merged{};
         assert(boot::parse_acpi_madt(memory.reader(), at, merged) && merged.count == 2 && merged.cpus[1].enabled);
         ++acpi_cases;
     }
-    memory = madt_variant([](Bytes &t) { std::memset(t.data() + 36, 0, 4); });
+    memory = madt_variant([](Bytes& t) { std::memset(t.data() + 36, 0, 4); });
     acpi_fails(memory, at, StatusCode::invalid_argument); // No local APIC address.
-    memory = madt_variant([](Bytes &t) { t.resize(44); });
+    memory = madt_variant([](Bytes& t) { t.resize(44); });
     acpi_fails(memory, at, StatusCode::not_found); // No processors.
     {
         auto table = madt(enabled_lapics(2));
@@ -1027,8 +1225,10 @@ static void acpi_checks()
         CpuTopologyMap parsed{};
         assert(boot::parse_acpi_madt(memory.reader(), at, parsed, &interrupts) && parsed.count == 2);
         ++acpi_cases;
-        assert(interrupts.io_apic_count == 1 && interrupts.io_apics[0].address == 0xfec00000 &&
-               interrupts.io_apics[0].id == 0 && interrupts.io_apics[0].gsi_base == 0);
+        assert(
+            interrupts.io_apic_count == 1 && interrupts.io_apics[0].address == 0xfec00000
+            && interrupts.io_apics[0].id == 0 && interrupts.io_apics[0].gsi_base == 0
+        );
         assert(interrupts.pcat_compat && !interrupts.truncated);
         // IRQ 0 moved to GSI 2 and conforms (edge, active high); 10 is level
         // active high; 4 has no override and keeps its number.
@@ -1054,7 +1254,9 @@ static void acpi_checks()
         Bytes more = enabled_lapics(1);
         source_override(more, 9, 21, 0x7); // Active low (3), edge (1).
         for (u8 id = 0; id < boot::MadtInterrupts::max_io_apics + 1; ++id)
+        {
             io_apic(more, id, 0xfec00000 + 0x1000 * id, 24 * id);
+        }
         memory = with_root(good_root, madt(more, 0xfee00000, 0));
         interrupts = {};
         assert(boot::parse_acpi_madt(memory.reader(), at, parsed, &interrupts));
@@ -1066,52 +1268,71 @@ static void acpi_checks()
         // GSI 9 no longer carries ISA IRQ 9: it is a PCI line.
         assert(interrupts.gsi(9).level && interrupts.gsi(9).active_low);
     }
-    auto interrupt_variant = [&](auto &&add) {
+    auto interrupt_variant = [&](auto&& add)
+    {
         Bytes entries = enabled_lapics(2);
         add(entries);
         return with_root(good_root, madt(entries));
     };
-    memory = interrupt_variant([](Bytes &t) {
-        io_apic(t, 0, 0xfec00000, 0);
-        t[t.size() - 11] = std::byte{11};
-        t.pop_back();
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            io_apic(t, 0, 0xfec00000, 0);
+            t[t.size() - 11] = std::byte{11};
+            t.pop_back();
+        }
+    );
     acpi_interrupts_rejected(memory, at); // Short I/O APIC entry.
-    memory = interrupt_variant([](Bytes &t) { io_apic(t, 0, 0, 0); });
+    memory = interrupt_variant([](Bytes& t) { io_apic(t, 0, 0, 0); });
     acpi_interrupts_rejected(memory, at); // I/O APIC without an address.
-    memory = interrupt_variant([](Bytes &t) {
-        io_apic(t, 0, 0xfec00000, 0);
-        io_apic(t, 0, 0xfec01000, 24);
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            io_apic(t, 0, 0xfec00000, 0);
+            io_apic(t, 0, 0xfec01000, 24);
+        }
+    );
     acpi_interrupts_rejected(memory, at); // Duplicate I/O APIC id.
-    memory = interrupt_variant([](Bytes &t) {
-        io_apic(t, 0, 0xfec00000, 0);
-        io_apic(t, 1, 0xfec00000, 24);
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            io_apic(t, 0, 0xfec00000, 0);
+            io_apic(t, 1, 0xfec00000, 24);
+        }
+    );
     acpi_interrupts_rejected(memory, at); // Duplicate I/O APIC address.
-    memory = interrupt_variant([](Bytes &t) {
-        source_override(t, 0, 2, 0);
-        t[t.size() - 9] = std::byte{9};
-        t.pop_back();
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            source_override(t, 0, 2, 0);
+            t[t.size() - 9] = std::byte{9};
+            t.pop_back();
+        }
+    );
     acpi_interrupts_rejected(memory, at); // Short override.
-    memory = interrupt_variant([](Bytes &t) { source_override(t, 0, 2, 0, 1); });
+    memory = interrupt_variant([](Bytes& t) { source_override(t, 0, 2, 0, 1); });
     acpi_interrupts_rejected(memory, at); // Not the ISA bus.
-    memory = interrupt_variant([](Bytes &t) { source_override(t, 16, 16, 0); });
+    memory = interrupt_variant([](Bytes& t) { source_override(t, 16, 16, 0); });
     acpi_interrupts_rejected(memory, at); // No ISA IRQ.
-    memory = interrupt_variant([](Bytes &t) { source_override(t, 9, 9, 0x2); });
+    memory = interrupt_variant([](Bytes& t) { source_override(t, 9, 9, 0x2); });
     acpi_interrupts_rejected(memory, at); // Reserved polarity.
-    memory = interrupt_variant([](Bytes &t) { source_override(t, 9, 9, 0x8); });
+    memory = interrupt_variant([](Bytes& t) { source_override(t, 9, 9, 0x8); });
     acpi_interrupts_rejected(memory, at); // Reserved trigger mode.
-    memory = interrupt_variant([](Bytes &t) {
-        source_override(t, 9, 9, 0xd);
-        source_override(t, 9, 19, 0xd);
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            source_override(t, 9, 9, 0xd);
+            source_override(t, 9, 19, 0xd);
+        }
+    );
     acpi_interrupts_rejected(memory, at); // One IRQ overridden twice.
-    memory = interrupt_variant([](Bytes &t) {
-        source_override(t, 0, 2, 0);
-        source_override(t, 3, 2, 0);
-    });
+    memory = interrupt_variant(
+        [](Bytes& t)
+        {
+            source_override(t, 0, 2, 0);
+            source_override(t, 3, 2, 0);
+        }
+    );
     acpi_interrupts_rejected(memory, at); // Two IRQs onto one GSI.
 
     // No reader at all.
@@ -1147,26 +1368,33 @@ static void acpi_checks()
         assert(interrupts.io_apic_count <= interrupts.io_apics.size());
         assert(!interrupts.rejected || (interrupts.io_apic_count == 0 && !interrupts.truncated));
         for (usize j = 0; j < interrupts.io_apic_count; ++j)
+        {
             assert(interrupts.io_apics[j].address != 0);
+        }
         assert(result.up_reason.empty() == (result.method != CpuStartMethod::none));
     }
 }
 
-static const char *method_name(CpuStartMethod method)
+static const char* method_name(CpuStartMethod method)
 {
     switch (method)
     {
-    case CpuStartMethod::none: return "none";
-    case CpuStartMethod::x86_sipi: return "x86_sipi";
-    case CpuStartMethod::psci_hvc: return "psci_hvc";
-    case CpuStartMethod::psci_smc: return "psci_smc";
-    case CpuStartMethod::riscv_msip: return "riscv_msip";
+        case CpuStartMethod::none:
+            return "none";
+        case CpuStartMethod::x86_sipi:
+            return "x86_sipi";
+        case CpuStartMethod::psci_hvc:
+            return "psci_hvc";
+        case CpuStartMethod::psci_smc:
+            return "psci_smc";
+        case CpuStartMethod::riscv_msip:
+            return "riscv_msip";
     }
     return "?";
 }
 
 // Each QEMU DTB case is: flavor path expected-count expected-method.
-static int dumped(int argc, char **argv)
+static int dumped(int argc, char** argv)
 {
     if (argc % 4 != 1)
     {
@@ -1182,39 +1410,72 @@ static int dumped(int argc, char **argv)
         const std::vector<char> characters{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
         CpuTopologyMap map{};
         const auto status = boot::parse_fdt_cpus(
-            {reinterpret_cast<const std::byte *>(characters.data()), characters.size()}, flavor, map);
+            {reinterpret_cast<const std::byte*>(characters.data()), characters.size()},
+            flavor,
+            map
+        );
         if (!status)
         {
-            std::fprintf(stderr, "%s: %.*s\n", argv[i + 1], static_cast<int>(status.message().size()),
-                         status.message().data());
+            std::fprintf(
+                stderr,
+                "%s: %.*s\n",
+                argv[i + 1],
+                static_cast<int>(status.message().size()),
+                status.message().data()
+            );
             return 1;
         }
-        std::printf("QEMU DTB %s: cpus=%zu enabled=%zu boot=%zu%s method=%s cpu_on=0x%x timebase=%llu up=%.*s\n",
-                    argv[i + 1], map.count, map.enabled_count(), map.boot_index, map.boot_known ? "" : "(unknown)",
-                    method_name(map.method), map.psci_cpu_on, static_cast<unsigned long long>(map.timebase_hz),
-                    static_cast<int>(map.up_reason.size()), map.up_reason.data());
-        if (map.count != std::strtoul(argv[i + 2], nullptr, 10) || std::string_view{method_name(map.method)} != argv[i + 3] ||
-            !map.boot_known)
+        std::printf(
+            "QEMU DTB %s: cpus=%zu enabled=%zu boot=%zu%s method=%s cpu_on=0x%x timebase=%llu up=%.*s\n",
+            argv[i + 1],
+            map.count,
+            map.enabled_count(),
+            map.boot_index,
+            map.boot_known ? "" : "(unknown)",
+            method_name(map.method),
+            map.psci_cpu_on,
+            static_cast<unsigned long long>(map.timebase_hz),
+            static_cast<int>(map.up_reason.size()),
+            map.up_reason.data()
+        );
+        if (map.count != std::strtoul(argv[i + 2], nullptr, 10)
+            || std::string_view{method_name(map.method)} != argv[i + 3] || !map.boot_known)
         {
-            std::fprintf(stderr, "%s: expected %s CPUs with %s and a known boot CPU\n", argv[i + 1], argv[i + 2],
-                         argv[i + 3]);
+            std::fprintf(
+                stderr,
+                "%s: expected %s CPUs with %s and a known boot CPU\n",
+                argv[i + 1],
+                argv[i + 2],
+                argv[i + 3]
+            );
             return 1;
         }
-        if ((map.method == CpuStartMethod::psci_hvc || map.method == CpuStartMethod::psci_smc) &&
-            map.psci_cpu_on != 0xC4000003)
+        if ((map.method == CpuStartMethod::psci_hvc || map.method == CpuStartMethod::psci_smc)
+            && map.psci_cpu_on != 0xC4000003)
+        {
             return 1;
+        }
         if (flavor == FdtCpuFlavor::riscv && !map.timebase_hz)
+        {
             return 1;
+        }
     }
     return 0;
 }
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     fdt_checks();
     acpi_checks();
     if (const int status = dumped(argc, argv); status)
+    {
         return status;
-    std::printf("PASS cpu topology discovery: fdt_cases=%u acpi_cases=%u fdt_prefixes=%u corpus=20000 qemu_dtbs=%d\n",
-                fdt_cases, acpi_cases, prefixes, (argc - 1) / 4);
+    }
+    std::printf(
+        "PASS cpu topology discovery: fdt_cases=%u acpi_cases=%u fdt_prefixes=%u corpus=20000 qemu_dtbs=%d\n",
+        fdt_cases,
+        acpi_cases,
+        prefixes,
+        (argc - 1) / 4
+    );
 }

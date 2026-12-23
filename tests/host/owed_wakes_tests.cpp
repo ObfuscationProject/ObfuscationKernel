@@ -35,7 +35,8 @@ namespace
 {
 
 int checks = 0;
-void expect(bool condition, const char *what)
+
+void expect(bool condition, const char* what)
 {
     ++checks;
     if (!condition)
@@ -54,22 +55,27 @@ constexpr u64 channel = 5;
 struct Channel
 {
     smp::RankedSpinLock<smp::LockRank::pipe> lock{};
-    u32 buffered{};                    // Under the lock.
-    std::atomic<bool> pending{true};   // The waiter's wait.
-    bool complete() { return pending.exchange(false, std::memory_order_acq_rel); }
+    u32 buffered{};                  // Under the lock.
+    std::atomic<bool> pending{true}; // The waiter's wait.
+
+    bool complete()
+    {
+        return pending.exchange(false, std::memory_order_acq_rel);
+    }
 };
 
 struct Verdicts
 {
-    u64 windows{};  // Readiness seen with the wait still pending.
-    u64 owed{};     // Of those, a wake was owed: the verdict was deferred.
-    u64 counted{};  // Readiness without a wake: the audit's poll_audit_ready.
+    u64 windows{}; // Readiness seen with the wait still pending.
+    u64 owed{};    // Of those, a wake was owed: the verdict was deferred.
+    u64 counted{}; // Readiness without a wake: the audit's poll_audit_ready.
 };
 
 // The audit's order (src/user/runtime/wait.cpp audit_probed_poll): read the
 // condition under its lock, then the owed marks; defer while a wake is owed,
 // else complete.
-template <bool UseMarks> void audit(Channel &c, const sched::OwedWakes &owed, Verdicts &v)
+template <bool UseMarks>
+void audit(Channel& c, const sched::OwedWakes& owed, Verdicts& v)
 {
     bool ready;
     {
@@ -77,65 +83,103 @@ template <bool UseMarks> void audit(Channel &c, const sched::OwedWakes &owed, Ve
         ready = c.buffered != 0;
         c.lock.unlock();
     }
-    if (!ready) return;
+    if (!ready)
+    {
+        return;
+    }
     sched::OwedWakes::reader_fence();
     const bool window = c.pending.load(std::memory_order_acquire);
     const bool is_owed = UseMarks && owed.owed(pipe_read, channel);
-    if (window) ++v.windows;
+    if (window)
+    {
+        ++v.windows;
+    }
     if (is_owed)
     {
-        if (window) ++v.owed;
+        if (window)
+        {
+            ++v.owed;
+        }
         return;
     }
-    if (c.complete()) ++v.counted;
+    if (c.complete())
+    {
+        ++v.counted;
+    }
 }
 
 // One producer round: commit under the lock, wake after it (A2). With
 // `wake` false the wake is lost (a missing wake site).
-template <bool Owe> void produce(Channel &c, sched::OwedWakes &owed, bool wake)
+template <bool Owe>
+void produce(Channel& c, sched::OwedWakes& owed, bool wake)
 {
     sched::OwedWakeBatch batch{owed};
     {
         c.lock.lock();
         ++c.buffered;
-        if constexpr (Owe) batch.owe(pipe_read, channel);
+        if constexpr (Owe)
+        {
+            batch.owe(pipe_read, channel);
+        }
         c.lock.unlock();
     }
     // A stretch between the unlock and the wake, so that the window is wide
     // enough for the auditor to land in it now and then.
-    for (int spin = 0; spin < 4096; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-    if (wake) c.complete();
+    for (int spin = 0; spin < 4096; ++spin)
+    {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    if (wake)
+    {
+        c.complete();
+    }
 }
 
 // Producer on CPU 1, auditor on CPU 2, `rounds` times: the waiter re-arms
 // (consumes and goes pending again) between rounds.
-template <bool Owe, bool UseMarks> Verdicts race(usize rounds)
+template <bool Owe, bool UseMarks>
+Verdicts race(usize rounds)
 {
     sched::OwedWakes owed{};
     Channel c{};
     Verdicts v{};
     std::atomic<usize> round{0}, auditing{0}, produced{0}, audited{0};
-    std::thread producer([&] {
-        const smp::ScopedHostedCpu cpu(1);
-        for (usize r = 1; r <= rounds; ++r)
+    std::thread producer(
+        [&]
         {
-            // The auditor is already polling when the producer commits.
-            while (auditing.load(std::memory_order_acquire) != r) std::this_thread::yield();
-            produce<Owe>(c, owed, true);
-            produced.store(r, std::memory_order_release);
+            const smp::ScopedHostedCpu cpu(1);
+            for (usize r = 1; r <= rounds; ++r)
+            {
+                // The auditor is already polling when the producer commits.
+                while (auditing.load(std::memory_order_acquire) != r)
+                {
+                    std::this_thread::yield();
+                }
+                produce<Owe>(c, owed, true);
+                produced.store(r, std::memory_order_release);
+            }
         }
-    });
-    std::thread auditor([&] {
-        const smp::ScopedHostedCpu cpu(2);
-        for (usize r = 1; r <= rounds; ++r)
+    );
+    std::thread auditor(
+        [&]
         {
-            while (round.load(std::memory_order_acquire) != r) std::this_thread::yield();
-            auditing.store(r, std::memory_order_release);
-            // Audit until the round's wake is done and its mark settled.
-            while (produced.load(std::memory_order_acquire) != r) audit<UseMarks>(c, owed, v);
-            audited.store(r, std::memory_order_release);
+            const smp::ScopedHostedCpu cpu(2);
+            for (usize r = 1; r <= rounds; ++r)
+            {
+                while (round.load(std::memory_order_acquire) != r)
+                {
+                    std::this_thread::yield();
+                }
+                auditing.store(r, std::memory_order_release);
+                // Audit until the round's wake is done and its mark settled.
+                while (produced.load(std::memory_order_acquire) != r)
+                {
+                    audit<UseMarks>(c, owed, v);
+                }
+                audited.store(r, std::memory_order_release);
+            }
         }
-    });
+    );
     for (usize r = 1; r <= rounds; ++r)
     {
         // The waiter (CPU 0): consumes what is buffered and waits again.
@@ -144,7 +188,10 @@ template <bool Owe, bool UseMarks> Verdicts race(usize rounds)
         c.lock.unlock();
         c.pending.store(true, std::memory_order_release);
         round.store(r, std::memory_order_release);
-        while (audited.load(std::memory_order_acquire) != r) std::this_thread::yield();
+        while (audited.load(std::memory_order_acquire) != r)
+        {
+            std::this_thread::yield();
+        }
     }
     producer.join();
     auditor.join();
@@ -171,16 +218,25 @@ void unit()
     {
         // Past the batch's capacity every channel reads as owed (overflow).
         sched::OwedWakeBatch batch{owed};
-        for (u64 key = 0; key < sched::OwedWakeBatch::capacity + 1; ++key) batch.owe(pipe_read, 100 + key);
+        for (u64 key = 0; key < sched::OwedWakeBatch::capacity + 1; ++key)
+        {
+            batch.owe(pipe_read, 100 + key);
+        }
         expect(owed.owed(13, 999), "an overflowing batch must make every channel owed");
     }
     expect(owed.outstanding() == 0 && !owed.owed(13, 999), "the overflow did not settle");
     {
         // Past the CPU's slots too.
         std::array<sched::OwedWakes::Mark, sched::OwedWakes::slots_per_cpu + 1> marks{};
-        for (usize i = 0; i < marks.size(); ++i) marks[i] = owed.owe(pipe_read, 200 + i);
+        for (usize i = 0; i < marks.size(); ++i)
+        {
+            marks[i] = owed.owe(pipe_read, 200 + i);
+        }
         expect(marks.back().slot == sched::OwedWakes::overflow_slot && owed.owed(13, 999), "slot overflow");
-        for (const auto mark : marks) owed.settle(mark);
+        for (const auto mark : marks)
+        {
+            owed.settle(mark);
+        }
     }
     expect(owed.outstanding() == 0, "slot overflow did not settle");
 }
@@ -226,10 +282,14 @@ int main()
     constexpr usize rounds = 20000;
     const auto benign = race<true, true>(rounds);
     const auto control = race<false, false>(rounds);
-    std::printf("benign windows=%llu owed=%llu counted=%llu; control windows=%llu counted=%llu\n",
-                static_cast<unsigned long long>(benign.windows), static_cast<unsigned long long>(benign.owed),
-                static_cast<unsigned long long>(benign.counted), static_cast<unsigned long long>(control.windows),
-                static_cast<unsigned long long>(control.counted));
+    std::printf(
+        "benign windows=%llu owed=%llu counted=%llu; control windows=%llu counted=%llu\n",
+        static_cast<unsigned long long>(benign.windows),
+        static_cast<unsigned long long>(benign.owed),
+        static_cast<unsigned long long>(benign.counted),
+        static_cast<unsigned long long>(control.windows),
+        static_cast<unsigned long long>(control.counted)
+    );
     // Nothing was counted, although the auditor did land in the window and
     // found the wake owed there: the race is real and the marks decide. (A
     // window whose wake completed and settled between the auditor's pending
@@ -240,7 +300,6 @@ int main()
     expect(benign.counted == 0, "a wake on its way was counted");
     // The same producers without the marks: the auditor counts benign windows.
     expect(control.windows > 0 && control.counted > 0, "the control did not count the benign window");
-    std::printf("OK_OWED_WAKES scope=model mode=%s checks=%d\n", smp::lock_debug_enabled ? "debug" : "release",
-                checks);
+    std::printf("OK_OWED_WAKES scope=model mode=%s checks=%d\n", smp::lock_debug_enabled ? "debug" : "release", checks);
     return 0;
 }

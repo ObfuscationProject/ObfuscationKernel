@@ -54,7 +54,9 @@ void NativeInstructions<Architecture::ppc>::restore_interrupts(uptr saved) noexc
 {
 #if defined(OK_KERNEL_FREESTANDING) && (defined(__powerpc__) || defined(__PPC__))
     if ((saved & 0x8000) != 0) // MSR[EE]
+    {
         asm volatile("wrteei 1" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

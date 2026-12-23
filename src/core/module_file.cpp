@@ -2,7 +2,6 @@
 // loaded from there and the staging frames are released before returning.
 
 #include "ok/core/module_loader.hpp"
-
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/kernel_work.hpp"
 
@@ -12,13 +11,17 @@ namespace
 {
 constexpr usize max_native_module_file = 8 * 1024 * 1024;
 
-Result<fs::PathReference> open_module(fs::VirtualFileSystem &vfs, std::string_view path)
+Result<fs::PathReference> open_module(fs::VirtualFileSystem& vfs, std::string_view path)
 {
     auto reference = vfs.resolve(fs::ResolveContext{}, path);
     if (!reference)
+    {
         return reference.status();
+    }
     if (reference.value().node() == nullptr)
+    {
         return Status::not_found("native module path has no node");
+    }
     return reference;
 }
 } // namespace
@@ -26,19 +29,27 @@ Result<fs::PathReference> open_module(fs::VirtualFileSystem &vfs, std::string_vi
 Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
 {
     if (vfs_ == nullptr)
+    {
         return Status::not_initialized("native module loader has no filesystem");
+    }
     auto reference = open_module(*vfs_, path);
     if (!reference)
+    {
         return reference.status();
+    }
     auto head = reference.value().node()->read(0, 4);
     const auto released = reference.value().release();
     if (!head)
+    {
         return head.status();
+    }
     if (!released)
+    {
         return released;
-    const auto &bytes = head.value();
-    return bytes.size == 4 && bytes.data[0] == std::byte{0x7f} && bytes.data[1] == std::byte{'E'} &&
-           bytes.data[2] == std::byte{'L'} && bytes.data[3] == std::byte{'F'};
+    }
+    const auto& bytes = head.value();
+    return bytes.size == 4 && bytes.data[0] == std::byte{0x7f} && bytes.data[1] == std::byte{'E'}
+           && bytes.data[2] == std::byte{'L'} && bytes.data[3] == std::byte{'F'};
 }
 
 Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
@@ -47,12 +58,16 @@ Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
     // the VFS gates it takes here (vfs_namespace, fs_provider) rank after it.
     smp::check_bkl("module.load_file");
     if (vfs_ == nullptr || frames_ == nullptr)
+    {
         return Status::not_initialized("native module loader has no filesystem or frame allocator");
-    auto &frames = *frames_;
+    }
+    auto& frames = *frames_;
     auto reference = open_module(*vfs_, path);
     if (!reference)
+    {
         return reference.status();
-    auto *node = reference.value().node();
+    }
+    auto* node = reference.value().node();
     auto metadata = node->query_metadata();
     if (!metadata)
     {
@@ -73,7 +88,7 @@ Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
         static_cast<void>(reference.value().release());
         return staging.status();
     }
-    auto *bytes = reinterpret_cast<std::byte *>(staging.value().address);
+    auto* bytes = reinterpret_cast<std::byte*>(staging.value().address);
     Status read_status{};
     for (usize offset = 0; offset < size;)
     {
@@ -89,13 +104,15 @@ Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
             break;
         }
         for (usize i = 0; i < chunk.value().size; ++i)
+        {
             bytes[offset + i] = chunk.value().data[i];
+        }
         offset += chunk.value().size;
     }
     const auto released = reference.value().release();
-    Result<NativeModuleContext> loaded = read_status ? (released ? load({bytes, size})
-                                                                 : Result<NativeModuleContext>(released))
-                                                     : Result<NativeModuleContext>(read_status);
+    Result<NativeModuleContext> loaded = read_status
+                                             ? (released ? load({bytes, size}) : Result<NativeModuleContext>(released))
+                                             : Result<NativeModuleContext>(read_status);
     static_cast<void>(frames.release_contiguous(staging.value(), pages, staging_charges));
     return loaded;
 }

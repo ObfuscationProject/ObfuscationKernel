@@ -1,4 +1,5 @@
 #include "ok/arch/realtime.hpp"
+
 #include "ok/arch/clock.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/time/rtc.hpp"
@@ -15,11 +16,12 @@ time::RealtimeClock clock{};
 constinit smp::RankedSpinLock<smp::LockRank::realtime_clock> realtime_lock{};
 using RealtimeGuard = smp::RankedSpinLock<smp::LockRank::realtime_clock>::Guard;
 
-#if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32) || \
-    defined(OK_ARCH_TARGET_RV32) || defined(OK_ARCH_TARGET_RV64) || defined(OK_ARCH_TARGET_LOONGARCH64)
+#if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32) || defined(OK_ARCH_TARGET_RV32)                   \
+    || defined(OK_ARCH_TARGET_RV64) || defined(OK_ARCH_TARGET_LOONGARCH64)
 struct DeviceBus
 {
     uptr base;
+
     u32 read(u32 offset)
     {
 #if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32)
@@ -29,7 +31,7 @@ struct DeviceBus
 #else
         asm volatile("dbar 0" : : : "memory");
 #endif
-        const auto value = *reinterpret_cast<volatile u32 *>(base + offset);
+        const auto value = *reinterpret_cast<volatile u32*>(base + offset);
 #if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32)
         asm volatile("dmb sy" : : : "memory");
 #elif defined(OK_ARCH_TARGET_RV32) || defined(OK_ARCH_TARGET_RV64)
@@ -42,8 +44,8 @@ struct DeviceBus
 };
 #endif
 
-#if defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || \
-    defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
+#if defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_MIPS)                     \
+    || defined(OK_ARCH_TARGET_MIPS64)
 #define OK_ARCH_CMOS_CLOCK 1
 // Written once at boot, before any other CPU runs.
 constinit CmosClock cmos_clock{};
@@ -61,9 +63,9 @@ struct CmosBus
 #else
         // The Malta PCI I/O aperture in uncached KSEG1, as in clock.cpp.
         constexpr uptr io = static_cast<uptr>(static_cast<__INTPTR_TYPE__>(-1207959552LL)); // 0xb8000000
-        *reinterpret_cast<volatile u8 *>(io + 0x70) = static_cast<u8>(index);
+        *reinterpret_cast<volatile u8*>(io + 0x70) = static_cast<u8>(index);
         asm volatile("sync" : : : "memory");
-        return *reinterpret_cast<volatile u8 *>(io + 0x71);
+        return *reinterpret_cast<volatile u8*>(io + 0x71);
 #endif
     }
 };
@@ -91,7 +93,9 @@ Result<time::EpochReading> read_epoch_source()
     return time::read_ls7a(bus);
 #elif defined(OK_ARCH_CMOS_CLOCK)
     if (!cmos_clock.present)
+    {
         return Status::unsupported("the platform describes no CMOS clock");
+    }
     CmosBus bus{};
     return time::read_mc146818(bus, cmos_clock.century_index);
 #elif defined(OK_ARCH_TARGET_PPC)
@@ -105,16 +109,24 @@ Status initialize_realtime()
 {
     const RealtimeGuard guard(realtime_lock);
     if (clock.boot_info().state != time::AnchorState::uninitialized)
+    {
         return clock.boot_status();
+    }
     auto before = monotonic_sample();
     if (!before)
+    {
         return clock.reject_boot(before.status());
+    }
     auto source = read_epoch_source();
     if (!source)
+    {
         return clock.reject_boot(source.status());
+    }
     auto after = monotonic_sample();
     if (!after)
+    {
         return clock.reject_boot(after.status());
+    }
     return clock.initialize_boot(source.value(), before.value(), after.value(), clock_resolution_ns());
 }
 
@@ -122,10 +134,14 @@ Result<time::RealtimeSample> realtime_sample()
 {
     const RealtimeGuard guard(realtime_lock);
     if (clock.info().state != time::AnchorState::ready)
+    {
         return clock.status();
+    }
     auto current = monotonic_sample();
     if (!current)
+    {
         return clock.invalidate(current.status());
+    }
     return clock.read(current.value());
 }
 
@@ -133,7 +149,9 @@ Result<time::EpochTime> realtime()
 {
     auto current = realtime_sample();
     if (!current)
+    {
         return current.status();
+    }
     return current.value().value;
 }
 
@@ -141,11 +159,13 @@ time::AnchorInfo realtime_info()
 {
     const RealtimeGuard guard(realtime_lock);
     if (clock.boot_info().state == time::AnchorState::ready)
+    {
         if (auto status = clock_status(); !status)
         {
             static_cast<void>(clock.invalidate_boot(status));
             static_cast<void>(clock.invalidate(status));
         }
+    }
     return clock.boot_info();
 }
 
@@ -153,8 +173,12 @@ time::RealtimeInfo realtime_clock_info()
 {
     const RealtimeGuard guard(realtime_lock);
     if (clock.info().state == time::AnchorState::ready)
+    {
         if (auto status = clock_status(); !status)
+        {
             static_cast<void>(clock.invalidate(status));
+        }
+    }
     return clock.info();
 }
 
@@ -164,7 +188,9 @@ namespace
 Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
 {
     if (!clock_status())
+    {
         return Status::io_error("realtime setting requires a continuous platform clock");
+    }
     return clock.set(value, point, clock_resolution_ns());
 }
 } // namespace

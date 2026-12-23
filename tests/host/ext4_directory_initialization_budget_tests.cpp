@@ -1,5 +1,6 @@
 #include <ok/fs/ext4/dir.hpp>
 #include <ok/fs/ext4/mount.hpp>
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -7,13 +8,21 @@
 
 using namespace ok;
 using namespace ok::fs;
+
 namespace
 {
 using Budget = Ext4DirectoryInitializationBudget;
 usize checks{};
-#define CHECK(expression) do { ++checks; if (!(expression)) { \
-    std::fprintf(stderr, "directory initialization budget:%u: %s\n", unsigned(__LINE__), #expression); \
-    std::exit(1); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "directory initialization budget:%u: %s\n", unsigned(__LINE__), #expression);         \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 // Independent source arithmetic. Production contains only its fixed maxima;
 // this oracle reconstructs the nested decoder and the actual stage operations.
@@ -22,6 +31,7 @@ struct Oracle
     u64 decode{}, no_reference{}, strict{}, preparation{}, initialization{}, checkpoint{}, continuation{}, whole{};
     u64 nonzero_preparation{}, zero_preparation{}, zero_initialization{}, nonzero_whole{}, zero_whole{};
 };
+
 constexpr Oracle source_oracle(u64 groups, u64 inodes_per_group, u64 filesystem_blocks)
 {
     constexpr u64 allocated = 128, directory_blocks = 1024, callbacks = 84, homes = 8, participants = 9;
@@ -30,8 +40,8 @@ constexpr Oracle source_oracle(u64 groups, u64 inodes_per_group, u64 filesystem_
     const u64 unique = decode + 1 + groups + allocated * decode;
     const u64 scan = 1 + groups + allocated * (1 + decode);
     const u64 one_lookup = 2 * decode + 1, generic_lookup = 2 * decode + directory_blocks;
-    const u64 directory = 3 * decode + directory_blocks +
-        directory_blocks * callbacks * (2 * decode + directory_blocks);
+    const u64 directory =
+        3 * decode + directory_blocks + directory_blocks * callbacks * (2 * decode + directory_blocks);
     const u64 inspection = directory + groups + allocated * (decode + directory);
     const u64 binding = 4 + 2 * groups;
     const u64 parser = filesystem_blocks - 1 < 32767 ? filesystem_blocks - 1 : 32767;
@@ -53,22 +63,42 @@ constexpr Oracle source_oracle(u64 groups, u64 inodes_per_group, u64 filesystem_
     const u64 nonzero_whole = nonzero_preparation + initialization + checkpoint + continuation;
     const u64 zero_whole = zero_preparation + zero_initialization + checkpoint + continuation;
     const u64 whole = nonzero_whole > zero_whole ? nonzero_whole : zero_whole;
-    return {decode, scan, strict, preparation, initialization, checkpoint, continuation, whole,
-            nonzero_preparation, zero_preparation, zero_initialization, nonzero_whole, zero_whole};
+    return {
+        decode,
+        scan,
+        strict,
+        preparation,
+        initialization,
+        checkpoint,
+        continuation,
+        whole,
+        nonzero_preparation,
+        zero_preparation,
+        zero_initialization,
+        nonzero_whole,
+        zero_whole
+    };
 }
 
 block::SessionReport inert_healthy()
 {
     block::SessionReport result{};
     result.state = block::DeviceState::owned;
-    result.identity = 41; result.registration_generation = 3; result.session_serial = 7;
+    result.identity = 41;
+    result.registration_generation = 3;
+    result.session_serial = 7;
     return result;
 }
+
 using Field = block::SessionCounter block::SessionReport::*;
 constexpr std::array<Field, 6> fields{
-    &block::SessionReport::reads, &block::SessionReport::completed_reads,
-    &block::SessionReport::writes, &block::SessionReport::completed_writes,
-    &block::SessionReport::flushes, &block::SessionReport::completed_flushes};
+    &block::SessionReport::reads,
+    &block::SessionReport::completed_reads,
+    &block::SessionReport::writes,
+    &block::SessionReport::completed_writes,
+    &block::SessionReport::flushes,
+    &block::SessionReport::completed_flushes
+};
 
 void oracle_and_routes()
 {
@@ -129,10 +159,18 @@ void six_field_boundaries()
 {
     constexpr u64 limit = ~u64{0};
     constexpr std::array<u64, 6> credits{
-        Budget::whole_reads, Budget::whole_reads, Budget::whole_writes,
-        Budget::whole_writes, Budget::whole_flushes, Budget::whole_flushes};
+        Budget::whole_reads,
+        Budget::whole_reads,
+        Budget::whole_writes,
+        Budget::whole_writes,
+        Budget::whole_flushes,
+        Budget::whole_flushes
+    };
     auto edge = inert_healthy();
-    for (usize index = 0; index < fields.size(); ++index) edge.*fields[index] = limit - credits[index];
+    for (usize index = 0; index < fields.size(); ++index)
+    {
+        edge.*fields[index] = limit - credits[index];
+    }
     CHECK(Budget::reserve(edge));
     for (usize index = 0; index < fields.size(); ++index)
     {
@@ -147,10 +185,14 @@ void six_field_boundaries()
     }
     const auto preserved = edge;
     CHECK(Budget::reserve(edge));
-    for (usize index = 0; index < fields.size(); ++index) CHECK(edge.*fields[index] == preserved.*fields[index]);
+    for (usize index = 0; index < fields.size(); ++index)
+    {
+        CHECK(edge.*fields[index] == preserved.*fields[index]);
+    }
 }
 
-template <block::SessionCounterPolicy Policy> void finite_policy_controls()
+template <block::SessionCounterPolicy Policy>
+void finite_policy_controls()
 {
     constexpr u64 limit = block::session_counter_limit<Policy>;
     for (u64 credit : {u64{3}, u64{3}, u64{5}, u64{5}, u64{7}, u64{7}})
@@ -163,7 +205,9 @@ template <block::SessionCounterPolicy Policy> void finite_policy_controls()
     const auto result = Budget::reserve<Policy>(initial);
     CHECK(bool(result) == (Budget::whole_reads <= limit));
     if constexpr (sizeof(Policy) < sizeof(u64))
+    {
         CHECK(!result && result.code() == StatusCode::overflow);
+    }
 }
 
 void unhealthy_controls()
@@ -174,13 +218,27 @@ void unhealthy_controls()
         auto value = inert_healthy();
         switch (field)
         {
-        case 0: value.state = block::DeviceState::quarantined; break;
-        case 1: value.first_error = StatusCode::io_error; break;
-        case 2: value.identity = 0; break;
-        case 3: value.registration_generation = 0; break;
-        case 4: value.session_serial = 0; break;
-        case 5: value.in_flight = true; break;
-        case 6: value.pending_writes = true; break;
+            case 0:
+                value.state = block::DeviceState::quarantined;
+                break;
+            case 1:
+                value.first_error = StatusCode::io_error;
+                break;
+            case 2:
+                value.identity = 0;
+                break;
+            case 3:
+                value.registration_generation = 0;
+                break;
+            case 4:
+                value.session_serial = 0;
+                break;
+            case 5:
+                value.in_flight = true;
+                break;
+            case 6:
+                value.pending_writes = true;
+                break;
         }
         const auto status = Budget::reserve(value);
         CHECK(!status && status.code() == StatusCode::fault);
@@ -190,9 +248,17 @@ void unhealthy_controls()
 
 int main()
 {
-    oracle_and_routes(); six_field_boundaries(); unhealthy_controls();
-    finite_policy_controls<u8>(); finite_policy_controls<u16>();
-    finite_policy_controls<u32>(); finite_policy_controls<u64>();
-    std::printf("EXT4_DIRECTORY_INITIALIZATION_BUDGET_ORACLE_MODEL_PASS checks=%zu source_only=1 transport_execution=0 native_acceptance=0\n", checks);
+    oracle_and_routes();
+    six_field_boundaries();
+    unhealthy_controls();
+    finite_policy_controls<u8>();
+    finite_policy_controls<u16>();
+    finite_policy_controls<u32>();
+    finite_policy_controls<u64>();
+    std::printf(
+        "EXT4_DIRECTORY_INITIALIZATION_BUDGET_ORACLE_MODEL_PASS checks=%zu source_only=1 transport_execution=0 "
+        "native_acceptance=0\n",
+        checks
+    );
     return 0;
 }

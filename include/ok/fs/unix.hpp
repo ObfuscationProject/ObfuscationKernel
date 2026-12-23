@@ -34,7 +34,7 @@ struct SuperBlock
 
 class FileOperations
 {
-  public:
+public:
     virtual ~FileOperations() = default;
     virtual Result<usize> read(std::span<std::byte> out) = 0;
     virtual Result<usize> write(std::span<const std::byte> in) = 0;
@@ -43,15 +43,15 @@ class FileOperations
 
 class DirectoryOperations
 {
-  public:
+public:
     virtual ~DirectoryOperations() = default;
     virtual Result<DirectoryListing> list() const = 0;
 };
 
 struct File
 {
-    Vnode *node{nullptr};
-    FileOperations *operations{nullptr};
+    Vnode* node{nullptr};
+    FileOperations* operations{nullptr};
     usize offset{0};
     u32 flags{0};
 };
@@ -64,15 +64,16 @@ struct Mount
 
 class MountNamespace final
 {
-  public:
+public:
     Status mount(std::string_view path, SuperBlock superblock);
-    [[nodiscard]] const Mount *lookup_mount(std::string_view path) const;
+    [[nodiscard]] const Mount* lookup_mount(std::string_view path) const;
+
     [[nodiscard]] usize mount_count() const
     {
         return mounts_.size();
     }
 
-  private:
+private:
     StaticVector<Mount, max_mounts> mounts_;
 };
 
@@ -88,45 +89,51 @@ enum class DeviceKind : u8
 
 class DeviceNode final : public FileOperations
 {
-  public:
+public:
     DeviceNode() = default;
-    explicit DeviceNode(DeviceKind kind) : kind_(kind)
+
+    explicit DeviceNode(DeviceKind kind)
+        : kind_(kind)
     {
     }
 
     Result<usize> read(std::span<std::byte> out) override;
     Result<usize> write(std::span<const std::byte> in) override;
     Result<u32> poll() override;
+
     [[nodiscard]] DeviceKind kind() const
     {
         return kind_;
     }
+
     [[nodiscard]] usize bytes_written() const
     {
         return bytes_written_;
     }
 
-  private:
+private:
     DeviceKind kind_{DeviceKind::null};
     usize bytes_written_{0};
 };
 
 class Pipe final : public FileOperations
 {
-  public:
+public:
     void set_non_blocking(bool enabled)
     {
         non_blocking_ = enabled;
     }
+
     Result<usize> read(std::span<std::byte> out) override;
     Result<usize> write(std::span<const std::byte> in) override;
     Result<u32> poll() override;
+
     [[nodiscard]] usize size() const
     {
         return size_;
     }
 
-  private:
+private:
     std::array<std::byte, pipe_capacity> data_{};
     usize head_{0};
     usize tail_{0};
@@ -136,29 +143,31 @@ class Pipe final : public FileOperations
 
 class TtyDevice final : public FileOperations
 {
-  public:
+public:
     Result<usize> read(std::span<std::byte> out) override;
     Result<usize> write(std::span<const std::byte> in) override;
     Result<u32> poll() override;
     Result<i64> ioctl(u64 request, u64 argument);
+
     [[nodiscard]] bool echo() const
     {
         return echo_;
     }
+
     [[nodiscard]] usize bytes_written() const
     {
         return bytes_written_;
     }
 
-  private:
+private:
     bool echo_{true};
     usize bytes_written_{0};
 };
 
 class UnixVfsModel final
 {
-  public:
-    Status initialize(VirtualFileSystem &vfs);
+public:
+    Status initialize(VirtualFileSystem& vfs);
     Status validate_mounts();
     Status validate_files();
     Status validate_directories();
@@ -167,14 +176,14 @@ class UnixVfsModel final
     Status validate_pipe();
     Status validate_tty();
 
-  private:
+private:
     MountNamespace mounts_;
     DeviceNode null_{DeviceKind::null};
     DeviceNode zero_{DeviceKind::zero};
     DeviceNode console_{DeviceKind::console};
     Pipe pipe_;
     TtyDevice tty_;
-    VirtualFileSystem *vfs_{nullptr};
+    VirtualFileSystem* vfs_{nullptr};
 };
 
 } // namespace ok::fs

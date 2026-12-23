@@ -1,5 +1,4 @@
 #include "ok/apps/shell.hpp"
-
 #include "ok/core/kernel.hpp"
 #include "shell_private.hpp"
 
@@ -88,7 +87,8 @@ Status KernelDebugShell::command_net(std::string_view args)
         return kernel_->network().send_udp(
             net::UdpEndpoint{.address = kernel_->network().local_address(), .port = 30000},
             net::UdpEndpoint{.address = kernel_->network().local_address(), .port = static_cast<u16>(port.value())},
-            as_bytes(payload));
+            as_bytes(payload)
+        );
     }
     if (subcommand == "recv")
     {
@@ -144,7 +144,8 @@ Status KernelDebugShell::command_net(std::string_view args)
         }
         auto connection = kernel_->network().connect_tcp(
             net::UdpEndpoint{.address = kernel_->network().local_address(), .port = static_cast<u16>(port.value())},
-            40000);
+            40000
+        );
         if (!connection)
         {
             return connection.status();

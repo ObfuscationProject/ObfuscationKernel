@@ -74,7 +74,7 @@ Status VirtioNetDevice::receive(std::span<const std::byte> frame)
 
 Status ArpCache::learn(Ipv4Address address, EthernetAddress mac)
 {
-    for (auto &entry : entries_)
+    for (auto& entry : entries_)
     {
         if (entry.address == address)
         {
@@ -87,7 +87,7 @@ Status ArpCache::learn(Ipv4Address address, EthernetAddress mac)
 
 Result<EthernetAddress> ArpCache::lookup(Ipv4Address address) const
 {
-    for (const auto &entry : entries_)
+    for (const auto& entry : entries_)
     {
         if (entry.address == address)
         {
@@ -126,8 +126,12 @@ u16 NetworkStack::checksum(std::span<const std::byte> data)
     return static_cast<u16>(~sum & 0xffffu);
 }
 
-Result<IcmpEchoReply> NetworkStack::send_icmp_echo(Ipv4Address destination, u16 identifier, u16 sequence,
-                                                   std::span<const std::byte> payload)
+Result<IcmpEchoReply> NetworkStack::send_icmp_echo(
+    Ipv4Address destination,
+    u16 identifier,
+    u16 sequence,
+    std::span<const std::byte> payload
+)
 {
     if (!initialized_)
     {
@@ -281,7 +285,7 @@ bool NetworkStack::has_tcp_listener(u16 port) const
     return false;
 }
 
-Status SocketTable::initialize(NetworkStack &stack)
+Status SocketTable::initialize(NetworkStack& stack)
 {
     stack_ = &stack;
     sockets_ = {};
@@ -307,9 +311,9 @@ Result<i32> SocketTable::socket(SocketType type)
     return fd;
 }
 
-Socket *SocketTable::find(i32 fd)
+Socket* SocketTable::find(i32 fd)
 {
-    for (auto &socket_entry : sockets_)
+    for (auto& socket_entry : sockets_)
     {
         if (socket_entry.fd == fd)
         {
@@ -319,9 +323,9 @@ Socket *SocketTable::find(i32 fd)
     return nullptr;
 }
 
-const Socket *SocketTable::find(i32 fd) const
+const Socket* SocketTable::find(i32 fd) const
 {
-    for (const auto &socket_entry : sockets_)
+    for (const auto& socket_entry : sockets_)
     {
         if (socket_entry.fd == fd)
         {
@@ -333,7 +337,7 @@ const Socket *SocketTable::find(i32 fd) const
 
 Status SocketTable::bind(i32 fd, UdpEndpoint local)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -345,7 +349,7 @@ Status SocketTable::bind(i32 fd, UdpEndpoint local)
 
 Status SocketTable::listen(i32 fd)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -364,7 +368,7 @@ Status SocketTable::listen(i32 fd)
 
 Result<i32> SocketTable::accept(i32 fd)
 {
-    const auto *listener = find(fd);
+    const auto* listener = find(fd);
     if (listener == nullptr || listener->state != SocketState::listening)
     {
         return Status::invalid_argument("socket is not listening");
@@ -374,7 +378,7 @@ Result<i32> SocketTable::accept(i32 fd)
     {
         return accepted.status();
     }
-    auto *socket_entry = find(accepted.value());
+    auto* socket_entry = find(accepted.value());
     socket_entry->local = listener->local;
     socket_entry->state = SocketState::connected;
     return accepted.value();
@@ -382,7 +386,7 @@ Result<i32> SocketTable::accept(i32 fd)
 
 Status SocketTable::connect(i32 fd, UdpEndpoint remote)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -403,7 +407,7 @@ Status SocketTable::connect(i32 fd, UdpEndpoint remote)
 
 Result<usize> SocketTable::sendto(i32 fd, std::span<const std::byte> payload, UdpEndpoint remote)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -412,9 +416,8 @@ Result<usize> SocketTable::sendto(i32 fd, std::span<const std::byte> payload, Ud
     {
         return Status::invalid_argument("sendto currently supports UDP sockets");
     }
-    const auto local = socket_entry->local.port == 0
-                           ? UdpEndpoint{.address = stack_->local_address(), .port = 49152}
-                           : socket_entry->local;
+    const auto local = socket_entry->local.port == 0 ? UdpEndpoint{.address = stack_->local_address(), .port = 49152}
+                                                     : socket_entry->local;
     if (auto status = stack_->send_udp(local, remote, payload); !status.ok())
     {
         return status;
@@ -424,7 +427,7 @@ Result<usize> SocketTable::sendto(i32 fd, std::span<const std::byte> payload, Ud
 
 Result<UdpDatagram> SocketTable::recvfrom(i32 fd)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -438,7 +441,7 @@ Result<UdpDatagram> SocketTable::recvfrom(i32 fd)
 
 Result<usize> SocketTable::write(i32 fd, std::span<const std::byte> payload)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -456,7 +459,7 @@ Result<usize> SocketTable::write(i32 fd, std::span<const std::byte> payload)
 
 Result<usize> SocketTable::read(i32 fd, std::span<std::byte> out)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -480,20 +483,21 @@ Result<usize> SocketTable::read(i32 fd, std::span<std::byte> out)
 
 Result<u32> SocketTable::poll(i32 fd) const
 {
-    const auto *socket_entry = find(fd);
+    const auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
     }
     constexpr u32 readable = 0x01;
     constexpr u32 writable = 0x04;
-    return static_cast<u32>((socket_entry->type == SocketType::udp && stack_->udp_queued() > 0 ? readable : 0u) |
-                            writable);
+    return static_cast<u32>(
+        (socket_entry->type == SocketType::udp && stack_->udp_queued() > 0 ? readable : 0u) | writable
+    );
 }
 
 Status SocketTable::shutdown(i32 fd)
 {
-    auto *socket_entry = find(fd);
+    auto* socket_entry = find(fd);
     if (socket_entry == nullptr)
     {
         return Status::not_found("socket not found");
@@ -506,14 +510,14 @@ std::string_view tcp_state_name(TcpState state)
 {
     switch (state)
     {
-    case TcpState::closed:
-        return "closed";
-    case TcpState::listen:
-        return "listen";
-    case TcpState::syn_sent:
-        return "syn-sent";
-    case TcpState::established:
-        return "established";
+        case TcpState::closed:
+            return "closed";
+        case TcpState::listen:
+            return "listen";
+        case TcpState::syn_sent:
+            return "syn-sent";
+        case TcpState::established:
+            return "established";
     }
     return "unknown";
 }

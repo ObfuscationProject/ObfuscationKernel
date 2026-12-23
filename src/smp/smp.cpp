@@ -88,10 +88,10 @@ usize CpuTopology::online_count() const
 
 Result<CpuId> CpuTopology::least_busy_online_cpu() const
 {
-    const CpuInfo *selected = nullptr;
+    const CpuInfo* selected = nullptr;
     for (usize i = 0; i < cpu_count_; ++i)
     {
-        const auto &cpu_info = cpus_[i];
+        const auto& cpu_info = cpus_[i];
         if (cpu_info.state != CpuState::boot && cpu_info.state != CpuState::online)
         {
             continue;
@@ -108,7 +108,7 @@ Result<CpuId> CpuTopology::least_busy_online_cpu() const
     return selected->id;
 }
 
-const CpuInfo *CpuTopology::cpu(CpuId cpu) const
+const CpuInfo* CpuTopology::cpu(CpuId cpu) const
 {
     if (!valid(cpu))
     {

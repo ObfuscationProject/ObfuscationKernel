@@ -1,4 +1,5 @@
 #include "ok/memory/memory.hpp"
+
 #include "ok/memory/physical_map.hpp"
 
 namespace ok::memory
@@ -10,27 +11,38 @@ namespace
 // adjacent usable fragments may together cover a complete physical page.
 // `emit(base, count)` receives each eligible page run in ascending order.
 template <typename Emit>
-Status sweep_usable(std::span<const MemoryRegion> regions, usize page_size, Emit &&emit)
+Status sweep_usable(std::span<const MemoryRegion> regions, usize page_size, Emit&& emit)
 {
     if (page_size == 0 || (page_size & (page_size - 1)) != 0)
+    {
         return Status::invalid_argument("page size must be a power of two");
+    }
     constexpr uptr address_limit = ~uptr{0};
     uptr cursor = address_limit;
-    for (const auto &region : regions)
+    for (const auto& region : regions)
     {
         if (region.size > address_limit - region.base)
+        {
             return Status::overflow("physical memory region wraps the address space");
+        }
         if (region.size != 0 && region.base < cursor)
+        {
             cursor = region.base;
+        }
     }
-    auto append = [&](uptr start, uptr end) -> Status {
+    auto append = [&](uptr start, uptr end) -> Status
+    {
         const usize adjustment = (page_size - (start % page_size)) % page_size;
         if (adjustment >= end - start)
+        {
             return Status::success();
+        }
         start += adjustment;
         end -= end % page_size;
         if (end <= start)
+        {
             return Status::success();
+        }
         return emit(start, (end - start) / page_size);
     };
     bool in_usable_run = false;
@@ -41,10 +53,12 @@ Status sweep_usable(std::span<const MemoryRegion> regions, usize page_size, Emit
         bool reserved = false;
         bool next_found = false;
         uptr next = address_limit;
-        for (const auto &region : regions)
+        for (const auto& region : regions)
         {
             if (region.size == 0)
+            {
                 continue;
+            }
             const uptr end = region.base + region.size;
             if (region.base <= cursor && cursor < end)
             {
@@ -61,7 +75,9 @@ Status sweep_usable(std::span<const MemoryRegion> regions, usize page_size, Emit
             }
         }
         if (!next_found)
+        {
             break;
+        }
         if (usable && !reserved)
         {
             if (!in_usable_run)
@@ -73,13 +89,17 @@ Status sweep_usable(std::span<const MemoryRegion> regions, usize page_size, Emit
         else if (in_usable_run)
         {
             if (auto status = append(run_start, cursor); !status.ok())
+            {
                 return status;
+            }
             in_usable_run = false;
         }
         cursor = next;
     }
     if (in_usable_run)
+    {
         return append(run_start, cursor);
+    }
     return Status::success();
 }
 
@@ -110,21 +130,34 @@ struct SweepTotals
 Result<SweepTotals> count_usable(std::span<const MemoryRegion> regions, usize page_size)
 {
     SweepTotals totals;
-    auto status = sweep_usable(regions, page_size, [&](uptr, usize count) -> Status {
-        if (count > ~usize{0} - totals.frames)
-            return Status::overflow("physical frame count overflows");
-        totals.frames += count;
-        ++totals.ranges;
-        return Status::success();
-    });
+    auto status = sweep_usable(
+        regions,
+        page_size,
+        [&](uptr, usize count) -> Status
+        {
+            if (count > ~usize{0} - totals.frames)
+            {
+                return Status::overflow("physical frame count overflows");
+            }
+            totals.frames += count;
+            ++totals.ranges;
+            return Status::success();
+        }
+    );
     if (!status.ok())
+    {
         return status;
+    }
     if (totals.frames == 0)
+    {
         return Status::no_memory("no complete usable physical frames");
+    }
     // The descriptor array must itself be addressable.
-    if (totals.frames > (~usize{0} - FrameAllocator::metadata_alignment) / (sizeof(PageDescriptor) + 1) ||
-        totals.ranges > ~usize{0} / sizeof(FrameAllocator::FrameRange) / 2)
+    if (totals.frames > (~usize{0} - FrameAllocator::metadata_alignment) / (sizeof(PageDescriptor) + 1)
+        || totals.ranges > ~usize{0} / sizeof(FrameAllocator::FrameRange) / 2)
+    {
         return Status::overflow("frame metadata size overflows");
+    }
     return totals;
 }
 
@@ -134,7 +167,9 @@ Result<usize> FrameAllocator::metadata_bytes(std::span<const MemoryRegion> regio
 {
     auto totals = count_usable(regions, page_size);
     if (!totals)
+    {
         return totals.status();
+    }
     return metadata_bytes_for(totals.value().frames, totals.value().ranges);
 }
 
@@ -142,37 +177,54 @@ Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize p
 {
     const Guard guard(lock_);
     if (used_count_.load(std::memory_order_relaxed) != 0)
+    {
         return Status::busy("physical frames are still owned");
+    }
     auto totals = count_usable(regions, page_size);
     if (!totals)
+    {
         return totals.status();
+    }
     const auto [frames, range_count] = totals.value();
     if (metadata.data() == nullptr || metadata.size() < metadata_bytes_for(frames, range_count))
+    {
         return Status::no_memory("frame allocator metadata storage is too small");
+    }
 
     const uptr start = reinterpret_cast<uptr>(metadata.data());
     const uptr aligned = (start + metadata_alignment - 1) & ~uptr{metadata_alignment - 1};
-    std::byte *cursor = metadata.data() + (aligned - start);
+    std::byte* cursor = metadata.data() + (aligned - start);
     const usize words = (frames + 63) / 64;
-    bitmap_ = {reinterpret_cast<u64 *>(cursor), words};
+    bitmap_ = {reinterpret_cast<u64*>(cursor), words};
     cursor += words * sizeof(u64);
-    descriptors_ = {reinterpret_cast<PageDescriptor *>(cursor), frames};
+    descriptors_ = {reinterpret_cast<PageDescriptor*>(cursor), frames};
     cursor += frames * sizeof(PageDescriptor);
-    ranges_ = {reinterpret_cast<FrameRange *>(cursor), range_count};
-    for (auto &word : bitmap_)
+    ranges_ = {reinterpret_cast<FrameRange*>(cursor), range_count};
+    for (auto& word : bitmap_)
+    {
         word = 0;
+    }
     // Bits past the last frame stay set so the word scan never yields them.
     if (frames % 64 != 0)
+    {
         bitmap_[words - 1] = ~u64{0} << (frames % 64);
-    for (auto &descriptor : descriptors_)
+    }
+    for (auto& descriptor : descriptors_)
+    {
         descriptor = {};
+    }
     usize index = 0;
     usize range = 0;
-    static_cast<void>(sweep_usable(regions, page_size, [&](uptr base, usize count) -> Status {
-        ranges_[range++] = FrameRange{.base = base, .first_index = index, .count = count};
-        index += count;
-        return Status::success();
-    }));
+    static_cast<void>(sweep_usable(
+        regions,
+        page_size,
+        [&](uptr base, usize count) -> Status
+        {
+            ranges_[range++] = FrameRange{.base = base, .first_index = index, .count = count};
+            index += count;
+            return Status::success();
+        }
+    ));
     page_size_ = page_size;
     frame_count_ = frames;
     next_free_hint_ = 0;
@@ -189,9 +241,13 @@ void FrameAllocator::mark(usize index, bool value)
 {
     const u64 mask = u64{1} << (index % 64);
     if (value)
+    {
         bitmap_[index / 64] |= mask;
+    }
     else
+    {
         bitmap_[index / 64] &= ~mask;
+    }
 }
 
 uptr FrameAllocator::address_for(usize index) const
@@ -201,13 +257,19 @@ uptr FrameAllocator::address_for(usize index) const
     while (low < high)
     {
         const usize middle = low + (high - low) / 2;
-        const auto &range = ranges_[middle];
+        const auto& range = ranges_[middle];
         if (index < range.first_index)
+        {
             high = middle;
+        }
         else if (index - range.first_index >= range.count)
+        {
             low = middle + 1;
+        }
         else
+        {
             return range.base + (index - range.first_index) * page_size_;
+        }
     }
     return 0;
 }
@@ -215,38 +277,48 @@ uptr FrameAllocator::address_for(usize index) const
 Result<usize> FrameAllocator::index_of(uptr address) const
 {
     if (frame_count_ == 0)
+    {
         return Status::not_initialized("physical frame allocator is not initialized");
+    }
     usize low = 0;
     usize high = ranges_.size();
     while (low < high)
     {
         const usize middle = low + (high - low) / 2;
-        const auto &range = ranges_[middle];
+        const auto& range = ranges_[middle];
         if (address < range.base)
+        {
             high = middle;
+        }
         else if ((address - range.base) / page_size_ >= range.count)
+        {
             low = middle + 1;
+        }
         else if ((address - range.base) % page_size_ != 0)
+        {
             return Status::invalid_argument("frame address is not page aligned");
+        }
         else
+        {
             return range.first_index + (address - range.base) / page_size_;
+        }
     }
     return Status::not_found("address is not a managed physical frame");
 }
 
-bool FrameAllocator::exact(const PhysicalFrame &frame) const
+bool FrameAllocator::exact(const PhysicalFrame& frame) const
 {
-    return frame.owner == this && frame.index < frame_count_ && frame.generation != 0 &&
-           descriptors_[frame.index].generation == frame.generation && address_for(frame.index) == frame.address;
+    return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
+           && descriptors_[frame.index].generation == frame.generation && address_for(frame.index) == frame.address;
 }
 
-PageDescriptor *FrameAllocator::descriptor(const PhysicalFrame &frame)
+PageDescriptor* FrameAllocator::descriptor(const PhysicalFrame& frame)
 {
     const Guard guard(lock_);
     return exact(frame) ? &descriptors_[frame.index] : nullptr;
 }
 
-const PageDescriptor *FrameAllocator::descriptor(const PhysicalFrame &frame) const
+const PageDescriptor* FrameAllocator::descriptor(const PhysicalFrame& frame) const
 {
     const Guard guard(lock_);
     return exact(frame) ? &descriptors_[frame.index] : nullptr;
@@ -261,9 +333,15 @@ Result<PhysicalFrame> FrameAllocator::handle_at(usize index) const
 Result<PhysicalFrame> FrameAllocator::handle_at_locked(usize index) const
 {
     if (index >= frame_count_ || descriptors_[index].generation == 0)
+    {
         return Status::not_found("physical frame is not allocated");
+    }
     return PhysicalFrame{
-        .address = address_for(index), .index = index, .owner = this, .generation = descriptors_[index].generation};
+        .address = address_for(index),
+        .index = index,
+        .owner = this,
+        .generation = descriptors_[index].generation
+    };
 }
 
 void FrameAllocator::add_used(usize count, bool take)
@@ -278,7 +356,11 @@ PhysicalFrame FrameAllocator::take(usize index)
     add_used(1, true);
     descriptors_[index] = PageDescriptor{.generation = next_generation_++};
     return PhysicalFrame{
-        .address = address_for(index), .index = index, .owner = this, .generation = descriptors_[index].generation};
+        .address = address_for(index),
+        .index = index,
+        .owner = this,
+        .generation = descriptors_[index].generation
+    };
 }
 
 Result<PhysicalFrame> FrameAllocator::allocate()
@@ -290,18 +372,26 @@ Result<PhysicalFrame> FrameAllocator::allocate()
 Result<PhysicalFrame> FrameAllocator::allocate_locked()
 {
     if (frame_count_ == 0)
+    {
         return Status::not_initialized("physical frame allocator is not initialized");
+    }
     if (used_count_.load(std::memory_order_relaxed) >= frame_count_)
+    {
         return Status::no_memory("physical frame allocator exhausted");
+    }
     if (next_generation_ == 0)
+    {
         return Status::overflow("physical frame ownership sequence exhausted");
+    }
     const usize words = bitmap_.size();
     for (usize scanned = 0; scanned <= words; ++scanned)
     {
         const usize word = (next_free_hint_ / 64 + scanned) % words;
         const u64 bits = bitmap_[word];
         if (bits == ~u64{0})
+        {
             continue;
+        }
         const usize index = word * 64 + lowest_clear_bit(bits);
         auto frame = take(index);
         next_free_hint_ = index + 1 < frame_count_ ? index + 1 : 0;
@@ -310,33 +400,49 @@ Result<PhysicalFrame> FrameAllocator::allocate_locked()
     return Status::no_memory("physical frame allocator exhausted");
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount &account)
+Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account)
 {
     const Guard guard(lock_);
     if (frame_count_ == 0)
+    {
         return Status::not_initialized("physical frame allocator is not initialized");
+    }
     if (auto status = account.charge(1); !status.ok())
+    {
         return status;
+    }
     auto frame = allocate_locked();
     if (!frame)
+    {
         static_cast<void>(account.uncharge(1));
+    }
     return frame;
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAccount &account, usize alignment)
+Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAccount& account, usize alignment)
 {
     const Guard guard(lock_);
     if (frame_count_ == 0)
+    {
         return Status::not_initialized("physical frame allocator is not initialized");
+    }
     if (count == 0)
+    {
         return Status::invalid_argument("contiguous frame request is empty");
+    }
     if (alignment & (alignment - 1))
+    {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
+    }
     if (count > frame_count_ - used_count_.load(std::memory_order_relaxed))
+    {
         return Status::no_memory("physical frame allocator exhausted");
+    }
     if (count > ~u64{0} - next_generation_)
+    {
         return Status::overflow("physical frame ownership sequence exhausted");
-    for (const auto &range : ranges_)
+    }
+    for (const auto& range : ranges_)
     {
         usize run = 0;
         for (usize offset = 0; offset < range.count; ++offset)
@@ -344,27 +450,41 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAcc
             run = used(range.first_index + offset) ? 0 : run + 1;
             const usize first = range.first_index + offset + 1 - count;
             if (run < count || (alignment && address_for(first) % alignment))
+            {
                 continue;
+            }
             if (auto status = account.charge(count); !status.ok())
+            {
                 return status;
+            }
             for (usize i = 0; i < count; ++i)
+            {
                 static_cast<void>(take(first + i));
+            }
             return handle_at_locked(first);
         }
     }
     return Status::no_memory("no physically contiguous frame run");
 }
 
-Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, ChargeAccount &account)
+Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account)
 {
     const Guard guard(lock_);
     if (count == 0 || !exact(first) || count > frame_count_ - first.index)
+    {
         return Status::invalid_argument("contiguous frame run handle is invalid or stale");
+    }
     for (usize i = 1; i < count; ++i)
+    {
         if (!used(first.index + i) || address_for(first.index + i) != first.address + i * page_size_)
+        {
             return Status::invalid_argument("contiguous frame run is not wholly owned");
+        }
+    }
     if (account.used() < count)
+    {
         return Status::invalid_argument("contiguous frame release has no matching charge");
+    }
     for (usize i = 0; i < count; ++i)
     {
         mark(first.index + i, false);
@@ -372,7 +492,9 @@ Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, Char
     }
     add_used(count, false);
     if (first.index < next_free_hint_)
+    {
         next_free_hint_ = first.index;
+    }
     static_cast<void>(account.uncharge(count));
     return Status::success();
 }
@@ -386,24 +508,34 @@ Status FrameAllocator::release(PhysicalFrame frame)
 Status FrameAllocator::release_locked(PhysicalFrame frame)
 {
     if (!exact(frame) || !used(frame.index))
+    {
         return Status::invalid_argument("physical frame ownership handle is invalid or stale");
+    }
     mark(frame.index, false);
     descriptors_[frame.index] = {};
     add_used(1, false);
     if (frame.index < next_free_hint_)
+    {
         next_free_hint_ = frame.index;
+    }
     return Status::success();
 }
 
-Status FrameAllocator::release(PhysicalFrame frame, ChargeAccount &account)
+Status FrameAllocator::release(PhysicalFrame frame, ChargeAccount& account)
 {
     const Guard guard(lock_);
     if (!exact(frame) || !used(frame.index))
+    {
         return Status::invalid_argument("physical frame ownership handle is invalid or stale");
+    }
     if (account.used() == 0)
+    {
         return Status::invalid_argument("physical frame release has no matching charge");
+    }
     if (auto status = release_locked(frame); !status.ok())
+    {
         return status;
+    }
     static_cast<void>(account.uncharge(1));
     return Status::success();
 }
@@ -411,43 +543,63 @@ Status FrameAllocator::release(PhysicalFrame frame, ChargeAccount &account)
 Status MemoryManager::initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata)
 {
     if (auto status = frames_.initialize(regions, page_size, metadata); !status.ok())
+    {
         return status;
+    }
     metadata_region_ = {};
     return Status::success();
 }
 
-Status MemoryManager::initialize(const PhysicalMemoryMap &map, usize page_size, uptr direct_offset)
+Status MemoryManager::initialize(const PhysicalMemoryMap& map, usize page_size, uptr direct_offset)
 {
     if (!map.normalized())
+    {
         return Status::not_initialized("physical memory map is not normalized");
+    }
     if (page_size == 0 || (page_size & (page_size - 1)) != 0)
+    {
         return Status::invalid_argument("page size must be a power of two");
+    }
     // One extra slot holds the carved metadata reservation.
     std::array<MemoryRegion, max_discovered_regions + 1> regions{};
     const auto usable = map.usable();
     for (usize i = 0; i < usable.size(); ++i)
     {
         if (usable[i].base > ~uptr{0} - direct_offset || usable[i].size > ~uptr{0} - (usable[i].base + direct_offset))
+        {
             return Status::overflow("direct-map address of usable RAM wraps");
+        }
         regions[i] = {.base = usable[i].base + direct_offset, .size = usable[i].size, .type = RegionType::usable};
     }
     auto required = FrameAllocator::metadata_bytes({regions.data(), usable.size()}, page_size);
     if (!required)
+    {
         return required.status();
+    }
     const usize carve = (required.value() + page_size - 1) & ~(page_size - 1);
     // Top-down keeps low RAM for consumers with address limits. The carve must
     // leave at least one managed page behind.
     for (usize i = usable.size(); i-- != 0;)
     {
         if (regions[i].size <= carve)
+        {
             continue;
+        }
         const MemoryRegion metadata{
-            .base = regions[i].base + regions[i].size - carve, .size = carve, .type = RegionType::reserved};
+            .base = regions[i].base + regions[i].size - carve,
+            .size = carve,
+            .type = RegionType::reserved
+        };
         regions[usable.size()] = metadata;
-        if (auto status = frames_.initialize({regions.data(), usable.size() + 1}, page_size,
-                                             {reinterpret_cast<std::byte *>(metadata.base), metadata.size});
+        if (auto status = frames_.initialize(
+                {regions.data(), usable.size() + 1},
+                page_size,
+                {reinterpret_cast<std::byte*>(metadata.base), metadata.size}
+            );
             !status.ok())
+        {
             return status;
+        }
         metadata_region_ = metadata;
         return Status::success();
     }

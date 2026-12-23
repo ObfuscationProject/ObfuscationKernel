@@ -27,31 +27,31 @@ inline constexpr u32 futex_no_bucket = ~u32{0};
 
 // The link fields a queued wait carries (FutexWait, and the hosted models).
 template <typename Wait>
-concept FutexQueued = requires(Wait &wait) {
-    { wait.bucket_prev } -> std::same_as<Wait *&>;
-    { wait.bucket_next } -> std::same_as<Wait *&>;
-    { wait.bucket } -> std::same_as<u32 &>;
-    { wait.queue_sequence } -> std::same_as<u64 &>;
+concept FutexQueued = requires(Wait& wait) {
+    { wait.bucket_prev } -> std::same_as<Wait*&>;
+    { wait.bucket_next } -> std::same_as<Wait*&>;
+    { wait.bucket } -> std::same_as<u32&>;
+    { wait.queue_sequence } -> std::same_as<u64&>;
 };
 
 template <typename Lock>
-concept FutexBucketLock = smp::RankedLock<Lock> && requires(Lock &lock) {
-    lock.template lock_as<smp::LockRank::futex_bucket_second>();
-};
+concept FutexBucketLock =
+    smp::RankedLock<Lock> && requires(Lock& lock) { lock.template lock_as<smp::LockRank::futex_bucket_second>(); };
 
-template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_count> class FutexBuckets final
+template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_count>
+class FutexBuckets final
 {
     static_assert(std::has_single_bit(Count) && Count <= (usize{1} << 16), "bucket count is a small power of two");
 
-  public:
+public:
     static constexpr u32 none = futex_no_bucket;
     static constexpr usize count = Count;
 
     struct Bucket
     {
         Lock lock{};
-        Wait *head{};
-        Wait *tail{};
+        Wait* head{};
+        Wait* tail{};
         // Mutated under the lock only (no 64-bit atomic on 32-bit profiles).
         u64 sequence{};
     };
@@ -61,18 +61,22 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
     {
         constexpr unsigned shift = 32U - static_cast<unsigned>(std::countr_zero(Count));
         if constexpr (Count == 1)
+        {
             return 0;
+        }
         else
+        {
             return static_cast<u32>((digest * 0x9e3779b9U) >> shift);
+        }
     }
 
-    [[nodiscard]] Bucket &operator[](u32 index) noexcept
+    [[nodiscard]] Bucket& operator[](u32 index) noexcept
     {
         return buckets_[index];
     }
 
     // The bucket listing `wait`, or none; the owner's lock-free hint.
-    [[nodiscard]] static u32 linked_bucket(const Wait &wait) noexcept
+    [[nodiscard]] static u32 linked_bucket(const Wait& wait) noexcept
     {
         return __atomic_load_n(&wait.bucket, __ATOMIC_ACQUIRE);
     }
@@ -87,9 +91,9 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
     }
 
     // Queues `wait` last and numbers it; the caller checked sequences_left.
-    void link_tail(u32 index, Wait &wait) noexcept
+    void link_tail(u32 index, Wait& wait) noexcept
     {
-        auto &bucket = buckets_[index];
+        auto& bucket = buckets_[index];
         wait.queue_sequence = ++bucket.sequence;
         append(bucket, wait);
         __atomic_store_n(&wait.bucket, index, __ATOMIC_RELEASE);
@@ -97,7 +101,7 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
 
     // Takes `wait` off the list. After this the caller must not touch the
     // record: its owner may retire it as soon as it sees none.
-    void unlink(u32 index, Wait &wait) noexcept
+    void unlink(u32 index, Wait& wait) noexcept
     {
         detach(buckets_[index], wait);
         __atomic_store_n(&wait.bucket, none, __ATOMIC_RELEASE);
@@ -105,10 +109,10 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
 
     // Requeue: `wait` leaves `from` and is queued last on `to`, numbered by
     // `to`'s sequence (checked with sequences_left). Holding both locks.
-    void move(u32 from, u32 to, Wait &wait) noexcept
+    void move(u32 from, u32 to, Wait& wait) noexcept
     {
         detach(buckets_[from], wait);
-        auto &target = buckets_[to];
+        auto& target = buckets_[to];
         wait.queue_sequence = ++target.sequence;
         append(target, wait);
         __atomic_store_n(&wait.bucket, to, __ATOMIC_RELEASE);
@@ -117,16 +121,20 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
     // The owner's side: locks the bucket that lists `wait` and returns its
     // index, following a concurrent move; returns none, holding nothing,
     // once the wait is off every list. The caller holds no bucket.
-    [[nodiscard]] u32 lock_linked(const Wait &wait) noexcept
+    [[nodiscard]] u32 lock_linked(const Wait& wait) noexcept
     {
         for (;;)
         {
             const auto index = linked_bucket(wait);
             if (index == none)
+            {
                 return none;
+            }
             buckets_[index].lock.lock();
             if (__atomic_load_n(&wait.bucket, __ATOMIC_RELAXED) == index)
+            {
                 return index;
+            }
             buckets_[index].lock.unlock();
         }
     }
@@ -134,70 +142,91 @@ template <FutexQueued Wait, FutexBucketLock Lock, usize Count = futex_bucket_cou
     // One bucket for a scope.
     class Guard final
     {
-      public:
-        Guard(FutexBuckets &buckets, u32 index) noexcept : lock_(buckets.buckets_[index].lock)
+    public:
+        Guard(FutexBuckets& buckets, u32 index) noexcept
+            : lock_(buckets.buckets_[index].lock)
         {
             lock_.lock();
         }
+
         ~Guard()
         {
             lock_.unlock();
         }
-        Guard(const Guard &) = delete;
-        Guard &operator=(const Guard &) = delete;
 
-      private:
-        Lock &lock_;
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+
+    private:
+        Lock& lock_;
     };
 
     // Two buckets for a scope, in index order; an equal pair is taken once.
     class PairGuard final
     {
-      public:
-        PairGuard(FutexBuckets &buckets, u32 first, u32 second) noexcept
-            : lower_(buckets.buckets_[first < second ? first : second].lock),
-              higher_(first == second ? nullptr : &buckets.buckets_[first < second ? second : first].lock)
+    public:
+        PairGuard(FutexBuckets& buckets, u32 first, u32 second) noexcept
+            : lower_(buckets.buckets_[first < second ? first : second].lock)
+            , higher_(first == second ? nullptr : &buckets.buckets_[first < second ? second : first].lock)
         {
             lower_.lock();
             if (higher_)
+            {
                 higher_->template lock_as<smp::LockRank::futex_bucket_second>();
+            }
         }
+
         ~PairGuard()
         {
             if (higher_)
+            {
                 higher_->unlock();
+            }
             lower_.unlock();
         }
-        PairGuard(const PairGuard &) = delete;
-        PairGuard &operator=(const PairGuard &) = delete;
 
-      private:
-        Lock &lower_;
-        Lock *higher_;
+        PairGuard(const PairGuard&) = delete;
+        PairGuard& operator=(const PairGuard&) = delete;
+
+    private:
+        Lock& lower_;
+        Lock* higher_;
     };
 
-  private:
-    static void append(Bucket &bucket, Wait &wait) noexcept
+private:
+    static void append(Bucket& bucket, Wait& wait) noexcept
     {
         wait.bucket_prev = bucket.tail;
         wait.bucket_next = nullptr;
         if (bucket.tail)
+        {
             bucket.tail->bucket_next = &wait;
+        }
         else
+        {
             bucket.head = &wait;
+        }
         bucket.tail = &wait;
     }
 
-    static void detach(Bucket &bucket, Wait &wait) noexcept
+    static void detach(Bucket& bucket, Wait& wait) noexcept
     {
         if (wait.bucket_prev)
+        {
             wait.bucket_prev->bucket_next = wait.bucket_next;
+        }
         else
+        {
             bucket.head = wait.bucket_next;
+        }
         if (wait.bucket_next)
+        {
             wait.bucket_next->bucket_prev = wait.bucket_prev;
+        }
         else
+        {
             bucket.tail = wait.bucket_prev;
+        }
         wait.bucket_prev = wait.bucket_next = nullptr;
     }
 

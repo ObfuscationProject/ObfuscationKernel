@@ -64,8 +64,8 @@ using PowerReportWrite = void (*)(std::string_view text);
 // Boot only (before any other CPU or user code): reads the firmware
 // description and installs the controls; reports OK_POWER_PLATFORM.
 void discover_terminal_power(PowerReportWrite write) noexcept;
-void install_platform_power(const PlatformPowerControls &controls) noexcept;
-[[nodiscard]] const PlatformPowerControls &platform_power() noexcept;
+void install_platform_power(const PlatformPowerControls& controls) noexcept;
+[[nodiscard]] const PlatformPowerControls& platform_power() noexcept;
 
 namespace detail
 {
@@ -76,7 +76,8 @@ concept TerminalHoldBackend = requires {
     { Backend::hold_once() } noexcept -> std::same_as<void>;
 };
 
-template <TerminalHoldBackend Backend> [[noreturn]] void terminal_hold() noexcept
+template <TerminalHoldBackend Backend>
+[[noreturn]] void terminal_hold() noexcept
 {
     for (;;)
     {
@@ -97,34 +98,61 @@ concept TerminalPowerBackend = TerminalHoldBackend<Backend> && requires {
     { Backend::hold_forever() } noexcept -> std::same_as<void>;
 };
 
-template <TerminalPowerBackend Backend> bool terminal_supported(SystemPowerAction action) noexcept
+template <TerminalPowerBackend Backend>
+bool terminal_supported(SystemPowerAction action) noexcept
 {
-    return (action == SystemPowerAction::halt && Backend::halt_supported) ||
-           (action == SystemPowerAction::reboot && Backend::reboot_supported) ||
-           (action == SystemPowerAction::poweroff && Backend::poweroff_supported);
+    return (action == SystemPowerAction::halt && Backend::halt_supported)
+           || (action == SystemPowerAction::reboot && Backend::reboot_supported)
+           || (action == SystemPowerAction::poweroff && Backend::poweroff_supported);
 }
 
-template <TerminalPowerBackend Backend> Status terminal_preflight(SystemPowerAction action) noexcept
+template <TerminalPowerBackend Backend>
+Status terminal_preflight(SystemPowerAction action) noexcept
 {
-    if (action != SystemPowerAction::halt && action != SystemPowerAction::poweroff &&
-        action != SystemPowerAction::reboot)
+    if (action != SystemPowerAction::halt && action != SystemPowerAction::poweroff
+        && action != SystemPowerAction::reboot)
+    {
         return Status::invalid_argument("invalid terminal power action");
+    }
     if (!terminal_supported<Backend>(action))
+    {
         return Status::unsupported("terminal power action has no selected backend");
+    }
     if constexpr (Backend::reboot_supported)
-        if (action == SystemPowerAction::reboot) return Backend::preflight_reboot();
+    {
+        if (action == SystemPowerAction::reboot)
+        {
+            return Backend::preflight_reboot();
+        }
+    }
     if constexpr (Backend::poweroff_supported)
-        if (action == SystemPowerAction::poweroff) return Backend::preflight_poweroff();
+    {
+        if (action == SystemPowerAction::poweroff)
+        {
+            return Backend::preflight_poweroff();
+        }
+    }
     return {};
 }
 
-template <TerminalPowerBackend Backend> [[noreturn]] void terminal_dispatch(SystemPowerAction action) noexcept
+template <TerminalPowerBackend Backend>
+[[noreturn]] void terminal_dispatch(SystemPowerAction action) noexcept
 {
     Backend::disable_interrupts();
     if constexpr (Backend::reboot_supported)
-        if (action == SystemPowerAction::reboot) static_cast<void>(Backend::request_reboot());
+    {
+        if (action == SystemPowerAction::reboot)
+        {
+            static_cast<void>(Backend::request_reboot());
+        }
+    }
     if constexpr (Backend::poweroff_supported)
-        if (action == SystemPowerAction::poweroff) static_cast<void>(Backend::request_poweroff());
+    {
+        if (action == SystemPowerAction::poweroff)
+        {
+            static_cast<void>(Backend::request_poweroff());
+        }
+    }
     Backend::hold_forever();
     // A misbehaving backend cannot resume ordinary kernel work.
     terminal_hold<Backend>();

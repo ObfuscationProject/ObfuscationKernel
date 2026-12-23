@@ -133,15 +133,16 @@ struct WindowEvent
 
 class GuiCompositor final
 {
-  public:
+public:
     [[nodiscard]] std::string_view service_id() const
     {
         return gui_service_id;
     }
 
-    Status start(driver::FramebufferDisplayDriver &display);
+    Status start(driver::FramebufferDisplayDriver& display);
     Status stop();
     Status simulate_crash(std::string_view reason);
+
     [[nodiscard]] bool crashed() const
     {
         return state_ == GuiState::crashed;
@@ -167,8 +168,16 @@ class GuiCompositor final
     Status fill_rect(SurfaceId id, Rect rect, u32 rgba);
     Status put_pixel(SurfaceId id, u32 x, u32 y, u32 rgba);
     Status draw_text(SurfaceId id, u32 column, u32 row, std::string_view text, u32 foreground, u32 background);
-    Status draw_text_at(SurfaceId id, i32 x, i32 y, std::string_view text, u32 foreground, u32 background,
-                        u32 width = max_gui_surface_width, u32 scale = 1);
+    Status draw_text_at(
+        SurfaceId id,
+        i32 x,
+        i32 y,
+        std::string_view text,
+        u32 foreground,
+        u32 background,
+        u32 width = max_gui_surface_width,
+        u32 scale = 1
+    );
     Status present();
     Status play_startup_animation();
 
@@ -176,49 +185,59 @@ class GuiCompositor final
     {
         return state_;
     }
+
     [[nodiscard]] usize surface_count() const
     {
         return surfaces_.size();
     }
+
     [[nodiscard]] u64 generation() const
     {
         return generation_;
     }
+
     [[nodiscard]] u64 last_present_checksum() const
     {
         return last_present_checksum_;
     }
+
     [[nodiscard]] GuiShellMode shell_mode() const
     {
         return shell_mode_;
     }
+
     [[nodiscard]] usize startup_animation_frames() const
     {
         return startup_animation_frames_;
     }
+
     [[nodiscard]] std::string_view crash_reason() const
     {
         return crash_reason_.view();
     }
+
     [[nodiscard]] Result<SurfaceInfo> surface_info(SurfaceId id) const;
     [[nodiscard]] Result<SurfaceId> surface_at(i32 x, i32 y) const;
     [[nodiscard]] Result<Rect> desktop_bounds() const;
     [[nodiscard]] WindowEvent consume_window_event();
     [[nodiscard]] Result<TaskbarApp> taskbar_launcher_at(i32 x, i32 y) const;
+
     [[nodiscard]] SurfaceId active_surface() const
     {
         return active_surface_id_;
     }
+
     [[nodiscard]] i32 pointer_x() const
     {
         return pointer_x_;
     }
+
     [[nodiscard]] i32 pointer_y() const
     {
         return pointer_y_;
     }
 
-  private:
+private:
     struct Surface
     {
         SurfaceId id{0};
@@ -236,9 +255,9 @@ class GuiCompositor final
     [[nodiscard]] Status ensure_running() const;
     [[nodiscard]] Result<usize> find_surface_index(SurfaceId id) const;
     [[nodiscard]] Status validate_bounds(Rect bounds) const;
-    void draw_cell(Surface &surface, u32 column, u32 row, char value, u32 foreground, u32 background);
-    [[nodiscard]] u32 surface_pixel_color(const Surface &surface, u32 x, u32 y) const;
-    [[nodiscard]] u32 taskbar_surface_pixel_color(const Surface &surface, u32 x, u32 y, u32 width, u32 height) const;
+    void draw_cell(Surface& surface, u32 column, u32 row, char value, u32 foreground, u32 background);
+    [[nodiscard]] u32 surface_pixel_color(const Surface& surface, u32 x, u32 y) const;
+    [[nodiscard]] u32 taskbar_surface_pixel_color(const Surface& surface, u32 x, u32 y, u32 width, u32 height) const;
     [[nodiscard]] Result<SurfaceId> taskbar_surface_at(i32 x, i32 y) const;
     [[nodiscard]] Rect work_area_bounds() const;
     [[nodiscard]] bool app_window_exists(TaskbarApp app) const;
@@ -247,7 +266,7 @@ class GuiCompositor final
     void record_window_event(WindowEventKind kind, SurfaceId id);
     void reset_surfaces();
 
-    driver::FramebufferDisplayDriver *display_{nullptr};
+    driver::FramebufferDisplayDriver* display_{nullptr};
     StaticVector<Surface, max_gui_surfaces> surfaces_{};
     std::array<u32, max_gui_surface_pixels> frame_pixels_{};
     GuiState state_{GuiState::stopped};

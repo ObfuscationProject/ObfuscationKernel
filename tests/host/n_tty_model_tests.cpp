@@ -17,15 +17,15 @@ using namespace ok::tty;
 namespace
 {
 usize checks{};
-#define CHECK(expression)                                                                                    \
-    do                                                                                                       \
-    {                                                                                                        \
-        ++checks;                                                                                            \
-        if (!(expression))                                                                                   \
-        {                                                                                                    \
-            std::fprintf(stderr, "n_tty check failed at line %d: %s\n", __LINE__, #expression);              \
-            return false;                                                                                    \
-        }                                                                                                    \
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "n_tty check failed at line %d: %s\n", __LINE__, #expression);                        \
+            return false;                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 using Tty = NTty<>;
@@ -43,34 +43,38 @@ constexpr bool constant_model()
     const usize copied = tty.preview(plan, out);
     const bool consumed = tty.consume(plan);
     const auto eof = tty.plan_read(termios, 16, false, false);
-    return received.consumed == 4 && received.became_readable && plan.copy == 3 && copied == 3 &&
-           out[2] == std::byte{'\n'} && consumed && eof.wait == NTty<64, 16>::ReadWait::none && eof.copy == 0 &&
-           eof.consume == 1 && tty.echo_pending() == 4; // "hi\r\n"
+    return received.consumed == 4 && received.became_readable && plan.copy == 3 && copied == 3
+           && out[2] == std::byte{'\n'} && consumed && eof.wait == NTty<64, 16>::ReadWait::none && eof.copy == 0
+           && eof.consume == 1 && tty.echo_pending() == 4; // "hi\r\n"
 }
+
 static_assert(constant_model());
-static_assert(NTty<64, 16>{}.plan_read(raw_pair_termios(), 1, true, false).wait ==
-              NTty<64, 16>::ReadWait::would_block);
+static_assert(NTty<64, 16>{}.plan_read(raw_pair_termios(), 1, true, false).wait == NTty<64, 16>::ReadWait::would_block);
 constinit Tty constant_initialized{};
 
-std::span<const std::byte> bytes(const std::string &text)
+std::span<const std::byte> bytes(const std::string& text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
-template <class T> std::string echo_of(T &tty)
+template <class T>
+std::string echo_of(T& tty)
 {
     std::string result(tty.echo_pending(), '\0');
-    tty.take_echo({reinterpret_cast<std::byte *>(result.data()), result.size()});
+    tty.take_echo({reinterpret_cast<std::byte*>(result.data()), result.size()});
     return result;
 }
 
-template <class T> std::string read_now(T &tty, const Termios &termios, usize count)
+template <class T>
+std::string read_now(T& tty, const Termios& termios, usize count)
 {
     const auto plan = tty.plan_read(termios, count, true, false);
     std::string result(plan.copy, '\0');
-    tty.preview(plan, {reinterpret_cast<std::byte *>(result.data()), result.size()});
+    tty.preview(plan, {reinterpret_cast<std::byte*>(result.data()), result.size()});
     if (!tty.consume(plan))
+    {
         return "<stale>";
+    }
     return result;
 }
 
@@ -86,17 +90,24 @@ bool defaults()
     const Termios standard = linux_std_termios();
     CHECK(standard.iflag == (iflag::icrnl | iflag::ixon) && standard.oflag == (oflag::opost | oflag::onlcr));
     CHECK(standard.cflag == (cflag::b38400 | cflag::cs8 | cflag::cread | cflag::hupcl));
-    CHECK(standard.lflag == (lflag::isig | lflag::icanon | lflag::echo | lflag::echoe | lflag::echok |
-                             lflag::echoctl | lflag::echoke | lflag::iexten));
-    CHECK(standard[Cc::intr] == 3 && standard[Cc::quit] == 0x1c && standard[Cc::erase] == 0x7f &&
-          standard[Cc::kill] == 0x15 && standard[Cc::eof] == 4 && standard[Cc::time] == 0 &&
-          standard[Cc::min] == 1 && standard[Cc::susp] == 0x1a && standard[Cc::werase] == 0x17 &&
-          standard[Cc::lnext] == 0x16 && standard[Cc::reprint] == 0x12 && standard[Cc::eol] == 0);
+    CHECK(
+        standard.lflag
+        == (lflag::isig | lflag::icanon | lflag::echo | lflag::echoe | lflag::echok | lflag::echoctl | lflag::echoke
+            | lflag::iexten)
+    );
+    CHECK(
+        standard[Cc::intr] == 3 && standard[Cc::quit] == 0x1c && standard[Cc::erase] == 0x7f
+        && standard[Cc::kill] == 0x15 && standard[Cc::eof] == 4 && standard[Cc::time] == 0 && standard[Cc::min] == 1
+        && standard[Cc::susp] == 0x1a && standard[Cc::werase] == 0x17 && standard[Cc::lnext] == 0x16
+        && standard[Cc::reprint] == 0x12 && standard[Cc::eol] == 0
+    );
     // /dev/ptmx pairs: tty_std_termios without HUPCL, as Linux unix98_pty_init.
     const Termios pty = linux_pty_termios();
     CHECK(pty.cflag == (cflag::b38400 | cflag::cs8 | cflag::cread) && output_baud(pty) == 38400);
-    CHECK(pty.iflag == standard.iflag && pty.oflag == standard.oflag && pty.lflag == standard.lflag &&
-          pty.cc == standard.cc && pty.line == 0);
+    CHECK(
+        pty.iflag == standard.iflag && pty.oflag == standard.oflag && pty.lflag == standard.lflag
+        && pty.cc == standard.cc && pty.line == 0
+    );
     const Termios raw = raw_pair_termios();
     CHECK(raw.iflag == 0 && raw.oflag == oflag::onlcr && raw.cflag == standard.cflag);
     CHECK(raw.lflag == (lflag::echoe | lflag::echok | lflag::echoctl | lflag::echoke));
@@ -212,12 +223,26 @@ bool lnext_and_reprint()
 {
     const Termios termios = cooked();
     Tty tty{};
-    tty.receive(termios, bytes("a\x16\x03" "b\x16\x7f"), 1, false);
+    tty.receive(
+        termios,
+        bytes(
+            "a\x16\x03"
+            "b\x16\x7f"
+        ),
+        1,
+        false
+    );
     CHECK(echo_of(tty) == "a^\b^Cb^\b^?" && tty.buffered() == 4);
     tty.receive(termios, bytes("\x12"), 1, false);
     CHECK(echo_of(tty) == "^R\r\na^Cb^?");
     tty.receive(termios, bytes("\n"), 1, false);
-    CHECK(read_now(tty, termios, 8) == std::string("a\x03" "b\x7f\n"));
+    CHECK(
+        read_now(tty, termios, 8)
+        == std::string(
+            "a\x03"
+            "b\x7f\n"
+        )
+    );
     echo_of(tty);
     // An ICANON change cancels a pending LNEXT (n_tty_set_termios).
     tty.receive(termios, bytes("\x16"), 1, false);
@@ -270,14 +295,32 @@ bool isig_and_flow()
     CHECK(received.signal_count == 1 && received.signals[0] == TerminalSignal::interrupt);
     CHECK(received.flush_peer_output && tty.buffered() == 0 && echo_of(tty) == "^C");
     received = tty.receive(termios, bytes("\x1c\x1a"), 4, false);
-    CHECK(received.signal_count == 2 && received.signals[0] == TerminalSignal::quit &&
-          received.signals[1] == TerminalSignal::suspend);
+    CHECK(
+        received.signal_count == 2 && received.signals[0] == TerminalSignal::quit
+        && received.signals[1] == TerminalSignal::suspend
+    );
     echo_of(tty);
     // NOFLSH keeps the input; no budget stops before the signal character.
     termios.lflag |= lflag::noflsh;
-    received = tty.receive(termios, bytes("ab\x03" "cd"), 0, false);
+    received = tty.receive(
+        termios,
+        bytes(
+            "ab\x03"
+            "cd"
+        ),
+        0,
+        false
+    );
     CHECK(received.consumed == 2 && received.signal_count == 0 && tty.buffered() == 2);
-    received = tty.receive(termios, bytes("\x03" "cd"), 1, false);
+    received = tty.receive(
+        termios,
+        bytes(
+            "\x03"
+            "cd"
+        ),
+        1,
+        false
+    );
     CHECK(received.consumed == 3 && received.signal_count == 1 && !received.flush_peer_output);
     CHECK(tty.buffered() == 4);
     // Without ISIG the characters are data.
@@ -330,7 +373,7 @@ bool output_processing()
     Termios termios = cooked();
     Tty tty{};
     std::array<std::byte, 64> out{};
-    const auto text = [&](usize count) { return std::string(reinterpret_cast<const char *>(out.data()), count); };
+    const auto text = [&](usize count) { return std::string(reinterpret_cast<const char*>(out.data()), count); };
     auto result = tty.process_output(termios, bytes("a\nb"), out);
     CHECK(result.consumed == 3 && text(result.produced) == "a\r\nb");
     // A byte is consumed only with its whole expansion.
@@ -385,7 +428,8 @@ bool vmin_vtime()
     Termios termios = raw_pair_termios();
     Tty tty{};
     using W = Tty::ReadWait;
-    const auto set = [&](u8 min, u8 time) {
+    const auto set = [&](u8 min, u8 time)
+    {
         termios[Cc::min] = min;
         termios[Cc::time] = time;
     };
@@ -448,7 +492,15 @@ bool switching_and_capacity()
     CHECK(received.consumed == 5000 && !received.dropped && tty.buffered() == 4096);
     CHECK(tty.room(bell) == 1 && tty.echo_pending() == 0);
     // The first erase takes back the newest byte and then erases one more.
-    tty.receive(bell, bytes("\x7f\x7f" "bb\n"), 1, false);
+    tty.receive(
+        bell,
+        bytes(
+            "\x7f\x7f"
+            "bb\n"
+        ),
+        1,
+        false
+    );
     CHECK(tty.buffered() == 4096 && tty.inq(bell) == 4096 && tty.room(bell) == 0);
     // With a complete line in a full buffer further input applies backpressure.
     received = tty.receive(bell, bytes("z"), 1, false);
@@ -494,17 +546,20 @@ bool echo_ring_and_sink()
     Tty tty{};
     tty.receive(termios, bytes(std::string(600, 'e')), 1, false);
     CHECK(tty.echo_pending() == 512 && tty.echo_discarded() == 88);
+
     struct Sink
     {
         std::string data;
         usize limit;
+
         usize put(std::span<const std::byte> part)
         {
             const usize take = part.size() < limit - data.size() ? part.size() : limit - data.size();
-            data.append(reinterpret_cast<const char *>(part.data()), take);
+            data.append(reinterpret_cast<const char*>(part.data()), take);
             return take;
         }
     } sink{{}, 100};
+
     static_assert(EchoSink<Sink>);
     CHECK(tty.drain_echo(sink) == 100 && tty.echo_pending() == 412);
     sink.limit = 10000;
@@ -565,28 +620,45 @@ struct Reference
         std::string content;
         bool eof{};
     };
+
     std::deque<Line> lines;
     std::string partial, echo;
     bool lnext{};
     unsigned signals{};
 
-    static bool control(unsigned char c) { return c < 0x20 || c == 0x7f; }
-    static bool word(unsigned char c) { return std::isalnum(c) || c == '_'; }
+    static bool control(unsigned char c)
+    {
+        return c < 0x20 || c == 0x7f;
+    }
+
+    static bool word(unsigned char c)
+    {
+        return std::isalnum(c) || c == '_';
+    }
+
     usize used() const
     {
         usize total = partial.size();
-        for (const auto &line : lines)
+        for (const auto& line : lines)
+        {
             total += line.content.size() + (line.eof ? 1 : 0);
+        }
         return total;
     }
-    void echo_raw(const Termios &t, char c)
+
+    void echo_raw(const Termios& t, char c)
     {
         if (c == '\n' && (t.oflag & oflag::opost) && (t.oflag & oflag::onlcr))
+        {
             echo += "\r\n";
+        }
         else
+        {
             echo += c;
+        }
     }
-    void echo_char(const Termios &t, unsigned char c)
+
+    void echo_char(const Termios& t, unsigned char c)
     {
         if ((t.lflag & lflag::echoctl) && control(c) && c != '\t')
         {
@@ -594,22 +666,34 @@ struct Reference
             echo += static_cast<char>(c ^ 0x40);
         }
         else
+        {
             echo_raw(t, static_cast<char>(c));
+        }
     }
-    void rubout(const Termios &t, unsigned char c)
+
+    void rubout(const Termios& t, unsigned char c)
     {
         const int count = control(c) ? ((t.lflag & lflag::echoctl) ? 2 : 0) : 1;
         for (int i = 0; i < count; ++i)
+        {
             echo += "\b \b";
+        }
     }
-    bool store(const Termios &t, unsigned char c, bool terminator, bool eof, int echo_mode)
+
+    bool store(const Termios& t, unsigned char c, bool terminator, bool eof, int echo_mode)
     {
         if (echo_mode == 1 && (t.lflag & lflag::echo))
+        {
             echo_char(t, c);
+        }
         if (echo_mode == 2 && (t.lflag & (lflag::echo | lflag::echonl)))
+        {
             echo_raw(t, '\n');
+        }
         if (!eof)
+        {
             partial += static_cast<char>(c);
+        }
         if (terminator)
         {
             lines.push_back({partial, eof});
@@ -617,23 +701,30 @@ struct Reference
         }
         return true;
     }
+
     // Returns false for backpressure. At 4095 bytes input waits while a line is
     // queued; otherwise a byte at 4096 first takes back the newest one (Linux
     // n_tty_receive_buf_common). IMAXBEL has no effect.
-    bool receive(const Termios &t, unsigned char c)
+    bool receive(const Termios& t, unsigned char c)
     {
         const bool echo_on = t.lflag & lflag::echo, ext = t.lflag & lflag::iexten;
         if (used() + 1 >= 4096)
         {
             if (!lines.empty())
+            {
                 return false;
+            }
             if (used() == 4096)
+            {
                 partial.pop_back();
+            }
         }
         if (lnext)
         {
             if (!store(t, c, false, false, 1))
+            {
                 return false;
+            }
             lnext = false;
             return true;
         }
@@ -647,24 +738,32 @@ struct Reference
                 echo.clear();
             }
             if (echo_on)
+            {
                 echo_char(t, c);
+            }
             return true;
         }
         if (c == '\r')
+        {
             c = '\n';
+        }
         if (c == 0x7f || c == 0x15 || (ext && c == 0x17))
         {
             if (partial.empty())
+            {
                 return true;
-            if (c == 0x15 && (!echo_on || !(t.lflag & lflag::echok) || !(t.lflag & lflag::echoke) ||
-                              !(t.lflag & lflag::echoe)))
+            }
+            if (c == 0x15
+                && (!echo_on || !(t.lflag & lflag::echok) || !(t.lflag & lflag::echoke) || !(t.lflag & lflag::echoe)))
             {
                 partial.clear();
                 if (echo_on)
                 {
                     echo_char(t, 0x15);
                     if (t.lflag & lflag::echok)
+                    {
                         echo_raw(t, '\n');
+                    }
                 }
                 return true;
             }
@@ -675,20 +774,30 @@ struct Reference
                 if (c == 0x17)
                 {
                     if (word(last))
+                    {
                         ++alnums;
+                    }
                     else if (alnums)
+                    {
                         break;
+                    }
                 }
                 partial.pop_back();
                 if (echo_on)
                 {
                     if (c == 0x7f && !(t.lflag & lflag::echoe))
+                    {
                         echo_char(t, 0x7f);
+                    }
                     else
+                    {
                         rubout(t, last);
+                    }
                 }
                 if (c == 0x7f)
+                {
                     break;
+                }
             }
             return true;
         }
@@ -696,7 +805,9 @@ struct Reference
         {
             lnext = true;
             if (echo_on && (t.lflag & lflag::echoctl))
+            {
                 echo += "^\b";
+            }
             return true;
         }
         if (ext && echo_on && c == 0x12)
@@ -704,26 +815,37 @@ struct Reference
             echo_char(t, c);
             echo_raw(t, '\n');
             for (const char p : partial)
+            {
                 echo_char(t, static_cast<unsigned char>(p));
+            }
             return true;
         }
         if (c == '\n')
+        {
             return store(t, '\n', true, false, 2);
+        }
         if (c == 4)
+        {
             return store(t, 0, true, true, 0);
+        }
         return store(t, c, false, false, 1);
     }
+
     // Nonblocking canonical read; nullopt when no complete line.
-    bool read(usize count, std::string &out)
+    bool read(usize count, std::string& out)
     {
         if (lines.empty())
+        {
             return false;
-        Line &line = lines.front();
+        }
+        Line& line = lines.front();
         const usize n = count < line.content.size() ? count : line.content.size();
         out = line.content.substr(0, n);
         line.content.erase(0, n);
         if (line.content.empty())
+        {
             lines.pop_front();
+        }
         return true;
     }
 };
@@ -744,11 +866,24 @@ bool differential(usize steps)
         {
             const u64 bits = random();
             termios.lflag = lflag::icanon;
-            const std::array<u32, 9> optional{lflag::echo, lflag::echoe, lflag::echok, lflag::echoke, lflag::echoctl,
-                                              lflag::noflsh, lflag::iexten, lflag::isig, lflag::echonl};
+            const std::array<u32, 9> optional{
+                lflag::echo,
+                lflag::echoe,
+                lflag::echok,
+                lflag::echoke,
+                lflag::echoctl,
+                lflag::noflsh,
+                lflag::iexten,
+                lflag::isig,
+                lflag::echonl
+            };
             for (usize index = 0; index < optional.size(); ++index)
+            {
                 if (bits >> index & 1)
+                {
                     termios.lflag |= optional[index];
+                }
+            }
             termios.iflag = iflag::icrnl | ((bits >> 12 & 1) ? iflag::imaxbel : 0);
         }
         if (step % 21000 == 0)
@@ -763,14 +898,18 @@ bool differential(usize steps)
         {
             // Some starving stretches type one endless line (no terminator,
             // signal or kill) to reach the canonical overflow drop.
-            const std::string &chars = starving && (step / 7000) % 6 == 5 ? long_line : alphabet;
+            const std::string& chars = starving && (step / 7000) % 6 == 5 ? long_line : alphabet;
             std::string input;
             for (usize count = 1 + random() % 6; count; --count)
+            {
                 input += chars[random() % chars.size()];
+            }
             const auto received = tty.receive(termios, bytes(input), 8, false);
             usize accepted = 0;
             while (accepted < input.size() && reference.receive(termios, static_cast<unsigned char>(input[accepted])))
+            {
                 ++accepted;
+            }
             CHECK(received.consumed == accepted);
         }
         else
@@ -783,7 +922,7 @@ bool differential(usize steps)
             if (ready)
             {
                 std::string got(plan.copy, '\0');
-                tty.preview(plan, {reinterpret_cast<std::byte *>(got.data()), got.size()});
+                tty.preview(plan, {reinterpret_cast<std::byte*>(got.data()), got.size()});
                 CHECK(got == expected && tty.consume(plan));
             }
         }
@@ -792,8 +931,10 @@ bool differential(usize steps)
         CHECK(tty.buffered() == reference.used());
         CHECK(tty.poll_readable(termios) == !reference.lines.empty());
         usize pending = 0;
-        for (const auto &line : reference.lines)
+        for (const auto& line : reference.lines)
+        {
             pending += line.content.size();
+        }
         CHECK(tty.inq(termios) == pending);
         peak = std::max(peak, tty.buffered());
     }
@@ -813,8 +954,10 @@ bool raw_equivalence(usize steps)
         if (random() % 2)
         {
             std::string input(random() % 700, '\0');
-            for (auto &c : input)
+            for (auto& c : input)
+            {
                 c = static_cast<char>(random());
+            }
             const bool was_empty = fifo.empty();
             const auto received = tty.receive(termios, bytes(input), 0, false);
             const usize accepted = input.size() < 4096 - fifo.size() ? input.size() : 4096 - fifo.size();
@@ -828,15 +971,23 @@ bool raw_equivalence(usize steps)
             const bool nonblocking = random() % 2;
             const auto plan = tty.plan_read(termios, count, nonblocking, false);
             if (fifo.empty())
+            {
                 CHECK(plan.wait == (nonblocking ? Tty::ReadWait::would_block : Tty::ReadWait::input));
+            }
             else
             {
                 const usize take = count < fifo.size() ? count : fifo.size();
                 std::string got(plan.copy, '\0');
-                tty.preview(plan, {reinterpret_cast<std::byte *>(got.data()), got.size()});
+                tty.preview(plan, {reinterpret_cast<std::byte*>(got.data()), got.size()});
                 CHECK(plan.wait == Tty::ReadWait::none && got.size() == take);
-                CHECK(std::equal(got.begin(), got.end(), fifo.begin(),
-                                 [](char a, unsigned char b) { return static_cast<unsigned char>(a) == b; }));
+                CHECK(
+                    std::equal(
+                        got.begin(),
+                        got.end(),
+                        fifo.begin(),
+                        [](char a, unsigned char b) { return static_cast<unsigned char>(a) == b; }
+                    )
+                );
                 CHECK(tty.consume(plan));
                 fifo.erase(fifo.begin(), fifo.begin() + static_cast<long>(take));
             }
@@ -848,9 +999,12 @@ bool raw_equivalence(usize steps)
     // Output is untouched with OPOST clear.
     std::string all(256, '\0');
     for (usize index = 0; index < all.size(); ++index)
+    {
         all[index] = static_cast<char>(index);
+    }
     std::string out(256, '\0');
-    const auto written = tty.process_output(termios, bytes(all), {reinterpret_cast<std::byte *>(out.data()), out.size()});
+    const auto written =
+        tty.process_output(termios, bytes(all), {reinterpret_cast<std::byte*>(out.data()), out.size()});
     CHECK(written.consumed == 256 && written.produced == 256 && out == all);
     return true;
 }
@@ -860,16 +1014,29 @@ int main()
 {
     constexpr usize steps = 100000;
     if (!defaults() || !canonical_lines_and_eof() || !erase_kill_werase_echo() || !lnext_and_reprint())
+    {
         return 1;
+    }
     if (!utf8_erase() || !isig_and_flow() || !input_mapping() || !output_processing() || !vmin_vtime())
+    {
         return 1;
-    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !differential(steps) || !raw_equivalence(steps))
+    }
+    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !differential(steps)
+        || !raw_equivalence(steps))
+    {
         return 1;
+    }
     if (constant_initialized.buffered() != 0)
+    {
         return 1;
+    }
     std::printf("n_tty checks=%zu\n", checks);
-    std::printf("N_TTY_MODEL_PASS canonical=%zu echo=%zu model_steps=%zu utf8_erase=1 isig=1 vmin_vtime=1 opost=1 "
-                "raw_equivalence=1 constexpr=1 guest=0\n",
-                Tty::read_capacity, Tty::echo_capacity, steps);
+    std::printf(
+        "N_TTY_MODEL_PASS canonical=%zu echo=%zu model_steps=%zu utf8_erase=1 isig=1 vmin_vtime=1 opost=1 "
+        "raw_equivalence=1 constexpr=1 guest=0\n",
+        Tty::read_capacity,
+        Tty::echo_capacity,
+        steps
+    );
     return 0;
 }

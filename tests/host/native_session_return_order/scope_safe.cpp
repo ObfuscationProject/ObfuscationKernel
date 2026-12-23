@@ -6,6 +6,7 @@
 #include "../ext4_direct_read_scope_tests.cpp"
 #undef main
 #pragma GCC diagnostic pop
+
 int main()
 {
     successful_paused_prefix();

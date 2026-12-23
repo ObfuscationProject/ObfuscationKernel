@@ -14,40 +14,71 @@ using Cache = MetadataBuffers<2, 1024, 2>;
 using Session = Cache::Registry::Session;
 
 usize checks{};
-#define CHECK(...) do { ++checks; if (!(__VA_ARGS__)) { \
-    std::fprintf(stderr, "metadata Session invalidation:%d: %s\n", __LINE__, #__VA_ARGS__); \
-    std::abort(); \
-} } while (false)
+#define CHECK(...)                                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(__VA_ARGS__))                                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "metadata Session invalidation:%d: %s\n", __LINE__, #__VA_ARGS__);                    \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 struct Disk final : driver::BlockDevice
 {
     usize reads{}, writes{}, flushes{};
-    driver::BlockGeometry geometry() const override { return {64, 512, true}; }
+
+    driver::BlockGeometry geometry() const override
+    {
+        return {64, 512, true};
+    }
+
     Status read_blocks(u64, std::span<std::byte> out) override
     {
         ++reads;
-        for (auto &value : out) value = std::byte{0x5a};
+        for (auto& value : out)
+        {
+            value = std::byte{0x5a};
+        }
         return {};
     }
+
     Status write_blocks(u64, std::span<const std::byte>) override
-    { ++writes; return Status::denied("unexpected metadata write"); }
+    {
+        ++writes;
+        return Status::denied("unexpected metadata write");
+    }
+
     Status flush() override
-    { ++flushes; return Status::denied("unexpected metadata flush"); }
+    {
+        ++flushes;
+        return Status::denied("unexpected metadata flush");
+    }
 };
 
 struct CaptureGuard
 {
-    Session *session{};
-    Status begin_read(Session &value, u64, usize)
-    { session = &value; return {}; }
-    Status finish_read(Session &, Status result) { return result; }
+    Session* session{};
+
+    Status begin_read(Session& value, u64, usize)
+    {
+        session = &value;
+        return {};
+    }
+
+    Status finish_read(Session&, Status result)
+    {
+        return result;
+    }
 };
 
 struct RefusalGuard
 {
     bool quarantine{};
     usize calls{};
-    Status begin_read(Session &session, u64, usize)
+
+    Status begin_read(Session& session, u64, usize)
     {
         ++calls;
         if (quarantine)
@@ -57,7 +88,11 @@ struct RefusalGuard
         }
         return Status::overflow("injected route accounting refusal");
     }
-    Status finish_read(Session &, Status result) { return result; }
+
+    Status finish_read(Session&, Status result)
+    {
+        return result;
+    }
 };
 
 void external_abort_denies_cached_data()

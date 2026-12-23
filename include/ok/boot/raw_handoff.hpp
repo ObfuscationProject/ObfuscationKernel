@@ -24,15 +24,17 @@ struct Arm32EntryState
     u32 cpsr{}, sctlr{}, mpidr{};
     bool captured{};
 };
-[[nodiscard]] const Arm32EntryState &arm32_entry_state() noexcept;
-[[nodiscard]] inline bool valid_arm32_entry(const Arm32EntryState &state)
+
+[[nodiscard]] const Arm32EntryState& arm32_entry_state() noexcept;
+
+[[nodiscard]] inline bool valid_arm32_entry(const Arm32EntryState& state)
 {
-    return state.captured && (state.cpsr & 0x23f) == 0x13 &&
-           (state.sctlr & 0x02000005) == 0 && (state.mpidr & 0x00ffffff) == 0;
+    return state.captured && (state.cpsr & 0x23f) == 0x13 && (state.sctlr & 0x02000005) == 0
+           && (state.mpidr & 0x00ffffff) == 0;
 }
 
 // Capture completes before any secondary CPU or consumer can access this view.
-[[nodiscard]] const RawBootHandoff &raw_boot_handoff() noexcept;
+[[nodiscard]] const RawBootHandoff& raw_boot_handoff() noexcept;
 
 } // namespace ok::boot
 

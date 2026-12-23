@@ -26,9 +26,15 @@
 using namespace ok;
 using namespace ok::fs;
 
-#define CHECK(...) do { if (!(__VA_ARGS__)) { \
-    std::fprintf(stderr, "provider gate:%d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
-} } while (false)
+#define CHECK(...)                                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(__VA_ARGS__))                                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "provider gate:%d: %s\n", __LINE__, #__VA_ARGS__);                                    \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 namespace
 {
@@ -36,9 +42,17 @@ namespace
 // CPU inside its next callback (while it owns the gate) until released.
 class Disk final : public driver::BlockDevice
 {
-  public:
-    Disk() : bytes(512 * 256) {}
-    driver::BlockGeometry geometry() const override { return {bytes.size() / 512, 512, true}; }
+public:
+    Disk()
+        : bytes(512 * 256)
+    {
+    }
+
+    driver::BlockGeometry geometry() const override
+    {
+        return {bytes.size() / 512, 512, true};
+    }
+
     Status read_blocks(u64 first, std::span<std::byte> output) override
     {
         enter();
@@ -46,6 +60,7 @@ class Disk final : public driver::BlockDevice
         leave();
         return {};
     }
+
     Status write_blocks(u64 first, std::span<const std::byte> input) override
     {
         enter();
@@ -54,7 +69,11 @@ class Disk final : public driver::BlockDevice
         leave();
         return {};
     }
-    Status flush() override { return {}; }
+
+    Status flush() override
+    {
+        return {};
+    }
 
     std::vector<std::byte> bytes;
     std::atomic<int> inside{0};
@@ -62,14 +81,17 @@ class Disk final : public driver::BlockDevice
     std::atomic<usize> writes{0};
     std::atomic<u32> hold_cpu{0};
     std::atomic<bool> held{false}, go{false};
-    SimpleDiskFileSystem *fs{};
+    SimpleDiskFileSystem* fs{};
     std::atomic<bool> reentry_busy{false};
     std::atomic<usize> owner_depth{~usize{0}};
 
-  private:
+private:
     void enter()
     {
-        if (inside.fetch_add(1) != 0) overlap = true;
+        if (inside.fetch_add(1) != 0)
+        {
+            overlap = true;
+        }
         if (hold_cpu.load() == static_cast<u32>(smp::current_cpu()) + 1)
         {
             hold_cpu = 0;
@@ -77,16 +99,26 @@ class Disk final : public driver::BlockDevice
             reentry_busy = !nested && nested.status().code() == StatusCode::busy;
             owner_depth = smp::lock_debug_depth(smp::current_cpu());
             held = true;
-            while (!go.load()) std::this_thread::yield();
+            while (!go.load())
+            {
+                std::this_thread::yield();
+            }
         }
     }
-    void leave() { inside.fetch_sub(1); }
+
+    void leave()
+    {
+        inside.fetch_sub(1);
+    }
 };
 
 std::vector<std::byte> pattern(u8 seed, usize size)
 {
     std::vector<std::byte> out(size);
-    for (usize index = 0; index < size; ++index) out[index] = static_cast<std::byte>(seed + index);
+    for (usize index = 0; index < size; ++index)
+    {
+        out[index] = static_cast<std::byte>(seed + index);
+    }
     return out;
 }
 
@@ -99,7 +131,8 @@ void concurrent_io()
     CHECK(fs->mount(disk));
     CHECK(fs->create("one", NodeType::regular) && fs->create("two", NodeType::regular));
     std::atomic<usize> served{0};
-    const auto worker = [&](smp::CpuId cpu, const char *name, u8 seed) {
+    const auto worker = [&](smp::CpuId cpu, const char* name, u8 seed)
+    {
         const smp::ScopedHostedCpu hosted(cpu);
         for (usize round = 0; round < 400; ++round)
         {
@@ -129,21 +162,33 @@ void owner_and_waiter()
     CHECK(fs->mount(disk));
     CHECK(fs->create("file", NodeType::regular));
     disk.hold_cpu = 3 + 1;
-    std::thread owner([&] {
-        const smp::ScopedHostedCpu cpu(3);
-        CHECK(fs->write_file("file", pattern(9, 100)));
-    });
-    while (!disk.held.load()) std::this_thread::yield();
+    std::thread owner(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(3);
+            CHECK(fs->write_file("file", pattern(9, 100)));
+        }
+    );
+    while (!disk.held.load())
+    {
+        std::this_thread::yield();
+    }
     CHECK(disk.reentry_busy.load() && fs->gate_.owner() == 3 + 1);
     CHECK(disk.owner_depth.load() == (smp::lock_debug_enabled ? 1u : 0u));
     std::atomic<bool> served{false};
-    std::thread waiter([&] {
-        const smp::ScopedHostedCpu cpu(4);
-        auto metadata = fs->stat("file");
-        CHECK(metadata && metadata.value().size == 100);
-        served = true;
-    });
-    while ((smp::cpu_mode(4) & smp::cpu_mode_spinning) == 0) std::this_thread::yield();
+    std::thread waiter(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(4);
+            auto metadata = fs->stat("file");
+            CHECK(metadata && metadata.value().size == 100);
+            served = true;
+        }
+    );
+    while ((smp::cpu_mode(4) & smp::cpu_mode_spinning) == 0)
+    {
+        std::this_thread::yield();
+    }
     CHECK(!served.load() && fs->gate_.owner() == 3 + 1);
     disk.go = true;
     owner.join();
@@ -157,7 +202,10 @@ void owner_and_waiter()
 // an order violation after the mm gate's rank.
 void recorded_rank()
 {
-    if constexpr (!smp::lock_debug_enabled) return;
+    if constexpr (!smp::lock_debug_enabled)
+    {
+        return;
+    }
     Disk disk;
     auto fs = std::make_unique<SimpleDiskFileSystem>();
     disk.fs = fs.get();
@@ -183,12 +231,15 @@ void recorded_rank()
 }
 } // namespace
 
-int main(int argc, char **)
+int main(int argc, char**)
 {
     CHECK(argc == 2);
     concurrent_io();
     owner_and_waiter();
     recorded_rank();
-    std::printf("OK_PROVIDER_GATE scope=model provider=simplefs lock_debug=%s: concurrent I/O, re-entry busy, "
-                "waiter SPINNING, fs_provider rank\n", smp::lock_debug_enabled ? "on" : "off");
+    std::printf(
+        "OK_PROVIDER_GATE scope=model provider=simplefs lock_debug=%s: concurrent I/O, re-entry busy, "
+        "waiter SPINNING, fs_provider rank\n",
+        smp::lock_debug_enabled ? "on" : "off"
+    );
 }

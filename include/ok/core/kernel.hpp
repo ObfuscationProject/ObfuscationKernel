@@ -14,9 +14,9 @@
 #include "ok/ipc/ipc.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/memory/physical_map.hpp"
-#include "ok/net/net.hpp"
-#include "ok/net/native_udp.hpp"
 #include "ok/net/native_tcp_ethernet.hpp"
+#include "ok/net/native_udp.hpp"
+#include "ok/net/net.hpp"
 #include "ok/net/tcp_stream_checked.hpp"
 #include "ok/net/transmit_backlog.hpp"
 #include "ok/posix/posix.hpp"
@@ -49,11 +49,11 @@ struct KernelConfig
     // Normalized discovered boot memory in physical addresses; the caller owns
     // it. Freestanding boots require a product-grade map. Null selects the
     // synthetic map that only hosted model builds provide.
-    const memory::PhysicalMemoryMap *physical_memory{nullptr};
+    const memory::PhysicalMemoryMap* physical_memory{nullptr};
     uptr direct_map_offset{0}; // Frame address = physical + offset (MIPS KSEG0).
     usize timer_hz{1000};
     KernelModuleModes modes{};
-    KernelExtension *extension{nullptr}; // Optional statically linked distribution extension; caller owns lifetime.
+    KernelExtension* extension{nullptr}; // Optional statically linked distribution extension; caller owns lifetime.
 };
 
 struct KernelTestReport
@@ -102,7 +102,7 @@ struct KernelTestReport
 
 class Kernel final
 {
-  public:
+public:
     Kernel();
     ~Kernel();
 
@@ -121,15 +121,24 @@ class Kernel final
     // the net_stack lock; when the NIC would block it is queued for the
     // network poller, and a full queue refuses it (no_space, ENOBUFS).
     Status transmit_datagram(std::span<const std::byte> frame);
-    [[nodiscard]] const net::TransmitBacklog<> &transmit_backlog() const { return transmit_backlog_; }
+
+    [[nodiscard]] const net::TransmitBacklog<>& transmit_backlog() const
+    {
+        return transmit_backlog_;
+    }
+
     Status activate_native_tcp();
     // Configures the link once: the distribution's interface configuration
     // when it has one, else its static link.
     Status activate_network();
     Result<u64> native_tcp_now();
     Result<u32> native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer);
-    Result<sched::ProcessId> create_ui_process(std::string_view name, uptr entry, uptr stack_top,
-                                               user::Credentials credentials);
+    Result<sched::ProcessId> create_ui_process(
+        std::string_view name,
+        uptr entry,
+        uptr stack_top,
+        user::Credentials credentials
+    );
     Status open_file_manager(std::string_view path, bool foreground_shell_child = false);
     Status close_file_manager();
     Status open_task_manager(bool foreground_shell_child = false, std::string_view program_name = "task-manager");
@@ -148,68 +157,85 @@ class Kernel final
     {
         return booted_;
     }
+
     [[nodiscard]] usize debug_test_points_run() const
     {
         return debug_test_points_run_;
     }
-    [[nodiscard]] const KernelTestReport &test_report() const
+
+    [[nodiscard]] const KernelTestReport& test_report() const
     {
         return test_report_;
     }
-    [[nodiscard]] arch::ArchOperations &arch()
+
+    [[nodiscard]] arch::ArchOperations& arch()
     {
         return *arch_;
     }
-    [[nodiscard]] interrupt::InterruptDispatcher &interrupts()
+
+    [[nodiscard]] interrupt::InterruptDispatcher& interrupts()
     {
         return interrupts_;
     }
-    [[nodiscard]] memory::MemoryManager &memory()
+
+    [[nodiscard]] memory::MemoryManager& memory()
     {
         return memory_;
     }
-    [[nodiscard]] sched::Scheduler &scheduler()
+
+    [[nodiscard]] sched::Scheduler& scheduler()
     {
         return scheduler_;
     }
-    [[nodiscard]] smp::CpuTopology &topology()
+
+    [[nodiscard]] smp::CpuTopology& topology()
     {
         return topology_;
     }
-    [[nodiscard]] ipc::IpcRouter &ipc()
+
+    [[nodiscard]] ipc::IpcRouter& ipc()
     {
         return ipc_;
     }
-    [[nodiscard]] syscall::Table &syscalls()
+
+    [[nodiscard]] syscall::Table& syscalls()
     {
         return syscalls_;
     }
-    [[nodiscard]] driver::DriverManager &drivers()
+
+    [[nodiscard]] driver::DriverManager& drivers()
     {
         return drivers_;
     }
-    [[nodiscard]] driver::ConsoleDriver &console()
+
+    [[nodiscard]] driver::ConsoleDriver& console()
     {
         return console_driver_;
     }
-    [[nodiscard]] driver::FramebufferDisplayDriver &display()
+
+    [[nodiscard]] driver::FramebufferDisplayDriver& display()
     {
         return display_driver_;
     }
-    [[nodiscard]] driver::VirtioGpuPciDisplayDriver &virtio_gpu()
+
+    [[nodiscard]] driver::VirtioGpuPciDisplayDriver& virtio_gpu()
     {
         return virtio_gpu_driver_;
     }
-    [[nodiscard]] gui::GuiModule &gui()
+
+    [[nodiscard]] gui::GuiModule& gui()
     {
         return gui_module_;
     }
-    [[nodiscard]] KernelExtension *extension()
+
+    [[nodiscard]] KernelExtension* extension()
     {
         return config_.extension;
     }
+
     Status start_extension();
-    [[nodiscard]] apps::KernelFileManager &file_manager()
+
+    [[nodiscard]] apps::KernelFileManager& file_manager()
     {
         if (active_file_manager_index_ < file_managers_.size())
         {
@@ -217,7 +243,8 @@ class Kernel final
         }
         return inactive_file_manager_;
     }
-    [[nodiscard]] apps::KernelTaskManager &task_manager()
+
+    [[nodiscard]] apps::KernelTaskManager& task_manager()
     {
         if (active_task_manager_index_ < task_managers_.size())
         {
@@ -225,94 +252,143 @@ class Kernel final
         }
         return inactive_task_manager_;
     }
-    [[nodiscard]] ModuleManager &kernel_modules()
+
+    [[nodiscard]] ModuleManager& kernel_modules()
     {
         return kernel_modules_;
     }
-    [[nodiscard]] driver::VirtioBlockDriver &virtio_block()
+
+    [[nodiscard]] driver::VirtioBlockDriver& virtio_block()
     {
         return virtio_block_driver_;
     }
-    [[nodiscard]] driver::KeyboardDriver &keyboard()
+
+    [[nodiscard]] driver::KeyboardDriver& keyboard()
     {
         return keyboard_driver_;
     }
-    [[nodiscard]] driver::Ps2MouseDriver &mouse()
+
+    [[nodiscard]] driver::Ps2MouseDriver& mouse()
     {
         return mouse_driver_;
     }
-    [[nodiscard]] driver::PciBusDriver &pci()
+
+    [[nodiscard]] driver::PciBusDriver& pci()
     {
         return pci_bus_driver_;
     }
-    [[nodiscard]] driver::UsbXhciControllerDriver &usb()
+
+    [[nodiscard]] driver::UsbXhciControllerDriver& usb()
     {
         return usb_xhci_driver_;
     }
-    [[nodiscard]] driver::UsbHidKeyboardDriver &usb_keyboard()
+
+    [[nodiscard]] driver::UsbHidKeyboardDriver& usb_keyboard()
     {
         return usb_keyboard_driver_;
     }
-    [[nodiscard]] driver::UsbHidMouseDriver &usb_mouse()
+
+    [[nodiscard]] driver::UsbHidMouseDriver& usb_mouse()
     {
         return usb_mouse_driver_;
     }
-    [[nodiscard]] driver::BlockDevice &disk()
+
+    [[nodiscard]] driver::BlockDevice& disk()
     {
-        return virtio_block_driver_.bound() ? static_cast<driver::BlockDevice &>(virtio_block_driver_)
-                                            : static_cast<driver::BlockDevice &>(ram_block_driver_);
+        return virtio_block_driver_.bound() ? static_cast<driver::BlockDevice&>(virtio_block_driver_)
+                                            : static_cast<driver::BlockDevice&>(ram_block_driver_);
     }
+
     [[nodiscard]] std::string_view disk_name() const
     {
         return virtio_block_driver_.bound() ? virtio_block_driver_.name() : ram_block_driver_.name();
     }
-    [[nodiscard]] fs::VirtualFileSystem &vfs()
+
+    [[nodiscard]] fs::VirtualFileSystem& vfs()
     {
         return vfs_;
     }
-    [[nodiscard]] fs::SimpleDiskFileSystem &simplefs()
+
+    [[nodiscard]] fs::SimpleDiskFileSystem& simplefs()
     {
         return simplefs_;
     }
-    [[nodiscard]] net::NetworkStack &network()
+
+    [[nodiscard]] net::NetworkStack& network()
     {
         return network_;
     }
-    [[nodiscard]] net::NativeUdpService &native_udp() { return native_udp_; }
-    [[nodiscard]] net::EthernetInterface &network_interface() { return network_interface_; }
-    [[nodiscard]] const net::NativeUdpExecutor &native_udp_executor() const { return native_udp_executor_; }
-    [[nodiscard]] net::NativeTcpStreamService &native_tcp() { return native_tcp_; }
-    [[nodiscard]] net::TcpStreamOperations &native_tcp_operations() { return native_tcp_operations_; }
-    [[nodiscard]] net::TcpStreamWaits &native_tcp_waits() { return native_tcp_waits_; }
-    [[nodiscard]] const net::NativeTcpEthernetExecutor &native_ethernet_executor() const { return native_ethernet_executor_; }
-    [[nodiscard]] posix::PosixService &posix()
+
+    [[nodiscard]] net::NativeUdpService& native_udp()
+    {
+        return native_udp_;
+    }
+
+    [[nodiscard]] net::EthernetInterface& network_interface()
+    {
+        return network_interface_;
+    }
+
+    [[nodiscard]] const net::NativeUdpExecutor& native_udp_executor() const
+    {
+        return native_udp_executor_;
+    }
+
+    [[nodiscard]] net::NativeTcpStreamService& native_tcp()
+    {
+        return native_tcp_;
+    }
+
+    [[nodiscard]] net::TcpStreamOperations& native_tcp_operations()
+    {
+        return native_tcp_operations_;
+    }
+
+    [[nodiscard]] net::TcpStreamWaits& native_tcp_waits()
+    {
+        return native_tcp_waits_;
+    }
+
+    [[nodiscard]] const net::NativeTcpEthernetExecutor& native_ethernet_executor() const
+    {
+        return native_ethernet_executor_;
+    }
+
+    [[nodiscard]] posix::PosixService& posix()
     {
         return posix_;
     }
-    [[nodiscard]] user::UserSpaceManager &user_space()
+
+    [[nodiscard]] user::UserSpaceManager& user_space()
     {
         return user_space_;
     }
-    [[nodiscard]] KernelDebugShell &debug_shell()
+
+    [[nodiscard]] KernelDebugShell& debug_shell()
     {
         return debug_shell_;
     }
+
     [[nodiscard]] SystemPowerAction power_action() const
     {
         return power_action_;
     }
 
-  private:
+private:
     Status retire_native_link(Status cause);
     Status refresh_extension(bool focus);
     Status extension_surface_action(gui::SurfaceId surface, ExtensionSurfaceAction action);
-    Status register_builtin_interrupts(driver::TimerDriver &timer);
-    Status register_builtin_syscalls(posix::PosixService &posix);
+    Status register_builtin_interrupts(driver::TimerDriver& timer);
+    Status register_builtin_syscalls(posix::PosixService& posix);
     Status ensure_kernel_log_file();
     Status append_kernel_log_line(std::string_view line);
     Status log_boot_line(std::string_view line);
-    Status log_daemon_restart(std::string_view kind, std::string_view process_name, sched::ProcessId previous_pid,
-                              sched::ProcessId pid);
+    Status log_daemon_restart(
+        std::string_view kind,
+        std::string_view process_name,
+        sched::ProcessId previous_pid,
+        sched::ProcessId pid
+    );
     Status run_ext4_test();
     Status handle_gui_window_event(gui::WindowEvent event);
     Status handle_gui_close_request(gui::SurfaceId surface);
@@ -361,7 +437,7 @@ class Kernel final
     u64 task_manager_next_refresh_tick_{0};
     KernelTestReport test_report_{};
     KernelConfig config_{};
-    arch::ArchOperations *arch_{nullptr};
+    arch::ArchOperations* arch_{nullptr};
     driver::ConsoleDriver console_driver_{};
     driver::TimerDriver timer_driver_{};
     driver::NullBlockDriver null_block_driver_{};

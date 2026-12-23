@@ -55,20 +55,22 @@
 
 #define OK_INPUT_DEVICE_NAME_CAPACITY 32U
 
-struct ok_input_event {
+struct ok_input_event
+{
     uint64_t timestamp_ns; /* CLOCK_MONOTONIC when the kernel took it from the driver */
     uint16_t type;         /* OK_INPUT_TYPE_* */
     uint16_t code;         /* key code or axis */
     int32_t value;         /* 0/1/2 for keys, delta for REL, position for ABS */
 };
 
-struct ok_input_device_info {
+struct ok_input_device_info
+{
     uint32_t size;         /* sizeof(struct ok_input_device_info) */
     uint32_t version;      /* OK_INPUT_UAPI_VERSION */
     uint32_t capabilities; /* bit (1 << OK_INPUT_TYPE_*) per event type */
     uint32_t queue_capacity;
-    uint32_t dropped;      /* events dropped since the device was attached */
-    uint32_t queued;       /* events waiting to be read */
+    uint32_t dropped; /* events dropped since the device was attached */
+    uint32_t queued;  /* events waiting to be read */
     uint32_t reserved[2];
     char name[OK_INPUT_DEVICE_NAME_CAPACITY]; /* the driver's device, e.g. "virtio-input0" */
 };
@@ -77,9 +79,10 @@ struct ok_input_device_info {
  * and axis; the kernel fills the rest: positions run from minimum to maximum,
  * both included and minimum < maximum. ENOENT: the device does not report
  * the axis. No lease is needed. A kernel older than 0.19.0 answers ENOTTY. */
-struct ok_input_axis_info {
-    uint32_t size;        /* sizeof(struct ok_input_axis_info) */
-    uint32_t axis;        /* in: OK_INPUT_ABS_* */
+struct ok_input_axis_info
+{
+    uint32_t size; /* sizeof(struct ok_input_axis_info) */
+    uint32_t axis; /* in: OK_INPUT_ABS_* */
     int32_t minimum;
     int32_t maximum;
     uint32_t resolution;  /* units per millimetre, 0 when the device does not say */
@@ -95,12 +98,13 @@ struct ok_input_axis_info {
  * rescue console takes the displays back. */
 #define OK_SEAT_UAPI_VERSION 1
 
-struct ok_seat_lease {
-    uint32_t size;        /* sizeof(struct ok_seat_lease) */
-    uint32_t version;     /* OK_SEAT_UAPI_VERSION */
-    uint32_t seat;        /* 0 = seat0, the only seat */
-    uint32_t flags;       /* reserved, must be 0 */
-    uint64_t generation;  /* out: lease generation, increases with every acquisition */
+struct ok_seat_lease
+{
+    uint32_t size;       /* sizeof(struct ok_seat_lease) */
+    uint32_t version;    /* OK_SEAT_UAPI_VERSION */
+    uint32_t seat;       /* 0 = seat0, the only seat */
+    uint32_t flags;      /* reserved, must be 0 */
+    uint64_t generation; /* out: lease generation, increases with every acquisition */
 };
 
 #define OK_SEAT_IOC_ACQUIRE 0x6f530001U

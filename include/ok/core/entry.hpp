@@ -6,11 +6,11 @@
 namespace ok
 {
 
-using KernelDebugWrite = void (*)(void *context, std::string_view text);
+using KernelDebugWrite = void (*)(void* context, std::string_view text);
 
 struct KernelDebugSink
 {
-    void *context{};
+    void* context{};
     KernelDebugWrite write{};
 
     void emit(std::string_view text) const
@@ -35,7 +35,7 @@ struct KernelEntryConfig
     KernelDebugSink debug{};
     // Secondary-CPU bring-up, run once after the kernel booted and before the
     // debug report; null where nothing starts secondaries (hosted models).
-    Status (*start_secondary_cpus)(Kernel &kernel){};
+    Status (*start_secondary_cpus)(Kernel& kernel){};
 };
 
 struct KernelEntryResult
@@ -46,7 +46,7 @@ struct KernelEntryResult
     u64 display_checksum{};
 };
 
-Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *result = nullptr);
+Status ok_kernel_entry(const KernelEntryConfig& config, KernelEntryResult* result = nullptr);
 Result<std::string_view> ok_debug_shell_execute(std::string_view command);
 Status ok_debug_shell_show_gui();
 Status ok_debug_shell_close_gui();
@@ -63,7 +63,7 @@ Status ok_gui_close_debug_surfaces();
 Status ok_start_boot_extension();
 Status ok_start_userland(fs::BootArchive archive);
 class NativeShutdownBoundary;
-Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary &);
+Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary&);
 bool ok_step_userland();
 Status ok_poll_network();
 Status ok_userland_status();
@@ -76,6 +76,6 @@ bool ok_debug_shell_gui_open();
 inline constexpr int ok_input_open_shell = 0x1001;
 inline constexpr int ok_input_open_file_manager = 0x1002;
 
-extern "C" int ok_kernel_main(const KernelEntryConfig *config);
+extern "C" int ok_kernel_main(const KernelEntryConfig* config);
 
 } // namespace ok

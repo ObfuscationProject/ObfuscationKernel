@@ -311,6 +311,7 @@ struct ok_sockaddr_un
     uint16_t family;
     char path[OK_UNIX_PATH_CAPACITY];
 };
+
 struct ok_ucred
 {
     int32_t pid;
@@ -325,6 +326,7 @@ struct ok_sockaddr_in
     uint8_t address[4];
     uint8_t reserved[8];
 };
+
 // Linux sockaddr_in6 byte layout. Input flowinfo and scope_id are ignored;
 // output scope_id is 1 for a link-local address (the one interface), else 0.
 struct ok_sockaddr_in6
@@ -335,6 +337,7 @@ struct ok_sockaddr_in6
     uint8_t address[16];
     uint32_t scope_id;
 };
+
 typedef uint32_t ok_socklen_t; // Native accept address capacity and full output size.
 
 #define OK_O_RDONLY 0x0000U
@@ -462,12 +465,14 @@ struct ok_msghdr
     uintptr_t control_length;
     uint32_t flags;
 };
+
 struct ok_cmsghdr
 {
     uintptr_t length;
     int32_t level;
     int32_t type;
 };
+
 #define OK_CMSG_ALIGN(length) (((length) + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1))
 #define OK_CMSG_LEN(length) (sizeof(struct ok_cmsghdr) + (length))
 #define OK_CMSG_SPACE(length) (sizeof(struct ok_cmsghdr) + OK_CMSG_ALIGN(length))

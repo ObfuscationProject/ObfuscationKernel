@@ -5,6 +5,7 @@
 // and CPU time on a stepped clock. Hosted model only; no guest claim.
 #include "ok/fs/procfs.hpp"
 #include "ok/posix/posix.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -13,8 +14,16 @@
 
 using namespace ok;
 static usize checks{};
-#define CHECK(expression) do { ++checks; if (!static_cast<bool>(expression)) { \
-    std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression); std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(expression))                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression);                                               \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 namespace
 {
@@ -25,96 +34,158 @@ struct Model
     std::array<fs::ProcProcess, 80> processes{};
     usize count{};
     u64 self{1};
-    fs::ProcSystem system{.uptime_ns = 12'340'000'000, .boot_epoch_seconds = 1700000000, .total_memory = 64 << 20,
-                          .free_memory = 40 << 20, .switches = 99, .created_processes = 7, .last_pid = 42,
-                          .processes = 3, .running = 1, .online_cpus = 0b101, .cpu_busy_ns = {2'000'000'000, 5, 340'000'000}};
+    fs::ProcSystem system{
+        .uptime_ns = 12'340'000'000,
+        .boot_epoch_seconds = 1700000000,
+        .total_memory = 64 << 20,
+        .free_memory = 40 << 20,
+        .switches = 99,
+        .created_processes = 7,
+        .last_pid = 42,
+        .processes = 3,
+        .running = 1,
+        .online_cpus = 0b101,
+        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000}
+    };
 
-    fs::ProcProcess &add(u64 pid, std::string_view name, u32 uid)
+    fs::ProcProcess& add(u64 pid, std::string_view name, u32 uid)
     {
-        auto &process = processes[count++];
-        process = {.pid = pid, .parent = 1, .group = pid, .session = pid, .state = 'S',
-                   .credentials = {.uid = uid, .gid = uid, .euid = uid, .egid = uid, .suid = uid, .sgid = uid},
-                   .threads = 1, .virtual_pages = 25, .resident_pages = 25};
+        auto& process = processes[count++];
+        process = {
+            .pid = pid,
+            .parent = 1,
+            .group = pid,
+            .session = pid,
+            .state = 'S',
+            .credentials = {.uid = uid, .gid = uid, .euid = uid, .egid = uid, .suid = uid, .sgid = uid},
+            .threads = 1,
+            .virtual_pages = 25,
+            .resident_pages = 25
+        };
         CHECK(process.name.assign(name));
         return process;
     }
+
     void remove(u64 pid)
     {
         for (usize i = 0; i < count; ++i)
-            if (processes[i].pid == pid) { processes[i] = processes[--count]; return; }
+        {
+            if (processes[i].pid == pid)
+            {
+                processes[i] = processes[--count];
+                return;
+            }
+        }
     }
+
     fs::ProcSource source()
     {
-        return {.context = this,
-                .pids = [](void *context, u64 after, std::span<u64> out) {
-                    auto &model = *static_cast<Model *>(context);
-                    usize found = 0;
-                    while (found < out.size())
-                    {
-                        u64 next = ~u64{0};
-                        for (usize i = 0; i < model.count; ++i)
-                            if (model.processes[i].pid > after && model.processes[i].pid < next) next = model.processes[i].pid;
-                        if (next == ~u64{0}) break;
-                        out[found++] = after = next;
-                    }
-                    return found;
-                },
-                .process = [](void *context, u64 pid, fs::ProcProcess &out) {
-                    auto &model = *static_cast<Model *>(context);
+        return {
+            .context = this,
+            .pids =
+                [](void* context, u64 after, std::span<u64> out)
+            {
+                auto& model = *static_cast<Model*>(context);
+                usize found = 0;
+                while (found < out.size())
+                {
+                    u64 next = ~u64{0};
                     for (usize i = 0; i < model.count; ++i)
-                        if (model.processes[i].pid == pid) { out = model.processes[i]; return true; }
-                    return false;
-                },
-                .system = [](void *context) { return static_cast<Model *>(context)->system; },
-                .self = [](void *context) { return static_cast<Model *>(context)->self; }};
+                    {
+                        if (model.processes[i].pid > after && model.processes[i].pid < next)
+                        {
+                            next = model.processes[i].pid;
+                        }
+                    }
+                    if (next == ~u64{0})
+                    {
+                        break;
+                    }
+                    out[found++] = after = next;
+                }
+                return found;
+            },
+            .process =
+                [](void* context, u64 pid, fs::ProcProcess& out)
+            {
+                auto& model = *static_cast<Model*>(context);
+                for (usize i = 0; i < model.count; ++i)
+                {
+                    if (model.processes[i].pid == pid)
+                    {
+                        out = model.processes[i];
+                        return true;
+                    }
+                }
+                return false;
+            },
+            .system = [](void* context) { return static_cast<Model*>(context)->system; },
+            .self = [](void* context) { return static_cast<Model*>(context)->self; }
+        };
     }
 };
 
-std::string text(const fs::Node *node)
+std::string text(const fs::Node* node)
 {
     CHECK(node);
     auto read = node->read(0, 4096);
     CHECK(read);
-    return {reinterpret_cast<const char *>(read.value().data.data()), read.value().size};
+    return {reinterpret_cast<const char*>(read.value().data.data()), read.value().size};
 }
-fs::Node *at(fs::ProcFileSystem &proc, std::string_view first, std::string_view second = {})
+
+fs::Node* at(fs::ProcFileSystem& proc, std::string_view first, std::string_view second = {})
 {
-    auto *node = proc.root().lookup(first);
+    auto* node = proc.root().lookup(first);
     return node && !second.empty() ? node->lookup(second) : node;
 }
-bool has(const std::string &text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+bool has(const std::string& text, std::string_view part)
+{
+    return text.find(part) != std::string::npos;
+}
 
 void tree()
 {
     Model model;
-    auto &init = model.add(1, "init", 0);
+    auto& init = model.add(1, "init", 0);
     init.command_line = {'/', 'b', 'i', 'n', '/', 'i', 'n', 'i', 't', 0, '-', 'x', 0};
     init.command_line_size = 13;
-    auto &shell = model.add(42, "a) b\nc", 1000);
+    auto& shell = model.add(42, "a) b\nc", 1000);
     shell.state = 'R', shell.parent = 1, shell.cpu_ns = 1'239'999'999, shell.start_ns = 5'000'000'000,
     shell.threads = 3, shell.processor = 2;
     model.add(7, "gone", 1000).state = 'Z';
     model.add(3, "idle", 0).state = 'I';
     constant.attach(model.source());
-    CHECK(text(at(constant, "stat")).starts_with("cpu  234 0 0 2234 0 0 0 0 0 0\n"
-                                                 "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"));
+    CHECK(text(at(constant, "stat"))
+              .starts_with(
+                  "cpu  234 0 0 2234 0 0 0 0 0 0\n"
+                  "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"
+              ));
     CHECK(has(text(at(constant, "stat")), "\nctxt 99\nbtime 1700000000\nprocesses 7\nprocs_running 1\n"));
     CHECK(text(at(constant, "meminfo")).starts_with("MemTotal:          65536 kB\nMemFree:           40960 kB\n"));
     CHECK(text(at(constant, "uptime")) == "12.34 22.34\n");
     CHECK(text(at(constant, "loadavg")) == "0.00 0.00 0.00 1/3 42\n");
     CHECK(text(at(constant, "version")).starts_with("Linux version "));
     model.self = 42;
-    CHECK(text(at(constant, "self")) == "42" && at(constant, "self")->metadata().size == 2 &&
-          at(constant, "self")->metadata().type == fs::NodeType::symlink);
+    CHECK(
+        text(at(constant, "self")) == "42" && at(constant, "self")->metadata().size == 2
+        && at(constant, "self")->metadata().type == fs::NodeType::symlink
+    );
 
     // The fields ps and top take by position, after the last parenthesis.
     const auto stat = text(at(constant, "42", "stat"));
     CHECK(stat.starts_with("42 (a) b\\nc) R 1 42 42 0 -1 0 0 0 0 0 123 0 0 0 20 0 3 0 500 102400 25 "));
     usize fields = 0;
-    for (const char value : stat.substr(stat.rfind(')'))) fields += value == ' ';
+    for (const char value : stat.substr(stat.rfind(')')))
+    {
+        fields += value == ' ';
+    }
     CHECK(fields == 50 && stat.back() == '\n'); // 52 in all
     usize position = stat.rfind(')');
-    for (usize field = 2; field < 39; ++field) position = stat.find(' ', position + 1);
+    for (usize field = 2; field < 39; ++field)
+    {
+        position = stat.find(' ', position + 1);
+    }
     CHECK(stat.substr(position, 3) == " 2 "); // processor
     CHECK(text(at(constant, "42", "statm")) == "25 25 0 0 0 25 0\n");
     const auto status = text(at(constant, "42", "status"));
@@ -122,7 +193,10 @@ void tree()
     CHECK(has(status, "\nUid:\t1000\t1000\t1000\t1000\n") && has(status, "\nVmRSS:\t     100 kB\nThreads:\t3\n"));
     CHECK(text(at(constant, "1", "cmdline")) == std::string("/bin/init\0-x\0", 13));
     CHECK(text(at(constant, "1", "comm")) == "init\n" && text(at(constant, "42", "cmdline")).empty());
-    CHECK(!has(text(at(constant, "7", "status")), "VmSize") && has(text(at(constant, "3", "status")), "\nState:\tI (idle)\n"));
+    CHECK(
+        !has(text(at(constant, "7", "status")), "VmSize")
+        && has(text(at(constant, "3", "status")), "\nState:\tI (idle)\n")
+    );
     model.remove(3);
     // Partial reads.
     auto part = at(constant, "uptime")->read(6, 2);
@@ -130,15 +204,23 @@ void tree()
     CHECK(at(constant, "uptime")->read(100, 10).value().size == 0);
 
     // Strict names; nothing that would need the ptrace check.
-    for (const auto name : {"0", "01", "+1", "2", "42x", "", "99999999999999999999", "kcore"}) CHECK(!at(constant, name));
-    for (const auto name : {"environ", "maps", "mem", "fd", "exe", "cwd", "root"}) CHECK(!at(constant, "1", name));
+    for (const auto name : {"0", "01", "+1", "2", "42x", "", "99999999999999999999", "kcore"})
+    {
+        CHECK(!at(constant, name));
+    }
+    for (const auto name : {"environ", "maps", "mem", "fd", "exe", "cwd", "root"})
+    {
+        CHECK(!at(constant, "1", name));
+    }
     const auto owner = at(constant, "42")->metadata();
     CHECK(owner.uid == 1000 && owner.mode == (fs::mode_directory | 0555) && at(constant, "stat")->metadata().size == 0);
     CHECK(at(constant, "42")->lookup("..") == &constant.root() && constant.root().lookup("..") == &constant.root());
     auto listing = constant.root().list();
-    CHECK(listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1" &&
-          listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42" &&
-          listing.value().entries[8].metadata.uid == 1000);
+    CHECK(
+        listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1"
+        && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
+        && listing.value().entries[8].metadata.uid == 1000
+    );
     CHECK(at(constant, "42")->list().value().count == 5);
 }
 
@@ -147,7 +229,10 @@ void many()
 {
     static fs::ProcFileSystem proc;
     Model model;
-    for (u64 pid = 1; pid <= 64; ++pid) model.add(pid * 3, "p", 0);
+    for (u64 pid = 1; pid <= 64; ++pid)
+    {
+        model.add(pid * 3, "p", 0);
+    }
     proc.attach(model.source());
     CHECK(!proc.root().list() && proc.root().list().status().code() == StatusCode::overflow);
     usize seen = 0;
@@ -157,25 +242,33 @@ void many()
         auto page = proc.root().list_from(start);
         CHECK(page);
         for (usize i = 0; i < page.value().count; ++i)
+        {
             if (const auto name = page.value().entries[i].name.view(); name[0] >= '1' && name[0] <= '9')
             {
                 const u64 pid = std::stoull(std::string(name));
                 CHECK(pid > last);
                 last = pid, ++seen;
             }
+        }
         start += page.value().count;
-        if (page.value().count < fs::directory_listing_capacity) break;
+        if (page.value().count < fs::directory_listing_capacity)
+        {
+            break;
+        }
     }
     CHECK(seen == 64 && last == 192);
     // A held node keeps naming its ended process and is not given away.
     auto held = proc.root().lookup_child_retained("3");
     CHECK(held);
-    auto *stat = held.value()->lookup("stat");
+    auto* stat = held.value()->lookup("stat");
     CHECK(stat->retain() && held.value()->release());
     model.remove(3);
     CHECK(stat->read(0, 10).status().code() == StatusCode::no_process && !stat->query_metadata());
     CHECK(!at(proc, "3"));
-    for (u64 pid = 2; pid <= 64; ++pid) CHECK(has(text(at(proc, std::to_string(pid * 3), "comm")), "p"));
+    for (u64 pid = 2; pid <= 64; ++pid)
+    {
+        CHECK(has(text(at(proc, std::to_string(pid * 3), "comm")), "p"));
+    }
     for (u64 pid = 1000; pid < 1200; ++pid) // a long run of short processes
     {
         model.add(pid, "q", 0);
@@ -229,10 +322,13 @@ usize opens()
         CHECK(self);
         std::array<std::byte, 512> bytes;
         const auto got = f->posix.read(self.value(), bytes);
-        CHECK(got && has({reinterpret_cast<const char *>(bytes.data()), got.value()}, "\nPid:\t" + std::to_string(pid) + "\n"));
+        CHECK(
+            got
+            && has({reinterpret_cast<const char*>(bytes.data()), got.value()}, "\nPid:\t" + std::to_string(pid) + "\n")
+        );
         std::array<std::byte, 8> link;
         const auto size = f->posix.readlinkat(-100, "/proc/self", link);
-        CHECK(size && std::string(reinterpret_cast<const char *>(link.data()), size.value()) == std::to_string(pid));
+        CHECK(size && std::string(reinterpret_cast<const char*>(link.data()), size.value()) == std::to_string(pid));
         const auto status = f->posix.stat("/proc/self/stat");
         CHECK(status && status.value().uid == (pid == user.value() ? 1000u : 0u));
     }
@@ -260,7 +356,9 @@ void accounting()
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
     clock_now = 1800;
-    CHECK(scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600);
+    CHECK(
+        scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
+    );
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');

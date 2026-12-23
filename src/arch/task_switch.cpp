@@ -7,7 +7,7 @@
 
 #include "ok/arch/task_switch.hpp"
 
-extern "C" void ok_task_switch(ok::uptr *from_sp, ok::uptr to_sp);
+extern "C" void ok_task_switch(ok::uptr* from_sp, ok::uptr to_sp);
 extern "C" void ok_task_trampoline();
 
 #if defined(__x86_64__)
@@ -138,10 +138,10 @@ ok_task_trampoline:
 // Integer slot i at i * W; floating-point slot j at FP + 8 * j.
 #define OK_TS_INT(op, reg, slot) "    " op " " reg ", (" slot " * " OK_TS_W ")(sp)\n"
 #define OK_TS_FLT(op, reg, slot) "    " op " " reg ", (" OK_TS_FP " + 8 * " slot ")(sp)\n"
-#define OK_TS_REGS(i, f)                                                                                          \
-    i("ra", "0") i("s0", "1") i("s1", "2") i("s2", "3") i("s3", "4") i("s4", "5") i("s5", "6") i("s6", "7")          \
-        i("s7", "8") i("s8", "9") i("s9", "10") i("s10", "11") i("s11", "12") f("fs0", "0") f("fs1", "1")            \
-            f("fs2", "2") f("fs3", "3") f("fs4", "4") f("fs5", "5") f("fs6", "6") f("fs7", "7") f("fs8", "8")       \
+#define OK_TS_REGS(i, f)                                                                                               \
+    i("ra", "0") i("s0", "1") i("s1", "2") i("s2", "3") i("s3", "4") i("s4", "5") i("s5", "6") i("s6", "7")            \
+        i("s7", "8") i("s8", "9") i("s9", "10") i("s10", "11") i("s11", "12") f("fs0", "0") f("fs1", "1")              \
+            f("fs2", "2") f("fs3", "3") f("fs4", "4") f("fs5", "5") f("fs6", "6") f("fs7", "7") f("fs8", "8")          \
                 f("fs9", "9") f("fs10", "10") f("fs11", "11")
 #define OK_TS_SAVE_I(reg, slot) OK_TS_INT(OK_TS_S, reg, slot)
 #define OK_TS_SAVE_F(reg, slot) OK_TS_FLT("fsd", reg, slot)
@@ -151,17 +151,21 @@ asm("    .text\n"
     "    .globl ok_task_switch\n"
     "    .type ok_task_switch, @function\n"
     "ok_task_switch:\n"
-    "    addi sp, sp, -" OK_TS_FRAME "\n" OK_TS_REGS(OK_TS_SAVE_I, OK_TS_SAVE_F) "    " OK_TS_S " sp, 0(a0)\n"
-    "    mv sp, a1\n" OK_TS_REGS(OK_TS_LOAD_I, OK_TS_LOAD_F) "    addi sp, sp, " OK_TS_FRAME "\n"
-    "    ret\n"
-    "    .size ok_task_switch, . - ok_task_switch\n"
-    "    .globl ok_task_trampoline\n"
-    "    .type ok_task_trampoline, @function\n"
-    "ok_task_trampoline:\n"
-    "    mv a0, s0\n"
-    "    jalr s1\n"
-    "    ebreak\n"
-    "    .size ok_task_trampoline, . - ok_task_trampoline\n");
+    "    addi sp, sp, -" OK_TS_FRAME
+    "\n" OK_TS_REGS(OK_TS_SAVE_I, OK_TS_SAVE_F) "    " OK_TS_S " sp, 0(a0)\n"
+                                                "    mv sp, a1\n" OK_TS_REGS(
+                                                    OK_TS_LOAD_I,
+                                                    OK_TS_LOAD_F
+                                                ) "    addi sp, sp, " OK_TS_FRAME "\n"
+                                                  "    ret\n"
+                                                  "    .size ok_task_switch, . - ok_task_switch\n"
+                                                  "    .globl ok_task_trampoline\n"
+                                                  "    .type ok_task_trampoline, @function\n"
+                                                  "ok_task_trampoline:\n"
+                                                  "    mv a0, s0\n"
+                                                  "    jalr s1\n"
+                                                  "    ebreak\n"
+                                                  "    .size ok_task_trampoline, . - ok_task_trampoline\n");
 #elif defined(__loongarch__)
 asm(R"(
     .text
@@ -388,16 +392,18 @@ namespace ok::arch
 namespace
 {
 // Zeroes `bytes` below `sp` upward and returns the frame as words.
-uptr *frame_at(uptr sp, usize bytes)
+uptr* frame_at(uptr sp, usize bytes)
 {
-    auto *words = reinterpret_cast<uptr *>(sp);
+    auto* words = reinterpret_cast<uptr*>(sp);
     for (usize i = 0; i < bytes / sizeof(uptr); ++i)
+    {
         words[i] = 0;
+    }
     return words;
 }
 } // namespace
 
-void KernelTaskSwitch::prepare(sched::TaskContext &to, uptr top, void (*start)(void *), void *argument)
+void KernelTaskSwitch::prepare(sched::TaskContext& to, uptr top, void (*start)(void*), void* argument)
 {
     top &= ~uptr{15};
     const auto trampoline = reinterpret_cast<uptr>(&ok_task_trampoline);
@@ -407,7 +413,7 @@ void KernelTaskSwitch::prepare(sched::TaskContext &to, uptr top, void (*start)(v
     // r15 r14 r13 r12 rbx rbp ret; the trampoline's call sees a 16-byte
     // aligned stack after the return pops the frame.
     const uptr sp = top - 72;
-    auto *frame = frame_at(sp, 72);
+    auto* frame = frame_at(sp, 72);
     frame[2] = entry; // r13
     frame[3] = data;  // r12
     frame[6] = trampoline;
@@ -415,46 +421,46 @@ void KernelTaskSwitch::prepare(sched::TaskContext &to, uptr top, void (*start)(v
     // edi esi ebx ebp ret; the trampoline pushes the argument so the call
     // site is 16-byte aligned.
     const uptr sp = top - 32;
-    auto *frame = frame_at(sp, 32);
+    auto* frame = frame_at(sp, 32);
     frame[1] = data;  // esi
     frame[2] = entry; // ebx
     frame[4] = trampoline;
 #elif defined(__aarch64__)
     const uptr sp = top - 112;
-    auto *frame = frame_at(sp, 112);
-    frame[0] = data;  // x19
-    frame[1] = entry; // x20
+    auto* frame = frame_at(sp, 112);
+    frame[0] = data;        // x19
+    frame[1] = entry;       // x20
     frame[11] = trampoline; // x30
 #elif defined(__arm__)
     // r3 r4 ... r11 lr: 10 words, 8-byte aligned after the pop.
     const uptr sp = top - 48;
-    auto *frame = frame_at(sp, 48);
+    auto* frame = frame_at(sp, 48);
     frame[1] = data;  // r4
     frame[2] = entry; // r5
     frame[9] = trampoline;
 #elif defined(__riscv)
     constexpr usize frame_bytes = __riscv_xlen == 64 ? 208 : 160;
     const uptr sp = top - 16 - frame_bytes;
-    auto *frame = frame_at(sp, frame_bytes);
+    auto* frame = frame_at(sp, frame_bytes);
     frame[0] = trampoline; // ra
     frame[1] = data;       // s0
     frame[2] = entry;      // s1
 #elif defined(__loongarch__)
     const uptr sp = top - 16 - 160;
-    auto *frame = frame_at(sp, 160);
+    auto* frame = frame_at(sp, 160);
     frame[0] = trampoline; // ra
     frame[2] = data;       // s0
     frame[3] = entry;      // s1
 #elif defined(__mips__) && defined(__mips64)
     const uptr sp = top - 16 - 160;
-    auto *frame = frame_at(sp, 160);
+    auto* frame = frame_at(sp, 160);
     frame[0] = data;       // s0
     frame[1] = entry;      // s1
     frame[9] = trampoline; // ra
 #elif defined(__mips__)
     // 16 bytes above the frame stay the trampoline call's argument area.
     const uptr sp = top - 32 - 96;
-    auto *frame = frame_at(sp, 96);
+    auto* frame = frame_at(sp, 96);
     frame[0] = data;       // s0
     frame[1] = entry;      // s1
     frame[9] = trampoline; // ra
@@ -462,7 +468,7 @@ void KernelTaskSwitch::prepare(sched::TaskContext &to, uptr top, void (*start)(v
     // The frame, then the trampoline's caller frame: a zero back chain and
     // the LR save word its callee writes.
     const uptr sp = top - 16 - 96;
-    auto *frame = frame_at(sp, 96 + 16);
+    auto* frame = frame_at(sp, 96 + 16);
     frame[2] = trampoline; // LR
     frame[4] = data;       // r14
     frame[5] = entry;      // r15
@@ -470,7 +476,7 @@ void KernelTaskSwitch::prepare(sched::TaskContext &to, uptr top, void (*start)(v
     to.sp = sp;
 }
 
-void KernelTaskSwitch::switch_to(sched::TaskContext &from, sched::TaskContext &to)
+void KernelTaskSwitch::switch_to(sched::TaskContext& from, sched::TaskContext& to)
 {
     ok_task_switch(&from.sp, to.sp);
 }

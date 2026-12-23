@@ -36,7 +36,7 @@ Status PreemptionController::enable(CpuId cpu)
     return Status::success();
 }
 
-Status PreemptionController::tick(CpuId cpu, sched::Scheduler &scheduler)
+Status PreemptionController::tick(CpuId cpu, sched::Scheduler& scheduler)
 {
     if (cpu >= cpu_count_)
     {

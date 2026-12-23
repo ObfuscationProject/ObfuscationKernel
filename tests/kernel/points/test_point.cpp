@@ -1,42 +1,43 @@
 #include "ok/core/test_point.hpp"
 
-#include "ok/core/kernel.hpp"
 #include "../model/vm_model.hpp"
+#include "ok/core/kernel.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 #if defined(OK_ENABLE_TEST_POINTS)
-#include "frame_allocator_checks.hpp"
-#include "runtime_frames_checks.hpp"
-#include "kernel_memory_checks.hpp"
-#include "deadline_checks.hpp"
-#include "futex_wake_operation_checks.hpp"
-#include "wait_registration_checks.hpp"
-#include "realtime_checks.hpp"
-#include "native_credentials_checks.hpp"
-#include "process_sessions_checks.hpp"
-#include "job_control_checks.hpp"
 #include "archive_directory_checks.hpp"
-#include "console_input_checks.hpp"
-#include "console_control_checks.hpp"
-#include "persistent_sync_checks.hpp"
 #include "checked_ownership_checks.hpp"
-#include "shutdown_checks.hpp"
-#include "pipe_vector_checks.hpp"
-#include "unix_socketpair_checks.hpp"
-#include "native_pty_checks.hpp"
+#include "console_control_checks.hpp"
+#include "console_input_checks.hpp"
+#include "deadline_checks.hpp"
 #include "devfs_terminal_checks.hpp"
-#include "unix_path_checks.hpp"
+#include "ext4_durable_checks.hpp"
+#include "frame_allocator_checks.hpp"
+#include "futex_wake_operation_checks.hpp"
 #include "guarded_read_checks.hpp"
+#include "job_control_checks.hpp"
+#include "kernel_memory_checks.hpp"
+#include "module_files_checks.hpp"
+#include "module_loader_checks.hpp"
+#include "module_mappings_checks.hpp"
+#include "module_services_checks.hpp"
+#include "module_tasks_checks.hpp"
 #include "mount_retention_checks.hpp"
 #include "mount_snapshot_checks.hpp"
 #include "n_tty_checks.hpp"
+#include "native_credentials_checks.hpp"
+#include "native_pty_checks.hpp"
+#include "persistent_sync_checks.hpp"
+#include "pipe_vector_checks.hpp"
+#include "process_sessions_checks.hpp"
+#include "realtime_checks.hpp"
+#include "runtime_frames_checks.hpp"
+#include "shutdown_checks.hpp"
 #include "smp_lock_checks.hpp"
-#include "module_loader_checks.hpp"
-#include "module_services_checks.hpp"
-#include "module_mappings_checks.hpp"
-#include "module_tasks_checks.hpp"
-#include "module_files_checks.hpp"
-#include "ext4_durable_checks.hpp"
+#include "unix_path_checks.hpp"
+#include "unix_socketpair_checks.hpp"
+#include "wait_registration_checks.hpp"
+
 #include <array>
 #include <span>
 #endif
@@ -46,7 +47,7 @@ namespace ok::test
 
 #if !defined(OK_ENABLE_TEST_POINTS)
 
-Result<usize> run_kernel_test_points(Kernel &)
+Result<usize> run_kernel_test_points(Kernel&)
 {
     return usize{0};
 }
@@ -69,7 +70,7 @@ void write_le32(std::span<std::byte> out, usize offset, u32 value)
 
 class TestPointRunner final
 {
-  public:
+public:
     Status check(std::string_view, std::string_view, bool condition, std::string_view failure)
     {
         ++count_;
@@ -91,11 +92,11 @@ class TestPointRunner final
         return count_;
     }
 
-  private:
+private:
     usize count_{0};
 };
 
-Status test_architecture_profiles(TestPointRunner &runner)
+Status test_architecture_profiles(TestPointRunner& runner)
 {
     const std::array architectures{
         arch::configured_architecture(),
@@ -103,10 +104,14 @@ Status test_architecture_profiles(TestPointRunner &runner)
 
     for (auto architecture : architectures)
     {
-        auto &operations = arch::arch_operations(architecture);
+        auto& operations = arch::arch_operations(architecture);
         const auto module = arch::to_string(architecture);
-        if (auto status = runner.check(module, "identity", operations.architecture() == architecture,
-                                       "architecture identity mismatch");
+        if (auto status = runner.check(
+                module,
+                "identity",
+                operations.architecture() == architecture,
+                "architecture identity mismatch"
+            );
             !status.ok())
         {
             return status;
@@ -122,8 +127,9 @@ Status test_architecture_profiles(TestPointRunner &runner)
         {
             return status;
         }
-        if (auto status = runner.check(module, "interrupt-model", !operations.interrupt_model().empty(),
-                                       "missing interrupt model");
+        if (auto status =
+                runner
+                    .check(module, "interrupt-model", !operations.interrupt_model().empty(), "missing interrupt model");
             !status.ok())
         {
             return status;
@@ -134,40 +140,54 @@ Status test_architecture_profiles(TestPointRunner &runner)
         {
             return status;
         }
-        if (auto status = runner.check(module, "user-transition-model", !operations.user_transition_model().empty(),
-                                       "missing user transition model");
+        if (auto status = runner.check(
+                module,
+                "user-transition-model",
+                !operations.user_transition_model().empty(),
+                "missing user transition model"
+            );
             !status.ok())
         {
             return status;
         }
 
         auto kernel_context = operations.make_kernel_context(0x1000, 0x8000);
-        if (auto status = runner.check(module, "kernel-context",
-                                       kernel_context.mode == arch::PrivilegeMode::kernel &&
-                                           kernel_context.program_counter == 0x1000,
-                                       "invalid kernel context");
+        if (auto status = runner.check(
+                module,
+                "kernel-context",
+                kernel_context.mode == arch::PrivilegeMode::kernel && kernel_context.program_counter == 0x1000,
+                "invalid kernel context"
+            );
             !status.ok())
         {
             return status;
         }
 
-        auto user_context = operations.make_user_context(arch::UserEntry{
-            .instruction_pointer = 0x400000,
-            .stack_pointer = 0x800000,
-            .argument = 0x55,
-        });
-        if (auto status =
-                runner.check(module, "user-context",
-                             user_context.mode == arch::PrivilegeMode::user && user_context.registers[0] == 0x55,
-                             "invalid user context");
+        auto user_context = operations.make_user_context(
+            arch::UserEntry{
+                .instruction_pointer = 0x400000,
+                .stack_pointer = 0x800000,
+                .argument = 0x55,
+            }
+        );
+        if (auto status = runner.check(
+                module,
+                "user-context",
+                user_context.mode == arch::PrivilegeMode::user && user_context.registers[0] == 0x55,
+                "invalid user context"
+            );
             !status.ok())
         {
             return status;
         }
 
         operations.memory_fence();
-        if (auto status = runner.check(module, "cycle-counter", operations.read_cycle_counter() != 0,
-                                       "cycle counter returned zero");
+        if (auto status = runner.check(
+                module,
+                "cycle-counter",
+                operations.read_cycle_counter() != 0,
+                "cycle counter returned zero"
+            );
             !status.ok())
         {
             return status;
@@ -185,13 +205,15 @@ Status test_architecture_profiles(TestPointRunner &runner)
     return Status::success();
 }
 
-Status test_interrupts(TestPointRunner &runner)
+Status test_interrupts(TestPointRunner& runner)
 {
     interrupt::InterruptDispatcher dispatcher;
     if (auto status = runner.check_status(
-            "interrupt", "register",
-            dispatcher.register_callback(90, "debug-test", nullptr,
-                                         [](void *, arch::TrapFrame &) { return Status::success(); }));
+            "interrupt",
+            "register",
+            dispatcher
+                .register_callback(90, "debug-test", nullptr, [](void*, arch::TrapFrame&) { return Status::success(); })
+        );
         !status.ok())
     {
         return status;
@@ -204,13 +226,14 @@ Status test_interrupts(TestPointRunner &runner)
     return runner.check("interrupt", "count", dispatcher.handled_count(90) == 1, "interrupt dispatch count mismatch");
 }
 
-Status test_memory(TestPointRunner &runner)
+Status test_memory(TestPointRunner& runner)
 {
     if (auto status = runner.check_status("memory", "frame-bookkeeping", check_frame_allocator()); !status.ok())
     {
         return status;
     }
-    if (auto status = runner.check_status("memory", "qualified-runtime-frames-model", check_qualified_runtime_frames()); !status.ok())
+    if (auto status = runner.check_status("memory", "qualified-runtime-frames-model", check_qualified_runtime_frames());
+        !status.ok())
     {
         return status;
     }
@@ -230,31 +253,34 @@ Status test_memory(TestPointRunner &runner)
         return status;
     }
     memory::model::LinearAddressSpace kernel_space;
-    if (auto status = runner.check_status("memory", "map", kernel_space.map(0x2000, frame.value(), 0b11));
-        !status.ok())
+    if (auto status = runner.check_status("memory", "map", kernel_space.map(0x2000, frame.value(), 0b11)); !status.ok())
     {
         return status;
     }
-    if (auto status = runner.check_status("memory", "unmap", kernel_space.unmap(0x2000));
-        !status.ok())
+    if (auto status = runner.check_status("memory", "unmap", kernel_space.unmap(0x2000)); !status.ok())
     {
         return status;
     }
     return runner.check_status("memory", "release", manager.frames().release(frame.value()));
 }
 
-Status test_scheduler(TestPointRunner &runner)
+Status test_scheduler(TestPointRunner& runner)
 {
-    if (auto status = runner.check_status("sched", "wait-registration-model", tests::check_wait_registration()); !status.ok())
+    if (auto status = runner.check_status("sched", "wait-registration-model", tests::check_wait_registration());
+        !status.ok())
+    {
         return status;
+    }
     if (auto status = runner.check_status("sched", "deadline-ownership", tests::check_deadline_wait()); !status.ok())
+    {
         return status;
+    }
     static sched::Scheduler scheduler;
     if (auto status = runner.check_status("sched", "configure-cpus", scheduler.configure_cpus(2)); !status.ok())
     {
         return status;
     }
-    auto &operations = arch::arch_operations(arch::configured_architecture());
+    auto& operations = arch::arch_operations(arch::configured_architecture());
     auto first = scheduler.create_process("first", operations.make_kernel_context(0x1000, 0x8000));
     auto second = scheduler.create_process("second", operations.make_kernel_context(0x2000, 0x9000));
     if (auto status = runner.check("sched", "create", first.ok() && second.ok(), "process creation failed");
@@ -273,19 +299,26 @@ Status test_scheduler(TestPointRunner &runner)
         return status;
     }
     auto selected = scheduler.schedule_next();
-    if (auto status = runner.check("sched", "schedule", selected.ok() && selected.value() != 0,
-                                   "scheduler did not select a process");
+    if (auto status = runner.check(
+            "sched",
+            "schedule",
+            selected.ok() && selected.value() != 0,
+            "scheduler did not select a process"
+        );
         !status.ok())
     {
         return status;
     }
     auto selected_on_cpu = scheduler.schedule_next_on_cpu(1);
-    return runner.check("sched", "schedule-cpu",
-                        selected_on_cpu.ok() && scheduler.current_pid(1) == selected_on_cpu.value(),
-                        "scheduler did not track per-cpu process state");
+    return runner.check(
+        "sched",
+        "schedule-cpu",
+        selected_on_cpu.ok() && scheduler.current_pid(1) == selected_on_cpu.value(),
+        "scheduler did not track per-cpu process state"
+    );
 }
 
-Status test_smp(TestPointRunner &runner)
+Status test_smp(TestPointRunner& runner)
 {
     smp::CpuTopology topology;
     if (auto status = runner.check_status("smp", "initialize", topology.initialize(4)); !status.ok())
@@ -325,8 +358,7 @@ Status test_smp(TestPointRunner &runner)
         return status;
     }
     lock.unlock();
-    if (auto status = runner.check_status("smp", "ranked-lock-order", tests::check_ranked_lock_order());
-        !status.ok())
+    if (auto status = runner.check_status("smp", "ranked-lock-order", tests::check_ranked_lock_order()); !status.ok())
     {
         return status;
     }
@@ -338,7 +370,7 @@ Status test_smp(TestPointRunner &runner)
     return Status::success();
 }
 
-Status test_ipc(TestPointRunner &runner)
+Status test_ipc(TestPointRunner& runner)
 {
     ipc::IpcRouter router;
     auto channel = router.create_channel(1);
@@ -346,30 +378,36 @@ Status test_ipc(TestPointRunner &runner)
     {
         return status;
     }
+
     struct Payload
     {
         u32 value;
     };
+
     if (auto status = runner.check_status("ipc", "send", router.send_value(channel.value(), 1, 2, Payload{7}));
         !status.ok())
     {
         return status;
     }
     auto message = router.receive(channel.value());
-    return runner.check("ipc", "receive", message.ok() && message.value().size == sizeof(Payload),
-                        "IPC receive failed");
+    return runner
+        .check("ipc", "receive", message.ok() && message.value().size == sizeof(Payload), "IPC receive failed");
 }
 
-Status test_syscalls(TestPointRunner &runner)
+Status test_syscalls(TestPointRunner& runner)
 {
     syscall::Table table;
-    if (auto status = runner.check_status("syscall", "register",
-                                          table.register_callback(syscall::Number::ok_debug, "debug", nullptr,
-                                                                  [](void *, const syscall::Request &request) {
-                                                                      return syscall::Response{
-                                                                          .value = static_cast<i64>(request.args[0]),
-                                                                          .status = Status::success()};
-                                                                  }));
+    if (auto status = runner.check_status(
+            "syscall",
+            "register",
+            table.register_callback(
+                syscall::Number::ok_debug,
+                "debug",
+                nullptr,
+                [](void*, const syscall::Request& request)
+                { return syscall::Response{.value = static_cast<i64>(request.args[0]), .status = Status::success()}; }
+            )
+        );
         !status.ok())
     {
         return status;
@@ -378,7 +416,7 @@ Status test_syscalls(TestPointRunner &runner)
     return runner.check("syscall", "dispatch", response.status.ok() && response.value == 11, "syscall dispatch failed");
 }
 
-Status test_drivers(TestPointRunner &runner)
+Status test_drivers(TestPointRunner& runner)
 {
     driver::DriverManager manager;
     driver::ConsoleDriver console;
@@ -407,13 +445,15 @@ Status test_drivers(TestPointRunner &runner)
     {
         return status;
     }
-    return runner.check("driver", "find",
-                        manager.find(driver::Class::timer) != nullptr &&
-                            manager.find(driver::Class::display) != nullptr,
-                        "driver lookup failed");
+    return runner.check(
+        "driver",
+        "find",
+        manager.find(driver::Class::timer) != nullptr && manager.find(driver::Class::display) != nullptr,
+        "driver lookup failed"
+    );
 }
 
-Status test_filesystem(TestPointRunner &runner)
+Status test_filesystem(TestPointRunner& runner)
 {
     fs::VirtualFileSystem vfs;
     if (auto status = runner.check_status("fs", "create", vfs.create("/tmp/debug.txt", fs::NodeType::regular));
@@ -422,7 +462,7 @@ Status test_filesystem(TestPointRunner &runner)
         return status;
     }
     constexpr std::string_view text{"debug"};
-    std::span<const std::byte> bytes{reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(text.data()), text.size()};
     if (auto status = runner.check_status("fs", "write", vfs.write_file("/tmp/debug.txt", bytes)); !status.ok())
     {
         return status;
@@ -430,12 +470,17 @@ Status test_filesystem(TestPointRunner &runner)
     auto read = vfs.read_file("/tmp/debug.txt");
     if (auto status = runner.check("fs", "read", read.ok() && read.value().size == text.size(), "VFS read failed");
         !status.ok())
+    {
         return status;
-    return runner.check_status("boot-archive-directory", "exact-root-metadata-model",
-                               tests::check_archive_directory_metadata_model(vfs));
+    }
+    return runner.check_status(
+        "boot-archive-directory",
+        "exact-root-metadata-model",
+        tests::check_archive_directory_metadata_model(vfs)
+    );
 }
 
-Status test_ext4(TestPointRunner &runner)
+Status test_ext4(TestPointRunner& runner)
 {
     std::array<std::byte, 4096> image{};
     auto bytes = std::span<std::byte>(image.data(), image.size());
@@ -459,10 +504,13 @@ Status test_ext4(TestPointRunner &runner)
         return status;
     }
     auto info = volume.info();
-    if (auto status = runner.check("ext4", "superblock",
-                                   info.ok() && info.value().block_size == 1024 && info.value().inode_size == 256 &&
-                                       info.value().volume_name.view() == name && info.value().has_extents,
-                                   "ext4 superblock parse failed");
+    if (auto status = runner.check(
+            "ext4",
+            "superblock",
+            info.ok() && info.value().block_size == 1024 && info.value().inode_size == 256
+                && info.value().volume_name.view() == name && info.value().has_extents,
+            "ext4 superblock parse failed"
+        );
         !status.ok())
     {
         return status;
@@ -471,18 +519,20 @@ Status test_ext4(TestPointRunner &runner)
     return runner.check_status("ext4", "read-block", volume.read_block(1, block));
 }
 
-Status test_user_mode(TestPointRunner &runner)
+Status test_user_mode(TestPointRunner& runner)
 {
     user::UserSpaceManager manager;
-    auto &operations = arch::arch_operations(arch::configured_architecture());
+    auto& operations = arch::arch_operations(arch::configured_architecture());
     auto context = operations.make_kernel_context(0x1000, 0x8000);
-    auto status = manager.enter_process(1,
-                                        arch::UserEntry{
-                                            .instruction_pointer = 0x400000,
-                                            .stack_pointer = 0x800000,
-                                            .argument = 3,
-                                        },
-                                        context);
+    auto status = manager.enter_process(
+        1,
+        arch::UserEntry{
+            .instruction_pointer = 0x400000,
+            .stack_pointer = 0x800000,
+            .argument = 3,
+        },
+        context
+    );
     if (auto checked = runner.check_status("user", "enter", status); !checked.ok())
     {
         return checked;
@@ -490,7 +540,7 @@ Status test_user_mode(TestPointRunner &runner)
     return runner.check("user", "mode", context.mode == arch::PrivilegeMode::user, "user mode transition failed");
 }
 
-Status test_kernel_services(TestPointRunner &runner, Kernel &kernel)
+Status test_kernel_services(TestPointRunner& runner, Kernel& kernel)
 {
     if (auto status =
             runner.check("posix", "initialized", kernel.posix().initialized(), "POSIX service not initialized");
@@ -498,15 +548,22 @@ Status test_kernel_services(TestPointRunner &runner, Kernel &kernel)
     {
         return status;
     }
-    if (auto status = runner.check("pcie", "xhci", kernel.pci().find_class(0x0c, 0x03, 0x30) != nullptr,
-                                   "PCIe xHCI device not enumerated");
+    if (auto status = runner.check(
+            "pcie",
+            "xhci",
+            kernel.pci().find_class(0x0c, 0x03, 0x30) != nullptr,
+            "PCIe xHCI device not enumerated"
+        );
         !status.ok())
     {
         return status;
     }
-    if (auto status =
-            runner.check("usb", "hid-keyboard", kernel.usb().find_device(driver::UsbDeviceClass::hid, 1, 1) != nullptr,
-                         "USB HID keyboard not enumerated");
+    if (auto status = runner.check(
+            "usb",
+            "hid-keyboard",
+            kernel.usb().find_device(driver::UsbDeviceClass::hid, 1, 1) != nullptr,
+            "USB HID keyboard not enumerated"
+        );
         !status.ok())
     {
         return status;
@@ -517,64 +574,182 @@ Status test_kernel_services(TestPointRunner &runner, Kernel &kernel)
 
 } // namespace
 
-Result<usize> run_kernel_test_points(Kernel &kernel)
+Result<usize> run_kernel_test_points(Kernel& kernel)
 {
     TestPointRunner runner;
-    if (auto status = runner.check_status("native-power", "wire-no-init-refusal-model", tests::check_native_power_wire_refusal_model(kernel)); !status.ok())
+    if (auto status = runner.check_status(
+            "native-power",
+            "wire-no-init-refusal-model",
+            tests::check_native_power_wire_refusal_model(kernel)
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("shutdown", "unsupported-refusal-model", tests::check_shutdown_refusal_model(kernel)); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("shutdown", "unsupported-refusal-model", tests::check_shutdown_refusal_model(kernel));
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("persistent-sync", "volatile-refusal-model", tests::check_persistent_sync_refusal_model(kernel)); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "persistent-sync",
+            "volatile-refusal-model",
+            tests::check_persistent_sync_refusal_model(kernel)
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("checked-ownership", "root-policy-refusal-model", tests::check_checked_ownership_model(kernel)); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "checked-ownership",
+            "root-policy-refusal-model",
+            tests::check_checked_ownership_model(kernel)
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("console-input", "lease-authority-model", tests::check_console_input_lease_model()); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("console-input", "lease-authority-model", tests::check_console_input_lease_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("console-control", "scalar-copy-wire-model", tests::check_console_control_wire_model()); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("console-control", "scalar-copy-wire-model", tests::check_console_control_wire_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("tty", "n-tty-line-discipline-model", tests::check_n_tty_line_discipline_model()); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("tty", "n-tty-line-discipline-model", tests::check_n_tty_line_discipline_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("tty", "termios-codec-model", tests::check_termios_codec_model()); !status.ok())
+    }
+    if (auto status = runner.check_status("tty", "termios-codec-model", tests::check_termios_codec_model());
+        !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("futex-wake-operation", "algorithm-model", tests::check_futex_wake_operation_algorithm()); !status.ok())
+    if (auto status =
+            runner
+                .check_status("futex-wake-operation", "algorithm-model", tests::check_futex_wake_operation_algorithm());
+        !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("block", "guarded-read-model", tests::check_guarded_read_model()); !status.ok())
+    if (auto status = runner.check_status("block", "guarded-read-model", tests::check_guarded_read_model());
+        !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("mount", "retention-refusal-model", tests::check_mount_retention_refusal_model()); !status.ok())
+    if (auto status =
+            runner.check_status("mount", "retention-refusal-model", tests::check_mount_retention_refusal_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("mount", "snapshot-observation-model", tests::check_mount_snapshot_model()); !status.ok())
+    }
+    if (auto status = runner.check_status("mount", "snapshot-observation-model", tests::check_mount_snapshot_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("ext4", "durable-power-cut-matrix", tests::check_ext4_durable_power_cut(kernel)); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("ext4", "durable-power-cut-matrix", tests::check_ext4_durable_power_cut(kernel));
+        !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("pipe-vector", "metadata-model", tests::check_pipe_vector_metadata()); !status.ok())
+    if (auto status = runner.check_status("pipe-vector", "metadata-model", tests::check_pipe_vector_metadata());
+        !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("unix-pathname", "OFD-namespace-ownership-model", tests::check_unix_path_ownership_model()); !status.ok())
+    if (auto status = runner.check_status(
+            "unix-pathname",
+            "OFD-namespace-ownership-model",
+            tests::check_unix_path_ownership_model()
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("unix-socketpair", "OFD-ownership-model", tests::check_unix_socketpair_ownership(kernel.scheduler())); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "unix-socketpair",
+            "OFD-ownership-model",
+            tests::check_unix_socketpair_ownership(kernel.scheduler())
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("native-pty", "scheduler-OFD-ownership-model", tests::check_native_pty_ownership_model(kernel.scheduler())); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "native-pty",
+            "scheduler-OFD-ownership-model",
+            tests::check_native_pty_ownership_model(kernel.scheduler())
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("devfs", "terminal-namespace-model", tests::check_devfs_terminal_namespace_model()); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("devfs", "terminal-namespace-model", tests::check_devfs_terminal_namespace_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("tty-open", "ptmx-pts-ctty-model", tests::check_tty_open_model(kernel.scheduler())); !status.ok())
+    }
+    if (auto status =
+            runner.check_status("tty-open", "ptmx-pts-ctty-model", tests::check_tty_open_model(kernel.scheduler()));
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("pipe-write-fragment", "scheduler-model", tests::check_pipe_write_fragment(kernel.scheduler())); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "pipe-write-fragment",
+            "scheduler-model",
+            tests::check_pipe_write_fragment(kernel.scheduler())
+        );
+        !status.ok())
+    {
         return status;
+    }
 
     if (auto status = runner.check_status("realtime", "epoch-model", tests::check_realtime_model()); !status.ok())
+    {
         return status;
+    }
 
-    if (auto status = runner.check_status("native-credentials", "PCB-copy-model", tests::check_native_credentials_model()); !status.ok())
+    if (auto status =
+            runner.check_status("native-credentials", "PCB-copy-model", tests::check_native_credentials_model());
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("process-sessions", "scheduler-lifecycle-model", tests::check_process_sessions_model(kernel.scheduler())); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "process-sessions",
+            "scheduler-lifecycle-model",
+            tests::check_process_sessions_model(kernel.scheduler())
+        );
+        !status.ok())
+    {
         return status;
-    if (auto status = runner.check_status("job-control", "scheduler-overlay-orphan-model", tests::check_job_control_model(kernel.scheduler())); !status.ok())
+    }
+    if (auto status = runner.check_status(
+            "job-control",
+            "scheduler-overlay-orphan-model",
+            tests::check_job_control_model(kernel.scheduler())
+        );
+        !status.ok())
+    {
         return status;
+    }
 
     if (auto status = test_architecture_profiles(runner); !status.ok())
     {
@@ -588,12 +763,14 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     {
         return status;
     }
-    if (auto status = runner.check_status("memory", "discovered-ram-frames-and-objects", check_kernel_memory(kernel.memory()));
+    if (auto status =
+            runner.check_status("memory", "discovered-ram-frames-and-objects", check_kernel_memory(kernel.memory()));
         !status.ok())
     {
         return status;
     }
-    if (auto status = runner.check_status("module-loader", "relocate-execute-unload", check_native_module_loader(kernel));
+    if (auto status =
+            runner.check_status("module-loader", "relocate-execute-unload", check_native_module_loader(kernel));
         !status.ok())
     {
         return status;
@@ -603,8 +780,8 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     {
         return status;
     }
-    if (auto status = runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu",
-                                          check_native_module_tasks(kernel));
+    if (auto status =
+            runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu", check_native_module_tasks(kernel));
         !status.ok())
     {
         return status;
@@ -652,7 +829,8 @@ Result<usize> run_kernel_test_points(Kernel &kernel)
     }
     // Last: on aarch64 the first window mapping turns the kernel's own
     // translation on, which the native backend otherwise does at its start.
-    if (auto status = runner.check_status("module-mappings", "vmap-ioremap-window", check_native_module_mappings(kernel));
+    if (auto status =
+            runner.check_status("module-mappings", "vmap-ioremap-window", check_native_module_mappings(kernel));
         !status.ok())
     {
         return status;

@@ -9,9 +9,9 @@ using namespace ok::abi::linux_user;
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (!static_cast<bool>(condition))                                                                              \
+        if (!static_cast<bool>(condition))                                                                             \
         {                                                                                                              \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                         \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
@@ -32,6 +32,7 @@ struct Expected
     std::array<i8, 6> argument_registers;
     u32 enosys;
 };
+
 // Checked against Linux 6.13.4 architecture tables and musl 1.2.5 wrappers.
 constexpr std::array<Expected, 10> expected{{
     {4, 252, 0, {3, 1, 2, 6, 7, 5}, 38},
@@ -48,8 +49,16 @@ constexpr std::array<Expected, 10> expected{{
 
 // Linux 6.13.4 UAPI pairs, in Profile order; PowerPC reverses get/set order.
 constexpr std::array<std::array<u32, 2>, 10> robust_numbers{{
-    {311, 312}, {273, 274}, {99, 100}, {338, 339}, {99, 100},
-    {99, 100}, {99, 100}, {4309, 4310}, {5268, 5269}, {300, 299},
+    {311, 312},
+    {273, 274},
+    {99, 100},
+    {338, 339},
+    {99, 100},
+    {99, 100},
+    {99, 100},
+    {4309, 4310},
+    {5268, 5269},
+    {300, 299},
 }};
 
 static_assert(Codec<Profile::arm32>::timespec_size(TimeFormat::legacy_timespec) == 8);
@@ -63,11 +72,11 @@ static_assert(Codec<Profile::rv32>::syscall_number(Operation::clock_gettime64) =
 static_assert(!Codec<Profile::rv32>::syscall_number(Operation::clock_gettime32));
 static_assert(Codec<Profile::loongarch64>::syscall_number(Operation::statx) == 291);
 
-
-template <Profile P> void timespec_tests()
+template <Profile P>
+void timespec_tests()
 {
     using C = Codec<P>;
-    const auto &wire64 = C::profile.big_endian ? time64_be : time64_le;
+    const auto& wire64 = C::profile.big_endian ? time64_be : time64_le;
     auto parsed = C::decode_timespec(wire64, TimeFormat::kernel_timespec);
     CHECK(parsed && parsed.value().seconds == 0x0102030405LL && parsed.value().nanoseconds == 0x11223344);
     std::array<u8, 16> output{};
@@ -90,12 +99,16 @@ template <Profile P> void timespec_tests()
     invalid_ns[C::profile.big_endian ? 11 : 12] = 1;
     const auto padded = C::decode_timespec(invalid_ns, TimeFormat::kernel_timespec);
     if constexpr (C::profile.word_bytes == 4)
+    {
         CHECK(padded && padded.value().nanoseconds == 0);
+    }
     else
+    {
         CHECK(!padded);
+    }
     if constexpr (C::profile.word_bytes == 4)
     {
-        const auto &wire32 = C::profile.big_endian ? time32_be : time32_le;
+        const auto& wire32 = C::profile.big_endian ? time32_be : time32_le;
         parsed = C::decode_timespec(wire32, TimeFormat::legacy_timespec);
         CHECK(parsed && parsed.value().seconds == 0x01020304 && parsed.value().nanoseconds == 0x11223344);
         std::array<u8, 8> small{};
@@ -104,7 +117,9 @@ template <Profile P> void timespec_tests()
         const auto saved = small;
         CHECK(C::encode_timespec(small, TimeFormat::legacy_timespec, {2147483648LL, 0}).code() == StatusCode::overflow);
         CHECK(small == saved);
-        CHECK(C::encode_timespec(small, TimeFormat::legacy_timespec, {-2147483649LL, 0}).code() == StatusCode::overflow);
+        CHECK(
+            C::encode_timespec(small, TimeFormat::legacy_timespec, {-2147483649LL, 0}).code() == StatusCode::overflow
+        );
         CHECK(small == saved);
         CHECK(C::encode_timespec(small, TimeFormat::legacy_timespec, {-2147483648LL, 999999999}));
         parsed = C::decode_timespec(small, TimeFormat::legacy_timespec);
@@ -117,10 +132,11 @@ template <Profile P> void timespec_tests()
     }
 }
 
-template <Profile P> void call_tests()
+template <Profile P>
+void call_tests()
 {
     using C = Codec<P>;
-    const auto &golden = expected[static_cast<usize>(P)];
+    const auto& golden = expected[static_cast<usize>(P)];
     CHECK(C::syscall_number(Operation::write) == golden.write_number);
     CHECK(C::syscall_number(Operation::exit_group) == golden.exit_group);
     CHECK(C::syscall_number(Operation::set_robust_list) == robust_numbers[static_cast<usize>(P)][0]);
@@ -130,16 +146,22 @@ template <Profile P> void call_tests()
     CHECK(!C::errno_number(static_cast<Error>(255)));
     RegisterFile frame;
     for (usize index = 0; index < frame.integer.size(); ++index)
+    {
         frame.integer[index] = 0xa000 + index;
+    }
     frame.integer[golden.number_register] = golden.write_number;
-    constexpr std::array<u8, 24> stack{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                       1, 2, 3, 4, 5, 6, 7, 8};
+    constexpr std::array<u8, 24> stack{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
     auto parsed = C::decode_call(frame, 6, stack);
     CHECK(parsed && parsed.value().number == golden.write_number && parsed.value().argument_count == 6);
     for (usize index = 0; index < 6; ++index)
     {
         const i8 slot = golden.argument_registers[index];
-        CHECK(parsed.value().arguments[index] == (slot >= 0 ? 0xa000U + static_cast<u64>(slot) : index == 4 ? 0x01020304U : 0x05060708U));
+        CHECK(
+            parsed.value().arguments[index]
+            == (slot >= 0    ? 0xa000U + static_cast<u64>(slot)
+                : index == 4 ? 0x01020304U
+                             : 0x05060708U)
+        );
     }
     CHECK(!C::decode_call(frame, 7, stack));
     auto no_args = C::decode_call(frame, 0);
@@ -164,9 +186,13 @@ template <Profile P> void call_tests()
     {
         CHECK(wide && wide.value() == (C::profile.big_endian ? 0x1122334455667788ULL : 0x5566778811223344ULL));
         if constexpr (C::profile.aligned_64bit_pairs)
+        {
             CHECK(!C::decode_argument64(pairs, 1));
+        }
         else
+        {
             CHECK(C::decode_argument64(pairs, 1));
+        }
         pairs.argument_count = 1;
         CHECK(!C::decode_argument64(pairs, 0));
         pairs.argument_count = 4;
@@ -174,12 +200,15 @@ template <Profile P> void call_tests()
         CHECK(C::decode_argument64(pairs, 0).status().code() == StatusCode::overflow);
     }
     else
+    {
         CHECK(wide && wide.value() == 0x11223344);
+    }
     pairs.argument_count = 7;
     CHECK(!C::decode_argument64(pairs, 0));
 }
 
-template <Profile P> void return_tests()
+template <Profile P>
+void return_tests()
 {
     using C = Codec<P>;
     const u32 enosys = expected[static_cast<usize>(P)].enosys;
@@ -196,16 +225,25 @@ template <Profile P> void return_tests()
         CHECK(frame.integer[3] == 38 && frame.condition == 0xb5a5a5a5);
     }
     else
-        CHECK(frame.integer[C::profile.return_register] == (C::profile.word_bytes == 4 ? 0xffffffdaULL : 0xffffffffffffffdaULL));
+    {
+        CHECK(
+            frame.integer[C::profile.return_register]
+            == (C::profile.word_bytes == 4 ? 0xffffffdaULL : 0xffffffffffffffdaULL)
+        );
+    }
     auto parsed = C::decode_return(frame);
     CHECK(parsed && parsed.value().error == enosys && parsed.value().value == 0);
     CHECK(C::encode_return(frame, {42, 0}));
     parsed = C::decode_return(frame);
     CHECK(parsed && parsed.value().value == 42 && parsed.value().error == 0);
     if constexpr (P == Profile::mips || P == Profile::mips64)
+    {
         CHECK(frame.integer[7] == 0);
+    }
     if constexpr (P == Profile::ppc)
+    {
         CHECK(frame.condition == 0xa5a5a5a5);
+    }
     const auto saved = frame;
     CHECK(!C::encode_return(frame, {1, enosys}));
     CHECK(!C::encode_return(frame, {0, 4096}));
@@ -242,7 +280,8 @@ template <Profile P> void return_tests()
     }
 }
 
-template <Profile P> void timeout_return_tests()
+template <Profile P>
+void timeout_return_tests()
 {
     using C = Codec<P>;
     constexpr u32 timeout = P == Profile::mips || P == Profile::mips64 ? 145 : 110;
@@ -262,15 +301,17 @@ template <Profile P> void timeout_return_tests()
         golden.condition = 0xb5a5a5a5;
     }
     else
-        golden.integer[C::profile.return_register] = C::profile.word_bytes == 4
-            ? 0xffffff92ULL : 0xffffffffffffff92ULL;
+    {
+        golden.integer[C::profile.return_register] = C::profile.word_bytes == 4 ? 0xffffff92ULL : 0xffffffffffffff92ULL;
+    }
     CHECK(C::encode_return(frame, {0, *C::errno_number(Error::e_timedout)}));
     CHECK(frame.integer == golden.integer && frame.condition == golden.condition);
     auto parsed = C::decode_return(frame);
     CHECK(parsed && parsed.value().error == timeout && parsed.value().value == 0);
 }
 
-template <Profile P> void run_profile()
+template <Profile P>
+void run_profile()
 {
     timespec_tests<P>();
     call_tests<P>();

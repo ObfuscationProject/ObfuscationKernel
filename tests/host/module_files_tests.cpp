@@ -17,14 +17,14 @@
 
 using namespace ok;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 namespace
@@ -32,14 +32,19 @@ namespace
 struct Counting final : ModuleFileOperations
 {
     std::atomic<usize> opens{0}, releases{0};
-    Status open(ModuleFile &file, const ModuleCall &call) override
+
+    Status open(ModuleFile& file, const ModuleCall& call) override
     {
         file.private_data = this;
-        if (call.pid == 99) return Status::denied("refused caller");
+        if (call.pid == 99)
+        {
+            return Status::denied("refused caller");
+        }
         opens.fetch_add(1);
         return Status::success();
     }
-    void release(ModuleFile &file) override
+
+    void release(ModuleFile& file) override
     {
         CHECK(file.private_data == this || file.major == 0);
         releases.fetch_add(1);
@@ -53,7 +58,9 @@ void regions()
     static fs::ModuleFileTable table;
     static Counting ops;
     for (const u32 major : {1U, 4U, 5U, 10U, 13U, 136U, 240U})
+    {
         CHECK(table.register_region(0, major, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
+    }
     CHECK(table.register_region(0, 512, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
     CHECK(table.register_region(16, 226, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
     CHECK(table.register_region(0, 226, 0, 257, "x", ops, nullptr).status().code() == StatusCode::invalid_argument);
@@ -64,7 +71,7 @@ void regions()
     CHECK(render);
     CHECK(table.register_region(1, 226, 63, 2, "x", ops, nullptr).status().code() == StatusCode::already_exists);
     // Dynamic majors: 254 downward, skipping 240.
-    std::array<ModuleCharRegion *, 6> dynamic{};
+    std::array<ModuleCharRegion*, 6> dynamic{};
     for (usize i = 0; i < dynamic.size(); ++i)
     {
         auto region = table.register_region(2, 0, 0, 1, "dyn", ops, nullptr);
@@ -75,7 +82,10 @@ void regions()
     CHECK(table.register_region(2, 0, 0, 1, "dyn", ops, nullptr).status().code() == StatusCode::overflow);
     CHECK(table.regions_of(2) == 6 && table.regions_of(0) == 2);
     CHECK(table.unregister_region(1, dynamic[0]).code() == StatusCode::invalid_argument); // Foreign.
-    for (auto *region : dynamic) CHECK(table.unregister_region(2, region));
+    for (auto* region : dynamic)
+    {
+        CHECK(table.unregister_region(2, region));
+    }
     CHECK(table.unregister_region(2, dynamic[0]).code() == StatusCode::invalid_argument); // Second time.
 
     // Nodes and directories.
@@ -131,8 +141,10 @@ void files()
     CHECK(!table.acquire({opened.value().slot, opened.value().generation + 1}));
     ModuleFile forged{};
     CHECK(table.reference(&forged).code() == StatusCode::invalid_argument);
-    CHECK(table.put(reinterpret_cast<ModuleFile *>(reinterpret_cast<std::byte *>(file.value()) + 8)).code() ==
-          StatusCode::invalid_argument);
+    CHECK(
+        table.put(reinterpret_cast<ModuleFile*>(reinterpret_cast<std::byte*>(file.value()) + 8)).code()
+        == StatusCode::invalid_argument
+    );
     // Holds: the region and an unload stay refused while a file lives.
     CHECK(table.unregister_region(3, drm.value()).code() == StatusCode::busy);
     CHECK(table.begin_unload(3).code() == StatusCode::busy && table.files_of(3) == 1);
@@ -152,15 +164,18 @@ void files()
     CHECK(table.put(anon.value()) && table.put(anon.value()) && ops.releases == 1);
     CHECK(table.put(anon.value()) && ops.releases == 2 && !table.handle_of(anon.value()));
     // The table fills at 128 files.
-    std::array<ModuleFile *, fs::ModuleFileTable::file_capacity> all{};
-    for (auto &slot : all)
+    std::array<ModuleFile*, fs::ModuleFileTable::file_capacity> all{};
+    for (auto& slot : all)
     {
         auto made = table.create_anonymous(3, ops, nullptr, 2, "[fill]");
         CHECK(made);
         slot = made.value();
     }
     CHECK(table.create_anonymous(3, ops, nullptr, 2, "[x]").status().code() == StatusCode::system_file_limit);
-    for (auto *slot : all) CHECK(table.put(slot));
+    for (auto* slot : all)
+    {
+        CHECK(table.put(slot));
+    }
     CHECK(ops.releases == 2 + all.size() && table.statistics().files == 0);
     CHECK(table.unregister_region(3, drm.value()));
 }
@@ -170,8 +185,10 @@ void sysfs()
     static fs::ModuleFileTable table;
     static Counting ops;
     auto drm = table.register_region(4, 226, 0, 256, "drm", ops, nullptr);
-    CHECK(drm && table.add_node(4, drm.value(), 0, "dri/card0", 0666) &&
-          table.add_node(4, drm.value(), 128, "dri/renderD128", 0666));
+    CHECK(
+        drm && table.add_node(4, drm.value(), 0, "dri/card0", 0666)
+        && table.add_node(4, drm.value(), 128, "dri/renderD128", 0666)
+    );
     ModuleSysfsDevice device{ModuleBus::pci, "0000:00:02.0", "virtio_gpu", 0x1af4, 0x1050, 0x1af4, 0x1100, 1, 0x030000};
     CHECK(!table.region_of_device(226, 128)); // No description yet.
     ModuleSysfsDevice bad = device;
@@ -192,8 +209,8 @@ void sysfs()
     for (usize i = 0; i < view.nodes; ++i)
     {
         card |= view.minors[i] == 0 && view.names[i].view() == "card0" && view.paths[i].view() == "dri/card0";
-        render |= view.minors[i] == 128 && view.names[i].view() == "renderD128" &&
-                  view.paths[i].view() == "dri/renderD128";
+        render |=
+            view.minors[i] == 128 && view.names[i].view() == "renderD128" && view.paths[i].view() == "dri/renderD128";
     }
     CHECK(card && render);
     CHECK(table.unregister_region(4, drm.value()) && !table.region_of_device(226, 128));
@@ -213,23 +230,47 @@ void concurrent()
     auto shared = table.create_anonymous(6, ops, nullptr, 2, "[shared]");
     CHECK(shared);
     std::atomic<u64> failures{0}, made{0};
-    test::race(4, [&](unsigned cpu) {
-        test::Sequence random{cpu * 131u + 7};
-        for (int round = 0; round < 2000; ++round)
+    test::race(
+        4,
+        [&](unsigned cpu)
         {
-            if (!table.reference(shared.value())) ++failures;
-            auto opened = table.open_node(node, 2, caller);
-            ModuleFile *own{};
-            if (random.next() % 2)
+            test::Sequence random{cpu * 131u + 7};
+            for (int round = 0; round < 2000; ++round)
             {
-                auto created = table.create_anonymous(6, ops, nullptr, 2, "[own]");
-                if (created) { own = created.value(); made.fetch_add(1); }
+                if (!table.reference(shared.value()))
+                {
+                    ++failures;
+                }
+                auto opened = table.open_node(node, 2, caller);
+                ModuleFile* own{};
+                if (random.next() % 2)
+                {
+                    auto created = table.create_anonymous(6, ops, nullptr, 2, "[own]");
+                    if (created)
+                    {
+                        own = created.value();
+                        made.fetch_add(1);
+                    }
+                }
+                if (!table.put(shared.value()))
+                {
+                    ++failures;
+                }
+                if (opened)
+                {
+                    made.fetch_add(1);
+                    if (!table.put(opened.value()))
+                    {
+                        ++failures;
+                    }
+                }
+                if (own && !table.put(own))
+                {
+                    ++failures;
+                }
             }
-            if (!table.put(shared.value())) ++failures;
-            if (opened) { made.fetch_add(1); if (!table.put(opened.value())) ++failures; }
-            if (own && !table.put(own)) ++failures;
         }
-    });
+    );
     CHECK(failures.load() == 0);
     CHECK(table.put(shared.value()));
     CHECK(ops.releases.load() == made.load() + 1);

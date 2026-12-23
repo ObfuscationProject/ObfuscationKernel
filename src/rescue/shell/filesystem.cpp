@@ -1,13 +1,12 @@
 #include "ok/apps/shell.hpp"
-
 #include "ok/core/kernel.hpp"
 #include "shell_private.hpp"
 
 namespace ok
 {
 
-using shell_detail::as_bytes;
 using shell_detail::after_first_word;
+using shell_detail::as_bytes;
 using shell_detail::first_word;
 using shell_detail::trim;
 
@@ -109,17 +108,17 @@ Status KernelDebugShell::command_ls(std::string_view path)
             {
                 switch (word[i])
                 {
-                case 'a':
-                    options.all = true;
-                    break;
-                case 'h':
-                    options.human = true;
-                    break;
-                case 'l':
-                    options.long_format = true;
-                    break;
-                default:
-                    return Status::unsupported("unsupported ls option");
+                    case 'a':
+                        options.all = true;
+                        break;
+                    case 'h':
+                        options.human = true;
+                        break;
+                    case 'l':
+                        options.long_format = true;
+                        break;
+                    default:
+                        return Status::unsupported("unsupported ls option");
                 }
             }
             continue;
@@ -155,28 +154,27 @@ Status KernelDebugShell::command_ls(std::string_view path)
         return listing.status();
     }
 
-    auto append_char = [this](char value) {
-        return output_.append(value);
-    };
-    auto append_mode = [&](fs::Metadata metadata) -> Status {
+    auto append_char = [this](char value) { return output_.append(value); };
+    auto append_mode = [&](fs::Metadata metadata) -> Status
+    {
         char type = '-';
         switch (metadata.type)
         {
-        case fs::NodeType::directory:
-            type = 'd';
-            break;
-        case fs::NodeType::regular:
-            type = '-';
-            break;
-        case fs::NodeType::device:
-            type = 'c';
-            break;
-        case fs::NodeType::symlink:
-            type = 'l';
-            break;
-        case fs::NodeType::socket:
-            type = 's';
-            break;
+            case fs::NodeType::directory:
+                type = 'd';
+                break;
+            case fs::NodeType::regular:
+                type = '-';
+                break;
+            case fs::NodeType::device:
+                type = 'c';
+                break;
+            case fs::NodeType::symlink:
+                type = 'l';
+                break;
+            case fs::NodeType::socket:
+                type = 's';
+                break;
         }
         if (auto status = append_char(type); !status.ok())
         {
@@ -193,7 +191,8 @@ Status KernelDebugShell::command_ls(std::string_view path)
         }
         return Status::success();
     };
-    auto append_size = [&](usize size) -> Status {
+    auto append_size = [&](usize size) -> Status
+    {
         if (!options.human)
         {
             return append_unsigned(size);
@@ -220,21 +219,24 @@ Status KernelDebugShell::command_ls(std::string_view path)
         }
         return append("B");
     };
-    auto append_user_name = [&](u32 uid) -> Status {
-        if (const auto *account = kernel_->user_space().users().find_by_uid(uid); account != nullptr)
+    auto append_user_name = [&](u32 uid) -> Status
+    {
+        if (const auto* account = kernel_->user_space().users().find_by_uid(uid); account != nullptr)
         {
             return append(account->name.view());
         }
         return append_unsigned(uid);
     };
-    auto append_group_name = [&](u32 gid) -> Status {
-        if (const auto *account = kernel_->user_space().users().find_by_gid(gid); account != nullptr)
+    auto append_group_name = [&](u32 gid) -> Status
+    {
+        if (const auto* account = kernel_->user_space().users().find_by_gid(gid); account != nullptr)
         {
             return append(account->name.view());
         }
         return append_unsigned(gid);
     };
-    auto append_name = [&](std::string_view name, fs::Metadata metadata) -> Status {
+    auto append_name = [&](std::string_view name, fs::Metadata metadata) -> Status
+    {
         if (auto status = append(name); !status.ok())
         {
             return status;
@@ -245,7 +247,8 @@ Status KernelDebugShell::command_ls(std::string_view path)
         }
         return Status::success();
     };
-    auto append_entry = [&](std::string_view name, fs::Metadata metadata) -> Status {
+    auto append_entry = [&](std::string_view name, fs::Metadata metadata) -> Status
+    {
         if (options.long_format)
         {
             if (auto status = append_mode(metadata); !status.ok())
@@ -298,14 +301,16 @@ Status KernelDebugShell::command_ls(std::string_view path)
 
     if (options.all)
     {
-        const auto metadata = fs::Metadata{.type = root_stat.value().type,
-                                           .size = root_stat.value().size,
-                                           .mode = root_stat.value().mode,
-                                           .uid = root_stat.value().uid,
-                                           .gid = root_stat.value().gid,
-                                           .link_count = root_stat.value().link_count,
-                                           .block_size = root_stat.value().block_size,
-                                           .blocks = root_stat.value().blocks};
+        const auto metadata = fs::Metadata{
+            .type = root_stat.value().type,
+            .size = root_stat.value().size,
+            .mode = root_stat.value().mode,
+            .uid = root_stat.value().uid,
+            .gid = root_stat.value().gid,
+            .link_count = root_stat.value().link_count,
+            .block_size = root_stat.value().block_size,
+            .blocks = root_stat.value().blocks
+        };
         if (auto status = append_entry(".", metadata); !status.ok())
         {
             return status;
@@ -317,7 +322,7 @@ Status KernelDebugShell::command_ls(std::string_view path)
     }
     for (usize i = 0; i < listing.value().count; ++i)
     {
-        const auto &entry = listing.value().entries[i];
+        const auto& entry = listing.value().entries[i];
         const auto name = entry.name.view();
         if (!options.all && !name.empty() && name.front() == '.')
         {
@@ -657,7 +662,7 @@ Status KernelDebugShell::command_chown(std::string_view args)
     {
         return Status::invalid_argument("chown requires a user and path");
     }
-    const auto *account = kernel_->user_space().users().find_by_name(user_name);
+    const auto* account = kernel_->user_space().users().find_by_name(user_name);
     if (account == nullptr || account->kernel_space)
     {
         return Status::not_found("filesystem owner user not found");
@@ -676,9 +681,9 @@ Status KernelDebugShell::command_users()
     {
         return Status::not_initialized("shell has no kernel");
     }
-    for (const auto *name : {"kernel", "root", "user"})
+    for (const auto* name : {"kernel", "root", "user"})
     {
-        const auto *account = kernel_->user_space().users().find_by_name(name);
+        const auto* account = kernel_->user_space().users().find_by_name(name);
         if (account == nullptr)
         {
             continue;
@@ -743,8 +748,9 @@ Status KernelDebugShell::command_file_manager(std::string_view path)
             return resolved.status();
         }
         FixedString<4096> snapshot;
-        if (auto status = kernel_->file_manager().render_tui(kernel_->vfs(), resolved.value(),
-                                                             kernel_->posix().user_credentials(), snapshot);
+        if (auto status =
+                kernel_->file_manager()
+                    .render_tui(kernel_->vfs(), resolved.value(), kernel_->posix().user_credentials(), snapshot);
             !status.ok())
         {
             return status;

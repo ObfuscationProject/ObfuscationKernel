@@ -5,7 +5,7 @@
 namespace ok
 {
 class Kernel;
-}
+} // namespace ok
 
 namespace ok::test
 {
@@ -16,6 +16,6 @@ inline constexpr bool test_points_enabled = true;
 inline constexpr bool test_points_enabled = false;
 #endif
 
-[[nodiscard]] Result<usize> run_kernel_test_points(Kernel &kernel);
+[[nodiscard]] Result<usize> run_kernel_test_points(Kernel& kernel);
 
 } // namespace ok::test

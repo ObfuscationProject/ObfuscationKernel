@@ -9,7 +9,7 @@ using namespace ok;
 using arch::StackBounds;
 usize checks{};
 
-void check(bool pass, const char *message)
+void check(bool pass, const char* message)
 {
     ++checks;
     if (!pass)
@@ -18,7 +18,8 @@ void check(bool pass, const char *message)
         std::exit(1);
     }
 }
-void status(Status actual, StatusCode expected, const char *message)
+
+void status(Status actual, StatusCode expected, const char* message)
 {
     check(actual.code() == expected, message);
 }
@@ -30,8 +31,7 @@ int main()
     static_assert(bounds.valid() && bounds.contains(bounds.lower) && bounds.contains(bounds.top));
     static_assert(!StackBounds{}.valid() && !StackBounds{0x1000, 0x1000}.valid());
     static_assert(!StackBounds{0x2000, 0x1000}.valid());
-    for (const auto invalid : {StackBounds{}, StackBounds{0, 4096}, StackBounds{4096, 4096},
-                               StackBounds{~uptr{0}, 1}})
+    for (const auto invalid : {StackBounds{}, StackBounds{0, 4096}, StackBounds{4096, 4096}, StackBounds{~uptr{0}, 1}})
     {
         check(!invalid.valid(), "invalid range");
         status(invalid.require(4096, 0), StatusCode::invalid_argument, "invalid range rejects zero budget");

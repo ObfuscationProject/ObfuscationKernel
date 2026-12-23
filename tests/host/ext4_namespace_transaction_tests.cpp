@@ -1,5 +1,6 @@
 #include "ext4_namespace_journal_fixture.hpp"
 #include "ext4_owned_support.hpp"
+
 #include <memory>
 
 using Owner = ok::fs::Ext4OwnedTransaction<1, 8>;
@@ -14,7 +15,7 @@ Image dirty_empty(Image image)
     return image;
 }
 
-Ext4NamespaceUpdate operation(const Image &image)
+Ext4NamespaceUpdate operation(const Image& image)
 {
     owned_fixture::Disk disk(image);
     Ext4RecoveryBinding binding;
@@ -29,11 +30,12 @@ struct Published
     usize homes{}, journal_first{};
 };
 
-Published successful(const Image &image, Ext4NamespaceUpdate update)
+Published successful(const Image& image, Ext4NamespaceUpdate update)
 {
     owned_fixture::Disk disk(image);
     Owner::Registry registry;
-    const auto key = registry.register_device(disk, 37); CHECK(key);
+    const auto key = registry.register_device(disk, 37);
+    CHECK(key);
     auto owner = std::make_unique<Owner>(true);
     CHECK(owner->open(registry, key.value(), {0, image.size() / 512}));
     CHECK(owner->prepare_namespace(update));
@@ -51,7 +53,12 @@ Published successful(const Image &image, Ext4NamespaceUpdate update)
     CHECK(disk.live == disk.durable);
     std::vector<owned_fixture::Trace> operations;
     for (usize index = start_trace; index < disk.trace.size(); ++index)
-        if (disk.trace[index].operation != 'r') operations.push_back(disk.trace[index]);
+    {
+        if (disk.trace[index].operation != 'r')
+        {
+            operations.push_back(disk.trace[index]);
+        }
+    }
     CHECK(operations.size() == homes + 8);
     CHECK(operations[0].operation == 'f');
     CHECK(operations[1].operation == 'w' && operations[1].sector == (first + 1) * 2);
@@ -66,32 +73,41 @@ Published successful(const Image &image, Ext4NamespaceUpdate update)
     Published result{disk.durable, homes, first};
     const usize writes = disk.writes, flushes = disk.flushes;
     CHECK(owner->checkpoint());
-    CHECK(owner->report().phase == Ext4OwnedPhase::orphan_cleanup_pending &&
-          owner->report().completion.complete() && owner->report().orphan_cleanup_pending);
+    CHECK(
+        owner->report().phase == Ext4OwnedPhase::orphan_cleanup_pending && owner->report().completion.complete()
+        && owner->report().orphan_cleanup_pending
+    );
     CHECK(disk.writes == writes + homes + 1 && disk.flushes == flushes + 3 && disk.live == disk.durable);
     CHECK(!owner->close());
     return result;
 }
 
-void bad_preparation(const Image &image, Ext4NamespaceUpdate update)
+void bad_preparation(const Image& image, Ext4NamespaceUpdate update)
 {
     owned_fixture::Disk disk(image);
     Owner::Registry registry;
-    const auto key = registry.register_device(disk, 38); CHECK(key);
+    const auto key = registry.register_device(disk, 38);
+    CHECK(key);
     auto owner = std::make_unique<Owner>(true);
     CHECK(owner->open(registry, key.value(), {0, image.size() / 512}));
     CHECK(!owner->prepare_namespace(update));
-    CHECK(owner->report().phase == Ext4OwnedPhase::rejected ||
-          owner->report().phase == Ext4OwnedPhase::failed);
+    CHECK(owner->report().phase == Ext4OwnedPhase::rejected || owner->report().phase == Ext4OwnedPhase::failed);
     CHECK(!disk.writes && !disk.flushes && disk.live == image && disk.durable == image);
 }
 
-void publication_fault(const Image &image, Ext4NamespaceUpdate update, usize write, usize flush,
-                       bool after = false, usize cut = 0)
+void publication_fault(
+    const Image& image,
+    Ext4NamespaceUpdate update,
+    usize write,
+    usize flush,
+    bool after = false,
+    usize cut = 0
+)
 {
     owned_fixture::Disk disk(image);
     Owner::Registry registry;
-    const auto key = registry.register_device(disk, 39); CHECK(key);
+    const auto key = registry.register_device(disk, 39);
+    CHECK(key);
     auto owner = std::make_unique<Owner>(true);
     CHECK(owner->open(registry, key.value(), {0, image.size() / 512}));
     CHECK(owner->prepare_namespace(update));
@@ -106,18 +122,23 @@ void publication_fault(const Image &image, Ext4NamespaceUpdate update, usize wri
     CHECK(!owner->checkpoint());
 }
 
-}
+} // namespace
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     CHECK(argc == 2);
-    std::ifstream input(argv[1], std::ios::binary); CHECK(input);
+    std::ifstream input(argv[1], std::ios::binary);
+    CHECK(input);
     const Image original((std::istreambuf_iterator<char>(input)), {});
     CHECK(original.size() == 32 * 1024 * 1024);
     const auto dirty = dirty_empty(original);
     const auto update = operation(dirty);
-    auto bad = update; bad.nanoseconds = 1000000000U; bad_preparation(dirty, bad);
-    bad = update; ++bad.source_generation; bad_preparation(dirty, bad);
+    auto bad = update;
+    bad.nanoseconds = 1000000000U;
+    bad_preparation(dirty, bad);
+    bad = update;
+    ++bad.source_generation;
+    bad_preparation(dirty, bad);
     const auto published = successful(dirty, update);
     CHECK(published.homes >= 2 && published.homes <= 5);
     for (usize index = 1; index <= published.homes + 4; ++index)
@@ -131,6 +152,11 @@ int main(int argc, char **argv)
         publication_fault(dirty, update, 0, index, true);
     }
     for (usize bytes : {1U, 28U, 64U, 256U, 512U, 1023U})
+    {
         publication_fault(dirty, update, published.homes + 4, 0, false, bytes);
-    std::puts("PASS private namespace writer: ordered publication, checked checkpoint, orphan pending, rejected input and failure quarantine");
+    }
+    std::puts(
+        "PASS private namespace writer: ordered publication, checked checkpoint, orphan pending, rejected input and "
+        "failure quarantine"
+    );
 }

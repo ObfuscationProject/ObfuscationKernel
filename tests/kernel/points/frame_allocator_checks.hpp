@@ -37,8 +37,8 @@ inline Status check_frame_allocator()
         }
         owned[i] = frame.value();
     }
-    if (frames.allocate().status().code() != StatusCode::no_memory ||
-        frames.initialize(regions, 4096, metadata.bytes).code() != StatusCode::busy)
+    if (frames.allocate().status().code() != StatusCode::no_memory
+        || frames.initialize(regions, 4096, metadata.bytes).code() != StatusCode::busy)
     {
         return Status::fault("physical frame exhaustion or live reset was accepted");
     }
@@ -66,8 +66,8 @@ inline Status check_frame_allocator()
         return Status::fault("physical frame was released twice");
     }
     auto reused = frames.allocate();
-    if (!reused || reused.value().address != owned[0].address || frames.release(owned[0]).ok() ||
-        frames.free_frames() != expected.size() - 1)
+    if (!reused || reused.value().address != owned[0].address || frames.release(owned[0]).ok()
+        || frames.free_frames() != expected.size() - 1)
     {
         return Status::fault("stale physical frame handle released a reused page");
     }
@@ -90,10 +90,10 @@ inline Status check_frame_allocator()
     }
 
     const std::array overflow{memory::MemoryRegion{~uptr{0} - 7, 16, memory::RegionType::usable}};
-    if (frames.initialize(overflow, 4096, metadata.bytes).code() != StatusCode::overflow ||
-        frames.initialize(regions, 0, metadata.bytes).code() != StatusCode::invalid_argument ||
-        frames.initialize(regions, 3000, metadata.bytes).code() != StatusCode::invalid_argument ||
-        frames.total_frames() != 5 || frames.free_frames() != 5)
+    if (frames.initialize(overflow, 4096, metadata.bytes).code() != StatusCode::overflow
+        || frames.initialize(regions, 0, metadata.bytes).code() != StatusCode::invalid_argument
+        || frames.initialize(regions, 3000, metadata.bytes).code() != StatusCode::invalid_argument
+        || frames.total_frames() != 5 || frames.free_frames() != 5)
     {
         return Status::fault("invalid physical map changed the active allocator");
     }
@@ -101,8 +101,9 @@ inline Status check_frame_allocator()
     constexpr usize too_many = sizeof(metadata.bytes) / sizeof(memory::PageDescriptor) + 1;
     const std::array too_large{memory::MemoryRegion{0x1000, too_many * 4096, memory::RegionType::usable}};
     auto required = memory::FrameAllocator::metadata_bytes(too_large, 4096);
-    if (!required || required.value() <= metadata.bytes.size() ||
-        frames.initialize(too_large, 4096, metadata.bytes).code() != StatusCode::no_memory || frames.total_frames() != 5)
+    if (!required || required.value() <= metadata.bytes.size()
+        || frames.initialize(too_large, 4096, metadata.bytes).code() != StatusCode::no_memory
+        || frames.total_frames() != 5)
     {
         return Status::fault("physical map was silently truncated to its metadata storage");
     }

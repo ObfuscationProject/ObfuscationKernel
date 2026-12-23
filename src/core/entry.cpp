@@ -1,24 +1,25 @@
 #include "ok/core/entry.hpp"
-#include "ok/user/runtime.hpp"
+
 #include "ok/core/native_shutdown.hpp"
+#include "ok/user/runtime.hpp"
 
 namespace ok
 {
 namespace
 {
 
-Kernel &kernel_instance()
+Kernel& kernel_instance()
 {
     static Kernel kernel;
     return kernel;
 }
 
-void emit(const KernelDebugSink &sink, std::string_view text)
+void emit(const KernelDebugSink& sink, std::string_view text)
 {
     sink.emit(text);
 }
 
-void emit_unsigned(const KernelDebugSink &sink, u64 value)
+void emit_unsigned(const KernelDebugSink& sink, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -60,7 +61,7 @@ void emit_unsigned(const KernelDebugSink &sink, u64 value)
     }
 }
 
-void emit_bool_field(const KernelDebugSink &sink, std::string_view name, bool value)
+void emit_bool_field(const KernelDebugSink& sink, std::string_view name, bool value)
 {
     emit(sink, " ");
     emit(sink, name);
@@ -68,7 +69,7 @@ void emit_bool_field(const KernelDebugSink &sink, std::string_view name, bool va
     emit(sink, value ? "1" : "0");
 }
 
-void emit_unsigned_field(const KernelDebugSink &sink, std::string_view name, u64 value)
+void emit_unsigned_field(const KernelDebugSink& sink, std::string_view name, u64 value)
 {
     emit(sink, " ");
     emit(sink, name);
@@ -76,7 +77,7 @@ void emit_unsigned_field(const KernelDebugSink &sink, std::string_view name, u64
     emit_unsigned(sink, value);
 }
 
-void emit_failure(const KernelDebugSink &sink, Status status)
+void emit_failure(const KernelDebugSink& sink, Status status)
 {
     emit(sink, "OK_TEST_FAIL code=");
     emit_unsigned(sink, static_cast<u32>(status.code()));
@@ -85,7 +86,7 @@ void emit_failure(const KernelDebugSink &sink, Status status)
     emit(sink, "\n");
 }
 
-void emit_display_text(const KernelDebugSink &sink, std::string_view text)
+void emit_display_text(const KernelDebugSink& sink, std::string_view text)
 {
     usize line_start = 0;
     for (usize i = 0; i <= text.size(); ++i)
@@ -103,13 +104,24 @@ void emit_display_text(const KernelDebugSink &sink, std::string_view text)
     }
 }
 
-[[maybe_unused]] void emit_roadmap_markers(const KernelDebugSink &sink, Kernel &kernel)
+[[maybe_unused]] void emit_roadmap_markers(const KernelDebugSink& sink, Kernel& kernel)
 {
-    const auto &report = kernel.test_report();
+    const auto& report = kernel.test_report();
     if (report.modules)
     {
-        for (auto name : {"arch", "memory", "interrupt", "scheduler", "smp", "ipc", "syscall", "driver-core", "vfs",
-                          "posix", "user-mode", "debug-shell"})
+        for (auto name :
+             {"arch",
+              "memory",
+              "interrupt",
+              "scheduler",
+              "smp",
+              "ipc",
+              "syscall",
+              "driver-core",
+              "vfs",
+              "posix",
+              "user-mode",
+              "debug-shell"})
         {
             emit(sink, "OK_MODULE name=");
             emit(sink, name);
@@ -173,8 +185,11 @@ void emit_display_text(const KernelDebugSink &sink, std::string_view text)
     }
     if (report.module_load)
     {
-        emit(sink, "OK_MODULE_METADATA scope=model elf_parse=pass relocation_records=pass symbols=pass lifecycle=pass "
-                   "execution=unsupported\n");
+        emit(
+            sink,
+            "OK_MODULE_METADATA scope=model elf_parse=pass relocation_records=pass symbols=pass lifecycle=pass "
+            "execution=unsupported\n"
+        );
     }
     if (report.netdev)
     {
@@ -200,7 +215,8 @@ void emit_display_text(const KernelDebugSink &sink, std::string_view text)
     {
         emit(
             sink,
-            "OK_IRQ scope=model dispatch=pass timer=pass syscall=pass page_fault=pass hardware_delivery=unsupported\n");
+            "OK_IRQ scope=model dispatch=pass timer=pass syscall=pass page_fault=pass hardware_delivery=unsupported\n"
+        );
     }
     if (report.preempt)
     {
@@ -208,9 +224,9 @@ void emit_display_text(const KernelDebugSink &sink, std::string_view text)
     }
 }
 
-[[maybe_unused]] void emit_pass(const KernelDebugSink &sink, Kernel &kernel)
+[[maybe_unused]] void emit_pass(const KernelDebugSink& sink, Kernel& kernel)
 {
-    const auto &report = kernel.test_report();
+    const auto& report = kernel.test_report();
     emit_display_text(sink, kernel.display().text());
     emit(sink, "OK_TEST_PASS arch=");
     emit(sink, arch::to_string(kernel.arch().architecture()));
@@ -240,16 +256,18 @@ void emit_display_text(const KernelDebugSink &sink, std::string_view text)
 
 } // namespace
 
-Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *result)
+Status ok_kernel_entry(const KernelEntryConfig& config, KernelEntryResult* result)
 {
-    const auto &sink = config.debug;
+    const auto& sink = config.debug;
 
     if (config.mode == KernelBootMode::normal)
     {
-        Kernel &kernel = kernel_instance();
+        Kernel& kernel = kernel_instance();
         auto status = kernel.boot(config.kernel);
         if (status.ok() && config.start_secondary_cpus != nullptr)
+        {
             status = config.start_secondary_cpus(kernel);
+        }
         if (result != nullptr)
         {
             result->status = status;
@@ -273,7 +291,7 @@ Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *resul
     }
     return status;
 #else
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     emit(sink, "OK_DEBUG boot=begin\n");
     if (auto status = kernel.boot(config.kernel); !status.ok())
     {
@@ -300,7 +318,9 @@ Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *resul
     {
         emit_failure(sink, status);
         if (result != nullptr)
+        {
             result->status = status;
+        }
         return status;
     }
 
@@ -310,26 +330,34 @@ Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *resul
         {
             emit_failure(sink, status);
             if (result != nullptr)
+            {
                 result->status = status;
+            }
             return status;
         }
         if (auto status = kernel.start_extension(); !status.ok())
         {
             emit_failure(sink, status);
             if (result != nullptr)
+            {
                 result->status = status;
+            }
             return status;
         }
         emit(sink, "OK_EXTENSION_TEST scope=model result=pass\n");
     }
     if (config.start_secondary_cpus != nullptr)
+    {
         if (auto status = config.start_secondary_cpus(kernel); !status.ok())
         {
             emit_failure(sink, status);
             if (result != nullptr)
+            {
                 result->status = status;
+            }
             return status;
         }
+    }
     emit_roadmap_markers(sink, kernel);
     emit(sink, "OK_DEBUG fs=pass user=pass display=pass\n");
     emit_pass(sink, kernel);
@@ -347,7 +375,7 @@ Status ok_kernel_entry(const KernelEntryConfig &config, KernelEntryResult *resul
 
 Result<std::string_view> ok_debug_shell_execute(std::string_view command)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -357,7 +385,7 @@ Result<std::string_view> ok_debug_shell_execute(std::string_view command)
 
 Status ok_debug_shell_show_gui()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -367,7 +395,7 @@ Status ok_debug_shell_show_gui()
 
 Status ok_debug_shell_close_gui()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -377,7 +405,7 @@ Status ok_debug_shell_close_gui()
 
 Status ok_debug_shell_set_gui_input(std::string_view line)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -387,7 +415,7 @@ Status ok_debug_shell_set_gui_input(std::string_view line)
 
 Status ok_debug_shell_scroll_gui(i32 rows)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -397,7 +425,7 @@ Status ok_debug_shell_scroll_gui(i32 rows)
 
 Status ok_debug_shell_open_file_manager_shortcut()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -407,7 +435,7 @@ Status ok_debug_shell_open_file_manager_shortcut()
 
 Status ok_debug_shell_tick()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -417,7 +445,7 @@ Status ok_debug_shell_tick()
 
 bool ok_debug_shell_has_foreground_process()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return false;
@@ -437,7 +465,7 @@ bool ok_debug_shell_has_foreground_process()
 
 Status ok_debug_shell_interrupt()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -447,7 +475,7 @@ Status ok_debug_shell_interrupt()
 
 Status ok_gui_mouse_event(i32 delta_x, i32 delta_y, bool left_button)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -457,7 +485,7 @@ Status ok_gui_mouse_event(i32 delta_x, i32 delta_y, bool left_button)
 
 Status ok_gui_mouse_position_event(i32 x, i32 y, bool left_button)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -467,7 +495,7 @@ Status ok_gui_mouse_position_event(i32 x, i32 y, bool left_button)
 
 Status ok_gui_key_event(int key)
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -477,7 +505,7 @@ Status ok_gui_key_event(int key)
 
 Status ok_gui_close_debug_surfaces()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return Status::not_initialized("kernel is not booted");
@@ -493,37 +521,45 @@ Status ok_start_boot_extension()
 {
     return kernel_instance().start_extension();
 }
+
 Status ok_start_userland(fs::BootArchive archive)
 {
     return user::native::start(kernel_instance(), archive);
 }
-Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary &boundary)
+
+Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary& boundary)
 {
     return advance_native_shutdown(kernel_instance(), boundary);
 }
+
 bool ok_step_userland()
 {
     return user::native::step_from_kernel_loop(kernel_instance());
 }
+
 Status ok_poll_network()
 {
     return kernel_instance().poll_network();
 }
+
 bool ok_userland_idle()
 {
     return user::native::idle();
 }
+
 Status ok_userland_status()
 {
     return user::native::runtime_status();
 }
+
 void ok_userland_input(char value, sched::WakeSource source)
 {
     user::native::input(value, source);
 }
+
 SystemPowerAction ok_system_power_action()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     if (!kernel.booted())
     {
         return SystemPowerAction::none;
@@ -533,17 +569,17 @@ SystemPowerAction ok_system_power_action()
 
 bool ok_debug_shell_gui_ready()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     return kernel.booted() && kernel.debug_shell().gui_ready();
 }
 
 bool ok_debug_shell_gui_open()
 {
-    Kernel &kernel = kernel_instance();
+    Kernel& kernel = kernel_instance();
     return kernel.booted() && kernel.debug_shell().gui_open();
 }
 
-extern "C" int ok_kernel_main(const KernelEntryConfig *config)
+extern "C" int ok_kernel_main(const KernelEntryConfig* config)
 {
     if (config == nullptr)
     {

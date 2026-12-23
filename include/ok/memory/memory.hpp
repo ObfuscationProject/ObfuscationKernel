@@ -50,44 +50,51 @@ struct VmArea
 
 class MemoryManager final
 {
-  public:
+public:
     void set_translation_mode(TranslationMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] TranslationMode translation_mode() const
     {
         return mode_;
     }
+
     // Boot form: carves the allocator metadata from the top of the highest
     // usable range of a normalized map and manages every remaining usable page.
     // The map must hold only RAM the supervisor can already access. Frames carry
     // physical + `direct_offset` (see PhysicalFrame).
-    Status initialize(const PhysicalMemoryMap &map, usize page_size, uptr direct_offset = 0);
+    Status initialize(const PhysicalMemoryMap& map, usize page_size, uptr direct_offset = 0);
     // Model form: the caller owns the metadata storage.
     Status initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata);
-    [[nodiscard]] FrameAllocator &frames()
+
+    [[nodiscard]] FrameAllocator& frames()
     {
         return frames_;
     }
-    [[nodiscard]] const FrameAllocator &frames() const
+
+    [[nodiscard]] const FrameAllocator& frames() const
     {
         return frames_;
     }
+
     // Carved metadata in frame (direct-map) addresses; empty for the model form.
     [[nodiscard]] MemoryRegion metadata_region() const
     {
         return metadata_region_;
     }
+
     // Kernel objects over the managed frames. Only after the boot form: model
     // frames are bookkeeping that is never dereferenced.
     Status initialize_objects();
-    [[nodiscard]] SlabAllocator &objects()
+
+    [[nodiscard]] SlabAllocator& objects()
     {
         return objects_;
     }
 
-  private:
+private:
     TranslationMode mode_{TranslationMode::linear};
     FrameAllocator frames_;
     MemoryRegion metadata_region_{};

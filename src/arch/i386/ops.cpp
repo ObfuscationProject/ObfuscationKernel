@@ -64,7 +64,9 @@ void NativeInstructions<Architecture::i386>::restore_interrupts(uptr saved) noex
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__i386__)
     if ((saved & 0x200) != 0) // EFLAGS.IF
+    {
         asm volatile("sti" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

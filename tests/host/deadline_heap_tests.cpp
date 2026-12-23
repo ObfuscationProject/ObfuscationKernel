@@ -23,18 +23,19 @@
 
 using namespace ok;
 using namespace ok::sched;
+
 namespace
 {
 std::atomic<usize> checks{};
-#define CHECK(condition)                                                                                              \
-    do                                                                                                                \
-    {                                                                                                                 \
-        checks.fetch_add(1, std::memory_order_relaxed);                                                               \
-        if (!static_cast<bool>(condition))                                                                            \
-        {                                                                                                             \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                      \
-            std::abort();                                                                                             \
-        }                                                                                                             \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        checks.fetch_add(1, std::memory_order_relaxed);                                                                \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 constexpr usize cpus = 4;
@@ -43,7 +44,10 @@ constexpr auto never = Heap::never;
 
 void expect_clean_checks()
 {
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) CHECK(smp::lock_violation_count(cpu) == 0);
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        CHECK(smp::lock_violation_count(cpu) == 0);
+    }
     CHECK(smp::check_total(smp::KernelCheck::queue) == 0);
     CHECK(smp::check_total(smp::KernelCheck::pin) == 0);
     CHECK(smp::check_total(smp::KernelCheck::audit_repairs) == 0);
@@ -64,31 +68,36 @@ void heap_against_model()
         const u64 deadline = random() % 5000;
         switch (random() % 4)
         {
-        case 0:
-        case 1:
-            moves += model[key].has_value();
-            CHECK(heap->set(key, deadline));
-            model[key] = deadline;
-            break;
-        case 2:
-            CHECK(heap->remove(key) == model[key].has_value());
-            model[key].reset();
-            break;
-        default:
-        {
-            const u64 now = random() % 5000;
-            u64 lowest = never;
-            for (const auto &entry : model)
-                if (entry && *entry < lowest) lowest = *entry;
-            const auto popped = heap->pop_due(now);
-            CHECK(popped.has_value() == (lowest <= now));
-            if (popped)
+            case 0:
+            case 1:
+                moves += model[key].has_value();
+                CHECK(heap->set(key, deadline));
+                model[key] = deadline;
+                break;
+            case 2:
+                CHECK(heap->remove(key) == model[key].has_value());
+                model[key].reset();
+                break;
+            default:
             {
-                CHECK(model[*popped] && *model[*popped] == lowest);
-                model[*popped].reset();
-                ++pops;
+                const u64 now = random() % 5000;
+                u64 lowest = never;
+                for (const auto& entry : model)
+                {
+                    if (entry && *entry < lowest)
+                    {
+                        lowest = *entry;
+                    }
+                }
+                const auto popped = heap->pop_due(now);
+                CHECK(popped.has_value() == (lowest <= now));
+                if (popped)
+                {
+                    CHECK(model[*popped] && *model[*popped] == lowest);
+                    model[*popped].reset();
+                    ++pops;
+                }
             }
-        }
         }
         if (operation % 97 == 0)
         {
@@ -100,7 +109,10 @@ void heap_against_model()
                 CHECK(heap->contains(static_cast<u16>(k)) == model[k].has_value());
                 CHECK(heap->when(static_cast<u16>(k)) == (model[k] ? *model[k] : never));
                 present += model[k].has_value();
-                if (model[k] && *model[k] < lowest) lowest = *model[k];
+                if (model[k] && *model[k] < lowest)
+                {
+                    lowest = *model[k];
+                }
             }
             CHECK(heap->size() == present && heap->earliest() == lowest);
         }
@@ -114,7 +126,10 @@ void heap_against_model()
         model[*popped].reset();
     }
     CHECK(heap->empty() && heap->earliest() == never && heap->consistent());
-    for (const auto &entry : model) CHECK(!entry);
+    for (const auto& entry : model)
+    {
+        CHECK(!entry);
+    }
     CHECK(pops > 1000 && moves > 1000);
     std::printf("heap_model operations=200000 pops=%zu moves=%zu\n", pops, moves);
 }
@@ -124,9 +139,15 @@ void heap_against_model()
 void heap_capacity()
 {
     auto heap = std::make_unique<Heap>();
-    for (usize key = 0; key < deadline_keys; ++key) CHECK(heap->set(static_cast<u16>(key), deadline_keys - key));
+    for (usize key = 0; key < deadline_keys; ++key)
+    {
+        CHECK(heap->set(static_cast<u16>(key), deadline_keys - key));
+    }
     CHECK(heap->size() == deadline_keys && heap->consistent() && heap->earliest() == 1);
-    for (usize key = 0; key < deadline_keys; key += 3) CHECK(heap->set(static_cast<u16>(key), 10000 + key));
+    for (usize key = 0; key < deadline_keys; key += 3)
+    {
+        CHECK(heap->set(static_cast<u16>(key), 10000 + key));
+    }
     CHECK(heap->size() == deadline_keys && heap->consistent());
     CHECK(!heap->set(static_cast<u16>(deadline_keys), 1) && !heap->remove(static_cast<u16>(deadline_keys)));
     usize popped = 0;
@@ -141,7 +162,7 @@ void heap_capacity()
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
 
     Fixture()
@@ -150,6 +171,7 @@ struct Fixture
         CHECK(scheduler.set_online_cpus((1u << cpus) - 1));
         scheduler.set_native_userland(true);
     }
+
     ProcessId process()
     {
         auto pid = scheduler.create_user_process("deadline", context);
@@ -158,13 +180,23 @@ struct Fixture
         CHECK(scheduler.set_runnable(pid.value()));
         return pid.value();
     }
-    ThreadControlBlock &thread(ProcessId pid) { return *scheduler.find_thread(pid, pid); }
-    u16 key(ProcessId pid) { return scheduler.find(pid)->thread_index(thread(pid)); }
+
+    ThreadControlBlock& thread(ProcessId pid)
+    {
+        return *scheduler.find_thread(pid, pid);
+    }
+
+    u16 key(ProcessId pid)
+    {
+        return scheduler.find(pid)->thread_index(thread(pid));
+    }
+
     void run(ProcessId pid, smp::CpuId cpu = 0)
     {
         const auto picked = scheduler.pick(cpu);
         CHECK(picked && picked->ref.pid == pid);
     }
+
     // Arms a wait of `pid` on CPU 0 and parks it.
     WaitTicket park(ProcessId pid, ThreadWaitReason reason = ThreadWaitReason::deadline)
     {
@@ -174,6 +206,7 @@ struct Fixture
         scheduler.put_prev(0);
         return wait.value();
     }
+
     usize expire(u64 now)
     {
         std::array<u16, max_processes> due{};
@@ -236,7 +269,7 @@ void scheduler_actions()
     wait = f.park(pid, ThreadWaitReason::signal_wait);
     CHECK(f.scheduler.arm_wait_deadline(wait, 200, DeadlineAction::probe));
     CHECK(f.expire(200) == 0);
-    const auto &thread = f.thread(pid);
+    const auto& thread = f.thread(pid);
     CHECK(thread.wait_registration.pending(wait) && thread.state == ProcessState::blocked);
     CHECK(thread.probe && thread.queued_cpu != no_cpu);
     // The probed pick admits it blocked; its owner then settles the wait.
@@ -256,7 +289,10 @@ void scheduler_process_keys()
 {
     Fixture f;
     const smp::ScopedHostedCpu cpu{0};
-    for (usize slot = 0; slot < 8; ++slot) f.scheduler.set_process_deadline(slot, 100 + slot);
+    for (usize slot = 0; slot < 8; ++slot)
+    {
+        f.scheduler.set_process_deadline(slot, 100 + slot);
+    }
     f.scheduler.set_process_deadline(9, 50);
     f.scheduler.set_process_deadline(9, Heap::never); // Removed again.
     CHECK(f.scheduler.earliest_deadline() == 100);
@@ -268,7 +304,10 @@ void scheduler_process_keys()
     CHECK(f.scheduler.expire_deadlines(1000, due) == 4 && f.scheduler.earliest_deadline() == never);
     // Forty parked waits due at once: one call expires them all (8 batches of 32).
     std::vector<ProcessId> pids;
-    for (usize i = 0; i < 40; ++i) pids.push_back(f.process());
+    for (usize i = 0; i < 40; ++i)
+    {
+        pids.push_back(f.process());
+    }
     for (usize parked = 0; parked < pids.size(); ++parked)
     {
         // Whichever is queued next: parked threads leave the queues.
@@ -280,26 +319,46 @@ void scheduler_process_keys()
     }
     // Expired 5 ms late: the lateness is recorded (OK_SMP_WAKE deadline_late_max_us).
     CHECK(f.expire(2000 + 5'000'000) == 0 && f.scheduler.earliest_deadline() == never);
-    for (const auto pid : pids) CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::timeout);
+    for (const auto pid : pids)
+    {
+        CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::timeout);
+    }
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
     // Keys due on every step (0: a timer awaiting its signal's dequeue) on
     // all but one process slot: the last slot's ordinary expiry is handed out
     // in the same call, not deferred behind them, and the 0 keys record no
     // lateness (they would claim the whole uptime).
-    for (usize slot = 0; slot + 1 < max_processes; ++slot) f.scheduler.set_process_deadline(slot, 0);
+    for (usize slot = 0; slot + 1 < max_processes; ++slot)
+    {
+        f.scheduler.set_process_deadline(slot, 0);
+    }
     f.scheduler.set_process_deadline(max_processes - 1, 3'000'000'000);
     for (usize round = 0; round < 3; ++round)
     {
         std::array<u16, max_processes> due{};
-        CHECK(f.scheduler.expire_deadlines(3'000'000'000 + round, due) == (round == 0 ? max_processes : max_processes - 1));
+        CHECK(
+            f.scheduler.expire_deadlines(3'000'000'000 + round, due) == (round == 0 ? max_processes : max_processes - 1)
+        );
         std::sort(due.begin(), due.begin() + (round == 0 ? max_processes : max_processes - 1));
-        for (usize slot = 0; slot + 1 < max_processes; ++slot) CHECK(due[slot] == slot);
-        if (round == 0) CHECK(due[max_processes - 1] == max_processes - 1);
+        for (usize slot = 0; slot + 1 < max_processes; ++slot)
+        {
+            CHECK(due[slot] == slot);
+        }
+        if (round == 0)
+        {
+            CHECK(due[max_processes - 1] == max_processes - 1);
+        }
         // The caller's service sets them again; the timer slot has expired.
-        for (usize slot = 0; slot + 1 < max_processes; ++slot) f.scheduler.set_process_deadline(slot, 0);
+        for (usize slot = 0; slot + 1 < max_processes; ++slot)
+        {
+            f.scheduler.set_process_deadline(slot, 0);
+        }
     }
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
-    for (usize slot = 0; slot < max_processes; ++slot) f.scheduler.set_process_deadline(slot, Heap::never);
+    for (usize slot = 0; slot < max_processes; ++slot)
+    {
+        f.scheduler.set_process_deadline(slot, Heap::never);
+    }
     CHECK(f.scheduler.earliest_deadline() == never);
     expect_clean_checks();
 }
@@ -318,21 +377,35 @@ void expiry_versus_completion()
     std::atomic<bool> finished{false};
     WaitTicket shared{};
     std::atomic<usize> timeouts{0}, readies{0};
-    std::thread expirer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (u64 round = 1;; ++round)
+    std::thread expirer(
+        [&]
         {
-            while (armed.load(std::memory_order_acquire) != round && !finished.load(std::memory_order_acquire))
-                std::this_thread::yield();
-            if (armed.load(std::memory_order_acquire) != round) break;
-            started.store(round, std::memory_order_release);
-            for (usize spin = 0; spin < (round % 5) * 30; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-            if (nudged.load(std::memory_order_relaxed) == round) test::nudge();
-            std::array<u16, max_processes> due{};
-            CHECK(f.scheduler.expire_deadlines(round * 10, due) == 0);
-            done.store(round, std::memory_order_release);
+            const smp::ScopedHostedCpu cpu{1};
+            for (u64 round = 1;; ++round)
+            {
+                while (armed.load(std::memory_order_acquire) != round && !finished.load(std::memory_order_acquire))
+                {
+                    std::this_thread::yield();
+                }
+                if (armed.load(std::memory_order_acquire) != round)
+                {
+                    break;
+                }
+                started.store(round, std::memory_order_release);
+                for (usize spin = 0; spin < (round % 5) * 30; ++spin)
+                {
+                    std::atomic_signal_fence(std::memory_order_seq_cst);
+                }
+                if (nudged.load(std::memory_order_relaxed) == round)
+                {
+                    test::nudge();
+                }
+                std::array<u16, max_processes> due{};
+                CHECK(f.scheduler.expire_deadlines(round * 10, due) == 0);
+                done.store(round, std::memory_order_release);
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (u64 round = 1; rounds.next(readies.load() > 0 && timeouts.load() > 0); ++round)
@@ -340,7 +413,10 @@ void expiry_versus_completion()
             // A nudged extension round delays the expiry while no wait
             // completed ready, else the completion.
             const bool late = rounds.nudged();
-            if (late && readies.load() == 0) nudged.store(round, std::memory_order_relaxed);
+            if (late && readies.load() == 0)
+            {
+                nudged.store(round, std::memory_order_relaxed);
+            }
             f.run(pid);
             auto wait = f.scheduler.register_current_wait(ThreadWaitReason::deadline, round);
             CHECK(wait);
@@ -350,11 +426,25 @@ void expiry_versus_completion()
             armed.store(round, std::memory_order_release);
             // Odd rounds race the expiry as it starts; even ones complete at once.
             if (round % 2)
-                while (started.load(std::memory_order_acquire) != round) std::this_thread::yield();
-            for (usize spin = 0; spin < (round % 4) * 20; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-            if (late && readies.load() != 0) test::nudge();
+            {
+                while (started.load(std::memory_order_acquire) != round)
+                {
+                    std::this_thread::yield();
+                }
+            }
+            for (usize spin = 0; spin < (round % 4) * 20; ++spin)
+            {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+            if (late && readies.load() != 0)
+            {
+                test::nudge();
+            }
             const bool won = f.scheduler.complete_wait(shared, WaitCompletion::ready);
-            while (done.load(std::memory_order_acquire) != round) std::this_thread::yield();
+            while (done.load(std::memory_order_acquire) != round)
+            {
+                std::this_thread::yield();
+            }
             const auto completion = f.thread(pid).wait_registration.completion();
             CHECK(!f.thread(pid).wait_registration.pending(shared));
             CHECK(won == (completion == WaitCompletion::ready));
@@ -365,8 +455,13 @@ void expiry_versus_completion()
     }
     finished.store(true, std::memory_order_release);
     expirer.join();
-    std::printf("expiry_vs_completion rounds=%zu min_rounds=%zu ready=%zu timeout=%zu\n", rounds.rounds(),
-                rounds.minimum(), readies.load(), timeouts.load());
+    std::printf(
+        "expiry_vs_completion rounds=%zu min_rounds=%zu ready=%zu timeout=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        readies.load(),
+        timeouts.load()
+    );
     std::fflush(stdout);
     CHECK(readies.load() + timeouts.load() == rounds.rounds() && readies.load() > 0 && timeouts.load() > 0);
     expect_clean_checks();
@@ -381,6 +476,9 @@ int main()
     scheduler_actions();
     scheduler_process_keys();
     expiry_versus_completion();
-    std::printf("OK_DEADLINE_HEAP scope=model checks=%zu keys=%zu model_cpus=2 guest=0 hardware_smp=0\n",
-                checks.load(), deadline_keys);
+    std::printf(
+        "OK_DEADLINE_HEAP scope=model checks=%zu keys=%zu model_cpus=2 guest=0 hardware_smp=0\n",
+        checks.load(),
+        deadline_keys
+    );
 }

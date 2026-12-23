@@ -12,7 +12,9 @@ namespace ok::user::native
 // How a step takes the lock it waits for: the runtime serves this CPU's
 // device lines meanwhile (a holder may wait for one routed here).
 template <typename A>
-concept LockAcquire = requires { { A::take() } -> std::same_as<void>; };
+concept LockAcquire = requires {
+    { A::take() } -> std::same_as<void>;
+};
 
 // The step's hold of the big kernel lock. The step starts without it and
 // takes it only for work that still needs it: the housekeeping sweeps, a
@@ -21,17 +23,39 @@ concept LockAcquire = requires { { A::take() } -> std::same_as<void>; };
 // before user entry. A caller that already holds it (the smp_unlocked=n arm,
 // which forces every row, and the hosted step models) keeps it throughout;
 // enter_unlocked then releases it for user mode, as before WP6.
-template <LockAcquire Acquire> class BasicStepLock final
+template <LockAcquire Acquire>
+class BasicStepLock final
 {
-  public:
-    BasicStepLock() : caller_(smp::kernel_lock.owned_by_current_cpu()) {}
-    ~BasicStepLock() { release(); }
-    BasicStepLock(const BasicStepLock &) = delete;
-    BasicStepLock &operator=(const BasicStepLock &) = delete;
-    [[nodiscard]] bool held() const { return caller_ || taken_; }
-    [[nodiscard]] bool caller_held() const { return caller_; }
+public:
+    BasicStepLock()
+        : caller_(smp::kernel_lock.owned_by_current_cpu())
+    {
+    }
+
+    ~BasicStepLock()
+    {
+        release();
+    }
+
+    BasicStepLock(const BasicStepLock&) = delete;
+    BasicStepLock& operator=(const BasicStepLock&) = delete;
+
+    [[nodiscard]] bool held() const
+    {
+        return caller_ || taken_;
+    }
+
+    [[nodiscard]] bool caller_held() const
+    {
+        return caller_;
+    }
+
     // Whether this step took the lock at all (a free step did not).
-    [[nodiscard]] bool used() const { return caller_ || ever_; }
+    [[nodiscard]] bool used() const
+    {
+        return caller_ || ever_;
+    }
+
     void take()
     {
         if (!held())
@@ -41,14 +65,22 @@ template <LockAcquire Acquire> class BasicStepLock final
         }
         smp::bkl_mark_work();
     }
+
     // Takes the lock only if it is free.
     [[nodiscard]] bool try_take()
     {
-        if (held()) return true;
-        if (!smp::bkl_try_lock()) return false;
+        if (held())
+        {
+            return true;
+        }
+        if (!smp::bkl_try_lock())
+        {
+            return false;
+        }
         taken_ = ever_ = true;
         return true;
     }
+
     // An acquisition made for a thread of `pid` (spec 4.8): true when a group
     // transition froze its group, so the thread skips its trap handling and
     // dispatch and leaves its CPU through put_prev.
@@ -57,14 +89,18 @@ template <LockAcquire Acquire> class BasicStepLock final
         take();
         return smp::bkl_thread_frozen(pid);
     }
+
     void release()
     {
-        if (!taken_) return;
+        if (!taken_)
+        {
+            return;
+        }
         smp::bkl_unlock();
         taken_ = false;
     }
 
-  private:
+private:
     bool caller_{};
     bool taken_{};
     bool ever_{};
@@ -77,24 +113,38 @@ template <LockAcquire Acquire> class BasicStepLock final
 // skipped and CPU 0's next pass runs them.
 class HousekeepingTurn final
 {
-  public:
-    template <typename Lock> HousekeepingTurn(Lock &lock, bool wait)
+public:
+    template <typename Lock>
+    HousekeepingTurn(Lock& lock, bool wait)
     {
         if (wait || lock.held())
+        {
             lock.take();
+        }
         else if (!lock.try_take())
+        {
             return;
+        }
         held_ = smp::housekeeping.try_lock();
     }
+
     ~HousekeepingTurn()
     {
-        if (held_) smp::housekeeping.unlock();
+        if (held_)
+        {
+            smp::housekeeping.unlock();
+        }
     }
-    HousekeepingTurn(const HousekeepingTurn &) = delete;
-    HousekeepingTurn &operator=(const HousekeepingTurn &) = delete;
-    [[nodiscard]] explicit operator bool() const { return held_; }
 
-  private:
+    HousekeepingTurn(const HousekeepingTurn&) = delete;
+    HousekeepingTurn& operator=(const HousekeepingTurn&) = delete;
+
+    [[nodiscard]] explicit operator bool() const
+    {
+        return held_;
+    }
+
+private:
     bool held_{};
 };
 } // namespace ok::user::native

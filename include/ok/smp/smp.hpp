@@ -40,15 +40,17 @@ struct CpuInfo
 
 class CpuTopology final
 {
-  public:
+public:
     void set_mode(TopologyMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] TopologyMode mode() const
     {
         return mode_;
     }
+
     Status initialize(usize cpu_count);
     Status mark_starting(CpuId cpu);
     Status mark_online(CpuId cpu);
@@ -61,11 +63,12 @@ class CpuTopology final
     {
         return cpu_count_;
     }
+
     [[nodiscard]] usize online_count() const;
     [[nodiscard]] Result<CpuId> least_busy_online_cpu() const;
-    [[nodiscard]] const CpuInfo *cpu(CpuId cpu) const;
+    [[nodiscard]] const CpuInfo* cpu(CpuId cpu) const;
 
-  private:
+private:
     [[nodiscard]] bool valid(CpuId cpu) const
     {
         return cpu < cpu_count_;
@@ -76,19 +79,21 @@ class CpuTopology final
     usize cpu_count_{0};
 };
 
-template <typename T, usize Capacity = max_cpus> class PerCpu final
+template <typename T, usize Capacity = max_cpus>
+class PerCpu final
 {
-  public:
-    [[nodiscard]] T &get(CpuId cpu)
-    {
-        return values_[cpu];
-    }
-    [[nodiscard]] const T &get(CpuId cpu) const
+public:
+    [[nodiscard]] T& get(CpuId cpu)
     {
         return values_[cpu];
     }
 
-  private:
+    [[nodiscard]] const T& get(CpuId cpu) const
+    {
+        return values_[cpu];
+    }
+
+private:
     std::array<T, Capacity> values_{};
 };
 
@@ -96,7 +101,7 @@ template <typename T, usize Capacity = max_cpus> class PerCpu final
 // debug order checks live in ok/smp/lock.hpp.
 class SpinLock final
 {
-  public:
+public:
     void lock() noexcept
     {
         while (flag_.test_and_set(std::memory_order_acquire))
@@ -112,32 +117,35 @@ class SpinLock final
     {
         flag_.clear(std::memory_order_release);
     }
+
     [[nodiscard]] bool try_lock() noexcept
     {
         return !flag_.test_and_set(std::memory_order_acquire);
     }
 
-  private:
+private:
     std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
 };
 
 class ScopedSpinLock final
 {
-  public:
-    explicit ScopedSpinLock(SpinLock &lock) : lock_(lock)
+public:
+    explicit ScopedSpinLock(SpinLock& lock)
+        : lock_(lock)
     {
         lock_.lock();
     }
+
     ~ScopedSpinLock()
     {
         lock_.unlock();
     }
 
-    ScopedSpinLock(const ScopedSpinLock &) = delete;
-    ScopedSpinLock &operator=(const ScopedSpinLock &) = delete;
+    ScopedSpinLock(const ScopedSpinLock&) = delete;
+    ScopedSpinLock& operator=(const ScopedSpinLock&) = delete;
 
-  private:
-    SpinLock &lock_;
+private:
+    SpinLock& lock_;
 };
 
 } // namespace ok::smp

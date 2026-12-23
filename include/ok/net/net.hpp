@@ -21,7 +21,7 @@ struct Ipv4Address
 {
     std::array<u8, 4> octets{127, 0, 0, 1};
 
-    [[nodiscard]] constexpr bool operator==(const Ipv4Address &other) const
+    [[nodiscard]] constexpr bool operator==(const Ipv4Address& other) const
     {
         return octets == other.octets;
     }
@@ -84,30 +84,35 @@ struct EthernetAddress
 
 class VirtioNetDevice final
 {
-  public:
+public:
     Status probe();
     Status start(EthernetAddress mac);
     Status stop();
+
     [[nodiscard]] bool started() const
     {
         return started_;
     }
+
     [[nodiscard]] EthernetAddress mac() const
     {
         return mac_;
     }
+
     Status transmit(std::span<const std::byte> frame);
     Status receive(std::span<const std::byte> frame);
+
     [[nodiscard]] u64 tx_count() const
     {
         return tx_count_;
     }
+
     [[nodiscard]] u64 rx_count() const
     {
         return rx_count_;
     }
 
-  private:
+private:
     bool probed_{false};
     bool started_{false};
     EthernetAddress mac_{};
@@ -117,15 +122,16 @@ class VirtioNetDevice final
 
 class ArpCache final
 {
-  public:
+public:
     Status learn(Ipv4Address address, EthernetAddress mac);
     Result<EthernetAddress> lookup(Ipv4Address address) const;
+
     [[nodiscard]] usize size() const
     {
         return entries_.size();
     }
 
-  private:
+private:
     struct Entry
     {
         Ipv4Address address{};
@@ -161,37 +167,47 @@ struct Socket
 
 class NetworkStack final
 {
-  public:
+public:
     Status initialize(Ipv4Address local);
+
     [[nodiscard]] bool initialized() const
     {
         return initialized_;
     }
+
     [[nodiscard]] Ipv4Address local_address() const
     {
         return local_;
     }
+
     [[nodiscard]] NetworkStats stats() const
     {
         return stats_;
     }
+
     [[nodiscard]] static u16 checksum(std::span<const std::byte> data);
-    Result<IcmpEchoReply> send_icmp_echo(Ipv4Address destination, u16 identifier, u16 sequence,
-                                         std::span<const std::byte> payload);
+    Result<IcmpEchoReply> send_icmp_echo(
+        Ipv4Address destination,
+        u16 identifier,
+        u16 sequence,
+        std::span<const std::byte> payload
+    );
     Status send_udp(UdpEndpoint source, UdpEndpoint destination, std::span<const std::byte> payload);
     Result<UdpDatagram> receive_udp();
     Status listen_tcp(u16 port);
     Result<TcpConnection> connect_tcp(UdpEndpoint remote, u16 local_port);
+
     [[nodiscard]] usize udp_queued() const
     {
         return udp_rx_.size();
     }
+
     [[nodiscard]] usize tcp_listener_count() const
     {
         return tcp_listeners_.size();
     }
 
-  private:
+private:
     [[nodiscard]] bool is_local(Ipv4Address address) const;
     [[nodiscard]] bool has_tcp_listener(u16 port) const;
 
@@ -204,8 +220,8 @@ class NetworkStack final
 
 class SocketTable final
 {
-  public:
-    Status initialize(NetworkStack &stack);
+public:
+    Status initialize(NetworkStack& stack);
     Result<i32> socket(SocketType type);
     Status bind(i32 fd, UdpEndpoint local);
     Status listen(i32 fd);
@@ -217,11 +233,11 @@ class SocketTable final
     Result<usize> read(i32 fd, std::span<std::byte> out);
     Result<u32> poll(i32 fd) const;
     Status shutdown(i32 fd);
-    [[nodiscard]] Socket *find(i32 fd);
-    [[nodiscard]] const Socket *find(i32 fd) const;
+    [[nodiscard]] Socket* find(i32 fd);
+    [[nodiscard]] const Socket* find(i32 fd) const;
 
-  private:
-    NetworkStack *stack_{nullptr};
+private:
+    NetworkStack* stack_{nullptr};
     StaticVector<Socket, max_sockets> sockets_;
     i32 next_fd_{3};
 };

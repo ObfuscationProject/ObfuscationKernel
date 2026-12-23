@@ -136,15 +136,16 @@ struct OkTimer
 
 class OkDmaMapper final
 {
-  public:
-    Result<OkDmaMapping> map(OkDmaBuffer &buffer, usize size, OkDmaDirection direction);
-    Status unmap(OkDmaMapping &mapping);
+public:
+    Result<OkDmaMapping> map(OkDmaBuffer& buffer, usize size, OkDmaDirection direction);
+    Status unmap(OkDmaMapping& mapping);
+
     [[nodiscard]] usize mapping_count() const
     {
         return mapping_count_;
     }
 
-  private:
+private:
     std::array<OkDmaMapping, max_ok_dma_mappings> mappings_{};
     std::array<bool, max_ok_dma_mappings> used_{};
     usize mapping_count_{0};
@@ -152,28 +153,31 @@ class OkDmaMapper final
 
 class OkResourceManager final
 {
-  public:
+public:
     Status add(OkResource resource);
-    Result<OkResource *> claim(OkResourceKind kind, uptr base, usize length);
+    Result<OkResource*> claim(OkResourceKind kind, uptr base, usize length);
     Status release(OkResourceKind kind, uptr base);
+
     [[nodiscard]] usize resource_count() const
     {
         return resources_.size();
     }
-    [[nodiscard]] usize claimed_count() const;
-    [[nodiscard]] const OkResource *find(OkResourceKind kind, uptr base) const;
 
-  private:
+    [[nodiscard]] usize claimed_count() const;
+    [[nodiscard]] const OkResource* find(OkResourceKind kind, uptr base) const;
+
+private:
     StaticVector<OkResource, max_ok_resources> resources_;
 };
 
 class OkRefCount final
 {
-  public:
+public:
     void get()
     {
         ++value_;
     }
+
     bool put()
     {
         if (value_ == 0)
@@ -183,12 +187,13 @@ class OkRefCount final
         --value_;
         return value_ == 0;
     }
+
     [[nodiscard]] usize value() const
     {
         return value_;
     }
 
-  private:
+private:
     usize value_{1};
 };
 
@@ -198,15 +203,16 @@ using OkSpinLock = smp::SpinLock;
 // flag needs only an atomic swap, which every profile has.
 class OkMutex final
 {
-  public:
+public:
     Status lock();
     Status unlock();
+
     [[nodiscard]] bool locked() const
     {
         return locked_.test(std::memory_order_acquire);
     }
 
-  private:
+private:
     std::atomic_flag locked_{};
 };
 
@@ -214,31 +220,33 @@ class OkMutex final
 // lock (src/driver/abi.cpp, rank driver_abi), so CPUs may call them at once.
 class OkWaitQueue final
 {
-  public:
+public:
     Status wait(u32 token);
     Status wake_one();
     Status wake_all();
     [[nodiscard]] bool waiting(u32 token) const;
+
     [[nodiscard]] usize waiter_count() const
     {
         return waiters_.size();
     }
 
-  private:
+private:
     StaticVector<u32, max_ok_waiters> waiters_;
 };
 
 class OkSlabAllocator final
 {
-  public:
-    Result<void *> allocate(usize size);
-    Status free(void *pointer);
+public:
+    Result<void*> allocate(usize size);
+    Status free(void* pointer);
+
     [[nodiscard]] usize allocation_count() const
     {
         return allocation_count_;
     }
 
-  private:
+private:
     std::array<std::array<std::byte, 256>, max_ok_slab_allocations> slots_{};
     std::array<bool, max_ok_slab_allocations> used_{};
     usize allocation_count_{0};
@@ -253,28 +261,29 @@ struct OkKernelThread
 
 class OkKernelThreadRegistry final
 {
-  public:
+public:
     Result<u32> create(std::string_view name);
     Status stop(u32 id);
-    [[nodiscard]] const OkKernelThread *find(u32 id) const;
+    [[nodiscard]] const OkKernelThread* find(u32 id) const;
+
     [[nodiscard]] usize thread_count() const
     {
         return threads_.size();
     }
 
-  private:
+private:
     StaticVector<OkKernelThread, max_ok_kernel_threads> threads_;
     u32 next_id_{1};
 };
 
 struct OkProbeContext
 {
-    OkDevice *device{nullptr};
-    OkMmioRegion *mmio{nullptr};
-    OkIrqHandle *irq{nullptr};
-    OkResourceManager *resources{nullptr};
-    OkDmaMapper *dma{nullptr};
-    OkWorkQueue *workqueue{nullptr};
+    OkDevice* device{nullptr};
+    OkMmioRegion* mmio{nullptr};
+    OkIrqHandle* irq{nullptr};
+    OkResourceManager* resources{nullptr};
+    OkDmaMapper* dma{nullptr};
+    OkWorkQueue* workqueue{nullptr};
 };
 
 struct OkDriverManifest
@@ -299,7 +308,7 @@ struct OkNetBuffer
 
 class OkBlockOperations
 {
-  public:
+public:
     virtual ~OkBlockOperations() = default;
     virtual Result<usize> read(OkBlockRequest request) = 0;
     virtual Result<usize> write(OkBlockRequest request) = 0;
@@ -307,7 +316,7 @@ class OkBlockOperations
 
 class OkNetworkOperations
 {
-  public:
+public:
     virtual ~OkNetworkOperations() = default;
     virtual Status transmit(OkNetBuffer buffer) = 0;
     virtual Result<usize> receive(OkNetBuffer buffer) = 0;
@@ -315,83 +324,91 @@ class OkNetworkOperations
 
 class OkInputOperations
 {
-  public:
+public:
     virtual ~OkInputOperations() = default;
     virtual Result<u32> poll_event() = 0;
 };
 
 class OkDisplayOperations
 {
-  public:
+public:
     virtual ~OkDisplayOperations() = default;
     virtual Status present(std::span<const std::byte> frame) = 0;
 };
 
 struct OkDriverOps
 {
-    Status (*match)(const OkDevice &device, const OkDriverManifest &manifest){nullptr};
-    Status (*probe)(OkProbeContext &context){nullptr};
-    Status (*remove)(OkProbeContext &context){nullptr};
+    Status (*match)(const OkDevice& device, const OkDriverManifest& manifest){nullptr};
+    Status (*probe)(OkProbeContext& context){nullptr};
+    Status (*remove)(OkProbeContext& context){nullptr};
 };
 
 class OkDriverModule
 {
-  public:
+public:
     virtual ~OkDriverModule() = default;
     [[nodiscard]] virtual OkDriverManifest manifest() const = 0;
-    virtual bool match(const OkDevice &device) const;
-    virtual Status probe(OkProbeContext &context) = 0;
-    virtual Status attach(OkProbeContext &context);
+    virtual bool match(const OkDevice& device) const;
+    virtual Status probe(OkProbeContext& context) = 0;
+    virtual Status attach(OkProbeContext& context);
     virtual Status start();
     virtual Status suspend();
     virtual Status resume();
-    virtual Status remove(OkProbeContext &context);
+    virtual Status remove(OkProbeContext& context);
     virtual Status shutdown();
 };
 
 class OkDriverRegistry final
 {
-  public:
+public:
     Status register_device(OkDevice device);
-    Status register_driver(OkDriverModule &driver);
+    Status register_driver(OkDriverModule& driver);
     Status bind_all();
     Status remove_all();
+
     [[nodiscard]] usize device_count() const
     {
         return devices_.size();
     }
+
     [[nodiscard]] usize driver_count() const
     {
         return drivers_.size();
     }
+
     [[nodiscard]] usize bound_count() const
     {
         return bound_count_;
     }
-    [[nodiscard]] OkMmioRegion &mmio()
+
+    [[nodiscard]] OkMmioRegion& mmio()
     {
         return mmio_;
     }
-    [[nodiscard]] OkIrqHandle &irq()
+
+    [[nodiscard]] OkIrqHandle& irq()
     {
         return irq_;
     }
-    [[nodiscard]] OkResourceManager &resources()
+
+    [[nodiscard]] OkResourceManager& resources()
     {
         return resources_;
     }
-    [[nodiscard]] OkDmaMapper &dma()
+
+    [[nodiscard]] OkDmaMapper& dma()
     {
         return dma_;
     }
-    [[nodiscard]] OkWorkQueue &workqueue()
+
+    [[nodiscard]] OkWorkQueue& workqueue()
     {
         return workqueue_;
     }
 
-  private:
+private:
     StaticVector<OkDevice, max_ok_devices> devices_;
-    StaticVector<OkDriverModule *, max_ok_driver_modules> drivers_;
+    StaticVector<OkDriverModule*, max_ok_driver_modules> drivers_;
     OkMmioRegion mmio_{};
     OkIrqHandle irq_{};
     OkResourceManager resources_{};
@@ -400,7 +417,7 @@ class OkDriverRegistry final
     usize bound_count_{0};
 };
 
-[[nodiscard]] OkDeviceClass ok_device_class_for(const OkDevice &device);
+[[nodiscard]] OkDeviceClass ok_device_class_for(const OkDevice& device);
 [[nodiscard]] std::string_view ok_device_class_name(OkDeviceClass device_class);
 
 } // namespace ok::driver

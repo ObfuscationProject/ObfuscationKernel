@@ -19,11 +19,13 @@ u32 read_le32(std::span<const std::byte> bytes, usize offset)
 
 } // namespace
 
-Status BlockCache::attach(driver::BlockDevice &device)
+Status BlockCache::attach(driver::BlockDevice& device)
 {
     smp::ScopedSpinLock guard(lock_);
     if (device.geometry().block_size != driver::block_sector_size)
+    {
         return Status::unsupported("block cache requires 512-byte sectors");
+    }
     device_ = &device;
     entries_ = {};
     stats_ = {};
@@ -56,7 +58,7 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
         ++stats_.errors;
         return Status::invalid_argument("block read is out of range");
     }
-    for (auto &entry : entries_)
+    for (auto& entry : entries_)
     {
         if (entry.valid && entry.block == block)
         {
@@ -70,7 +72,7 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
         }
     }
     ++stats_.misses;
-    auto &victim = entries_[next_victim_++ % entries_.size()];
+    auto& victim = entries_[next_victim_++ % entries_.size()];
     // A failed device read may already have overwritten part of the buffer.
     victim.valid = false;
     if (auto status = device_->read_blocks(block, victim.data); !status.ok())
@@ -111,14 +113,19 @@ Status BlockCache::write_block(u64 block, std::span<const std::byte> in)
     if (auto status = device_->write_blocks(block, in); !status.ok())
     {
         // Completion failure does not prove that the media stayed unchanged.
-        for (auto &entry : entries_)
-            if (entry.block == block) entry.valid = false;
+        for (auto& entry : entries_)
+        {
+            if (entry.block == block)
+            {
+                entry.valid = false;
+            }
+        }
         ++stats_.errors;
         return status;
     }
     ++stats_.device_writes;
     stats_.bytes_written += in.size();
-    for (auto &entry : entries_)
+    for (auto& entry : entries_)
     {
         if (entry.valid && entry.block == block)
         {
@@ -153,8 +160,7 @@ Status PartitionTable::parse_mbr(std::span<const std::byte> sector)
         {
             continue;
         }
-        if (auto status = partitions_.push_back(
-                Partition{.type = type, .first_lba = first_lba, .block_count = count});
+        if (auto status = partitions_.push_back(Partition{.type = type, .first_lba = first_lba, .block_count = count});
             !status.ok())
         {
             return status;
@@ -163,7 +169,7 @@ Status PartitionTable::parse_mbr(std::span<const std::byte> sector)
     return partitions_.empty() ? Status::not_found("MBR has no partitions") : Status::success();
 }
 
-const Partition *PartitionTable::partition(usize index) const
+const Partition* PartitionTable::partition(usize index) const
 {
     return index < partitions_.size() ? &partitions_[index] : nullptr;
 }

@@ -1,10 +1,9 @@
-#include "roadmap_tests.hpp"
-
 #include "ok/posix/posix.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/syscall/syscall.hpp"
-#include "ok/user/user.hpp"
 #include "ok/user/credential_change.hpp"
+#include "ok/user/user.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 #include <span>
@@ -16,7 +15,7 @@ namespace
 
 std::span<const std::byte> process_test_bytes(std::string_view text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
 bool contains_text(std::string_view haystack, std::string_view needle)
@@ -48,7 +47,7 @@ bool contains_text(std::string_view haystack, std::string_view needle)
     return false;
 }
 
-Status append_unsigned(FixedString<32> &out, u64 value)
+Status append_unsigned(FixedString<32>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -115,24 +114,24 @@ u16 elf_machine_for(arch::Architecture architecture)
 {
     switch (architecture)
     {
-    case arch::Architecture::i386:
-        return 0x03;
-    case arch::Architecture::aarch64:
-        return 0xb7;
-    case arch::Architecture::arm32:
-        return 0x28;
-    case arch::Architecture::rv64:
-    case arch::Architecture::rv32:
-        return 0xf3;
-    case arch::Architecture::mips:
-    case arch::Architecture::mips64:
-        return 0x08;
-    case arch::Architecture::ppc:
-        return 0x14;
-    case arch::Architecture::loongarch64:
-        return 0x102;
-    case arch::Architecture::x86_64:
-        return 0x3e;
+        case arch::Architecture::i386:
+            return 0x03;
+        case arch::Architecture::aarch64:
+            return 0xb7;
+        case arch::Architecture::arm32:
+            return 0x28;
+        case arch::Architecture::rv64:
+        case arch::Architecture::rv32:
+            return 0xf3;
+        case arch::Architecture::mips:
+        case arch::Architecture::mips64:
+            return 0x08;
+        case arch::Architecture::ppc:
+            return 0x14;
+        case arch::Architecture::loongarch64:
+            return 0x102;
+        case arch::Architecture::x86_64:
+            return 0x3e;
     }
     return 0x3e;
 }
@@ -180,7 +179,7 @@ Status verify_scheduler_runs_two(arch::Architecture architecture)
     {
         return status;
     }
-    auto &ops = arch::arch_operations(architecture);
+    auto& ops = arch::arch_operations(architecture);
     auto first = scheduler.create_process("sched-a", ops.make_kernel_context(0x1000, 0x8000));
     auto second = scheduler.create_process("sched-b", ops.make_kernel_context(0x2000, 0x9000));
     if (!first || !second)
@@ -208,11 +207,11 @@ Status verify_elf_loader(arch::Architecture architecture, std::span<const std::b
 {
     sched::ElfLoader loader;
     auto loaded = loader.load(elf, architecture);
-    if (!loaded || loaded.value().entry != 0x400000 || loaded.value().stack_pointer == 0 ||
-        loaded.value().load_segments != 1 || loaded.value().segments.size() != 1 ||
-        loaded.value().segments[0].virtual_address != 0x400000 || loaded.value().segments[0].file_size != 4 ||
-        loaded.value().segments[0].memory_size != 0x2000 ||
-        (loaded.value().segments[0].permissions & memory::page_execute) == 0)
+    if (!loaded || loaded.value().entry != 0x400000 || loaded.value().stack_pointer == 0
+        || loaded.value().load_segments != 1 || loaded.value().segments.size() != 1
+        || loaded.value().segments[0].virtual_address != 0x400000 || loaded.value().segments[0].file_size != 4
+        || loaded.value().segments[0].memory_size != 0x2000
+        || (loaded.value().segments[0].permissions & memory::page_execute) == 0)
     {
         return Status::fault("ELF loader did not expose entry, stack, and segment metadata");
     }
@@ -261,9 +260,9 @@ Status verify_wait_queue()
     return Status::success();
 }
 
-Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, sched::ProcessManager &processes)
+Status verify_process_lifecycle(Kernel& kernel, std::span<const std::byte> elf, sched::ProcessManager& processes)
 {
-    auto &ops = arch::arch_operations(kernel.arch().architecture());
+    auto& ops = arch::arch_operations(kernel.arch().architecture());
 
     auto first = processes.create_kernel_thread("kthread-a", ops.make_kernel_context(0x1000, 0x8000));
     auto second = processes.create_kernel_thread("kthread-b", ops.make_kernel_context(0x2000, 0x9000));
@@ -281,7 +280,7 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return status;
     }
-    const auto *reparented_process = processes.find(reparented.value());
+    const auto* reparented_process = processes.find(reparented.value());
     if (reparented_process == nullptr || reparented_process->parent_pid() != first.value())
     {
         return Status::fault("process reparenting to init-style process failed");
@@ -301,13 +300,13 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return user.status();
     }
-    auto *user_process = processes.find(user.value());
-    if (user_process == nullptr || user_process->memory_map().area_count() == 0 || user_process->record_count() == 0 ||
-        user_process->leader().context.mode != arch::PrivilegeMode::user)
+    auto* user_process = processes.find(user.value());
+    if (user_process == nullptr || user_process->memory_map().area_count() == 0 || user_process->record_count() == 0
+        || user_process->leader().context.mode != arch::PrivilegeMode::user)
     {
         return Status::fault("user process ELF load failed");
     }
-    const auto *input = user_process->fd_table().entry(0);
+    const auto* input = user_process->fd_table().entry(0);
     if (!input)
     {
         return Status::fault("process lifecycle lacks canonical stdin descriptor");
@@ -318,11 +317,13 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return status;
     }
-    if (auto status = user_process->memory_map().add_area(memory::VmArea{
-            .base = 0x600000,
-            .length = 0x1000,
-            .permissions = memory::page_read | memory::page_write | memory::page_user,
-        });
+    if (auto status = user_process->memory_map().add_area(
+            memory::VmArea{
+                .base = 0x600000,
+                .length = 0x1000,
+                .permissions = memory::page_read | memory::page_write | memory::page_user,
+            }
+        );
         !status.ok())
     {
         return status;
@@ -330,7 +331,7 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
 
     const auto references_before_fork = processes.scheduler().open_description(shared_description)->references;
     usize inherited_references{};
-    for (const auto &slot : user_process->fd_table().entries())
+    for (const auto& slot : user_process->fd_table().entries())
     {
         inherited_references += slot.used && slot.description == shared_description;
     }
@@ -339,13 +340,13 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return child.status();
     }
-    const auto *child_process = processes.find(child.value());
-    if (child_process == nullptr || !child_process->fd_table().contains(7) ||
-        child_process->fd_table().open_count() != user_process->fd_table().open_count() ||
-        child_process->memory_map().area_count() != user_process->memory_map().area_count() ||
-        child_process->fd_table().entry(7)->description != shared_description ||
-        processes.scheduler().open_description(shared_description)->references !=
-            references_before_fork + inherited_references)
+    const auto* child_process = processes.find(child.value());
+    if (child_process == nullptr || !child_process->fd_table().contains(7)
+        || child_process->fd_table().open_count() != user_process->fd_table().open_count()
+        || child_process->memory_map().area_count() != user_process->memory_map().area_count()
+        || child_process->fd_table().entry(7)->description != shared_description
+        || processes.scheduler().open_description(shared_description)->references
+               != references_before_fork + inherited_references)
     {
         return Status::fault("fork did not duplicate FD table and memory map metadata");
     }
@@ -355,20 +356,25 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return status;
     }
-    auto *execed_child = processes.find(child.value());
-    if (execed_child == nullptr || execed_child->memory_map().area_count() != 1 ||
-        execed_child->fd_table().open_count() != fd_count_before_exec || !execed_child->fd_table().contains(7) ||
-        execed_child->parent_pid() != user.value() ||
-        execed_child->leader().context.mode != arch::PrivilegeMode::user)
+    auto* execed_child = processes.find(child.value());
+    if (execed_child == nullptr || execed_child->memory_map().area_count() != 1
+        || execed_child->fd_table().open_count() != fd_count_before_exec || !execed_child->fd_table().contains(7)
+        || execed_child->parent_pid() != user.value()
+        || execed_child->leader().context.mode != arch::PrivilegeMode::user)
     {
         return Status::fault("execve did not replace address space while preserving selected metadata");
     }
 
-    auto extra_thread = processes.create_user_thread(child.value(), ops.make_user_context(arch::UserEntry{
-                                                                        .instruction_pointer = 0x401000,
-                                                                        .stack_pointer = 0x810000,
-                                                                        .argument = 1,
-                                                                    }));
+    auto extra_thread = processes.create_user_thread(
+        child.value(),
+        ops.make_user_context(
+            arch::UserEntry{
+                .instruction_pointer = 0x401000,
+                .stack_pointer = 0x810000,
+                .argument = 1,
+            }
+        )
+    );
     if (!extra_thread)
     {
         return extra_thread.status();
@@ -377,12 +383,12 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     {
         return status;
     }
-    auto *exited_child = processes.find(child.value());
+    auto* exited_child = processes.find(child.value());
     if (exited_child == nullptr || exited_child->state() != sched::TaskState::zombie)
     {
         return Status::fault("exit_group did not mark process zombie");
     }
-    for (const auto &thread : exited_child->thread_records())
+    for (const auto& thread : exited_child->thread_records())
     {
         if (thread.state != sched::TaskState::exited)
         {
@@ -406,7 +412,7 @@ Status verify_process_lifecycle(Kernel &kernel, std::span<const std::byte> elf, 
     return Status::success();
 }
 
-Status verify_userland_smoke(Kernel &kernel, std::span<const std::byte> elf, sched::ProcessManager &processes)
+Status verify_userland_smoke(Kernel& kernel, std::span<const std::byte> elf, sched::ProcessManager& processes)
 {
     constexpr std::string_view hello{"hello\n"};
     auto hello_write = kernel.posix().write(1, process_test_bytes(hello));
@@ -469,39 +475,47 @@ Status verify_userland_smoke(Kernel &kernel, std::span<const std::byte> elf, sch
     return Status::success();
 }
 
-Status verify_user_management_and_isolation(Kernel &kernel, std::span<const std::byte> elf,
-                                            sched::ProcessManager &processes)
+Status verify_user_management_and_isolation(
+    Kernel& kernel,
+    std::span<const std::byte> elf,
+    sched::ProcessManager& processes
+)
 {
-    auto &users = kernel.user_space().users();
-    if (users.user_count() < 3 || users.find_by_name("kernel") == nullptr || users.find_by_name("root") == nullptr ||
-        users.find_by_name("user") == nullptr)
+    auto& users = kernel.user_space().users();
+    if (users.user_count() < 3 || users.find_by_name("kernel") == nullptr || users.find_by_name("root") == nullptr
+        || users.find_by_name("user") == nullptr)
     {
         return Status::fault("default user accounts are missing");
     }
 
     auto root = users.credentials_for("root");
     auto normal = users.credentials_for("user");
-    if (!root || !normal || root.value().suid != 0 || root.value().sgid != 0 ||
-        normal.value().suid != 1000 || normal.value().sgid != 1000 ||
-        !users.can_switch(user::kernel_credentials(), normal.value()) ||
-        users.can_switch(normal.value(), root.value()))
+    if (!root || !normal || root.value().suid != 0 || root.value().sgid != 0 || normal.value().suid != 1000
+        || normal.value().sgid != 1000 || !users.can_switch(user::kernel_credentials(), normal.value())
+        || users.can_switch(normal.value(), root.value()))
     {
         return Status::fault("user credential switching policy failed");
     }
     // Reach the same saved-ID policy used by native Linux adapter calls.
-    auto dropped = user::change_credentials(root.value(),
-        {user::IdDomain::user, user::IdChange::real_effective_saved, 1000, 1000, 0});
+    auto dropped = user::change_credentials(
+        root.value(),
+        {user::IdDomain::user, user::IdChange::real_effective_saved, 1000, 1000, 0}
+    );
     if (!dropped || dropped.value().uid != 1000 || dropped.value().euid != 1000 || dropped.value().suid != 0)
+    {
         return Status::fault("reversible saved UID drop failed");
-    auto restored = user::change_credentials(dropped.value(),
-        {user::IdDomain::user, user::IdChange::single, 0});
+    }
+    auto restored = user::change_credentials(dropped.value(), {user::IdDomain::user, user::IdChange::single, 0});
     if (!restored || restored.value().euid != 0 || restored.value().uid != 1000)
+    {
         return Status::fault("saved UID restoration failed");
-    auto permanent = user::change_credentials(restored.value(),
-        {user::IdDomain::user, user::IdChange::single, 1000});
-    if (!permanent || permanent.value().suid != 1000 ||
-        user::change_credentials(permanent.value(), {user::IdDomain::user, user::IdChange::single, 0}))
+    }
+    auto permanent = user::change_credentials(restored.value(), {user::IdDomain::user, user::IdChange::single, 1000});
+    if (!permanent || permanent.value().suid != 1000
+        || user::change_credentials(permanent.value(), {user::IdDomain::user, user::IdChange::single, 0}))
+    {
         return Status::fault("permanent saved UID drop failed");
+    }
     if (auto status = users.add_user(2000, 2000, "daemon", "/srv/daemon");
         !status.ok() && status.code() != StatusCode::already_exists)
     {
@@ -522,10 +536,10 @@ Status verify_user_management_and_isolation(Kernel &kernel, std::span<const std:
     {
         return status;
     }
-    auto *daemon_process = processes.find(process.value());
-    if (daemon_process == nullptr || daemon_process->credentials().uid != 2000 ||
-        daemon_process->credentials().euid != 2000 || daemon_process->credentials().suid != 2000 ||
-        daemon_process->credentials().sgid != 2000)
+    auto* daemon_process = processes.find(process.value());
+    if (daemon_process == nullptr || daemon_process->credentials().uid != 2000
+        || daemon_process->credentials().euid != 2000 || daemon_process->credentials().suid != 2000
+        || daemon_process->credentials().sgid != 2000)
     {
         return Status::fault("process credentials were not applied");
     }
@@ -535,44 +549,51 @@ Status verify_user_management_and_isolation(Kernel &kernel, std::span<const std:
     {
         return child.status();
     }
-    const auto *child_process = processes.find(child.value());
-    if (child_process == nullptr || child_process->credentials().uid != daemon_process->credentials().uid ||
-        child_process->credentials().suid != daemon_process->credentials().suid ||
-        child_process->credentials().sgid != daemon_process->credentials().sgid)
+    const auto* child_process = processes.find(child.value());
+    if (child_process == nullptr || child_process->credentials().uid != daemon_process->credentials().uid
+        || child_process->credentials().suid != daemon_process->credentials().suid
+        || child_process->credentials().sgid != daemon_process->credentials().sgid)
     {
         return Status::fault("fork did not inherit process credentials");
     }
     const auto child_area_count = child_process->memory_map().area_count();
 
-    if (auto status = daemon_process->memory_map().add_area(memory::VmArea{
-            .base = 0x700000,
-            .length = 0x1000,
-            .permissions = memory::page_read | memory::page_write | memory::page_user,
-        });
+    if (auto status = daemon_process->memory_map().add_area(
+            memory::VmArea{
+                .base = 0x700000,
+                .length = 0x1000,
+                .permissions = memory::page_read | memory::page_write | memory::page_user,
+            }
+        );
         !status.ok())
     {
         return status;
     }
-    if (!daemon_process->memory_map().allows_user_access(0x700100, 16, memory::page_read) ||
-        !daemon_process->memory_map().allows_user_access(0x700100, 16, memory::page_write))
+    if (!daemon_process->memory_map().allows_user_access(0x700100, 16, memory::page_read)
+        || !daemon_process->memory_map().allows_user_access(0x700100, 16, memory::page_write))
     {
         return Status::fault("user process memory permissions were not honored");
     }
     if (daemon_process->memory_map()
-            .add_area(memory::VmArea{
-                .base = 0x700800,
-                .length = 0x1000,
-                .permissions = memory::page_read | memory::page_user,
-            })
-            .code() != StatusCode::already_exists)
+            .add_area(
+                memory::VmArea{
+                    .base = 0x700800,
+                    .length = 0x1000,
+                    .permissions = memory::page_read | memory::page_user,
+                }
+            )
+            .code()
+        != StatusCode::already_exists)
     {
         return Status::fault("overlapping process memory area was not rejected");
     }
-    if (auto status = daemon_process->memory_map().add_area(memory::VmArea{
-            .base = 0x900000,
-            .length = 0x1000,
-            .permissions = memory::page_read,
-        });
+    if (auto status = daemon_process->memory_map().add_area(
+            memory::VmArea{
+                .base = 0x900000,
+                .length = 0x1000,
+                .permissions = memory::page_read,
+            }
+        );
         !status.ok())
     {
         return status;
@@ -589,9 +610,9 @@ Status verify_user_management_and_isolation(Kernel &kernel, std::span<const std:
     return Status::success();
 }
 
-Status verify_background_programs_and_posix(Kernel &kernel)
+Status verify_background_programs_and_posix(Kernel& kernel)
 {
-    auto &ops = arch::arch_operations(kernel.arch().architecture());
+    auto& ops = arch::arch_operations(kernel.arch().architecture());
     auto first = kernel.scheduler().create_background_process("bg-a", ops.make_kernel_context(0x3000, 0xa000));
     auto second = kernel.scheduler().create_background_process("bg-b", ops.make_kernel_context(0x4000, 0xb000));
     auto third = kernel.scheduler().create_background_process("bg-c", ops.make_kernel_context(0x5000, 0xc000));
@@ -621,44 +642,59 @@ Status verify_background_programs_and_posix(Kernel &kernel)
     }
 
     const auto selected_pid = kernel.scheduler().current_pid();
-    const auto *selected_before = kernel.scheduler().find(selected_pid);
+    const auto* selected_before = kernel.scheduler().find(selected_pid);
     if (selected_before == nullptr)
+    {
         return Status::fault("scheduler did not retain its selection");
+    }
     const auto selected_credentials = selected_before->credentials();
     auto switched = kernel.debug_shell().execute("su root");
-    const auto *selected_after = kernel.scheduler().find(selected_pid);
-    if (!switched || selected_after == nullptr ||
-        selected_after->credentials().kernel_space != selected_credentials.kernel_space ||
-        selected_after->credentials().euid != selected_credentials.euid)
+    const auto* selected_after = kernel.scheduler().find(selected_pid);
+    if (!switched || selected_after == nullptr
+        || selected_after->credentials().kernel_space != selected_credentials.kernel_space
+        || selected_after->credentials().euid != selected_credentials.euid)
+    {
         return Status::fault("diagnostic shell identity rewrote a scheduled process");
+    }
 
     static_cast<void>(kernel.debug_shell().execute("su kernel"));
     // Session synchronization must replace stale saved root IDs even when all
     // original credential fields already match the selected normal account.
     if (!kernel.debug_shell().execute("su user"))
+    {
         return Status::fault("saved-ID session regression could not select user");
+    }
     auto stale_saved = kernel.posix().user_credentials();
     const auto normal_uid = stale_saved.euid;
     const auto normal_gid = stale_saved.egid;
     if (normal_uid == 0 || normal_gid == 0)
+    {
         return Status::fault("saved-ID session regression requires nonroot account");
+    }
     stale_saved.suid = 0;
     stale_saved.sgid = 0;
     if (auto status = kernel.posix().set_credentials(stale_saved); !status.ok())
+    {
         return status;
-    if (!kernel.debug_shell().execute("whoami") ||
-        kernel.posix().user_credentials().suid != normal_uid ||
-        kernel.posix().user_credentials().sgid != normal_gid ||
-        user::change_credentials(kernel.posix().user_credentials(),
-            {user::IdDomain::user, user::IdChange::single, 0}))
+    }
+    if (!kernel.debug_shell().execute("whoami") || kernel.posix().user_credentials().suid != normal_uid
+        || kernel.posix().user_credentials().sgid != normal_gid
+        || user::change_credentials(
+            kernel.posix().user_credentials(),
+            {user::IdDomain::user, user::IdChange::single, 0}
+        ))
+    {
         return Status::fault("shell session retained stale saved root identity");
+    }
     if (!kernel.debug_shell().execute("exit"))
+    {
         return Status::fault("saved-ID session regression could not restore kernel");
+    }
     auto ps = kernel.debug_shell().execute("ps aux");
-    if (!ps || !contains_text(ps.value(), "  PID USER    TTY   STAT THR COMMAND") ||
-        !contains_text(ps.value(), "idle") || !contains_text(ps.value(), "mod:kernel-gui") ||
-        !contains_text(ps.value(), "drv:simple-framebuffer") || !contains_text(ps.value(), "drv:ram-block0") ||
-        !contains_text(ps.value(), "bg-a") || !contains_text(ps.value(), "bg-b") || !contains_text(ps.value(), "bg-c"))
+    if (!ps || !contains_text(ps.value(), "  PID USER    TTY   STAT THR COMMAND") || !contains_text(ps.value(), "idle")
+        || !contains_text(ps.value(), "mod:kernel-gui") || !contains_text(ps.value(), "drv:simple-framebuffer")
+        || !contains_text(ps.value(), "drv:ram-block0") || !contains_text(ps.value(), "bg-a")
+        || !contains_text(ps.value(), "bg-b") || !contains_text(ps.value(), "bg-c"))
     {
         return Status::fault("debug shell ps did not list scheduler processes");
     }
@@ -673,7 +709,7 @@ Status verify_background_programs_and_posix(Kernel &kernel)
         return status;
     }
     auto killed = kernel.debug_shell().execute(kill_command.view());
-    const auto *killed_process = kernel.scheduler().find(first.value());
+    const auto* killed_process = kernel.scheduler().find(first.value());
     if (!killed || !killed.value().empty() || killed_process != nullptr)
     {
         return Status::fault("debug shell kill did not remove a background process");
@@ -695,12 +731,12 @@ Status verify_background_programs_and_posix(Kernel &kernel)
     }
     auto killed_driver = kernel.debug_shell().execute(kill_command.view());
     auto restarted_driver_pid = kernel.drivers().kernel_process_id("ram-block0");
-    const auto *restarted_driver =
+    const auto* restarted_driver =
         restarted_driver_pid ? kernel.scheduler().find(restarted_driver_pid.value()) : nullptr;
-    if (!killed_driver || !killed_driver.value().empty() || kernel.scheduler().find(driver_pid.value()) != nullptr ||
-        !restarted_driver_pid || restarted_driver_pid.value() == driver_pid.value() || restarted_driver == nullptr ||
-        restarted_driver->name() != "drv:ram-block0" ||
-        !contains_text(kernel.console().buffer(), "driver: restarted drv:ram-block0"))
+    if (!killed_driver || !killed_driver.value().empty() || kernel.scheduler().find(driver_pid.value()) != nullptr
+        || !restarted_driver_pid || restarted_driver_pid.value() == driver_pid.value() || restarted_driver == nullptr
+        || restarted_driver->name() != "drv:ram-block0"
+        || !contains_text(kernel.console().buffer(), "driver: restarted drv:ram-block0"))
     {
         return Status::fault("kernel user kill did not restart and log a driver daemon");
     }
@@ -709,8 +745,8 @@ Status verify_background_programs_and_posix(Kernel &kernel)
 
     static_cast<void>(kernel.debug_shell().execute("su root"));
     auto user_ps = kernel.debug_shell().execute("ps aux");
-    if (!user_ps || contains_text(user_ps.value(), "drv:") || contains_text(user_ps.value(), "mod:kernel-gui") ||
-        contains_text(user_ps.value(), "idle"))
+    if (!user_ps || contains_text(user_ps.value(), "drv:") || contains_text(user_ps.value(), "mod:kernel-gui")
+        || contains_text(user_ps.value(), "idle"))
     {
         return Status::fault("debug shell ps exposed kernel processes outside kernel user");
     }
@@ -725,10 +761,10 @@ Status verify_background_programs_and_posix(Kernel &kernel)
         return Status::fault("GUI file manager command did not report /tmp");
     }
     const auto user_fm_pid = kernel.file_manager().process_id();
-    const auto *user_fm_process = kernel.scheduler().find(user_fm_pid);
-    if (user_fm_pid == 0 || user_fm_process == nullptr || user_fm_process->name() != "fm:user" ||
-        user_fm_process->execution() != sched::ProcessExecution::user_process ||
-        user_fm_process->address_space_id() == 0)
+    const auto* user_fm_process = kernel.scheduler().find(user_fm_pid);
+    if (user_fm_pid == 0 || user_fm_process == nullptr || user_fm_process->name() != "fm:user"
+        || user_fm_process->execution() != sched::ProcessExecution::user_process
+        || user_fm_process->address_space_id() == 0)
     {
         return Status::fault("GUI file manager process did not run as isolated active user");
     }
@@ -811,7 +847,7 @@ Status verify_background_programs_and_posix(Kernel &kernel)
 
 } // namespace
 
-Status run_process_roadmap_tests(Kernel &kernel, KernelTestReport &report)
+Status run_process_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     auto elf = make_test_elf(kernel.arch().architecture());
     static sched::Scheduler process_owner;

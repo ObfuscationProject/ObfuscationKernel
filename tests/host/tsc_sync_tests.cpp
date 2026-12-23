@@ -15,6 +15,7 @@ namespace
 struct Random
 {
     u64 state;
+
     u64 next()
     {
         state ^= state << 13;
@@ -22,6 +23,7 @@ struct Random
         state ^= state << 17;
         return state;
     }
+
     u64 below(u64 bound)
     {
         return bound == 0 ? 0 : next() % bound;
@@ -61,10 +63,13 @@ struct Pair
     {
         return skew + static_cast<i64>(now - start) * drift_ppm / 1'000'000 + adjusted - software;
     }
-    bool round(tsc::Round &round)
+
+    bool round(tsc::Round& round)
     {
         if (rounds == answers)
+        {
             return false;
+        }
         const u64 extra = rounds < wide_rounds ? stall : 0;
         ++rounds;
         round.before = now;
@@ -75,28 +80,38 @@ struct Pair
         now += random.below(noise);
         return true;
     }
+
     [[nodiscard]] bool can_adjust() const
     {
         return has_adjust;
     }
+
     tsc::Reply adjust(i64 delta)
     {
         ++adjust_calls;
         if (!has_adjust)
+        {
             return tsc::Reply::refused;
+        }
         if (adjust_takes)
+        {
             adjusted += delta;
+        }
         return adjust_answers ? tsc::Reply::done : tsc::Reply::silent;
     }
+
     tsc::Reply add_offset(i64 value)
     {
         ++offset_calls;
         if (!offset_accepted)
+        {
             return tsc::Reply::refused;
+        }
         software += value;
         return offset_answers ? tsc::Reply::done : tsc::Reply::silent;
     }
 };
+
 static_assert(tsc::SyncLink<Pair>);
 
 constexpr tsc::Policy policy{.rounds = 64, .attempts = 4, .slack = 200, .max_error = 20'000};
@@ -105,7 +120,7 @@ constexpr tsc::Policy policy{.rounds = 64, .attempts = 4, .slack = 200, .max_err
 // error of that estimate, which passed with its own error plus the tolerance:
 // the slack and the error of the measurement the correction was based on
 // (at most half the widest possible round, and never above max_error).
-void require_bounded(const Pair &pair, const tsc::Outcome &outcome)
+void require_bounded(const Pair& pair, const tsc::Outcome& outcome)
 {
     assert(outcome.verdict != tsc::Verdict::unsynced && outcome.failure == tsc::Failure::none);
     const u64 widest = (pair.outbound + pair.inbound + 2 * pair.noise) / 2 + 1;
@@ -212,10 +227,15 @@ void decisions()
     {
         // The target refuses the adjustment (its own CPUID lacks it).
         Pair pair{.skew = 5'000'000, .has_adjust = false};
+
         struct Claims : Pair
         {
-            bool can_adjust() const { return true; }
+            bool can_adjust() const
+            {
+                return true;
+            }
         } claims{pair};
+
         const auto outcome = tsc::synchronize(claims, policy);
         assert(outcome.verdict == tsc::Verdict::offset && claims.adjust_calls == 1 && outcome.adjusted == 0);
         require_bounded(claims, outcome);
@@ -258,9 +278,10 @@ void decisions()
     {
         // One clean round among outliers is enough.
         Pair pair{.skew = 123'456, .noise = 0, .outbound = 5000, .inbound = 5000};
+
         struct OneClean : Pair
         {
-            bool round(tsc::Round &round)
+            bool round(tsc::Round& round)
             {
                 const bool answered = Pair::round(round);
                 if (answered && rounds == 40)
@@ -273,6 +294,7 @@ void decisions()
                 return answered;
             }
         } clean{pair};
+
         const auto outcome = tsc::synchronize(clean, policy);
         assert(outcome.initial.error == 3 && outcome.initial.offset == 123'456);
         assert(outcome.verdict == tsc::Verdict::offset);
@@ -285,24 +307,32 @@ void decisions()
             u64 now{0};
             u64 lag{u64{1} << 63};
             u32 adjust_calls{};
-            bool round(tsc::Round &round)
+
+            bool round(tsc::Round& round)
             {
                 round = {.before = now, .remote = now + 5 + lag, .after = now + 10};
                 now += 20;
                 return true;
             }
-            bool can_adjust() const { return true; }
+
+            bool can_adjust() const
+            {
+                return true;
+            }
+
             tsc::Reply adjust(i64)
             {
                 ++adjust_calls;
                 return tsc::Reply::done;
             }
+
             tsc::Reply add_offset(i64 value)
             {
                 lag -= static_cast<u64>(value);
                 return tsc::Reply::done;
             }
         } extreme;
+
         const auto outcome = tsc::synchronize(extreme, policy);
         assert(extreme.adjust_calls == 0 && outcome.verdict == tsc::Verdict::offset && extreme.lag == 0);
     }
@@ -352,14 +382,16 @@ void decisions()
         // A tight first measurement, then the target stalls on every round:
         // the correction cannot be verified.
         Pair pair{.skew = 5'000'000, .noise = 0, .stall = 2 * policy.max_error + 2};
+
         struct LateStall : Pair
         {
-            bool round(tsc::Round &round)
+            bool round(tsc::Round& round)
             {
                 wide_rounds = rounds >= policy.rounds ? ~u32{0} : 0;
                 return Pair::round(round);
             }
         } late{pair};
+
         const auto outcome = tsc::synchronize(late, policy);
         assert(outcome.verdict == tsc::Verdict::unsynced && late.offset_calls == 1);
         assert(outcome.final.valid() && outcome.final.error > policy.max_error);
@@ -408,15 +440,27 @@ void sweep()
         // An ignored adjustment can still verify when the skew was marginal:
         // require_bounded above holds the skew itself to the bound then.
         if (outcome.verdict == tsc::Verdict::adjusted)
+        {
             assert(pair.has_adjust && pair.software == 0);
+        }
         if (outcome.verdict == tsc::Verdict::adjusted && !pair.adjust_takes)
+        {
             ++marginal;
+        }
         if (outcome.verdict == tsc::Verdict::sync)
+        {
             assert(pair.adjusted == 0 && pair.software == 0);
+        }
     }
     assert(counts[0] && counts[1] && counts[2] && counts[3] == 0);
-    std::printf("tsc sweep: sync=%u adjusted=%u offset=%u unsynced=%u marginal=%u\n", counts[0], counts[1], counts[2],
-                counts[3], marginal);
+    std::printf(
+        "tsc sweep: sync=%u adjusted=%u offset=%u unsynced=%u marginal=%u\n",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        marginal
+    );
 }
 
 } // namespace

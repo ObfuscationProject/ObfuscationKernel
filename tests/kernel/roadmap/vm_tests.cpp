@@ -1,7 +1,6 @@
-#include "roadmap_tests.hpp"
-
 #include "../model/vm_model.hpp"
 #include "ok/syscall/syscall.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 #include <span>
@@ -15,26 +14,27 @@ uptr vm_test_mapping_address(arch::Architecture architecture)
 {
     switch (architecture)
     {
-    case arch::Architecture::i386:
-    case arch::Architecture::arm32:
-    case arch::Architecture::rv32:
-    case arch::Architecture::mips:
-    case arch::Architecture::ppc:
-        return static_cast<uptr>(0xc000'0000u);
-    case arch::Architecture::x86_64:
-    case arch::Architecture::aarch64:
-    case arch::Architecture::rv64:
-    case arch::Architecture::loongarch64:
-    case arch::Architecture::mips64:
-        return static_cast<uptr>(0xffff'8000'0000'0000ull);
+        case arch::Architecture::i386:
+        case arch::Architecture::arm32:
+        case arch::Architecture::rv32:
+        case arch::Architecture::mips:
+        case arch::Architecture::ppc:
+            return static_cast<uptr>(0xc000'0000u);
+        case arch::Architecture::x86_64:
+        case arch::Architecture::aarch64:
+        case arch::Architecture::rv64:
+        case arch::Architecture::loongarch64:
+        case arch::Architecture::mips64:
+            return static_cast<uptr>(0xffff'8000'0000'0000ull);
     }
     return static_cast<uptr>(0xc000'0000u);
 }
 
 class FrameReleaser final
 {
-  public:
-    explicit FrameReleaser(memory::FrameAllocator &frames) : frames_(&frames)
+public:
+    explicit FrameReleaser(memory::FrameAllocator& frames)
+        : frames_(&frames)
     {
     }
 
@@ -60,13 +60,13 @@ class FrameReleaser final
         return Status::success();
     }
 
-  private:
-    memory::FrameAllocator *frames_{nullptr};
+private:
+    memory::FrameAllocator* frames_{nullptr};
     std::array<memory::PhysicalFrame, 4> owned_{};
     usize count_{0};
 };
 
-Status verify_kernel_mapping(Kernel &kernel, memory::PhysicalFrame frame)
+Status verify_kernel_mapping(Kernel& kernel, memory::PhysicalFrame frame)
 {
     memory::model::KernelAddressSpace kernel_space;
     const auto kernel_test_address = vm_test_mapping_address(kernel.arch().architecture());
@@ -90,9 +90,10 @@ Status verify_kernel_mapping(Kernel &kernel, memory::PhysicalFrame frame)
     return Status::success();
 }
 
-Status verify_user_mapping_edges(memory::model::UserAddressSpace &user_space)
+Status verify_user_mapping_edges(memory::model::UserAddressSpace& user_space)
 {
-    if (!user_space.valid(memory::model::UserSlice<const std::byte>{.address = 0x400000, .count = 1}, memory::page_read))
+    if (!user_space
+             .valid(memory::model::UserSlice<const std::byte>{.address = 0x400000, .count = 1}, memory::page_read))
     {
         return Status::fault("valid mapped user pointer was rejected");
     }
@@ -106,20 +107,22 @@ Status verify_user_mapping_edges(memory::model::UserAddressSpace &user_space)
     }
 
     std::array<std::byte, 1> byte{};
-    if (user_space.copy_from_user(memory::model::UserSlice<const std::byte>{.address = 0, .count = 1}, byte).status.code() !=
-        StatusCode::invalid_argument)
+    if (user_space.copy_from_user(memory::model::UserSlice<const std::byte>{.address = 0, .count = 1}, byte)
+            .status.code()
+        != StatusCode::invalid_argument)
     {
         return Status::fault("null user pointer did not return a stable invalid-argument result");
     }
     if (user_space.copy_from_user(memory::model::UserSlice<const std::byte>{.address = 0x500000, .count = 1}, byte)
-            .status.code() != StatusCode::fault)
+            .status.code()
+        != StatusCode::fault)
     {
         return Status::fault("unmapped user pointer did not return a stable fault result");
     }
     return Status::success();
 }
 
-Status verify_user_copy_helpers(memory::model::UserAddressSpace &user_space)
+Status verify_user_copy_helpers(memory::model::UserAddressSpace& user_space)
 {
     constexpr std::string_view text{"hello"};
     std::array<std::byte, 6> source{};
@@ -129,22 +132,27 @@ Status verify_user_copy_helpers(memory::model::UserAddressSpace &user_space)
     }
     source[text.size()] = std::byte{0};
 
-    auto written =
-        user_space.copy_to_user(memory::model::UserSlice<std::byte>{.address = 0x400010, .count = source.size()}, source);
+    auto written = user_space.copy_to_user(
+        memory::model::UserSlice<std::byte>{.address = 0x400010, .count = source.size()},
+        source
+    );
     if (!written.ok() || written.bytes != source.size())
     {
         return Status::fault("copy_to_user failed");
     }
 
     std::array<std::byte, 6> out{};
-    auto read =
-        user_space.copy_from_user(memory::model::UserSlice<const std::byte>{.address = 0x400010, .count = out.size()}, out);
+    auto read = user_space.copy_from_user(
+        memory::model::UserSlice<const std::byte>{.address = 0x400010, .count = out.size()},
+        out
+    );
     if (!read.ok() || read.bytes != out.size() || out != source)
     {
         return Status::fault("copy_from_user failed");
     }
 
-    auto copied_string = user_space.copy_c_string_from_user(memory::model::UserPtr<const char>{.address = 0x400010}, 16);
+    auto copied_string =
+        user_space.copy_c_string_from_user(memory::model::UserPtr<const char>{.address = 0x400010}, 16);
     if (!copied_string || copied_string.value().view() != text)
     {
         return Status::fault("bounded user string copy failed");
@@ -152,16 +160,21 @@ Status verify_user_copy_helpers(memory::model::UserAddressSpace &user_space)
 
     constexpr std::array<u32, 3> words{0x11, 0x22, 0x33};
     auto word_bytes =
-        std::span<const std::byte>{reinterpret_cast<const std::byte *>(words.data()), words.size() * sizeof(u32)};
+        std::span<const std::byte>{reinterpret_cast<const std::byte*>(words.data()), words.size() * sizeof(u32)};
     if (!user_space
-             .copy_to_user(memory::model::UserSlice<std::byte>{.address = 0x400100, .count = word_bytes.size()}, word_bytes)
+             .copy_to_user(
+                 memory::model::UserSlice<std::byte>{.address = 0x400100, .count = word_bytes.size()},
+                 word_bytes
+             )
              .ok())
     {
         return Status::fault("copy_to_user for vector source failed");
     }
     std::array<u32, 3> copied_words{};
     auto vector_copy = user_space.copy_vector_from_user(
-        memory::model::UserSlice<const u32>{.address = 0x400100, .count = copied_words.size()}, std::span<u32>{copied_words});
+        memory::model::UserSlice<const u32>{.address = 0x400100, .count = copied_words.size()},
+        std::span<u32>{copied_words}
+    );
     if (!vector_copy.ok() || copied_words != words)
     {
         return Status::fault("copy_vector_from_user failed");
@@ -169,35 +182,44 @@ Status verify_user_copy_helpers(memory::model::UserAddressSpace &user_space)
     return Status::success();
 }
 
-Status verify_safe_syscall_user_copy(memory::model::UserAddressSpace &user_space)
+Status verify_safe_syscall_user_copy(memory::model::UserAddressSpace& user_space)
 {
     syscall::Table table;
+
     struct CopyContext
     {
-        const memory::model::UserAddressSpace *space;
+        const memory::model::UserAddressSpace* space;
     } context{.space = &user_space};
-    if (auto status = table.register_callback(syscall::Number::ok_debug, "copy-cstr", &context,
-                                              [](void *raw, const syscall::Request &request) {
-                                                  auto *ctx = static_cast<CopyContext *>(raw);
-                                                  auto copied = ctx->space->copy_c_string_from_user(
-                                                      memory::model::UserPtr<const char>{
-                                                          .address = static_cast<uptr>(request.args[0]),
-                                                      },
-                                                      static_cast<usize>(request.args[1]));
-                                                  return syscall::Response{
-                                                      .value =
-                                                          copied ? static_cast<i64>(copied.value().view().size()) : -1,
-                                                      .status = copied ? Status::success() : copied.status(),
-                                                  };
-                                              });
+
+    if (auto status = table.register_callback(
+            syscall::Number::ok_debug,
+            "copy-cstr",
+            &context,
+            [](void* raw, const syscall::Request& request)
+            {
+                auto* ctx = static_cast<CopyContext*>(raw);
+                auto copied = ctx->space->copy_c_string_from_user(
+                    memory::model::UserPtr<const char>{
+                        .address = static_cast<uptr>(request.args[0]),
+                    },
+                    static_cast<usize>(request.args[1])
+                );
+                return syscall::Response{
+                    .value = copied ? static_cast<i64>(copied.value().view().size()) : -1,
+                    .status = copied ? Status::success() : copied.status(),
+                };
+            }
+        );
         !status.ok())
     {
         return status;
     }
-    auto response = table.dispatch(syscall::Request{
-        .number = syscall::Number::ok_debug,
-        .args = {0x400010, 16, 0, 0, 0, 0},
-    });
+    auto response = table.dispatch(
+        syscall::Request{
+            .number = syscall::Number::ok_debug,
+            .args = {0x400010, 16, 0, 0, 0, 0},
+        }
+    );
     if (!response.status.ok() || response.value != 5)
     {
         return Status::fault("safe UserPtr syscall dispatch failed");
@@ -207,7 +229,7 @@ Status verify_safe_syscall_user_copy(memory::model::UserAddressSpace &user_space
 
 } // namespace
 
-Status run_vm_roadmap_tests(Kernel &kernel, KernelTestReport &report)
+Status run_vm_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     FrameReleaser release_frames{kernel.memory().frames()};
     auto kernel_frame = kernel.memory().frames().allocate();
@@ -235,8 +257,9 @@ Status run_vm_roadmap_tests(Kernel &kernel, KernelTestReport &report)
     }
 
     memory::model::UserAddressSpace user_space;
-    if (auto status = user_space.map_page(0x400000, user_frame.value(),
-                                          memory::page_read | memory::page_write | memory::page_user);
+    if (auto status =
+            user_space
+                .map_page(0x400000, user_frame.value(), memory::page_read | memory::page_write | memory::page_user);
         !status.ok())
     {
         return status;
@@ -255,9 +278,12 @@ Status run_vm_roadmap_tests(Kernel &kernel, KernelTestReport &report)
         return status;
     }
     if (user_space
-            .copy_to_user(memory::model::UserSlice<std::byte>{.address = 0x401000, .count = 1},
-                          std::span<const std::byte>{reinterpret_cast<const std::byte *>("x"), 1})
-            .status.code() != StatusCode::denied)
+            .copy_to_user(
+                memory::model::UserSlice<std::byte>{.address = 0x401000, .count = 1},
+                std::span<const std::byte>{reinterpret_cast<const std::byte*>("x"), 1}
+            )
+            .status.code()
+        != StatusCode::denied)
     {
         return Status::fault("write into read-only user mapping was not rejected");
     }
@@ -277,14 +303,17 @@ Status run_vm_roadmap_tests(Kernel &kernel, KernelTestReport &report)
         return status;
     }
     if (user_space
-            .copy_to_user(memory::model::UserSlice<std::byte>{.address = 0x400010, .count = 1},
-                          std::span<const std::byte>{reinterpret_cast<const std::byte *>("!"), 1})
-            .status.code() != StatusCode::denied)
+            .copy_to_user(
+                memory::model::UserSlice<std::byte>{.address = 0x400010, .count = 1},
+                std::span<const std::byte>{reinterpret_cast<const std::byte*>("!"), 1}
+            )
+            .status.code()
+        != StatusCode::denied)
     {
         return Status::fault("copy-on-write placeholder did not protect writes");
     }
-    if (memory::model::classify_page_fault(true, true, true, false, memory::page_read | memory::page_user) !=
-        memory::model::PageFaultKind::write_to_read_only)
+    if (memory::model::classify_page_fault(true, true, true, false, memory::page_read | memory::page_user)
+        != memory::model::PageFaultKind::write_to_read_only)
     {
         return Status::fault("page fault write classification failed");
     }

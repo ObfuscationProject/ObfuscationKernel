@@ -29,13 +29,13 @@ struct BlockCacheStats
 
 class BlockCache final
 {
-  public:
-    Status attach(driver::BlockDevice &device);
+public:
+    Status attach(driver::BlockDevice& device);
     Status read_block(u64 block, std::span<std::byte> out);
     Status write_block(u64 block, std::span<const std::byte> in);
     [[nodiscard]] BlockCacheStats stats() const;
 
-  private:
+private:
     struct Entry
     {
         bool valid{false};
@@ -43,7 +43,7 @@ class BlockCache final
         std::array<std::byte, driver::block_sector_size> data{};
     };
 
-    driver::BlockDevice *device_{nullptr};
+    driver::BlockDevice* device_{nullptr};
     std::array<Entry, block_cache_entries> entries_{};
     BlockCacheStats stats_{};
     usize next_victim_{0};
@@ -59,15 +59,16 @@ struct Partition
 
 class PartitionTable final
 {
-  public:
+public:
     Status parse_mbr(std::span<const std::byte> sector);
-    [[nodiscard]] const Partition *partition(usize index) const;
+    [[nodiscard]] const Partition* partition(usize index) const;
+
     [[nodiscard]] usize partition_count() const
     {
         return partitions_.size();
     }
 
-  private:
+private:
     StaticVector<Partition, max_partitions> partitions_;
 };
 

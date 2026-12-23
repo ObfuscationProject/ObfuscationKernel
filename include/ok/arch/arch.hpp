@@ -25,47 +25,56 @@ concept ArchitectureInstructions = requires {
 };
 
 template <Architecture A, ArchitectureInstructions Instructions = detail::NativeInstructions<A>>
-    requires ArchitectureProfile<ArchTraits<A>>
+requires ArchitectureProfile<ArchTraits<A>>
 class ArchitectureOperations final
 {
-  public:
+public:
     [[nodiscard]] constexpr std::string_view name() const
     {
         return ArchTraits<A>::name;
     }
+
     [[nodiscard]] constexpr Architecture architecture() const
     {
         return A;
     }
+
     [[nodiscard]] constexpr usize page_size() const
     {
         return ArchTraits<A>::page_size;
     }
+
     [[nodiscard]] constexpr usize register_count() const
     {
         return ArchTraits<A>::register_count;
     }
+
     [[nodiscard]] constexpr Endianness endianness() const
     {
         return ArchTraits<A>::endianness;
     }
+
     // This remains profile metadata until topology discovery is implemented.
     [[nodiscard]] constexpr usize hardware_thread_count() const
     {
         return ArchTraits<A>::hardware_threads;
     }
+
     [[nodiscard]] constexpr bool supports_user_mode() const
     {
         return ArchTraits<A>::has_user_mode;
     }
+
     [[nodiscard]] constexpr std::string_view interrupt_model() const
     {
         return ArchTraits<A>::interrupt_model;
     }
+
     [[nodiscard]] constexpr std::string_view syscall_model() const
     {
         return ArchTraits<A>::syscall_model;
     }
+
     [[nodiscard]] constexpr std::string_view user_transition_model() const
     {
         return ArchTraits<A>::user_transition_model;
@@ -96,36 +105,44 @@ class ArchitectureOperations final
     {
         return Instructions::read_cycle_counter();
     }
+
     void memory_fence() noexcept
     {
         Instructions::memory_fence();
     }
+
     void enable_interrupts() noexcept
     {
         Instructions::enable_interrupts();
     }
+
     void disable_interrupts() noexcept
     {
         Instructions::disable_interrupts();
     }
+
     void halt() noexcept
     {
         Instructions::halt();
     }
+
     // Returns the kernel's previous interrupt-enable state; restore re-enables
     // only when that state had interrupts enabled.
     [[nodiscard]] static uptr save_and_disable_interrupts() noexcept
     {
         return Instructions::save_and_disable_interrupts();
     }
+
     static void restore_interrupts(uptr saved) noexcept
     {
         Instructions::restore_interrupts(saved);
     }
+
     static void spin_pause() noexcept
     {
         Instructions::spin_pause();
     }
+
     [[nodiscard]] static u32 cpu_index() noexcept
     {
         return Instructions::cpu_index();
@@ -136,26 +153,26 @@ class ArchitectureOperations final
 {
     switch (architecture)
     {
-    case Architecture::i386:
-        return "i386";
-    case Architecture::x86_64:
-        return "x86_64";
-    case Architecture::aarch64:
-        return "aarch64";
-    case Architecture::arm32:
-        return "arm32";
-    case Architecture::rv64:
-        return "rv64";
-    case Architecture::rv32:
-        return "rv32";
-    case Architecture::loongarch64:
-        return "loongarch64";
-    case Architecture::mips:
-        return "mips";
-    case Architecture::mips64:
-        return "mips64";
-    case Architecture::ppc:
-        return "ppc";
+        case Architecture::i386:
+            return "i386";
+        case Architecture::x86_64:
+            return "x86_64";
+        case Architecture::aarch64:
+            return "aarch64";
+        case Architecture::arm32:
+            return "arm32";
+        case Architecture::rv64:
+            return "rv64";
+        case Architecture::rv32:
+            return "rv32";
+        case Architecture::loongarch64:
+            return "loongarch64";
+        case Architecture::mips:
+            return "mips";
+        case Architecture::mips64:
+            return "mips64";
+        case Architecture::ppc:
+            return "ppc";
     }
     return "unknown";
 }
@@ -242,9 +259,9 @@ static_assert(!std::is_polymorphic_v<ArchOperations>);
                : Status::unsupported("architecture differs from the compiled kernel target");
 }
 
-[[nodiscard]] ArchOperations &configured_arch_operations();
+[[nodiscard]] ArchOperations& configured_arch_operations();
 // Compatibility accessor: the argument is a required match, never a request to
 // switch instruction sets. Validate untrusted configuration before calling it.
-[[nodiscard]] ArchOperations &arch_operations(Architecture architecture);
+[[nodiscard]] ArchOperations& arch_operations(Architecture architecture);
 
 } // namespace ok::arch

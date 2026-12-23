@@ -36,12 +36,13 @@ inline constexpr usize max_discovered_regions = 64;
 // the result (see MemoryManager::initialize).
 class PhysicalMemoryMap final : private NonCopyable
 {
-  public:
+public:
     void reset()
     {
         input_count_ = usable_count_ = 0;
         normalized_ = false;
     }
+
     Status add(MemoryRegion region, MapSource source);
     Status reserve(uptr base, usize size, RegionType type = RegionType::reserved);
     // Produces the usable ranges. Fails with overflow when more than
@@ -52,19 +53,23 @@ class PhysicalMemoryMap final : private NonCopyable
     {
         return {usable_.data(), usable_count_};
     }
+
     [[nodiscard]] std::span<const DiscoveredRegion> inputs() const
     {
         return {inputs_.data(), input_count_};
     }
+
     [[nodiscard]] usize usable_bytes() const;
     [[nodiscard]] usize usable_pages(usize page_size) const;
+
     [[nodiscard]] bool normalized() const
     {
         return normalized_;
     }
+
     [[nodiscard]] bool product_grade() const;
 
-  private:
+private:
     std::array<DiscoveredRegion, max_discovered_regions> inputs_{};
     std::array<MemoryRegion, max_discovered_regions> usable_{};
     usize input_count_{0};

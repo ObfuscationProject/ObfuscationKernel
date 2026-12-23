@@ -41,7 +41,8 @@
 namespace ok::arch
 {
 
-template <Architecture A> struct KernelMappingTraits
+template <Architecture A>
+struct KernelMappingTraits
 {
     using Attribute = memory::MappingAttribute;
     using Kind = memory::MappingKind;
@@ -56,7 +57,10 @@ template <Architecture A> struct KernelMappingTraits
     // shared 3..4 GiB directory (boot_pd_high, clear of the I/O APIC and
     // local APIC blocks); aarch64 the third 1 GiB root entry (RAM is the
     // second); ppc above the user window, below the PCI and CCSR entries.
-    static constexpr uptr window_base = x86_64 ? uptr{0xd0000000} : aarch64 ? uptr{0x80000000} : ppc ? uptr{0x80000000} : 0;
+    static constexpr uptr window_base = x86_64    ? uptr{0xd0000000}
+                                        : aarch64 ? uptr{0x80000000}
+                                        : ppc     ? uptr{0x80000000}
+                                                  : 0;
     // Pages at most; ppc also stops at its TLB0 size.
     static constexpr usize window_pages = x86_64 || aarch64 ? 16384 : ppc ? 1024 : 0;
     // Other CPUs flush through an IPI-driven generation (x86_64); aarch64
@@ -66,13 +70,21 @@ template <Architecture A> struct KernelMappingTraits
     [[nodiscard]] static constexpr Attribute grant(Attribute requested, Kind kind)
     {
         if constexpr (window)
+        {
             return requested;
+        }
         else if constexpr (A == Architecture::arm32 || A == Architecture::loongarch64)
+        {
             return Attribute::uncached;
+        }
         else if constexpr (mips)
+        {
             return requested == Attribute::cached && kind == Kind::pages ? Attribute::cached : Attribute::uncached;
+        }
         else // i386, rv64, rv32: the memory map decides (MTRRs, PMAs).
+        {
             return kind == Kind::pages ? Attribute::cached : Attribute::uncached;
+        }
     }
 
     // MIPS direct aliases.
@@ -96,10 +108,12 @@ struct KernelMappingOps
 {
     using Traits = KernelMappingTraits<configured_architecture()>;
     static constexpr bool window = Traits::window;
+
     static memory::MappingAttribute grant(memory::MappingAttribute requested, memory::MappingKind kind)
     {
         return Traits::grant(requested, kind);
     }
+
     static Result<memory::KernelWindow> prepare();
     static void install(uptr va, u64 pa, memory::MappingAttribute attribute);
     static void clear(uptr va);
@@ -112,12 +126,14 @@ struct KernelMappingOps
     // What the hardware holds for a window page (not_found when unmapped).
     static Result<KernelWindowEntry> lookup(uptr va);
 };
+
 static_assert(memory::KernelMappingBackend<KernelMappingOps>);
 
 #if defined(__x86_64__)
 // IA32_PAT with entry 4 (PAT=1, PCD=0, PWT=0) write-combining; entries 0..3
 // keep their power-on WB, WT, UC-, UC and entries 5..7 theirs.
 inline constexpr u64 kernel_mapping_pat = 0x0007040100070406ULL;
+
 // Each CPU's half of the window setup: CR4.PGE (global window entries survive
 // address-space switches and are flushed by INVLPG or a PGE toggle) and the
 // PAT. No mapping uses PAT entry 4 before, so no cache flush is needed for
@@ -129,7 +145,9 @@ inline void prepare_cpu_kernel_mappings() noexcept
     uptr cr4;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
     if ((cr4 & kernel_mapping_cr4_pge) == 0)
+    {
         asm volatile("mov %0, %%cr4" : : "r"(cr4 | kernel_mapping_cr4_pge) : "memory");
+    }
     const u64 pat = kernel_mapping_pat;
     asm volatile("wrmsr" : : "c"(0x277u), "a"(static_cast<u32>(pat)), "d"(static_cast<u32>(pat >> 32)) : "memory");
     flush_kernel_mappings_local();

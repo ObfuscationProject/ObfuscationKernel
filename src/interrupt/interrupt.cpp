@@ -3,7 +3,7 @@
 namespace ok::interrupt
 {
 
-Status InterruptDispatcher::register_handler(Vector vector, InterruptHandler &handler)
+Status InterruptDispatcher::register_handler(Vector vector, InterruptHandler& handler)
 {
     if (vector >= max_vectors)
     {
@@ -17,7 +17,7 @@ Status InterruptDispatcher::register_handler(Vector vector, InterruptHandler &ha
     return Status::success();
 }
 
-Status InterruptDispatcher::register_callback(Vector vector, std::string_view name, void *context, Callback callback)
+Status InterruptDispatcher::register_callback(Vector vector, std::string_view name, void* context, Callback callback)
 {
     if (vector >= max_vectors || callback == nullptr)
     {
@@ -31,13 +31,13 @@ Status InterruptDispatcher::register_callback(Vector vector, std::string_view na
     return Status::success();
 }
 
-Status InterruptDispatcher::dispatch(arch::TrapFrame &frame)
+Status InterruptDispatcher::dispatch(arch::TrapFrame& frame)
 {
     if (frame.vector >= max_vectors)
     {
         return Status::invalid_argument("interrupt vector out of range");
     }
-    auto &entry = handlers_[frame.vector];
+    auto& entry = handlers_[frame.vector];
     if (entry.handler == nullptr && entry.callback == nullptr)
     {
         return Status::not_found("unhandled interrupt vector");
@@ -50,13 +50,13 @@ Status InterruptDispatcher::dispatch(arch::TrapFrame &frame)
     return status;
 }
 
-Status InterruptDispatcher::dispatch_vector(Vector vector, arch::TrapFrame &frame)
+Status InterruptDispatcher::dispatch_vector(Vector vector, arch::TrapFrame& frame)
 {
     if (vector >= max_vectors)
     {
         return Status::invalid_argument("interrupt vector out of range");
     }
-    auto &entry = handlers_[vector];
+    auto& entry = handlers_[vector];
     if (entry.handler == nullptr && entry.callback == nullptr)
     {
         return Status::not_found("unhandled interrupt vector");

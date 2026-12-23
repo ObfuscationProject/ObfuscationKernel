@@ -32,9 +32,11 @@ inline constexpr u32 mode_top_half = cpu_mode_top_half;
 {
     const auto bits = cpu_mode(cpu);
     if ((bits & mode_spinning) != 0)
+    {
         return false;
-    return (bits & mode_kernel_free) != 0 ||
-           (bits & (mode_bkl_held | mode_kernel_work)) == (mode_bkl_held | mode_kernel_work);
+    }
+    return (bits & mode_kernel_free) != 0
+           || (bits & (mode_bkl_held | mode_kernel_work)) == (mode_bkl_held | mode_kernel_work);
 }
 
 // A device poll with interrupts masked calls this on every pass (a driver
@@ -45,7 +47,9 @@ inline constexpr u32 mode_top_half = cpu_mode_top_half;
 inline void serve_while_polling() noexcept
 {
     if ((cpu_mode(current_cpu()) & mode_kernel_free) != 0)
+    {
         serve_while_spinning();
+    }
 }
 
 // One CPU's kernel-lock check counters (OK_SMP_KERNEL_CHECKS bkl_asserts and
@@ -55,8 +59,9 @@ struct alignas(64) KernelCpu
     std::atomic<uptr> bkl_asserts{};   // require_bkl, check_bkl and the rules counted with them.
     std::atomic<uptr> depth_asserts{}; // A wait above the locks it may hold (quiesce_root above mm).
     // The first failed assertion's site on this CPU, for the report.
-    std::atomic<const char *> first_site{};
+    std::atomic<const char*> first_site{};
 };
+
 inline constinit std::array<KernelCpu, max_cpus> kernel_cpus{};
 
 // Per-CPU evidence of the fine-locked paths (OK_SMP_WAKE, OK_SMP_MM,
@@ -70,11 +75,11 @@ struct alignas(64) EvidenceCpu
     std::atomic<uptr> probes{};
     std::atomic<uptr> steals{};
     std::atomic<uptr> deadline_late_max_us{}; // A maximum, not a sum.
-    std::atomic<uptr> unqueued{}; // A wait the exhausted channel pool left unlinked.
-    std::atomic<uptr> poll_retries{}; // A poll arm with a source no channel covers.
-    std::atomic<uptr> group_waits{};     // A group transition that waited for another CPU.
-    std::atomic<uptr> frozen_skips{};    // A return from user mode that found its group frozen.
-    std::atomic<uptr> exit_deliveries{}; // A pending exit applied at a pick.
+    std::atomic<uptr> unqueued{};             // A wait the exhausted channel pool left unlinked.
+    std::atomic<uptr> poll_retries{};         // A poll arm with a source no channel covers.
+    std::atomic<uptr> group_waits{};          // A group transition that waited for another CPU.
+    std::atomic<uptr> frozen_skips{};         // A return from user mode that found its group frozen.
+    std::atomic<uptr> exit_deliveries{};      // A pending exit applied at a pick.
     // OK_SMP_MM
     std::atomic<uptr> quiesce_rounds{};
     std::atomic<uptr> kernel_windows{};
@@ -87,22 +92,29 @@ struct alignas(64) EvidenceCpu
     // OK_SMP_AUDIT (repairs and poll readiness count as KernelCheck)
     std::atomic<uptr> audit_passes{};
 };
+
 inline constinit std::array<EvidenceCpu, max_cpus> evidence_cpus{};
 
-[[nodiscard]] inline u64 evidence_total(std::atomic<uptr> EvidenceCpu::*counter) noexcept
+[[nodiscard]] inline u64 evidence_total(std::atomic<uptr> EvidenceCpu::* counter) noexcept
 {
     u64 total = 0;
-    for (const auto &cpu : evidence_cpus)
+    for (const auto& cpu : evidence_cpus)
+    {
         total += (cpu.*counter).load(std::memory_order_relaxed);
+    }
     return total;
 }
 
-[[nodiscard]] inline u64 evidence_max(std::atomic<uptr> EvidenceCpu::*counter) noexcept
+[[nodiscard]] inline u64 evidence_max(std::atomic<uptr> EvidenceCpu::* counter) noexcept
 {
     u64 highest = 0;
-    for (const auto &cpu : evidence_cpus)
+    for (const auto& cpu : evidence_cpus)
+    {
         if (const u64 value = (cpu.*counter).load(std::memory_order_relaxed); value > highest)
+        {
             highest = value;
+        }
+    }
     return highest;
 }
 
@@ -137,8 +149,9 @@ enum class KernelFamily : u8
 };
 inline constexpr usize kernel_family_count = static_cast<usize>(KernelFamily::count);
 inline constexpr std::array<std::string_view, kernel_family_count> kernel_family_names{
-    "identity", "clock", "file_io", "fd", "vfs", "pipe", "unix", "tty", "net", "poll", "futex",
-    "sleep", "signal", "timer", "mm", "cow_fault", "process", "wait", "affinity", "hotplug", "other"};
+    "identity", "clock",  "file_io", "fd", "vfs",       "pipe",    "unix", "tty",      "net",     "poll", "futex",
+    "sleep",    "signal", "timer",   "mm", "cow_fault", "process", "wait", "affinity", "hotplug", "other"
+};
 
 // The syscalls OK_SMP_KERNEL_FREE_SYSCALLS names (the former section
 // families, so the OS gate's floors carry over).
@@ -159,8 +172,18 @@ enum class FreeSyscall : u8
 };
 inline constexpr usize free_syscall_count = static_cast<usize>(FreeSyscall::count);
 inline constexpr std::array<std::string_view, free_syscall_count> free_syscall_names{
-    "getpid", "gettid", "clock_gettime", "clock_getres", "read", "write",
-    "pread64", "pwrite64", "lseek", "fsync", "fdatasync"};
+    "getpid",
+    "gettid",
+    "clock_gettime",
+    "clock_getres",
+    "read",
+    "write",
+    "pread64",
+    "pwrite64",
+    "lseek",
+    "fsync",
+    "fdatasync"
+};
 
 // One CPU's free-work counters, owner-written (detail::owner_add).
 struct alignas(64) FreeCpu
@@ -177,13 +200,16 @@ struct alignas(64) FreeCpu
     std::array<std::atomic<uptr>, kernel_family_count> bail_families{}; // bail_outs by family.
     std::array<std::atomic<uptr>, free_syscall_count> named{};
 };
+
 inline constinit std::array<FreeCpu, max_cpus> free_cpus{};
 
-[[nodiscard]] inline u64 free_total(std::atomic<uptr> FreeCpu::*counter) noexcept
+[[nodiscard]] inline u64 free_total(std::atomic<uptr> FreeCpu::* counter) noexcept
 {
     u64 total = 0;
-    for (const auto &cpu : free_cpus)
+    for (const auto& cpu : free_cpus)
+    {
         total += (cpu.*counter).load(std::memory_order_relaxed);
+    }
     return total;
 }
 
@@ -194,26 +220,34 @@ inline constinit std::array<FreeCpu, max_cpus> free_cpus{};
 // free syscall).
 class FreeSyscallScope final
 {
-  public:
-    FreeSyscallScope() noexcept : cpu_(current_cpu())
+public:
+    FreeSyscallScope() noexcept
+        : cpu_(current_cpu())
     {
         if (cpu_ >= max_cpus)
+        {
             return;
+        }
         spins_ = cpu_modes[cpu_].spins.load(std::memory_order_relaxed);
         for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
         {
-            done_[cpu] = bkl_cpus[cpu].done.load(std::memory_order_relaxed) +
-                         free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed);
+            done_[cpu] = bkl_cpus[cpu].done.load(std::memory_order_relaxed)
+                         + free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed);
             if (cpu != cpu_ && productive(cpu))
+            {
                 ++others_;
+            }
         }
         set_cpu_mode(cpu_, cpu_mode_kernel_free);
     }
+
     ~FreeSyscallScope()
     {
         if (cpu_ >= max_cpus)
+        {
             return;
-        auto &stats = free_cpus[cpu_];
+        }
+        auto& stats = free_cpus[cpu_];
         if (retried_)
         {
             clear_cpu_mode(cpu_, cpu_mode_kernel_free);
@@ -226,31 +260,47 @@ class FreeSyscallScope final
             for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
             {
                 if (cpu == cpu_)
+                {
                     continue;
+                }
                 others += productive(cpu) ? 1 : 0;
-                moved = moved || bkl_cpus[cpu].done.load(std::memory_order_relaxed) +
-                                         free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed) !=
-                                     done_[cpu];
+                moved = moved
+                        || bkl_cpus[cpu].done.load(std::memory_order_relaxed)
+                                   + free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed)
+                               != done_[cpu];
             }
             if (others_ > others)
+            {
                 others = others_;
+            }
             if (others != 0)
+            {
                 detail::owner_add(stats.free_concurrent);
+            }
             if (moved)
+            {
                 detail::owner_add(stats.free_witnessed);
+            }
             if (others + 1 > stats.max_free_parallel.load(std::memory_order_relaxed))
+            {
                 stats.max_free_parallel.store(others + 1, std::memory_order_relaxed);
+            }
         }
         clear_cpu_mode(cpu_, cpu_mode_kernel_free);
         detail::owner_add(stats.free_syscalls);
     }
-    FreeSyscallScope(const FreeSyscallScope &) = delete;
-    FreeSyscallScope &operator=(const FreeSyscallScope &) = delete;
+
+    FreeSyscallScope(const FreeSyscallScope&) = delete;
+    FreeSyscallScope& operator=(const FreeSyscallScope&) = delete;
+
     // The call asked to run again under the kernel lock (request_locked_retry):
     // it is not counted free.
-    void retried() noexcept { retried_ = true; }
+    void retried() noexcept
+    {
+        retried_ = true;
+    }
 
-  private:
+private:
     CpuId cpu_;
     bool retried_{};
     uptr spins_{};
@@ -260,10 +310,12 @@ class FreeSyscallScope final
 
 namespace detail
 {
-inline void free_count(std::atomic<uptr> FreeCpu::*counter) noexcept
+inline void free_count(std::atomic<uptr> FreeCpu::* counter) noexcept
 {
     if (const auto cpu = current_cpu(); cpu < max_cpus)
+    {
         owner_add(free_cpus[cpu].*counter);
+    }
 }
 } // namespace detail
 
@@ -276,20 +328,28 @@ inline void count_syscall_family(KernelFamily family, bool free, bool bail_out, 
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus || family >= KernelFamily::count)
+    {
         return;
-    auto &stats = free_cpus[cpu];
+    }
+    auto& stats = free_cpus[cpu];
     const auto index = static_cast<usize>(family);
     if (free)
+    {
         detail::owner_add(stats.free_families[index]);
+    }
     else if (bail_out)
     {
         detail::owner_add(stats.bail_outs);
         detail::owner_add(stats.bail_families[index]);
     }
     else
+    {
         detail::owner_add(stats.bkl_families[index]);
+    }
     if (!free && syscall)
+    {
         detail::owner_add(stats.bkl_syscalls);
+    }
 }
 
 // A free syscall's handler that reaches work still under the kernel lock
@@ -298,20 +358,25 @@ inline void count_syscall_family(KernelFamily family, bool free, bool bail_out, 
 // (WP7a); the step counts it a bail-out. Outside a free syscall the handler
 // already holds what it needs: false, and it goes on.
 inline constinit std::array<std::atomic<bool>, max_cpus> locked_retry{};
+
 [[nodiscard]] inline bool request_locked_retry() noexcept
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus || (cpu_mode(cpu) & cpu_mode_kernel_free) == 0)
+    {
         return false;
+    }
     locked_retry[cpu].store(true, std::memory_order_relaxed);
     return true;
 }
+
 // Consumes this CPU's retry request.
 [[nodiscard]] inline bool take_locked_retry() noexcept
 {
     const auto cpu = current_cpu();
     return cpu < max_cpus && locked_retry[cpu].exchange(false, std::memory_order_relaxed);
 }
+
 // Whether this CPU's free call already asked for the retry.
 [[nodiscard]] inline bool locked_retry_requested() noexcept
 {
@@ -322,7 +387,9 @@ inline constinit std::array<std::atomic<bool>, max_cpus> locked_retry{};
 inline void count_free_syscall(FreeSyscall name) noexcept
 {
     if (const auto cpu = current_cpu(); cpu < max_cpus && name < FreeSyscall::count)
+    {
         detail::owner_add(free_cpus[cpu].named[static_cast<usize>(name)]);
+    }
 }
 
 // The kernel lock checks below count once the runtime armed them.
@@ -330,15 +397,19 @@ inline constinit std::atomic<bool> bkl_checks_armed{};
 
 namespace detail
 {
-inline void kernel_assert(std::atomic<uptr> KernelCpu::*counter, const char *site) noexcept
+inline void kernel_assert(std::atomic<uptr> KernelCpu::* counter, const char* site) noexcept
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus)
+    {
         return;
-    auto &self = kernel_cpus[cpu];
+    }
+    auto& self = kernel_cpus[cpu];
     owner_add(self.*counter);
     if (self.first_site.load(std::memory_order_relaxed) == nullptr)
+    {
         self.first_site.store(site, std::memory_order_relaxed);
+    }
 }
 } // namespace detail
 
@@ -351,20 +422,24 @@ inline void arm_bkl_checks() noexcept
 // CPU 0 rescue, hotplug execution and every syscall still marked
 // bkl_required): once armed, refused without the lock. Counted as
 // bkl_asserts (OK_SMP_KERNEL_CHECKS). False on a violation.
-inline bool require_bkl(const char *site) noexcept
+inline bool require_bkl(const char* site) noexcept
 {
     const bool held = !bkl_checks_armed.load(std::memory_order_relaxed) || kernel_lock.owned_by_current_cpu();
     if (!held)
+    {
         detail::kernel_assert(&KernelCpu::bkl_asserts, site);
+    }
     return held;
 }
 
 // The annotation form of require_bkl for kernel-state sites: checked and
 // counted where OK_LOCK_DEBUG is defined, nothing otherwise.
-inline void check_bkl([[maybe_unused]] const char *site) noexcept
+inline void check_bkl([[maybe_unused]] const char* site) noexcept
 {
     if constexpr (lock_debug_enabled)
+    {
         static_cast<void>(require_bkl(site));
+    }
 }
 
 // Whether this CPU runs the thread (pid, tid) now (its CPU slot names it);
@@ -382,12 +457,19 @@ inline constinit RunsThread runs_thread{};
 // spec 4.14): the CPU that runs the thread stages, observes and revokes them
 // without the kernel lock (the step runs without it since WP6); any other
 // CPU holds the lock. Checked and counted (bkl_asserts) with OK_LOCK_DEBUG.
-inline void check_owner_or_bkl([[maybe_unused]] u64 pid, [[maybe_unused]] u64 tid,
-                               [[maybe_unused]] const char *site) noexcept
+inline void check_owner_or_bkl(
+    [[maybe_unused]] u64 pid,
+    [[maybe_unused]] u64 tid,
+    [[maybe_unused]] const char* site
+) noexcept
 {
     if constexpr (lock_debug_enabled)
+    {
         if (!running_here(pid, tid))
+        {
             static_cast<void>(require_bkl(site));
+        }
+    }
 }
 
 // Whether `cpu` runs free kernel work now (a free syscall, WP6).
@@ -402,7 +484,7 @@ inline void check_owner_or_bkl([[maybe_unused]] u64 pid, [[maybe_unused]] u64 ti
 }
 
 // A kernel-lock violation found by its own rule (A9, A10).
-inline void count_bkl_violation(const char *site) noexcept
+inline void count_bkl_violation(const char* site) noexcept
 {
     detail::kernel_assert(&KernelCpu::bkl_asserts, site);
 }

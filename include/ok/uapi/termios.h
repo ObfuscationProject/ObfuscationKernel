@@ -14,7 +14,8 @@
 
 #define OK_NCCS 19
 
-struct ok_termios {
+struct ok_termios
+{
     uint32_t c_iflag;
     uint32_t c_oflag;
     uint32_t c_cflag;
@@ -23,7 +24,8 @@ struct ok_termios {
     uint8_t c_cc[OK_NCCS];
 };
 
-struct ok_winsize {
+struct ok_winsize
+{
     uint16_t ws_row;
     uint16_t ws_col;
     uint16_t ws_xpixel;

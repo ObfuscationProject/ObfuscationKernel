@@ -1,7 +1,6 @@
-#include "roadmap_tests.hpp"
-
 #include "ok/fs/procfs.hpp"
 #include "ok/fs/unix.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 #include <span>
@@ -13,10 +12,10 @@ namespace
 
 std::span<const std::byte> vfs_bytes(std::string_view text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
-bool vfs_buffer_equals(const fs::FileBuffer &buffer, std::string_view text)
+bool vfs_buffer_equals(const fs::FileBuffer& buffer, std::string_view text)
 {
     if (buffer.size != text.size())
     {
@@ -77,7 +76,7 @@ bool vfs_contains(std::string_view haystack, std::string_view needle)
     return false;
 }
 
-Status verify_regular_file(fs::VirtualFileSystem &vfs)
+Status verify_regular_file(fs::VirtualFileSystem& vfs)
 {
     static_cast<void>(vfs.unlink("/tmp/vfs-file"));
     if (auto status = vfs.create("/tmp/vfs-file", fs::NodeType::regular); !status.ok())
@@ -95,8 +94,8 @@ Status verify_regular_file(fs::VirtualFileSystem &vfs)
         return Status::fault("VFS regular file read/write validation failed");
     }
     auto metadata = vfs.stat("/tmp/vfs-file");
-    if (!metadata || metadata.value().size != text.size() ||
-        (metadata.value().mode & fs::mode_type_mask) != fs::mode_regular)
+    if (!metadata || metadata.value().size != text.size()
+        || (metadata.value().mode & fs::mode_type_mask) != fs::mode_regular)
     {
         return Status::fault("VFS regular file metadata validation failed");
     }
@@ -109,9 +108,9 @@ Status verify_regular_file(fs::VirtualFileSystem &vfs)
                                                     : Status::fault("VFS regular file truncate validation failed");
 }
 
-Status verify_directories(Kernel &kernel)
+Status verify_directories(Kernel& kernel)
 {
-    auto &posix = kernel.posix();
+    auto& posix = kernel.posix();
     static_cast<void>(posix.unlink("/tmp/vfs-nonempty/child"));
     static_cast<void>(posix.rmdir("/tmp/vfs-empty"));
     static_cast<void>(posix.rmdir("/tmp/vfs-nonempty"));
@@ -163,28 +162,40 @@ Status verify_directories(Kernel &kernel)
     return posix.rmdir("/tmp/vfs-nonempty");
 }
 
-Status verify_initial_attributes(fs::VirtualFileSystem &vfs)
+Status verify_initial_attributes(fs::VirtualFileSystem& vfs)
 {
     // Kernel-resident namespace coverage, distinct from the musl syscall gate.
     if (auto status = vfs.create({}, "/tmp/vfs-group", fs::NodeType::directory, 02777, 19, 0x87654321); !status)
+    {
         return status;
+    }
     if (auto status = vfs.create({}, "/tmp/vfs-group/child", fs::NodeType::directory, 01750, 0xf1234567, 18); !status)
+    {
         return status;
+    }
     if (auto status = vfs.create({}, "/tmp/vfs-group/file", fs::NodeType::regular, 0640, 0xf1234567, 18); !status)
+    {
         return status;
+    }
     auto child = vfs.stat("/tmp/vfs-group/child"), file = vfs.stat("/tmp/vfs-group/file");
-    if (!child || !file || child.value().mode != (fs::mode_directory | 03750) ||
-        file.value().mode != (fs::mode_regular | 0640) || child.value().uid != 0xf1234567 ||
-        file.value().uid != 0xf1234567 || child.value().gid != 0x87654321 || file.value().gid != 0x87654321)
+    if (!child || !file || child.value().mode != (fs::mode_directory | 03750)
+        || file.value().mode != (fs::mode_regular | 0640) || child.value().uid != 0xf1234567
+        || file.value().uid != 0xf1234567 || child.value().gid != 0x87654321 || file.value().gid != 0x87654321)
+    {
         return Status::fault("VFS initial mode and ownership inheritance failed");
+    }
     if (auto status = vfs.unlink("/tmp/vfs-group/file"); !status)
+    {
         return status;
+    }
     if (auto status = vfs.rmdir("/tmp/vfs-group/child"); !status)
+    {
         return status;
+    }
     return vfs.rmdir("/tmp/vfs-group");
 }
 
-Status verify_paths_and_symlinks(fs::VirtualFileSystem &vfs)
+Status verify_paths_and_symlinks(fs::VirtualFileSystem& vfs)
 {
     static_cast<void>(vfs.rmdir("/tmp/vfs-dot"));
     if (auto status = vfs.create("/tmp/vfs-dot", fs::NodeType::directory); !status.ok())
@@ -199,20 +210,25 @@ Status verify_paths_and_symlinks(fs::VirtualFileSystem &vfs)
     static_cast<void>(vfs.unlink("/tmp/vfs-link"));
     constexpr std::string_view target{"/tmp/vfs-file"};
     if (auto status = vfs.create({}, "/tmp/vfs-link", fs::NodeType::symlink, 0777, 0, 0, target); !status.ok())
+    {
         return status;
+    }
     auto link = vfs.resolve({}, "/tmp/vfs-link", fs::FinalComponent::no_follow);
     if (!link || link.value().node()->metadata().type != fs::NodeType::symlink)
+    {
         return Status::fault("VFS no-follow symlink validation failed");
+    }
     auto contents = link.value().node()->read(0, target.size());
-    if (!contents || !vfs_buffer_equals(contents.value(), target) ||
-        vfs.lookup("/tmp/vfs-link") != vfs.lookup(target))
+    if (!contents || !vfs_buffer_equals(contents.value(), target) || vfs.lookup("/tmp/vfs-link") != vfs.lookup(target))
+    {
         return Status::fault("VFS symlink traversal validation failed");
+    }
     return vfs.rmdir("/tmp/vfs-dot");
 }
 
-Status verify_file_offsets(Kernel &kernel)
+Status verify_file_offsets(Kernel& kernel)
 {
-    auto &posix = kernel.posix();
+    auto& posix = kernel.posix();
     static_cast<void>(posix.unlink("/tmp/vfs-offset"));
     auto first = posix.open("/tmp/vfs-offset", posix::o_CREAT | posix::o_RDWR | posix::o_TRUNC);
     if (!first)
@@ -242,17 +258,17 @@ Status verify_file_offsets(Kernel &kernel)
     auto second_count = posix.read(second.value(), second_read);
     static_cast<void>(posix.close(first.value()));
     static_cast<void>(posix.close(second.value()));
-    if (!first_count || first_count.value() != 2 || !second_count || second_count.value() != 3 ||
-        !vfs_bytes_equal(std::span<const std::byte>{second_read.data(), second_read.size()}, "abc"))
+    if (!first_count || first_count.value() != 2 || !second_count || second_count.value() != 3
+        || !vfs_bytes_equal(std::span<const std::byte>{second_read.data(), second_read.size()}, "abc"))
     {
         return Status::fault("VFS per-open file offset validation failed");
     }
     return Status::success();
 }
 
-Status verify_permissions(Kernel &kernel)
+Status verify_permissions(Kernel& kernel)
 {
-    auto &posix = kernel.posix();
+    auto& posix = kernel.posix();
     static_cast<void>(posix.set_identity(0, 0));
     static_cast<void>(posix.unlink("/tmp/vfs-private"));
 
@@ -264,15 +280,15 @@ Status verify_permissions(Kernel &kernel)
     static_cast<void>(posix.close(fd.value()));
 
     auto root_stat = posix.stat("/tmp/vfs-private");
-    if (!root_stat || (root_stat.value().mode & fs::mode_permission_mask) != 0600u ||
-        root_stat.value().uid != 0 || root_stat.value().gid != 0)
+    if (!root_stat || (root_stat.value().mode & fs::mode_permission_mask) != 0600u || root_stat.value().uid != 0
+        || root_stat.value().gid != 0)
     {
         return Status::fault("VFS create mode or ownership validation failed");
     }
 
     static_cast<void>(posix.set_identity(1000, 1000));
-    if (posix.open("/tmp/vfs-private", posix::o_RDONLY).status().code() != StatusCode::denied ||
-        posix.access("/tmp/vfs-private", posix::r_OK).code() != StatusCode::denied)
+    if (posix.open("/tmp/vfs-private", posix::o_RDONLY).status().code() != StatusCode::denied
+        || posix.access("/tmp/vfs-private", posix::r_OK).code() != StatusCode::denied)
     {
         static_cast<void>(posix.set_identity(0, 0));
         return Status::fault("VFS permission denial validation failed");
@@ -280,15 +296,20 @@ Status verify_permissions(Kernel &kernel)
 
     static_cast<void>(posix.set_identity(0, 0));
     if (posix.access("/tmp/vfs-private", posix::x_OK).code() != StatusCode::denied)
+    {
         return Status::fault("VFS root access execute-bit validation failed");
+    }
     static_cast<void>(posix.set_credentials({.uid = 1000, .gid = 1000, .euid = 0, .egid = 0}));
     const bool access_ids_valid =
-        posix.access("/tmp/vfs-private", posix::r_OK).code() == StatusCode::denied &&
-        posix.faccessat(posix::at_FDCWD, "/tmp/vfs-private", posix::r_OK, posix::at_EACCESS) &&
-        posix.faccessat(posix::at_FDCWD, "/tmp/vfs-private", posix::f_OK, 0x800u).code() == StatusCode::invalid_argument;
+        posix.access("/tmp/vfs-private", posix::r_OK).code() == StatusCode::denied
+        && posix.faccessat(posix::at_FDCWD, "/tmp/vfs-private", posix::r_OK, posix::at_EACCESS)
+        && posix.faccessat(posix::at_FDCWD, "/tmp/vfs-private", posix::f_OK, 0x800u).code()
+               == StatusCode::invalid_argument;
     static_cast<void>(posix.set_identity(0, 0));
     if (!access_ids_valid)
+    {
         return Status::fault("VFS access real/effective-ID and flag validation failed");
+    }
     if (auto status = posix.chmod("/tmp/vfs-private", 0644); !status.ok())
     {
         return status;
@@ -311,76 +332,104 @@ Status verify_permissions(Kernel &kernel)
     return posix.unlink("/tmp/vfs-private");
 }
 
-Status verify_naming_and_directory_identity(Kernel &kernel)
+Status verify_naming_and_directory_identity(Kernel& kernel)
 {
-    auto &posix = kernel.posix();
+    auto& posix = kernel.posix();
     FixedString<96> previous_directory;
     if (auto status = previous_directory.assign(posix.getcwd()); !status.ok())
+    {
         return status;
-    if (!posix.mkdir("/tmp/vfs-names") || !posix.mkdir("/tmp/vfs-names/left") ||
-        !posix.mkdir("/tmp/vfs-names/right"))
+    }
+    if (!posix.mkdir("/tmp/vfs-names") || !posix.mkdir("/tmp/vfs-names/left") || !posix.mkdir("/tmp/vfs-names/right"))
+    {
         return Status::fault("VFS naming directory setup failed");
+    }
     auto left = posix.open("/tmp/vfs-names/left", posix::o_RDONLY | posix::o_DIRECTORY);
     auto right = posix.open("/tmp/vfs-names/right", posix::o_RDONLY | posix::o_DIRECTORY);
     if (!left || !right)
+    {
         return Status::fault("VFS naming directory descriptors failed");
+    }
     auto source = posix.openat(left.value(), "source", posix::o_CREAT | posix::o_RDWR);
     auto replaced = posix.openat(right.value(), "target", posix::o_CREAT | posix::o_RDWR);
-    if (!source || !replaced || !posix.write(source.value(), vfs_bytes("new")) ||
-        !posix.write(replaced.value(), vfs_bytes("old")))
+    if (!source || !replaced || !posix.write(source.value(), vfs_bytes("new"))
+        || !posix.write(replaced.value(), vfs_bytes("old")))
+    {
         return Status::fault("VFS naming file setup failed");
-    if (!posix.linkat(left.value(), "source", right.value(), "alias") ||
-        !posix.renameat(left.value(), "source", right.value(), "target"))
+    }
+    if (!posix.linkat(left.value(), "source", right.value(), "alias")
+        || !posix.renameat(left.value(), "source", right.value(), "target"))
+    {
         return Status::fault("VFS separate dirfd link or rename failed");
+    }
     auto source_stat = posix.fstat(source.value());
     auto replaced_stat = posix.fstat(replaced.value());
     std::array<std::byte, 3> content{};
     auto old_read = posix.pread(replaced.value(), content, 0);
-    if (!source_stat || source_stat.value().link_count != 2 || !replaced_stat ||
-        replaced_stat.value().link_count != 0 || !old_read || old_read.value() != 3 ||
-        !vfs_bytes_equal(content, "old"))
+    if (!source_stat || source_stat.value().link_count != 2 || !replaced_stat || replaced_stat.value().link_count != 0
+        || !old_read || old_read.value() != 3 || !vfs_bytes_equal(content, "old"))
+    {
         return Status::fault("VFS replacement lost an open inode");
-    if (!posix.chdir("/tmp/vfs-names") || !posix.unlink("right/target") ||
-        !posix.rename("right/./alias", "left/saved"))
+    }
+    if (!posix.chdir("/tmp/vfs-names") || !posix.unlink("right/target") || !posix.rename("right/./alias", "left/saved"))
+    {
         return Status::fault("VFS relative source and destination paths interfered");
+    }
     if (posix.link("left", "directory-link").code() != StatusCode::permission)
+    {
         return Status::fault("VFS directory hard link was not rejected");
-    if (!posix.chdir("left/../left") || !posix.rename("/tmp/vfs-names/left", "/tmp/vfs-names/moved") ||
-        posix.getcwd() != "/tmp/vfs-names/moved")
+    }
+    if (!posix.chdir("left/../left") || !posix.rename("/tmp/vfs-names/left", "/tmp/vfs-names/moved")
+        || posix.getcwd() != "/tmp/vfs-names/moved")
+    {
         return Status::fault("VFS directory rename lost the canonical cwd");
+    }
     auto via_directory = posix.openat(left.value(), "./saved", posix::o_RDONLY);
     if (!via_directory)
+    {
         return Status::fault("VFS renamed directory descriptor lost its inode");
+    }
     auto new_read = posix.read(via_directory.value(), content);
-    if (!new_read || new_read.value() != 3 || !vfs_bytes_equal(content, "new") ||
-        !posix.close(via_directory.value()))
+    if (!new_read || new_read.value() != 3 || !vfs_bytes_equal(content, "new") || !posix.close(via_directory.value()))
+    {
         return Status::fault("VFS renamed directory descriptor read failed");
-    if (!posix.chmod("/tmp/vfs-names/moved", 0777) || !posix.chmod("/tmp/vfs-names", 0000) ||
-        !posix.set_identity(1000, 1000))
+    }
+    if (!posix.chmod("/tmp/vfs-names/moved", 0777) || !posix.chmod("/tmp/vfs-names", 0000)
+        || !posix.set_identity(1000, 1000))
+    {
         return Status::fault("VFS search permission setup failed");
+    }
     const bool search_checked =
-        posix.link("/tmp/vfs-names/moved/saved", "/tmp/vfs-search-escape").code() == StatusCode::denied &&
-        posix.rename("/tmp/vfs-names/moved/saved", "/tmp/vfs-search-escape").code() == StatusCode::denied &&
-        posix.link("/tmp/vfs-file", "/tmp/vfs-names/moved/hidden").code() == StatusCode::denied &&
-        posix.linkat(left.value(), "saved", left.value(), "search-copy").ok() &&
-        posix.rename("search-copy", "search-moved").ok() && posix.unlink("search-moved").ok();
+        posix.link("/tmp/vfs-names/moved/saved", "/tmp/vfs-search-escape").code() == StatusCode::denied
+        && posix.rename("/tmp/vfs-names/moved/saved", "/tmp/vfs-search-escape").code() == StatusCode::denied
+        && posix.link("/tmp/vfs-file", "/tmp/vfs-names/moved/hidden").code() == StatusCode::denied
+        && posix.linkat(left.value(), "saved", left.value(), "search-copy").ok()
+        && posix.rename("search-copy", "search-moved").ok() && posix.unlink("search-moved").ok();
     static_cast<void>(posix.set_identity(0, 0));
     static_cast<void>(posix.chmod("/tmp/vfs-names", 0755));
     static_cast<void>(posix.chmod("/tmp/vfs-names/moved", 0755));
     if (!search_checked)
+    {
         return Status::fault("VFS name operations bypassed search permissions or rejected a held directory");
-    if (!posix.link("saved", "alias") || !posix.rename("saved", "alias") ||
-        !posix.stat("saved") || !posix.stat("alias") || !posix.unlink("saved") || !posix.unlink("alias"))
+    }
+    if (!posix.link("saved", "alias") || !posix.rename("saved", "alias") || !posix.stat("saved") || !posix.stat("alias")
+        || !posix.unlink("saved") || !posix.unlink("alias"))
+    {
         return Status::fault("VFS same-inode rename or unlink failed");
+    }
     source_stat = posix.fstat(source.value());
     new_read = posix.pread(source.value(), content, 0);
-    if (!source_stat || source_stat.value().link_count != 0 || !new_read || new_read.value() != 3 ||
-        !vfs_bytes_equal(content, "new"))
+    if (!source_stat || source_stat.value().link_count != 0 || !new_read || new_read.value() != 3
+        || !vfs_bytes_equal(content, "new"))
+    {
         return Status::fault("VFS final unlink invalidated an open description");
-    if (!posix.close(source.value()) || !posix.close(replaced.value()) ||
-        !posix.close(left.value()) || !posix.close(right.value()) || !posix.chdir(previous_directory.view()) ||
-        !posix.rmdir("/tmp/vfs-names/moved") || !posix.rmdir("/tmp/vfs-names/right"))
+    }
+    if (!posix.close(source.value()) || !posix.close(replaced.value()) || !posix.close(left.value())
+        || !posix.close(right.value()) || !posix.chdir(previous_directory.view())
+        || !posix.rmdir("/tmp/vfs-names/moved") || !posix.rmdir("/tmp/vfs-names/right"))
+    {
         return Status::fault("VFS naming cleanup failed");
+    }
     return posix.rmdir("/tmp/vfs-names");
 }
 
@@ -434,8 +483,8 @@ Status verify_pipe_and_tty()
     }
     std::array<std::byte, 8> out{};
     auto read = pipe.read(out);
-    if (!read || read.value() != payload.size() ||
-        !vfs_bytes_equal(std::span<const std::byte>{out.data(), payload.size()}, payload))
+    if (!read || read.value() != payload.size()
+        || !vfs_bytes_equal(std::span<const std::byte>{out.data(), payload.size()}, payload))
     {
         return Status::fault("VFS pipe byte transfer validation failed");
     }
@@ -451,15 +500,15 @@ Status verify_pipe_and_tty()
     auto tcgets = tty.ioctl(0x5401, 0);
     auto tcsets = tty.ioctl(0x5402, 0);
     auto tcgets_after = tty.ioctl(0x5401, 0);
-    if (!tty_write || tty_write.value() != 3 || !tcgets || tcgets.value() != 1 || !tcsets || !tcgets_after ||
-        tcgets_after.value() != 0 || tty.echo())
+    if (!tty_write || tty_write.value() != 3 || !tcgets || tcgets.value() != 1 || !tcsets || !tcgets_after
+        || tcgets_after.value() != 0 || tty.echo())
     {
         return Status::fault("VFS TTY console or ioctl validation failed");
     }
     return Status::success();
 }
 
-Status verify_shell_commands(Kernel &kernel)
+Status verify_shell_commands(Kernel& kernel)
 {
     static_cast<void>(kernel.posix().unlink("/tmp/a"));
     static_cast<void>(kernel.posix().rmdir("/tmp/d"));
@@ -470,8 +519,8 @@ Status verify_shell_commands(Kernel &kernel)
         return Status::fault("VFS shell ls / validation failed");
     }
     auto dev = kernel.debug_shell().execute("ls /dev");
-    if (!dev || !vfs_contains(dev.value(), "null") || !vfs_contains(dev.value(), "zero") ||
-        !vfs_contains(dev.value(), "console") || !vfs_contains(dev.value(), "tty0"))
+    if (!dev || !vfs_contains(dev.value(), "null") || !vfs_contains(dev.value(), "zero")
+        || !vfs_contains(dev.value(), "console") || !vfs_contains(dev.value(), "tty0"))
     {
         return Status::fault("VFS shell ls /dev validation failed");
     }
@@ -510,41 +559,66 @@ Status verify_shell_commands(Kernel &kernel)
 
 // procfs over the running kernel (docs/modules/procfs.md): a process of the
 // scheduler through its real source, the CPU line and the memory total.
-Status verify_procfs(Kernel &kernel)
+Status verify_procfs(Kernel& kernel)
 {
     static constinit fs::ProcFileSystem proc;
     static constinit fs::FileBuffer buffer;
     proc.attach(kernel_proc_source(kernel));
-    const auto read = [&](fs::Node *node) -> std::string_view {
-        if (!node) return {};
+    const auto read = [&](fs::Node* node) -> std::string_view
+    {
+        if (!node)
+        {
+            return {};
+        }
         auto data = node->read(0, fs::max_file_data);
-        if (!data) return {};
+        if (!data)
+        {
+            return {};
+        }
         buffer = data.value();
-        return {reinterpret_cast<const char *>(buffer.data.data()), buffer.size};
+        return {reinterpret_cast<const char*>(buffer.data.data()), buffer.size};
     };
     const auto pid = kernel.scheduler().create_background_process("proc-probe", {});
-    if (!pid) return pid.status();
+    if (!pid)
+    {
+        return pid.status();
+    }
     FixedString<21> name;
     char digits[20];
     usize count = 0;
-    for (u64 rest = pid.value(); rest; rest /= 10) digits[count++] = static_cast<char>('0' + rest % 10);
-    while (count) static_cast<void>(name.append(digits[--count]));
-    auto *directory = proc.root().lookup(name.view());
-    const bool process = directory && read(directory->lookup("stat")).starts_with(name.view()) &&
-                         read(directory->lookup("comm")) == "proc-probe\n" &&
-                         vfs_contains(read(directory->lookup("status")), "\nVmSize") == false;
-    const bool system = read(proc.root().lookup("stat")).starts_with("cpu  ") &&
-                        vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:") &&
-                        !vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:              0 kB");
-    if (auto status = kernel.scheduler().kill_process(pid.value()); !status) return status;
-    if (!process || !system) return Status::fault("procfs does not describe the running kernel");
-    if (directory->lookup("stat")) return Status::fault("procfs keeps an ended process");
+    for (u64 rest = pid.value(); rest; rest /= 10)
+    {
+        digits[count++] = static_cast<char>('0' + rest % 10);
+    }
+    while (count)
+    {
+        static_cast<void>(name.append(digits[--count]));
+    }
+    auto* directory = proc.root().lookup(name.view());
+    const bool process = directory && read(directory->lookup("stat")).starts_with(name.view())
+                         && read(directory->lookup("comm")) == "proc-probe\n"
+                         && vfs_contains(read(directory->lookup("status")), "\nVmSize") == false;
+    const bool system = read(proc.root().lookup("stat")).starts_with("cpu  ")
+                        && vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:")
+                        && !vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:              0 kB");
+    if (auto status = kernel.scheduler().kill_process(pid.value()); !status)
+    {
+        return status;
+    }
+    if (!process || !system)
+    {
+        return Status::fault("procfs does not describe the running kernel");
+    }
+    if (directory->lookup("stat"))
+    {
+        return Status::fault("procfs keeps an ended process");
+    }
     return Status::success();
 }
 
 } // namespace
 
-Status run_unix_vfs_roadmap_tests(Kernel &kernel, KernelTestReport &report)
+Status run_unix_vfs_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     fs::UnixVfsModel model;
     if (auto status = model.initialize(kernel.vfs()); !status.ok())

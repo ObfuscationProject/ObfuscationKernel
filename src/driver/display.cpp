@@ -1,14 +1,22 @@
 #include "ok/driver/driver.hpp"
 
-extern "C" void ok_platform_display_write_line(const char *text, ok::usize size) __attribute__((weak));
+extern "C" void ok_platform_display_write_line(const char* text, ok::usize size) __attribute__((weak));
 extern "C" void ok_platform_display_gui_frame_begin(ok::u32 logical_width, ok::u32 logical_height)
     __attribute__((weak));
-extern "C" void ok_platform_display_gui_frame(ok::u32 logical_width, ok::u32 logical_height, const ok::u32 *pixels,
-                                              ok::usize pixel_count) __attribute__((weak));
-extern "C" void ok_platform_display_gui_frame_end(ok::u32 logical_width, ok::u32 logical_height)
-    __attribute__((weak));
-extern "C" void ok_platform_display_gui_pixel(ok::u32 logical_width, ok::u32 logical_height, ok::u32 x, ok::u32 y,
-                                              ok::u32 color) __attribute__((weak));
+extern "C" void ok_platform_display_gui_frame(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    const ok::u32* pixels,
+    ok::usize pixel_count
+) __attribute__((weak));
+extern "C" void ok_platform_display_gui_frame_end(ok::u32 logical_width, ok::u32 logical_height) __attribute__((weak));
+extern "C" void ok_platform_display_gui_pixel(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    ok::u32 x,
+    ok::u32 y,
+    ok::u32 color
+) __attribute__((weak));
 
 namespace ok::driver
 {
@@ -36,7 +44,7 @@ Status FramebufferDisplayDriver::clear(u32 rgba)
     {
         return Status::not_initialized("framebuffer driver not started");
     }
-    for (auto &pixel : pixels_)
+    for (auto& pixel : pixels_)
     {
         pixel = rgba;
     }
@@ -65,8 +73,8 @@ Status FramebufferDisplayDriver::present_gui_frame(u32 logical_width, u32 logica
     {
         return Status::not_initialized("framebuffer driver not started");
     }
-    if (logical_width == 0 || logical_height == 0 || logical_width > mode_.width || logical_height > mode_.height ||
-        rgba.size() < static_cast<usize>(logical_width) * logical_height)
+    if (logical_width == 0 || logical_height == 0 || logical_width > mode_.width || logical_height > mode_.height
+        || rgba.size() < static_cast<usize>(logical_width) * logical_height)
     {
         return Status::invalid_argument("GUI frame dimensions out of range");
     }
@@ -95,8 +103,13 @@ Status FramebufferDisplayDriver::present_gui_frame(u32 logical_width, u32 logica
         {
             for (u32 x = 0; x < logical_width; ++x)
             {
-                ok_platform_display_gui_pixel(logical_width, logical_height, x, y,
-                                              rgba[static_cast<usize>(y) * logical_width + x]);
+                ok_platform_display_gui_pixel(
+                    logical_width,
+                    logical_height,
+                    x,
+                    y,
+                    rgba[static_cast<usize>(y) * logical_width + x]
+                );
             }
         }
     }
@@ -239,7 +252,7 @@ Status VirtioGpuPciDisplayDriver::stop()
     return Status::success();
 }
 
-Status VirtioGpuPciDisplayDriver::bind(const PciDevice &device)
+Status VirtioGpuPciDisplayDriver::bind(const PciDevice& device)
 {
     if (!started_)
     {
@@ -254,7 +267,7 @@ Status VirtioGpuPciDisplayDriver::bind(const PciDevice &device)
     return Status::success();
 }
 
-Status VirtioGpuPciDisplayDriver::present(const FramebufferDisplayDriver &framebuffer)
+Status VirtioGpuPciDisplayDriver::present(const FramebufferDisplayDriver& framebuffer)
 {
     if (!started_)
     {

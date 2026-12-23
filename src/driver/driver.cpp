@@ -5,8 +5,11 @@ namespace ok::driver
 namespace
 {
 
-Status assign_kernel_process_name(FixedString<sched::max_process_name> &out, std::string_view prefix,
-                                  std::string_view name)
+Status assign_kernel_process_name(
+    FixedString<sched::max_process_name>& out,
+    std::string_view prefix,
+    std::string_view name
+)
 {
     if (auto status = out.assign(prefix); !status.ok())
     {
@@ -17,7 +20,7 @@ Status assign_kernel_process_name(FixedString<sched::max_process_name> &out, std
     return out.append(name.substr(0, room));
 }
 
-bool should_register_driver_process(const Driver &driver)
+bool should_register_driver_process(const Driver& driver)
 {
     static_cast<void>(driver);
     return true;
@@ -25,16 +28,22 @@ bool should_register_driver_process(const Driver &driver)
 
 } // namespace
 
-Status DriverManager::add(Driver &driver)
+Status DriverManager::add(Driver& driver)
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
     return drivers_.push_back(&driver);
 }
 
 Status DriverManager::start_all()
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
-    for (auto *driver : drivers_)
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
+    for (auto* driver : drivers_)
     {
         if (auto status = driver->probe(); !status.ok())
         {
@@ -48,9 +57,9 @@ Status DriverManager::start_all()
     return Status::success();
 }
 
-DriverManager::DriverProcessRecord *DriverManager::find_process_record(Driver &driver)
+DriverManager::DriverProcessRecord* DriverManager::find_process_record(Driver& driver)
 {
-    for (auto &record : driver_processes_)
+    for (auto& record : driver_processes_)
     {
         if (record.driver == &driver)
         {
@@ -60,9 +69,9 @@ DriverManager::DriverProcessRecord *DriverManager::find_process_record(Driver &d
     return nullptr;
 }
 
-const DriverManager::DriverProcessRecord *DriverManager::find_process_record(const Driver &driver) const
+const DriverManager::DriverProcessRecord* DriverManager::find_process_record(const Driver& driver) const
 {
-    for (const auto &record : driver_processes_)
+    for (const auto& record : driver_processes_)
     {
         if (record.driver == &driver)
         {
@@ -72,9 +81,12 @@ const DriverManager::DriverProcessRecord *DriverManager::find_process_record(con
     return nullptr;
 }
 
-Result<sched::ProcessId> DriverManager::ensure_kernel_process(Driver &driver, usize driver_index)
+Result<sched::ProcessId> DriverManager::ensure_kernel_process(Driver& driver, usize driver_index)
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
     if (!should_register_driver_process(driver))
     {
         return Status::invalid_argument("driver does not use a kernel process");
@@ -84,7 +96,7 @@ Result<sched::ProcessId> DriverManager::ensure_kernel_process(Driver &driver, us
         return Status::not_initialized("driver kernel processes are not bound to a scheduler");
     }
 
-    auto *existing_record = find_process_record(driver);
+    auto* existing_record = find_process_record(driver);
     if (existing_record != nullptr && kernel_process_scheduler_->find(existing_record->pid) != nullptr)
     {
         return existing_record->pid;
@@ -98,17 +110,20 @@ Result<sched::ProcessId> DriverManager::ensure_kernel_process(Driver &driver, us
 
     constexpr uptr entry_stride = 0x100;
     constexpr uptr stack_stride = 0x1000;
-    auto process = kernel_process_scheduler_->spawn(sched::ScheduleRequest{
-        .name = process_name.view(),
-        .initial_context = kernel_process_arch_->make_kernel_context(
-            kernel_process_entry_base_ + static_cast<uptr>(driver_index) * entry_stride,
-            kernel_process_stack_base_ + static_cast<uptr>(driver_index) * stack_stride),
-        .priority = sched::scheduler_default_priority,
-        .cpu_affinity_mask = sched::cpu_affinity_any,
-        .credentials = user::kernel_credentials(),
-        .background = true,
-        .cpu_accounting = sched::ProcessCpuAccounting::passive,
-    });
+    auto process = kernel_process_scheduler_->spawn(
+        sched::ScheduleRequest{
+            .name = process_name.view(),
+            .initial_context = kernel_process_arch_->make_kernel_context(
+                kernel_process_entry_base_ + static_cast<uptr>(driver_index) * entry_stride,
+                kernel_process_stack_base_ + static_cast<uptr>(driver_index) * stack_stride
+            ),
+            .priority = sched::scheduler_default_priority,
+            .cpu_affinity_mask = sched::cpu_affinity_any,
+            .credentials = user::kernel_credentials(),
+            .background = true,
+            .cpu_accounting = sched::ProcessCpuAccounting::passive,
+        }
+    );
     if (!process)
     {
         return process.status();
@@ -127,10 +142,17 @@ Result<sched::ProcessId> DriverManager::ensure_kernel_process(Driver &driver, us
     return process.value();
 }
 
-Status DriverManager::bind_kernel_processes(sched::Scheduler &scheduler, arch::ArchOperations &arch, uptr entry_base,
-                                            uptr stack_base)
+Status DriverManager::bind_kernel_processes(
+    sched::Scheduler& scheduler,
+    arch::ArchOperations& arch,
+    uptr entry_base,
+    uptr stack_base
+)
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
     if (entry_base == 0 || stack_base == 0)
     {
         return Status::invalid_argument("driver kernel process context is invalid");
@@ -142,7 +164,7 @@ Status DriverManager::bind_kernel_processes(sched::Scheduler &scheduler, arch::A
     kernel_process_stack_base_ = stack_base;
     for (usize i = 0; i < drivers_.size(); ++i)
     {
-        auto *driver = drivers_[i];
+        auto* driver = drivers_[i];
         if (!should_register_driver_process(*driver))
         {
             continue;
@@ -155,9 +177,12 @@ Status DriverManager::bind_kernel_processes(sched::Scheduler &scheduler, arch::A
     return Status::success();
 }
 
-Status DriverManager::supervise_kernel_processes(StaticVector<DriverProcessRestart, max_drivers> &restarts)
+Status DriverManager::supervise_kernel_processes(StaticVector<DriverProcessRestart, max_drivers>& restarts)
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
     restarts.clear();
     if (kernel_process_scheduler_ == nullptr || kernel_process_arch_ == nullptr)
     {
@@ -166,12 +191,12 @@ Status DriverManager::supervise_kernel_processes(StaticVector<DriverProcessResta
 
     for (usize i = 0; i < drivers_.size(); ++i)
     {
-        auto *driver = drivers_[i];
+        auto* driver = drivers_[i];
         if (!should_register_driver_process(*driver))
         {
             continue;
         }
-        auto *record = find_process_record(*driver);
+        auto* record = find_process_record(*driver);
         const auto previous_pid = record == nullptr ? sched::ProcessId{0} : record->pid;
         if (record != nullptr && kernel_process_scheduler_->find(record->pid) != nullptr)
         {
@@ -195,9 +220,9 @@ Status DriverManager::supervise_kernel_processes(StaticVector<DriverProcessResta
     return Status::success();
 }
 
-Driver *DriverManager::find(Class driver_class)
+Driver* DriverManager::find(Class driver_class)
 {
-    for (auto *driver : drivers_)
+    for (auto* driver : drivers_)
     {
         if (driver->driver_class() == driver_class)
         {
@@ -209,13 +234,13 @@ Driver *DriverManager::find(Class driver_class)
 
 Result<sched::ProcessId> DriverManager::kernel_process_id(std::string_view driver_name) const
 {
-    for (const auto *driver : drivers_)
+    for (const auto* driver : drivers_)
     {
         if (driver->name() != driver_name)
         {
             continue;
         }
-        const auto *record = find_process_record(*driver);
+        const auto* record = find_process_record(*driver);
         if (record == nullptr)
         {
             return Status::not_found("driver kernel process not found");
@@ -276,38 +301,63 @@ Status TimerDriver::stop()
     return Status::success();
 }
 
-Status DriverManager::shutdown_preflight(std::span<Driver *const> expected) const
+Status DriverManager::shutdown_preflight(std::span<Driver* const> expected) const
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission is closed");
+    }
     if (expected.size() != drivers_.size())
+    {
         return Status::unsupported("driver shutdown inventory differs");
+    }
     for (usize i = 0; i < expected.size(); ++i)
     {
         if (!expected[i] || expected[i] != drivers_[i])
+        {
             return Status::unsupported("driver shutdown inventory has a foreign owner");
+        }
         for (usize j = 0; j < i; ++j)
-            if (expected[i] == expected[j]) return Status::unsupported("duplicate shutdown driver");
+        {
+            if (expected[i] == expected[j])
+            {
+                return Status::unsupported("duplicate shutdown driver");
+            }
+        }
     }
     return {};
 }
+
 Status DriverManager::close_shutdown_admission()
 {
-    if (shutdown_admission_closed_) return Status::denied("driver shutdown admission was already closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("driver shutdown admission was already closed");
+    }
     shutdown_admission_closed_ = true;
     return {};
 }
+
 Status DriverManager::stop_shutdown_producers()
 {
     if (!shutdown_admission_closed_ || shutdown_stop_started_)
+    {
         return Status::denied("driver producer retirement is not admitted");
+    }
     shutdown_stop_started_ = true;
     for (usize i = drivers_.size(); i != 0; --i)
     {
-        auto &driver = *drivers_[i - 1];
+        auto& driver = *drivers_[i - 1];
         // Retain storage transport and the console through the final seal.
-        if (driver.driver_class() == Class::console || driver.driver_class() == Class::block ||
-            driver.driver_class() == Class::bus) continue;
-        if (auto status = driver.stop(); !status) return status;
+        if (driver.driver_class() == Class::console || driver.driver_class() == Class::block
+            || driver.driver_class() == Class::bus)
+        {
+            continue;
+        }
+        if (auto status = driver.stop(); !status)
+        {
+            return status;
+        }
     }
     return {};
 }

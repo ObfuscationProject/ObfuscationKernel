@@ -23,46 +23,56 @@ concept ClockSource = requires(const Source source) {
 
 class ModelClockSource final
 {
-  public:
-    explicit ModelClockSource(u64 frequency_hz) : frequency_(frequency_hz)
+public:
+    explicit ModelClockSource(u64 frequency_hz)
+        : frequency_(frequency_hz)
     {
     }
+
     [[nodiscard]] u64 counter() const
     {
         return counter_;
     }
+
     [[nodiscard]] u64 frequency_hz() const
     {
         return frequency_;
     }
+
     [[nodiscard]] std::string_view name() const
     {
         return "model-clock-source";
     }
+
     void advance(u64 ticks)
     {
         counter_ += ticks;
     }
 
-  private:
+private:
     u64 frequency_{};
     u64 counter_{};
 };
+
 static_assert(ClockSource<ModelClockSource>);
 
 // Converts counter ticks to nanoseconds without 128-bit arithmetic so the same
 // code serves the 32-bit profiles: whole seconds first, then the remainder.
-template <ClockSource Source> class CalibratedClock final : private NonCopyable
+template <ClockSource Source>
+class CalibratedClock final : private NonCopyable
 {
-  public:
-    explicit CalibratedClock(const Source &source) : source_(source)
+public:
+    explicit CalibratedClock(const Source& source)
+        : source_(source)
     {
     }
 
     Status initialize()
     {
         if (source_.frequency_hz() == 0)
+        {
             return Status{StatusCode::invalid_argument, "clock source frequency unknown"};
+        }
         origin_ = source_.counter();
         initialized_ = true;
         return Status::success();
@@ -71,29 +81,39 @@ template <ClockSource Source> class CalibratedClock final : private NonCopyable
     [[nodiscard]] Result<u64> monotonic_ns() const
     {
         if (!initialized_)
+        {
             return Status{StatusCode::not_initialized, "calibrated clock not initialised"};
+        }
         const u64 ticks = source_.counter() - origin_;
         const u64 hz = source_.frequency_hz();
         const u64 seconds = ticks / hz;
         const u64 remainder = ticks % hz;
         if (seconds > (~u64{0}) / nanoseconds_per_second)
+        {
             return Status{StatusCode::overflow, "monotonic nanoseconds exhausted"};
+        }
         const u64 whole = seconds * nanoseconds_per_second;
         // remainder < hz; remainder * 1e9 fits in u64 for hz < ~1.8e10.
         if (hz > (~u64{0}) / nanoseconds_per_second)
+        {
             return Status{StatusCode::unsupported, "clock frequency above 18 GHz needs wide arithmetic"};
+        }
         return whole + (remainder * nanoseconds_per_second) / hz;
     }
 
     [[nodiscard]] Result<u64> deadline_ticks(u64 relative_ns) const
     {
         if (!initialized_)
+        {
             return Status{StatusCode::not_initialized, "calibrated clock not initialised"};
+        }
         const u64 hz = source_.frequency_hz();
         const u64 seconds = relative_ns / nanoseconds_per_second;
         const u64 rem = relative_ns % nanoseconds_per_second;
         if (hz != 0 && seconds > (~u64{0}) / hz)
+        {
             return Status{StatusCode::overflow, "deadline exceeds counter range"};
+        }
         const u64 ticks = seconds * hz + (rem * hz) / nanoseconds_per_second;
         return source_.counter() + ticks;
     }
@@ -103,8 +123,8 @@ template <ClockSource Source> class CalibratedClock final : private NonCopyable
         return initialized_;
     }
 
-  private:
-    const Source &source_;
+private:
+    const Source& source_;
     u64 origin_{};
     bool initialized_{false};
 };

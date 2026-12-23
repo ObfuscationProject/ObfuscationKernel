@@ -27,39 +27,56 @@ struct SignalInfoCodec
     static constexpr usize stime_offset = utime_offset + Abi::profile.word_bytes;
 
     template <typename Info>
-    [[nodiscard]] static constexpr bool valid(const Info &info)
+    [[nodiscard]] static constexpr bool valid(const Info& info)
     {
-        const sched::PendingSignalInfo value{static_cast<u32>(info.signal), info.code,
-                                            info.sender_pid, info.sender_uid, info.child_status,
-                                            info.timer, info.overrun, info.value};
+        const sched::PendingSignalInfo value{
+            static_cast<u32>(info.signal),
+            info.code,
+            info.sender_pid,
+            info.sender_uid,
+            info.child_status,
+            info.timer,
+            info.overrun,
+            info.value
+        };
         return value.valid(maximum_signal);
     }
+
     // Terminal, hangup and orphan signals the kernel sends as SI_KERNEL, in
     // this profile's numbering.
     [[nodiscard]] static constexpr bool kernel_terminal_signal(u32 signal)
     {
-        constexpr const auto &n = job::linux_numbering<Profile>;
-        return signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp ||
-            signal == n.ttin || signal == n.ttou || signal == n.cont || signal == n.window;
+        constexpr const auto& n = job::linux_numbering<Profile>;
+        return signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp || signal == n.ttin
+               || signal == n.ttou || signal == n.cont || signal == n.window;
     }
+
     // Preserve existing frame-specific SI_KERNEL admission. Synchronous wait
     // accepts every valid zero-payload SI_KERNEL record, not just FPE. An
     // ITIMER_REAL expiry is SIGALRM sent as SI_KERNEL (Linux it_real_fn).
     template <bool AllowKernelFpe = false, typename Info>
-    [[nodiscard]] static constexpr bool frame_valid(const Info &info)
+    [[nodiscard]] static constexpr bool frame_valid(const Info& info)
     {
-        return valid(info) && (info.code != 128 || (AllowKernelFpe && info.signal == 8) ||
-                               static_cast<u32>(info.signal) == alarm_signal ||
-                               kernel_terminal_signal(static_cast<u32>(info.signal)));
+        return valid(info)
+               && (info.code != 128 || (AllowKernelFpe && info.signal == 8)
+                   || static_cast<u32>(info.signal) == alarm_signal
+                   || kernel_terminal_signal(static_cast<u32>(info.signal)));
     }
+
     template <typename Info>
-    [[nodiscard]] static constexpr bool encode(const Info &info, std::array<std::byte, bytes> &out)
+    [[nodiscard]] static constexpr bool encode(const Info& info, std::array<std::byte, bytes>& out)
     {
-        if (!valid(info)) return false;
+        if (!valid(info))
+        {
+            return false;
+        }
         std::array<std::byte, bytes> next{};
-        auto put = [&](usize at, u32 value) {
+        auto put = [&](usize at, u32 value)
+        {
             for (usize i = 0; i < 4; ++i)
+            {
                 next[at + i] = static_cast<std::byte>(value >> (8 * (Abi::profile.big_endian ? 3 - i : i)));
+            }
         };
         put(0, static_cast<u32>(info.signal));
         put(code_offset, static_cast<u32>(info.code));
@@ -70,27 +87,41 @@ struct SignalInfoCodec
             // The sigevent value word round-trips in target byte order.
             constexpr usize word = Abi::profile.word_bytes;
             for (usize i = 0; i < word; ++i)
-                next[value_offset + i] = static_cast<std::byte>(
-                    info.value >> (8 * (Abi::profile.big_endian ? word - 1 - i : i)));
+            {
+                next[value_offset + i] =
+                    static_cast<std::byte>(info.value >> (8 * (Abi::profile.big_endian ? word - 1 - i : i)));
+            }
             out = next;
             return true;
         }
         put(pid_offset, info.sender_pid);
         put(uid_offset, info.sender_uid);
         if (info.code == 1 || info.code == 2 || info.code == 5 || info.code == 6)
+        {
             put(status_offset, static_cast<u32>(info.child_status));
+        }
         // True user/system CPU accounting is not implemented by this private
         // prerequisite. Clock fields, unused union bytes and errno stay zero.
         out = next;
         return true;
     }
+
     template <typename Info, usize N>
-    [[nodiscard]] static constexpr bool encode_into(const Info &info, std::array<std::byte, N> &out, usize offset)
+    [[nodiscard]] static constexpr bool encode_into(const Info& info, std::array<std::byte, N>& out, usize offset)
     {
-        if (offset > N || N - offset < bytes) return false;
+        if (offset > N || N - offset < bytes)
+        {
+            return false;
+        }
         std::array<std::byte, bytes> next{};
-        if (!encode(info, next)) return false;
-        for (usize i = 0; i < bytes; ++i) out[offset + i] = next[i];
+        if (!encode(info, next))
+        {
+            return false;
+        }
+        for (usize i = 0; i < bytes; ++i)
+        {
+            out[offset + i] = next[i];
+        }
         return true;
     }
 };

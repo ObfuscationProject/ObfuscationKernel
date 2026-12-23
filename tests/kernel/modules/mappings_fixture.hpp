@@ -25,15 +25,15 @@ inline constexpr std::string_view device_name{"module-mappings-0"};
 // can inspect the window entries behind them.
 struct VmapReport
 {
-    u32 maps{0};            // vmaps that mapped and whose bytes checked out.
+    u32 maps{0}; // vmaps that mapped and whose bytes checked out.
     u32 refusals{0};
     bool discontiguous_mapped{false}; // Two separate pages at one range (window profiles).
     KernelMapping scattered{};        // [page C, page A], cached (window profiles only).
     u64 scattered_physical[2]{};
-    KernelMapping contiguous{};       // An order-1 run, cached.
-    KernelMapping write_combining{};  // The same run, write-combining.
-    KernelMapping uncached{};         // The same run, uncached.
-    uptr run_address{0};              // The run's direct-map address and physical address.
+    KernelMapping contiguous{};      // An order-1 run, cached.
+    KernelMapping write_combining{}; // The same run, write-combining.
+    KernelMapping uncached{};        // The same run, uncached.
+    uptr run_address{0};             // The run's direct-map address and physical address.
     u64 run_physical{0};
 };
 
@@ -60,13 +60,13 @@ struct IoremapReport
 
 class MappingsFixtureDevice
 {
-  public:
-    virtual Status exercise_vmap(VmapReport &report) = 0;
-    virtual Status exercise_ioremap(const MmioProbe &probe, IoremapReport &report) = 0;
+public:
+    virtual Status exercise_vmap(VmapReport& report) = 0;
+    virtual Status exercise_ioremap(const MmioProbe& probe, IoremapReport& report) = 0;
     // Unmaps everything kept and frees the page runs.
     virtual Status release() = 0;
 
-  protected:
+protected:
     ~MappingsFixtureDevice() = default;
 };
 

@@ -9,21 +9,21 @@ using namespace ok;
 using namespace ok::memory;
 using ok::fs::FilePageCache;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 namespace
 {
 
 // Host-backed RAM through the boot form, so cached pages are writable bytes.
-MemoryManager &memory()
+MemoryManager& memory()
 {
     alignas(4096) static std::array<std::byte, 256 * 4096> ram{};
     static MemoryManager manager;
@@ -65,9 +65,11 @@ void lifecycle()
     {
         auto page = cache.obtain(index);
         CHECK(page);
-        const auto *bytes = reinterpret_cast<const std::byte *>(page.value().address);
+        const auto* bytes = reinterpret_cast<const std::byte*>(page.value().address);
         for (usize i = 0; i < 4096; ++i)
+        {
             CHECK(bytes[i] == std::byte{});
+        }
     }
     CHECK(pages.used() == 10 && memory().frames().free_frames() < free_before - 10 + 1);
     CHECK(cache.accounting().pages == 10 && cache.accounting().index_capacity == 16);
@@ -76,11 +78,13 @@ void lifecycle()
     CHECK(cache.lookup(41).status().code() == StatusCode::not_found);
 
     // Fill, mark dirty, walk write-back in index order, clean.
-    auto *data = reinterpret_cast<std::byte *>(cache.lookup(9).value().address);
+    auto* data = reinterpret_cast<std::byte*>(cache.lookup(9).value().address);
     data[0] = std::byte{0x42};
     CHECK(cache.mark_dirty(9).code() == StatusCode::invalid_argument);
     for (u64 index : {9u, 2u, 100u})
+    {
         CHECK(cache.mark_uptodate(index) && cache.mark_dirty(index));
+    }
     CHECK(cache.next_dirty(0).value() == 2 && cache.next_dirty(3).value() == 9 && cache.next_dirty(10).value() == 100);
     CHECK(cache.mark_clean(2) && cache.next_dirty(0).value() == 9);
     CHECK(cache.accounting().dirty == 2 && cache.accounting().uptodate == 3);
@@ -89,10 +93,16 @@ void lifecycle()
     CHECK(cache.pin(3) && cache.pin(3) && cache.accounting().pinned == 1);
     auto evicted = cache.evict_clean();
     CHECK(evicted && evicted.value() == 7 && cache.accounting().pages == 3);
-    CHECK(cache.lookup(9) && cache.lookup(100) && cache.lookup(3) && cache.lookup(40).status().code() == StatusCode::not_found);
-    CHECK(cache.lookup(9) && reinterpret_cast<std::byte *>(cache.lookup(9).value().address)[0] == std::byte{0x42});
+    CHECK(
+        cache.lookup(9) && cache.lookup(100) && cache.lookup(3)
+        && cache.lookup(40).status().code() == StatusCode::not_found
+    );
+    CHECK(cache.lookup(9) && reinterpret_cast<std::byte*>(cache.lookup(9).value().address)[0] == std::byte{0x42});
     CHECK(cache.truncate(3).code() == StatusCode::busy && cache.accounting().pages == 3);
-    CHECK(cache.truncate(10) && cache.accounting().pages == 2 && cache.next_dirty(10).status().code() == StatusCode::not_found);
+    CHECK(
+        cache.truncate(10) && cache.accounting().pages == 2
+        && cache.next_dirty(10).status().code() == StatusCode::not_found
+    );
     CHECK(cache.clear().code() == StatusCode::busy); // Pinned and dirty pages remain.
     CHECK(cache.unpin(3) && cache.unpin(3) && cache.unpin(3).code() == StatusCode::invalid_argument);
     CHECK(cache.clear().code() == StatusCode::busy); // Page 9 is still dirty.

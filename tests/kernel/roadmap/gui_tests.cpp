@@ -1,15 +1,14 @@
-#include "roadmap_tests.hpp"
-
 #include "ok/core/entry.hpp"
 #include "ok/driver/font.hpp"
 #include "ok/gui/gui.hpp"
+#include "roadmap_tests.hpp"
 
 namespace ok
 {
 namespace
 {
 
-bool file_contains(const fs::FileBuffer &file, std::string_view needle)
+bool file_contains(const fs::FileBuffer& file, std::string_view needle)
 {
     if (needle.empty())
     {
@@ -67,10 +66,10 @@ bool contains_text(std::string_view haystack, std::string_view needle)
     return false;
 }
 
-usize process_count_named(const sched::Scheduler &scheduler, std::string_view name)
+usize process_count_named(const sched::Scheduler& scheduler, std::string_view name)
 {
     usize count = 0;
-    for (const auto &process : scheduler.processes())
+    for (const auto& process : scheduler.processes())
     {
         if (process.name() == name)
         {
@@ -80,7 +79,7 @@ usize process_count_named(const sched::Scheduler &scheduler, std::string_view na
     return count;
 }
 
-Status append_unsigned(FixedString<32> &out, u64 value)
+Status append_unsigned(FixedString<32>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -125,19 +124,20 @@ Status append_unsigned(FixedString<32> &out, u64 value)
     return Status::success();
 }
 
-Status release_boot_gui_surfaces(Kernel &kernel)
+Status release_boot_gui_surfaces(Kernel& kernel)
 {
     const auto id = kernel.debug_shell().gui_surface_id();
     return id != 0 && kernel.gui().compositor().surface_info(id) ? kernel.gui().compositor().destroy_surface(id)
                                                                  : Status::success();
 }
-Status test_gui_compositor_draws_surfaces(Kernel &kernel)
+
+Status test_gui_compositor_draws_surfaces(Kernel& kernel)
 {
     if (auto status = release_boot_gui_surfaces(kernel); !status.ok())
     {
         return status;
     }
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     const auto before = kernel.display().checksum();
     auto surface = compositor.create_surface(gui::Rect{.x = 4, .y = 5, .width = 24, .height = 12}, "panel");
     if (!surface)
@@ -174,9 +174,9 @@ Status test_gui_compositor_draws_surfaces(Kernel &kernel)
     return compositor.destroy_surface(surface.value());
 }
 
-Status test_gui_text_uses_bitmap_font(Kernel &kernel)
+Status test_gui_text_uses_bitmap_font(Kernel& kernel)
 {
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     constexpr i32 surface_left = 10;
     constexpr i32 surface_top = 10;
     constexpr u32 foreground = 0xffabcdefu;
@@ -237,16 +237,16 @@ Status test_gui_text_uses_bitmap_font(Kernel &kernel)
     return compositor.destroy_surface(surface.value());
 }
 
-Status test_gui_surface_management_api(Kernel &kernel)
+Status test_gui_surface_management_api(Kernel& kernel)
 {
     if (auto status = release_boot_gui_surfaces(kernel); !status.ok())
     {
         return status;
     }
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     auto desktop = compositor.desktop_bounds();
-    if (!desktop || desktop.value().width != driver::framebuffer_width ||
-        desktop.value().height != driver::framebuffer_height)
+    if (!desktop || desktop.value().width != driver::framebuffer_width
+        || desktop.value().height != driver::framebuffer_height)
     {
         return Status::fault("GUI desktop bounds query failed");
     }
@@ -274,8 +274,8 @@ Status test_gui_surface_management_api(Kernel &kernel)
     }
     auto top = compositor.surface_at(9, 9);
     auto front_info = compositor.surface_info(front.value());
-    if (!top || top.value() != front.value() || compositor.active_surface() != front.value() || !front_info ||
-        !front_info.value().focused)
+    if (!top || top.value() != front.value() || compositor.active_surface() != front.value() || !front_info
+        || !front_info.value().focused)
     {
         return Status::fault("GUI surface hit-test did not select top surface");
     }
@@ -285,8 +285,8 @@ Status test_gui_surface_management_api(Kernel &kernel)
     }
     top = compositor.surface_at(9, 9);
     auto back_info = compositor.surface_info(back.value());
-    if (!top || top.value() != back.value() || compositor.active_surface() != back.value() || !back_info ||
-        !back_info.value().focused)
+    if (!top || top.value() != back.value() || compositor.active_surface() != back.value() || !back_info
+        || !back_info.value().focused)
     {
         return Status::fault("GUI raise surface did not update z order and focus");
     }
@@ -321,10 +321,10 @@ Status test_gui_surface_management_api(Kernel &kernel)
         return status;
     }
     auto info = compositor.surface_info(front.value());
-    if (!info || info.value().window_state != gui::WindowState::maximized ||
-        info.value().bounds.width != driver::framebuffer_width ||
-        info.value().bounds.height != driver::framebuffer_height - gui::taskbar_height ||
-        compositor.active_surface() != front.value())
+    if (!info || info.value().window_state != gui::WindowState::maximized
+        || info.value().bounds.width != driver::framebuffer_width
+        || info.value().bounds.height != driver::framebuffer_height - gui::taskbar_height
+        || compositor.active_surface() != front.value())
     {
         return Status::fault("GUI maximize surface did not update window state");
     }
@@ -337,9 +337,9 @@ Status test_gui_surface_management_api(Kernel &kernel)
         return status;
     }
     info = compositor.surface_info(front.value());
-    if (!info || !info.value().visible || info.value().window_state != gui::WindowState::minimized ||
-        info.value().bounds.y < static_cast<i32>(driver::framebuffer_height - gui::taskbar_height) ||
-        compositor.active_surface() != back.value())
+    if (!info || !info.value().visible || info.value().window_state != gui::WindowState::minimized
+        || info.value().bounds.y < static_cast<i32>(driver::framebuffer_height - gui::taskbar_height)
+        || compositor.active_surface() != back.value())
     {
         return Status::fault("GUI minimize surface did not dock the window and move focus");
     }
@@ -348,9 +348,9 @@ Status test_gui_surface_management_api(Kernel &kernel)
         return status;
     }
     info = compositor.surface_info(front.value());
-    if (!info || info.value().bounds.x != 32 || info.value().bounds.y != 26 || info.value().bounds.width != 20 ||
-        info.value().bounds.height != 16 || info.value().title != "front-renamed" ||
-        info.value().window_state != gui::WindowState::normal || compositor.active_surface() != front.value())
+    if (!info || info.value().bounds.x != 32 || info.value().bounds.y != 26 || info.value().bounds.width != 20
+        || info.value().bounds.height != 16 || info.value().title != "front-renamed"
+        || info.value().window_state != gui::WindowState::normal || compositor.active_surface() != front.value())
     {
         return Status::fault("GUI surface metadata update failed");
     }
@@ -369,13 +369,13 @@ Status test_gui_surface_management_api(Kernel &kernel)
     return compositor.destroy_surface(back.value());
 }
 
-Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
+Status test_gui_mouse_interacts_with_windows(Kernel& kernel)
 {
     if (auto status = release_boot_gui_surfaces(kernel); !status.ok())
     {
         return status;
     }
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     auto surface = compositor.create_surface(gui::Rect{.x = 60, .y = 60, .width = 80, .height = 50}, "mouse");
     if (!surface)
     {
@@ -408,9 +408,10 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
         return Status::fault("GUI mouse drag did not move the window");
     }
 
-    if (auto status =
-            compositor.set_pointer_position(info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 2,
-                                            info.value().bounds.y + static_cast<i32>(info.value().bounds.height) - 2);
+    if (auto status = compositor.set_pointer_position(
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 2,
+            info.value().bounds.y + static_cast<i32>(info.value().bounds.height) - 2
+        );
         !status.ok())
     {
         return status;
@@ -434,7 +435,9 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
     }
 
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -448,13 +451,15 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
         return status;
     }
     info = compositor.surface_info(surface.value());
-    if (!info || info.value().window_state != gui::WindowState::maximized ||
-        info.value().bounds.height != driver::framebuffer_height - gui::taskbar_height)
+    if (!info || info.value().window_state != gui::WindowState::maximized
+        || info.value().bounds.height != driver::framebuffer_height - gui::taskbar_height)
     {
         return Status::fault("GUI mouse maximize button did not maximize the window");
     }
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 28, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 28,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -473,7 +478,9 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
         return Status::fault("GUI mouse minimize button did not restore a maximized window");
     }
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -492,7 +499,9 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
         return Status::fault("GUI mouse maximize button did not maximize after restore");
     }
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -511,7 +520,9 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
         return Status::fault("GUI mouse maximize button did not restore the window");
     }
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 28, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 28,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -549,7 +560,9 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
     }
 
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 10, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 10,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -578,13 +591,13 @@ Status test_gui_mouse_interacts_with_windows(Kernel &kernel)
     return Status::success();
 }
 
-Status test_kernel_gui_mouse_position_uses_absolute_pointer(Kernel &kernel)
+Status test_kernel_gui_mouse_position_uses_absolute_pointer(Kernel& kernel)
 {
     if (auto status = release_boot_gui_surfaces(kernel); !status.ok())
     {
         return status;
     }
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     auto surface = compositor.create_surface(gui::Rect{.x = 100, .y = 40, .width = 96, .height = 48}, "position");
     if (!surface)
     {
@@ -615,7 +628,7 @@ Status test_kernel_gui_mouse_position_uses_absolute_pointer(Kernel &kernel)
     return Status::success();
 }
 
-Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
+Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel& kernel)
 {
     if (auto status = kernel.debug_shell().close_all_gui(); !status.ok())
     {
@@ -626,7 +639,7 @@ Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
         return status;
     }
 
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     const auto launcher_y =
         static_cast<i32>(driver::framebuffer_height - gui::taskbar_height + 3 + gui::taskbar_icon_size / 2);
     const auto shell_x = static_cast<i32>(6 + gui::taskbar_icon_size / 2);
@@ -649,8 +662,8 @@ Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
     }
     const auto shell_surface = kernel.debug_shell().gui_surface_id();
     auto shell_info = compositor.surface_info(shell_surface);
-    if (shell_surface == 0 || !shell_info || shell_info.value().app != gui::TaskbarApp::debug_shell ||
-        !shell_info.value().focused)
+    if (shell_surface == 0 || !shell_info || shell_info.value().app != gui::TaskbarApp::debug_shell
+        || !shell_info.value().focused)
     {
         return Status::fault("GUI taskbar shell launcher did not open and focus oksh");
     }
@@ -664,9 +677,9 @@ Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
     {
         return status;
     }
-    if (compositor.surface_count() <= surface_count || kernel.debug_shell().gui_surface_id() == shell_surface ||
-        kernel.debug_shell().process_id() == first_shell_pid || kernel.scheduler().find(first_shell_pid) == nullptr ||
-        kernel.scheduler().find(kernel.debug_shell().process_id()) == nullptr)
+    if (compositor.surface_count() <= surface_count || kernel.debug_shell().gui_surface_id() == shell_surface
+        || kernel.debug_shell().process_id() == first_shell_pid || kernel.scheduler().find(first_shell_pid) == nullptr
+        || kernel.scheduler().find(kernel.debug_shell().process_id()) == nullptr)
     {
         return Status::fault("GUI taskbar shell launcher did not create another oksh window");
     }
@@ -690,8 +703,8 @@ Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
         return status;
     }
     auto file_info = compositor.surface_info(kernel.file_manager().surface_id());
-    if (kernel.file_manager().surface_id() == 0 || !file_info ||
-        file_info.value().app != gui::TaskbarApp::file_manager || !file_info.value().focused)
+    if (kernel.file_manager().surface_id() == 0 || !file_info || file_info.value().app != gui::TaskbarApp::file_manager
+        || !file_info.value().focused)
     {
         return Status::fault("GUI taskbar file manager launcher did not open and focus fm");
     }
@@ -723,13 +736,13 @@ Status test_gui_taskbar_launchers_and_focused_keyboard(Kernel &kernel)
     return Status::success();
 }
 
-Status test_gui_module_restarts_after_crash(Kernel &kernel)
+Status test_gui_module_restarts_after_crash(Kernel& kernel)
 {
-    auto &module = kernel.gui();
-    auto &manager = kernel.kernel_modules();
-    if (manager.services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor() ||
-        manager.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) != &module.desktop() ||
-        module.compositor().state() != gui::GuiState::running)
+    auto& module = kernel.gui();
+    auto& manager = kernel.kernel_modules();
+    if (manager.services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor()
+        || manager.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) != &module.desktop()
+        || module.compositor().state() != gui::GuiState::running)
     {
         return Status::fault("GUI module service publication failed");
     }
@@ -744,8 +757,8 @@ Status test_gui_module_restarts_after_crash(Kernel &kernel)
     {
         return status;
     }
-    if (module.compositor().create_surface(gui::Rect{.x = 0, .y = 0, .width = 4, .height = 4}, "bad").status().code() !=
-        StatusCode::fault)
+    if (module.compositor().create_surface(gui::Rect{.x = 0, .y = 0, .width = 4, .height = 4}, "bad").status().code()
+        != StatusCode::fault)
     {
         return Status::fault("crashed GUI compositor accepted new work");
     }
@@ -755,11 +768,11 @@ Status test_gui_module_restarts_after_crash(Kernel &kernel)
     {
         return status;
     }
-    if (supervisor.restart_attempts() != 1 || module.state() != ModuleState::started ||
-        module.compositor().state() != gui::GuiState::running || module.compositor().generation() <= first_generation ||
-        module.compositor().surface_count() != 0 || manager.started_count() == 0 ||
-        manager.services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor() ||
-        manager.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) != &module.desktop())
+    if (supervisor.restart_attempts() != 1 || module.state() != ModuleState::started
+        || module.compositor().state() != gui::GuiState::running || module.compositor().generation() <= first_generation
+        || module.compositor().surface_count() != 0 || manager.started_count() == 0
+        || manager.services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor()
+        || manager.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) != &module.desktop())
     {
         return Status::fault("GUI module restart validation failed");
     }
@@ -784,7 +797,7 @@ Status test_gui_module_restarts_after_crash(Kernel &kernel)
     return module.compositor().destroy_surface(recovered.value());
 }
 
-Status test_gui_module_daemon_kill_restarts(Kernel &kernel)
+Status test_gui_module_daemon_kill_restarts(Kernel& kernel)
 {
     static_cast<void>(kernel.debug_shell().execute("su kernel"));
     const auto previous_pid = kernel.kernel_modules().kernel_process_pid();
@@ -805,43 +818,43 @@ Status test_gui_module_daemon_kill_restarts(Kernel &kernel)
     }
     auto killed = kernel.debug_shell().execute(kill_command.view());
     const auto restarted_pid = kernel.kernel_modules().kernel_process_pid();
-    const auto *process = kernel.scheduler().find(restarted_pid);
+    const auto* process = kernel.scheduler().find(restarted_pid);
     auto log = kernel.vfs().read_file("/tmp/kernel.log");
-    if (!killed || !killed.value().empty() || kernel.scheduler().find(previous_pid) != nullptr || restarted_pid == 0 ||
-        restarted_pid == previous_pid || process == nullptr || process->name() != "mod:kernel-gui" ||
-        kernel.gui().compositor().state() != gui::GuiState::running ||
-        kernel.gui().compositor().generation() <= previous_generation || !log ||
-        !file_contains(log.value(), "module: restarted mod:kernel-gui"))
+    if (!killed || !killed.value().empty() || kernel.scheduler().find(previous_pid) != nullptr || restarted_pid == 0
+        || restarted_pid == previous_pid || process == nullptr || process->name() != "mod:kernel-gui"
+        || kernel.gui().compositor().state() != gui::GuiState::running
+        || kernel.gui().compositor().generation() <= previous_generation || !log
+        || !file_contains(log.value(), "module: restarted mod:kernel-gui"))
     {
         return Status::fault("kernel user kill did not restart and log the GUI module daemon");
     }
     return Status::success();
 }
 
-Status test_kernel_gui_is_started(Kernel &kernel)
+Status test_kernel_gui_is_started(Kernel& kernel)
 {
-    auto &module = kernel.gui();
-    const auto *process = kernel.scheduler().find(kernel.kernel_modules().kernel_process_pid());
-    if (module.state() != ModuleState::started || module.compositor().state() != gui::GuiState::running ||
-        module.compositor().last_present_checksum() == 0 || module.compositor().startup_animation_frames() < 8 ||
-        kernel.kernel_modules().services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor() ||
-        kernel.kernel_modules().services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) !=
-            &module.desktop() ||
-        module.manifest().execution != ModuleExecution::kernel_process ||
-        kernel.kernel_modules().kernel_process_pid() == 0 || process == nullptr ||
-        process->name() != "mod:kernel-gui" || process->record_count() != kernel.scheduler().cpu_count() ||
-        kernel.kernel_modules().kernel_process_module_count() == 0)
+    auto& module = kernel.gui();
+    const auto* process = kernel.scheduler().find(kernel.kernel_modules().kernel_process_pid());
+    if (module.state() != ModuleState::started || module.compositor().state() != gui::GuiState::running
+        || module.compositor().last_present_checksum() == 0 || module.compositor().startup_animation_frames() < 8
+        || kernel.kernel_modules().services().query<gui::GuiCompositor>(gui::gui_service_id) != &module.compositor()
+        || kernel.kernel_modules().services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id)
+               != &module.desktop()
+        || module.manifest().execution != ModuleExecution::kernel_process
+        || kernel.kernel_modules().kernel_process_pid() == 0 || process == nullptr
+        || process->name() != "mod:kernel-gui" || process->record_count() != kernel.scheduler().cpu_count()
+        || kernel.kernel_modules().kernel_process_module_count() == 0)
     {
         return Status::fault("kernel GUI module was not started during boot");
     }
     return Status::success();
 }
 
-Status test_external_package_rejects_builtin_module_names(Kernel &kernel)
+Status test_external_package_rejects_builtin_module_names(Kernel& kernel)
 {
     // kernel-gui is a real registered built-in; arch is also rejected as an
     // unowned external package, regardless of the optional OS extension.
-    auto *builtin = kernel.kernel_modules().find("kernel-gui");
+    auto* builtin = kernel.kernel_modules().find("kernel-gui");
     if (builtin == nullptr || builtin->state() != ModuleState::started)
     {
         return Status::fault("package collision test requires the started kernel GUI module");
@@ -856,15 +869,17 @@ Status test_external_package_rejects_builtin_module_names(Kernel &kernel)
     for (const auto package : packages)
     {
         auto status = kernel.vfs().write_file(
-            path, std::span<const std::byte>{reinterpret_cast<const std::byte *>(package.data()), package.size()});
+            path,
+            std::span<const std::byte>{reinterpret_cast<const std::byte*>(package.data()), package.size()}
+        );
         if (!status.ok())
         {
             static_cast<void>(kernel.vfs().unlink(path));
             return status;
         }
         status = kernel.load_external_kernel_module(path);
-        if (status.code() != StatusCode::unsupported || builtin->state() != ModuleState::started ||
-            kernel.kernel_modules().module_count() != module_count)
+        if (status.code() != StatusCode::unsupported || builtin->state() != ModuleState::started
+            || kernel.kernel_modules().module_count() != module_count)
         {
             static_cast<void>(kernel.vfs().unlink(path));
             return Status::fault("external package bypassed its owner by naming a built-in module");
@@ -873,9 +888,9 @@ Status test_external_package_rejects_builtin_module_names(Kernel &kernel)
     return kernel.vfs().unlink(path);
 }
 
-Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
+Status test_kernel_file_manager_draws_vfs(Kernel& kernel)
 {
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     const auto saved_credentials = kernel.posix().user_credentials();
     if (auto status = kernel.posix().set_credentials(user::kernel_credentials()); !status.ok())
     {
@@ -886,10 +901,10 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    const auto *process = kernel.scheduler().find(kernel.file_manager().process_id());
+    const auto* process = kernel.scheduler().find(kernel.file_manager().process_id());
     auto info = compositor.surface_info(kernel.file_manager().surface_id());
-    if (kernel.file_manager().surface_id() == 0 || kernel.file_manager().path() != "/" ||
-        kernel.file_manager().render_count() == 0 || !info || compositor.last_present_checksum() == 0)
+    if (kernel.file_manager().surface_id() == 0 || kernel.file_manager().path() != "/"
+        || kernel.file_manager().render_count() == 0 || !info || compositor.last_present_checksum() == 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager did not render the VFS root");
@@ -904,8 +919,8 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager process was not named for kernel user");
     }
-    if (!process->credentials().kernel_space || process->execution() != sched::ProcessExecution::kernel_thread ||
-        process->address_space_id() != 0)
+    if (!process->credentials().kernel_space || process->execution() != sched::ProcessExecution::kernel_thread
+        || process->address_space_id() != 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager process did not keep kernel-thread credentials");
@@ -924,16 +939,17 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
     }
     const auto second_manager_pid = kernel.file_manager().process_id();
     const auto second_manager_surface = kernel.file_manager().surface_id();
-    const auto *second_process = kernel.scheduler().find(second_manager_pid);
-    if (first_manager_pid == second_manager_pid || first_manager_surface == second_manager_surface ||
-        kernel.scheduler().find(first_manager_pid) == nullptr || second_process == nullptr ||
-        !compositor.surface_info(first_manager_surface) || !compositor.surface_info(second_manager_surface))
+    const auto* second_process = kernel.scheduler().find(second_manager_pid);
+    if (first_manager_pid == second_manager_pid || first_manager_surface == second_manager_surface
+        || kernel.scheduler().find(first_manager_pid) == nullptr || second_process == nullptr
+        || !compositor.surface_info(first_manager_surface) || !compositor.surface_info(second_manager_surface))
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager did not keep multiple windows alive");
     }
-    if (second_process->name() != "fm:root" || second_process->credentials().kernel_space ||
-        second_process->execution() != sched::ProcessExecution::user_process || second_process->address_space_id() == 0)
+    if (second_process->name() != "fm:root" || second_process->credentials().kernel_space
+        || second_process->execution() != sched::ProcessExecution::user_process
+        || second_process->address_space_id() == 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("root-launched file manager was not an isolated user process");
@@ -948,15 +964,17 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.file_manager().process_id() != first_manager_pid || kernel.file_manager().path() != "/" ||
-        kernel.scheduler().find(first_manager_pid) == nullptr || compositor.surface_info(second_manager_surface))
+    if (kernel.file_manager().process_id() != first_manager_pid || kernel.file_manager().path() != "/"
+        || kernel.scheduler().find(first_manager_pid) == nullptr || compositor.surface_info(second_manager_surface))
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("closing active file manager did not preserve the earlier window");
     }
     const auto resize_render_count = kernel.file_manager().render_count();
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 20,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
@@ -976,10 +994,10 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
     const auto expected_maximized_height = compositor.shell_mode() == gui::GuiShellMode::kernel_shell
                                                ? driver::framebuffer_height - gui::taskbar_height
                                                : driver::framebuffer_height;
-    if (!info || info.value().window_state != gui::WindowState::maximized ||
-        info.value().bounds.width != driver::framebuffer_width ||
-        info.value().bounds.height != expected_maximized_height ||
-        kernel.file_manager().render_count() <= resize_render_count)
+    if (!info || info.value().window_state != gui::WindowState::maximized
+        || info.value().bounds.width != driver::framebuffer_width
+        || info.value().bounds.height != expected_maximized_height
+        || kernel.file_manager().render_count() <= resize_render_count)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager maximize did not resize and redraw");
@@ -1052,7 +1070,7 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
     auto killed = kernel.debug_shell().execute(kill_command.view());
     static_cast<void>(kernel.debug_shell().execute("exit"));
     static_cast<void>(kernel.posix().set_credentials(user::kernel_credentials()));
-    const auto *killed_process = kernel.scheduler().find(manager_pid);
+    const auto* killed_process = kernel.scheduler().find(manager_pid);
     if (!killed)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
@@ -1091,7 +1109,9 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
         return Status::fault("GUI file manager did not reopen for close button test");
     }
     if (auto status = compositor.set_pointer_position(
-            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 10, info.value().bounds.y + 5);
+            info.value().bounds.x + static_cast<i32>(info.value().bounds.width) - 10,
+            info.value().bounds.y + 5
+        );
         !status.ok())
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
@@ -1107,8 +1127,8 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.file_manager().surface_id() != 0 || kernel.file_manager().process_id() != 0 ||
-        kernel.scheduler().find(close_pid) != nullptr)
+    if (kernel.file_manager().surface_id() != 0 || kernel.file_manager().process_id() != 0
+        || kernel.scheduler().find(close_pid) != nullptr)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("GUI file manager close button did not notify and close its process");
@@ -1121,9 +1141,9 @@ Status test_kernel_file_manager_draws_vfs(Kernel &kernel)
     return kernel.posix().set_credentials(saved_credentials);
 }
 
-Status test_kernel_task_manager_draws_usage(Kernel &kernel)
+Status test_kernel_task_manager_draws_usage(Kernel& kernel)
 {
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     const auto saved_credentials = kernel.posix().user_credentials();
     if (auto status = kernel.posix().set_credentials(user::kernel_credentials()); !status.ok())
     {
@@ -1141,8 +1161,8 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     }
 
     auto tui = kernel.debug_shell().execute("taskman");
-    if (!tui || !contains_text(tui.value(), "TASK MANAGER") || !contains_text(tui.value(), "CPU") ||
-        !contains_text(tui.value(), "NET") || !contains_text(tui.value(), "DISK"))
+    if (!tui || !contains_text(tui.value(), "TASK MANAGER") || !contains_text(tui.value(), "CPU")
+        || !contains_text(tui.value(), "NET") || !contains_text(tui.value(), "DISK"))
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("task manager TUI did not render CPU, network, and disk usage");
@@ -1155,10 +1175,10 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     }
     const auto pid = kernel.task_manager().process_id();
     const auto surface = kernel.task_manager().surface_id();
-    const auto *process = kernel.scheduler().find(pid);
+    const auto* process = kernel.scheduler().find(pid);
     auto info = compositor.surface_info(surface);
-    if (surface == 0 || pid == 0 || process == nullptr || process->name() != "tm:kernel" ||
-        kernel.task_manager().render_count() == 0 || !info || compositor.last_present_checksum() == 0)
+    if (surface == 0 || pid == 0 || process == nullptr || process->name() != "tm:kernel"
+        || kernel.task_manager().render_count() == 0 || !info || compositor.last_present_checksum() == 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("task manager GUI did not create a surface and process");
@@ -1166,7 +1186,9 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
 
     const auto before_render_count = kernel.task_manager().render_count();
     if (auto status = compositor.resize_surface(
-            surface, gui::Rect{.x = info.value().bounds.x, .y = info.value().bounds.y, .width = 340, .height = 188});
+            surface,
+            gui::Rect{.x = info.value().bounds.x, .y = info.value().bounds.y, .width = 340, .height = 188}
+        );
         !status.ok())
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
@@ -1188,8 +1210,8 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.task_manager().surface_id() != 0 || kernel.task_manager().process_id() != 0 ||
-        kernel.scheduler().find(pid) != nullptr || compositor.surface_info(surface))
+    if (kernel.task_manager().surface_id() != 0 || kernel.task_manager().process_id() != 0
+        || kernel.scheduler().find(pid) != nullptr || compositor.surface_info(surface))
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("task manager GUI did not close its process and surface");
@@ -1199,13 +1221,13 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     auto top = kernel.debug_shell().execute("top");
     const auto top_render_after_start = kernel.task_manager().render_count();
     const auto top_pid = kernel.debug_shell().foreground_process_id();
-    const auto *top_process = kernel.scheduler().find(top_pid);
-    const auto *launching_shell_process = kernel.scheduler().find(kernel.debug_shell().process_id());
+    const auto* top_process = kernel.scheduler().find(top_pid);
+    const auto* launching_shell_process = kernel.scheduler().find(kernel.debug_shell().process_id());
     const auto top_surface = kernel.task_manager().surface_id();
     auto top_info = compositor.surface_info(top_surface);
-    if (!top || top_pid == 0 || top_pid != kernel.task_manager().process_id() || top_process == nullptr ||
-        top_process->name() != "top:kernel" || top_surface == 0 || !top_info || top_info.value().title != "top" ||
-        top_info.value().app != gui::TaskbarApp::task_monitor || top_render_after_start <= top_render_before)
+    if (!top || top_pid == 0 || top_pid != kernel.task_manager().process_id() || top_process == nullptr
+        || top_process->name() != "top:kernel" || top_surface == 0 || !top_info || top_info.value().title != "top"
+        || top_info.value().app != gui::TaskbarApp::task_monitor || top_render_after_start <= top_render_before)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("top did not enter a foreground task-manager program");
@@ -1236,8 +1258,8 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.task_manager().sampled_cpu_usage_percent(0) != 0 ||
-        kernel.task_manager().sampled_process_usage_percent(top_pid) != 0)
+    if (kernel.task_manager().sampled_cpu_usage_percent(0) != 0
+        || kernel.task_manager().sampled_process_usage_percent(top_pid) != 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("top CPU display used cumulative counters instead of refresh deltas");
@@ -1275,8 +1297,8 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.debug_shell().foreground_process_id() != 0 || kernel.task_manager().surface_id() != 0 ||
-        kernel.scheduler().find(top_pid) != nullptr)
+    if (kernel.debug_shell().foreground_process_id() != 0 || kernel.task_manager().surface_id() != 0
+        || kernel.scheduler().find(top_pid) != nullptr)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("top did not exit on interrupt");
@@ -1291,8 +1313,8 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     const auto closing_shell_pid = kernel.debug_shell().process_id();
     const auto closing_shell_surface = kernel.debug_shell().gui_surface_id();
     const auto closing_top_pid = kernel.debug_shell().foreground_process_id();
-    if (!top_again || closing_shell_pid == 0 || closing_shell_surface == 0 || closing_top_pid == 0 ||
-        closing_top_pid != kernel.task_manager().process_id())
+    if (!top_again || closing_shell_pid == 0 || closing_shell_surface == 0 || closing_top_pid == 0
+        || closing_top_pid != kernel.task_manager().process_id())
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("top relaunch did not attach to the GUI shell foreground");
@@ -1306,9 +1328,9 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     const auto second_shell_pid = kernel.debug_shell().process_id();
     const auto second_shell_surface = kernel.debug_shell().gui_surface_id();
     const auto second_top_pid = kernel.debug_shell().foreground_process_id();
-    if (!second_top || second_shell_pid == 0 || second_shell_surface == 0 || second_shell_pid == closing_shell_pid ||
-        second_top_pid == 0 || second_top_pid == closing_top_pid ||
-        process_count_named(kernel.scheduler(), "top:kernel") != 2)
+    if (!second_top || second_shell_pid == 0 || second_shell_surface == 0 || second_shell_pid == closing_shell_pid
+        || second_top_pid == 0 || second_top_pid == closing_top_pid
+        || process_count_named(kernel.scheduler(), "top:kernel") != 2)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("top did not create an independent monitor for a second shell");
@@ -1318,9 +1340,9 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.scheduler().find(second_shell_pid) != nullptr || kernel.scheduler().find(second_top_pid) != nullptr ||
-        kernel.scheduler().find(closing_shell_pid) == nullptr || kernel.scheduler().find(closing_top_pid) == nullptr ||
-        process_count_named(kernel.scheduler(), "top:kernel") != 1)
+    if (kernel.scheduler().find(second_shell_pid) != nullptr || kernel.scheduler().find(second_top_pid) != nullptr
+        || kernel.scheduler().find(closing_shell_pid) == nullptr || kernel.scheduler().find(closing_top_pid) == nullptr
+        || process_count_named(kernel.scheduler(), "top:kernel") != 1)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("closing one shell top instance affected another shell's top");
@@ -1330,9 +1352,9 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return status;
     }
-    if (kernel.scheduler().find(closing_shell_pid) != nullptr || kernel.scheduler().find(closing_top_pid) != nullptr ||
-        kernel.task_manager().surface_id() != 0 || process_count_named(kernel.scheduler(), "oksh") != 0 ||
-        process_count_named(kernel.scheduler(), "top:kernel") != 0)
+    if (kernel.scheduler().find(closing_shell_pid) != nullptr || kernel.scheduler().find(closing_top_pid) != nullptr
+        || kernel.task_manager().surface_id() != 0 || process_count_named(kernel.scheduler(), "oksh") != 0
+        || process_count_named(kernel.scheduler(), "top:kernel") != 0)
     {
         static_cast<void>(kernel.posix().set_credentials(saved_credentials));
         return Status::fault("closing a shell with foreground top left a child or orphan oksh behind");
@@ -1340,7 +1362,7 @@ Status test_kernel_task_manager_draws_usage(Kernel &kernel)
     return kernel.posix().set_credentials(saved_credentials);
 }
 
-Status test_shell_renders_to_gui(Kernel &kernel)
+Status test_shell_renders_to_gui(Kernel& kernel)
 {
     // This test owns its initial session; it must not depend on a distribution login test.
     if (auto status = kernel.posix().set_credentials(user::root_credentials()); !status.ok())
@@ -1352,9 +1374,9 @@ Status test_shell_renders_to_gui(Kernel &kernel)
         return status;
     }
     const auto shell_pid = kernel.debug_shell().process_id();
-    const auto *shell_process = kernel.scheduler().find(shell_pid);
-    if (shell_pid == 0 || shell_process == nullptr || shell_process->name() != "oksh" ||
-        shell_process->state() == sched::ProcessState::exited)
+    const auto* shell_process = kernel.scheduler().find(shell_pid);
+    if (shell_pid == 0 || shell_process == nullptr || shell_process->name() != "oksh"
+        || shell_process->state() == sched::ProcessState::exited)
     {
         return Status::fault("GUI debug shell was not registered as a scheduler process");
     }
@@ -1365,22 +1387,24 @@ Status test_shell_renders_to_gui(Kernel &kernel)
     {
         return Status::fault("GUI shell command output validation failed");
     }
-    if (kernel.debug_shell().gui_render_count() <= before_renders || kernel.debug_shell().gui_surface_id() == 0 ||
-        kernel.gui().compositor().last_present_checksum() == 0 ||
-        kernel.gui().compositor().last_present_checksum() == before_checksum)
+    if (kernel.debug_shell().gui_render_count() <= before_renders || kernel.debug_shell().gui_surface_id() == 0
+        || kernel.gui().compositor().last_present_checksum() == 0
+        || kernel.gui().compositor().last_present_checksum() == before_checksum)
     {
         return Status::fault("debug shell did not render to GUI");
     }
     auto surface = kernel.gui().compositor().surface_info(kernel.debug_shell().gui_surface_id());
-    if (!surface || (surface.value().bounds.x == 0 && surface.value().bounds.y == 0 &&
-                     surface.value().bounds.width == driver::framebuffer_width &&
-                     surface.value().bounds.height == driver::framebuffer_height))
+    if (!surface
+        || (surface.value().bounds.x == 0 && surface.value().bounds.y == 0
+            && surface.value().bounds.width == driver::framebuffer_width
+            && surface.value().bounds.height == driver::framebuffer_height))
     {
         return Status::fault("debug shell GUI surface should start as a resizable window");
     }
     if (auto status = kernel.gui().compositor().set_pointer_position(
             surface.value().bounds.x + static_cast<i32>(surface.value().bounds.width) - 20,
-            surface.value().bounds.y + 5);
+            surface.value().bounds.y + 5
+        );
         !status.ok())
     {
         return status;
@@ -1397,9 +1421,9 @@ Status test_shell_renders_to_gui(Kernel &kernel)
     const auto expected_shell_height = kernel.gui().compositor().shell_mode() == gui::GuiShellMode::kernel_shell
                                            ? driver::framebuffer_height - gui::taskbar_height
                                            : driver::framebuffer_height;
-    if (!surface || surface.value().window_state != gui::WindowState::maximized ||
-        surface.value().bounds.width != driver::framebuffer_width ||
-        surface.value().bounds.height != expected_shell_height)
+    if (!surface || surface.value().window_state != gui::WindowState::maximized
+        || surface.value().bounds.width != driver::framebuffer_width
+        || surface.value().bounds.height != expected_shell_height)
     {
         return Status::fault("debug shell GUI maximize button did not resize and redraw");
     }
@@ -1424,23 +1448,24 @@ Status test_shell_renders_to_gui(Kernel &kernel)
     {
         return status;
     }
-    if (kernel.debug_shell().gui_surface_id() == first_shell_surface ||
-        kernel.debug_shell().process_id() == first_shell_pid ||
-        kernel.gui().compositor().surface_count() <= surface_count_before_second_shell ||
-        kernel.scheduler().find(first_shell_pid) == nullptr ||
-        kernel.scheduler().find(kernel.debug_shell().process_id()) == nullptr)
+    if (kernel.debug_shell().gui_surface_id() == first_shell_surface
+        || kernel.debug_shell().process_id() == first_shell_pid
+        || kernel.gui().compositor().surface_count() <= surface_count_before_second_shell
+        || kernel.scheduler().find(first_shell_pid) == nullptr
+        || kernel.scheduler().find(kernel.debug_shell().process_id()) == nullptr)
     {
         return Status::fault("F12 did not create a new managed debug shell window");
     }
     auto second_user = kernel.debug_shell().execute("whoami");
     const auto second_shell_surface = kernel.debug_shell().gui_surface_id();
     const auto second_shell_pid = kernel.debug_shell().process_id();
-    const auto *first_process = kernel.scheduler().find(first_shell_pid);
-    const auto *second_process = kernel.scheduler().find(second_shell_pid);
-    if (!second_user || second_user.value() != "user\n" || first_process == nullptr || second_process == nullptr ||
-        first_process->credentials().euid != user::default_user_uid ||
-        second_process->credentials().euid != user::default_user_uid ||
-        second_process->execution() != sched::ProcessExecution::user_process || second_process->address_space_id() == 0)
+    const auto* first_process = kernel.scheduler().find(first_shell_pid);
+    const auto* second_process = kernel.scheduler().find(second_shell_pid);
+    if (!second_user || second_user.value() != "user\n" || first_process == nullptr || second_process == nullptr
+        || first_process->credentials().euid != user::default_user_uid
+        || second_process->credentials().euid != user::default_user_uid
+        || second_process->execution() != sched::ProcessExecution::user_process
+        || second_process->address_space_id() == 0)
     {
         return Status::fault("user-launched GUI shell was not an isolated user process");
     }
@@ -1530,23 +1555,25 @@ Status test_shell_renders_to_gui(Kernel &kernel)
     return Status::success();
 }
 
-Status test_gui_desktop_service_boundary(Kernel &kernel)
+Status test_gui_desktop_service_boundary(Kernel& kernel)
 {
-    auto *desktop = kernel.kernel_modules().services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id);
-    auto *compositor = kernel.kernel_modules().services().query<gui::GuiCompositor>(gui::gui_service_id);
-    if (desktop == nullptr || compositor == nullptr || desktop != &kernel.gui().desktop() ||
-        compositor != &kernel.gui().compositor() || !desktop->bound() ||
-        desktop->backend() != gui::DesktopBackend::kernel_compositor)
+    auto* desktop = kernel.kernel_modules().services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id);
+    auto* compositor = kernel.kernel_modules().services().query<gui::GuiCompositor>(gui::gui_service_id);
+    if (desktop == nullptr || compositor == nullptr || desktop != &kernel.gui().desktop()
+        || compositor != &kernel.gui().compositor() || !desktop->bound()
+        || desktop->backend() != gui::DesktopBackend::kernel_compositor)
     {
         return Status::fault("GUI desktop service was not published through the module service boundary");
     }
 
     const auto before = desktop->window_count();
-    auto window = desktop->open_window(gui::DesktopWindowRequest{
-        .bounds = gui::Rect{.x = 22, .y = 18, .width = 80, .height = 48},
-        .title = "desktop-api",
-        .app = gui::TaskbarApp::task_monitor,
-    });
+    auto window = desktop->open_window(
+        gui::DesktopWindowRequest{
+            .bounds = gui::Rect{.x = 22, .y = 18, .width = 80, .height = 48},
+            .title = "desktop-api",
+            .app = gui::TaskbarApp::task_monitor,
+        }
+    );
     if (!window)
     {
         return window.status();
@@ -1568,12 +1595,14 @@ Status test_gui_desktop_service_boundary(Kernel &kernel)
     {
         return Status::fault("GUI hybrid scanout did not expose the kernel compositor framebuffer");
     }
-    if (auto status = desktop->configure_scanout(gui::GuiScanout{
-            .width = 960,
-            .height = 540,
-            .pitch = 960 * 4,
-            .bytes_per_pixel = 4,
-        });
+    if (auto status = desktop->configure_scanout(
+            gui::GuiScanout{
+                .width = 960,
+                .height = 540,
+                .pitch = 960 * 4,
+                .bytes_per_pixel = 4,
+            }
+        );
         !status.ok())
     {
         return status;
@@ -1593,8 +1622,8 @@ Status test_gui_desktop_service_boundary(Kernel &kernel)
         return Status::fault("GUI shared-buffer allocation failed");
     }
     shared_buffer.value()->bytes[0] = std::byte{0x5a};
-    if (desktop->shared_buffer_count() != 1 ||
-        desktop->shared_buffer(shared.value()).value()->bytes[0] != std::byte{0x5a})
+    if (desktop->shared_buffer_count() != 1
+        || desktop->shared_buffer(shared.value()).value()->bytes[0] != std::byte{0x5a})
     {
         return Status::fault("GUI shared-buffer lookup failed");
     }
@@ -1607,7 +1636,8 @@ Status test_gui_desktop_service_boundary(Kernel &kernel)
         return Status::fault("GUI clipboard ABI validation failed");
     }
     if (auto status = desktop->route_input(
-            gui::GuiInputEvent{.kind = gui::GuiInputEventKind::pointer_position, .x = 33, .y = 44});
+            gui::GuiInputEvent{.kind = gui::GuiInputEventKind::pointer_position, .x = 33, .y = 44}
+        );
         !status.ok())
     {
         return status;
@@ -1638,7 +1668,7 @@ Status test_gui_desktop_service_boundary(Kernel &kernel)
 
 } // namespace
 
-Status run_gui_roadmap_tests(Kernel &kernel, KernelTestReport &report)
+Status run_gui_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     if (auto status = test_gui_compositor_draws_surfaces(kernel); !status.ok())
     {

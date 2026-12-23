@@ -17,8 +17,8 @@ class Kernel;
 
 class KernelDebugShell final
 {
-  public:
-    Status attach(Kernel &kernel);
+public:
+    Status attach(Kernel& kernel);
     Result<std::string_view> execute(std::string_view line);
     Status show_gui();
     Status show_or_focus_gui();
@@ -40,32 +40,38 @@ class KernelDebugShell final
     [[nodiscard]] bool owns_process(sched::ProcessId pid) const;
     [[nodiscard]] bool owns_surface(gui::SurfaceId surface) const;
     [[nodiscard]] bool gui_ready();
+
     [[nodiscard]] bool gui_open() const
     {
         return gui_open_;
     }
+
     [[nodiscard]] sched::ProcessId process_id() const
     {
         return process_id_;
     }
+
     [[nodiscard]] sched::ProcessId foreground_process_id() const
     {
         return foreground_process_id_;
     }
+
     [[nodiscard]] usize gui_render_count() const
     {
         return gui_render_count_;
     }
+
     [[nodiscard]] gui::SurfaceId gui_surface_id() const
     {
         return gui_surface_id_;
     }
+
     [[nodiscard]] std::string_view gui_input_line() const
     {
         return gui_input_line_.view();
     }
 
-  private:
+private:
     Status append(std::string_view text);
     Status append_unsigned(u64 value);
     Status append_padded(std::string_view text, usize width);
@@ -99,8 +105,8 @@ class KernelDebugShell final
     [[nodiscard]] Result<std::string_view> resolve_path(std::string_view path);
     Status dispatch_command(std::string_view command_line);
     Status dispatch_command_with_input(std::string_view command_line, std::string_view input, bool has_input);
-    Status expand_command_line(std::string_view command_line, FixedString<512> &out);
-    Status append_variable_value(std::string_view name, FixedString<512> &out);
+    Status expand_command_line(std::string_view command_line, FixedString<512>& out);
+    Status append_variable_value(std::string_view name, FixedString<512>& out);
     Status set_environment_variable(std::string_view name, std::string_view value);
     Status command_filter(std::string_view command, std::string_view args, std::string_view input, bool has_input);
     Status command_help();
@@ -177,7 +183,7 @@ class KernelDebugShell final
         FixedString<96> value{};
     };
 
-    Kernel *kernel_{nullptr};
+    Kernel* kernel_{nullptr};
     FixedString<32> session_user_name_{"kernel"};
     FixedString<32> previous_session_user_name_{};
     user::Credentials previous_credentials_{};

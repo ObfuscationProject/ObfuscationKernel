@@ -43,20 +43,24 @@ struct TlbSpaceTag
         const std::atomic_ref<u64> word{generation};
         word.store(word.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
+
     // A consistent copy for an entry: the id never changes after issue().
     [[nodiscard]] TlbSpaceTag current() const noexcept
     {
-        return {id, std::atomic_ref<u64>{const_cast<u64 &>(generation)}.load(std::memory_order_acquire)};
+        return {id, std::atomic_ref<u64>{const_cast<u64&>(generation)}.load(std::memory_order_acquire)};
     }
 };
 
 // Issues space ids. Serialized by the backend's space lock.
 class TlbSpaceIds
 {
-  public:
-    [[nodiscard]] constexpr TlbSpaceTag issue() noexcept { return {next_++, 0}; }
+public:
+    [[nodiscard]] constexpr TlbSpaceTag issue() noexcept
+    {
+        return {next_++, 0};
+    }
 
-  private:
+private:
     u64 next_{1};
 };
 
@@ -73,11 +77,12 @@ struct TlbSelection
 // Once every usable tag is assigned, the next new space starts a new round
 // (a rollover): tags are handed out again from the first, and each one is
 // invalidated as it is reassigned.
-template <usize Slots> class TlbTagCache
+template <usize Slots>
+class TlbTagCache
 {
     static_assert(Slots > 0 && Slots < 0xffff);
 
-  public:
+public:
     // `bits` is the hardware tag width; 0 leaves this CPU untagged, which
     // keeps a full user TLB flush on every entry.
     constexpr void configure(u32 bits) noexcept
@@ -87,16 +92,37 @@ template <usize Slots> class TlbTagCache
         const u64 usable = bits_ == 0 ? 0 : (u64{1} << bits_) - 1;
         limit_ = static_cast<u32>(usable < Slots ? usable : Slots);
     }
-    [[nodiscard]] constexpr bool tagged() const noexcept { return limit_ != 0; }
-    [[nodiscard]] constexpr u32 bits() const noexcept { return bits_; }
-    [[nodiscard]] constexpr u32 limit() const noexcept { return limit_; }
-    [[nodiscard]] constexpr u64 rollovers() const noexcept { return rollovers_; }
-    [[nodiscard]] constexpr u64 invalidations() const noexcept { return invalidations_; }
+
+    [[nodiscard]] constexpr bool tagged() const noexcept
+    {
+        return limit_ != 0;
+    }
+
+    [[nodiscard]] constexpr u32 bits() const noexcept
+    {
+        return bits_;
+    }
+
+    [[nodiscard]] constexpr u32 limit() const noexcept
+    {
+        return limit_;
+    }
+
+    [[nodiscard]] constexpr u64 rollovers() const noexcept
+    {
+        return rollovers_;
+    }
+
+    [[nodiscard]] constexpr u64 invalidations() const noexcept
+    {
+        return invalidations_;
+    }
 
     // Only for a tagged CPU, right before it enters `space`.
-    [[nodiscard]] constexpr TlbSelection select(const TlbSpaceTag &space) noexcept
+    [[nodiscard]] constexpr TlbSelection select(const TlbSpaceTag& space) noexcept
     {
         for (u32 index = 0; index < used_; ++index)
+        {
             if (slots_[index].id == space.id)
             {
                 const bool stale = slots_[index].generation != space.generation;
@@ -104,6 +130,7 @@ template <usize Slots> class TlbTagCache
                 invalidations_ += stale;
                 return {index + 1, stale};
             }
+        }
         if (used_ == limit_)
         {
             used_ = 0;
@@ -114,12 +141,13 @@ template <usize Slots> class TlbTagCache
         return {++used_, true};
     }
 
-  private:
+private:
     struct Slot
     {
         u64 id{};
         u64 generation{};
     };
+
     std::array<Slot, Slots> slots_{};
     u32 used_{}, limit_{}, bits_{};
     u64 rollovers_{}, invalidations_{};
@@ -146,6 +174,7 @@ struct TlbTagReport
     u64 rollovers{};
     u64 invalidations{};
 };
+
 // x86_64, aarch64 and rv64 define it; profiles without secondary CPUs report
 // unsupported (src/arch/smp_stub.cpp).
 [[nodiscard]] TlbTagReport tlb_tag_report(u32 online_mask) noexcept;
@@ -157,13 +186,15 @@ template <typename CacheOf>
 {
     TlbTagReport report{.supported = true, .asid_bits = 16};
     for (u32 cpu = 0; cpu < cpus && cpu < 32; ++cpu)
+    {
         if ((mask & (u32{1} << cpu)) != 0)
         {
-            const auto &cache = cache_of(cpu);
+            const auto& cache = cache_of(cpu);
             report.asid_bits = cache.bits() < report.asid_bits ? cache.bits() : report.asid_bits;
             report.rollovers += cache.rollovers();
             report.invalidations += cache.invalidations();
         }
+    }
     report.pcid = pcid && report.asid_bits != 0;
     return report;
 }

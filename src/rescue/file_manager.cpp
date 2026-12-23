@@ -5,15 +5,15 @@ namespace ok::apps
 namespace
 {
 
+using gui::gui_glyph_height;
+using gui::gui_glyph_width;
 using gui::GuiCompositor;
 using gui::Rect;
 using gui::SurfaceId;
 using gui::SurfaceInfo;
+using gui::taskbar_height;
 using gui::TaskbarApp;
 using gui::WindowState;
-using gui::gui_glyph_height;
-using gui::gui_glyph_width;
-using gui::taskbar_height;
 
 constexpr u32 title_color = 0xff12313du;
 constexpr Rect file_manager_bounds{.x = 28, .y = 34, .width = 300, .height = 182};
@@ -22,7 +22,8 @@ constexpr u32 file_manager_title_height = gui_glyph_height * 2 + 2;
 constexpr usize file_manager_nav_row = 4;
 constexpr usize file_manager_list_row = 6;
 
-template <usize Capacity> Status append_decimal(FixedString<Capacity> &out, u64 value)
+template <usize Capacity>
+Status append_decimal(FixedString<Capacity>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -67,7 +68,8 @@ template <usize Capacity> Status append_decimal(FixedString<Capacity> &out, u64 
     return Status::success();
 }
 
-template <usize Capacity> Status append_padded(FixedString<Capacity> &out, std::string_view text, usize width)
+template <usize Capacity>
+Status append_padded(FixedString<Capacity>& out, std::string_view text, usize width)
 {
     const auto count = text.size() < width ? text.size() : width;
     if (auto status = out.append(text.substr(0, count)); !status.ok())
@@ -88,21 +90,21 @@ template <usize Capacity> Status append_padded(FixedString<Capacity> &out, std::
 {
     switch (type)
     {
-    case fs::NodeType::directory:
-        return "dir";
-    case fs::NodeType::regular:
-        return "file";
-    case fs::NodeType::device:
-        return "dev";
-    case fs::NodeType::symlink:
-        return "link";
-    case fs::NodeType::socket:
-        return "socket";
+        case fs::NodeType::directory:
+            return "dir";
+        case fs::NodeType::regular:
+            return "file";
+        case fs::NodeType::device:
+            return "dev";
+        case fs::NodeType::symlink:
+            return "link";
+        case fs::NodeType::socket:
+            return "socket";
     }
     return "node";
 }
 
-Status fill_rect_if_non_empty(GuiCompositor &compositor, SurfaceId surface, Rect rect, u32 rgba)
+Status fill_rect_if_non_empty(GuiCompositor& compositor, SurfaceId surface, Rect rect, u32 rgba)
 {
     if (rect.width == 0 || rect.height == 0)
     {
@@ -122,7 +124,7 @@ struct FileManagerLayout
     u32 body_y{file_manager_title_height + 2};
 };
 
-[[nodiscard]] FileManagerLayout file_manager_layout(const SurfaceInfo &info)
+[[nodiscard]] FileManagerLayout file_manager_layout(const SurfaceInfo& info)
 {
     FileManagerLayout layout{.width = info.bounds.width, .height = info.bounds.height};
     layout.sidebar_width = info.bounds.width >= 140 ? file_manager_sidebar_width : 0;
@@ -138,7 +140,7 @@ struct FileManagerLayout
     return layout;
 }
 
-Status append_child_path(FixedString<96> &out, std::string_view base, std::string_view child)
+Status append_child_path(FixedString<96>& out, std::string_view base, std::string_view child)
 {
     out.clear();
     if (base.empty())
@@ -159,7 +161,7 @@ Status append_child_path(FixedString<96> &out, std::string_view base, std::strin
     return out.append(child);
 }
 
-Status assign_parent_path(FixedString<96> &out, std::string_view path)
+Status assign_parent_path(FixedString<96>& out, std::string_view path)
 {
     out.clear();
     if (path.empty() || path == "/")
@@ -186,7 +188,7 @@ Status assign_parent_path(FixedString<96> &out, std::string_view path)
     return !path.empty() && path != "/";
 }
 
-Status require_directory_access_for(fs::VirtualFileSystem &vfs, std::string_view path, user::Credentials credentials)
+Status require_directory_access_for(fs::VirtualFileSystem& vfs, std::string_view path, user::Credentials credentials)
 {
     auto metadata = vfs.stat(path);
     if (!metadata)
@@ -197,14 +199,22 @@ Status require_directory_access_for(fs::VirtualFileSystem &vfs, std::string_view
     {
         return Status::invalid_argument("path is not a directory");
     }
-    return fs::require_access(metadata.value(), fs::Credentials{.uid = credentials.euid, .gid = credentials.egid},
-                              fs::access_read | fs::access_execute);
+    return fs::require_access(
+        metadata.value(),
+        fs::Credentials{.uid = credentials.euid, .gid = credentials.egid},
+        fs::access_read | fs::access_execute
+    );
 }
 
 } // namespace
 
-Status KernelFileManager::open(GuiCompositor &compositor, fs::VirtualFileSystem &vfs, std::string_view path,
-                               user::Credentials credentials, sched::ProcessId process_id)
+Status KernelFileManager::open(
+    GuiCompositor& compositor,
+    fs::VirtualFileSystem& vfs,
+    std::string_view path,
+    user::Credentials credentials,
+    sched::ProcessId process_id
+)
 {
     if (path.empty())
     {
@@ -262,7 +272,7 @@ Status KernelFileManager::open(GuiCompositor &compositor, fs::VirtualFileSystem 
     return render(compositor, vfs);
 }
 
-Status KernelFileManager::refresh(GuiCompositor &compositor, fs::VirtualFileSystem &vfs)
+Status KernelFileManager::refresh(GuiCompositor& compositor, fs::VirtualFileSystem& vfs)
 {
     if (surface_id_ == 0)
     {
@@ -275,7 +285,7 @@ Status KernelFileManager::refresh(GuiCompositor &compositor, fs::VirtualFileSyst
     return render(compositor, vfs);
 }
 
-Status KernelFileManager::handle_surface_changed(GuiCompositor &compositor, fs::VirtualFileSystem &vfs)
+Status KernelFileManager::handle_surface_changed(GuiCompositor& compositor, fs::VirtualFileSystem& vfs)
 {
     if (surface_id_ == 0)
     {
@@ -294,7 +304,7 @@ Status KernelFileManager::handle_surface_changed(GuiCompositor &compositor, fs::
     return render(compositor, vfs);
 }
 
-Status KernelFileManager::close(GuiCompositor &compositor)
+Status KernelFileManager::close(GuiCompositor& compositor)
 {
     if (surface_id_ == 0)
     {
@@ -323,7 +333,7 @@ void KernelFileManager::mark_closed()
     key_escape_state_ = 0;
 }
 
-Status KernelFileManager::require_directory_access(fs::VirtualFileSystem &vfs, std::string_view path) const
+Status KernelFileManager::require_directory_access(fs::VirtualFileSystem& vfs, std::string_view path) const
 {
     auto metadata = vfs.stat(path);
     if (!metadata)
@@ -334,12 +344,19 @@ Status KernelFileManager::require_directory_access(fs::VirtualFileSystem &vfs, s
     {
         return Status::invalid_argument("path is not a directory");
     }
-    return fs::require_access(metadata.value(), fs::Credentials{.uid = credentials_.euid, .gid = credentials_.egid},
-                              fs::access_read | fs::access_execute);
+    return fs::require_access(
+        metadata.value(),
+        fs::Credentials{.uid = credentials_.euid, .gid = credentials_.egid},
+        fs::access_read | fs::access_execute
+    );
 }
 
-Status KernelFileManager::render_tui(fs::VirtualFileSystem &vfs, std::string_view path, user::Credentials credentials,
-                                     FixedString<4096> &out) const
+Status KernelFileManager::render_tui(
+    fs::VirtualFileSystem& vfs,
+    std::string_view path,
+    user::Credentials credentials,
+    FixedString<4096>& out
+) const
 {
     out.clear();
     if (path.empty())
@@ -376,7 +393,7 @@ Status KernelFileManager::render_tui(fs::VirtualFileSystem &vfs, std::string_vie
     }
     for (usize i = 0; i < listing.value().count; ++i)
     {
-        const auto &entry = listing.value().entries[i];
+        const auto& entry = listing.value().entries[i];
         if (auto status = append_padded(out, node_type_label(entry.metadata.type), 5); !status.ok())
         {
             return status;
@@ -424,7 +441,7 @@ Status KernelFileManager::render_tui(fs::VirtualFileSystem &vfs, std::string_vie
     return Status::success();
 }
 
-Status KernelFileManager::open_parent(GuiCompositor &compositor, fs::VirtualFileSystem &vfs)
+Status KernelFileManager::open_parent(GuiCompositor& compositor, fs::VirtualFileSystem& vfs)
 {
     FixedString<96> parent;
     if (auto status = assign_parent_path(parent, path_.view()); !status.ok())
@@ -438,7 +455,7 @@ Status KernelFileManager::open_parent(GuiCompositor &compositor, fs::VirtualFile
     return open(compositor, vfs, parent.view(), credentials_, process_id_);
 }
 
-Status KernelFileManager::handle_mouse(GuiCompositor &compositor, fs::VirtualFileSystem &vfs, i32 x, i32 y, bool click)
+Status KernelFileManager::handle_mouse(GuiCompositor& compositor, fs::VirtualFileSystem& vfs, i32 x, i32 y, bool click)
 {
     if (!click || surface_id_ == 0)
     {
@@ -450,9 +467,9 @@ Status KernelFileManager::handle_mouse(GuiCompositor &compositor, fs::VirtualFil
         surface_id_ = 0;
         return Status::success();
     }
-    const auto &bounds = info.value().bounds;
-    if (x < bounds.x || y < bounds.y || x >= bounds.x + static_cast<i32>(bounds.width) ||
-        y >= bounds.y + static_cast<i32>(bounds.height))
+    const auto& bounds = info.value().bounds;
+    if (x < bounds.x || y < bounds.y || x >= bounds.x + static_cast<i32>(bounds.width)
+        || y >= bounds.y + static_cast<i32>(bounds.height))
     {
         return Status::success();
     }
@@ -461,8 +478,8 @@ Status KernelFileManager::handle_mouse(GuiCompositor &compositor, fs::VirtualFil
     const auto local_y = y - bounds.y;
     const auto row = static_cast<usize>(local_y / static_cast<i32>(gui_glyph_height));
     const auto layout = file_manager_layout(info.value());
-    if (layout.sidebar_width != 0 && local_x >= 2 && local_x < static_cast<i32>(layout.sidebar_width + 2) &&
-        row >= file_manager_nav_row && row <= file_manager_nav_row + 3)
+    if (layout.sidebar_width != 0 && local_x >= 2 && local_x < static_cast<i32>(layout.sidebar_width + 2)
+        && row >= file_manager_nav_row && row <= file_manager_nav_row + 3)
     {
         constexpr std::string_view nav_paths[] = {"/", "/dev", "/tmp", "/proc"};
         const auto next = nav_paths[row - file_manager_nav_row];
@@ -494,7 +511,7 @@ Status KernelFileManager::handle_mouse(GuiCompositor &compositor, fs::VirtualFil
     {
         return open_parent(compositor, vfs);
     }
-    const auto &entry = listing.value().entries[index - parent_entries];
+    const auto& entry = listing.value().entries[index - parent_entries];
     if (entry.metadata.type == fs::NodeType::directory)
     {
         FixedString<96> child_path;
@@ -507,7 +524,7 @@ Status KernelFileManager::handle_mouse(GuiCompositor &compositor, fs::VirtualFil
     return render(compositor, vfs);
 }
 
-Status KernelFileManager::handle_key(GuiCompositor &compositor, fs::VirtualFileSystem &vfs, int key)
+Status KernelFileManager::handle_key(GuiCompositor& compositor, fs::VirtualFileSystem& vfs, int key)
 {
     if (surface_id_ == 0)
     {
@@ -576,7 +593,7 @@ Status KernelFileManager::handle_key(GuiCompositor &compositor, fs::VirtualFileS
         {
             return open_parent(compositor, vfs);
         }
-        const auto &entry = listing.value().entries[selected_entry_ - parent_entries];
+        const auto& entry = listing.value().entries[selected_entry_ - parent_entries];
         if (entry.metadata.type == fs::NodeType::directory)
         {
             FixedString<96> child_path;
@@ -607,11 +624,10 @@ Status KernelFileManager::handle_key(GuiCompositor &compositor, fs::VirtualFileS
         {
             const auto layout = file_manager_layout(info.value());
             const auto surface_rows = layout.height / gui_glyph_height;
-            const auto visible =
-                surface_rows > file_manager_list_row + 4 ? surface_rows - file_manager_list_row - 4
-                                                          : (surface_rows > file_manager_list_row
-                                                                 ? surface_rows - file_manager_list_row
-                                                                 : static_cast<usize>(1));
+            const auto visible = surface_rows > file_manager_list_row + 4
+                                     ? surface_rows - file_manager_list_row - 4
+                                     : (surface_rows > file_manager_list_row ? surface_rows - file_manager_list_row
+                                                                             : static_cast<usize>(1));
             if (selected_entry_ < file_scroll_)
             {
                 file_scroll_ = selected_entry_;
@@ -625,7 +641,7 @@ Status KernelFileManager::handle_key(GuiCompositor &compositor, fs::VirtualFileS
     return changed ? render(compositor, vfs) : Status::success();
 }
 
-Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSystem &vfs)
+Status KernelFileManager::render(GuiCompositor& compositor, fs::VirtualFileSystem& vfs)
 {
     if (auto status = require_directory_access(vfs, path_.view()); !status.ok())
     {
@@ -649,12 +665,16 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = 2,
-                 .y = 2,
-                 .width = layout.width > 4 ? layout.width - 4 : 0,
-                 .height = layout.height > 4 ? file_manager_title_height : 0},
-            title_color);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = 2,
+                .y = 2,
+                .width = layout.width > 4 ? layout.width - 4 : 0,
+                .height = layout.height > 4 ? file_manager_title_height : 0
+            },
+            title_color
+        );
         !status.ok())
     {
         return status;
@@ -662,35 +682,47 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
     if (layout.sidebar_width != 0)
     {
         if (auto status = fill_rect_if_non_empty(
-                compositor, surface_id_,
-                Rect{.x = 2,
-                     .y = static_cast<i32>(layout.body_y),
-                     .width = layout.sidebar_width,
-                     .height = layout.body_height},
-                0xff172331u);
+                compositor,
+                surface_id_,
+                Rect{
+                    .x = 2,
+                    .y = static_cast<i32>(layout.body_y),
+                    .width = layout.sidebar_width,
+                    .height = layout.body_height
+                },
+                0xff172331u
+            );
             !status.ok())
         {
             return status;
         }
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = static_cast<i32>(layout.body_x),
-                 .y = static_cast<i32>(layout.body_y),
-                 .width = layout.body_width,
-                 .height = layout.body_height},
-            0xff0d141cu);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = static_cast<i32>(layout.body_x),
+                .y = static_cast<i32>(layout.body_y),
+                .width = layout.body_width,
+                .height = layout.body_height
+            },
+            0xff0d141cu
+        );
         !status.ok())
     {
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = static_cast<i32>(layout.body_x),
-                 .y = static_cast<i32>((file_manager_nav_row + 1) * gui_glyph_height),
-                 .width = layout.body_width,
-                 .height = 1},
-            0xff44aa88u);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = static_cast<i32>(layout.body_x),
+                .y = static_cast<i32>((file_manager_nav_row + 1) * gui_glyph_height),
+                .width = layout.body_width,
+                .height = 1
+            },
+            0xff44aa88u
+        );
         !status.ok())
     {
         return status;
@@ -711,16 +743,23 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
     }
     if (layout.sidebar_width != 0)
     {
-        if (auto status = compositor.draw_text(surface_id_, 2, file_manager_nav_row, "ROOT\nDEV\nTMP\nPROC",
-                                               0xff9fc6d2u, 0xff172331u);
+        if (auto status =
+                compositor
+                    .draw_text(surface_id_, 2, file_manager_nav_row, "ROOT\nDEV\nTMP\nPROC", 0xff9fc6d2u, 0xff172331u);
             !status.ok())
         {
             return status;
         }
     }
     const auto body_column = (layout.body_x + 2) / gui_glyph_width;
-    if (auto status = compositor.draw_text(surface_id_, body_column, file_manager_nav_row,
-                                           "NAME              TYPE SIZE", 0xffffcc66u, 0xff0d141cu);
+    if (auto status = compositor.draw_text(
+            surface_id_,
+            body_column,
+            file_manager_nav_row,
+            "NAME              TYPE SIZE",
+            0xffffcc66u,
+            0xff0d141cu
+        );
         !status.ok())
     {
         return status;
@@ -728,10 +767,9 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
 
     const auto surface_rows = layout.height / gui_glyph_height;
     const auto max_visible_entries =
-        surface_rows > file_manager_list_row + 4 ? surface_rows - file_manager_list_row - 4
-                                                 : (surface_rows > file_manager_list_row
-                                                        ? surface_rows - file_manager_list_row
-                                                        : static_cast<usize>(0));
+        surface_rows > file_manager_list_row + 4
+            ? surface_rows - file_manager_list_row - 4
+            : (surface_rows > file_manager_list_row ? surface_rows - file_manager_list_row : static_cast<usize>(0));
     const auto parent_entries = has_parent_directory(path_.view()) ? static_cast<usize>(1) : static_cast<usize>(0);
     const auto logical_count = listing.value().count + parent_entries;
     if (file_scroll_ > logical_count)
@@ -747,12 +785,16 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
         const auto row_color =
             logical_index == selected_entry_ ? 0xff23485au : ((logical_index % 2) == 0 ? 0xff111c24u : 0xff0d141cu);
         if (auto status = fill_rect_if_non_empty(
-                compositor, surface_id_,
-                Rect{.x = static_cast<i32>(layout.body_x + 2),
-                     .y = static_cast<i32>(row * gui_glyph_height),
-                     .width = layout.body_width > 4 ? layout.body_width - 4 : 0,
-                     .height = gui_glyph_height},
-                row_color);
+                compositor,
+                surface_id_,
+                Rect{
+                    .x = static_cast<i32>(layout.body_x + 2),
+                    .y = static_cast<i32>(row * gui_glyph_height),
+                    .width = layout.body_width > 4 ? layout.body_width - 4 : 0,
+                    .height = gui_glyph_height
+                },
+                row_color
+            );
             !status.ok())
         {
             return status;
@@ -774,7 +816,7 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
         }
         else
         {
-            const auto &entry = listing.value().entries[logical_index - parent_entries];
+            const auto& entry = listing.value().entries[logical_index - parent_entries];
             type = entry.metadata.type;
             size = entry.metadata.size;
             if (entry.metadata.type == fs::NodeType::directory)
@@ -838,12 +880,16 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
         if (detail_row < surface_rows)
         {
             if (auto status = fill_rect_if_non_empty(
-                    compositor, surface_id_,
-                    Rect{.x = static_cast<i32>(layout.body_x),
-                         .y = static_cast<i32>(detail_row * gui_glyph_height),
-                         .width = layout.body_width,
-                         .height = static_cast<u32>((surface_rows - detail_row) * gui_glyph_height)},
-                    0xff172331u);
+                    compositor,
+                    surface_id_,
+                    Rect{
+                        .x = static_cast<i32>(layout.body_x),
+                        .y = static_cast<i32>(detail_row * gui_glyph_height),
+                        .width = layout.body_width,
+                        .height = static_cast<u32>((surface_rows - detail_row) * gui_glyph_height)
+                    },
+                    0xff172331u
+                );
                 !status.ok())
             {
                 return status;
@@ -858,7 +904,7 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
             }
             else
             {
-                const auto &entry = listing.value().entries[selected_entry_ - parent_entries];
+                const auto& entry = listing.value().entries[selected_entry_ - parent_entries];
                 if (auto status = detail.assign(entry.name.view()); !status.ok())
                 {
                     return status;
@@ -908,8 +954,8 @@ Status KernelFileManager::render(GuiCompositor &compositor, fs::VirtualFileSyste
                     }
                 }
             }
-            if (auto status = compositor.draw_text(surface_id_, body_column, detail_row, detail.view(), 0xffd8f3ffu,
-                                                   0xff172331u);
+            if (auto status =
+                    compositor.draw_text(surface_id_, body_column, detail_row, detail.view(), 0xffd8f3ffu, 0xff172331u);
                 !status.ok())
             {
                 return status;

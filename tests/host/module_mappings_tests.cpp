@@ -22,14 +22,14 @@
 
 using namespace ok;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 namespace
@@ -41,45 +41,54 @@ constexpr uptr page = arch::execution::page_size;
 struct Recording
 {
     std::mutex lock;
-    std::map<std::pair<const void *, uptr>, uptr> installed;
-    std::map<const void *, usize> quiesced;
+    std::map<std::pair<const void*, uptr>, uptr> installed;
+    std::map<const void*, usize> quiesced;
     std::atomic<i64> references{0};
     std::atomic<usize> clears{0};
 };
+
 Recording recording;
 
 struct RecordingBackend
 {
-    uptr clear(const void *owner, uptr address, usize pages)
+    uptr clear(const void* owner, uptr address, usize pages)
     {
         const std::lock_guard guard(recording.lock);
         for (usize index = 0; index < pages; ++index)
+        {
             recording.clears += recording.installed.erase({owner, address + index * page});
+        }
         return reinterpret_cast<uptr>(owner);
     }
-    Status insert(const void *owner, const arch::execution::PageMapping &mapping)
+
+    Status insert(const void* owner, const arch::execution::PageMapping& mapping)
     {
         const std::lock_guard guard(recording.lock);
-        auto [where, added] = recording.installed.try_emplace({owner, mapping.virtual_address}, mapping.physical_address);
+        auto [where, added] =
+            recording.installed.try_emplace({owner, mapping.virtual_address}, mapping.physical_address);
         static_cast<void>(where);
         return added ? Status::success() : Status::already_exists("installed");
     }
+
     void quiesce(uptr root)
     {
         const std::lock_guard guard(recording.lock);
-        ++recording.quiesced[reinterpret_cast<const void *>(root)];
+        ++recording.quiesced[reinterpret_cast<const void*>(root)];
     }
-    Status reference(ModuleFile *)
+
+    Status reference(ModuleFile*)
     {
         recording.references.fetch_add(1);
         return Status::success();
     }
-    Status put(ModuleFile *)
+
+    Status put(ModuleFile*)
     {
         CHECK(recording.references.fetch_sub(1) > 0);
         return Status::success();
     }
 };
+
 static_assert(user::ModuleMappingBackend<RecordingBackend>);
 using Table = user::ModuleMappingTable<RecordingBackend>;
 
@@ -87,51 +96,91 @@ struct Buffer final : ModuleFileOperations
 {
     std::atomic<usize> opens{0}, closes{0}, faults{0};
     uptr frames[4]{0x100000, 0x101000, 0x102000, 0x103000};
-    void release(ModuleFile &) override {}
-    i64 fault(ModuleFile &, void *, u64 index, ModuleFault &answer) override
+
+    void release(ModuleFile&) override
+    {
+    }
+
+    i64 fault(ModuleFile&, void*, u64 index, ModuleFault& answer) override
     {
         faults.fetch_add(1);
-        if (index >= 4) return -14;
+        if (index >= 4)
+        {
+            return -14;
+        }
         answer.frame.address = frames[index];
         answer.attribute = memory::MappingAttribute::write_combining;
         return 0;
     }
-    void map_open(ModuleFile &, void *) override { opens.fetch_add(1); }
-    void map_close(ModuleFile &, void *) override { closes.fetch_add(1); }
+
+    void map_open(ModuleFile&, void*) override
+    {
+        opens.fetch_add(1);
+    }
+
+    void map_close(ModuleFile&, void*) override
+    {
+        closes.fetch_add(1);
+    }
 };
 
 int parent_owner, child_owner, other_owner;
-const void *const parent = &parent_owner;
-const void *const child = &child_owner;
-const void *const other = &other_owner;
+const void* const parent = &parent_owner;
+const void* const child = &child_owner;
+const void* const other = &other_owner;
 
-bool installed(const void *owner, uptr address, uptr *frame = nullptr)
+bool installed(const void* owner, uptr address, uptr* frame = nullptr)
 {
     const std::lock_guard guard(recording.lock);
     const auto found = recording.installed.find({owner, address});
-    if (found == recording.installed.end()) return false;
-    if (frame) *frame = found->second;
+    if (found == recording.installed.end())
+    {
+        return false;
+    }
+    if (frame)
+    {
+        *frame = found->second;
+    }
     return true;
 }
 
 // The runtime's fault protocol against the table: prepare, ask the module
 // with no lock, commit, put; a stale commit asks again.
-user::ModuleCommit fault(Table &table, const void *owner, uptr address, int *retries = nullptr,
-                         void (*between)(Table &) = nullptr)
+user::ModuleCommit fault(
+    Table& table,
+    const void* owner,
+    uptr address,
+    int* retries = nullptr,
+    void (*between)(Table&) = nullptr
+)
 {
     for (int attempt = 0; attempt < 8; ++attempt)
     {
         auto ticket = table.prepare(owner, address);
-        if (!ticket) return user::ModuleCommit::failed;
+        if (!ticket)
+        {
+            return user::ModuleCommit::failed;
+        }
         ModuleFault answer{};
         const auto result = ticket->file->operations->fault(*ticket->file, ticket->object, ticket->page, answer);
-        if (between && attempt == 0) between(table);
+        if (between && attempt == 0)
+        {
+            between(table);
+        }
         user::ModuleCommit committed = user::ModuleCommit::failed;
         if (result == 0)
+        {
             committed = table.commit(*ticket, {0, answer.frame.address, 0, 0, static_cast<u8>(answer.attribute)});
+        }
         CHECK(table.backend().put(ticket->file));
-        if (committed != user::ModuleCommit::stale) return committed;
-        if (retries) ++*retries;
+        if (committed != user::ModuleCommit::stale)
+        {
+            return committed;
+        }
+        if (retries)
+        {
+            ++*retries;
+        }
     }
     return user::ModuleCommit::stale;
 }
@@ -164,7 +213,8 @@ void mappings()
     CHECK(fault(table, parent, base) == user::ModuleCommit::installed);
 
     // fork: the child gets a copy (map_open), no translation, then faults.
-    CHECK(table.drain([&](Table::Pending &pending, usize &cursor) { return table.copy(parent, child, pending, cursor); }));
+    CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                      { return table.copy(parent, child, pending, cursor); }));
     CHECK(buffer.opens == 1 && table.areas_of(child) == 1);
     CHECK(!installed(child, base));
     CHECK(fault(table, child, base) == user::ModuleCommit::installed);
@@ -186,12 +236,22 @@ void mappings()
     // sees the zap count moved and the fault asks again.
     buffer.frames[3] = 0x200000;
     int retries = 0;
-    CHECK(fault(table, parent, base + 3 * page, &retries, [](Table &t) {
-              static int object_key = 0;
-              static_cast<void>(object_key);
-              // Zap everything of the object (the buffer moved).
-              CHECK(t.zap(t.area(0)->object, 0, 0));
-          }) == user::ModuleCommit::installed);
+    CHECK(
+        fault(
+            table,
+            parent,
+            base + 3 * page,
+            &retries,
+            [](Table& t)
+            {
+                static int object_key = 0;
+                static_cast<void>(object_key);
+                // Zap everything of the object (the buffer moved).
+                CHECK(t.zap(t.area(0)->object, 0, 0));
+            }
+        )
+        == user::ModuleCommit::installed
+    );
     CHECK(retries == 1);
     CHECK(installed(parent, base + 3 * page, &frame) && frame == 0x200000);
     CHECK(!installed(parent, base) && !installed(child, base)); // The zap of everything cleared page 0 too.
@@ -199,9 +259,8 @@ void mappings()
     // munmap of the middle splits the parent's area: head pages [0, 1), tail
     // [3, 4) with its own map_open; the cut page loses its translation.
     CHECK(fault(table, parent, base + page) == user::ModuleCommit::installed);
-    CHECK(table.drain([&](Table::Pending &pending, usize &cursor) {
-        return table.remove(parent, base + page, base + 3 * page, pending, cursor);
-    }));
+    CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                      { return table.remove(parent, base + page, base + 3 * page, pending, cursor); }));
     CHECK(buffer.opens == 2 && buffer.closes == 0 && table.areas_of(parent) == 2);
     CHECK(!installed(parent, base + page) && installed(parent, base + 3 * page));
     CHECK(!table.prepare(parent, base + 2 * page));
@@ -209,9 +268,8 @@ void mappings()
     CHECK(tail && tail->page == 3);
     CHECK(table.backend().put(tail->file));
     // Trimming the tail's front: nothing is left of it, so it closes.
-    CHECK(table.drain([&](Table::Pending &pending, usize &cursor) {
-        return table.remove(parent, base + 3 * page, base + 4 * page, pending, cursor);
-    }));
+    CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                      { return table.remove(parent, base + 3 * page, base + 4 * page, pending, cursor); }));
     CHECK(buffer.closes == 1 && table.areas_of(parent) == 1);
 
     // mprotect: a cut is refused, a whole area takes the access and its
@@ -272,12 +330,13 @@ void mappings()
 void device_page_cache()
 {
     static arch::execution::DevicePageCache<4> cache;
-    const auto mapping = [](uptr address, uptr frame) {
-        return arch::execution::PageMapping{address, frame, arch::execution::page_read, 0, 0};
-    };
+    const auto mapping = [](uptr address, uptr frame)
+    { return arch::execution::PageMapping{address, frame, arch::execution::page_read, 0, 0}; };
     CHECK(cache.insert(1, mapping(0x40000000, 0x1000)).key == 0);
     CHECK(cache.insert(2, mapping(0x40000000, 0x2000)).key == 0);
-    CHECK(cache.find(1, 0x40000123)->physical_address == 0x1000 && cache.find(2, 0x40000000)->physical_address == 0x2000);
+    CHECK(
+        cache.find(1, 0x40000123)->physical_address == 0x1000 && cache.find(2, 0x40000000)->physical_address == 0x2000
+    );
     CHECK(!cache.find(3, 0x40000000) && !cache.find(1, 0x40001000));
     CHECK(cache.insert(1, mapping(0x40000000, 0x3000)).key == 0 && cache.live() == 2); // Same page: replaced.
     CHECK(cache.insert(1, mapping(0x40001000, 0x4000)).key == 0);
@@ -286,9 +345,9 @@ void device_page_cache()
     CHECK(evicted.key == 1 && evicted.page.virtual_address == 0x40000000 && cache.evictions() == 1);
     CHECK(!cache.find(1, 0x40000000) && cache.find(1, 0x40003000));
     usize seen = 0;
-    CHECK(cache.clear(1, 0x40001000, 2, [&](const auto &) { ++seen; }) == 2 && seen == 2);
+    CHECK(cache.clear(1, 0x40001000, 2, [&](const auto&) { ++seen; }) == 2 && seen == 2);
     CHECK(!cache.find(1, 0x40001000) && !cache.find(1, 0x40002000) && cache.find(1, 0x40003000));
-    CHECK(cache.clear(1, 0, 0, [](const auto &) {}) == 1 && cache.live() == 1 && cache.find(2, 0x40000000));
+    CHECK(cache.clear(1, 0, 0, [](const auto&) {}) == 1 && cache.live() == 1 && cache.find(2, 0x40000000));
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
@@ -302,35 +361,51 @@ void concurrent()
     static ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
     int object = 0;
     const uptr base = 0x60000000;
-    for (const void *owner : {parent, child})
+    for (const void* owner : {parent, child})
     {
         CHECK(table.backend().reference(&file));
         CHECK(table.add(owner, base, 4, &file, &object, 0, 3));
     }
     std::atomic<usize> failures{0};
-    test::race(4, [&](unsigned cpu) {
-        for (int round = 0; round < 2000; ++round)
+    test::race(
+        4,
+        [&](unsigned cpu)
         {
-            if (cpu <= 2)
+            for (int round = 0; round < 2000; ++round)
             {
-                const auto result = fault(table, cpu == 1 ? parent : child, base + (round % 4) * page);
-                if (result == user::ModuleCommit::failed && cpu == 1) continue; // Unmapped meanwhile.
-                if (result == user::ModuleCommit::failed) ++failures;
-            }
-            else if (cpu == 3)
-            {
-                if (!table.zap(&object, round % 4, 1)) ++failures;
-            }
-            else
-            {
-                const bool ok = table.drain([&](Table::Pending &pending, usize &cursor) {
-                    return table.remove(parent, base, base + 4 * page, pending, cursor);
-                }).ok();
-                if (!ok || !table.backend().reference(&file) || !table.add(parent, base, 4, &file, &object, 0, 3))
-                    ++failures;
+                if (cpu <= 2)
+                {
+                    const auto result = fault(table, cpu == 1 ? parent : child, base + (round % 4) * page);
+                    if (result == user::ModuleCommit::failed && cpu == 1)
+                    {
+                        continue; // Unmapped meanwhile.
+                    }
+                    if (result == user::ModuleCommit::failed)
+                    {
+                        ++failures;
+                    }
+                }
+                else if (cpu == 3)
+                {
+                    if (!table.zap(&object, round % 4, 1))
+                    {
+                        ++failures;
+                    }
+                }
+                else
+                {
+                    const bool ok = table
+                                        .drain([&](Table::Pending& pending, usize& cursor)
+                                               { return table.remove(parent, base, base + 4 * page, pending, cursor); })
+                                        .ok();
+                    if (!ok || !table.backend().reference(&file) || !table.add(parent, base, 4, &file, &object, 0, 3))
+                    {
+                        ++failures;
+                    }
+                }
             }
         }
-    });
+    );
     CHECK(failures.load() == 0);
     CHECK(table.zap(&object, 0, 0));
     {

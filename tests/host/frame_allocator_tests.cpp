@@ -14,9 +14,9 @@ using namespace ok;
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (!static_cast<bool>(condition))                                                                              \
+        if (!static_cast<bool>(condition))                                                                             \
         {                                                                                                              \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                         \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
@@ -115,7 +115,8 @@ void check_map_order_and_reference_oracle()
     constexpr usize page_size = 16;
     constexpr usize byte_count = 1024;
     u32 random = 0x27182818;
-    auto next_random = [&] {
+    auto next_random = [&]
+    {
         random = random * 1664525u + 1013904223u;
         return random;
     };
@@ -126,7 +127,7 @@ void check_map_order_and_reference_oracle()
         std::array<memory::MemoryRegion, 12> regions{};
         std::array<bool, byte_count> usable{};
         std::array<bool, byte_count> reserved{};
-        for (auto &region : regions)
+        for (auto& region : regions)
         {
             region.base = next_random() % byte_count;
             region.size = next_random() % (byte_count - region.base + 1);
@@ -191,56 +192,83 @@ void check_concurrent_frames()
     CHECK(frames.initialize(regions, 4096, metadata.bytes));
     static std::array<std::atomic<u32>, count> owner{};
     std::atomic<u64> duplicates{0}, lost{0}, stale_hits{0}, rounds{0};
-    test::race(4, [&](unsigned cpu) {
-        test::Sequence random{cpu * 977u};
-        memory::ChargeAccount account;
-        std::array<memory::PhysicalFrame, 40> held{};
-        memory::PhysicalFrame stale{};
-        for (int round = 0; round < 3000; ++round)
+    test::race(
+        4,
+        [&](unsigned cpu)
         {
-            usize taken = 0;
-            const usize want = random.next() % held.size() + 1;
-            for (; taken < want; ++taken)
+            test::Sequence random{cpu * 977u};
+            memory::ChargeAccount account;
+            std::array<memory::PhysicalFrame, 40> held{};
+            memory::PhysicalFrame stale{};
+            for (int round = 0; round < 3000; ++round)
             {
-                auto frame = frames.allocate();
-                if (!frame) break;
-                if (owner[frame.value().index].exchange(cpu) != 0) ++duplicates;
-                frames.descriptor(frame.value())->kind = static_cast<u8>(cpu);
-                held[taken] = frame.value();
-            }
-            // A contiguous run on every fourth round.
-            memory::PhysicalFrame run{};
-            const bool contiguous = random.next() % 4 == 0;
-            if (contiguous)
-                if (auto first = frames.allocate_contiguous(3, account); first)
+                usize taken = 0;
+                const usize want = random.next() % held.size() + 1;
+                for (; taken < want; ++taken)
                 {
-                    run = first.value();
-                    for (usize i = 0; i < 3; ++i)
-                        if (owner[run.index + i].exchange(cpu) != 0) ++duplicates;
+                    auto frame = frames.allocate();
+                    if (!frame)
+                    {
+                        break;
+                    }
+                    if (owner[frame.value().index].exchange(cpu) != 0)
+                    {
+                        ++duplicates;
+                    }
+                    frames.descriptor(frame.value())->kind = static_cast<u8>(cpu);
+                    held[taken] = frame.value();
                 }
-            if (stale.generation && frames.descriptor(stale) != nullptr) ++stale_hits;
-            for (usize i = 0; i < taken; ++i)
-            {
-                const auto *descriptor = frames.descriptor(held[i]);
-                if (descriptor == nullptr || descriptor->kind != cpu) ++lost;
-                owner[held[i].index].store(0);
-                CHECK(frames.release(held[i]));
-                stale = held[i];
+                // A contiguous run on every fourth round.
+                memory::PhysicalFrame run{};
+                const bool contiguous = random.next() % 4 == 0;
+                if (contiguous)
+                {
+                    if (auto first = frames.allocate_contiguous(3, account); first)
+                    {
+                        run = first.value();
+                        for (usize i = 0; i < 3; ++i)
+                        {
+                            if (owner[run.index + i].exchange(cpu) != 0)
+                            {
+                                ++duplicates;
+                            }
+                        }
+                    }
+                }
+                if (stale.generation && frames.descriptor(stale) != nullptr)
+                {
+                    ++stale_hits;
+                }
+                for (usize i = 0; i < taken; ++i)
+                {
+                    const auto* descriptor = frames.descriptor(held[i]);
+                    if (descriptor == nullptr || descriptor->kind != cpu)
+                    {
+                        ++lost;
+                    }
+                    owner[held[i].index].store(0);
+                    CHECK(frames.release(held[i]));
+                    stale = held[i];
+                }
+                if (run.generation)
+                {
+                    for (usize i = 0; i < 3; ++i)
+                    {
+                        owner[run.index + i].store(0);
+                    }
+                    CHECK(frames.release_contiguous(run, 3, account));
+                }
+                rounds.fetch_add(1);
             }
-            if (run.generation)
-            {
-                for (usize i = 0; i < 3; ++i)
-                    owner[run.index + i].store(0);
-                CHECK(frames.release_contiguous(run, 3, account));
-            }
-            rounds.fetch_add(1);
         }
-    });
+    );
     CHECK(duplicates == 0 && lost == 0 && stale_hits == 0);
     CHECK(frames.free_frames() == frames.total_frames() && frames.used_frames() == 0);
     CHECK(test::lock_violations() == 0 && test::lock_checks() == 0);
-    std::printf("frame race cpus=4 rounds=%llu duplicates=0 lost=0 stale_hits=0\n",
-                static_cast<unsigned long long>(rounds.load()));
+    std::printf(
+        "frame race cpus=4 rounds=%llu duplicates=0 lost=0 stale_hits=0\n",
+        static_cast<unsigned long long>(rounds.load())
+    );
 }
 #endif
 

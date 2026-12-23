@@ -1,4 +1,5 @@
 #include "ok/user/native_mapping_pages.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -11,11 +12,22 @@ namespace ok::user::native
 {
 struct MappingPagesFaultProbe
 {
-    static void overstate_record_run(MappingPages &owner) { ++owner.record_pages_; }
+    static void overstate_record_run(MappingPages& owner)
+    {
+        ++owner.record_pages_;
+    }
 };
-}
+} // namespace ok::user::native
 
-#define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "mapping-pages:%d: %s\n", __LINE__, #value); std::abort(); } } while (false)
+#define CHECK(value)                                                                                                   \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(value))                                                                                                  \
+        {                                                                                                              \
+            std::fprintf(stderr, "mapping-pages:%d: %s\n", __LINE__, #value);                                          \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 static_assert(!std::is_copy_constructible_v<MappingPages>);
 static_assert(std::is_nothrow_move_constructible_v<MappingPages>);
@@ -31,7 +43,8 @@ struct Arena
     memory::FrameAllocator frames;
     memory::FrameMetadataStorage<2048> metadata;
     NativePagePool pool;
-    void activate(std::byte *backing, usize pages, usize reserve)
+
+    void activate(std::byte* backing, usize pages, usize reserve)
     {
         const memory::MemoryRegion region{reinterpret_cast<uptr>(backing), pages * page, memory::RegionType::usable};
         CHECK(frames.initialize({&region, 1}, page, metadata.bytes));
@@ -51,12 +64,21 @@ void growth_moves_unpublished_runs_only()
     // Reverse insertion shifts every record; growth doubles the run.
     const usize count = 3 * MappingPages::records_per_page + 7;
     for (usize index = count; index > 0; --index)
-        CHECK(owner.push_back({arch::execution::user_begin + (index - 1) * page, 0x2000 + index * page,
-                               static_cast<u8>(index == 171 ? 0 : 3)}));
+    {
+        CHECK(owner.push_back(
+            {arch::execution::user_begin + (index - 1) * page,
+             0x2000 + index * page,
+             static_cast<u8>(index == 171 ? 0 : 3)}
+        ));
+    }
     CHECK(owner.size() == count && owner.reserved() >= count && owner.record_pages() == 4);
     CHECK(growth.pool.object_count() == 4);
     for (usize index = 0; index < count; ++index)
-        CHECK(owner[index].virtual_address == arch::execution::user_begin + index * page && owner.retirement(index) == 0);
+    {
+        CHECK(
+            owner[index].virtual_address == arch::execution::user_begin + index * page && owner.retirement(index) == 0
+        );
+    }
     CHECK(owner[170].flags == 0 && !owner.push_back({arch::execution::user_begin, 0x9000, 1}));
 
     // Retirement bytes move with their records on insertion and growth.
@@ -67,7 +89,9 @@ void growth_moves_unpublished_runs_only()
     // A published view pins the records: no insertion, no growth, replace only.
     const auto view = owner.view();
     CHECK(view.valid() && view.size() == owner.size() && view.records == &owner[0] && owner.published());
-    CHECK(view.find(arch::execution::user_begin + 170 * page + 12) == &owner[170] && !view.find(arch::execution::user_end));
+    CHECK(
+        view.find(arch::execution::user_begin + 170 * page + 12) == &owner[170] && !view.find(arch::execution::user_end)
+    );
     CHECK(owner.push_back({arch::execution::user_begin + count * page, 0x6000, 1}).code() == StatusCode::busy);
     const usize reserved = owner.reserved();
     CHECK(owner.reserve(growth.pool, reserved + 1).code() == StatusCode::busy && owner.reserved() == reserved);
@@ -91,13 +115,19 @@ void failed_growth_keeps_the_directory()
     MappingPages owner;
     CHECK(owner.bind(tight.pool));
     for (usize index = 0; index < MappingPages::records_per_page; ++index)
+    {
         CHECK(owner.push_back({arch::execution::user_begin + index * page, 0x2000, 1}));
+    }
     CHECK(owner.size() == MappingPages::records_per_page && tight.pool.object_count() == 1);
     // Doubling needs two pages while the old run is held: the reserve refuses.
     CHECK(owner.push_back({arch::execution::user_end - page, 0x2000, 1}).code() == StatusCode::no_memory);
-    CHECK(owner.size() == MappingPages::records_per_page && owner.record_pages() == 1 && tight.pool.object_count() == 1);
-    CHECK(owner[MappingPages::records_per_page - 1].virtual_address ==
-          arch::execution::user_begin + (MappingPages::records_per_page - 1) * page);
+    CHECK(
+        owner.size() == MappingPages::records_per_page && owner.record_pages() == 1 && tight.pool.object_count() == 1
+    );
+    CHECK(
+        owner[MappingPages::records_per_page - 1].virtual_address
+        == arch::execution::user_begin + (MappingPages::records_per_page - 1) * page
+    );
     CHECK(owner.clear() && tight.pool.object_count() == 0);
 }
 
@@ -116,7 +146,7 @@ void replace_keeps_address_and_token_pairing()
     const auto address = arch::execution::user_begin;
     CHECK(!owner.push_back({address, original.value().address, arch::execution::page_read, 1}));
     CHECK(owner.push_back({address, original.value().address, arch::execution::page_read, 1}, original.value()));
-    const auto *published = owner.view().records;
+    const auto* published = owner.view().records;
     // The address is fixed and the record must name its own token.
     CHECK(!owner.replace(0, {address + page, copy.value().address, 3}, copy.value()));
     CHECK(!owner.replace(0, {address, original.value().address, 3}, copy.value()));
@@ -150,14 +180,16 @@ void failed_final_release_keeps_canonical_tokens()
     CHECK(failed.pool.object_count() == 2 && failed.pool.quarantined_kernel_page_count() == 2);
     usize witnessed = 0;
     for (usize index = 0; index < failed.frames.total_frames(); ++index)
+    {
         if (const auto frame = failed.pool.quarantined_kernel_page(index))
         {
             CHECK(frame->owner == &failed.frames && frame->generation && frame->index == index);
             ++witnessed;
         }
+    }
     CHECK(witnessed == 2);
 }
-}
+} // namespace
 
 int main()
 {
@@ -165,5 +197,8 @@ int main()
     failed_growth_keeps_the_directory();
     replace_keeps_address_and_token_pairing();
     failed_final_release_keeps_canonical_tokens();
-    std::puts("PASS native mapping metadata: contiguous growth, publication pin, retirement bytes, fallible clone, in-place replacement, unique relocation and retained failed-release runs; hosted=1 guest=0");
+    std::puts(
+        "PASS native mapping metadata: contiguous growth, publication pin, retirement bytes, fallible clone, in-place "
+        "replacement, unique relocation and retained failed-release runs; hosted=1 guest=0"
+    );
 }

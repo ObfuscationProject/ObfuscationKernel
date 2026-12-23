@@ -17,17 +17,32 @@ using ProcessId = u64;
 using TerminalLdisc = tty::NTty<4096, 512>;
 inline constexpr usize terminal_outbox_capacity = 8;
 
-enum class TerminalSide : u8 { console, pty_master, pty_slave };
+enum class TerminalSide : u8
+{
+    console,
+    pty_master,
+    pty_slave
+};
 // TIOCSCTTY (ioctl) or the automatic acquisition of an open without O_NOCTTY (S6).
-enum class AcquireMode : u8 { ioctl, open };
+enum class AcquireMode : u8
+{
+    ioctl,
+    open
+};
 
 struct TerminalRef
 {
     u16 index{0xffff}; // 0 is the console; 1 + slot names a PTY slave.
     u64 generation{};  // Pair generation for a PTY slave; 0 for the console.
-    [[nodiscard]] constexpr bool valid() const { return index != 0xffff; }
-    constexpr bool operator==(const TerminalRef &) const = default;
+
+    [[nodiscard]] constexpr bool valid() const
+    {
+        return index != 0xffff;
+    }
+
+    constexpr bool operator==(const TerminalRef&) const = default;
 };
+
 inline constexpr TerminalRef console_terminal_ref{0, 0};
 
 // A terminal open file description as an ioctl subject, keyed by the OFD.
@@ -50,7 +65,7 @@ struct TerminalOutboxEntry
     ProcessId target{};
     tty::TerminalSignal signal{};
     bool group{}; // target names a process group rather than a process.
-    constexpr bool operator==(const TerminalOutboxEntry &) const = default;
+    constexpr bool operator==(const TerminalOutboxEntry&) const = default;
 };
 
 // The line discipline is a parameter only so that the private PTY owner model
@@ -71,7 +86,7 @@ struct BasicTerminal
     // Fresh terminal state in place (no temporary of the ldisc size): the
     // given defaults, wiped input and echo, no association. The outbox is
     // kept; signals queued before a reset are still delivered.
-    constexpr void reset(const tty::Termios &defaults, tty::WinSize size)
+    constexpr void reset(const tty::Termios& defaults, tty::WinSize size)
     {
         termios = defaults;
         residue = {};
@@ -90,11 +105,22 @@ struct BasicTerminal
     // Queues a signal once per (target, signal, group); false when full.
     constexpr bool owe(ProcessId target, tty::TerminalSignal signal, bool group)
     {
-        if (!target) return true;
+        if (!target)
+        {
+            return true;
+        }
         const TerminalOutboxEntry entry{target, signal, group};
         for (usize index = 0; index < outbox_count; ++index)
-            if (outbox[index] == entry) return true;
-        if (outbox_count == terminal_outbox_capacity) return false;
+        {
+            if (outbox[index] == entry)
+            {
+                return true;
+            }
+        }
+        if (outbox_count == terminal_outbox_capacity)
+        {
+            return false;
+        }
         outbox[outbox_count++] = entry;
         return true;
     }
@@ -103,11 +129,15 @@ struct BasicTerminal
     constexpr TerminalOutboxEntry take_outbox()
     {
         const auto entry = outbox[0];
-        for (usize index = 1; index < outbox_count; ++index) outbox[index - 1] = outbox[index];
+        for (usize index = 1; index < outbox_count; ++index)
+        {
+            outbox[index - 1] = outbox[index];
+        }
         outbox[--outbox_count] = {};
         return entry;
     }
 };
+
 using Terminal = BasicTerminal<TerminalLdisc>;
 
 } // namespace ok::sched

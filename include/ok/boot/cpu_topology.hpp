@@ -48,33 +48,41 @@ struct CpuTopologyMap
     {
         usize result = 0;
         for (usize i = 0; i < count; ++i)
+        {
             result += cpus[i].enabled ? 1 : 0;
+        }
         return result;
     }
 };
 
 // Identify the running CPU by its own hardware id. Failure (the id is absent or
 // describes a disabled CPU) leaves no boot CPU and downgrades the map to UP.
-constexpr bool mark_boot_cpu(CpuTopologyMap &map, u64 hardware_id)
+constexpr bool mark_boot_cpu(CpuTopologyMap& map, u64 hardware_id)
 {
     map.boot_known = false;
     map.boot_index = 0;
     for (usize i = 0; i < map.count; ++i)
+    {
         map.cpus[i].boot = false;
+    }
     for (usize i = 0; i < map.count; ++i)
     {
         if (map.cpus[i].hardware_id != hardware_id || !map.cpus[i].enabled)
+        {
             continue;
+        }
         map.cpus[i].boot = true;
         map.boot_index = i;
         map.boot_known = true;
         // The CPU the firmware thought was the boot CPU may now be a secondary.
         for (usize j = 0; j < map.count; ++j)
+        {
             if (map.method != CpuStartMethod::none && j != i && map.cpus[j].enabled && !map.cpus[j].startable)
             {
                 map.method = CpuStartMethod::none;
                 map.up_reason = "enable-method-not-psci";
             }
+        }
         return true;
     }
     map.method = CpuStartMethod::none;

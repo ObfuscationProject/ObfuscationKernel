@@ -50,7 +50,7 @@ Status Ext4Volume::mount(std::span<const std::byte> image)
     return Status::success();
 }
 
-Status Ext4Volume::mount(driver::BlockDevice &device)
+Status Ext4Volume::mount(driver::BlockDevice& device)
 {
     const auto geometry = device.geometry();
     if (geometry.block_size != driver::block_sector_size)
@@ -62,19 +62,17 @@ Status Ext4Volume::mount(driver::BlockDevice &device)
         return Status::invalid_argument("block device is too small for an ext4 superblock");
     }
     Ext4Volume candidate;
-    if (auto status = device.read_blocks(ext4_superblock_offset / driver::block_sector_size,
-                                         candidate.superblock_);
+    if (auto status = device.read_blocks(ext4_superblock_offset / driver::block_sector_size, candidate.superblock_);
         !status.ok())
     {
         return status;
     }
-    if (auto status = candidate.parse_superblock(candidate.superblock_);
-        !status.ok())
+    if (auto status = candidate.parse_superblock(candidate.superblock_); !status.ok())
     {
         return status;
     }
-    if (candidate.info_.block_count_low >
-        geometry.block_count / (candidate.info_.block_size / driver::block_sector_size))
+    if (candidate.info_.block_count_low
+        > geometry.block_count / (candidate.info_.block_size / driver::block_sector_size))
     {
         return Status::invalid_argument("ext4 filesystem exceeds the backing device");
     }
@@ -115,13 +113,13 @@ Status Ext4Volume::parse_superblock(std::span<const std::byte> superblock)
     {
         return Status::unsupported("ext4 diagnostic volume requires 32-bit block counts");
     }
-    if (!info_.block_count_low || info_.free_block_count_low > info_.block_count_low ||
-        static_cast<u64>(info_.block_count_low) * info_.block_size < ext4_superblock_offset + 1024)
+    if (!info_.block_count_low || info_.free_block_count_low > info_.block_count_low
+        || static_cast<u64>(info_.block_count_low) * info_.block_size < ext4_superblock_offset + 1024)
     {
         return Status::invalid_argument("ext4 block counts are invalid");
     }
 
-    const auto *label = reinterpret_cast<const char *>(superblock.data() + 0x78);
+    const auto* label = reinterpret_cast<const char*>(superblock.data() + 0x78);
     usize label_size = 0;
     while (label_size < 16 && label[label_size] != '\0')
     {
@@ -165,8 +163,7 @@ Status Ext4Volume::read_block(u64 block, std::span<std::byte> out) const
         }
         const auto sectors_per_block = info_.block_size / driver::block_sector_size;
         const auto geometry = device_->geometry();
-        if (geometry.block_size != driver::block_sector_size ||
-            block >= geometry.block_count / sectors_per_block)
+        if (geometry.block_size != driver::block_sector_size || block >= geometry.block_count / sectors_per_block)
         {
             return Status::invalid_argument("ext4 block read exceeds the backing device");
         }

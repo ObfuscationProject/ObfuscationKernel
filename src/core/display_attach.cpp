@@ -14,13 +14,21 @@ constinit std::array<ModuleDeviceRef, max_scanouts> scanout_references{};
 constinit std::array<ModuleDeviceRef, max_inputs> input_references{};
 
 template <typename Interface, usize Count, typename Add>
-Result<u32> attach(ModuleDeviceClass device_class, std::string_view device, std::string_view interface,
-                   std::array<ModuleDeviceRef, Count> &references, Add &&add)
+Result<u32> attach(
+    ModuleDeviceClass device_class,
+    std::string_view device,
+    std::string_view interface,
+    std::array<ModuleDeviceRef, Count>& references,
+    Add&& add
+)
 {
-    auto &loader = native_module_loader();
+    auto& loader = native_module_loader();
     auto reference = loader.acquire_device(device_class, device, interface);
-    if (!reference) return reference.status();
-    auto added = add(*static_cast<Interface *>(reference.value().object), device);
+    if (!reference)
+    {
+        return reference.status();
+    }
+    auto added = add(*static_cast<Interface*>(reference.value().object), device);
     if (!added || added.value() >= Count)
     {
         static_cast<void>(loader.release_device(reference.value()));
@@ -33,18 +41,24 @@ Result<u32> attach(ModuleDeviceClass device_class, std::string_view device, std:
 
 Result<u32> attach_module_scanout(std::string_view device)
 {
-    return attach<ScanoutDevice>(ModuleDeviceClass::display, device, scanout_interface, scanout_references,
-                                 [](ScanoutDevice &object, std::string_view name) {
-                                     return seat().add_scanout(object, name);
-                                 });
+    return attach<ScanoutDevice>(
+        ModuleDeviceClass::display,
+        device,
+        scanout_interface,
+        scanout_references,
+        [](ScanoutDevice& object, std::string_view name) { return seat().add_scanout(object, name); }
+    );
 }
 
 Result<u32> attach_module_input(std::string_view device)
 {
-    return attach<InputDevice>(ModuleDeviceClass::input, device, input_interface, input_references,
-                               [](InputDevice &object, std::string_view name) {
-                                   return seat().add_input(object, name);
-                               });
+    return attach<InputDevice>(
+        ModuleDeviceClass::input,
+        device,
+        input_interface,
+        input_references,
+        [](InputDevice& object, std::string_view name) { return seat().add_input(object, name); }
+    );
 }
 
 } // namespace ok::display

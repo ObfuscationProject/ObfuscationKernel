@@ -1,9 +1,10 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
 #include "ok/posix/posix.hpp"
+
 #include <cstdio>
-#include <vector>
 #include <cstdlib>
 #include <memory>
+#include <vector>
 using namespace ok;
 #define CHECK(x)                                                                                                       \
     do                                                                                                                 \
@@ -17,10 +18,10 @@ using namespace ok;
 
 class CheckedNode final : public fs::Node
 {
-  public:
+public:
     fs::NodeType type{fs::NodeType::regular};
-    CheckedNode *child{};
-    fs::VirtualFileSystem *vfs{};
+    CheckedNode* child{};
+    fs::VirtualFileSystem* vfs{};
     mutable usize queries{}, reads{}, listings{}, callback_checks{};
     usize pins{}, retains{}, releases{}, writes{}, mutations{}, lookups{};
     usize fail_query{}, fail_lookup{}, fail_release{};
@@ -28,41 +29,55 @@ class CheckedNode final : public fs::Node
     std::string_view mutation_success{}, cleanup_success{};
     bool fail_write{}, fail_mutation{}, fail_read{}, fail_list{}, reenter{};
     usize last_write_offset{};
+
     std::string_view name() const override
     {
         return "checked";
     }
+
     fs::Metadata metadata() const override
     {
         return {.type = type, .size = 6, .mode = fs::mode_for(type, 0777)};
     }
+
     Result<fs::Metadata> query_metadata() const override
     {
         if (++queries == fail_query)
+        {
             return Status::io_error("metadata read failed");
+        }
         return metadata();
     }
-    fs::Node *lookup(std::string_view name) override
+
+    fs::Node* lookup(std::string_view name) override
     {
         return name == "file" ? child : name == ".." ? this : nullptr;
     }
-    Result<fs::Node *> lookup_child(std::string_view name) override
+
+    Result<fs::Node*> lookup_child(std::string_view name) override
     {
         ++lookups;
         if (lookups == fail_lookup || (!fail_lookup_name.empty() && name == fail_lookup_name))
+        {
             return Status::io_error("directory read failed");
-        auto *node = lookup(name);
-        return node ? Result<fs::Node *>{node} : Result<fs::Node *>{Status::not_found()};
+        }
+        auto* node = lookup(name);
+        return node ? Result<fs::Node*>{node} : Result<fs::Node*>{Status::not_found()};
     }
+
     Status retain() override
     {
         ++retains;
         ++pins;
         return Status::success();
     }
+
     void check_callback() const
     {
-        if (!reenter) return;
+        if (!reenter)
+        {
+            return;
+        }
         CHECK(vfs);
         auto stat = vfs->stat("/file");
         auto listing = vfs->list("/");
@@ -71,63 +86,84 @@ class CheckedNode final : public fs::Node
         CHECK(vfs->write_file("/file", {}).code() == StatusCode::busy);
         ++callback_checks;
     }
+
     Status release() override
     {
         check_callback();
         CHECK(pins);
         --pins;
-        return ++releases == fail_release ? Status::io_error("cleanup failed") : Status{StatusCode::ok, cleanup_success};
+        return ++releases == fail_release ? Status::io_error("cleanup failed")
+                                          : Status{StatusCode::ok, cleanup_success};
     }
+
     Result<fs::FileBuffer> read(usize, usize count) const override
     {
         check_callback();
         ++reads;
-        if (fail_read) return Status::io_error("file read failed");
+        if (fail_read)
+        {
+            return Status::io_error("file read failed");
+        }
         fs::FileBuffer out{};
         out.size = count < 6 ? count : 6;
-        for (usize i = 0; i < out.size; ++i) out.data[i] = static_cast<std::byte>("abcdef"[i]);
+        for (usize i = 0; i < out.size; ++i)
+        {
+            out.data[i] = static_cast<std::byte>("abcdef"[i]);
+        }
         return out;
     }
+
     Status write(usize offset, std::span<const std::byte>) override
     {
         ++writes;
         last_write_offset = offset;
         return fail_write ? Status::no_space("write failed") : Status::success();
     }
+
     Status change()
     {
         ++mutations;
         return fail_mutation ? Status::denied("mutation failed") : Status{StatusCode::ok, mutation_success};
     }
+
     Status create(std::string_view, fs::NodeType) override
     {
         return change();
     }
+
     Status remove(std::string_view, bool) override
     {
         return change();
     }
-    Status rename(std::string_view, fs::Node &, std::string_view) override
+
+    Status rename(std::string_view, fs::Node&, std::string_view) override
     {
         return change();
     }
-    Status link(std::string_view, fs::Node &) override
+
+    Status link(std::string_view, fs::Node&) override
     {
         return change();
     }
+
     Status chmod(u32) override
     {
         return change();
     }
+
     Status chown(u32, u32) override
     {
         return change();
     }
+
     Result<fs::DirectoryListing> list(fs::DirectoryReadIntent = fs::DirectoryReadIntent::access) const override
     {
         check_callback();
         ++listings;
-        if (fail_list) return Status::io_error("listing read failed");
+        if (fail_list)
+        {
+            return Status::io_error("listing read failed");
+        }
         Result<fs::DirectoryListing> result{std::in_place};
         if (child)
         {
@@ -138,6 +174,7 @@ class CheckedNode final : public fs::Node
         return result;
     }
 };
+
 struct Fixture
 {
     CheckedNode root, file;
@@ -146,6 +183,7 @@ struct Fixture
     driver::ConsoleDriver console;
     posix::PosixService service;
     u32 pid{};
+
     Fixture()
     {
         root.type = fs::NodeType::directory;
@@ -154,25 +192,33 @@ struct Fixture
         CHECK(console.start());
         CHECK(service.initialize(vfs, console, scheduler));
         auto process = scheduler.create_user_process(
-            "checked-vfs", arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0}));
+            "checked-vfs",
+            arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+        );
         CHECK(process);
         pid = process.value();
         CHECK(service.activate(pid));
         root.vfs = file.vfs = &vfs;
         root.queries = root.lookups = 0;
     }
-    sched::OpenFileDescription *description(posix::Fd fd)
+
+    sched::OpenFileDescription* description(posix::Fd fd)
     {
-        auto *slot = scheduler.find(pid)->resources().files.entry(fd);
+        auto* slot = scheduler.find(pid)->resources().files.entry(fd);
         return slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
     }
+
     ~Fixture()
     {
         root.reenter = file.reenter = false;
         for (posix::Fd fd = 3; fd < static_cast<posix::Fd>(posix::max_open_files); ++fd)
+        {
             if (description(fd))
+            {
                 static_cast<void>(service.close(fd));
-        auto &resources = scheduler.find(pid)->resources();
+            }
+        }
+        auto& resources = scheduler.find(pid)->resources();
         if (resources.cwd_node)
         {
             static_cast<void>(resources.cwd_node->release());
@@ -181,13 +227,14 @@ struct Fixture
         CHECK(file.pins == 0 && root.pins == 0);
     }
 };
+
 void descriptors()
 {
     auto f = std::make_unique<Fixture>();
     auto opened = f->service.open("/file", posix::o_RDWR | posix::o_APPEND);
     CHECK(opened);
     auto fd = opened.value();
-    auto *description = f->description(fd);
+    auto* description = f->description(fd);
     CHECK(description);
     description->offset = 2;
     std::array<std::byte, 1> bytes{};
@@ -217,24 +264,35 @@ void descriptors()
     auto ready = f->service.ready_events(fd, posix::ReadyEvents::readable);
     CHECK(!ready && ready.status().code() == StatusCode::io_error);
 }
+
 void path_cleanup()
 {
     for (int operation = 0; operation < 4; ++operation)
     {
         auto f = std::make_unique<Fixture>();
         if (operation == 3)
+        {
             f->file.type = fs::NodeType::symlink;
+        }
         f->file.fail_release = 1;
         std::array<std::byte, 8> bytes{};
         Status result;
         if (operation == 0)
+        {
             result = f->service.stat("/file").status();
+        }
         if (operation == 1)
+        {
             result = f->service.chmod("/file", 0600);
+        }
         if (operation == 2)
+        {
             result = f->service.chown("/file", 0, 0);
+        }
         if (operation == 3)
+        {
             result = f->service.readlinkat(posix::at_FDCWD, "/file", bytes).status();
+        }
         CHECK(!result && result.message() == "cleanup failed" && f->file.pins == 0 && f->file.releases == 1);
     }
     auto f = std::make_unique<Fixture>();
@@ -250,6 +308,7 @@ void path_cleanup()
     CHECK(!status && status.message() == "mutation failed");
     CHECK(f->file.releases == 2 && f->file.pins == 0);
 }
+
 void directory_descriptors()
 {
     auto f = std::make_unique<Fixture>();
@@ -263,11 +322,17 @@ void directory_descriptors()
         std::array<std::byte, 64> bytes{};
         Status result;
         if (operation == 0)
+        {
             result = f->service.getdents64(fd, bytes).status();
+        }
         if (operation == 1)
+        {
             result = f->service.fchdir(fd);
+        }
         if (operation == 2)
+        {
             result = f->service.openat(fd, "missing", posix::o_RDONLY).status();
+        }
         CHECK(!result && result.code() == StatusCode::io_error && f->description(fd)->offset == 0);
     }
     f->file.fail_query = 0;
@@ -280,6 +345,7 @@ void directory_descriptors()
     CHECK(f->service.fchdir(fd));
     CHECK(f->file.pins == 2);
 }
+
 void namespace_errors()
 {
     for (int operation = 0; operation < 6; ++operation)
@@ -288,19 +354,32 @@ void namespace_errors()
         f->root.fail_lookup_name = "file";
         Status result;
         if (operation == 0)
+        {
             result = f->vfs.stat("/file").status();
+        }
         if (operation == 1)
+        {
             result = f->vfs.read_file("/file").status();
+        }
         if (operation == 2)
+        {
             result = f->vfs.chmod("/file", 0600);
+        }
         if (operation == 3)
+        {
             result = f->vfs.chown("/file", 0, 0);
+        }
         if (operation == 4)
+        {
             result = f->vfs.unlink("/file");
+        }
         if (operation == 5)
+        {
             result = f->vfs.rename("/file", "/missing");
-        CHECK(!result && result.message() == "directory read failed" && f->root.mutations == 0 &&
-              f->file.mutations == 0);
+        }
+        CHECK(
+            !result && result.message() == "directory read failed" && f->root.mutations == 0 && f->file.mutations == 0
+        );
     }
     auto f = std::make_unique<Fixture>();
     f->root.fail_lookup_name = "missing";
@@ -321,11 +400,13 @@ void retained_payload_cleanup()
 {
     // The acquired path hold is consumed once, including an erroring release.
     for (int kind = 0; kind < 4; ++kind)
+    {
         for (bool primary : {false, true})
+        {
             for (bool cleanup : {false, true})
             {
                 auto f = std::make_unique<Fixture>();
-                auto &node = kind == 0 ? f->root : f->file;
+                auto& node = kind == 0 ? f->root : f->file;
                 const auto pins = node.pins, retains = node.retains, releases = node.releases;
                 node.reenter = true;
                 if (kind == 3)
@@ -333,13 +414,28 @@ void retained_payload_cleanup()
                     node.mutation_success = "mutation succeeded";
                     node.cleanup_success = "cleanup succeeded";
                 }
-                if (cleanup) node.fail_release = releases + 1;
+                if (cleanup)
+                {
+                    node.fail_release = releases + 1;
+                }
                 if (primary)
                 {
-                    if (kind == 0) node.fail_list = true;
-                    if (kind == 1) node.fail_read = true;
-                    if (kind == 2) node.fail_query = node.queries + 2; // Resolver query precedes stat query.
-                    if (kind == 3) node.fail_mutation = true;
+                    if (kind == 0)
+                    {
+                        node.fail_list = true;
+                    }
+                    if (kind == 1)
+                    {
+                        node.fail_read = true;
+                    }
+                    if (kind == 2)
+                    {
+                        node.fail_query = node.queries + 2; // Resolver query precedes stat query.
+                    }
+                    if (kind == 3)
+                    {
+                        node.fail_mutation = true;
+                    }
                 }
                 Status observed;
                 if (kind == 0)
@@ -347,9 +443,13 @@ void retained_payload_cleanup()
                     auto result = f->vfs.list("/");
                     observed = result.status();
                     if (result)
-                        CHECK(result.value().count == 1 && result.value().entries[0].name.view() == "file" &&
-                              result.value().entries[0].metadata.type == fs::NodeType::regular &&
-                              result.value().entries[0].metadata.size == 6);
+                    {
+                        CHECK(
+                            result.value().count == 1 && result.value().entries[0].name.view() == "file"
+                            && result.value().entries[0].metadata.type == fs::NodeType::regular
+                            && result.value().entries[0].metadata.size == 6
+                        );
+                    }
                     CHECK(node.listings == 1 && node.callback_checks == 2);
                 }
                 if (kind == 1)
@@ -360,7 +460,9 @@ void retained_payload_cleanup()
                     {
                         CHECK(result.value().size == 6);
                         for (usize i = 0; i < 6; ++i)
+                        {
                             CHECK(result.value().data[i] == static_cast<std::byte>("abcdef"[i]));
+                        }
                     }
                     CHECK(node.reads == 1 && node.callback_checks == 2);
                 }
@@ -368,20 +470,32 @@ void retained_payload_cleanup()
                 {
                     auto result = f->vfs.stat("/file");
                     observed = result.status();
-                    if (result) CHECK(result.value().size == 6 && result.value().type == fs::NodeType::regular);
+                    if (result)
+                    {
+                        CHECK(result.value().size == 6 && result.value().type == fs::NodeType::regular);
+                    }
                 }
-                if (kind == 3) observed = f->vfs.chmod("/file", 0600);
+                if (kind == 3)
+                {
+                    observed = f->vfs.chmod("/file", 0600);
+                }
                 if (primary)
                 {
-                    constexpr std::string_view errors[]{"listing read failed", "file read failed",
-                                                        "metadata read failed", "mutation failed"};
+                    constexpr std::string_view
+                        errors[]{"listing read failed", "file read failed", "metadata read failed", "mutation failed"};
                     CHECK(!observed && observed.message() == errors[kind]);
                 }
-                else if (cleanup) CHECK(!observed && observed.message() == "cleanup failed");
+                else if (cleanup)
+                {
+                    CHECK(!observed && observed.message() == "cleanup failed");
+                }
                 else
                 {
                     CHECK(observed);
-                    if (kind == 3) CHECK(observed.message() == "cleanup succeeded");
+                    if (kind == 3)
+                    {
+                        CHECK(observed.message() == "cleanup succeeded");
+                    }
                 }
                 CHECK(node.retains == retains + 1 && node.releases == releases + 1 && node.pins == pins);
                 CHECK(node.callback_checks >= 1);
@@ -389,6 +503,8 @@ void retained_payload_cleanup()
                 node.fail_query = node.fail_release = 0;
                 CHECK(f->vfs.stat("/file")); // Both failure paths release operation admission.
             }
+        }
+    }
     {
         auto f = std::make_unique<Fixture>();
         f->file.fail_query = f->file.queries + 2;
@@ -427,8 +543,14 @@ void ram_listing_storage()
         CHECK((*children)[i].configure_readonly(name, std::span(data).first(i % 5), 0600 | (i % 8)));
         CHECK((*children)[i].chown(1000 + i, 2000 + i));
         auto attached = root->attach_child((*children)[i]);
-        if (i < fs::max_child_nodes) CHECK(attached);
-        else CHECK(!attached && attached.code() == StatusCode::no_space);
+        if (i < fs::max_child_nodes)
+        {
+            CHECK(attached);
+        }
+        else
+        {
+            CHECK(!attached && attached.code() == StatusCode::no_space);
+        }
     }
     // 64 children exceed one 32-entry page: list() refuses, the VFS returns
     // the first page, and list_from pages through all of them in order.
@@ -441,22 +563,36 @@ void ram_listing_storage()
     {
         auto page = root->list_from(start);
         CHECK(page);
-        for (usize i = 0; i < page.value().count; ++i) paged.push_back(page.value().entries[i]);
+        for (usize i = 0; i < page.value().count; ++i)
+        {
+            paged.push_back(page.value().entries[i]);
+        }
         start += page.value().count;
-        if (page.value().count < page.value().entries.size()) break;
+        if (page.value().count < page.value().entries.size())
+        {
+            break;
+        }
     }
     CHECK(paged.size() == fs::max_child_nodes);
     for (usize i = 0; i < fs::max_child_nodes; ++i)
     {
         char name[16];
         CHECK(std::snprintf(name, sizeof(name), "entry-%02zu", i) > 0);
-        std::vector<const fs::DirectoryEntry *> views{&paged[i]};
-        if (i < fs::directory_listing_capacity) views.push_back(&first_vfs.value().entries[i]);
-        for (const auto *entry : views)
+        std::vector<const fs::DirectoryEntry*> views{&paged[i]};
+        if (i < fs::directory_listing_capacity)
+        {
+            views.push_back(&first_vfs.value().entries[i]);
+        }
+        for (const auto* entry : views)
         {
             CHECK(entry->name.view() == name && entry->metadata.type == fs::NodeType::regular);
-            CHECK(entry->metadata.size == i % 5 && entry->metadata.mode == fs::mode_for(fs::NodeType::regular, 0600 | (i % 8)));
-            CHECK(entry->metadata.uid == 1000 + i && entry->metadata.gid == 2000 + i && entry->metadata.link_count == 1);
+            CHECK(
+                entry->metadata.size == i % 5
+                && entry->metadata.mode == fs::mode_for(fs::NodeType::regular, 0600 | (i % 8))
+            );
+            CHECK(
+                entry->metadata.uid == 1000 + i && entry->metadata.gid == 2000 + i && entry->metadata.link_count == 1
+            );
             CHECK(entry->metadata.block_size == fs::metadata_block_size && entry->metadata.blocks == (i % 5 ? 1u : 0u));
         }
     }
@@ -467,6 +603,7 @@ void ram_listing_storage()
     auto invalid = (*children)[0].list();
     CHECK(!invalid && invalid.status().code() == StatusCode::invalid_argument);
 }
+
 int main()
 {
     descriptors();
@@ -475,6 +612,9 @@ int main()
     namespace_errors();
     retained_payload_cleanup();
     ram_listing_storage();
-    std::puts("PASS checked VFS models: metadata/lookup errors, append/seek offsets, explicit cleanup, cwd pins and no "
-              "mutation after admission failure; retained payload priority/reentry/success status and independent RAM listings 0/64");
+    std::puts(
+        "PASS checked VFS models: metadata/lookup errors, append/seek offsets, explicit cleanup, cwd pins and no "
+        "mutation after admission failure; retained payload priority/reentry/success status and independent RAM "
+        "listings 0/64"
+    );
 }

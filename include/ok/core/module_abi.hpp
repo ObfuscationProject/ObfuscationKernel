@@ -51,7 +51,7 @@ struct NativeModuleContext
     u32 generation{0};
 };
 
-using NativeModuleEntry = Status (*)(NativeModuleContext &context);
+using NativeModuleEntry = Status (*)(NativeModuleContext& context);
 
 // Read from the file bytes before relocation (magic, ABI, size, name, version)
 // and from relocated memory after it (init, exit). Field order is the ABI.
@@ -66,17 +66,23 @@ struct NativeModuleDescriptor
     NativeModuleEntry init;
     NativeModuleEntry exit;
 };
-static_assert(sizeof(NativeModuleDescriptor) == 80 + 2 * sizeof(void *));
+
+static_assert(sizeof(NativeModuleDescriptor) == 80 + 2 * sizeof(void*));
 
 // Kernel calls a module makes while it runs. Each is exported by the kernel.
 // publish_device accounts `object` to the module; the strings must outlive the
 // publication (module rodata does). withdraw_device fails while a consumer
 // holds a reference.
-Status native_module_publish_device(const NativeModuleContext &context, ModuleDeviceClass device_class,
-                                    std::string_view name, std::string_view interface, void *object);
-Status native_module_withdraw_device(const NativeModuleContext &context, std::string_view name);
+Status native_module_publish_device(
+    const NativeModuleContext& context,
+    ModuleDeviceClass device_class,
+    std::string_view name,
+    std::string_view interface,
+    void* object
+);
+Status native_module_withdraw_device(const NativeModuleContext& context, std::string_view name);
 // Console diagnostics from module code (one line per call; a newline is added).
-void native_module_log(const NativeModuleContext &context, std::string_view text);
+void native_module_log(const NativeModuleContext& context, std::string_view text);
 
 } // namespace ok
 
@@ -96,27 +102,31 @@ void native_module_log(const NativeModuleContext &context, std::string_view text
 #define OK_MODULE_EXPORT(symbol) OK_MODULE_EXPORT_ADDRESS(&(symbol))
 // The same for an address expression, e.g. a static_cast selecting one overload.
 #define OK_MODULE_EXPORT_ADDRESS(address)                                                                              \
-    asm volatile(".pushsection .rodata.ok_module_exports,\"a\"\n\t"                                                    \
-                 ".balign " OK_MODULE_STRINGIFY(__SIZEOF_POINTER__) "\n\t"                                             \
-                 ".dc.a " OK_MODULE_ASM_SYMBOL "\n\t"                                                                  \
-                 ".dc.a .Lok_module_export_name%=\n\t"                                                                 \
-                 ".popsection\n\t"                                                                                     \
-                 ".pushsection .rodata.ok_module_export_names,\"a\"\n"                                                 \
-                 ".Lok_module_export_name%=:\n\t"                                                                      \
-                 ".asciz \"" OK_MODULE_ASM_SYMBOL "\"\n\t"                                                             \
-                 ".popsection" ::"i"(address))
+    asm volatile(                                                                                                      \
+        ".pushsection .rodata.ok_module_exports,\"a\"\n\t"                                                             \
+        ".balign " OK_MODULE_STRINGIFY(__SIZEOF_POINTER__) "\n\t"                                                      \
+                                                           ".dc.a " OK_MODULE_ASM_SYMBOL "\n\t"                        \
+                                                           ".dc.a .Lok_module_export_name%=\n\t"                       \
+                                                           ".popsection\n\t"                                           \
+                                                           ".pushsection .rodata.ok_module_export_names,\"a\"\n"       \
+                                                           ".Lok_module_export_name%=:\n\t"                            \
+                                                           ".asciz \"" OK_MODULE_ASM_SYMBOL "\"\n\t"                   \
+                                                           ".popsection" ::"i"(address)                                \
+    )
 
 // For symbols C++ cannot name (vtables of ABI classes): the exact linkage name.
 #define OK_MODULE_EXPORT_NAMED(linkage_name)                                                                           \
     asm volatile(".pushsection .rodata.ok_module_exports,\"a\"\n\t"                                                    \
-                 ".balign " OK_MODULE_STRINGIFY(__SIZEOF_POINTER__) "\n\t"                                             \
-                 ".dc.a " linkage_name "\n\t"                                                                          \
-                 ".dc.a .Lok_module_export_name%=\n\t"                                                                 \
-                 ".popsection\n\t"                                                                                     \
-                 ".pushsection .rodata.ok_module_export_names,\"a\"\n"                                                 \
-                 ".Lok_module_export_name%=:\n\t"                                                                      \
-                 ".asciz \"" linkage_name "\"\n\t"                                                                     \
-                 ".popsection" ::)
+                 ".balign " OK_MODULE_STRINGIFY(                                                                       \
+                     __SIZEOF_POINTER__                                                                                \
+                 ) "\n\t"                                                                                              \
+                   ".dc.a " linkage_name "\n\t"                                                                        \
+                   ".dc.a .Lok_module_export_name%=\n\t"                                                               \
+                   ".popsection\n\t"                                                                                   \
+                   ".pushsection .rodata.ok_module_export_names,\"a\"\n"                                               \
+                   ".Lok_module_export_name%=:\n\t"                                                                    \
+                   ".asciz \"" linkage_name "\"\n\t"                                                                   \
+                   ".popsection" ::)
 
 // The function whose body lists a module's exports. It is never called.
 #define OK_MODULE_EXPORTS() [[gnu::used]] static void ok_module_export_list()
@@ -126,12 +136,12 @@ void native_module_log(const NativeModuleContext &context, std::string_view text
 // required module, at namespace scope.
 #define OK_MODULE_REQUIRES(module_name)                                                                                \
     asm(".pushsection .ok_module_requires,\"\",%progbits\n\t"                                                          \
-        ".asciz \"" module_name "\"\n\t"                                                                             \
+        ".asciz \"" module_name "\"\n\t"                                                                               \
         ".popsection")
 
 // The module descriptor. `init` and `exit` are `ok::Status (ok::NativeModuleContext &)`
 // functions; exit may be nullptr for a module that can never be unloaded.
-#define OK_NATIVE_MODULE(module_name, module_version, init_function, exit_function)                                   \
+#define OK_NATIVE_MODULE(module_name, module_version, init_function, exit_function)                                    \
     extern "C"                                                                                                         \
     {                                                                                                                  \
         [[gnu::used, gnu::section(".ok_module")]] ok::NativeModuleDescriptor ok_native_module_descriptor = {           \

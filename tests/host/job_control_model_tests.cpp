@@ -15,29 +15,46 @@
 using namespace ok;
 namespace job = ok::user::job;
 using Profile = abi::linux_user::Profile;
+
 namespace
 {
 usize checks{};
 usize orphan_cases{};
-#define CHECK(condition) do { ++checks; if (!static_cast<bool>(condition)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 // Linux asm-generic/signal.h and arch/mips/include/uapi/asm/signal.h, by name.
-constexpr std::array<std::string_view, 32> generic_names{"", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS",
-    "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN",
-    "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"};
-constexpr std::array<std::string_view, 32> mips_names{"", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE",
-    "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "USR1", "USR2", "CHLD", "PWR", "WINCH", "URG", "IO", "STOP",
-    "TSTP", "CONT", "TTIN", "TTOU", "VTALRM", "PROF", "XCPU", "XFSZ"};
+constexpr std::array<std::string_view, 32> generic_names{"",      "HUP",  "INT",    "QUIT", "ILL",  "TRAP",   "ABRT",
+                                                         "BUS",   "FPE",  "KILL",   "USR1", "SEGV", "USR2",   "PIPE",
+                                                         "ALRM",  "TERM", "STKFLT", "CHLD", "CONT", "STOP",   "TSTP",
+                                                         "TTIN",  "TTOU", "URG",    "XCPU", "XFSZ", "VTALRM", "PROF",
+                                                         "WINCH", "IO",   "PWR",    "SYS"};
+constexpr std::array<std::string_view, 32> mips_names{"",     "HUP",  "INT",  "QUIT", "ILL",    "TRAP", "ABRT", "EMT",
+                                                      "FPE",  "KILL", "BUS",  "SEGV", "SYS",    "PIPE", "ALRM", "TERM",
+                                                      "USR1", "USR2", "CHLD", "PWR",  "WINCH",  "URG",  "IO",   "STOP",
+                                                      "TSTP", "CONT", "TTIN", "TTOU", "VTALRM", "PROF", "XCPU", "XFSZ"};
 
-u32 named(const std::array<std::string_view, 32> &names, std::string_view name)
+u32 named(const std::array<std::string_view, 32>& names, std::string_view name)
 {
     for (u32 signal = 1; signal < 32; ++signal)
-        if (names[signal] == name) return signal;
+    {
+        if (names[signal] == name)
+        {
+            return signal;
+        }
+    }
     return 0;
 }
 
-void numbering(const job::Numbering &n, const std::array<std::string_view, 32> &names, u32 maximum)
+void numbering(const job::Numbering& n, const std::array<std::string_view, 32>& names, u32 maximum)
 {
     CHECK(n.max == maximum);
     CHECK(n.hup == named(names, "HUP") && n.interrupt == named(names, "INT") && n.quit == named(names, "QUIT"));
@@ -51,16 +68,32 @@ void numbering(const job::Numbering &n, const std::array<std::string_view, 32> &
         // The generic counterpart is the generic signal of the same name.
         CHECK(n.to_generic[signal] == named(generic_names, names[signal]));
         for (u32 other = signal + 1; other < 32; ++other)
+        {
             CHECK(!n.to_generic[signal] || n.to_generic[signal] != n.to_generic[other]);
+        }
         u32 expected_stops = 0;
-        for (auto name : {"STOP", "TSTP", "TTIN", "TTOU"}) expected_stops += names[signal] == name;
+        for (auto name : {"STOP", "TSTP", "TTIN", "TTOU"})
+        {
+            expected_stops += names[signal] == name;
+        }
         CHECK(job::stop_family(n, signal) == (expected_stops == 1));
         const auto action = job::default_action(n, signal);
         if (names[signal] == "CHLD" || names[signal] == "WINCH" || names[signal] == "URG")
+        {
             CHECK(action == job::DefaultAction::ignore);
-        else if (names[signal] == "CONT") CHECK(action == job::DefaultAction::cont);
-        else if (expected_stops) CHECK(action == job::DefaultAction::stop);
-        else CHECK(action == job::DefaultAction::terminate);
+        }
+        else if (names[signal] == "CONT")
+        {
+            CHECK(action == job::DefaultAction::cont);
+        }
+        else if (expected_stops)
+        {
+            CHECK(action == job::DefaultAction::stop);
+        }
+        else
+        {
+            CHECK(action == job::DefaultAction::terminate);
+        }
     }
     for (u32 signal = 32; signal <= maximum + 1; ++signal)
     {
@@ -74,13 +107,14 @@ void translation()
     numbering(job::generic, generic_names, 64);
     numbering(job::mips, mips_names, 128);
     CHECK(&job::native == &job::generic);
-    const std::array<const job::Numbering *, 2> all{&job::generic, &job::mips};
-    const std::array<const std::array<std::string_view, 32> *, 2> names{&generic_names, &mips_names};
+    const std::array<const job::Numbering*, 2> all{&job::generic, &job::mips};
+    const std::array<const std::array<std::string_view, 32>*, 2> names{&generic_names, &mips_names};
     for (usize from = 0; from < all.size(); ++from)
+    {
         for (usize to = 0; to < all.size(); ++to)
         {
-            const auto &source = *all[from];
-            const auto &target = *all[to];
+            const auto& source = *all[from];
+            const auto& target = *all[to];
             CHECK(!job::translate(source, target, 0) && !job::translate(source, target, source.max + 1));
             for (u32 signal = 1; signal <= source.max; ++signal)
             {
@@ -93,17 +127,25 @@ void translation()
                 // Same name on both sides, or no counterpart at all.
                 const auto expected = named(*names[to], (*names[from])[signal]);
                 CHECK(mapped == expected);
-                if (mapped) CHECK(job::translate(target, source, mapped) == signal);
-                if (from == to) CHECK(mapped == signal);
+                if (mapped)
+                {
+                    CHECK(job::translate(target, source, mapped) == signal);
+                }
+                if (from == to)
+                {
+                    CHECK(mapped == signal);
+                }
             }
         }
+    }
     // EMT has no generic counterpart; STKFLT has none on MIPS.
     CHECK(!job::translate(job::mips, job::generic, 7) && !job::translate(job::generic, job::mips, 16));
     CHECK(job::translate(job::generic, job::mips, 20) == 24 && job::translate(job::mips, job::generic, 25) == 18);
     static_assert(job::translate(job::generic, job::mips, 19) == 23);
-    static_assert(&job::linux_numbering<Profile::mips> == &job::mips &&
-                  &job::linux_numbering<Profile::mips64> == &job::mips &&
-                  &job::linux_numbering<Profile::ppc> == &job::generic);
+    static_assert(
+        &job::linux_numbering<Profile::mips> == &job::mips && &job::linux_numbering<Profile::mips64> == &job::mips
+        && &job::linux_numbering<Profile::ppc> == &job::generic
+    );
 }
 
 // Per Linux profile: codec constants, stop classification, the interrupting
@@ -114,27 +156,31 @@ void profile()
     using Actions = user::native::SignalActionCodec<P>;
     using Info = user::native::SignalInfoCodec<P>;
     using Action = sched::SignalAction;
-    const auto &n = job::linux_numbering<P>;
+    const auto& n = job::linux_numbering<P>;
     constexpr bool mips = P == Profile::mips || P == Profile::mips64;
     CHECK(&n == (mips ? &job::mips : &job::generic));
     CHECK(Actions::max_signal == n.max && Info::maximum_signal == n.max);
-    CHECK(Actions::stop_signal == n.stop && Actions::tstp_signal == n.tstp && Actions::ttin_signal == n.ttin &&
-          Actions::ttou_signal == n.ttou && Actions::continue_signal == n.cont && Actions::child_signal == n.child &&
-          Actions::hangup_signal == n.hup && Actions::window_signal == n.window && Actions::urgent_signal == n.urgent);
+    CHECK(
+        Actions::stop_signal == n.stop && Actions::tstp_signal == n.tstp && Actions::ttin_signal == n.ttin
+        && Actions::ttou_signal == n.ttou && Actions::continue_signal == n.cont && Actions::child_signal == n.child
+        && Actions::hangup_signal == n.hup && Actions::window_signal == n.window && Actions::urgent_signal == n.urgent
+    );
     const Action defaulted{}, ignored{Action::ignored_handler}, caught{0x1000};
     for (u32 signal = 1; signal <= n.max; ++signal)
     {
         const auto action = job::default_action(n, signal);
         CHECK(Actions::default_stop(signal) == (action == job::DefaultAction::stop));
-        CHECK(Actions::stop_or_continue(signal) ==
-              (action == job::DefaultAction::stop || action == job::DefaultAction::cont));
+        CHECK(
+            Actions::stop_or_continue(signal)
+            == (action == job::DefaultAction::stop || action == job::DefaultAction::cont)
+        );
         CHECK(Actions::interrupts(signal, caught));
         CHECK(!Actions::interrupts(signal, ignored));
         // A default stop or a default-ignored signal (CONT included) leaves a wait armed.
         CHECK(Actions::interrupts(signal, defaulted) == (action == job::DefaultAction::terminate));
         const sched::PendingSignalInfo kernel{signal, 128, 0, 0};
-        const bool terminal = signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp ||
-            signal == n.ttin || signal == n.ttou || signal == n.cont || signal == n.window;
+        const bool terminal = signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp
+                              || signal == n.ttin || signal == n.ttou || signal == n.cont || signal == n.window;
         CHECK(Info::kernel_terminal_signal(signal) == terminal);
         CHECK(Info::template frame_valid<>(kernel) == (terminal || signal == 14));
     }
@@ -154,13 +200,20 @@ void profile()
             std::array<std::byte, 128> left{}, right{};
             CHECK(Info::encode(report, left) && Info::encode(killed, right));
             for (usize at = 0; at < 128; ++at)
-                if (at < Info::code_offset || at >= Info::code_offset + 4) CHECK(left[at] == right[at]);
+            {
+                if (at < Info::code_offset || at >= Info::code_offset + 4)
+                {
+                    CHECK(left[at] == right[at]);
+                }
+            }
             CHECK(left != right);
             report.signal = n.child + 1;
             CHECK(!Info::valid(report));
         }
     }
-    CHECK(!sched::ChildExitStatus::stopped(n.max + 1).valid(n.max) && !sched::ChildExitStatus::continued(0).valid(n.max));
+    CHECK(
+        !sched::ChildExitStatus::stopped(n.max + 1).valid(n.max) && !sched::ChildExitStatus::continued(0).valid(n.max)
+    );
 }
 
 // Brute-force orphan oracle over every parent, group and session assignment
@@ -174,21 +227,35 @@ struct Assignment
 
 // POSIX 3.266 with Linux's two exclusions: a member whose parent is init, and
 // the `ignored` (exiting) process, never keep the group attached.
-bool oracle_orphaned(const Assignment &a, u64 group, u64 ignored)
+bool oracle_orphaned(const Assignment& a, u64 group, u64 ignored)
 {
     for (u64 member = 1; member <= 5; ++member)
     {
-        if (a.group[member] != group || !a.live[member] || member == ignored) continue;
+        if (a.group[member] != group || !a.live[member] || member == ignored)
+        {
+            continue;
+        }
         const u64 parent = a.parent[member];
-        if (!parent || parent == sched::user_init_pid) continue;
-        if (a.group[parent] != group && a.session[parent] == a.session[member]) return false;
+        if (!parent || parent == sched::user_init_pid)
+        {
+            continue;
+        }
+        if (a.group[parent] != group && a.session[parent] == a.session[member])
+        {
+            return false;
+        }
     }
     return true;
 }
 
-template <usize N> void partitions(std::array<u8, N> &block, usize at, u8 used, auto &&visit)
+template <usize N>
+void partitions(std::array<u8, N>& block, usize at, u8 used, auto&& visit)
 {
-    if (at == N) { visit(block, used); return; }
+    if (at == N)
+    {
+        visit(block, used);
+        return;
+    }
     for (u8 b = 0; b <= used && b < N; ++b)
     {
         block[at] = b;
@@ -200,110 +267,150 @@ void orphan_oracle()
 {
     std::array<u8, 5> group_block{};
     usize assignments = 0;
-    partitions(group_block, 0, 0, [&](const std::array<u8, 5> &groups, u8 group_count) {
-        std::array<u8, 5> session_block{};
-        // A session partition over the groups.
-        auto sessions = [&](auto &&self, usize at, u8 used) -> void {
-            if (at < group_count)
+    partitions(
+        group_block,
+        0,
+        0,
+        [&](const std::array<u8, 5>& groups, u8 group_count)
+        {
+            std::array<u8, 5> session_block{};
+            // A session partition over the groups.
+            auto sessions = [&](auto&& self, usize at, u8 used) -> void
             {
-                for (u8 b = 0; b <= used && b < group_count; ++b)
+                if (at < group_count)
                 {
-                    session_block[at] = b;
-                    self(self, at + 1, b == used ? static_cast<u8>(used + 1) : used);
-                }
-                return;
-            }
-            Assignment a;
-            std::array<u64, 5> group_id{}, session_id{};
-            for (u64 pid = 5; pid >= 1; --pid)
-            {
-                group_id[groups[pid - 1]] = pid;
-                session_id[session_block[groups[pid - 1]]] = pid;
-            }
-            for (u64 pid = 1; pid <= 5; ++pid)
-            {
-                a.group[pid] = group_id[groups[pid - 1]];
-                a.session[pid] = session_id[session_block[groups[pid - 1]]];
-            }
-            std::array<u8, 5> parent_digit{};
-            for (u32 parents = 0; parents < 7776; ++parents)
-            {
-                u32 rest = parents;
-                bool self_parent = false;
-                for (u64 pid = 1; pid <= 5; ++pid)
-                {
-                    parent_digit[pid - 1] = static_cast<u8>(rest % 6);
-                    rest /= 6;
-                    a.parent[pid] = parent_digit[pid - 1];
-                    self_parent = self_parent || a.parent[pid] == pid;
-                }
-                if (self_parent) continue;
-                ++assignments;
-                // Liveness varies with the counter: on every third assignment a pid is dead when its bit is set.
-                for (u64 pid = 1; pid <= 5; ++pid) a.live[pid] = !((assignments >> (pid - 1)) & 1U) || assignments % 3;
-                std::array<sched::JobMember, 5> members{};
-                for (u64 pid = 1; pid <= 5; ++pid)
-                    members[pid - 1] = {pid, a.parent[pid], a.group[pid], a.session[pid], a.live[pid]};
-                for (u64 group = 1; group <= 6; ++group)
-                    for (u64 ignored = 0; ignored <= 5; ++ignored)
+                    for (u8 b = 0; b <= used && b < group_count; ++b)
                     {
-                        const bool model = sched::job_group_orphaned(members, group, ignored, sched::user_init_pid,
-                                                                     [](const sched::JobMember &m) { return m; });
-                        if (model != oracle_orphaned(a, group, ignored))
-                        {
-                            std::fprintf(stderr, "orphan mismatch group=%llu ignored=%llu\n",
-                                         static_cast<unsigned long long>(group),
-                                         static_cast<unsigned long long>(ignored));
-                            std::abort();
-                        }
-                        ++orphan_cases;
+                        session_block[at] = b;
+                        self(self, at + 1, b == used ? static_cast<u8>(used + 1) : used);
                     }
-            }
-        };
-        sessions(sessions, 0, 0);
-    });
+                    return;
+                }
+                Assignment a;
+                std::array<u64, 5> group_id{}, session_id{};
+                for (u64 pid = 5; pid >= 1; --pid)
+                {
+                    group_id[groups[pid - 1]] = pid;
+                    session_id[session_block[groups[pid - 1]]] = pid;
+                }
+                for (u64 pid = 1; pid <= 5; ++pid)
+                {
+                    a.group[pid] = group_id[groups[pid - 1]];
+                    a.session[pid] = session_id[session_block[groups[pid - 1]]];
+                }
+                std::array<u8, 5> parent_digit{};
+                for (u32 parents = 0; parents < 7776; ++parents)
+                {
+                    u32 rest = parents;
+                    bool self_parent = false;
+                    for (u64 pid = 1; pid <= 5; ++pid)
+                    {
+                        parent_digit[pid - 1] = static_cast<u8>(rest % 6);
+                        rest /= 6;
+                        a.parent[pid] = parent_digit[pid - 1];
+                        self_parent = self_parent || a.parent[pid] == pid;
+                    }
+                    if (self_parent)
+                    {
+                        continue;
+                    }
+                    ++assignments;
+                    // Liveness varies with the counter: on every third assignment a pid is dead when its bit is set.
+                    for (u64 pid = 1; pid <= 5; ++pid)
+                    {
+                        a.live[pid] = !((assignments >> (pid - 1)) & 1U) || assignments % 3;
+                    }
+                    std::array<sched::JobMember, 5> members{};
+                    for (u64 pid = 1; pid <= 5; ++pid)
+                    {
+                        members[pid - 1] = {pid, a.parent[pid], a.group[pid], a.session[pid], a.live[pid]};
+                    }
+                    for (u64 group = 1; group <= 6; ++group)
+                    {
+                        for (u64 ignored = 0; ignored <= 5; ++ignored)
+                        {
+                            const bool model = sched::job_group_orphaned(
+                                members,
+                                group,
+                                ignored,
+                                sched::user_init_pid,
+                                [](const sched::JobMember& m) { return m; }
+                            );
+                            if (model != oracle_orphaned(a, group, ignored))
+                            {
+                                std::fprintf(
+                                    stderr,
+                                    "orphan mismatch group=%llu ignored=%llu\n",
+                                    static_cast<unsigned long long>(group),
+                                    static_cast<unsigned long long>(ignored)
+                                );
+                                std::abort();
+                            }
+                            ++orphan_cases;
+                        }
+                    }
+                }
+            };
+            sessions(sessions, 0, 0);
+        }
+    );
     // 358 group/session pairs x 5^5 parent vectors without self-parenting.
     CHECK(assignments == 358U * 3125U);
-    static_assert(sched::job_group_orphaned(std::array<sched::JobMember, 2>{
-        sched::JobMember{2, 3, 2, 1, true}, sched::JobMember{3, 1, 3, 1, true}}, 2, 0, 1,
-        [](const sched::JobMember &m) { return m; }) == false);
+    static_assert(
+        sched::job_group_orphaned(
+            std::array<sched::JobMember, 2>{sched::JobMember{2, 3, 2, 1, true}, sched::JobMember{3, 1, 3, 1, true}},
+            2,
+            0,
+            1,
+            [](const sched::JobMember& m) { return m; }
+        )
+        == false
+    );
 }
 
 struct Fixture
 {
     std::unique_ptr<sched::Scheduler> owned{std::make_unique<sched::Scheduler>()};
-    sched::Scheduler &scheduler{*owned};
+    sched::Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_user_context({0x400000, 0x800000})};
+
     Fixture()
     {
         auto init = scheduler.create_init_process(context);
         CHECK(init && init.value() == sched::user_init_pid);
         CHECK(scheduler.set_runnable(init.value()));
     }
+
     sched::ProcessId fork(sched::ProcessId parent)
     {
         auto child = scheduler.fork_process(parent);
         CHECK(child);
         return child.value();
     }
-    sched::ProcessControlBlock &process(sched::ProcessId pid)
+
+    sched::ProcessControlBlock& process(sched::ProcessId pid)
     {
-        auto *process = scheduler.find(pid);
+        auto* process = scheduler.find(pid);
         CHECK(process);
         return *process;
     }
+
     // The scheduler's answer against the oracle over its actual PCBs.
     void orphan_agrees(sched::ProcessId group, sched::ProcessId ignored = 0)
     {
         bool attached = false;
-        for (const auto &member : scheduler.processes())
+        for (const auto& member : scheduler.processes())
         {
-            if (member.process_group_id() != group || member.pid() == ignored ||
-                member.state() == sched::ProcessState::zombie || member.state() == sched::ProcessState::exited ||
-                member.parent_pid() == sched::user_init_pid) continue;
-            const auto *parent = scheduler.find(member.parent_pid());
-            attached = attached || (parent && parent->process_group_id() != group &&
-                                    parent->session_id() == member.session_id());
+            if (member.process_group_id() != group || member.pid() == ignored
+                || member.state() == sched::ProcessState::zombie || member.state() == sched::ProcessState::exited
+                || member.parent_pid() == sched::user_init_pid)
+            {
+                continue;
+            }
+            const auto* parent = scheduler.find(member.parent_pid());
+            attached =
+                attached
+                || (parent && parent->process_group_id() != group && parent->session_id() == member.session_id());
         }
         CHECK(scheduler.process_group_orphaned(group, ignored) == !attached);
         ++orphan_cases;
@@ -313,7 +420,7 @@ struct Fixture
 void overlay()
 {
     Fixture f;
-    auto &s = f.scheduler;
+    auto& s = f.scheduler;
     const auto shell = f.fork(sched::user_init_pid);
     CHECK(s.create_session(shell));
     const auto job = f.fork(shell);
@@ -338,15 +445,17 @@ void overlay()
     // A parent blocked in a group-selector wait is woken by the stop.
     CHECK(s.set_runnable(shell));
     CHECK(s.activate_thread(shell, shell));
-    auto ticket = s.register_current_wait(sched::ThreadWaitReason::child,
-                                          sched::SchedulerState::child_group_wait_key(job));
+    auto ticket =
+        s.register_current_wait(sched::ThreadWaitReason::child, sched::SchedulerState::child_group_wait_key(job));
     CHECK(ticket);
-    auto *waiter = s.find_thread(shell, shell);
+    auto* waiter = s.find_thread(shell, shell);
     CHECK(waiter && waiter->state == sched::ProcessState::blocked);
     CHECK(s.set_runnable(job));
     CHECK(s.stop_process(job, 19));
-    CHECK(waiter->state != sched::ProcessState::blocked &&
-          waiter->wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(
+        waiter->state != sched::ProcessState::blocked
+        && waiter->wait_registration.completion() == sched::WaitCompletion::ready
+    );
     CHECK((f.process(job).job_control() == sched::JobControlState{19, true, true, false, 0}));
     CHECK(s.stopped_processes() == 1 && s.process_group_has_stopped(job) && !s.process_group_has_stopped(shell));
     // Stopping twice changes nothing; the thread state is never touched.

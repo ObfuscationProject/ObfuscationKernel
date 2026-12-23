@@ -1,15 +1,16 @@
 #pragma once
 
+#include "font.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
-#include "font.hpp"
 
 namespace ok::driver::qemu_virt
 {
 
-template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
+template <uptr FwCfgBase, bool IoPort = false>
+class RamFbConsole
 {
-  public:
+public:
     static bool available()
     {
         initialize();
@@ -22,7 +23,9 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
     static void reclaim()
     {
         if (ready_)
+        {
             static_cast<void>(dma_write(ramfb_selector_, &ramfb_config_, ramfb_config_size));
+        }
     }
 
     static void clear()
@@ -41,7 +44,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         pointer_left_button_ = false;
         gui_delta_x_remainder_ = 0;
         gui_delta_y_remainder_ = 0;
-        for (auto &pixel : pixels_)
+        for (auto& pixel : pixels_)
         {
             pixel = background_color;
         }
@@ -147,11 +150,11 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         restore_pointer();
     }
 
-    static void draw_gui_frame(u32 logical_width, u32 logical_height, const u32 *frame, usize pixel_count)
+    static void draw_gui_frame(u32 logical_width, u32 logical_height, const u32* frame, usize pixel_count)
     {
         initialize();
-        if (!ready_ || logical_width == 0 || logical_height == 0 || frame == nullptr ||
-            pixel_count < static_cast<usize>(logical_width) * logical_height)
+        if (!ready_ || logical_width == 0 || logical_height == 0 || frame == nullptr
+            || pixel_count < static_cast<usize>(logical_width) * logical_height)
         {
             return;
         }
@@ -159,7 +162,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         for (u32 target_y = 0; target_y < framebuffer_height; ++target_y)
         {
             const auto source_y = static_cast<u32>((static_cast<u64>(target_y) * logical_height) / framebuffer_height);
-            const auto *source_row = frame + static_cast<usize>(source_y) * logical_width;
+            const auto* source_row = frame + static_cast<usize>(source_y) * logical_width;
             for (u32 target_x = 0; target_x < framebuffer_width; ++target_x)
             {
                 const auto source_x =
@@ -184,14 +187,22 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
 
     static i32 gui_delta_x(i32 delta_x)
     {
-        return scale_gui_delta(delta_x, static_cast<i32>(ok::driver::framebuffer_width),
-                               static_cast<i32>(framebuffer_width), gui_delta_x_remainder_);
+        return scale_gui_delta(
+            delta_x,
+            static_cast<i32>(ok::driver::framebuffer_width),
+            static_cast<i32>(framebuffer_width),
+            gui_delta_x_remainder_
+        );
     }
 
     static i32 gui_delta_y(i32 delta_y)
     {
-        return scale_gui_delta(delta_y, static_cast<i32>(ok::driver::framebuffer_height),
-                               static_cast<i32>(framebuffer_height), gui_delta_y_remainder_);
+        return scale_gui_delta(
+            delta_y,
+            static_cast<i32>(ok::driver::framebuffer_height),
+            static_cast<i32>(framebuffer_height),
+            gui_delta_y_remainder_
+        );
     }
 
     static i32 gui_pointer_x()
@@ -235,7 +246,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         }
     }
 
-  private:
+private:
     struct DmaAccess
     {
         volatile u32 control;
@@ -284,23 +295,23 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
 
     static constexpr u32 bswap32(u32 value)
     {
-        return ((value & 0x000000ffu) << 24) | ((value & 0x0000ff00u) << 8) |
-               ((value & 0x00ff0000u) >> 8) | ((value & 0xff000000u) >> 24);
+        return ((value & 0x000000ffu) << 24) | ((value & 0x0000ff00u) << 8) | ((value & 0x00ff0000u) >> 8)
+               | ((value & 0xff000000u) >> 24);
     }
 
     static constexpr u64 bswap64(u64 value)
     {
-        return (static_cast<u64>(bswap32(static_cast<u32>(value & 0xffff'ffffull))) << 32) |
-               bswap32(static_cast<u32>((value >> 32) & 0xffff'ffffull));
+        return (static_cast<u64>(bswap32(static_cast<u32>(value & 0xffff'ffffull))) << 32)
+               | bswap32(static_cast<u32>((value >> 32) & 0xffff'ffffull));
     }
 
     static constexpr u32 fourcc(char a, char b, char c, char d)
     {
-        return static_cast<u32>(a) | (static_cast<u32>(b) << 8) | (static_cast<u32>(c) << 16) |
-               (static_cast<u32>(d) << 24);
+        return static_cast<u32>(a) | (static_cast<u32>(b) << 8) | (static_cast<u32>(c) << 16)
+               | (static_cast<u32>(d) << 24);
     }
 
-    static i32 scale_gui_delta(i32 delta, i32 logical_extent, i32 physical_extent, i32 &remainder)
+    static i32 scale_gui_delta(i32 delta, i32 logical_extent, i32 physical_extent, i32& remainder)
     {
         if (physical_extent <= 0)
         {
@@ -312,19 +323,19 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         return scaled;
     }
 
-    static volatile u8 &mmio8(uptr address)
+    static volatile u8& mmio8(uptr address)
     {
-        return *reinterpret_cast<volatile u8 *>(address);
+        return *reinterpret_cast<volatile u8*>(address);
     }
 
-    static volatile u16 &mmio16(uptr address)
+    static volatile u16& mmio16(uptr address)
     {
-        return *reinterpret_cast<volatile u16 *>(address);
+        return *reinterpret_cast<volatile u16*>(address);
     }
 
-    static volatile u64 &mmio64(uptr address)
+    static volatile u64& mmio64(uptr address)
     {
-        return *reinterpret_cast<volatile u64 *>(address);
+        return *reinterpret_cast<volatile u64*>(address);
     }
 
     static void initialize()
@@ -334,7 +345,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
             return;
         }
         initialized_ = true;
-        for (auto &pixel : pixels_)
+        for (auto& pixel : pixels_)
         {
             pixel = background_color;
         }
@@ -404,7 +415,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         }
     }
 
-    static bool find_file(const char *target, u16 &selector)
+    static bool find_file(const char* target, u16& selector)
     {
         fw_cfg_select(fw_cfg_file_dir);
         const u32 count = fw_cfg_read_be32();
@@ -442,7 +453,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         return false;
     }
 
-    static bool dma_write(u16 selector, const void *data, u32 length)
+    static bool dma_write(u16 selector, const void* data, u32 length)
     {
         dma_access_.control = bswap32((static_cast<u32>(selector) << 16) | fw_cfg_dma_select | fw_cfg_dma_write);
         dma_access_.length = bswap32(length);
@@ -493,8 +504,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         {
             for (u32 x = 0; x < pointer_width; ++x)
             {
-                put_pixel(pointer_x_ + x, pointer_y_ + y,
-                          pointer_saved_[static_cast<usize>(y) * pointer_width + x]);
+                put_pixel(pointer_x_ + x, pointer_y_ + y, pointer_saved_[static_cast<usize>(y) * pointer_width + x]);
             }
         }
         pointer_drawn_ = false;
@@ -525,11 +535,13 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
             for (u32 x = 0; x < pointer_width; ++x)
             {
                 const auto index = static_cast<usize>(y) * pointer_width + x;
-                pointer_saved_[index] = pixels_[static_cast<usize>(pointer_y_ + y) * framebuffer_width + pointer_x_ + x];
+                pointer_saved_[index] =
+                    pixels_[static_cast<usize>(pointer_y_ + y) * framebuffer_width + pointer_x_ + x];
                 if (((shape[y] >> (pointer_width - 1 - x)) & 1u) != 0)
                 {
-                    const bool edge = x == 0 || y == 0 || ((shape[y] >> (pointer_width - x)) & 1u) == 0 ||
-                                      y + 1 == pointer_height || ((shape[y + 1] >> (pointer_width - 1 - x)) & 1u) == 0;
+                    const bool edge = x == 0 || y == 0 || ((shape[y] >> (pointer_width - x)) & 1u) == 0
+                                      || y + 1 == pointer_height
+                                      || ((shape[y + 1] >> (pointer_width - 1 - x)) & 1u) == 0;
                     put_pixel(pointer_x_ + x, pointer_y_ + y, edge ? 0xff000000u : fill);
                 }
             }
@@ -542,12 +554,19 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         const u32 origin_x = column * cell_width;
         const u32 origin_y = row * cell_height;
         BitmapFontRenderer::draw_cell(
-            value, origin_x, origin_y, cell_width, cell_height, foreground, background,
+            value,
+            origin_x,
+            origin_y,
+            cell_width,
+            cell_height,
+            foreground,
+            background,
             [](char ch, u32 glyph_y) { return BitmapFontRenderer::glyph_row(ch, glyph_y); },
-            [](u32 x, u32 y, u32 color) { put_pixel(x, y, color); });
+            [](u32 x, u32 y, u32 color) { put_pixel(x, y, color); }
+        );
     }
 
-    static usize append_literal(char *line, usize position, usize capacity, const char *text)
+    static usize append_literal(char* line, usize position, usize capacity, const char* text)
     {
         for (usize i = 0; text[i] != '\0' && position < capacity; ++i)
         {
@@ -556,7 +575,7 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         return position;
     }
 
-    static usize append_unsigned(char *line, usize position, usize capacity, u32 value)
+    static usize append_unsigned(char* line, usize position, usize capacity, u32 value)
     {
         char reversed[10]{};
         usize digits = 0;
@@ -602,8 +621,10 @@ template <uptr FwCfgBase, bool IoPort = false> class RamFbConsole
         if constexpr (IoPort)
         {
             const auto wide_address = static_cast<u64>(address);
-            port_outl(static_cast<u16>(FwCfgBase + 4),
-                      bswap32(static_cast<u32>((wide_address >> 32) & 0xffff'ffffull)));
+            port_outl(
+                static_cast<u16>(FwCfgBase + 4),
+                bswap32(static_cast<u32>((wide_address >> 32) & 0xffff'ffffull))
+            );
             port_outl(static_cast<u16>(FwCfgBase + 8), bswap32(static_cast<u32>(wide_address & 0xffff'ffffull)));
         }
         else

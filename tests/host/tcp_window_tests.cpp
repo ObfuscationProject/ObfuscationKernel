@@ -1,4 +1,5 @@
 #include <ok/net/tcp_endpoints.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -13,63 +14,136 @@ using ok::net::IpAddress;
 namespace
 {
 usize checks{};
-#define CHECK(condition) do { ++checks; if (!(condition)) { \
-    std::fprintf(stderr, "TCP_WINDOW_FAIL line=%d check=%zu: %s\n", __LINE__, checks, #condition); \
-    std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(condition))                                                                                              \
+        {                                                                                                              \
+            std::fprintf(stderr, "TCP_WINDOW_FAIL line=%d check=%zu: %s\n", __LINE__, checks, #condition);             \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 constexpr Endpoint left{{10, 0, 0, 2}, 32001}, right{{10, 0, 0, 3}, 8080};
 const Endpoint left6{IpAddress{Ipv6{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}, 32001};
 const Endpoint right6{IpAddress{Ipv6{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}}, 8080};
+
 struct Packet
 {
-    std::array<std::byte, 1500> bytes{}; usize length{};
-    Bytes view() const { return {bytes.data(), length}; }
-    Tcp parsed() const { auto ip = ipv4(view()); CHECK(ip); auto p = tcp(ip.value()); CHECK(p); return p.value(); }
+    std::array<std::byte, 1500> bytes{};
+    usize length{};
+
+    Bytes view() const
+    {
+        return {bytes.data(), length};
+    }
+
+    Tcp parsed() const
+    {
+        auto ip = ipv4(view());
+        CHECK(ip);
+        auto p = tcp(ip.value());
+        CHECK(p);
+        return p.value();
+    }
 };
+
 Packet peer(TcpFields fields, Bytes payload = {})
 {
-    Packet p; fields.source_port = right.port; fields.destination_port = left.port;
-    auto n = build_tcp(p.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, {}, payload); CHECK(n);
-    p.length = n.value(); return p;
+    Packet p;
+    fields.source_port = right.port;
+    fields.destination_port = left.port;
+    auto n = build_tcp(p.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, {}, payload);
+    CHECK(n);
+    p.length = n.value();
+    return p;
 }
-template <class C> std::optional<Packet> next(C &c, u64 now)
+
+template <class C>
+std::optional<Packet> next(C& c, u64 now)
 {
-    Packet p; auto n = c.prepare(p.bytes, now); CHECK(n);
-    if (!n.value()) return {};
-    p.length = n.value()->length; CHECK(c.complete_transmit(n.value()->token, true, now)); return p;
+    Packet p;
+    auto n = c.prepare(p.bytes, now);
+    CHECK(n);
+    if (!n.value())
+    {
+        return {};
+    }
+    p.length = n.value()->length;
+    CHECK(c.complete_transmit(n.value()->token, true, now));
+    return p;
 }
-template <class C> Packet take(C &c, u64 now) { auto p = next(c, now); CHECK(p); return *p; }
+
+template <class C>
+Packet take(C& c, u64 now)
+{
+    auto p = next(c, now);
+    CHECK(p);
+    return *p;
+}
+
 // Parsed views borrow the packet; kept packets outlive every check.
 std::deque<Packet> kept;
-Tcp seen(const Packet &p) { kept.push_back(p); return kept.back().parsed(); }
-template <class C> void input(C &c, const Packet &p, u64 now) { CHECK(c.receive(p.view(), now)); }
+
+Tcp seen(const Packet& p)
+{
+    kept.push_back(p);
+    return kept.back().parsed();
+}
+
+template <class C>
+void input(C& c, const Packet& p, u64 now)
+{
+    CHECK(c.receive(p.view(), now));
+}
+
 using Big = Connection<16384, 4096, 536>;
 constexpr u32 iss = 1000, irs = 5000;
+
 // Established with the peer advertising `window` and no MSS option (536).
-template <class C> void establish(C &c, u16 window = 60000)
+template <class C>
+void establish(C& c, u16 window = 60000)
 {
-    CHECK(c.active_open(left, right, iss, 0)); take(c, 0);
+    CHECK(c.active_open(left, right, iss, 0));
+    take(c, 0);
     input(c, peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, window}), 100);
     CHECK(seen(take(c, 100)).fields.flags == tcp_ack);
 }
+
 std::vector<std::byte> pattern(usize size, u32 seed = 1)
 {
     std::vector<std::byte> out(size);
-    for (auto &b : out) { seed = seed * 1103515245u + 12345u; b = std::byte{static_cast<u8>(seed >> 16)}; }
+    for (auto& b : out)
+    {
+        seed = seed * 1103515245u + 12345u;
+        b = std::byte{static_cast<u8>(seed >> 16)};
+    }
     return out;
 }
-Packet ack(u32 value, u16 window = 60000) { return peer({0, 0, irs + 1, value, tcp_ack, window}); }
+
+Packet ack(u32 value, u16 window = 60000)
+{
+    return peer({0, 0, irs + 1, value, tcp_ack, window});
+}
+
 // Every segment the connection is willing to send now.
-template <class C> std::vector<Tcp> burst(C &c, u64 now, std::deque<Packet> &store)
+template <class C>
+std::vector<Tcp> burst(C& c, u64 now, std::deque<Packet>& store)
 {
     std::vector<Tcp> out;
-    while (auto p = next(c, now)) { store.push_back(*p); out.push_back(store.back().parsed()); }
+    while (auto p = next(c, now))
+    {
+        store.push_back(*p);
+        out.push_back(store.back().parsed());
+    }
     return out;
 }
 
 void slow_start_and_peer_window()
 {
-    Big c; establish(c);
+    Big c;
+    establish(c);
     const auto data = pattern(16000);
     CHECK(c.write(data).value() == 16000);
     std::deque<Packet> store;
@@ -84,14 +158,19 @@ void slow_start_and_peer_window()
     // Slow start grows by at most one segment per ACK (RFC 5681 section 3.1).
     input(c, ack(iss + 1 + 536), 200);
     CHECK(c.snapshot().congestion_window == 2680 && c.snapshot().in_flight == 1608);
-    for (u32 i = 2; i <= 4; ++i) input(c, ack(iss + 1 + 536 * i), 200);
+    for (u32 i = 2; i <= 4; ++i)
+    {
+        input(c, ack(iss + 1 + 536 * i), 200);
+    }
     CHECK(c.snapshot().congestion_window == 4288 && c.snapshot().in_flight == 0 && !c.snapshot().flight);
     auto second = burst(c, 200, store);
     CHECK(second.size() == 8 && c.snapshot().in_flight == 4288);
     // A small peer window bounds the flight below the congestion window.
-    Big narrow; establish(narrow, 1000);
+    Big narrow;
+    establish(narrow, 1000);
     CHECK(narrow.write(data));
-    store.clear(); auto limited = burst(narrow, 101, store);
+    store.clear();
+    auto limited = burst(narrow, 101, store);
     CHECK(limited.size() == 2 && limited[0].payload.size() == 536 && limited[1].payload.size() == 464);
     CHECK(narrow.snapshot().in_flight == 1000);
     input(narrow, ack(iss + 1 + 536, 1000), 150);
@@ -101,26 +180,45 @@ void slow_start_and_peer_window()
 
 void fast_retransmit_and_recovery()
 {
-    Big c; establish(c);
-    const auto data = pattern(16000, 7); CHECK(c.write(data));
-    std::deque<Packet> store; auto flight = burst(c, 101, store);
-    for (u32 i = 1; i <= 4; ++i) input(c, ack(iss + 1 + 536 * i), 150);
+    Big c;
+    establish(c);
+    const auto data = pattern(16000, 7);
+    CHECK(c.write(data));
+    std::deque<Packet> store;
+    auto flight = burst(c, 101, store);
+    for (u32 i = 1; i <= 4; ++i)
+    {
+        input(c, ack(iss + 1 + 536 * i), 150);
+    }
     flight = burst(c, 150, store);
     CHECK(flight.size() == 8);
     const u32 base = iss + 1 + 2144;
     // Segment base is lost; the peer acknowledges up to it once, then three duplicates.
-    for (int i = 0; i < 2; ++i) input(c, ack(base), 200 + i);
+    for (int i = 0; i < 2; ++i)
+    {
+        input(c, ack(base), 200 + i);
+    }
     CHECK(c.snapshot().duplicate_acks == 2 && !c.snapshot().recovering && !next(c, 202));
     input(c, ack(base), 203);
     CHECK(c.snapshot().recovering && c.snapshot().duplicate_acks == 3);
     const u32 flight_bytes = 8 * 536;
-    CHECK(c.snapshot().slow_start_threshold == flight_bytes / 2 && c.snapshot().congestion_window == flight_bytes / 2 + 3 * 536);
+    CHECK(
+        c.snapshot().slow_start_threshold == flight_bytes / 2
+        && c.snapshot().congestion_window == flight_bytes / 2 + 3 * 536
+    );
     auto retransmitted = seen(take(c, 203));
-    CHECK(retransmitted.fields.sequence == base && retransmitted.payload.size() == 536 && retransmitted.payload[0] == data[2144]);
+    CHECK(
+        retransmitted.fields.sequence == base && retransmitted.payload.size() == 536
+        && retransmitted.payload[0] == data[2144]
+    );
     CHECK(c.snapshot().retransmissions == 0);
     // Further duplicates inflate the window by one segment each and release new data.
     u32 window = c.snapshot().congestion_window;
-    for (int i = 0; i < 4; ++i) { input(c, ack(base), 210 + i); CHECK(c.snapshot().congestion_window == window + 536 * (i + 1)); }
+    for (int i = 0; i < 4; ++i)
+    {
+        input(c, ack(base), 210 + i);
+        CHECK(c.snapshot().congestion_window == window + 536 * (i + 1));
+    }
     auto released = burst(c, 214, store);
     CHECK(!released.empty() && released[0].fields.sequence == iss + 1 + 2144 + 8 * 536);
     // A partial ACK (a second hole) retransmits the next missing segment at once.
@@ -137,9 +235,12 @@ void fast_retransmit_and_recovery()
 
 void timeout_goes_back()
 {
-    Big c; establish(c);
-    const auto data = pattern(8000, 3); CHECK(c.write(data));
-    std::deque<Packet> store; auto flight = burst(c, 101, store);
+    Big c;
+    establish(c);
+    const auto data = pattern(8000, 3);
+    CHECK(c.write(data));
+    std::deque<Packet> store;
+    auto flight = burst(c, 101, store);
     CHECK(flight.size() == 4);
     const u64 deadline = c.snapshot().retransmit_deadline;
     CHECK(deadline == 101 + 1000 && !next(c, deadline - 1));
@@ -152,7 +253,9 @@ void timeout_goes_back()
     input(c, ack(iss + 1 + 536), deadline + 10);
     CHECK(c.snapshot().retransmissions == 0 && c.snapshot().congestion_window == 1072);
     auto resent = burst(c, deadline + 10, store);
-    CHECK(resent.size() == 2 && resent[0].fields.sequence == iss + 1 + 536 && resent[1].fields.sequence == iss + 1 + 1072);
+    CHECK(
+        resent.size() == 2 && resent[0].fields.sequence == iss + 1 + 536 && resent[1].fields.sequence == iss + 1 + 1072
+    );
     // Karn: retransmitted data gives no RTT sample.
     input(c, ack(iss + 1 + 1608), deadline + 500);
     CHECK(c.snapshot().rto_ms == 2000);
@@ -160,18 +263,23 @@ void timeout_goes_back()
 
 void reassembly()
 {
-    Connection<1024, 2048, 536> c; establish(c);
+    Connection<1024, 2048, 536> c;
+    establish(c);
     const auto data = pattern(1500, 9);
-    const auto segment = [&](usize at, usize size, u8 flags = tcp_ack) {
-        return peer({0, 0, irs + 1 + static_cast<u32>(at), iss + 1, flags, 60000}, Bytes{data.data() + at, size}); };
+    const auto segment = [&](usize at, usize size, u8 flags = tcp_ack)
+    { return peer({0, 0, irs + 1 + static_cast<u32>(at), iss + 1, flags, 60000}, Bytes{data.data() + at, size}); };
     // Third, then second segment arrive first; each elicits an immediate duplicate ACK.
     input(c, segment(1000, 500, tcp_ack | tcp_fin), 200);
     auto dup = seen(take(c, 200));
-    CHECK(dup.fields.acknowledgment == irs + 1 && c.snapshot().out_of_order == 500 && c.snapshot().receive_buffered == 0);
-    input(c, segment(500, 500), 201); take(c, 201);
+    CHECK(
+        dup.fields.acknowledgment == irs + 1 && c.snapshot().out_of_order == 500 && c.snapshot().receive_buffered == 0
+    );
+    input(c, segment(500, 500), 201);
+    take(c, 201);
     CHECK(c.snapshot().out_of_order == 1000 && c.snapshot().state == State::established);
     // A retransmitted overlap inside a kept range changes nothing.
-    input(c, segment(600, 100), 202); take(c, 202);
+    input(c, segment(600, 100), 202);
+    take(c, 202);
     CHECK(c.snapshot().out_of_order == 1000);
     // The first segment fills the gap: all bytes and the kept FIN take effect.
     input(c, segment(0, 500), 203);
@@ -182,25 +290,40 @@ void reassembly()
     CHECK(c.read(read).value() == 1500 && read == data);
 
     // More disjoint ranges than records: the excess is dropped, not corrupted.
-    Connection<1024, 4096, 536> d; establish(d);
+    Connection<1024, 4096, 536> d;
+    establish(d);
     const auto many = pattern(4000, 11);
-    const auto piece = [&](usize at) { return peer({0, 0, irs + 1 + static_cast<u32>(at), iss + 1, tcp_ack, 60000},
-                                                   Bytes{many.data() + at, 100}); };
-    for (usize i = 1; i <= 6; ++i) { input(d, piece(i * 200), 300); take(d, 300); }
+    const auto piece = [&](usize at)
+    { return peer({0, 0, irs + 1 + static_cast<u32>(at), iss + 1, tcp_ack, 60000}, Bytes{many.data() + at, 100}); };
+    for (usize i = 1; i <= 6; ++i)
+    {
+        input(d, piece(i * 200), 300);
+        take(d, 300);
+    }
     CHECK(d.snapshot().out_of_order == 400 && d.snapshot().receive_buffered == 0);
-    input(d, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{many.data(), 1300}), 301); take(d, 301);
-    CHECK(d.snapshot().receive_next == irs + 1 + 1300 && d.snapshot().receive_buffered == 1300 && d.snapshot().out_of_order == 0);
+    input(d, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{many.data(), 1300}), 301);
+    take(d, 301);
+    CHECK(
+        d.snapshot().receive_next == irs + 1 + 1300 && d.snapshot().receive_buffered == 1300
+        && d.snapshot().out_of_order == 0
+    );
     std::vector<std::byte> got(1300);
     CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
 }
 
 void zero_window_probe()
 {
-    Big c; establish(c);
-    const auto data = pattern(3000, 5); CHECK(c.write(data));
-    std::deque<Packet> store; burst(c, 101, store);
+    Big c;
+    establish(c);
+    const auto data = pattern(3000, 5);
+    CHECK(c.write(data));
+    std::deque<Packet> store;
+    burst(c, 101, store);
     // The peer takes everything but closes its window.
-    for (u32 i = 1; i <= 3; ++i) input(c, ack(iss + 1 + 536 * i), 150);
+    for (u32 i = 1; i <= 3; ++i)
+    {
+        input(c, ack(iss + 1 + 536 * i), 150);
+    }
     input(c, ack(iss + 1 + 2144, 0), 150);
     CHECK(!c.snapshot().flight && !next(c, 150) && !next(c, 1149));
     auto probe = seen(take(c, 1150));
@@ -211,7 +334,11 @@ void zero_window_probe()
     // The window reopens with the probe byte acknowledged.
     input(c, ack(iss + 1 + 2145, 4096), 2200);
     auto rest = burst(c, 2200, store);
-    usize sent = 0; for (const auto &s : rest) sent += s.payload.size();
+    usize sent = 0;
+    for (const auto& s : rest)
+    {
+        sent += s.payload.size();
+    }
     CHECK(sent == 3000 - 2145 && rest[0].fields.sequence == iss + 1 + 2145);
 }
 
@@ -221,34 +348,56 @@ void ipv6_endpoints()
 {
     Connection<> mixed;
     CHECK(!mixed.active_open(left6, right, 1, 0) && !mixed.active_open(left, right6, 1, 0));
-    Connection<> client; CHECK(client.active_open(left6, right6, 100, 0));
+    Connection<> client;
+    CHECK(client.active_open(left6, right6, 100, 0));
     auto syn = take(client, 0);
     CHECK(ip_version(syn.view()) == 6);
-    auto ip = ipv6(syn.view()); CHECK(ip && ip.value().source == left6.address.ipv6() && ip.value().destination == right6.address.ipv6());
-    auto segment = tcp<Ipv6Family>(ip.value()); CHECK(segment && segment.value().fields.flags == tcp_syn);
+    auto ip = ipv6(syn.view());
+    CHECK(ip && ip.value().source == left6.address.ipv6() && ip.value().destination == right6.address.ipv6());
+    auto segment = tcp<Ipv6Family>(ip.value());
+    CHECK(segment && segment.value().fields.flags == tcp_syn);
     EndpointTable<> table{TableIdentity{77}};
-    auto listener = table.listen(right6, 2); CHECK(listener);
-    struct Iss { Result<u32> operator()(Endpoint, Endpoint) { return u32{9000}; } } iss;
+    auto listener = table.listen(right6, 2);
+    CHECK(listener);
+
+    struct Iss
+    {
+        Result<u32> operator()(Endpoint, Endpoint)
+        {
+            return u32{9000};
+        }
+    } iss;
+
     auto ingested = table.ingest(syn.view(), 1, iss);
     CHECK(ingested && ingested.value().allocated && !ingested.value().dropped);
     // An IPv4 SYN for the same port does not reach the IPv6 listener.
-    Connection<> v4; CHECK(v4.active_open(left, Endpoint{IpAddress{10, 0, 0, 3}, 8080}, 5, 0));
+    Connection<> v4;
+    CHECK(v4.active_open(left, Endpoint{IpAddress{10, 0, 0, 3}, 8080}, 5, 0));
     auto syn4 = take(v4, 0);
-    auto other = table.ingest(syn4.view(), 2, iss); CHECK(other && !other.value().matched && other.value().dropped);
+    auto other = table.ingest(syn4.view(), 2, iss);
+    CHECK(other && !other.value().matched && other.value().dropped);
     std::array<std::byte, EndpointTable<>::packet_capacity> out{};
-    auto prepared = table.prepare(out, 3); CHECK(prepared && prepared.value());
-    auto synack_ip = ipv6({out.data(), prepared.value()->length}); CHECK(synack_ip);
+    auto prepared = table.prepare(out, 3);
+    CHECK(prepared && prepared.value());
+    auto synack_ip = ipv6({out.data(), prepared.value()->length});
+    CHECK(synack_ip);
     auto synack = tcp<Ipv6Family>(synack_ip.value());
     CHECK(synack && synack.value().fields.flags == (tcp_syn | tcp_ack) && synack.value().fields.acknowledgment == 101);
     CHECK(table.complete(prepared.value()->ticket, true, 3));
-    Packet reply; reply.length = prepared.value()->length;
-    for (usize i = 0; i < reply.length; ++i) reply.bytes[i] = out[i];
+    Packet reply;
+    reply.length = prepared.value()->length;
+    for (usize i = 0; i < reply.length; ++i)
+    {
+        reply.bytes[i] = out[i];
+    }
     input(client, reply, 4);
     CHECK(client.snapshot().state == State::established);
     auto final = take(client, 4);
     CHECK(table.ingest(final.view(), 5, iss));
-    auto child = table.accept(listener.value()); CHECK(child);
-    auto state = table.state(child.value()); CHECK(state && state.value().peer == left6 && state.value().local == right6);
+    auto child = table.accept(listener.value());
+    CHECK(child);
+    auto state = table.state(child.value());
+    CHECK(state && state.value().peer == left6 && state.value().local == right6);
     CHECK(state.value().transport.state == State::established);
 }
 
@@ -258,35 +407,69 @@ void lossy_transfer(u32 seed, u32 drop_percent, Endpoint left, Endpoint right)
 {
     Connection<8192, 4096, 536> a, b;
     CHECK(b.passive_open(right, 7000, 0) && a.active_open(left, right, 100, 0));
-    struct Flight { u64 at; bool to_b; Packet packet; };
+
+    struct Flight
+    {
+        u64 at;
+        bool to_b;
+        Packet packet;
+    };
+
     std::deque<Flight> wire;
     u32 random = seed;
-    const auto chance = [&](u32 percent) { random = random * 1664525u + 1013904223u; return (random >> 8) % 100 < percent; };
+    const auto chance = [&](u32 percent)
+    {
+        random = random * 1664525u + 1013904223u;
+        return (random >> 8) % 100 < percent;
+    };
     const auto stream = pattern(30000, seed);
-    usize written = 0; std::vector<std::byte> received; bool closed = false;
+    usize written = 0;
+    std::vector<std::byte> received;
+    bool closed = false;
     u64 now = 0;
-    for (u32 round = 0; round < 200000 && !(b.snapshot().state == State::close_wait && received.size() == stream.size() &&
-         a.snapshot().state == State::fin_wait_2); ++round)
+    for (u32 round = 0; round < 200000
+                        && !(
+                            b.snapshot().state == State::close_wait && received.size() == stream.size()
+                            && a.snapshot().state == State::fin_wait_2
+                        );
+         ++round)
     {
         if (a.snapshot().state == State::established && written < stream.size())
         {
             auto w = a.write(Bytes{stream.data() + written, stream.size() - written});
-            if (w) written += w.value();
+            if (w)
+            {
+                written += w.value();
+            }
         }
-        if (written == stream.size() && !closed && a.snapshot().state == State::established) { CHECK(a.shutdown_write()); closed = true; }
-        for (auto *side : {&a, &b})
+        if (written == stream.size() && !closed && a.snapshot().state == State::established)
+        {
+            CHECK(a.shutdown_write());
+            closed = true;
+        }
+        for (auto* side : {&a, &b})
+        {
             while (auto p = next(*side, now))
             {
-                if (chance(drop_percent)) continue;
+                if (chance(drop_percent))
+                {
+                    continue;
+                }
                 // Reordering: some packets take 5 ms longer.
                 wire.push_back({now + (chance(20) ? 5u : 1u), side == &a, *p});
             }
+        }
         bool moved = false;
         for (usize i = 0; i < wire.size();)
         {
-            if (wire[i].at > now) { ++i; continue; }
-            auto f = wire[i]; wire.erase(wire.begin() + static_cast<long>(i));
-            auto &target = f.to_b ? b : a;
+            if (wire[i].at > now)
+            {
+                ++i;
+                continue;
+            }
+            auto f = wire[i];
+            wire.erase(wire.begin() + static_cast<long>(i));
+            auto& target = f.to_b ? b : a;
             static_cast<void>(target.receive(f.packet.view(), now));
             moved = true;
         }
@@ -294,51 +477,97 @@ void lossy_transfer(u32 seed, u32 drop_percent, Endpoint left, Endpoint right)
         for (;;)
         {
             auto r = b.read(buffer);
-            if (!r || !r.value()) break;
+            if (!r || !r.value())
+            {
+                break;
+            }
             received.insert(received.end(), buffer.begin(), buffer.begin() + static_cast<long>(r.value()));
         }
         if (!moved && wire.empty())
         {
             // Idle: jump to the next timer.
             u64 wake = now + 50;
-            for (auto *side : {&a, &b}) if (side->snapshot().flight) wake = std::min(wake, side->snapshot().retransmit_deadline);
+            for (auto* side : {&a, &b})
+            {
+                if (side->snapshot().flight)
+                {
+                    wake = std::min(wake, side->snapshot().retransmit_deadline);
+                }
+            }
             now = wake > now ? wake : now + 1;
         }
-        else ++now;
+        else
+        {
+            ++now;
+        }
         CHECK(a.snapshot().failure == Failure::none && b.snapshot().failure == Failure::none);
     }
     CHECK(received == stream);
     CHECK(b.snapshot().eof && b.snapshot().state == State::close_wait && a.snapshot().state == State::fin_wait_2);
 }
-}
+} // namespace
 
 // ICMP errors about the connection's own segments, built as a router would
 // send them and parsed back through the classifier and the quote parser.
-template <class Family> struct IcmpReport { Packet packet; IcmpErrorClass error; IcmpQuote<Family> quote; };
+template <class Family>
+struct IcmpReport
+{
+    Packet packet;
+    IcmpErrorClass error;
+    IcmpQuote<Family> quote;
+};
+
 template <class Family = Ipv4Family>
-IcmpReport<Family> icmp_about(const Packet &offending, u8 type, u8 code, u32 rest = 0)
+IcmpReport<Family> icmp_about(const Packet& offending, u8 type, u8 code, u32 rest = 0)
 {
     IcmpReport<Family> r;
     typename Family::Address router{}, local{};
-    if constexpr (Family::version == 4) { router = Ipv4{10, 0, 0, 1}; local = left.address.ipv4(); }
-    else { router = right6.address.ipv6(); router[15] = 1; local = left6.address.ipv6(); }
+    if constexpr (Family::version == 4)
+    {
+        router = Ipv4{10, 0, 0, 1};
+        local = left.address.ipv4();
+    }
+    else
+    {
+        router = right6.address.ipv6();
+        router[15] = 1;
+        local = left6.address.ipv6();
+    }
     auto n = build_icmp_error<Family>(r.packet.bytes, router, local, 7, type, code, rest, offending.view());
-    CHECK(n); r.packet.length = n.value();
+    CHECK(n);
+    r.packet.length = n.value();
     Result<Icmp> message = Status::invalid_argument("unparsed");
-    if constexpr (Family::version == 4) { auto ip = ipv4(r.packet.view()); CHECK(ip); message = icmp<Family>(ip.value()); }
-    else { auto ip = ipv6(r.packet.view()); CHECK(ip); message = icmp<Family>(ip.value()); }
+    if constexpr (Family::version == 4)
+    {
+        auto ip = ipv4(r.packet.view());
+        CHECK(ip);
+        message = icmp<Family>(ip.value());
+    }
+    else
+    {
+        auto ip = ipv6(r.packet.view());
+        CHECK(ip);
+        message = icmp<Family>(ip.value());
+    }
     CHECK(message);
     r.error = classify_icmp_error<Family>(message.value());
-    auto quote = icmp_quote<Family>(message.value()); CHECK(quote); r.quote = quote.value();
+    auto quote = icmp_quote<Family>(message.value());
+    CHECK(quote);
+    r.quote = quote.value();
     return r;
 }
+
 // Every retransmission until the connection gives up.
-template <class C> void exhaust(C &c)
+template <class C>
+void exhaust(C& c)
 {
     for (usize i = 0; i < 64 && c.snapshot().state != State::closed; ++i)
     {
         const u64 now = c.snapshot().retransmit_deadline;
-        CHECK(c.tick(now)); while (next(c, now)) {}
+        CHECK(c.tick(now));
+        while (next(c, now))
+        {
+        }
     }
     CHECK(c.snapshot().state == State::closed);
 }
@@ -348,98 +577,159 @@ void icmp_errors()
     using K = IcmpErrorKind;
     // A hard error during the handshake ends it with that failure.
     {
-        Big c; CHECK(c.active_open(left, right, iss, 0)); const auto syn = take(c, 0);
+        Big c;
+        CHECK(c.active_open(left, right, iss, 0));
+        const auto syn = take(c, 0);
         const auto r = icmp_about(syn, icmpv4::unreachable, icmpv4::port_unreachable);
         CHECK(r.error.kind == K::refused && r.error.hard && r.quote.protocol == 6 && r.quote.sequence == iss);
         CHECK(r.quote.source == left.address.ipv4() && r.quote.destination == right.address.ipv4());
         CHECK(r.quote.source_port == left.port && r.quote.destination_port == right.port);
         // A quoted sequence outside [SND.UNA, SND.MAX) is not this connection's.
-        auto stale = c.icmp_error(r.error, iss + 1, 5); CHECK(stale && !stale.value());
+        auto stale = c.icmp_error(r.error, iss + 1, 5);
+        CHECK(stale && !stale.value());
         CHECK(c.snapshot().state == State::syn_sent);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 5); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 5);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().state == State::closed && c.snapshot().failure == Failure::refused);
-        auto closed = c.icmp_error(r.error, iss, 6); CHECK(closed && !closed.value());
+        auto closed = c.icmp_error(r.error, iss, 6);
+        CHECK(closed && !closed.value());
         // Reported once (sock_error); the failure itself stays.
         CHECK(c.snapshot().error_pending && c.take_error() == Failure::refused);
-        CHECK(!c.snapshot().error_pending && c.take_error(true) == Failure::none && c.snapshot().failure == Failure::refused);
+        CHECK(
+            !c.snapshot().error_pending && c.take_error(true) == Failure::none
+            && c.snapshot().failure == Failure::refused
+        );
     }
     // A soft error is remembered and named when the handshake times out.
     {
-        Big c; CHECK(c.active_open(left, right, iss, 0)); const auto syn = take(c, 0);
+        Big c;
+        CHECK(c.active_open(left, right, iss, 0));
+        const auto syn = take(c, 0);
         const auto r = icmp_about(syn, icmpv4::unreachable, icmpv4::host_unreachable);
         CHECK(r.error.kind == K::host_unreachable && !r.error.hard);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 5); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 5);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().state == State::syn_sent);
-        exhaust(c); CHECK(c.snapshot().failure == Failure::host_unreachable);
+        exhaust(c);
+        CHECK(c.snapshot().failure == Failure::host_unreachable);
     }
     // Established, a hard error is only remembered and acknowledged progress forgets it.
     {
-        Big c; establish(c);
-        const auto data = pattern(1000, 5); CHECK(c.write(data));
-        std::deque<Packet> store; CHECK(burst(c, 101, store).size() == 2);
+        Big c;
+        establish(c);
+        const auto data = pattern(1000, 5);
+        CHECK(c.write(data));
+        std::deque<Packet> store;
+        CHECK(burst(c, 101, store).size() == 2);
         const auto r = icmp_about(store.front(), icmpv4::unreachable, icmpv4::port_unreachable);
         CHECK(r.quote.sequence == iss + 1);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 110); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 110);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().state == State::established && c.snapshot().failure == Failure::none);
         input(c, ack(iss + 1 + 536), 120);
-        exhaust(c); CHECK(c.snapshot().failure == Failure::timed_out);
+        exhaust(c);
+        CHECK(c.snapshot().failure == Failure::timed_out);
     }
     {
-        Big c; establish(c);
-        const auto data = pattern(1000, 5); CHECK(c.write(data));
-        std::deque<Packet> store; CHECK(burst(c, 101, store).size() == 2);
+        Big c;
+        establish(c);
+        const auto data = pattern(1000, 5);
+        CHECK(c.write(data));
+        std::deque<Packet> store;
+        CHECK(burst(c, 101, store).size() == 2);
         const auto r = icmp_about(store.back(), icmpv4::time_exceeded, 0);
         CHECK(r.error.kind == K::host_unreachable && !r.error.hard && r.quote.sequence == iss + 1 + 536);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 110); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 110);
+        CHECK(taken && taken.value());
         // SO_ERROR takes a soft error (sk_err_soft); a read does not.
         CHECK(!c.snapshot().error_pending && c.take_error() == Failure::none);
         CHECK(c.take_error(true) == Failure::host_unreachable && c.take_error(true) == Failure::none);
-        taken = c.icmp_error(r.error, r.quote.sequence, 111); CHECK(taken && taken.value());
-        exhaust(c); CHECK(c.snapshot().failure == Failure::host_unreachable && c.snapshot().error_pending);
+        taken = c.icmp_error(r.error, r.quote.sequence, 111);
+        CHECK(taken && taken.value());
+        exhaust(c);
+        CHECK(c.snapshot().failure == Failure::host_unreachable && c.snapshot().error_pending);
     }
     // Fragmentation needed lowers the segment size and resends the head at it.
     {
-        Connection<16384, 4096, 1460> c; CHECK(c.active_open(left, right, iss, 0)); take(c, 0);
+        Connection<16384, 4096, 1460> c;
+        CHECK(c.active_open(left, right, iss, 0));
+        take(c, 0);
         const std::array<std::byte, 4> mss{std::byte{2}, std::byte{4}, std::byte{0x05}, std::byte{0xb4}};
-        Packet synack; TcpFields fields{0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000};
-        fields.source_port = right.port; fields.destination_port = left.port;
-        auto n = build_tcp(synack.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, Bytes{mss.data(), mss.size()}, {});
-        CHECK(n); synack.length = n.value();
-        input(c, synack, 100); take(c, 100);
+        Packet synack;
+        TcpFields fields{0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000};
+        fields.source_port = right.port;
+        fields.destination_port = left.port;
+        auto n = build_tcp(
+            synack.bytes,
+            right.address.ipv4(),
+            left.address.ipv4(),
+            10,
+            64,
+            fields,
+            Bytes{mss.data(), mss.size()},
+            {}
+        );
+        CHECK(n);
+        synack.length = n.value();
+        input(c, synack, 100);
+        take(c, 100);
         CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 1460);
-        const auto data = pattern(3000, 6); CHECK(c.write(data));
-        std::deque<Packet> store; auto flight = burst(c, 101, store);
+        const auto data = pattern(3000, 6);
+        CHECK(c.write(data));
+        std::deque<Packet> store;
+        auto flight = burst(c, 101, store);
         CHECK(flight.size() >= 2 && flight[0].payload.size() == 1460);
         const auto r = icmp_about(store.front(), icmpv4::unreachable, 4, 1000);
         CHECK(r.error.kind == K::mtu && r.error.mtu == 1000);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 110); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 110);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().peer_mss == 960 && c.snapshot().state == State::established);
         const auto resent = seen(take(c, 111));
         CHECK(resent.fields.sequence == iss + 1 && resent.payload.size() == 960);
         // A report below the IPv4 minimum is clamped to 576.
-        taken = c.icmp_error({K::mtu, false, 68}, iss + 1, 112); CHECK(taken && taken.value());
+        taken = c.icmp_error({K::mtu, false, 68}, iss + 1, 112);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().peer_mss == 536);
     }
     // A path MTU learned during the handshake survives the SYN-ACK's MSS option.
     {
-        Connection<16384, 4096, 1460> c; CHECK(c.active_open(left, right, iss, 0)); const auto syn = take(c, 0);
+        Connection<16384, 4096, 1460> c;
+        CHECK(c.active_open(left, right, iss, 0));
+        const auto syn = take(c, 0);
         const auto r = icmp_about(syn, icmpv4::unreachable, 4, 1000);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 5); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 5);
+        CHECK(taken && taken.value());
         const std::array<std::byte, 4> mss{std::byte{2}, std::byte{4}, std::byte{0x05}, std::byte{0xb4}};
-        Packet synack; TcpFields fields{0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000};
-        fields.source_port = right.port; fields.destination_port = left.port;
-        auto n = build_tcp(synack.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, Bytes{mss.data(), mss.size()}, {});
-        CHECK(n); synack.length = n.value();
-        input(c, synack, 100); take(c, 100);
+        Packet synack;
+        TcpFields fields{0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000};
+        fields.source_port = right.port;
+        fields.destination_port = left.port;
+        auto n = build_tcp(
+            synack.bytes,
+            right.address.ipv4(),
+            left.address.ipv4(),
+            10,
+            64,
+            fields,
+            Bytes{mss.data(), mss.size()},
+            {}
+        );
+        CHECK(n);
+        synack.length = n.value();
+        input(c, synack, 100);
+        take(c, 100);
         CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 960);
     }
     // IPv6: port unreachable refuses the handshake; parameter problem is hard too.
     {
-        Connection<> c; CHECK(c.active_open(left6, right6, iss, 0)); const auto syn = take(c, 0);
+        Connection<> c;
+        CHECK(c.active_open(left6, right6, iss, 0));
+        const auto syn = take(c, 0);
         const auto r = icmp_about<Ipv6Family>(syn, icmpv6::unreachable, icmpv6::port_unreachable);
         CHECK(r.error.kind == K::refused && r.error.hard && r.quote.protocol == 6 && r.quote.sequence == iss);
         CHECK(r.quote.source == left6.address.ipv6() && r.quote.destination_port == right6.port);
-        auto taken = c.icmp_error(r.error, r.quote.sequence, 5); CHECK(taken && taken.value());
+        auto taken = c.icmp_error(r.error, r.quote.sequence, 5);
+        CHECK(taken && taken.value());
         CHECK(c.snapshot().state == State::closed && c.snapshot().failure == Failure::refused);
         const auto p = icmp_about<Ipv6Family>(syn, icmpv6::parameter_problem, 0);
         CHECK(p.error.kind == K::protocol && p.error.hard);
@@ -449,12 +739,24 @@ void icmp_errors()
         CHECK(odd.error.kind == K::protocol && !odd.error.hard);
     }
     // The classifier's IPv4 table (Linux icmp_err_convert).
-    const std::array<std::pair<K, bool>, 16> table{{
-        {K::network_unreachable, false}, {K::host_unreachable, false}, {K::refused, true}, {K::refused, true},
-        {K::mtu, false}, {K::host_unreachable, false}, {K::network_unreachable, true}, {K::host_unreachable, true},
-        {K::host_unreachable, true}, {K::network_unreachable, true}, {K::host_unreachable, true},
-        {K::network_unreachable, false}, {K::host_unreachable, false}, {K::host_unreachable, true},
-        {K::host_unreachable, true}, {K::host_unreachable, true}}};
+    const std::array<std::pair<K, bool>, 16> table{
+        {{K::network_unreachable, false},
+         {K::host_unreachable, false},
+         {K::refused, true},
+         {K::refused, true},
+         {K::mtu, false},
+         {K::host_unreachable, false},
+         {K::network_unreachable, true},
+         {K::host_unreachable, true},
+         {K::host_unreachable, true},
+         {K::network_unreachable, true},
+         {K::host_unreachable, true},
+         {K::network_unreachable, false},
+         {K::host_unreachable, false},
+         {K::host_unreachable, true},
+         {K::host_unreachable, true},
+         {K::host_unreachable, true}}
+    };
     for (u8 code = 0; code < table.size(); ++code)
     {
         const auto e = classify_icmp_error<Ipv4Family>(Icmp{icmpv4::unreachable, code, 0, {}, {}});
@@ -471,9 +773,15 @@ int main()
     reassembly();
     zero_window_probe();
     lossy_transfer(1, 0, left, right);
-    for (u32 seed = 2; seed < 12; ++seed) lossy_transfer(seed, 10, left, right);
+    for (u32 seed = 2; seed < 12; ++seed)
+    {
+        lossy_transfer(seed, 10, left, right);
+    }
     lossy_transfer(99, 25, left, right);
-    for (u32 seed = 20; seed < 24; ++seed) lossy_transfer(seed, 10, left6, right6);
+    for (u32 seed = 20; seed < 24; ++seed)
+    {
+        lossy_transfer(seed, 10, left6, right6);
+    }
     ipv6_endpoints();
     icmp_errors();
     std::printf("PASS tcp window scope=model checks=%zu\n", checks);

@@ -12,34 +12,48 @@ namespace ok::memory
 // pages, object accounts count bytes. `limit == 0` means unlimited.
 class ChargeAccount final : private NonCopyable
 {
-  public:
+public:
     constexpr ChargeAccount() = default;
-    explicit constexpr ChargeAccount(usize limit) : limit_(limit)
+
+    explicit constexpr ChargeAccount(usize limit)
+        : limit_(limit)
     {
     }
 
     Status charge(usize units)
     {
         if (units > ~usize{0} - used_)
+        {
             return Status{StatusCode::overflow, "charge counter overflow"};
+        }
         if (limit_ != 0 && used_ + units > limit_)
+        {
             return Status{StatusCode::no_memory, "charge account quota exhausted"};
+        }
         used_ += units;
         if (used_ > peak_)
+        {
             peak_ = used_;
+        }
         return Status::success();
     }
+
     bool uncharge(usize units)
     {
         if (units > used_)
+        {
             return false;
+        }
         used_ -= units;
         return true;
     }
+
     Status set_limit(usize limit)
     {
         if (limit != 0 && limit < used_)
+        {
             return Status{StatusCode::busy, "quota below current usage"};
+        }
         limit_ = limit;
         return Status::success();
     }
@@ -48,16 +62,18 @@ class ChargeAccount final : private NonCopyable
     {
         return used_;
     }
+
     [[nodiscard]] usize limit() const
     {
         return limit_;
     }
+
     [[nodiscard]] usize peak() const
     {
         return peak_;
     }
 
-  private:
+private:
     usize limit_{0};
     usize used_{0};
     usize peak_{0};

@@ -1,6 +1,7 @@
+#include <ok/fs/ext4/mount.hpp>
 #include "ext4_owned_support.hpp"
 #include "ext4_realtime_model.hpp"
-#include <ok/fs/ext4/mount.hpp>
+
 #include <memory>
 
 using namespace ok;
@@ -11,7 +12,16 @@ namespace
 {
 using Owner = Ext4OwnedTransaction<1, 8>;
 usize checks{};
-#define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr, "source directory transaction:%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            std::fprintf(stderr, "source directory transaction:%d: %s\n", __LINE__, #x);                               \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 Bytes dirty(Bytes image)
 {
@@ -20,7 +30,7 @@ Bytes dirty(Bytes image)
     return image;
 }
 
-u32 source_inode(const Bytes &image)
+u32 source_inode(const Bytes& image)
 {
     Disk disk(image);
     Ext4ReplayPreview<4, 2> view(false, false, Ext4ReplayPolicy::directory_rename);
@@ -30,7 +40,7 @@ u32 source_inode(const Bytes &image)
     return result.value();
 }
 
-void verify_directory(const Bytes &image, u32 source)
+void verify_directory(const Bytes& image, u32 source)
 {
     Disk disk(image);
     Ext4ReplayPreview<4, 2> view(false, false, Ext4ReplayPolicy::directory_rename);
@@ -43,7 +53,7 @@ void verify_directory(const Bytes &image, u32 source)
     CHECK(!disk.writes && !disk.flushes);
 }
 
-void run(const Bytes &clean, const std::filesystem::path &out)
+void run(const Bytes& clean, const std::filesystem::path& out)
 {
     const auto original = dirty(clean);
     const u32 source = source_inode(original);
@@ -56,8 +66,10 @@ void run(const Bytes &clean, const std::filesystem::path &out)
         auto corrupted = original;
         w32(corrupted, root_block + 12, wrong_ancestor);
         directory_crc(corrupted, 2, root_block);
-        Disk rejected(corrupted); Owner::Registry local_registry;
-        auto local_key = local_registry.register_device(rejected, 120 + wrong_ancestor); CHECK(local_key);
+        Disk rejected(corrupted);
+        Owner::Registry local_registry;
+        auto local_key = local_registry.register_device(rejected, 120 + wrong_ancestor);
+        CHECK(local_key);
         auto local_owner = std::make_unique<Owner>(true);
         CHECK(local_owner->open(local_registry, local_key.value(), {0, corrupted.size() / 512}));
         const auto refusal = local_owner->prepare_rename(update);
@@ -67,8 +79,10 @@ void run(const Bytes &clean, const std::filesystem::path &out)
     }
     for (u32 drift : {u32{0}, u32{1}, u32{2}, u32{3}})
     {
-        Disk drifted(original); Owner::Registry local_registry;
-        auto local_key = local_registry.register_device(drifted, 141); CHECK(local_key);
+        Disk drifted(original);
+        Owner::Registry local_registry;
+        auto local_key = local_registry.register_device(drifted, 141);
+        CHECK(local_key);
         auto local_owner = std::make_unique<Owner>(true);
         CHECK(local_owner->open(local_registry, local_key.value(), {0, original.size() / 512}));
         CHECK(local_owner->prepare_rename(update));
@@ -95,8 +109,10 @@ void run(const Bytes &clean, const std::filesystem::path &out)
         CHECK(!drifted.writes && !drifted.flushes);
         CHECK(drifted.durable == original);
     }
-    Disk disk(original); Owner::Registry registry;
-    auto key = registry.register_device(disk, 81); CHECK(key);
+    Disk disk(original);
+    Owner::Registry registry;
+    auto key = registry.register_device(disk, 81);
+    CHECK(key);
     auto owner = std::make_unique<Owner>(true);
     CHECK(owner->open(registry, key.value(), {0, original.size() / 512}));
     CHECK(owner->prepare_rename(update));
@@ -110,8 +126,13 @@ void run(const Bytes &clean, const std::filesystem::path &out)
     save(out / "completed-directory-rename.img", final);
     CHECK(r16(final, slot + 26) == r16(original, slot + 26));
     CHECK(r16(final, inode_offset(final, 2) + 26) == r16(original, inode_offset(original, 2) + 26));
-    CHECK(std::equal(original.begin() + source_block * 1024, original.begin() + (source_block + 1) * 1024,
-                     final.begin() + source_block * 1024));
+    CHECK(
+        std::equal(
+            original.begin() + source_block * 1024,
+            original.begin() + (source_block + 1) * 1024,
+            final.begin() + source_block * 1024
+        )
+    );
     verify_directory(final, source);
     Disk replay(logged);
     auto completion = std::make_unique<Ext4RecoveryCompletion<4, 2>>(false, true, Ext4ReplayPolicy::directory_rename);
@@ -119,8 +140,10 @@ void run(const Bytes &clean, const std::filesystem::path &out)
     CHECK(replay.durable == final);
     for (usize prefix = 1; prefix <= 3; ++prefix)
     {
-        Disk restart(original); Owner::Registry local_registry;
-        auto local_key = local_registry.register_device(restart, u32(90 + prefix)); CHECK(local_key);
+        Disk restart(original);
+        Owner::Registry local_registry;
+        auto local_key = local_registry.register_device(restart, u32(90 + prefix));
+        CHECK(local_key);
         auto local_owner = std::make_unique<Owner>(true);
         CHECK(local_owner->open(local_registry, local_key.value(), {0, original.size() / 512}));
         CHECK(local_owner->prepare_rename(update) && local_owner->commit());
@@ -133,8 +156,10 @@ void run(const Bytes &clean, const std::filesystem::path &out)
         CHECK(recovered.durable == final);
     }
     {
-        Disk changed(original); Owner::Registry local_registry;
-        auto local_key = local_registry.register_device(changed, 101); CHECK(local_key);
+        Disk changed(original);
+        Owner::Registry local_registry;
+        auto local_key = local_registry.register_device(changed, 101);
+        CHECK(local_key);
         auto local_owner = std::make_unique<Owner>(true);
         CHECK(local_owner->open(local_registry, local_key.value(), {0, original.size() / 512}));
         CHECK(local_owner->prepare_rename(update));
@@ -143,34 +168,41 @@ void run(const Bytes &clean, const std::filesystem::path &out)
         CHECK(!changed.writes && !changed.flushes);
     }
     {
-        Disk mounted_disk(original); Ext4MountedMetadata<1>::Registry local_registry;
-        auto local_key = local_registry.register_device(mounted_disk, 111); CHECK(local_key);
+        Disk mounted_disk(original);
+        Ext4MountedMetadata<1>::Registry local_registry;
+        auto local_key = local_registry.register_device(mounted_disk, 111);
+        CHECK(local_key);
         auto mount = std::make_unique<Ext4MountedMetadata<1>>(Ext4MountedPolicy::ordered_data_dirty_noatime);
         CHECK(mount->mount(local_registry, local_key.value(), {0, original.size() / 512}));
-        auto *root = mount->root(); CHECK(root);
-        auto inbox = root->lookup_child("inbox"); CHECK(inbox);
-        auto child = inbox.value()->lookup_child("note.txt"); CHECK(child);
+        auto* root = mount->root();
+        CHECK(root);
+        auto inbox = root->lookup_child("inbox");
+        CHECK(inbox);
+        auto child = inbox.value()->lookup_child("note.txt");
+        CHECK(child);
         const auto child_inode = child.value()->query_metadata().value().attributes.inode;
         CHECK(root->rename("inbox", *root, "archived-inbox"));
         CHECK(root->lookup_child("inbox").status().code() == StatusCode::not_found);
-        auto renamed = root->lookup_child("archived-inbox"); CHECK(renamed && renamed.value() == inbox.value());
+        auto renamed = root->lookup_child("archived-inbox");
+        CHECK(renamed && renamed.value() == inbox.value());
         CHECK(renamed.value()->query_metadata().value().attributes.inode == source);
         CHECK(child.value()->query_metadata().value().attributes.inode == child_inode);
         CHECK(renamed.value()->lookup_child("note.txt").value() == child.value());
-        const auto path = inbox.value()->directory_path(*root); CHECK(path && path.value().view() == "/archived-inbox");
+        const auto path = inbox.value()->directory_path(*root);
+        CHECK(path && path.value().view() == "/archived-inbox");
         save(out / "mounted-directory-rename.img", mounted_disk.durable);
     }
 }
 } // namespace
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     CHECK(argc == 3);
-    std::ifstream input(argv[1], std::ios::binary); CHECK(input);
+    std::ifstream input(argv[1], std::ios::binary);
+    CHECK(input);
     const Bytes original((std::istreambuf_iterator<char>(input)), {});
     CHECK(original.size() == 32 * 1024 * 1024);
-    ok::testing::ext4_clock::set({{1700000222, 123456789}, {222, 1}, 1,
-        time::RealtimeOrigin::administrator_software});
+    ok::testing::ext4_clock::set({{1700000222, 123456789}, {222, 1}, 1, time::RealtimeOrigin::administrator_software});
     run(original, argv[2]);
     std::printf("EXT4_RENAME_PREIMAGE_REPAIR_TRANSACTION_MODEL_PASS checks=%zu\n", checks);
     return 0;

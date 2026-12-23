@@ -13,14 +13,17 @@ namespace ok::time
     constexpr u64 second = 1000000000;
     constexpr u64 maximum = ~u64{0};
     if (!frequency)
+    {
         return 0;
+    }
     const u64 seconds = ticks / frequency;
     const u64 fraction = ticks % frequency;
     if (seconds > maximum / second)
+    {
         return maximum;
+    }
     // fraction * second fits while the frequency is below 2^64 / 10^9 Hz.
-    const u64 part = frequency <= maximum / second ? fraction * second / frequency
-                                                   : fraction / (frequency / second);
+    const u64 part = frequency <= maximum / second ? fraction * second / frequency : fraction / (frequency / second);
     return seconds * second > maximum - part ? maximum : seconds * second + part;
 }
 
@@ -32,7 +35,7 @@ namespace ok::time
 // Recording is constant time and allocates nothing.
 class LatencyHistogram
 {
-  public:
+public:
     static constexpr unsigned sub_buckets = 8;
     static constexpr unsigned maximum_exponent = 31;
     static constexpr usize bucket_count = sub_buckets + (maximum_exponent - 2) * sub_buckets;
@@ -41,23 +44,46 @@ class LatencyHistogram
     {
         ++buckets_[index(nanoseconds)];
         if (!count_ || nanoseconds < minimum_)
+        {
             minimum_ = nanoseconds;
+        }
         if (nanoseconds > maximum_)
+        {
             maximum_ = nanoseconds;
+        }
         total_ = nanoseconds > ~u64{0} - total_ ? ~u64{0} : total_ + nanoseconds;
         ++count_;
     }
-    [[nodiscard]] constexpr usize count() const { return count_; }
-    [[nodiscard]] constexpr u64 minimum() const { return minimum_; }
-    [[nodiscard]] constexpr u64 maximum() const { return maximum_; }
-    [[nodiscard]] constexpr u64 mean() const { return count_ ? total_ / count_ : 0; }
+
+    [[nodiscard]] constexpr usize count() const
+    {
+        return count_;
+    }
+
+    [[nodiscard]] constexpr u64 minimum() const
+    {
+        return minimum_;
+    }
+
+    [[nodiscard]] constexpr u64 maximum() const
+    {
+        return maximum_;
+    }
+
+    [[nodiscard]] constexpr u64 mean() const
+    {
+        return count_ ? total_ / count_ : 0;
+    }
+
     // The upper bound of the bucket holding the sample of rank
     // ceil(count * per_mille / 1000), clamped to the recorded range; zero
     // when empty.
     [[nodiscard]] constexpr u64 percentile(unsigned per_mille) const
     {
         if (!count_)
+        {
             return 0;
+        }
         const u64 rank = (static_cast<u64>(count_) * per_mille + 999) / 1000;
         u64 seen = 0;
         for (usize bucket = 0; bucket < bucket_count; ++bucket)
@@ -71,32 +97,44 @@ class LatencyHistogram
         }
         return maximum_;
     }
+
     [[nodiscard]] static constexpr usize index(u64 nanoseconds)
     {
         if (nanoseconds < sub_buckets)
+        {
             return static_cast<usize>(nanoseconds);
+        }
         if (nanoseconds > 0xffffffffu)
+        {
             return bucket_count - 1;
+        }
         const auto value = static_cast<u32>(nanoseconds);
         unsigned exponent = 31;
         while (!(value >> exponent))
+        {
             --exponent;
+        }
         const auto mantissa = static_cast<usize>((value >> (exponent - 3)) & (sub_buckets - 1));
         return sub_buckets + (exponent - 3) * sub_buckets + mantissa;
     }
+
     // The largest value `index()` maps to `bucket`.
     [[nodiscard]] static constexpr u64 upper_bound(usize bucket)
     {
         if (bucket < sub_buckets)
+        {
             return bucket;
+        }
         if (bucket >= bucket_count - 1)
+        {
             return ~u64{0};
+        }
         const auto exponent = static_cast<unsigned>((bucket - sub_buckets) / sub_buckets + 3);
         const auto mantissa = static_cast<u32>((bucket - sub_buckets) % sub_buckets);
         return static_cast<u64>(((sub_buckets + mantissa + 1) << (exponent - 3)) - 1);
     }
 
-  private:
+private:
     u32 buckets_[bucket_count]{};
     usize count_{};
     u64 minimum_{};

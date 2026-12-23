@@ -30,7 +30,8 @@ void publish_kernel_code(uptr begin, usize size) noexcept;
 
 // The CPUs among the online ones that have not synchronized with the latest
 // generation yet; 0 on the uniprocessor profiles and in hosted builds.
-#if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64))
+#if defined(OK_KERNEL_FREESTANDING)                                                                                    \
+    && (defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64))
 #define OK_CODE_PUBLICATION_SMP 1
 [[nodiscard]] u32 published_code_pending() noexcept;
 #else
@@ -64,10 +65,14 @@ inline void synchronize_published_code() noexcept
 #if defined(OK_CODE_PUBLICATION_SMP)
     const auto cpu = ::ok::smp::current_cpu();
     if (cpu >= ::ok::smp::max_cpus)
+    {
         return;
+    }
     const auto published = detail::code_generation.load(std::memory_order_acquire);
     if (detail::synchronized_generation[cpu].load(std::memory_order_relaxed) == published)
+    {
         return;
+    }
 #if defined(OK_ARCH_TARGET_RV64)
     asm volatile("fence.i" ::: "memory");
 #elif defined(OK_ARCH_TARGET_AARCH64)

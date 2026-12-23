@@ -4,32 +4,38 @@
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
+
 #include <string_view>
 
 namespace ok::user::native
 {
 struct SyscallOriginTestAccess
 {
-    static void inject_borrow(SyscallOrigins &table, const sched::ThreadControlBlock &thread)
-    { table.records_[thread.entry_stack.slot].linux_udp_borrows = 1; }
+    static void inject_borrow(SyscallOrigins& table, const sched::ThreadControlBlock& thread)
+    {
+        table.records_[thread.entry_stack.slot].linux_udp_borrows = 1;
+    }
 };
-}
+} // namespace ok::user::native
+
 namespace
 {
-void setup(Kernel &kernel)
+void setup(Kernel& kernel)
 {
     CHECK(kernel.boot({}));
     CHECK(native::activate_pool());
     CHECK(native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    auto made = kernel.scheduler().create_init_process(kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 4096}));
+    auto made = kernel.scheduler().create_init_process(
+        kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 4096})
+    );
     CHECK(made && made.value() == 1);
-    auto &process = *kernel.scheduler().find(1);
+    auto& process = *kernel.scheduler().find(1);
     process.set_credentials(user::root_credentials());
     process.resources().native_space = {0x100000, 0, 1};
     CHECK(native::allocate(process.resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    auto &thread = process.leader();
+    auto& thread = process.leader();
     CHECK(native::prepare_native_thread(thread));
     thread.native_active = true;
     CHECK(native::private_signal_process(kernel, 1));
@@ -42,37 +48,66 @@ void setup(Kernel &kernel)
     native::original_shutdown_owner = {&native::original_shutdown_owner, 1, 1, thread.tid};
     mock::shutdown_backend_owners = 1;
 }
-void authority(Kernel &kernel)
+
+void authority(Kernel& kernel)
 {
-    const auto owner = native::shutdown_owner(kernel); CHECK(owner);
+    const auto owner = native::shutdown_owner(kernel);
+    CHECK(owner);
     CHECK(native::shutdown_caller(kernel));
     CHECK(native::shutdown_preflight(kernel, owner.value()));
-    auto stale = owner.value(); ++stale.incarnation;
+    auto stale = owner.value();
+    ++stale.incarnation;
     CHECK(!native::shutdown_preflight(kernel, stale));
-    auto *process = kernel.scheduler().find(1);
+    auto* process = kernel.scheduler().find(1);
     for (unsigned index = 0; index < 7; ++index)
     {
         auto ids = user::root_credentials();
-        if (index == 0) ids.uid = 1;
-        if (index == 1) ids.euid = 1;
-        if (index == 2) ids.suid = 1;
-        if (index == 3) ids.gid = 1;
-        if (index == 4) ids.egid = 1;
-        if (index == 5) ids.sgid = 1;
-        if (index == 6) ids.kernel_space = true;
+        if (index == 0)
+        {
+            ids.uid = 1;
+        }
+        if (index == 1)
+        {
+            ids.euid = 1;
+        }
+        if (index == 2)
+        {
+            ids.suid = 1;
+        }
+        if (index == 3)
+        {
+            ids.gid = 1;
+        }
+        if (index == 4)
+        {
+            ids.egid = 1;
+        }
+        if (index == 5)
+        {
+            ids.sgid = 1;
+        }
+        if (index == 6)
+        {
+            ids.kernel_space = true;
+        }
         process->set_credentials(ids);
         CHECK(!native::shutdown_caller(kernel));
         CHECK(!native::shutdown_preflight(kernel, owner.value()));
     }
     process->set_credentials(user::root_credentials());
-    process->set_parent(9); CHECK(!native::shutdown_caller(kernel)); process->set_parent(0);
+    process->set_parent(9);
+    CHECK(!native::shutdown_caller(kernel));
+    process->set_parent(0);
     process->resources().personality = sched::UserPersonality::linux;
-    CHECK(!native::shutdown_caller(kernel)); process->resources().personality = sched::UserPersonality::native;
-    auto child = kernel.scheduler().create_user_process("live-service", process->leader().context); CHECK(child);
+    CHECK(!native::shutdown_caller(kernel));
+    process->resources().personality = sched::UserPersonality::native;
+    auto child = kernel.scheduler().create_user_process("live-service", process->leader().context);
+    CHECK(child);
     kernel.scheduler().find(child.value())->set_parent(1);
     CHECK(process->add_child(child.value()));
     CHECK(kernel.scheduler().shutdown_console_status());
-    const auto console = kernel.scheduler().claim_console(child.value()); CHECK(console);
+    const auto console = kernel.scheduler().claim_console(child.value());
+    CHECK(console);
     kernel.scheduler().console_input('s');
     CHECK(kernel.scheduler().shutdown_console_status().code() == StatusCode::busy);
     CHECK(native::shutdown_preflight(kernel, owner.value()));
@@ -84,8 +119,10 @@ void authority(Kernel &kernel)
     CHECK(kernel.scheduler().find(1)->children().empty());
     CHECK(native::shutdown_check_commit(kernel, owner.value()));
     process = kernel.scheduler().find(1);
-    auto peer = kernel.scheduler().create_thread(1, process->leader().context); CHECK(peer);
-    CHECK(!native::shutdown_caller(kernel)); CHECK(!native::shutdown_check_commit(kernel, owner.value()));
+    auto peer = kernel.scheduler().create_thread(1, process->leader().context);
+    CHECK(peer);
+    CHECK(!native::shutdown_caller(kernel));
+    CHECK(!native::shutdown_check_commit(kernel, owner.value()));
     CHECK(kernel.scheduler().exit_thread(1, peer.value(), 0));
     CHECK(native::shutdown_caller(kernel));
     native::runtime_step_active[0] = true;
@@ -93,7 +130,8 @@ void authority(Kernel &kernel)
     CHECK(!native::shutdown_close_admission(kernel));
     native::runtime_step_active[0] = false;
     CHECK(native::shutdown_outer_boundary(kernel));
-    mock::shutdown_backend_executing = true; CHECK(!native::shutdown_outer_boundary(kernel));
+    mock::shutdown_backend_executing = true;
+    CHECK(!native::shutdown_outer_boundary(kernel));
     mock::shutdown_backend_executing = false;
     const auto before = native::shutdown_report(kernel);
     const auto after = native::shutdown_report(kernel);
@@ -101,12 +139,14 @@ void authority(Kernel &kernel)
     CHECK(before.leased_entries == 1 && before.backend_spaces == 1 && before.address_spaces == 1);
     CHECK(before.origin_records && before.vfs_records && before.signal_owners);
 }
-void retire(Kernel &kernel, std::string_view mode)
+
+void retire(Kernel& kernel, std::string_view mode)
 {
     if (mode == "shared")
     {
         CHECK(kernel.posix().activate(0));
-        auto fd = kernel.posix().memfd_create("boot-shared-owner", posix::mfd_ALLOW_SEALING); CHECK(fd);
+        auto fd = kernel.posix().memfd_create("boot-shared-owner", posix::mfd_ALLOW_SEALING);
+        CHECK(fd);
         CHECK(kernel.posix().ftruncate(fd.value(), 4096));
         const std::byte byte{42};
         CHECK(kernel.posix().pwrite(fd.value(), {&byte, 1}, 0));
@@ -122,8 +162,14 @@ void retire(Kernel &kernel, std::string_view mode)
         native::SyscallOriginTestAccess::inject_borrow(native::syscall_origins, kernel.scheduler().find(1)->leader());
         CHECK(native::shutdown_report(kernel).origin_borrows == 1);
     }
-    if (mode == "table-failure") mock::fail_destroy_root = kernel.scheduler().find(1)->resources().native_space.root;
-    if (mode == "orphan") ++mock::shutdown_backend_owners;
+    if (mode == "table-failure")
+    {
+        mock::fail_destroy_root = kernel.scheduler().find(1)->resources().native_space.root;
+    }
+    if (mode == "orphan")
+    {
+        ++mock::shutdown_backend_owners;
+    }
     const auto status = native::shutdown_retire(kernel);
     if (mode == "borrow" || mode == "table-failure" || mode == "orphan")
     {
@@ -132,9 +178,18 @@ void retire(Kernel &kernel, std::string_view mode)
         CHECK(!report.failure && report.retirement_started && !report.retirement_completed);
         CHECK(!native::shutdown_retire(kernel));
         CHECK(!native::shutdown_verify_drained(kernel));
-        if (mode == "borrow") CHECK(report.leased_entries == 1 && report.address_spaces == 1);
-        if (mode == "orphan") CHECK(report.backend_spaces == 1 && !report.address_spaces && !report.leased_entries);
-        if (mode == "table-failure") CHECK(report.quarantined_spaces && report.pool_pages);
+        if (mode == "borrow")
+        {
+            CHECK(report.leased_entries == 1 && report.address_spaces == 1);
+        }
+        if (mode == "orphan")
+        {
+            CHECK(report.backend_spaces == 1 && !report.address_spaces && !report.leased_entries);
+        }
+        if (mode == "table-failure")
+        {
+            CHECK(report.quarantined_spaces && report.pool_pages);
+        }
         return;
     }
     CHECK(status);
@@ -152,11 +207,14 @@ void retire(Kernel &kernel, std::string_view mode)
     CHECK(!native::shutdown_retire(kernel));
     CHECK(native::shutdown_verify_drained(kernel));
 }
-}
-int main(int argc, char **argv)
+} // namespace
+
+int main(int argc, char** argv)
 {
     CHECK(argc == 2);
     static Kernel kernel;
-    setup(kernel); authority(kernel); retire(kernel, argv[1]);
+    setup(kernel);
+    authority(kernel);
+    retire(kernel, argv[1]);
     std::printf("NATIVE_SHUTDOWN_RUNTIME_PASS mode=%s hosted=1 backend_mock=1 guest=0 isolation=0\n", argv[1]);
 }

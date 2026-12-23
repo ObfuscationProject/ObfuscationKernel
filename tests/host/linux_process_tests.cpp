@@ -1,6 +1,7 @@
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,59 +19,84 @@ namespace lu = ok::abi::linux_user;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
 namespace mock
 {
 alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
 } // namespace mock
+
 namespace ok::arch
 {
 Status initialize_clock()
 {
     return Status::success();
 }
+
 Result<u64> monotonic_nanoseconds()
 {
     return u64{3000000042};
 }
+
 u64 clock_resolution_ns()
 {
     return 1;
 }
 } // namespace ok::arch
+
 namespace ok::arch::execution
 {
 bool supported() noexcept
 {
     return false;
 }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
 Status initialize()
 {
     return Status::unsupported();
 }
+
 Result<AddressSpace> create_space(MappingView)
 {
     return Status::unsupported();
 }
-Status destroy_space(AddressSpace &space)
+
+Status destroy_space(AddressSpace& space)
 {
     space = {};
     return Status::success();
 }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
     auto result = enter(space, frame);
-    if (result) result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    if (result)
+    {
+        result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    }
     return result;
 }
-Result<Trap> enter(AddressSpace &, UserFrame &)
+
+Result<Trap> enter(AddressSpace&, UserFrame&)
 {
     return Status::unsupported();
 }
+
 UserFrame initial_frame(uptr pc, uptr sp)
 {
     UserFrame f{};
@@ -78,82 +104,121 @@ UserFrame initial_frame(uptr pc, uptr sp)
     f.sp = sp;
     return f;
 }
-Syscall syscall(const UserFrame &)
+
+Syscall syscall(const UserFrame&)
 {
     return {};
 }
-void set_return_value(UserFrame &f, i64 v)
+
+void set_return_value(UserFrame& f, i64 v)
 {
     f.registers[0] = static_cast<uptr>(v);
 }
-bool user_range(const AddressSpace &, uptr address, usize size, bool)
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool)
 {
-    return !size || (address >= user_begin && address - user_begin < mock::memory.size() &&
-                     size <= mock::memory.size() - (address - user_begin) &&
-                     (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
+    return !size
+           || (address >= user_begin && address - user_begin < mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin)
+               && (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
 }
-Status copy_from_user(const AddressSpace &s, void *out, uptr address, usize size)
+
+Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
     ++mock::copies;
     if (!user_range(s, address, size, false))
+    {
         return Status::fault();
+    }
     if (size)
+    {
         std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &s, uptr address, const void *in, usize size)
+
+Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
     if (!user_range(s, address, size, true))
+    {
         return Status::fault();
+    }
     if (size)
+    {
         std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 {
     if (address % sizeof(u32))
+    {
         return Status::invalid_argument();
+    }
     if (!user_range(s, address, sizeof(u32), write))
+    {
         return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
 }
 } // namespace ok::arch::execution
 
 template <lu::Profile P>
-void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 4> slots)
+void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 4> slots)
 {
-    auto call = [&](lu::Operation operation, std::array<uptr, 4> args, i64 forced = 0, bool forward = false) {
+    auto call = [&](lu::Operation operation, std::array<uptr, 4> args, i64 forced = 0, bool forward = false)
+    {
         auto number = lu::Codec<P>::syscall_number(operation);
         CHECK(number);
         hw::UserFrame frame{};
         frame.registers[number_slot] = *number;
         for (usize i = 0; i < args.size(); ++i)
+        {
             frame.registers[slots[i]] = args[i];
+        }
         bool complete = true;
         usize callbacks = 0;
         hw::Syscall received{};
-        auto result = user::linux_bootstrap::dispatch<P>(kernel, pid, frame, complete,
-            [&](hw::Syscall request, bool &done) {
+        auto result = user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            complete,
+            [&](hw::Syscall request, bool& done)
+            {
                 ++callbacks;
                 received = request;
                 return forward ? native::dispatch(kernel, pid, request, done) : forced;
-            });
+            }
+        );
         CHECK(complete);
         CHECK(user::linux_bootstrap::complete<P>(frame, result));
         auto returned = lu::NativeBridge<P>::decode_return(frame);
         CHECK(returned);
         if (result >= 0)
+        {
             CHECK(returned.value().error == 0 && returned.value().value == static_cast<u64>(result));
+        }
         else
-            CHECK(returned.value().error == static_cast<u32>(
-                (P == lu::Profile::mips || P == lu::Profile::mips64) && result == -75 ? 79 :
-                (P == lu::Profile::mips || P == lu::Profile::mips64) && result == -38 ? 89 : -result));
+        {
+            CHECK(
+                returned.value().error
+                == static_cast<u32>(
+                    (P == lu::Profile::mips || P == lu::Profile::mips64) && result == -75   ? 79
+                    : (P == lu::Profile::mips || P == lu::Profile::mips64) && result == -38 ? 89
+                                                                                            : -result
+                )
+            );
+        }
         return std::tuple{i64(result), callbacks, received};
     };
     CHECK(std::get<0>(call(lu::Operation::getpid, {}, 0, true)) == static_cast<i64>(pid));
     CHECK(std::get<0>(call(lu::Operation::getppid, {}, 0, true)) == 0);
     CHECK(std::get<0>(call(lu::Operation::gettid, {}, 0, true)) == static_cast<i64>(pid));
-    CHECK(std::get<0>(call(lu::Operation::set_tid_address, {hw::user_begin, 0, 0, 0}, 0, true)) == static_cast<i64>(pid));
+    CHECK(
+        std::get<0>(call(lu::Operation::set_tid_address, {hw::user_begin, 0, 0, 0}, 0, true)) == static_cast<i64>(pid)
+    );
     CHECK(kernel.scheduler().find(pid)->leader().tls.clear_tid_address == hw::user_begin);
     CHECK(kernel.posix().gettid() == pid); // One task-ID domain; a leader TID equals TGID.
     bool native_done = true;
@@ -170,11 +235,14 @@ void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(kernel.scheduler().find_thread(pid, leader)->tls.clear_tid_address == hw::user_begin);
     CHECK(kernel.scheduler().exit_thread(pid, peer.value()).value() == 1);
     CHECK(kernel.scheduler().activate_thread(pid, leader));
-    const auto identity = [&](lu::Operation legacy, lu::Operation wide, uptr expected) {
+    const auto identity = [&](lu::Operation legacy, lu::Operation wide, uptr expected)
+    {
         const auto selected = lu::Codec<P>::syscall_number(wide) ? wide : legacy;
         CHECK(std::get<0>(call(selected, {}, 0, true)) == static_cast<i64>(expected));
         if (lu::Codec<P>::syscall_number(wide))
+        {
             CHECK(std::get<0>(call(legacy, {}, 0, true)) == static_cast<i64>(expected > 65535 ? 65534 : expected));
+        }
     };
     identity(lu::Operation::getuid, lu::Operation::getuid32, 0x12345678);
     identity(lu::Operation::geteuid, lu::Operation::geteuid32, 0x12345678);
@@ -203,25 +271,36 @@ void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
         constexpr uptr stack = hw::user_begin + 0x3000, sentinel = hw::user_begin + 0x5550;
         auto child = kernel.posix().fork(pid);
         CHECK(child);
-        auto *thread = kernel.scheduler().find_thread(child.value(), child.value());
+        auto* thread = kernel.scheduler().find_thread(child.value(), child.value());
         CHECK(thread);
         uptr seen = 0;
-        CHECK(lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 {
-            seen = lb::take_vfork_stack();
-            lu::NativeBridge<P>::set_stack_pointer(thread->native_frame, sentinel);
-            return static_cast<i64>(child.value());
-        }) == static_cast<i64>(child.value()));
+        CHECK(
+            lb::linux_vfork<P>(
+                kernel,
+                pid,
+                stack,
+                [&]() -> i64
+                {
+                    seen = lb::take_vfork_stack();
+                    lu::NativeBridge<P>::set_stack_pointer(thread->native_frame, sentinel);
+                    return static_cast<i64>(child.value());
+                }
+            )
+            == static_cast<i64>(child.value())
+        );
         CHECK(seen == stack && thread->native_frame.sp == sentinel);
         CHECK(lb::take_vfork_stack() == 0);
-        CHECK(lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 { return static_cast<i64>(child.value()); }) ==
-              static_cast<i64>(child.value()));
+        CHECK(
+            lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 { return static_cast<i64>(child.value()); })
+            == static_cast<i64>(child.value())
+        );
         CHECK(thread->native_frame.sp == stack);
         CHECK(lb::take_vfork_stack() == 0);
         CHECK(lb::linux_vfork<P>(kernel, pid, stack, [] { return i64{-11}; }) == -11 && lb::take_vfork_stack() == 0);
         CHECK(kernel.posix().exit(child.value(), 0));
         CHECK(kernel.posix().wait(pid, child.value()));
     }
-    auto exec = call(lu::Operation::execve, {hw::user_begin, hw::user_begin+8, hw::user_begin+16, 0}, -14);
+    auto exec = call(lu::Operation::execve, {hw::user_begin, hw::user_begin + 8, hw::user_begin + 16, 0}, -14);
     CHECK(std::get<0>(exec) == -14 && std::get<1>(exec) == 1 && std::get<2>(exec).number == OK_SYS_EXECVE);
     if (lu::Codec<P>::syscall_number(lu::Operation::wait4))
     {
@@ -243,22 +322,29 @@ void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
         }
         // WUNTRACED 2 and WCONTINUED 8; any other option and INT_MIN fail first.
         constexpr uptr status_at = hw::user_begin + 192;
-        const auto status = [&] {
+        const auto status = [&]
+        {
             u32 value = 0;
             for (usize i = 0; i < 4; ++i)
-                value |= std::to_integer<u32>(mock::memory[status_at - hw::user_begin + i]) <<
-                    (8 * (lu::Codec<P>::profile.big_endian ? 3 - i : i));
+            {
+                value |= std::to_integer<u32>(mock::memory[status_at - hw::user_begin + i])
+                         << (8 * (lu::Codec<P>::profile.big_endian ? 3 - i : i));
+            }
             return value;
         };
         CHECK(std::get<0>(call(lu::Operation::wait4, {static_cast<uptr>(-1), status_at, 4, 0})) == -22);
         CHECK(std::get<0>(call(lu::Operation::wait4, {static_cast<uptr>(-1), status_at, 0x10, 0})) == -22);
         CHECK(std::get<0>(call(lu::Operation::wait4, {0x80000000U, status_at, 1, 0})) == -3);
         constexpr u32 stop = user::job::linux_numbering<P>.stop;
-        auto stopped = kernel.posix().fork(pid); CHECK(stopped);
+        auto stopped = kernel.posix().fork(pid);
+        CHECK(stopped);
         CHECK(kernel.scheduler().stop_process(stopped.value(), stop));
         // Without WUNTRACED a stopped child is not reported.
         CHECK(std::get<0>(call(lu::Operation::wait4, {stopped.value(), status_at, 1, 0})) == 0);
-        CHECK(std::get<0>(call(lu::Operation::wait4, {stopped.value(), status_at, 3, 0})) == static_cast<i64>(stopped.value()));
+        CHECK(
+            std::get<0>(call(lu::Operation::wait4, {stopped.value(), status_at, 3, 0}))
+            == static_cast<i64>(stopped.value())
+        );
         CHECK(status() == ((stop << 8) | 0x7fU));
         CHECK(std::get<0>(call(lu::Operation::wait4, {stopped.value(), status_at, 3, 0})) == 0);
         CHECK(kernel.scheduler().continue_process(stopped.value()));
@@ -268,35 +354,64 @@ void profile(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array
         CHECK(std::get<0>(call(lu::Operation::wait4, {0, status_at, 9, 0})) == 0);
         const auto group = kernel.scheduler().find(pid)->process_group_id();
         CHECK(kernel.posix().exit(stopped.value(), 5));
-        CHECK(std::get<0>(call(lu::Operation::wait4, {static_cast<uptr>(-static_cast<i64>(group + 1000)), status_at, 1, 0})) == -10);
-        CHECK(std::get<0>(call(lu::Operation::wait4, {static_cast<uptr>(-static_cast<i64>(group)), status_at, 0, 0})) ==
-              static_cast<i64>(stopped.value()));
+        CHECK(
+            std::get<0>(
+                call(lu::Operation::wait4, {static_cast<uptr>(-static_cast<i64>(group + 1000)), status_at, 1, 0})
+            )
+            == -10
+        );
+        CHECK(
+            std::get<0>(call(lu::Operation::wait4, {static_cast<uptr>(-static_cast<i64>(group)), status_at, 0, 0}))
+            == static_cast<i64>(stopped.value())
+        );
         CHECK(status() == (5U << 8) && !kernel.scheduler().find(stopped.value()));
     }
-    std::printf("PASS hosted Linux process %s: identity/TID, selected clone/fork routing, EAGAIN vs EOVERFLOW, exec forwarding and typed wait completion\n", lu::Codec<P>::profile.name);
+    std::printf(
+        "PASS hosted Linux process %s: identity/TID, selected clone/fork routing, EAGAIN vs EOVERFLOW, exec forwarding "
+        "and typed wait completion\n",
+        lu::Codec<P>::profile.name
+    );
 }
 
-void waitid_rv32(Kernel &kernel, sched::ProcessId pid, sched::ProcessId adopted)
+void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
 {
     constexpr uptr output = hw::user_begin + 256;
     usize callbacks = 0;
-    auto call = [&](u32 kind, u32 id, uptr address, u32 options, uptr usage, bool &done) {
+    auto call = [&](u32 kind, u32 id, uptr address, u32 options, uptr usage, bool& done)
+    {
         hw::UserFrame frame{};
         frame.registers[17] = *lu::Codec<lu::Profile::rv32>::syscall_number(lu::Operation::waitid);
-        frame.registers[10] = kind; frame.registers[11] = id; frame.registers[12] = address;
-        frame.registers[13] = options; frame.registers[14] = usage;
-        done = true; callbacks = 0;
-        return user::linux_bootstrap::dispatch<lu::Profile::rv32>(kernel, pid, frame, done,
-            [&](hw::Syscall request, bool &complete) { ++callbacks; return native::dispatch(kernel, pid, request, complete); });
+        frame.registers[10] = kind;
+        frame.registers[11] = id;
+        frame.registers[12] = address;
+        frame.registers[13] = options;
+        frame.registers[14] = usage;
+        done = true;
+        callbacks = 0;
+        return user::linux_bootstrap::dispatch<lu::Profile::rv32>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [&](hw::Syscall request, bool& complete)
+            {
+                ++callbacks;
+                return native::dispatch(kernel, pid, request, complete);
+            }
+        );
     };
-    auto field = [&](usize offset) {
-        const auto *bytes = mock::memory.data() + output - hw::user_begin + offset;
+    auto field = [&](usize offset)
+    {
+        const auto* bytes = mock::memory.data() + output - hw::user_begin + offset;
         u32 value = 0;
-        for (usize i=0;i<4;++i) value |= std::to_integer<u32>(bytes[i]) << (8*i);
+        for (usize i = 0; i < 4; ++i)
+        {
+            value |= std::to_integer<u32>(bytes[i]) << (8 * i);
+        }
         return value;
     };
     bool done = true;
-    const auto *before_reap = kernel.scheduler().find(pid);
+    const auto* before_reap = kernel.scheduler().find(pid);
     const auto adopted_uid = kernel.scheduler().find(adopted)->credentials().uid;
     CHECK(kernel.posix().exit(adopted, 27));
     CHECK(call(0, 0, output, 4, 0, done) == 0 && done);
@@ -304,13 +419,17 @@ void waitid_rv32(Kernel &kernel, sched::ProcessId pid, sched::ProcessId adopted)
     CHECK(kernel.scheduler().find(pid) == before_reap);
     CHECK(field(12) == adopted && field(16) == adopted_uid && field(20) == 27);
     CHECK(!kernel.scheduler().find(adopted));
-    auto child = kernel.posix().fork(pid); CHECK(child);
-    auto *child_process = kernel.scheduler().find(child.value());
+    auto child = kernel.posix().fork(pid);
+    CHECK(child);
+    auto* child_process = kernel.scheduler().find(child.value());
     const u32 uid = child_process->credentials().uid;
     mock::memory.fill(std::byte{0x55});
     CHECK(call(1, child.value(), output, 5, 0, done) == 0 && done && callbacks == 0);
-    for (usize i=0;i<128;++i) CHECK(mock::memory[output-hw::user_begin+i] == std::byte{});
-    CHECK(call(1, child.value(), hw::user_begin+mock::memory.size()-127, 4, 0, done) == -14 && callbacks == 0);
+    for (usize i = 0; i < 128; ++i)
+    {
+        CHECK(mock::memory[output - hw::user_begin + i] == std::byte{});
+    }
+    CHECK(call(1, child.value(), hw::user_begin + mock::memory.size() - 127, 4, 0, done) == -14 && callbacks == 0);
     CHECK(kernel.scheduler().find(child.value()));
     // P_PGID names a group: no child is in group <child pid>.
     CHECK(call(2, child.value(), output, 5, 0, done) == -10 && callbacks == 0);
@@ -323,29 +442,43 @@ void waitid_rv32(Kernel &kernel, sched::ProcessId pid, sched::ProcessId adopted)
     CHECK(kernel.posix().exit(child.value(), 42));
     CHECK(kernel.posix().activate(pid));
     CHECK(call(1, child.value(), output, 4, 0, done) == 0 && done);
-    CHECK(field(0)==17 && field(4)==0 && field(8)==1 && field(12)==child.value() && field(16)==uid && field(20)==42);
-    for (usize i=24;i<128;++i) CHECK(mock::memory[output-hw::user_begin+i] == std::byte{});
+    CHECK(
+        field(0) == 17 && field(4) == 0 && field(8) == 1 && field(12) == child.value() && field(16) == uid
+        && field(20) == 42
+    );
+    for (usize i = 24; i < 128; ++i)
+    {
+        CHECK(mock::memory[output - hw::user_begin + i] == std::byte{});
+    }
     CHECK(!kernel.scheduler().find(child.value()));
     CHECK(call(1, child.value(), output, 4, 0, done) == -10 && done);
-    child = kernel.posix().fork(pid); CHECK(child);
+    child = kernel.posix().fork(pid);
+    CHECK(child);
     CHECK(kernel.scheduler().terminate_process(child.value(), 11));
     CHECK(call(0, 0, output, 4, 0, done) == 0 && done);
-    CHECK(field(8)==2 && field(12)==child.value() && field(20)==11);
-    child = kernel.posix().fork(pid); CHECK(child);
+    CHECK(field(8) == 2 && field(12) == child.value() && field(20) == 11);
+    child = kernel.posix().fork(pid);
+    CHECK(child);
     // WSTOPPED and WCONTINUED reports, through P_PGID 0 (the caller's group).
     CHECK(kernel.scheduler().stop_process(child.value(), 19));
     CHECK(call(2, 0, output, 3, 0, done) == 0 && done);
-    CHECK(field(8)==5 && field(12)==child.value() && field(20)==19);
+    CHECK(field(8) == 5 && field(12) == child.value() && field(20) == 19);
     CHECK(call(2, 0, output, 0x1000003, 0, done) == 0 && field(12) == 0);
     CHECK(kernel.scheduler().continue_process(child.value()));
-    CHECK(call(0, 0, output, 0x1000009, 0, done) == 0 && field(8)==6 && field(20)==18);
-    CHECK(call(0, 0, output, 9, 0, done) == 0 && field(8)==6);
+    CHECK(call(0, 0, output, 0x1000009, 0, done) == 0 && field(8) == 6 && field(20) == 18);
+    CHECK(call(0, 0, output, 9, 0, done) == 0 && field(8) == 6);
     CHECK(call(0, 0, output, 9, 0, done) == 0 && field(12) == 0);
     CHECK(kernel.posix().exit(child.value(), 0));
     // WNOWAIT reports an exit without reaping it.
-    CHECK(call(1, child.value(), output, 0x1000004, 0, done) == 0 && field(8) == 1 && kernel.scheduler().find(child.value()));
+    CHECK(
+        call(1, child.value(), output, 0x1000004, 0, done) == 0 && field(8) == 1
+        && kernel.scheduler().find(child.value())
+    );
     CHECK(call(1, child.value(), output, 4, 0, done) == 0 && field(8) == 1 && !kernel.scheduler().find(child.value()));
-    std::puts("PASS hosted RV32 waitid: full siginfo, nohang zeroing, copy admission before reap, parent compaction, block/retry, exited/signalled status");
+    std::puts(
+        "PASS hosted RV32 waitid: full siginfo, nohang zeroing, copy admission before reap, parent compaction, "
+        "block/retry, exited/signalled status"
+    );
 }
 
 int main()
@@ -363,14 +496,14 @@ int main()
     auto pid = made.value();
     CHECK(kernel.scheduler().reparent_children(first.value(), pid));
     waitid_rv32(kernel, pid, earlier_child.value());
-    profile<lu::Profile::i386>(kernel, pid, 7, {4,6,5,1});
-    profile<lu::Profile::x86_64>(kernel, pid, 14, {9,10,11,5});
-    profile<lu::Profile::aarch64>(kernel, pid, 8, {0,1,2,3});
-    profile<lu::Profile::arm32>(kernel, pid, 7, {0,1,2,3});
-    profile<lu::Profile::rv64>(kernel, pid, 17, {10,11,12,13});
-    profile<lu::Profile::rv32>(kernel, pid, 17, {10,11,12,13});
-    profile<lu::Profile::loongarch64>(kernel, pid, 11, {4,5,6,7});
-    profile<lu::Profile::mips>(kernel, pid, 2, {4,5,6,7});
-    profile<lu::Profile::mips64>(kernel, pid, 2, {4,5,6,7});
-    profile<lu::Profile::ppc>(kernel, pid, 0, {3,4,5,6});
+    profile<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1});
+    profile<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5});
+    profile<lu::Profile::aarch64>(kernel, pid, 8, {0, 1, 2, 3});
+    profile<lu::Profile::arm32>(kernel, pid, 7, {0, 1, 2, 3});
+    profile<lu::Profile::rv64>(kernel, pid, 17, {10, 11, 12, 13});
+    profile<lu::Profile::rv32>(kernel, pid, 17, {10, 11, 12, 13});
+    profile<lu::Profile::loongarch64>(kernel, pid, 11, {4, 5, 6, 7});
+    profile<lu::Profile::mips>(kernel, pid, 2, {4, 5, 6, 7});
+    profile<lu::Profile::mips64>(kernel, pid, 2, {4, 5, 6, 7});
+    profile<lu::Profile::ppc>(kernel, pid, 0, {3, 4, 5, 6});
 }

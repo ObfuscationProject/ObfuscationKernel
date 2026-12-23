@@ -1,5 +1,4 @@
 #include "ok/apps/shell.hpp"
-
 #include "ok/core/kernel.hpp"
 #include "shell_private.hpp"
 
@@ -14,22 +13,22 @@ std::string_view process_state_label(sched::ProcessState state)
 {
     switch (state)
     {
-    case sched::ProcessState::created:
-        return "N";
-    case sched::ProcessState::runnable:
-    case sched::ProcessState::running:
-        return "R";
-    case sched::ProcessState::blocked:
-        return "S";
-    case sched::ProcessState::zombie:
-        return "Z";
-    case sched::ProcessState::exited:
-        return "Z";
+        case sched::ProcessState::created:
+            return "N";
+        case sched::ProcessState::runnable:
+        case sched::ProcessState::running:
+            return "R";
+        case sched::ProcessState::blocked:
+            return "S";
+        case sched::ProcessState::zombie:
+            return "Z";
+        case sched::ProcessState::exited:
+            return "Z";
     }
     return "?";
 }
 
-std::string_view process_tty_label(const sched::ProcessControlBlock &process)
+std::string_view process_tty_label(const sched::ProcessControlBlock& process)
 {
     return process.background() ? "?" : "tty0";
 }
@@ -47,7 +46,7 @@ std::string_view trim_ascii(std::string_view value)
     return value;
 }
 
-bool parse_unsigned(std::string_view value, u64 &out)
+bool parse_unsigned(std::string_view value, u64& out)
 {
     value = trim_ascii(value);
     if (value.empty())
@@ -74,7 +73,7 @@ bool parse_unsigned(std::string_view value, u64 &out)
 
 bool known_shell_command(std::string_view command)
 {
-    for (const auto *name :
+    for (const auto* name :
          {"help",     "true",     "false", ":",      "clear",   "uname", "status",  "system",  "mem",   "ps",
           "drivers",  "fs",       "posix", "test",   "echo",    "pwd",   "cd",      "ls",      "cat",   "cp",
           "mv",       "touch",    "mkdir", "rm",     "rmdir",   "stat",  "chmod",   "chown",   "users", "kill",
@@ -98,7 +97,8 @@ Status KernelDebugShell::command_help()
         "help true false : clear uname status system mem ps drivers fs posix test echo pwd cd ls cat cp mv touch mkdir "
         "rm "
         "rmdir stat chmod chown users kill shutdown poweroff halt reboot whoami id su exit disk mkfs sfs ext4 net "
-        "fm fileman top taskman history env export unset type which grep wc head tail\n");
+        "fm fileman top taskman history env export unset type which grep wc head tail\n"
+    );
 }
 
 Status KernelDebugShell::command_true()
@@ -233,7 +233,7 @@ Status KernelDebugShell::command_system(std::string_view args)
         return status;
     }
     bool first = true;
-    for (const auto &process : kernel_->scheduler().processes())
+    for (const auto& process : kernel_->scheduler().processes())
     {
         const auto process_name = process.name();
         if (process_name.size() <= 4 || process_name.substr(0, 4) != "app:")
@@ -304,7 +304,7 @@ Status KernelDebugShell::command_processes(std::string_view)
     {
         return status;
     }
-    for (const auto &process : kernel_->scheduler().processes())
+    for (const auto& process : kernel_->scheduler().processes())
     {
         if (process.credentials().kernel_space && !active.kernel_space)
         {
@@ -344,8 +344,10 @@ Status KernelDebugShell::command_processes(std::string_view)
         {
             user_label = "kernel";
         }
-        else if (const auto *account = kernel_->user_space().users().find_by_uid(process.credentials().euid);
-                 account != nullptr)
+        else if (
+            const auto* account = kernel_->user_space().users().find_by_uid(process.credentials().euid);
+            account != nullptr
+        )
         {
             user_label = account->name.view();
         }
@@ -405,7 +407,7 @@ Status KernelDebugShell::command_kill(std::string_view args)
     {
         return Status::invalid_argument("kill requires a numeric pid");
     }
-    auto *process = kernel_->scheduler().find(static_cast<sched::ProcessId>(pid));
+    auto* process = kernel_->scheduler().find(static_cast<sched::ProcessId>(pid));
     if (process == nullptr)
     {
         return Status::not_found("process not found");
@@ -453,14 +455,14 @@ Status KernelDebugShell::command_power(SystemPowerAction action, std::string_vie
 
     switch (action)
     {
-    case SystemPowerAction::halt:
-        return append("system halt requested\n");
-    case SystemPowerAction::poweroff:
-        return append("system poweroff requested\n");
-    case SystemPowerAction::reboot:
-        return append("system reboot requested\n");
-    case SystemPowerAction::none:
-        break;
+        case SystemPowerAction::halt:
+            return append("system halt requested\n");
+        case SystemPowerAction::poweroff:
+            return append("system poweroff requested\n");
+        case SystemPowerAction::reboot:
+            return append("system reboot requested\n");
+        case SystemPowerAction::none:
+            break;
     }
     return Status::success();
 }
@@ -636,7 +638,7 @@ Status KernelDebugShell::command_env()
     {
         return status;
     }
-    for (const auto &entry : environment_)
+    for (const auto& entry : environment_)
     {
         if (auto status = append(entry.name.view()); !status.ok())
         {

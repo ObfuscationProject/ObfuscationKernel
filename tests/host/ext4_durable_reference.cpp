@@ -6,9 +6,10 @@
 //
 //   ext4-durable-reference FINAL_IMAGE
 
-#include "ext4_realtime_model.hpp"
 #include "../fixtures/ext4_durable_workload.hpp"
+#include "ext4_realtime_model.hpp"
 #include "ok/memory/physical_map.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -18,7 +19,7 @@ namespace durable = ok::testing::ext4_durable;
 
 namespace
 {
-memory::MemoryManager &host_memory()
+memory::MemoryManager& host_memory()
 {
     alignas(4096) static std::array<std::byte, 1024 * 4096> ram{};
     static memory::MemoryManager manager;
@@ -26,20 +27,26 @@ memory::MemoryManager &host_memory()
     if (!ready)
     {
         memory::PhysicalMemoryMap map;
-        if (!map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable},
-                     memory::MapSource::fdt) ||
-            !map.normalize(4096) || !manager.initialize(map, 4096) || !manager.initialize_objects())
+        if (!map.add(
+                {reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable},
+                memory::MapSource::fdt
+            )
+            || !map.normalize(4096) || !manager.initialize(map, 4096) || !manager.initialize_objects())
+        {
             std::abort();
+        }
         ready = true;
     }
     return manager;
 }
 } // namespace
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     if (argc != 2)
+    {
         return 2;
+    }
     testing::ext4_clock::reset();
     std::vector<std::byte> base(durable::fixture_bytes), working(durable::fixture_bytes),
         persistent(durable::fixture_bytes), arena(4u << 20), overlay(4096 * durable::sector);
@@ -49,15 +56,34 @@ int main(int argc, char **argv)
     durable::Report results[2]{};
     for (int cached = 1; cached >= 0; --cached)
     {
-        const durable::Buffers buffers{base, working, persistent, entries, arena, sectors, overlay, storage,
-                                       cached ? &host_memory() : nullptr};
-        auto &r = results[cached];
+        const durable::Buffers buffers{
+            base,
+            working,
+            persistent,
+            entries,
+            arena,
+            sectors,
+            overlay,
+            storage,
+            cached ? &host_memory() : nullptr
+        };
+        auto& r = results[cached];
         if (auto status = durable::run_matrix(buffers, r); !status)
         {
             auto message = status.message();
-            std::fprintf(stderr, "FAIL durable reference (%s): %.*s (cut %zu of %zu, policy %zu, steps %zu..%zu, equals step %zu)\n",
-                         cached ? "write-back" : "write-through", int(message.size()), message.data(), r.cut,
-                         r.operations, r.policy, r.lo, r.hi, r.matched);
+            std::fprintf(
+                stderr,
+                "FAIL durable reference (%s): %.*s (cut %zu of %zu, policy %zu, steps %zu..%zu, equals step %zu)\n",
+                cached ? "write-back" : "write-through",
+                int(message.size()),
+                message.data(),
+                r.cut,
+                r.operations,
+                r.policy,
+                r.lo,
+                r.hi,
+                r.matched
+            );
             return 1;
         }
         if (cached && (!r.write_back || !r.written_back))
@@ -67,9 +93,11 @@ int main(int argc, char **argv)
         }
         if (cached)
         {
-            std::FILE *file = std::fopen(argv[1], "wb");
+            std::FILE* file = std::fopen(argv[1], "wb");
             if (!file || std::fwrite(working.data(), 1, working.size(), file) != working.size())
+            {
                 return 1;
+            }
             std::fclose(file);
         }
     }
@@ -78,11 +106,19 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "FAIL durable reference: write-back and write-through final images differ\n");
         return 1;
     }
-    const auto &r = results[1];
-    std::printf("operations=%zu steps=%zu recoveries=%zu replayed=%zu commits=%llu written_back=%llu "
-                "uncached_recoveries=%zu final_image=0x%016llx final_tree=0x%016llx\n",
-                r.operations, r.steps, r.recoveries, r.replayed, static_cast<unsigned long long>(r.commits),
-                static_cast<unsigned long long>(r.written_back), results[0].recoveries,
-                static_cast<unsigned long long>(r.final_image), static_cast<unsigned long long>(r.final_tree));
+    const auto& r = results[1];
+    std::printf(
+        "operations=%zu steps=%zu recoveries=%zu replayed=%zu commits=%llu written_back=%llu "
+        "uncached_recoveries=%zu final_image=0x%016llx final_tree=0x%016llx\n",
+        r.operations,
+        r.steps,
+        r.recoveries,
+        r.replayed,
+        static_cast<unsigned long long>(r.commits),
+        static_cast<unsigned long long>(r.written_back),
+        results[0].recoveries,
+        static_cast<unsigned long long>(r.final_image),
+        static_cast<unsigned long long>(r.final_tree)
+    );
     return 0;
 }

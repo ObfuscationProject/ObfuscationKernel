@@ -1,6 +1,7 @@
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,59 +18,84 @@ namespace lu = ok::abi::linux_user;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
 namespace mock
 {
 alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
 } // namespace mock
+
 namespace ok::arch
 {
 Status initialize_clock()
 {
     return Status::success();
 }
+
 Result<u64> monotonic_nanoseconds()
 {
     return u64{3000000042};
 }
+
 u64 clock_resolution_ns()
 {
     return 1;
 }
 } // namespace ok::arch
+
 namespace ok::arch::execution
 {
 bool supported() noexcept
 {
     return false;
 }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
 Status initialize()
 {
     return Status::unsupported();
 }
+
 Result<AddressSpace> create_space(MappingView)
 {
     return Status::unsupported();
 }
-Status destroy_space(AddressSpace &space)
+
+Status destroy_space(AddressSpace& space)
 {
     space = {};
     return Status::success();
 }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
     auto result = enter(space, frame);
-    if (result) result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    if (result)
+    {
+        result.value().kernel_stack_pointer = view.lower(); // Synthetic hosted capture only.
+    }
     return result;
 }
-Result<Trap> enter(AddressSpace &, UserFrame &)
+
+Result<Trap> enter(AddressSpace&, UserFrame&)
 {
     return Status::unsupported();
 }
+
 UserFrame initial_frame(uptr pc, uptr sp)
 {
     UserFrame f{};
@@ -77,144 +103,198 @@ UserFrame initial_frame(uptr pc, uptr sp)
     f.sp = sp;
     return f;
 }
-Syscall syscall(const UserFrame &)
+
+Syscall syscall(const UserFrame&)
 {
     return {};
 }
-void set_return_value(UserFrame &f, i64 v)
+
+void set_return_value(UserFrame& f, i64 v)
 {
     f.registers[0] = static_cast<uptr>(v);
 }
-bool user_range(const AddressSpace &, uptr address, usize size, bool)
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool)
 {
-    return !size || (address >= user_begin && address - user_begin < mock::memory.size() &&
-                     size <= mock::memory.size() - (address - user_begin) &&
-                     (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
+    return !size
+           || (address >= user_begin && address - user_begin < mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin)
+               && (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
 }
-Status copy_from_user(const AddressSpace &s, void *out, uptr address, usize size)
+
+Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
     ++mock::copies;
     if (!user_range(s, address, size, false))
+    {
         return Status::fault();
+    }
     if (size)
+    {
         std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &s, uptr address, const void *in, usize size)
+
+Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
     if (!user_range(s, address, size, true))
+    {
         return Status::fault();
+    }
     if (size)
+    {
         std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 {
     if (address % sizeof(u32))
+    {
         return Status::invalid_argument();
+    }
     if (!user_range(s, address, sizeof(u32), write))
+    {
         return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
 }
 } // namespace ok::arch::execution
+
 // Sparse metadata fixture proves the size check precedes destructive truncate;
 // it does not allocate a multi-gigabyte file or pretend to test disk storage.
 class LargeNode final : public fs::Node
 {
-  public:
-    explicit LargeNode(bool directory = false) : directory_(directory)
+public:
+    explicit LargeNode(bool directory = false)
+        : directory_(directory)
     {
     }
-    LargeNode *child{};
+
+    LargeNode* child{};
     usize size = 0x8000'0000u;
     usize truncations{}, references{}, sync_calls{};
     Status next_sync{};
+
     Status sync() override
     {
         ++sync_calls;
         return next_sync;
     }
+
     std::string_view name() const override
     {
         return directory_ ? "large" : "file";
     }
+
     fs::Metadata metadata() const override
     {
-        return {.type = directory_ ? fs::NodeType::directory : fs::NodeType::regular,
-                .size = directory_ ? 0 : size,
-                .mode = 0777};
+        return {
+            .type = directory_ ? fs::NodeType::directory : fs::NodeType::regular,
+            .size = directory_ ? 0 : size,
+            .mode = 0777
+        };
     }
+
     Result<fs::FileBuffer> read(usize, usize) const override
     {
         return Status::unsupported();
     }
+
     Status write(usize, std::span<const std::byte>) override
     {
         return Status::unsupported();
     }
+
     Status truncate(usize length) override
     {
         ++truncations;
         size = length;
         return Status::success();
     }
+
     Status retain() override
     {
         ++references;
         return Status::success();
     }
+
     Status release() override
     {
         CHECK(references);
         --references;
         return Status::success();
     }
-    Node *lookup(std::string_view part) override
+
+    Node* lookup(std::string_view part) override
     {
         return part == ".." ? this : directory_ && part == "file" ? child : nullptr;
     }
+
     Status create(std::string_view, fs::NodeType) override
     {
         return Status::unsupported();
     }
+
     Status chmod(u32) override
     {
         return Status::unsupported();
     }
+
     Status chown(u32, u32) override
     {
         return Status::unsupported();
     }
 
-  private:
+private:
     bool directory_;
 };
+
 constexpr uptr path_address = hw::user_begin + 128;
+
 void put_path(std::string_view path, uptr address = path_address)
 {
     CHECK(address >= hw::user_begin && path.size() + 1 <= mock::memory.size() - (address - hw::user_begin));
     std::memcpy(mock::memory.data() + address - hw::user_begin, path.data(), path.size());
     mock::memory[address - hw::user_begin + path.size()] = std::byte{};
 }
+
 template <lu::Profile P>
-void test_profile(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize number_slot, std::array<usize, 4> slots,
-                  u32 openat_number)
+void test_profile(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    LargeNode& large,
+    usize number_slot,
+    std::array<usize, 4> slots,
+    u32 openat_number
+)
 {
     using Open = lu::OpenCodec<P>;
-    auto *process = kernel.scheduler().find(pid);
-    auto call = [&](i32 dirfd, uptr pathname, u64 flags, u32 mode = 0666) {
+    auto* process = kernel.scheduler().find(pid);
+    auto call = [&](i32 dirfd, uptr pathname, u64 flags, u32 mode = 0666)
+    {
         hw::UserFrame frame{};
         frame.registers[number_slot] = openat_number;
         const std::array<u64, 4> args{static_cast<u32>(dirfd), pathname, flags, mode};
         for (usize i = 0; i < 4; ++i)
+        {
             frame.registers[slots[i]] = args[i];
+        }
         bool done = true;
         usize callbacks = 0;
-        const auto result =
-            user::linux_bootstrap::dispatch<P>(kernel, pid, frame, done, [&](hw::Syscall request, bool &complete) {
+        const auto result = user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [&](hw::Syscall request, bool& complete)
+            {
                 ++callbacks;
                 return native::dispatch(kernel, pid, request, complete);
-            });
+            }
+        );
         CHECK(done && callbacks == 0);
         CHECK(user::linux_bootstrap::complete<P>(frame, result));
         auto returned = lu::NativeBridge<P>::decode_return(frame);
@@ -226,28 +306,35 @@ void test_profile(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize 
                                              : static_cast<u32>(-result);
         CHECK(returned.value().error == expected);
         if (result >= 0)
+        {
             CHECK(returned.value().value == static_cast<u64>(result));
+        }
         return result;
     };
-    auto open = [&](std::string_view path, u64 flags, u32 mode = 0666) {
+    auto open = [&](std::string_view path, u64 flags, u32 mode = 0666)
+    {
         put_path(path);
         return call(posix::at_FDCWD, path_address, flags, mode);
     };
     CHECK(open("/work", Open::directory) == 3);
     put_path("file");
-    auto fd = call(3, path_address, 2 | Open::create | Open::exclusive | Open::cloexec | Open::nonblock | Open::no_ctty,
-                   07777);
+    auto fd = call(
+        3,
+        path_address,
+        2 | Open::create | Open::exclusive | Open::cloexec | Open::nonblock | Open::no_ctty,
+        07777
+    );
     CHECK(fd == 4);
-    const auto *slot = process->fd_table().entry(4);
+    const auto* slot = process->fd_table().entry(4);
     CHECK(slot && slot->close_on_exec);
-    const auto *desc = kernel.scheduler().open_description(slot->description);
+    const auto* desc = kernel.scheduler().open_description(slot->description);
     CHECK(desc && desc->flags == (posix::o_RDWR | posix::o_CREAT | posix::o_EXCL | posix::o_NONBLOCK));
     // O_NOCTTY is decoded (it gates a terminal open's acquisition) but is never
     // kept in the description, so F_GETFL omits it.
     CHECK(Open::decode(Open::no_ctty).value().native_flags == posix::o_NOCTTY);
     CHECK(!(desc->flags & posix::o_NOCTTY) && !(Open::status_flags(*desc) & Open::no_ctty));
     const char data[] = "payload";
-    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte *>(data), sizeof(data) - 1};
+    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(data), sizeof(data) - 1};
     CHECK(kernel.posix().write(4, bytes).value() == sizeof(data) - 1);
     CHECK(kernel.posix().close(4));
     CHECK(open("/work/file", Open::create | Open::exclusive) == -17);
@@ -306,7 +393,9 @@ void test_profile(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize 
         CHECK(open("/large/file", 1 | Open::truncate | Open::largefile) == 4);
     }
     else
+    {
         CHECK(non_lfs == 4);
+    }
     CHECK(large.truncations == before + 1 && large.size == 0);
     CHECK(kernel.posix().close(4));
     CHECK(large.references == 0);
@@ -322,25 +411,43 @@ void test_profile(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize 
     CHECK(kernel.scheduler().open_description_count() == 3 && large.references == 0);
     std::printf(
         "PASS hosted Linux openat %s: flags, dirfd, copy faults/length, large-file policy, errno and lifetime\n",
-        lu::Codec<P>::profile.name);
+        lu::Codec<P>::profile.name
+    );
 }
+
 template <lu::Profile P>
-void test_sync(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize number_slot, usize fd_slot,
-               u32 fsync_number, u32 fdatasync_number)
+void test_sync(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    LargeNode& large,
+    usize number_slot,
+    usize fd_slot,
+    u32 fsync_number,
+    u32 fdatasync_number
+)
 {
-    auto call = [&](u32 number, u64 fd) {
+    auto call = [&](u32 number, u64 fd)
+    {
         hw::UserFrame frame{};
         frame.registers[number_slot] = number;
         frame.registers[fd_slot] = fd;
         bool done = true;
         usize calls = 0;
-        auto result =
-            user::linux_bootstrap::dispatch<P>(kernel, pid, frame, done, [&](hw::Syscall request, bool &complete) {
+        auto result = user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [&](hw::Syscall request, bool& complete)
+            {
                 ++calls;
-                CHECK(request.number ==
-                      static_cast<uptr>(number == fsync_number ? syscall::Number::fsync : syscall::Number::fdatasync));
+                CHECK(
+                    request.number
+                    == static_cast<uptr>(number == fsync_number ? syscall::Number::fsync : syscall::Number::fdatasync)
+                );
                 return native::dispatch(kernel, pid, request, complete);
-            });
+            }
+        );
         CHECK(done && calls == 1 && user::linux_bootstrap::complete<P>(frame, result));
         auto returned = lu::NativeBridge<P>::decode_return(frame);
         CHECK(returned);
@@ -366,96 +473,151 @@ void test_sync(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize num
     CHECK(call(fdatasync_number, fd.value()) == -5 && large.sync_calls == before + 4);
     large.next_sync = Status::success();
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
+    {
         CHECK(call(fsync_number, (u64{1} << 40) | fd.value()) == 0);
+    }
     CHECK(kernel.posix().close(fd.value()));
     CHECK(kernel.scheduler().open_description_count() == 3 && large.references == 0);
-    std::printf("PASS hosted Linux sync %s: fd normalization, EBADF/EINVAL, common callback and EIO\n",
-                lu::Codec<P>::profile.name);
+    std::printf(
+        "PASS hosted Linux sync %s: fd normalization, EBADF/EINVAL, common callback and EIO\n",
+        lu::Codec<P>::profile.name
+    );
 }
+
 template <lu::Profile P>
-void test_legacy(Kernel &kernel, sched::ProcessId pid, LargeNode &large, usize number_slot,
-                 std::array<usize, 3> slots, u32 open_number, u32 creat_number)
+void test_legacy(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    LargeNode& large,
+    usize number_slot,
+    std::array<usize, 3> slots,
+    u32 open_number,
+    u32 creat_number
+)
 {
     using Open = lu::OpenCodec<P>;
     CHECK(lu::Codec<P>::syscall_number(lu::Operation::open).value() == open_number);
     CHECK(lu::Codec<P>::syscall_number(lu::Operation::creat).value() == creat_number);
-    auto call = [&](u32 number, uptr path, u64 second, u64 third = 0) {
+    auto call = [&](u32 number, uptr path, u64 second, u64 third = 0)
+    {
         hw::UserFrame frame{};
         frame.registers[number_slot] = number;
         const std::array<u64, 3> args{path, second, third};
-        for (usize i=0;i<args.size();++i) frame.registers[slots[i]]=args[i];
-        bool done=true;
-        const auto result=user::linux_bootstrap::dispatch<P>(kernel,pid,frame,done,
-            [&](hw::Syscall,bool &) -> i64 { CHECK(false); return -38; });
-        CHECK(done && user::linux_bootstrap::complete<P>(frame,result));
-        auto output=lu::NativeBridge<P>::decode_return(frame); CHECK(output);
-        if(result>=0) CHECK(output.value().value==static_cast<u64>(result) && !output.value().error);
-        else CHECK(output.value().error==Open::pathname_errno(result==-75 &&
-                  (P==lu::Profile::mips || P==lu::Profile::mips64) ? 79 : static_cast<u32>(-result)));
+        for (usize i = 0; i < args.size(); ++i)
+        {
+            frame.registers[slots[i]] = args[i];
+        }
+        bool done = true;
+        const auto result = user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [&](hw::Syscall, bool&) -> i64
+            {
+                CHECK(false);
+                return -38;
+            }
+        );
+        CHECK(done && user::linux_bootstrap::complete<P>(frame, result));
+        auto output = lu::NativeBridge<P>::decode_return(frame);
+        CHECK(output);
+        if (result >= 0)
+        {
+            CHECK(output.value().value == static_cast<u64>(result) && !output.value().error);
+        }
+        else
+        {
+            CHECK(
+                output.value().error
+                == Open::pathname_errno(
+                    result == -75 && (P == lu::Profile::mips || P == lu::Profile::mips64) ? 79
+                                                                                          : static_cast<u32>(-result)
+                )
+            );
+        }
         return result;
     };
-    const auto old_mask=kernel.posix().umask(0);
+    const auto old_mask = kernel.posix().umask(0);
     CHECK(kernel.posix().chdir("/work"));
-    CHECK(kernel.posix().rename("/work","/moved-work"));
+    CHECK(kernel.posix().rename("/work", "/moved-work"));
     put_path("legacy");
-    auto fd=call(creat_number,path_address,(u64{0xbeef}<<16)|0612u);
-    CHECK(fd==3 && kernel.posix().fstat(3).value().mode==(fs::mode_regular|0612u));
-    const auto *slot=kernel.scheduler().find(pid)->fd_table().entry(3);
+    auto fd = call(creat_number, path_address, (u64{0xbeef} << 16) | 0612u);
+    CHECK(fd == 3 && kernel.posix().fstat(3).value().mode == (fs::mode_regular | 0612u));
+    const auto* slot = kernel.scheduler().find(pid)->fd_table().entry(3);
     CHECK(slot && !slot->close_on_exec);
-    const auto *description=kernel.scheduler().open_description(slot->description);
-    CHECK(description && (description->flags&3)==posix::o_WRONLY);
-    const std::array<std::byte,4> bytes{std::byte{'k'},std::byte{'e'},std::byte{'e'},std::byte{'p'}};
-    CHECK(kernel.posix().write(3,bytes).value()==bytes.size() && kernel.posix().close(3));
-    CHECK(kernel.posix().stat("/moved-work/legacy").value().size==4);
-    CHECK(call(open_number,path_address,2|Open::append|Open::cloexec|Open::nonblock)==3);
-    slot=kernel.scheduler().find(pid)->fd_table().entry(3);
+    const auto* description = kernel.scheduler().open_description(slot->description);
+    CHECK(description && (description->flags & 3) == posix::o_WRONLY);
+    const std::array<std::byte, 4> bytes{std::byte{'k'}, std::byte{'e'}, std::byte{'e'}, std::byte{'p'}};
+    CHECK(kernel.posix().write(3, bytes).value() == bytes.size() && kernel.posix().close(3));
+    CHECK(kernel.posix().stat("/moved-work/legacy").value().size == 4);
+    CHECK(call(open_number, path_address, 2 | Open::append | Open::cloexec | Open::nonblock) == 3);
+    slot = kernel.scheduler().find(pid)->fd_table().entry(3);
     CHECK(slot && slot->close_on_exec && kernel.posix().close(3));
-    if constexpr(lu::Codec<P>::profile.word_bytes==8)
+    if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
-        CHECK(call(open_number,path_address,(u64{1}<<45)|Open::cloexec)==3);
+        CHECK(call(open_number, path_address, (u64{1} << 45) | Open::cloexec) == 3);
         CHECK(kernel.posix().close(3));
     }
-    CHECK(call(open_number,~uptr{0},Open::truncate|1)==-14);
-    CHECK(call(creat_number,~uptr{0},0600)==-14);
-    CHECK(call(open_number,~uptr{0},3)==-22);
-    CHECK(call(open_number,path_address,Open::create|Open::exclusive|1)==-17);
-    CHECK(kernel.posix().stat("legacy").value().size==4);
-    std::array<posix::Fd,sched::max_process_fds> descriptors{};
+    CHECK(call(open_number, ~uptr{0}, Open::truncate | 1) == -14);
+    CHECK(call(creat_number, ~uptr{0}, 0600) == -14);
+    CHECK(call(open_number, ~uptr{0}, 3) == -22);
+    CHECK(call(open_number, path_address, Open::create | Open::exclusive | 1) == -17);
+    CHECK(kernel.posix().stat("legacy").value().size == 4);
+    std::array<posix::Fd, sched::max_process_fds> descriptors{};
     usize count{};
-    while(count<descriptors.size())
+    while (count < descriptors.size())
     {
-        auto opened=kernel.posix().open("legacy",posix::o_RDONLY);
-        if(!opened) break;
-        descriptors[count++]=opened.value();
+        auto opened = kernel.posix().open("legacy", posix::o_RDONLY);
+        if (!opened)
+        {
+            break;
+        }
+        descriptors[count++] = opened.value();
     }
-    CHECK(count==sched::max_process_fds-3);
-    CHECK(call(creat_number,path_address,0600)==-24);
-    CHECK(call(open_number,path_address,Open::truncate|1)==-24);
+    CHECK(count == sched::max_process_fds - 3);
+    CHECK(call(creat_number, path_address, 0600) == -24);
+    CHECK(call(open_number, path_address, Open::truncate | 1) == -24);
     put_path("not-created");
-    CHECK(call(creat_number,path_address,0600)==-24);
-    CHECK(kernel.posix().stat("not-created").status().code()==StatusCode::not_found);
-    CHECK(kernel.posix().stat("legacy").value().size==4);
-    for(usize i=0;i<count;++i) CHECK(kernel.posix().close(descriptors[i]));
-    put_path("/large/file");large.size=0x80000000U;
-    const auto truncations=large.truncations;
-    const auto result=call(creat_number,path_address,0600);
-    if constexpr(lu::Codec<P>::profile.word_bytes==4)
-        CHECK(result==-75 && large.truncations==truncations && large.size==0x80000000U);
+    CHECK(call(creat_number, path_address, 0600) == -24);
+    CHECK(kernel.posix().stat("not-created").status().code() == StatusCode::not_found);
+    CHECK(kernel.posix().stat("legacy").value().size == 4);
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(kernel.posix().close(descriptors[i]));
+    }
+    put_path("/large/file");
+    large.size = 0x80000000U;
+    const auto truncations = large.truncations;
+    const auto result = call(creat_number, path_address, 0600);
+    if constexpr (lu::Codec<P>::profile.word_bytes == 4)
+    {
+        CHECK(result == -75 && large.truncations == truncations && large.size == 0x80000000U);
+    }
     else
-        CHECK(result==3 && large.truncations==truncations+1 && kernel.posix().close(3));
-    put_path("legacy");CHECK(call(creat_number,path_address,0777)==3);
-    CHECK(kernel.posix().fstat(3).value().size==0 && kernel.posix().fstat(3).value().mode==(fs::mode_regular|0612u));
+    {
+        CHECK(result == 3 && large.truncations == truncations + 1 && kernel.posix().close(3));
+    }
+    put_path("legacy");
+    CHECK(call(creat_number, path_address, 0777) == 3);
+    CHECK(
+        kernel.posix().fstat(3).value().size == 0 && kernel.posix().fstat(3).value().mode == (fs::mode_regular | 0612u)
+    );
     CHECK(kernel.posix().close(3));
-    CHECK(kernel.posix().chmod("legacy",0000));
-    CHECK(kernel.posix().set_identity(1001,1001));
-    CHECK(call(open_number,path_address,0)==-13);
-    CHECK(kernel.posix().set_identity(0,0));
+    CHECK(kernel.posix().chmod("legacy", 0000));
+    CHECK(kernel.posix().set_identity(1001, 1001));
+    CHECK(call(open_number, path_address, 0) == -13);
+    CHECK(kernel.posix().set_identity(0, 0));
     CHECK(kernel.posix().unlink("legacy"));
-    CHECK(kernel.posix().rename("/moved-work","/work"));
+    CHECK(kernel.posix().rename("/moved-work", "/work"));
     CHECK(kernel.posix().chdir("/"));
     static_cast<void>(kernel.posix().umask(old_mask));
-    CHECK(kernel.scheduler().open_description_count()==3 && large.references==0);
-    std::printf("PASS hosted Linux legacy open/creat %s: cwd identity, flags/mode, copies, permissions, pressure-before-mutation and large-file admission\n",lu::Codec<P>::profile.name);
+    CHECK(kernel.scheduler().open_description_count() == 3 && large.references == 0);
+    std::printf(
+        "PASS hosted Linux legacy open/creat %s: cwd identity, flags/mode, copies, permissions, "
+        "pressure-before-mutation and large-file admission\n",
+        lu::Codec<P>::profile.name
+    );
 }
 
 int main()
@@ -463,7 +625,9 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     auto made = kernel.scheduler().create_user_process(
-        "openat", kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+        "openat",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
     CHECK(made);
     const auto pid = made.value();
     CHECK(kernel.posix().activate(pid));
@@ -494,13 +658,20 @@ int main()
     test_profile<lu::Profile::mips>(kernel, pid, large, 2, {4, 5, 6, 7}, 4288);
     test_profile<lu::Profile::mips64>(kernel, pid, large, 2, {4, 5, 6, 7}, 5247);
     test_profile<lu::Profile::ppc>(kernel, pid, large, 0, {3, 4, 5, 6}, 286);
-    test_legacy<lu::Profile::i386>(kernel,pid,large,7,{4,6,5},5,8);
-    test_legacy<lu::Profile::x86_64>(kernel,pid,large,14,{9,10,11},2,85);
-    test_legacy<lu::Profile::arm32>(kernel,pid,large,7,{0,1,2},5,8);
-    test_legacy<lu::Profile::mips>(kernel,pid,large,2,{4,5,6},4005,4008);
-    test_legacy<lu::Profile::mips64>(kernel,pid,large,2,{4,5,6},5002,5083);
-    test_legacy<lu::Profile::ppc>(kernel,pid,large,0,{3,4,5},5,8);
-    for(auto profile : {lu::Profile::aarch64,lu::Profile::rv64,lu::Profile::rv32,lu::Profile::loongarch64})
-        for(auto operation : {lu::Operation::open,lu::Operation::creat})
-            CHECK(lu::profiles[static_cast<usize>(profile)].numbers[static_cast<usize>(operation)]==lu::unavailable_number);
+    test_legacy<lu::Profile::i386>(kernel, pid, large, 7, {4, 6, 5}, 5, 8);
+    test_legacy<lu::Profile::x86_64>(kernel, pid, large, 14, {9, 10, 11}, 2, 85);
+    test_legacy<lu::Profile::arm32>(kernel, pid, large, 7, {0, 1, 2}, 5, 8);
+    test_legacy<lu::Profile::mips>(kernel, pid, large, 2, {4, 5, 6}, 4005, 4008);
+    test_legacy<lu::Profile::mips64>(kernel, pid, large, 2, {4, 5, 6}, 5002, 5083);
+    test_legacy<lu::Profile::ppc>(kernel, pid, large, 0, {3, 4, 5}, 5, 8);
+    for (auto profile : {lu::Profile::aarch64, lu::Profile::rv64, lu::Profile::rv32, lu::Profile::loongarch64})
+    {
+        for (auto operation : {lu::Operation::open, lu::Operation::creat})
+        {
+            CHECK(
+                lu::profiles[static_cast<usize>(profile)].numbers[static_cast<usize>(operation)]
+                == lu::unavailable_number
+            );
+        }
+    }
 }
