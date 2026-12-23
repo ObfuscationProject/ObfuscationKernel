@@ -306,7 +306,8 @@ unmapped or protected byte, a range outside user space or a wrapped range is
 `Status::fault`, which the module returns as `-EFAULT`. Nothing is partially
 reported: on a fault the destination's contents are unspecified, as with
 Linux's `copy_*_user` returning a residue. `native_module_user_range(call,
-address, size, write)` is Linux's `access_ok`.
+address, size, write)` is Linux's `access_ok`, but it checks the pages and first
+brings in those the caller has not written yet; hold no spin lock.
 
 A copy is a user access, so the module must hold no spin lock across it
 (I2 in `locking.md`); its own mutexes are fine. A `ModuleCall` without an

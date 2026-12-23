@@ -638,6 +638,8 @@ struct Image
         frame = other.frame;
         memory = other.memory;
         program_break = other.program_break;
+        stack_begin = other.stack_begin;
+        stack_end = other.stack_end;
     }
 
     ~Image()
@@ -678,6 +680,7 @@ struct Image
     hw::UserFrame frame;
     sched::MemoryMap memory;
     uptr program_break{hw::user_begin};
+    uptr stack_begin{}, stack_end{};
 };
 
 namespace
@@ -1061,6 +1064,8 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             return fail(status);
         }
     }
+    image.stack_begin = stack_top - stack_size;
+    image.stack_end = stack_top;
     static_cast<void>(image.memory.add_area(
         {stack_top - stack_size, stack_size, memory::page_user | memory::page_read | memory::page_write}
     ));
@@ -1339,6 +1344,7 @@ Status install(
     const auto previous_break_base = resources.program_break_base;
     const auto previous_break = resources.program_break;
     const auto previous_break_limit = resources.program_break_limit;
+    const auto previous_stack_begin = resources.stack_begin, previous_stack_end = resources.stack_end;
     const auto previous_affinity = process.cpu_affinity_mask();
     auto* scheduler = runtime_kernel ? &runtime_kernel->scheduler() : nullptr;
     const auto previous_thread_affinity =
@@ -1358,6 +1364,8 @@ Status install(
         resources.program_break_base = previous_break_base;
         resources.program_break = previous_break;
         resources.program_break_limit = previous_break_limit;
+        resources.stack_begin = previous_stack_begin;
+        resources.stack_end = previous_stack_end;
         process.set_cpu_affinity_mask(previous_affinity);
         if (scheduler)
         {
@@ -1399,7 +1407,9 @@ Status install(
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
-    resources.program_break_limit = hw::user_end - 0x100000 - 17 * hw::page_size;
+    resources.stack_begin = image.stack_begin;
+    resources.stack_end = image.stack_end;
+    resources.program_break_limit = stack_floor(resources) - stack_gap;
     thread.tls = {};
     thread.native_signal_mask = mask;
     // The exec'ing thread's affinity, which the new image's only thread keeps.

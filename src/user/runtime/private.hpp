@@ -970,6 +970,10 @@ void check_translation_writer(const sched::ProcessResources& resources, const ch
 // write to a withheld page, or a fault on a translation replaced meanwhile.
 // True when the thread may resume.
 bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations);
+// Kept free below the main stack, as Linux does (stack_guard_gap).
+inline constexpr usize stack_gap = 256 * hw::page_size;
+[[nodiscard]] uptr stack_floor(const sched::ProcessResources& resources);
+[[nodiscard]] Result<usize> grow_stack(sched::ProcessResources& resources, uptr address);
 
 // Driver-backed user mappings (module_files.cpp; docs/modules/module-files.md,
 // row 15). The table's owner is a process's resources (process slots never

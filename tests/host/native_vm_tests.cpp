@@ -668,6 +668,66 @@ void check_validation_and_capacity()
     CHECK(fixture.map(4096));
 }
 
+// The main stack: grown by an access below it, within its limit, away from its
+// neighbour and inside the memory limit; refused otherwise with no change.
+void check_stack_growth()
+{
+    Fixture fixture;
+    auto& r = fixture.resources;
+    const uptr top = hw::user_end - hw::page_size;
+    hw::Trap trap{};
+    trap.kind = hw::TrapKind::page_fault;
+    const auto touch = [&](uptr address)
+    {
+        trap.fault_address = address;
+        return native::resolve_user_fault(r, trap, r.mm.translation_sequence.load());
+    };
+    // Without a stack nothing grows.
+    CHECK(!touch(top - 8) && r.native_pages.size() == 2);
+    r.stack_begin = top;
+    r.stack_end = hw::user_end;
+    CHECK(native::stack_floor(r) == hw::user_end - 8 * 1024 * 1024);
+    r.limits.stack.current = 100 * hw::page_size + 5;
+    CHECK(native::stack_floor(r) == hw::user_end - 100 * hw::page_size);
+    // One page below: a batch of sixteen, zeroed and writable.
+    CHECK(touch(top - 8) && r.stack_begin == top - 16 * hw::page_size && r.native_pages.size() == 18);
+    CHECK(mock::page(r.native_space, r.stack_begin)->flags == (hw::page_read | hw::page_write));
+    CHECK(*reinterpret_cast<const u64*>(mock::page(r.native_space, top - hw::page_size)->physical_address) == 0);
+    // Far below: down to the page of the access.
+    CHECK(touch(top - 60 * hw::page_size + 1) && r.stack_begin == top - 60 * hw::page_size);
+    // A refused table or memory limit changes nothing.
+    const auto pages = r.native_pages.size();
+    const auto frames = mock::used_frames();
+    mock::fail_update = true;
+    CHECK(!touch(r.stack_begin - 1));
+    mock::fail_update = false;
+    r.limits.address_space.current = (pages + 10) * hw::page_size;
+    CHECK(!touch(r.stack_begin - 1) && native::runtime_failure);
+    r.limits.address_space.current = ~u64{0};
+    CHECK(r.native_pages.size() == pages && mock::used_frames() == frames);
+    CHECK(r.stack_begin == top - 60 * hw::page_size);
+    // The last batch ends at the limit; below it the access fails.
+    CHECK(!touch(native::stack_floor(r) - 1));
+    CHECK(touch(native::stack_floor(r) + 30 * hw::page_size) && touch(r.stack_begin - 1) && touch(r.stack_begin - 1));
+    CHECK(r.stack_begin == native::stack_floor(r) && !touch(r.stack_begin - 1));
+    // Raising the limit makes room, up to the gap above a mapping.
+    r.limits.stack.current = 1000 * hw::page_size;
+    const uptr neighbour = r.stack_begin - 300 * hw::page_size;
+    CHECK(fixture.map(hw::page_size, neighbour).value() == neighbour);
+    CHECK(!touch(neighbour + 256 * hw::page_size));
+    CHECK(touch(neighbour + 257 * hw::page_size) && r.stack_begin == neighbour + 257 * hw::page_size);
+    CHECK(!touch(r.stack_begin - 1));
+    // A closed end does not grow.
+    CHECK(native::native_munmap(r, neighbour, hw::page_size));
+    CHECK(native::native_mprotect(r, r.stack_begin, hw::page_size, 0) && !touch(r.stack_begin - 1));
+    CHECK(native::native_mprotect(r, r.stack_begin, hw::page_size, 3));
+    // Mappings without an address stay out of the room it may grow into.
+    r.limits.stack.current = 0x1000000;
+    const uptr room = native::stack_floor(r) - native::stack_gap, lowest = hw::user_begin + 0x1000000;
+    CHECK(native::first_fit(r, room - lowest) == lowest && !native::first_fit(r, room - lowest + hw::page_size));
+    CHECK(fixture.map(hw::page_size, room - hw::page_size));
+}
+
 void check_transaction_rollback()
 {
     Fixture fixture;
@@ -2689,6 +2749,7 @@ int main(int argc, char**)
     check_map_protect_unmap();
     check_validation_and_capacity();
     check_transaction_rollback();
+    check_stack_growth();
     check_backend_and_metadata_limits();
     check_pool_failure_rolls_back_partial_allocation();
     check_fixed_replacement();

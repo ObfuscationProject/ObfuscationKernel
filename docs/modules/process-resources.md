@@ -80,13 +80,24 @@ table, which no request may exceed). Fork copies them and exec keeps them.
 
 A new descriptor takes a number below the soft open-file limit, whichever call
 makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
-Lowering the limit closes nothing. Native mappings are eager, so the process's charge is
-its mapped user page count: `native_mmap` (and therefore brk), and the
-replacement image at exec, are admitted only while the result fits the soft
-address-space limit and the backend's per-space mapping capacity. brk growth
+Lowering the limit closes nothing. Native mappings are eager, so the process's
+charge is its mapped user page count: `native_mmap` (and therefore brk), growth
+of the main stack, and the replacement image at exec, are admitted only while
+the result fits the soft address-space limit and the backend's per-space mapping
+capacity. brk growth
 must also stay within the data limit. A failed admission returns `ENOMEM` and
 leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
+
+The main stack starts with the 16 pages exec gives it and grows down when a
+thread, or a kernel copy for one, touches an address below it. One step adds at
+least 16 pages. The stack may reach `RLIMIT_STACK` below its end, and at most an
+eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free
+between it and the next mapping below. `mmap` without a fixed address and the
+program break stay out of that room. A touch the stack cannot grow to is the
+ordinary fault (`SIGSEGV`, or `EFAULT` from a system call), and so is one below
+a stack whose lowest page lost its access. The stack never shrinks. Stacks a
+program maps for its own threads do not grow.
 
 Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
 resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,

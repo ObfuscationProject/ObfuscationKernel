@@ -177,7 +177,7 @@ Status native_module_put_user(const ModuleCall& call, uptr destination, const vo
 bool native_module_user_range(const ModuleCall& call, uptr address, usize size, bool write)
 {
     const auto* space = space_of(call);
-    return space && hw::user_range(*space, address, size, write);
+    return space && user::uaccess::user_range(*space, address, size, write);
 }
 
 // ---- Row 14 -------------------------------------------------------------------

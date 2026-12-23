@@ -480,6 +480,14 @@ bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap
         return false;
     }
     const hw::AddressSpace space = resources.native_space;
+    if (auto grown = grow_stack(resources, trap.fault_address); !grown || grown.value())
+    {
+        if (!grown && grown.status().code() != StatusCode::no_memory)
+        {
+            runtime_failure = grown.status();
+        }
+        return grown.ok();
+    }
     // A write to a withheld page: copy it or regain write access.
     auto resolved = resolve_withheld(resources, space, trap.fault_address, 1);
     if (!resolved)
@@ -1104,6 +1112,17 @@ bool shared_pool_page(const Pages& pages, const hw::PageMapping& page)
     return owned_frame(pages, page) && page_pool.is_shared(page.physical_address);
 }
 
+// The lowest address the main stack may reach: its soft limit below its end,
+// and at most an eighth of the user window. The stack's own begin when the
+// limit leaves no room to grow.
+uptr stack_floor(const sched::ProcessResources& resources)
+{
+    constexpr u64 most = (hw::user_end - hw::user_begin) / 8;
+    const u64 limit = resources.limits.stack.current & ~u64{hw::page_size - 1};
+    const uptr floor = resources.stack_end - static_cast<uptr>(limit < most ? limit : most);
+    return resources.stack_end && floor < resources.stack_begin ? floor : resources.stack_begin;
+}
+
 namespace
 {
 // The end of the last mapped page in [address, address + size), 0 when none is
@@ -1115,7 +1134,8 @@ uptr mapped_until(const Pages& pages, uptr address, usize size)
 }
 
 // The lowest free range of `size` bytes above the conventional ELF base that
-// touches neither a record nor a module file mapping, 0 when none is left.
+// touches neither a record, a module file mapping nor the room the main stack
+// may still grow into, 0 when none is left.
 uptr first_fit(const sched::ProcessResources& resources, usize size)
 {
     uptr address = hw::user_begin + 16 * 1024 * 1024;
@@ -1137,6 +1157,11 @@ uptr first_fit(const sched::ProcessResources& resources, usize size)
             area_end && *area_end > next)
         {
             next = *area_end;
+        }
+        if (address < resources.stack_end && address + size > stack_floor(resources) - stack_gap
+            && resources.stack_end > next)
+        {
+            next = resources.stack_end;
         }
         if (!next)
         {
@@ -1483,6 +1508,71 @@ Status install_range(
     return Status::success();
 }
 } // namespace
+
+// Holding mm: maps the main stack down to `address` when that is in the room
+// its limit leaves, and some more, so that a deep recursion does not fault on
+// every page. As on Linux any access grows it, and it keeps stack_gap away
+// from the mapping below. Returns the pages it added, 0 when the address is
+// not the stack's; a refusal leaves the access to fail.
+Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
+{
+    constexpr usize gap = stack_gap, batch = 16 * hw::page_size;
+    const uptr begin = resources.stack_begin;
+    if (address >= begin || address < stack_floor(resources))
+    {
+        return usize{0};
+    }
+    const auto& pages = resources.native_pages;
+    const usize first = record_at(pages, begin);
+    // A program may have unmapped or closed the end of its stack.
+    if (first == pages.size() || pages[first].virtual_address != begin || !intended_access(pages[first]))
+    {
+        return usize{0};
+    }
+    uptr lowest = stack_floor(resources);
+    if (first && pages[first - 1].virtual_address + hw::page_size + gap > lowest)
+    {
+        lowest = pages[first - 1].virtual_address + hw::page_size + gap;
+    }
+    if (const auto area_end = module_mappings.occupied(&resources, lowest - gap, begin); area_end)
+    {
+        lowest = *area_end + gap > lowest ? *area_end + gap : lowest;
+    }
+    if (address < lowest)
+    {
+        return usize{0};
+    }
+    uptr target = address & ~(hw::page_size - 1);
+    if (begin - target < batch)
+    {
+        target = begin - lowest < batch ? lowest : begin - batch;
+    }
+    const usize size = begin - target;
+    if (size / hw::page_size > Pages::capacity - pages.size())
+    {
+        return Status::no_memory("native process page capacity exceeded");
+    }
+    if (auto status = resources.limits.admit(pages.size() + size / hw::page_size, hw::page_size); !status)
+    {
+        return status;
+    }
+    auto retirement = PageRetirementReservation::reserve();
+    if (!retirement)
+    {
+        return retirement.status();
+    }
+    StagedRange staged;
+    if (auto status = staged.stage(size, intended_access(pages[first]), false, {}, 0, nullptr, 0); !status)
+    {
+        return status;
+    }
+    if (auto status = install_range(resources, staged, retirement.value(), target, size, first, 0); !status)
+    {
+        return status;
+    }
+    resources.stack_begin = target;
+    return size / hw::page_size;
+}
 
 Result<uptr> native_mmap(
     sched::ProcessResources& resources,
@@ -2324,6 +2414,9 @@ i64 fork_process(
     {
         auto& parent = process->resources();
         const sched::AddressSpaceGate::Hold hold(parent.mm);
+        // A sibling's fault may have grown the stack since the record was made.
+        child->resources().stack_begin = parent.stack_begin;
+        child->resources().stack_end = parent.stack_end;
         auto& pages = child->resources().native_pages;
         if (auto status = pages.reserve(page_pool, parent.native_pages.size(), true); !status)
         {
@@ -2527,6 +2620,14 @@ ok::Status ok::user::native::resolve_user_access(
         return attempt ? (*attempt)() : Status::not_found("user space was replaced");
     }
     usize resolved{populated};
+    if (auto grown = grow_stack(resources, address); grown)
+    {
+        resolved += grown.value();
+    }
+    else if (grown.status().code() != StatusCode::no_memory)
+    {
+        runtime_failure = grown.status();
+    }
     if (write)
     {
         auto changed = resolve_withheld(resources, space, address, size);

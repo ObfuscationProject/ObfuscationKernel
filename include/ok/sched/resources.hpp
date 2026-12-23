@@ -444,6 +444,9 @@ struct ProcessResources
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
     uptr program_break_limit{0x1010'0000};
+    // The main thread's stack, [stack_begin, stack_end): it grows down on
+    // demand (docs/modules/process-resources.md). Guarded by mm.
+    uptr stack_begin{}, stack_end{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     ResourceLimits limits{};

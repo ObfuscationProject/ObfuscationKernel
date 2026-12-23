@@ -604,7 +604,7 @@ bool display_read(
         {
             return i64{-OK_EINVAL};
         }
-        if (!hw::user_range(space, a[1], wanted * sizeof(Event), true))
+        if (!uaccess::user_range(space, a[1], wanted * sizeof(Event), true))
         {
             return i64{-OK_EFAULT};
         }
