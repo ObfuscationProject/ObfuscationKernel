@@ -17,7 +17,9 @@ from pathlib import Path
 # retirement of an exiting process runs inside the vm unit's process memory
 # teardown; the display descriptors live in the display unit. The Linux
 # desktop ABI (epoll, eventfd, flock, mremap) is the desktop unit.
-LIMITS = {"lines": 671, "includes": 1}
+# The PACE layout (one parameter per line, braces on their own lines) took the
+# same code from 671 lines to 1147.
+LIMITS = {"lines": 1147, "includes": 1}
 UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry",
          "smp", "hotplug", "diagnostics", "display", "desktop")
 ROOT = Path(__file__).resolve().parents[1]
