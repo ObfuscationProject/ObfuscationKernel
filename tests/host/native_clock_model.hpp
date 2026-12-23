@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread> // calls ::syscall unqualified: has to come before the directive below
 #include <tuple>
 using namespace ok;
 namespace native = ok::user::native;

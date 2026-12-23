@@ -1,5 +1,6 @@
 // SchedulerState open file descriptions: allocation, descriptor install and
 // close, per-process resource drain, pipes, AF_UNIX sockets and PTY descriptions.
+// clang-format off: the order of these includes matters
 #include "ok/fs/module_file_table.hpp"
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
@@ -10,6 +11,7 @@
 #include "ok/fs/mode_policy.hpp"
 #include "resource_drain.hpp"
 #include "ok/net/service_gate.hpp"
+// clang-format on
 
 namespace ok::sched
 {
@@ -895,11 +897,13 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
 }
+// clang-format off: the order of these includes matters
 #include "unix_rights.inc"
 #include "unix_path.inc"
 #include "descriptor_reservation.inc"
 #include "pty_pair.inc"
 #include "terminal_open.inc"
 #include "desktop.inc"
+// clang-format on
 
 } // namespace ok::sched

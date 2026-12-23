@@ -1,4 +1,5 @@
 
+// clang-format off: the order of these includes matters
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/net/service_gate.hpp"
@@ -11,6 +12,7 @@
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
 #endif
+// clang-format on
 
 namespace ok::sched
 {
@@ -2939,9 +2941,11 @@ usize SchedulerState::probe_poll_waiters()
     return probed;
 }
 
+// clang-format off: the order of these includes matters
 #include "console_input.inc"
 #include "job_control.inc"
 #include "group_transition.inc"
+// clang-format on
 Status SchedulerState::close_shutdown_admission()
 {
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission was already closed");

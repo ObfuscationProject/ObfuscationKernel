@@ -4,10 +4,12 @@
 // truncate and allocated-empty data, with their witnesses, previews and journal
 // records.
 
+// clang-format off: the order of these includes matters
 #include "ok/fs/ext4/journal.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/block/sessions.hpp"
 #include <type_traits>
+// clang-format on
 
 namespace ok::fs
 {

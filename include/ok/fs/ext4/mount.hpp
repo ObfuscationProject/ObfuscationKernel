@@ -3,6 +3,7 @@
 // ext4 mount module: mounted typed cursors and budgets, the owned transaction, empty-orphan
 // recovery and the mounted metadata provider.
 
+// clang-format off: the order of these includes matters
 #include "ok/fs/ext4/journal.hpp"
 #include "ok/fs/ext4/alloc.hpp"
 #include "ok/fs/ext4/dir.hpp"
@@ -21,6 +22,7 @@
 #include <new>
 #include <optional>
 #include <utility>
+// clang-format on
 
 namespace ok::fs
 {
@@ -2587,10 +2589,12 @@ class Ext4OwnedTransaction final
             pins_[index].generation_ = ++entry.report.generation;
         }
     }
+    // clang-format off: the order of these includes matters
     // Embedded guards and handles are destroyed before their original Session.
     #include "ok/fs/ext4/detail/owned_typed_port.inc"
     #include "ok/fs/ext4/detail/owned_mounted_cursor.inc"
     #include "ok/fs/ext4/detail/owned_common_opening.inc"
+    // clang-format on
     Cache cache_{};
     DirectoryIo directory_io_{};
     using Lifetime = Ext4InodeLifetimeTable<128, 512>;
@@ -3649,12 +3653,14 @@ class Ext4MountedMetadata final
         const u64 epoch;
     };
 
+// clang-format off: the order of these includes matters
 #include "ok/fs/ext4/detail/mounted_original_node_authority.inc"
 #include "ok/fs/ext4/detail/mounted_typed_suffix.inc"
 #include "ok/fs/ext4/detail/mounted_typed_publication.inc"
 #include "ok/fs/ext4/detail/mounted_typed_request.inc"
 #include "ok/fs/ext4/detail/mounted_typed_cold_startup.inc"
 #include "ok/fs/ext4/detail/mounted_common_opening.inc"
+// clang-format on
 
   public:
     using Registry = typename Owner::Registry;
