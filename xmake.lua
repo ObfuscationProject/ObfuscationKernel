@@ -360,6 +360,7 @@ target("okernel")
         "-O2",
         "-Wall",
         "-Wextra",
+        "-Wduplicated-cond",
         "-Wpedantic",
         {force = true}
     )
