@@ -14,6 +14,7 @@
 #include "ok/core/fixed.hpp"
 #include "ok/core/kernel_state.hpp"
 #include "ok/core/module_files.hpp"
+#include "ok/fs/display_node.hpp"
 #include "ok/fs/module_device.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/smp/lock.hpp"
@@ -45,6 +46,8 @@ struct ModuleCharRegion
 namespace ok::fs
 {
 inline constexpr usize module_slot_capacity = 16; // The native module loader's table.
+// The owner of the kernel's own regions and files (the window service).
+inline constexpr u16 kernel_file_slot = module_slot_capacity;
 inline constexpr usize module_name_capacity = 32;
 
 // The wait channel key (ThreadWaitReason::device_read) of a module file.
@@ -90,7 +93,9 @@ public:
     static constexpr usize region_capacity = 8;
     static constexpr usize node_capacity = 16;
     static constexpr usize directory_capacity = 4;
-    static constexpr usize file_capacity = 128;
+    static constexpr usize module_file_capacity = 128;
+    static constexpr usize kernel_file_capacity = 256;
+    static constexpr usize file_capacity = module_file_capacity + kernel_file_capacity;
     // Top-level /dev entries the table may add: nodes without a directory
     // plus directories.
     static constexpr usize root_entry_capacity = 8;
@@ -259,7 +264,7 @@ private:
     FileRecord* file_record(const ModuleFile* file);
     const FileRecord* file_record(const ModuleFile* file) const;
     FileRecord* file_record(sched::ModuleFileHandle handle);
-    FileRecord* allocate_file();
+    FileRecord* allocate_file(u16 owner);
     usize root_entries() const;
     void remove_node_locked(usize index);
     Status finish_put(FileRecord& record, bool last);
@@ -270,7 +275,7 @@ private:
     std::array<NodeRecord, node_capacity> nodes_{};
     std::array<DirectoryRecord, directory_capacity> directories_{};
     std::array<FileRecord, file_capacity> files_{};
-    std::array<SlotRecord, module_slot_capacity> slots_{};
+    std::array<SlotRecord, module_slot_capacity + 1> slots_{};
     Statistics statistics_{};
 };
 
@@ -344,8 +349,13 @@ inline ModuleFileTable::FileRecord* ModuleFileTable::file_record(sched::ModuleFi
     return record.used && record.generation == handle.generation ? &record : nullptr;
 }
 
-inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file()
+inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
 {
+    const usize kernel = slots_[kernel_file_slot].files;
+    if (owner == kernel_file_slot ? kernel == kernel_file_capacity : statistics_.files - kernel == module_file_capacity)
+    {
+        return nullptr;
+    }
     for (auto& record : files_)
     {
         if (!record.used)
@@ -395,7 +405,8 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
     {
         return Status::invalid_argument("a region holds 1 to 256 minors");
     }
-    if (major > 511 || kernel_owned_major(major))
+    const bool window = owner == kernel_file_slot && major == window_major && first_minor == window_minor && count == 1;
+    if (!window && (major > 511 || kernel_owned_major(major)))
     {
         return Status::denied("major is not available to modules");
     }
@@ -886,7 +897,7 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
             ++statistics_.refused_opens;
             return Status::no_device("the module is unloading");
         }
-        record = allocate_file();
+        record = allocate_file(region.owner);
         if (!record)
         {
             return Status::system_file_limit("module file table is full");
@@ -948,7 +959,7 @@ inline Result<ModuleFile*> ModuleFileTable::create_anonymous(
     {
         return Status::busy("module is unloading");
     }
-    auto* record = allocate_file();
+    auto* record = allocate_file(owner);
     if (!record)
     {
         return Status::system_file_limit("module file table is full");

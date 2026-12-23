@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 98`;
+- `abi_version`, currently `kernel_module_abi_version == 99`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 98 with public UAPI 0.19.0 and SDK manifest
+The current contract is module ABI 99 with public UAPI 0.20.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,20 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
+against ABI98. Public UAPI 0.20.0.
+
+- `ok/uapi/window.h` is new: the records and requests of `/dev/windows`.
+- `ok/fs/module_file_table.hpp`: the table has a slot and 256 files for the
+  kernel (`kernel_file_slot`, `kernel_file_capacity`), so `ModuleFileTable`
+  grows; modules keep their 128 files (`module_file_capacity`).
+- `ok/memory/module_memory.hpp`: `ModuleMemory` has accounts for the kernel
+  (`kernel_memory_slot`) and grows, and `NativeModuleLoader` with it.
+- `ok/smp/lock.hpp`: `LockRank::window` (41).
+
+The markers, validators and contract tests move to 99 and 0.20.0 and refuse
+84 to 98 and 100, 0.19 and 0.21. The OS requires 99 and 0.20.0.
 
 ABI98 (`fix/ds-followups-2`, paired with the OS branch of the same name) raises
 the UNIX listen backlog (`max_unix_backlog`) from 4 to 16 against ABI97:

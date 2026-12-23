@@ -37,6 +37,7 @@ enum class LockRank : u8
     net_stack = 38,
     ram_topology = 39,
     page_cache = 40,
+    window = 41, // The window service (ok/window/service.hpp).
     futex_bucket = 42,
     futex_bucket_second = 43, // The higher bucket of a pair, through lock_as.
     module_maps = 44,         // Driver-backed user mappings: areas, zap generations (ok/user/module_mappings.hpp).

@@ -18,6 +18,8 @@ inline constexpr usize input_node_capacity = 8;   // /dev/input/event0..7, OK_IN
 // counterpart either; it takes a misc minor.
 inline constexpr u32 display_major = 240, input_major = 13, input_minor_base = 64;
 inline constexpr u32 seat_major = 10, seat_minor = 242;
+// /dev/windows (docs/modules/window-service.md), a node of the module file table.
+inline constexpr u32 window_major = 10, window_minor = 243;
 inline constexpr u32 drm_major = 226; // Reserved for module character devices (DRM).
 static_assert(display_major != drm_major);
 

@@ -33,13 +33,18 @@ are in `src/core/module_files.cpp`.
 | --- | --- | --- |
 | Region (`ModuleCharRegion`) | 8 | A character major and a minor range a module registered, with its operations and driver data |
 | Device node | 16 | A `/dev` node naming one minor of a region: `/dev/NAME` or `/dev/DIR/NAME` (one directory level, at most 4 directories) |
-| File (`ModuleFile`) | 128 | One open of a character device, or one anonymous file: the module's operations and private data, the kernel's reference count |
+| File (`ModuleFile`) | 128, and 256 for the kernel | One open of a character device, or one anonymous file: the module's operations and private data, the kernel's reference count |
 
 Records are named by slot and generation. A module holds pointers to its
 regions and files; the kernel takes the pointer back to its slot and checks
 the generation (a stale or forged pointer is refused). The table, regions,
 nodes and files are kernel memory, not charged to a module: their number is
 bounded by the capacities above.
+
+The kernel's own services use the same table and page runs for their nodes
+(`window-service.md`). They own slot 16 (`kernel_file_slot`,
+`kernel_memory_slot`), which no module context can name, with files of their
+own, so neither side can use up the other's.
 
 ### The operations (a runtime boundary)
 
