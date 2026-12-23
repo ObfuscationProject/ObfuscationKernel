@@ -19,7 +19,7 @@ Each module exposes a `ModuleManifest` with:
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 101 with public UAPI 0.21.0 and SDK manifest
+The current contract is module ABI 102 with public UAPI 0.22.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,19 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI102 (`feat/window-compositor`) gives the compositor its scene
+(`window-service.md`) against ABI101. Public UAPI 0.22.0.
+
+- `ok/uapi/window.h`: `GET_SCENE`, `FRAME_DONE`, `GET_TITLE` and their records;
+  the events `FRAME`, `SCENE` and `LOCKED`; `ok_window_set` gains the pointer's
+  shape and three reserved words before the title.
+- `ok/core/module_files.hpp`: `ModuleMapping::read_only`, false when a module
+  leaves it out.
+- `ok/display/seat.hpp`: `InputTaker::blanks` and `outdated`.
+
+The markers, validators and contract tests move to 102 and refuse 84 to 101 and
+103. The OS requires 102 and 0.22.0.
 
 ABI101 (`feat/window-input`) gives the window service the seat's input
 (`window-service.md`) against ABI100. Public UAPI 0.21.0.
