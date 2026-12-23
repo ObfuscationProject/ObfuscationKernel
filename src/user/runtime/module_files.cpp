@@ -66,8 +66,8 @@ ModuleCall module_call(Kernel &kernel, sched::ProcessControlBlock &process, cons
             identity.gid,
             identity.euid,
             identity.egid,
-            (process.resources().personality == sched::UserPersonality::linux ? module_call_linux : 0U) |
-                ((open.flags & posix::o_NONBLOCK) ? module_call_nonblock : 0U),
+            (process.resources().personality == sched::UserPersonality::linux ? u32{module_call_linux} : 0U) |
+                ((open.flags & posix::o_NONBLOCK) ? u32{module_call_nonblock} : 0U),
             0};
 }
 

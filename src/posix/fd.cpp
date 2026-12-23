@@ -210,8 +210,8 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
         const auto identity = user_credentials();
         const ModuleCall call{&resources().native_space, static_cast<u32>(getpid()), static_cast<u32>(gettid()),
                               identity.uid, identity.gid, identity.euid, identity.egid,
-                              (resources().personality == sched::UserPersonality::linux ? module_call_linux : 0U) |
-                                  ((flags & o_NONBLOCK) ? module_call_nonblock : 0U),
+                              (resources().personality == sched::UserPersonality::linux ? u32{module_call_linux} : 0U) |
+                                  ((flags & o_NONBLOCK) ? u32{module_call_nonblock} : 0U),
                               0};
         auto opened = fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call);
         if (!opened)
