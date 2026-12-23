@@ -463,10 +463,10 @@ the module keeps a frame it answered until it zapped it or the object's last
   translations (a range that cuts an area is `EINVAL`); `brk` and `mremap`
   never grow into an area. These run holding the process's `mm`, and their
   module calls run there too, in batches of sixteen (`ModulePendingCalls`).
-- **Replacement.** A space the runtime rebuilds from its records
-  (`create_space`: every `mmap`, `munmap`, `mprotect` and `brk`) holds no
-  driver-backed translation, so after it the next touch of an area faults
-  again; correctness needs nothing else.
+- **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
+  process update its space in place (`update_space`) and leave driver-backed
+  translations alone. A space built from records (`create_space`: exec and
+  `fork`) holds none, so the first touch of an area faults.
 - **Profiles.** Every one of the ten maps a module page frame into user
   space: x86_64, aarch64, rv64 and i386 write their leaf tables; arm32 and
   rv32 write their leaves and keep the page in a cache their user copies

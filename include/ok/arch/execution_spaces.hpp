@@ -297,6 +297,155 @@ private:
     u32 next_generation_{1};
 };
 
+// Calls visit(before, after) for every page whose translation differs between
+// two directories, in address order; null where a directory has no record of
+// the page. Ends at the first refusal and returns it.
+template <typename F>
+constexpr Status for_each_change(MappingView previous, MappingView next, F&& visit)
+{
+    usize left = 0, right = 0;
+    while (left < previous.size() || right < next.size())
+    {
+        const auto* before = left < previous.size() ? &previous[left] : nullptr;
+        const auto* after = right < next.size() ? &next[right] : nullptr;
+        if (before && after && before->virtual_address == after->virtual_address)
+        {
+            ++left;
+            ++right;
+            if (before->physical_address == after->physical_address && before->flags == after->flags)
+            {
+                continue;
+            }
+        }
+        else if (!after || (before && before->virtual_address < after->virtual_address))
+        {
+            ++left;
+            after = nullptr;
+        }
+        else
+        {
+            ++right;
+            before = nullptr;
+        }
+        if (auto status = visit(before, after); !status)
+        {
+            return status;
+        }
+    }
+    return {};
+}
+
+// Takes from both directories the records they share at their begin and end, so
+// that a small change to a large space walks little. `previous` is a published
+// directory; false when `next` is not a valid one.
+constexpr bool narrow_change(MappingView& previous, MappingView& next)
+{
+    if (next.count > user_window_pages || (next.count && !next.records))
+    {
+        return false;
+    }
+    const auto same = [](const PageMapping& left, const PageMapping& right)
+    {
+        return left.virtual_address == right.virtual_address && left.physical_address == right.physical_address
+               && left.flags == right.flags;
+    };
+    const PageMapping *before = previous.records, *before_end = before + previous.count;
+    const PageMapping *after = next.records, *after_end = after + next.count;
+    while (before != before_end && after != after_end && same(*before, *after))
+    {
+        ++before;
+        ++after;
+    }
+    while (before != before_end && after != after_end && same(before_end[-1], after_end[-1]))
+    {
+        --before_end;
+        --after_end;
+    }
+    // The shared records are in order; what lies between them has to be too.
+    const PageMapping* last = after_end == next.records + next.count ? after_end : after_end + 1;
+    for (const PageMapping* record = after == next.records ? after + 1 : after; record < last; ++record)
+    {
+        if (record->virtual_address <= record[-1].virtual_address)
+        {
+            return false;
+        }
+    }
+    previous = {before, static_cast<usize>(before_end - before)};
+    next = {after, static_cast<usize>(after_end - after)};
+    return true;
+}
+
+// update_space() for a backend with translation tables, in writer order:
+//   prepare(record)  the leaf table of a page that will be accessible, and
+//                    refusal of one that has a translation no record describes
+//   write(record)    the leaf of an accessible record
+//   clear(address)   the leaf of a page that goes or changes its frame
+//   settle()         every CPU and window is done with what the leaves held
+//   publish()        new leaves are visible to walkers
+// A page that keeps its frame is rewritten in place. A frame is replaced only
+// after settle(), so no CPU reaches the old and the new one at the same time.
+template <typename Tables>
+Status update_tables(MappingView previous, MappingView next, Tables&& tables)
+{
+    if (next.empty() || !narrow_change(previous, next))
+    {
+        return Status::invalid_argument("invalid native mapping directory");
+    }
+    const auto keeps_frame = [](const PageMapping* before, const PageMapping* after)
+    { return before && before->flags && after && after->flags && before->physical_address == after->physical_address; };
+    if (auto prepared = for_each_change(
+            previous,
+            next,
+            [&](const PageMapping* before, const PageMapping* after)
+            { return after ? tables.prepare(*after, before && before->flags) : Status{}; }
+        );
+        !prepared)
+    {
+        return prepared;
+    }
+    usize replaced = 0, written = 0;
+    static_cast<void>(for_each_change(
+        previous,
+        next,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (keeps_frame(before, after))
+            {
+                tables.write(*after);
+                ++replaced;
+            }
+            else if (before && before->flags)
+            {
+                tables.clear(before->virtual_address);
+                ++replaced;
+            }
+            return Status{};
+        }
+    ));
+    if (replaced)
+    {
+        tables.settle();
+    }
+    static_cast<void>(for_each_change(
+        previous,
+        next,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (after && after->flags && !keeps_frame(before, after))
+            {
+                tables.write(*after);
+                ++written;
+            }
+            return Status{};
+        }
+    ));
+    if (written)
+    {
+        tables.publish();
+    }
+    return {};
+}
+
 // Driver-backed pages (insert_device_page) of a uniprocessor backend whose
 // refill or user copies read records: one cache for every space, keyed by a
 // value that names one live space (its records or root table address), so a

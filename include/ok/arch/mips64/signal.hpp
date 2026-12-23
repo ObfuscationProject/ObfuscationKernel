@@ -728,27 +728,6 @@ public:
         relocation_pending_ = false;
     }
 
-    [[nodiscard]] bool can_publish_space(Identity id, const Backend& frame, Space next, Capability cap) const noexcept
-    {
-        return !relocation_pending_ && next.generation
-               && !arch::execution::mips64_n64_private::same_space(next, id.space)
-               && (ready(id, frame, cap) || deferred(id, frame, cap));
-    }
-
-    // Publish a committed page-table replacement without changing the image,
-    // leased stack, captured frame, or the syscall/timer/handler provenance.
-    [[nodiscard]] bool publish_space(Identity before, Identity after, const Backend& frame, Capability cap) noexcept
-    {
-        auto expected = before;
-        expected.space = after.space;
-        if (!after.valid() || !(expected == after) || !can_publish_space(before, frame, after.space, cap))
-        {
-            return false;
-        }
-        identity_ = after;
-        return true;
-    }
-
     // Only after ELF, mappings, initial frame and stack admission all succeed.
     [[nodiscard]] bool publish_initial(Identity id, const Backend& frame, Capability cap) noexcept
     {

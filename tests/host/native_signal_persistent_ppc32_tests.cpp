@@ -357,44 +357,6 @@ int main(int argc, char** argv)
     a.cancel();
     check(!a.ready(ai, fa, cap()) && !a.commit_relocation(ai, copy, cap()), "canceled relocation cannot republish");
     capture(a, ai, fa, ah.value(), 10, n::TrapKind::timer);
-    check(a.stage_space(ai, fa, spaces[4], cap()), "stage committed space replacement");
-    auto next = ai;
-    next.space = spaces[4];
-    live[0] = false;
-    check(a.commit_space(ai, next, fa, cap()), "old root may retire between stage and commit");
-    ai = next;
-    check(
-        a.ready(ai, fa, cap()) && !a.ready({spaces[0], ao.pid, ao.tid, 1}, fa, cap()),
-        "space identity changed without losing timer proof"
-    );
-    check(
-        a.diagnostics(ai, fa, cap(), da) && da.event == p::Event::timer && !da.validity,
-        "space publication retains diagnostic origin"
-    );
-    check(a.stage_space(ai, fa, spaces[5], cap()), "stage unpublished space");
-    live[5] = false;
-    next = ai;
-    next.space = spaces[5];
-    check(!a.commit_space(ai, next, fa, cap()) && !a.ready(ai, fa, cap()), "uncommitted target space fails closed");
-    live[5] = true;
-    capture(a, ai, fa, ah.value(), 10, n::TrapKind::timer);
-    bi.space = ai.space;
-    check(b.reset(bi, image, bl, cap()), "bind shared VM peer");
-    capture(b, bi, fb, bh.value(), 10, n::TrapKind::timer);
-    check(
-        a.stage_space(ai, fa, spaces[5], cap()) && b.stage_space(bi, fb, spaces[5], cap()),
-        "stage every shared VM owner"
-    );
-    auto na = ai, nb = bi;
-    na.space = nb.space = spaces[5];
-    live[4] = false;
-    check(
-        a.commit_space(ai, na, fa, cap()) && !b.ready(bi, fb, cap()),
-        "publishing one shared owner does not infer peer publication"
-    );
-    check(b.commit_space(bi, nb, fb, cap()), "commit explicit shared peer");
-    ai = na;
-    bi = nb;
     auto handler = fa;
     handler.pc += 0x100;
     handler.registers[3] = 10;

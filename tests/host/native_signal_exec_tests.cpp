@@ -281,6 +281,17 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
     return reinterpret_cast<u32*>(mock::page(s, address)->physical_address + address % hw::page_size);
 }
 
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto& stored = mock::spaces[space.slot];
+    if (!stored.live || stored.pages.records != previous.records || !next.valid() || next.empty())
+    {
+        return Status::invalid_argument();
+    }
+    stored.pages = next;
+    return Status::success();
+}
+
 Status destroy_space(AddressSpace& space)
 {
     CHECK(space.root && mock::spaces[space.slot].live);

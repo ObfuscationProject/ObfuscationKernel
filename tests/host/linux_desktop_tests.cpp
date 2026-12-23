@@ -77,6 +77,11 @@ Result<AddressSpace> create_space(MappingView)
     return Status::unsupported();
 }
 
+Status update_space(const AddressSpace&, MappingView, MappingView)
+{
+    return Status::unsupported();
+}
+
 Status destroy_space(AddressSpace& space)
 {
     space = {};

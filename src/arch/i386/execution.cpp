@@ -592,6 +592,78 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return Status::success();
 }
 
+// Pages that appear, go or change (execution.hpp). One CPU runs this profile
+// and the next entry reloads CR3, so no written leaf needs a flush.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* value = storage(space);
+    if (value == nullptr)
+    {
+        return Status::not_found("native address-space handle is stale");
+    }
+    if (executing)
+    {
+        return Status::busy("cannot update an address space during native execution");
+    }
+
+    struct Tables
+    {
+        Space& value;
+
+        u64& leaf(uptr address)
+        {
+            const auto directory_entry = value.directory->entries[(address >> 21) & 511];
+            return reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
+        }
+
+        Status prepare(const PageMapping& page, bool described)
+        {
+            if (!admissible(page))
+            {
+                return Status::invalid_argument("invalid native user-page mapping or writable executable page");
+            }
+            if (page.flags == 0)
+            {
+                return {}; // PROT_NONE owns backing without a PTE.
+            }
+            auto& directory_entry = value.directory->entries[(page.virtual_address >> 21) & 511];
+            if ((directory_entry & present) == 0)
+            {
+                auto table = allocate_table();
+                if (!table)
+                {
+                    return table.status();
+                }
+                directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
+                ++value.tables;
+            }
+            return !described && (leaf(page.virtual_address) & present)
+                       ? Status::already_exists("user page has a translation no record describes")
+                       : Status{};
+        }
+
+        void write(const PageMapping& page)
+        {
+            leaf(page.virtual_address) = leaf_entry(page);
+        }
+
+        void clear(uptr address)
+        {
+            leaf(address) = 0;
+        }
+
+        void settle()
+        {
+        }
+
+        void publish()
+        {
+        }
+    };
+
+    return update_tables(previous, next, Tables{*value});
+}
+
 // Driver-backed pages (execution.hpp). One CPU runs this profile and the
 // next entry reloads CR3, so a written or cleared leaf needs no flush. RAM
 // pages are cached here (device_page_attribute grants 0).

@@ -145,6 +145,11 @@ Result<AddressSpace> create_space(MappingView mappings)
     return AddressSpace{.root = 1, .slot = 0, .generation = 1};
 }
 
+Status update_space(const AddressSpace&, MappingView, MappingView)
+{
+    return Status::unsupported();
+}
+
 Status destroy_space(AddressSpace& space)
 {
     ++mock::destroy_space_calls;

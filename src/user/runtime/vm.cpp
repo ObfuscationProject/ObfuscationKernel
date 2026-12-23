@@ -497,11 +497,10 @@ bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap
     // Another CPU changed a translation in place since this entry began: the
     // fault may have met the page unmapped while its new frame was installed,
     // or still withheld while another thread resolved it. Holding mm, that
-    // writer is done; the access repeats if the page now permits any data
-    // access. (A fault the change did not cause faults again, and with no
-    // further change it is not resumed twice.)
+    // writer is done; the access repeats if the page is accessible now. (A fault the change did not cause faults again,
+    // and with no further change it is not resumed twice.)
     return resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations
-           && hw::user_range(space, trap.fault_address, 1, true);
+           && hw::user_range(space, trap.fault_address, 1);
 }
 
 void release_address_space(sched::ProcessResources& resources)
@@ -550,6 +549,28 @@ const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMappi
     const auto* frame = saved_frame(pages, page);
     return frame && page_pool.reference_count(frame->address) ? frame : nullptr;
 }
+
+namespace
+{
+// Records are in ascending address order: the first one at or above `address`.
+usize record_at(const Pages& pages, uptr address)
+{
+    usize low = 0, high = pages.size();
+    while (low < high)
+    {
+        const usize middle = low + (high - low) / 2;
+        if (pages[middle].virtual_address < address)
+        {
+            low = middle + 1;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    return low;
+}
+} // namespace
 
 Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize size)
 {
@@ -698,7 +719,7 @@ Status retry_quarantined_retirement()
 }
 
 // A range transaction reserves retry metadata before acquiring data ownership
-// or publishing replacement tables. Unselected records remain borrowed.
+// or publishing replacement tables.
 class PageRetirementReservation final : private NonCopyable
 {
 public:
@@ -728,6 +749,8 @@ public:
         return Status::no_memory("native range retirement bookkeeping is full");
     }
 
+    // Releases the pages of [begin, begin + size) that only `pages` still names,
+    // and the directory with them. Its other records are copies of live ones.
     Status release_range(Pages& pages, uptr begin, usize size)
     {
         if (!saved_ || !saved_->reserved || saved_->used)
@@ -735,6 +758,7 @@ public:
             return Status::fault("native range retirement reservation lost its owner");
         }
         auto& saved = *saved_;
+        pages.keep(record_at(pages, begin), record_at(pages, begin + size));
         saved.pages = std::move(pages);
         saved.pinned_count = 0;
         saved.reset(QuarantinedSpace::Ownership::borrowed);
@@ -833,25 +857,7 @@ Status forget_quarantine(const hw::AddressSpace& space)
     return status;
 }
 
-// Discharges the staged frames of a quarantined space that `pinned` admits.
-void discharge_staged(const hw::AddressSpace& space, bool pinned, uptr begin, usize size, bool record)
-{
-    auto* saved = space.root ? claim_quarantine(space, false) : nullptr;
-    if (!saved)
-    {
-        return;
-    }
-    if (!pinned || saved->pin_complete)
-    {
-        if (auto released = discharge_quarantine(*saved, false, begin, size); !released && record)
-        {
-            runtime_failure = released;
-        }
-    }
-    unclaim_quarantine(*saved);
-}
-
-Status retire_space(hw::AddressSpace& space, Pages& pages, uptr staged_begin = 0, usize staged_size = 0)
+Status retire_space(hw::AddressSpace& space, Pages& pages)
 {
     const auto previous = space;
     if (previous.root)
@@ -867,19 +873,8 @@ Status retire_space(hw::AddressSpace& space, Pages& pages, uptr staged_begin = 0
     {
         if (auto retained = quarantine(previous, pages); !retained)
         {
-            if (staged_size)
-            {
-                discharge_staged(previous, false, staged_begin, staged_size, false);
-            }
             runtime_failure = retained;
             return retained;
-        }
-        // mmap owns freshly allocated backing only in the replacement. Once
-        // the failed table is pinned, mark those frames pending so successful
-        // later retirement returns them to the allocator.
-        if (staged_size)
-        {
-            discharge_staged(previous, true, staged_begin, staged_size, true);
         }
         runtime_failure = status;
         return status;
@@ -1111,32 +1106,128 @@ bool shared_pool_page(const Pages& pages, const hw::PageMapping& page)
 
 namespace
 {
-Status page_memory_map(const Pages& pages, sched::MemoryMap& map)
+// The end of the last mapped page in [address, address + size), 0 when none is
+// mapped. The range is inside the user window.
+uptr mapped_until(const Pages& pages, uptr address, usize size)
 {
-    for (usize first = 0; first < pages.size();)
-    {
-        usize last = first + 1;
-        while (last < pages.size() && intended_access(pages[last]) == intended_access(pages[first])
-               && shared_pool_page(pages, pages[last]) == shared_pool_page(pages, pages[first])
-               && pages[last].virtual_address == pages[last - 1].virtual_address + hw::page_size)
-        {
-            ++last;
-        }
-        if (auto status = map.add_area(
-                {pages[first].virtual_address,
-                 (last - first) * hw::page_size,
-                 memory::page_user | intended_access(pages[first])
-                     | (shared_pool_page(pages, pages[first]) ? static_cast<usize>(memory::page_shared) : usize{0})}
-            );
-            !status.ok())
-        {
-            return Status::no_memory("native VM area capacity exceeded");
-        }
-        first = last;
-    }
-    return Status::success();
+    const auto end = record_at(pages, address + size);
+    return end && pages[end - 1].virtual_address >= address ? pages[end - 1].virtual_address + hw::page_size : 0;
 }
 
+// The lowest free range of `size` bytes above the conventional ELF base that
+// touches neither a record nor a module file mapping, 0 when none is left.
+uptr first_fit(const sched::ProcessResources& resources, usize size)
+{
+    uptr address = hw::user_begin + 16 * 1024 * 1024;
+    usize index = 0;
+    while (valid_native_range(address, size))
+    {
+        // The areas ascend and cover every record, so a large one is one step.
+        uptr next = 0;
+        for (const auto* area = resources.memory.area(index); area && area->base < address + size;
+             area = resources.memory.area(++index))
+        {
+            if (area->base + area->length > address)
+            {
+                next = area->base + area->length;
+                break;
+            }
+        }
+        if (const auto area_end = module_mappings.occupied(&resources, address, address + size);
+            area_end && *area_end > next)
+        {
+            next = *area_end;
+        }
+        if (!next)
+        {
+            return address;
+        }
+        address = next;
+    }
+    return 0;
+}
+
+usize area_permissions(const Pages& pages, const hw::PageMapping& page)
+{
+    return memory::page_user | intended_access(page)
+           | (shared_pool_page(pages, page) ? static_cast<usize>(memory::page_shared) : usize{0});
+}
+} // namespace
+
+// The areas of `pages`, whose records differ from those `previous` describes
+// only in [begin, end): outside it the areas are taken over, inside it they
+// come from the records. Areas ascend and neighbours of equal access are one.
+static Status updated_memory_map(
+    const sched::MemoryMap& previous,
+    const Pages& pages,
+    uptr begin,
+    uptr end,
+    sched::MemoryMap& map
+)
+{
+    memory::VmArea last{};
+    auto flush = [&]
+    {
+        return !last.length || map.add_area(last).ok() ? Status::success()
+                                                       : Status::no_memory("native VM area capacity exceeded");
+    };
+    auto add = [&](uptr base, uptr limit, usize permissions)
+    {
+        if (last.length && last.base + last.length == base && last.permissions == permissions)
+        {
+            last.length += limit - base;
+            return Status::success();
+        }
+        auto status = flush();
+        last = {base, limit - base, permissions};
+        return status;
+    };
+    usize index = 0;
+    for (; index < previous.area_count() && previous.area(index)->base < begin; ++index)
+    {
+        const auto& area = *previous.area(index);
+        const uptr limit = area.base + area.length;
+        if (auto status = add(area.base, limit < begin ? limit : begin, area.permissions); !status)
+        {
+            return status;
+        }
+        if (limit > end)
+        {
+            break;
+        }
+    }
+    for (usize record = record_at(pages, begin); record < pages.size() && pages[record].virtual_address < end; ++record)
+    {
+        const auto& page = pages[record];
+        if (auto status =
+                add(page.virtual_address, page.virtual_address + hw::page_size, area_permissions(pages, page));
+            !status)
+        {
+            return status;
+        }
+    }
+    for (; index < previous.area_count(); ++index)
+    {
+        const auto& area = *previous.area(index);
+        const uptr limit = area.base + area.length;
+        if (limit > end)
+        {
+            if (auto status = add(area.base > end ? area.base : end, limit, area.permissions); !status)
+            {
+                return status;
+            }
+        }
+    }
+    return flush();
+}
+
+Status page_memory_map(const Pages& pages, sched::MemoryMap& map)
+{
+    return updated_memory_map({}, pages, hw::user_begin, hw::user_end, map);
+}
+
+namespace
+{
 // One mmap's frames, staged before mm (stage then build): fresh zeroed frames
 // (marked shared for MAP_SHARED) or aliases of a shared file's pages, with a
 // private file's bytes read in. A MAP_PRIVATE mapping of a shared file is a
@@ -1299,121 +1390,96 @@ private:
     Pages pages_;
 };
 
-Status replace_native_pages(
+// Makes `candidate` the process's mapping directory; its records differ from
+// the present ones only in [begin, end). The space keeps its handle
+// and only translations that differ change (hw::update_space), so what names
+// the space (a parked call, a private signal frame, a module's mapping) is not
+// concerned. On success `candidate` holds the previous records, whose frames no
+// CPU reaches any more; a refusal changes nothing.
+Status replace_native_pages(sched::ProcessResources& resources, Pages& candidate, uptr begin, uptr end)
+{
+    smp::check_held(resources.mm, "replace_native_pages");
+    check_translation_writer(resources, "replace_native_pages");
+    if (candidate.empty())
+    {
+        return Status::no_memory("a native address space keeps at least one page");
+    }
+    if (!candidate.exact_frames())
+    {
+        return Status::fault("native address space requires exact mapping frame tokens");
+    }
+    sched::MemoryMap memory;
+    if (auto status = updated_memory_map(resources.memory, candidate, begin, end, memory); !status)
+    {
+        return status;
+    }
+    if (auto status = hw::update_space(resources.native_space, resources.native_pages.view(), candidate.view());
+        !status)
+    {
+        return status;
+    }
+    resources.native_pages.swap(candidate);
+    resources.memory = memory;
+    // A page that changed its frame had no translation for a moment.
+    resources.mm.translations_changed();
+    return Status::success();
+}
+} // namespace
+
+namespace
+{
+// Puts the staged frames at [address, address + size) in place of the `removed`
+// records from `first` on, which are all the records of that range. The caller
+// holds mm. A refusal changes nothing and gives the frames back.
+Status install_range(
     sched::ProcessResources& resources,
-    Pages& candidate,
-    bool& can_release_staged,
-    uptr staged_begin = 0,
-    usize staged_size = 0
+    StagedRange& staged,
+    PageRetirementReservation& retirement,
+    uptr address,
+    usize size,
+    usize first,
+    usize removed
 )
 {
-    // Holding the process's mm, with the kernel address space restored. Build
-    // everything before retiring the old tables or publishing state.
-    smp::check_held(resources.mm, "replace_native_pages");
-    sched::MemoryMap memory;
-    if (auto status = page_memory_map(candidate, memory); !status.ok())
+    const auto& pages = resources.native_pages;
+    Pages candidate;
+    if (auto status = candidate.reserve(page_pool, pages.size() - removed + size / hw::page_size, true); !status)
     {
         return status;
     }
-    auto replacement = create_page_space(candidate);
-    if (!replacement)
+    // In address order: what stays below, the staged range, what stays above.
+    if (auto status = candidate.append(pages, 0, first); !status)
     {
-        return replacement.status();
-    }
-    auto previous = resources.native_space;
-    const auto previous_identity = previous;
-    auto origin_update = syscall_origins.stage_space(
-        runtime_kernel ? &runtime_kernel->scheduler() : nullptr,
-        resources,
-        previous_identity,
-        replacement.value()
-    );
-    if (!origin_update)
-    {
-        if (auto rollback = retire_space(replacement.value(), candidate, staged_begin, staged_size); !rollback)
-        {
-            can_release_staged = false;
-            return rollback;
-        }
-        return origin_update.status();
-    }
-#ifdef OK_PRIVATE_PPC32_SIGNAL
-    if (!private_ppc_space_update(resources, previous_identity, replacement.value(), false))
-    {
-        private_ppc_cancel_transactions();
-        runtime_failure = Status::fault("private PPC mapping preflight lost readiness");
-        started = false;
-        if (auto rollback = retire_space(replacement.value(), candidate, staged_begin, staged_size); !rollback)
-        {
-            can_release_staged = false;
-            return rollback;
-        }
-        return runtime_failure;
-    }
-#endif
-#ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-    if (!private_n64_space_update(resources, previous_identity, replacement.value(), false))
-    {
-        if (auto rollback = retire_space(replacement.value(), candidate, staged_begin, staged_size); !rollback)
-        {
-            can_release_staged = false;
-            return rollback;
-        }
-        runtime_failure = Status::fault("private n64 mapping publication preflight failed");
-        return runtime_failure;
-    }
-#endif
-    check_translation_writer(resources, "replace_native_pages retires the previous space");
-    if (auto status = hw::destroy_space(previous); !status.ok())
-    {
-#ifdef OK_PRIVATE_PPC32_SIGNAL
-        private_ppc_cancel_transactions();
-        runtime_failure = Status::fault("private PPC mapping retirement failed after staging");
-        started = false;
-#endif
-        if (auto rollback = retire_space(replacement.value(), candidate, staged_begin, staged_size); !rollback.ok())
-        {
-            // Quarantine staged pages if a backend cannot retire fresh tables.
-            can_release_staged = false;
-            return rollback;
-        }
         return status;
     }
-    if (auto status = forget_quarantine(resources.native_space); !status)
+    // The staged frames move into the candidate; from here the candidate owns
+    // them and a rollback releases its [address, address + size).
+    auto status = staged.transfer(candidate, address);
+    if (status)
     {
-        runtime_failure = status;
-        can_release_staged = false;
+        status = candidate.append(pages, first + removed, pages.size());
+    }
+    if (status)
+    {
+        status = replace_native_pages(resources, candidate, address, address + size);
+    }
+    // After a success the candidate holds the previous records: the replaced
+    // frames stayed owned until no CPU reached them any more.
+    if (!status || removed)
+    {
+        if (auto released = retirement.release_range(candidate, address, size); !released)
+        {
+            runtime_failure = released;
+        }
+    }
+    if (!status)
+    {
         return status;
     }
-    sched::publish_native_space(resources, replacement.value());
-    resources.native_pages = std::move(candidate);
-    resources.memory = memory;
-    if (!syscall_origins
-             .commit_space(origin_update.value(), runtime_kernel ? &runtime_kernel->scheduler() : nullptr, resources))
+    if (auto cleared = candidate.clear(); !cleared)
     {
-        can_release_staged = false;
-        runtime_failure = Status::fault("committed mapping replacement lost syscall origin owner");
-        started = false;
-        return runtime_failure;
+        runtime_failure = cleared;
     }
-#ifdef OK_PRIVATE_PPC32_SIGNAL
-    if (!private_ppc_space_update(resources, previous_identity, replacement.value(), true))
-    {
-        private_ppc_cancel_transactions();
-        can_release_staged = false;
-        runtime_failure = Status::fault("private PPC committed mapping publication failed");
-        started = false;
-        return runtime_failure;
-    }
-#endif
-#ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-    if (!private_n64_space_update(resources, previous_identity, replacement.value(), true))
-    {
-        can_release_staged = false;
-        runtime_failure = Status::fault("private n64 committed mapping publication failed");
-        return runtime_failure;
-    }
-#endif
     return Status::success();
 }
 } // namespace
@@ -1526,7 +1592,7 @@ Result<uptr> native_mmap(
     struct Plan
     {
         uptr address{};
-        usize removed{};
+        usize first{}, removed{}; // The records it replaces.
     };
 
     auto plan = [&]() -> Result<Plan>
@@ -1541,18 +1607,8 @@ Result<uptr> native_mmap(
             {
                 return false;
             }
-            if (module_mappings.occupied(&resources, candidate_address, candidate_address + size))
-            {
-                return false;
-            }
-            for (const auto& page : resources.native_pages)
-            {
-                if (page.virtual_address >= candidate_address && page.virtual_address - candidate_address < size)
-                {
-                    return false;
-                }
-            }
-            return true;
+            return !module_mappings.occupied(&resources, candidate_address, candidate_address + size)
+                   && !mapped_until(resources.native_pages, candidate_address, size);
         };
         uptr address = hint & ~(hw::page_size - 1);
         if (fixed && private_signal_reserved_range(resources, address, size))
@@ -1563,45 +1619,26 @@ Result<uptr> native_mmap(
         {
             // Keep ordinary allocations away from the conventional ELF base. A
             // hint remains optional: occupied/invalid hints use the same first fit.
-            address = hw::user_begin + 16 * 1024 * 1024;
-            while (valid_native_range(address, size))
-            {
-                uptr next = address;
-                for (const auto& page : resources.native_pages)
-                {
-                    if (page.virtual_address >= address && page.virtual_address - address < size
-                        && page.virtual_address + hw::page_size > next)
-                    {
-                        next = page.virtual_address + hw::page_size;
-                    }
-                }
-                if (const auto area_end = module_mappings.occupied(&resources, address, address + size);
-                    area_end && *area_end > next)
-                {
-                    next = *area_end;
-                }
-                if (next == address)
-                {
-                    break;
-                }
-                address = next;
-            }
-            if (!available(address))
+            address = first_fit(resources, size);
+            if (!address)
             {
                 return Status::no_memory("native virtual address window exhausted");
             }
         }
         usize removed = 0;
-        for (const auto& page : resources.native_pages)
+        const usize first = record_at(resources.native_pages, address);
+        for (usize index = first; index < resources.native_pages.size(); ++index)
         {
-            if (fixed && page.virtual_address >= address && page.virtual_address - address < size)
+            const auto& page = resources.native_pages[index];
+            if (page.virtual_address - address >= size)
             {
-                if (!owns_pool_page(resources.native_pages, page))
-                {
-                    return Status::fault("native fixed mapping has no pool owner");
-                }
-                ++removed;
+                break;
             }
+            if (!owns_pool_page(resources.native_pages, page))
+            {
+                return Status::fault("native fixed mapping has no pool owner");
+            }
+            ++removed;
         }
         if (size / hw::page_size > Pages::capacity - (resources.native_pages.size() - removed))
         {
@@ -1613,7 +1650,7 @@ Result<uptr> native_mmap(
         {
             return status;
         }
-        return Plan{address, removed};
+        return Plan{address, first, removed};
     };
     {
         const sched::AddressSpaceGate::Hold hold(resources.mm);
@@ -1645,77 +1682,10 @@ Result<uptr> native_mmap(
         return planned.status();
     }
     const uptr address = planned.value().address;
-    const usize removed_count = planned.value().removed;
-    Pages candidate;
-    if (auto status =
-            candidate.reserve(page_pool, resources.native_pages.size() - removed_count + size / hw::page_size, true);
-        !status)
+    const usize first = planned.value().first, removed_count = planned.value().removed;
+    if (auto status = install_range(resources, staged, retirement, address, size, first, removed_count); !status)
     {
         return status;
-    }
-    for (const auto& page : resources.native_pages)
-    {
-        if (fixed && page.virtual_address >= address && page.virtual_address - address < size)
-        {
-            continue;
-        }
-        else
-        {
-            const auto* frame = owned_frame(resources.native_pages, page);
-            if (!frame)
-            {
-                return Status::fault("native mapping copy lost exact frame authority");
-            }
-            if (auto status = candidate.push_back(page, *frame); !status)
-            {
-                return status;
-            }
-        }
-    }
-    auto rollback_pages = [&]
-    {
-        if (auto status = retirement.release_range(candidate, address, size); !status)
-        {
-            runtime_failure = status;
-        }
-    };
-    // The staged frames move into the candidate; from here the candidate
-    // owns them and the rollback releases its [address, address + size).
-    if (auto status = staged.transfer(candidate, address); !status)
-    {
-        rollback_pages();
-        return status;
-    }
-    bool can_release_staged = true;
-    if (auto status = replace_native_pages(resources, candidate, can_release_staged, address, size); !status.ok())
-    {
-        if (can_release_staged)
-        {
-            rollback_pages();
-        }
-        else if (!candidate.empty())
-        {
-            // A post-publication failure leaves the retired prior directory
-            // here. Quarantine failures instead transfer and empty candidate.
-            if (auto retired = retirement.release_range(candidate, address, size); !retired)
-            {
-                runtime_failure = retired;
-            }
-        }
-        return status;
-    }
-    // Fixed replacement keeps old backing live until old page tables retire.
-    // Failed staging leaves both the prior bytes and permissions untouched.
-    if (fixed)
-    {
-        if (auto status = retirement.release_range(candidate, address, size); !status)
-        {
-            runtime_failure = status;
-        }
-    }
-    if (auto status = candidate.clear(); !status)
-    {
-        runtime_failure = status;
     }
     return address;
 }
@@ -1763,29 +1733,29 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     // Complete authority/protection admission before staging any changed page
     // list or hardware table. A refusal preserves the entire original range.
     usize admitted = module_pages;
-    for (const auto& page : resources.native_pages)
+    const usize first = record_at(resources.native_pages, address);
+    const usize last = record_at(resources.native_pages, address + rounded.value());
+    for (usize index = first; index < last; ++index)
     {
-        if (page.virtual_address >= address && page.virtual_address - address < rounded.value())
+        const auto& page = resources.native_pages[index];
+        const auto* frame = owned_frame(resources.native_pages, page);
+        if (!frame)
         {
-            const auto* frame = owned_frame(resources.native_pages, page);
-            if (!frame)
-            {
-                return Status::fault("native protection lost exact frame authority");
-            }
-            const bool shared_file = shared_files.owns(*frame);
-            if (protection == posix::prot_WRITE && !shared_file)
-            {
-                return Status::unsupported("write-only requests require the sealed shared-file adapter");
-            }
-            if ((protection & posix::prot_WRITE) && shared_file)
-            {
-                if (auto status = shared_files.check_mapping_write(*frame); !status)
-                {
-                    return status;
-                }
-            }
-            ++admitted;
+            return Status::fault("native protection lost exact frame authority");
         }
+        const bool shared_file = shared_files.owns(*frame);
+        if (protection == posix::prot_WRITE && !shared_file)
+        {
+            return Status::unsupported("write-only requests require the sealed shared-file adapter");
+        }
+        if ((protection & posix::prot_WRITE) && shared_file)
+        {
+            if (auto status = shared_files.check_mapping_write(*frame); !status)
+            {
+                return status;
+            }
+        }
+        ++admitted;
     }
     if (admitted != rounded.value() / hw::page_size)
     {
@@ -1815,21 +1785,12 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
         return copied.status();
     }
     Pages candidate = std::move(copied.value());
-    usize changed = 0;
-    for (auto& page : candidate)
+    for (usize index = first; index < last; ++index)
     {
-        if (page.virtual_address >= address && page.virtual_address - address < rounded.value())
-        {
-            settle_access(page, flags.value(), exclusive_frame(page_pool, page.physical_address));
-            ++changed;
-        }
+        auto& page = candidate[index];
+        settle_access(page, flags.value(), exclusive_frame(page_pool, page.physical_address));
     }
-    if (changed + module_pages != rounded.value() / hw::page_size)
-    {
-        return Status::no_memory("native protection range contains unmapped pages");
-    }
-    bool can_release_staged = true;
-    auto status = replace_native_pages(resources, candidate, can_release_staged);
+    auto status = replace_native_pages(resources, candidate, address, address + rounded.value());
     if (status)
     {
         if (auto retired = candidate.clear(); !retired)
@@ -1865,18 +1826,17 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     {
         return status;
     }
-    usize removed = 0;
-    for (const auto& page : resources.native_pages)
+    const auto& pages = resources.native_pages;
+    const usize first = record_at(pages, address);
+    const usize last = record_at(pages, address + rounded.value());
+    for (usize index = first; index < last; ++index)
     {
-        if (page.virtual_address >= address && page.virtual_address - address < rounded.value())
+        if (!owns_pool_page(pages, pages[index]))
         {
-            if (!owns_pool_page(resources.native_pages, page))
-            {
-                return Status::fault("native unmap page has no pool owner");
-            }
-            ++removed;
+            return Status::fault("native unmap page has no pool owner");
         }
     }
+    const usize removed = last - first;
     if (!removed)
     {
         return Status::success();
@@ -1892,34 +1852,19 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     {
         return status;
     }
-    for (const auto& page : resources.native_pages)
+    if (auto status = candidate.append(pages, 0, first); !status)
     {
-        if (page.virtual_address < address || page.virtual_address - address >= rounded.value())
-        {
-            const auto* frame = owned_frame(resources.native_pages, page);
-            if (!frame)
-            {
-                return Status::fault("native unmap copy lost exact frame authority");
-            }
-            if (auto status = candidate.push_back(page, *frame); !status)
-            {
-                return status;
-            }
-        }
-    }
-    bool can_release_staged = true;
-    if (auto status = replace_native_pages(resources, candidate, can_release_staged); !status.ok())
-    {
-        if (!can_release_staged && !candidate.empty())
-        {
-            if (auto retired = retirement.release_range(candidate, address, rounded.value()); !retired)
-            {
-                runtime_failure = retired;
-            }
-        }
         return status;
     }
-    // No old user translations can run after successful table retirement.
+    if (auto status = candidate.append(pages, last, pages.size()); !status)
+    {
+        return status;
+    }
+    if (auto status = replace_native_pages(resources, candidate, address, address + rounded.value()); !status)
+    {
+        return status;
+    }
+    // No CPU reaches the removed frames any more.
     if (auto status = retirement.release_range(candidate, address, rounded.value()); !status)
     {
         runtime_failure = status;
@@ -1976,18 +1921,8 @@ Result<uptr> native_mmap_module(
         {
             return false;
         }
-        if (module_mappings.occupied(&resources, candidate, candidate + size))
-        {
-            return false;
-        }
-        for (const auto& page : resources.native_pages)
-        {
-            if (page.virtual_address >= candidate && page.virtual_address - candidate < size)
-            {
-                return false;
-            }
-        }
-        return true;
+        return !module_mappings.occupied(&resources, candidate, candidate + size)
+               && !mapped_until(resources.native_pages, candidate, size);
     };
     uptr address = hint & ~(hw::page_size - 1);
     if (fixed)
@@ -1999,26 +1934,8 @@ Result<uptr> native_mmap_module(
     }
     else if (hint == 0 || !available(address))
     {
-        address = hw::user_begin + 16 * 1024 * 1024;
-        while (valid_native_range(address, size) && !available(address))
-        {
-            uptr next = address + hw::page_size;
-            for (const auto& page : resources.native_pages)
-            {
-                if (page.virtual_address >= address && page.virtual_address - address < size
-                    && page.virtual_address + hw::page_size > next)
-                {
-                    next = page.virtual_address + hw::page_size;
-                }
-            }
-            if (const auto area_end = module_mappings.occupied(&resources, address, address + size);
-                area_end && *area_end > next)
-            {
-                next = *area_end;
-            }
-            address = next;
-        }
-        if (!available(address))
+        address = first_fit(resources, size);
+        if (!address || !available(address))
         {
             return Status::no_memory("native virtual address window exhausted");
         }
@@ -2095,24 +2012,19 @@ Result<uptr> native_mremap(
         {
             return Status::no_process("native address space was torn down");
         }
-        usize found = 0;
+        const usize begin = record_at(resources.native_pages, address);
         const hw::PageMapping* last = nullptr;
         bool first = true, file_backed = false;
         usize base_page = 0;
         for (usize offset = 0; offset < old_size; offset += hw::page_size)
         {
-            const hw::PageMapping* page = nullptr;
-            for (const auto& candidate : resources.native_pages)
+            const usize index = begin + offset / hw::page_size;
+            if (index >= resources.native_pages.size()
+                || resources.native_pages[index].virtual_address != address + offset)
             {
-                if (candidate.virtual_address == address + offset)
-                {
-                    page = &candidate;
-                }
+                return Status::fault("mremap range is not mapped");
             }
-            if (!page)
-            {
-                break;
-            }
+            const auto* page = &resources.native_pages[index];
             const auto* frame = owned_frame(resources.native_pages, *page);
             if (!frame)
             {
@@ -2142,11 +2054,6 @@ Result<uptr> native_mremap(
                 return Status::fault("mremap range spans more than one mapping");
             }
             last = page;
-            ++found;
-        }
-        if (found != old_size / hw::page_size)
-        {
-            return Status::fault("mremap range is not mapped");
         }
         kind.flags = intended_access(*last);
         kind.next_page = base_page + old_size / hw::page_size;
@@ -2164,31 +2071,16 @@ Result<uptr> native_mremap(
         {
             return Status::no_process("native address space was torn down");
         }
-        auto free_range = [&](uptr candidate_address, usize size, uptr ignore_begin, usize ignore_size)
+        // The old range stays where it is until the move, so a new place never
+        // overlaps it.
+        auto free_range = [&](uptr candidate_address, usize size)
         {
-            if (!valid_native_range(candidate_address, size))
-            {
-                return false;
-            }
-            if (private_signal_reserved_range(resources, candidate_address, size))
-            {
-                return false;
-            }
-            if (module_mappings.occupied(&resources, candidate_address, candidate_address + size))
-            {
-                return false;
-            }
-            for (const auto& page : resources.native_pages)
-            {
-                if (page.virtual_address >= candidate_address && page.virtual_address - candidate_address < size
-                    && !(page.virtual_address >= ignore_begin && page.virtual_address - ignore_begin < ignore_size))
-                {
-                    return false;
-                }
-            }
-            return true;
+            return valid_native_range(candidate_address, size)
+                   && !private_signal_reserved_range(resources, candidate_address, size)
+                   && !module_mappings.occupied(&resources, candidate_address, candidate_address + size)
+                   && !mapped_until(resources.native_pages, candidate_address, size);
         };
-        if (address <= hw::user_end - new_size && free_range(address + old_size, added, 0, 0))
+        if (address <= hw::user_end - new_size && free_range(address + old_size, added))
         {
             return address;
         }
@@ -2196,29 +2088,9 @@ Result<uptr> native_mremap(
         {
             return Status::no_memory("mremap cannot grow in place");
         }
-        uptr candidate = hw::user_begin + 16 * 1024 * 1024;
-        while (valid_native_range(candidate, new_size))
+        if (const auto candidate = first_fit(resources, new_size); candidate && free_range(candidate, new_size))
         {
-            if (free_range(candidate, new_size, address, old_size)
-                && (candidate + new_size <= address || candidate >= address + old_size))
-            {
-                return candidate;
-            }
-            uptr next = candidate + hw::page_size;
-            for (const auto& page : resources.native_pages)
-            {
-                if (page.virtual_address >= candidate && page.virtual_address - candidate < new_size
-                    && page.virtual_address + hw::page_size > next)
-                {
-                    next = page.virtual_address + hw::page_size;
-                }
-            }
-            if (const auto area_end = module_mappings.occupied(&resources, candidate, candidate + new_size);
-                area_end && *area_end > next)
-            {
-                next = *area_end;
-            }
-            candidate = next;
+            return candidate;
         }
         return Status::no_memory("native virtual address window exhausted");
     };
@@ -2272,28 +2144,38 @@ Result<uptr> native_mremap(
     {
         return status;
     }
-    usize moved = 0;
-    for (const auto& page : resources.native_pages)
+    const auto& pages = resources.native_pages;
+    const usize old_pages = old_size / hw::page_size;
+    const usize first = record_at(pages, address), last = record_at(pages, address + old_size);
+    if (last - first != old_pages)
     {
-        const auto* frame = owned_frame(resources.native_pages, page);
+        return Status::fault("mremap range changed while staged");
+    }
+    // In address order: what lies below the new place, the moved records, the
+    // added pages, what lies above.
+    const usize place = target == address ? first : record_at(pages, target);
+    auto copy_others = [&](usize from, usize to)
+    {
+        auto status = candidate.append(pages, from, to < first ? to : first);
+        return status ? candidate.append(pages, from > last ? from : last, to) : status;
+    };
+    if (auto status = copy_others(0, place); !status)
+    {
+        return status;
+    }
+    for (usize index = first; index < last; ++index)
+    {
+        const auto* frame = owned_frame(pages, pages[index]);
         if (!frame)
         {
             return Status::fault("mremap copy lost exact frame authority");
         }
-        auto record = page;
-        if (page.virtual_address >= address && page.virtual_address - address < old_size)
-        {
-            record.virtual_address = target + (page.virtual_address - address);
-            ++moved;
-        }
+        auto record = pages[index];
+        record.virtual_address = target + (record.virtual_address - address);
         if (auto status = candidate.push_back(record, *frame); !status)
         {
             return status;
         }
-    }
-    if (moved != old_size / hw::page_size)
-    {
-        return Status::fault("mremap range changed while staged");
     }
     auto rollback = [&]
     {
@@ -2302,18 +2184,20 @@ Result<uptr> native_mremap(
             runtime_failure = released;
         }
     };
-    if (auto status = staged.transfer(candidate, target + old_size); !status)
+    auto status = staged.transfer(candidate, target + old_size);
+    if (status)
+    {
+        status = copy_others(place, pages.size());
+    }
+    if (status)
+    {
+        const uptr begin = target < address ? target : address;
+        const uptr old_end = address + old_size, new_end = target + old_size + added;
+        status = replace_native_pages(resources, candidate, begin, old_end > new_end ? old_end : new_end);
+    }
+    if (!status)
     {
         rollback();
-        return status;
-    }
-    bool can_release_staged = true;
-    if (auto status = replace_native_pages(resources, candidate, can_release_staged, target + old_size, added); !status)
-    {
-        if (can_release_staged || !candidate.empty())
-        {
-            rollback();
-        }
         return status;
     }
     if (auto status = candidate.clear(); !status)
@@ -2350,12 +2234,9 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address)
     if (new_end > old_end)
     {
         // Unlike MAP_FIXED, brk must never replace an intervening mapping.
-        for (const auto& page : resources.native_pages)
+        if (mapped_until(resources.native_pages, old_end, new_end - old_end))
         {
-            if (page.virtual_address >= old_end && page.virtual_address < new_end)
-            {
-                return Status::no_memory("native heap growth overlaps an existing mapping");
-            }
+            return Status::no_memory("native heap growth overlaps an existing mapping");
         }
         if (module_mappings.occupied(&resources, old_end, new_end))
         {
@@ -2391,15 +2272,9 @@ Status store(Pages& pages, uptr address, const void* data, usize count)
     const auto* bytes = static_cast<const std::byte*>(data);
     while (count)
     {
-        hw::PageMapping* mapping = nullptr;
-        for (auto& page : pages)
-        {
-            if (page.virtual_address == (address & ~(hw::page_size - 1)))
-            {
-                mapping = &page;
-                break;
-            }
-        }
+        const uptr base = address & ~(hw::page_size - 1);
+        const usize index = record_at(pages, base);
+        auto* mapping = index < pages.size() && pages[index].virtual_address == base ? &pages[index] : nullptr;
         if (!mapping)
         {
             return Status::fault("image destination is unmapped");
@@ -2663,7 +2538,7 @@ ok::Status ok::user::native::resolve_user_access(
             }
             return attempt ? Status::fault("copy-on-write resolution failed") : changed.status();
         }
-        resolved = changed.value();
+        resolved += changed.value();
     }
     // Under mm no translation is mid-replacement, so a range that is still
     // inaccessible with nothing resolved is a genuine fault: fail without

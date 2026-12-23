@@ -144,7 +144,9 @@ active frame, kernel SIMD area, `executing`, last trap) in a 64-byte aligned
 register. `boot.S` sets CPU 0's after clearing BSS and `initialize()` sets it
 again for runners without that path. Only CPU 0 has the unowned diagnostic
 entry stack; a secondary enters user code only through `enter_owned`.
-`remap()` and `destroy_space()` call `quiesce_root` before tables change, and
+`remap()` and `destroy_space()` call `quiesce_root` before tables change;
+`update_space()` clears removed and replaced leaves, calls it once, and only then
+writes a page's new frame. Tables a change leaves empty stay with the space, and
 code cache maintenance uses `ic ialluis`. User entries run under per-CPU ASIDs
 (see "User TLB tags"); the only broadcast `tlbi vmalle1is` is the one in
 `initialize()`. `spaces_lock` (rank `arch_spaces`) guards the slot table

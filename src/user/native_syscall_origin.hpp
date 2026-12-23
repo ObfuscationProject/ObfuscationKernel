@@ -25,7 +25,7 @@ class LinuxUdpReceiveCoordinator;
 
 // Private runtime authority. No TCB, frame or resource pointer survives entry.
 // A record is its thread's: the thread's own CPU or the kernel lock's holder
-// changes it, and a sibling that replaces the address space moves it (stage_space).
+// changes it. It names its address space, whose handle lasts until exec or exit.
 template <abi::linux_user::Profile Selected>
 class SyscallOriginTable final : private NonCopyable
 {
@@ -608,23 +608,6 @@ public:
     using FutexRestartPermit = BoundRestartPermit<FutexBinding>;
     using ChildRestartPermit = BoundRestartPermit<ChildBinding>;
     using LinuxUdpRestartPermit = BoundRestartPermit<LinuxUdpReceiveBinding>;
-
-    class SpaceUpdate
-    {
-    private:
-        friend class SyscallOriginTable;
-
-        SpaceUpdate(const SyscallOriginTable* owner, Space previous, Space next)
-            : owner_(owner)
-            , previous_(previous)
-            , next_(next)
-        {
-        }
-
-        const SyscallOriginTable* owner_{};
-        Space previous_{}, next_{};
-        std::array<u64, capacity> captures_{};
-    };
 
     explicit constexpr SyscallOriginTable(Pool& pool)
         : pool_(&pool)
@@ -1859,89 +1842,6 @@ public:
             record.live = false;
             record.bound = false;
         }
-    }
-
-    [[nodiscard]] Result<SpaceUpdate> stage_space(
-        sched::SchedulerState* scheduler,
-        const sched::ProcessResources& resources,
-        Space previous,
-        Space next
-    ) const
-    {
-        if (!next.root || !next.generation || same_space(previous, next)
-            || !same_space(resources.native_space, previous))
-        {
-            return Status::invalid_argument("syscall origin space transaction is invalid");
-        }
-        SpaceUpdate update(this, previous, next);
-        for (usize slot = 0; slot < records_.size(); ++slot)
-        {
-            const auto& record = records_[slot];
-            if (!record.live || !same_space(record.identity.space, previous))
-            {
-                continue;
-            }
-            // A bound record's owner is parked, or takes mm to consume it: it
-            // must be exactly the captured call. An unbound one belongs to a
-            // call still running, on this CPU or another; it only follows.
-            if (record.bound && !current_owner(scheduler, resources, record, previous))
-            {
-                return Status::denied("syscall origin space preflight lost owner");
-            }
-            update.captures_[slot] = record.identity.capture;
-        }
-        return update;
-    }
-
-    bool commit_space(
-        const SpaceUpdate& update,
-        sched::SchedulerState* scheduler,
-        const sched::ProcessResources& resources
-    )
-    {
-        // The caller's own single-threaded process (a free mmap, munmap,
-        // mprotect or brk: only its own records follow the space), or the
-        // kernel lock's holder. Either holds mm since the stage; a sibling
-        // that runs without the kernel lock publishes, binds and consumes its
-        // record holding mm (BackendCapture::SpaceHold, futex.cpp,
-        // module_files.cpp); it may give up an unbound one at any time.
-        if constexpr (smp::lock_debug_enabled)
-        {
-            const auto* own = scheduler ? scheduler->own_slot(scheduler->current_pid()) : nullptr;
-            if (!own || &own->process->resources() != &resources || own->process->live_count() != 1)
-            {
-                smp::check_bkl("SyscallOriginTable::commit_space");
-            }
-        }
-        if (update.owner_ != this || !same_space(resources.native_space, update.next_))
-        {
-            return false;
-        }
-        // Validate every participant before changing any record.
-        for (usize slot = 0; slot < records_.size(); ++slot)
-        {
-            const auto& record = records_[slot];
-            const bool relevant = record.live && same_space(record.identity.space, update.previous_);
-            // A sibling's running call may have finished since the stage and
-            // given its record up; none is published or bound without mm.
-            if (!relevant)
-            {
-                continue;
-            }
-            if (record.identity.capture != update.captures_[slot]
-                || (record.bound && !current_owner(scheduler, resources, record, update.next_)))
-            {
-                return false;
-            }
-        }
-        for (usize slot = 0; slot < records_.size(); ++slot)
-        {
-            if (update.captures_[slot] && same_space(records_[slot].identity.space, update.previous_))
-            {
-                records_[slot].identity.space = update.next_;
-            }
-        }
-        return true;
     }
 
     [[nodiscard]] static bool same_frame(const Frame& a, const Frame& b)

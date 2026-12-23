@@ -196,6 +196,17 @@ Result<AddressSpace> create_space(MappingView pages)
     return Status::no_memory("hosted loaded-image table slots exhausted");
 }
 
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto& stored = mock::spaces[space.slot];
+    if (!stored.live || stored.pages.records != previous.records || !next.valid() || next.empty())
+    {
+        return Status::invalid_argument();
+    }
+    stored.pages = next;
+    return Status::success();
+}
+
 Status destroy_space(AddressSpace& space)
 {
     if (!space.root)

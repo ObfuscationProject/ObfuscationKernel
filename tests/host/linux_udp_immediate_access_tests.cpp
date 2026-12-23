@@ -422,13 +422,6 @@ void exercise()
         {
             CHECK(!access.range(static_cast<uptr>(u64{1} << 32), 0, false));
         }
-        const auto old_space = f.process().resources().native_space;
-        CHECK(!f.origins.stage_space(
-            f.scheduler.get(),
-            f.process().resources(),
-            old_space,
-            {old_space.root + 4096, old_space.slot, old_space.generation + 1}
-        ));
         CHECK(access.live());
         access.reset();
         access.reset();

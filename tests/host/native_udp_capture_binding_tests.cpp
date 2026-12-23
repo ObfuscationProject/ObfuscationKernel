@@ -448,12 +448,6 @@ void binding_and_rearm()
     CHECK(!f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::ready));
     CHECK(!f.origins.native_udp_capture(f.process(), f.thread()));
     CHECK(!f.origins.prepare_restart(Origins::Identity{}, f.thread().native_frame, Origins::PipeBinding{}));
-    const auto old_space = f.process().resources().native_space;
-    const hw::AddressSpace new_space{old_space.root + 4096, old_space.slot, old_space.generation + 1};
-    auto update = f.origins.stage_space(f.scheduler.get(), f.process().resources(), old_space, new_space);
-    CHECK(update);
-    f.process().resources().native_space = new_space;
-    CHECK(f.origins.commit_space(update.value(), f.scheduler.get(), f.process().resources()));
     CHECK(f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::pending));
     CHECK(f.scheduler->complete_wait(binding.ticket, sched::WaitCompletion::ready));
     CHECK(f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::ready));

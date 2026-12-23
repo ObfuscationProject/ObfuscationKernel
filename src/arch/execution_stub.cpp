@@ -42,6 +42,11 @@ Status protect(const AddressSpace&, MappingView)
     return initialize();
 }
 
+Status update_space(const AddressSpace&, MappingView, MappingView)
+{
+    return Status::unsupported("native user execution unavailable on this architecture");
+}
+
 Status insert_device_page(const AddressSpace&, const PageMapping&)
 {
     return initialize();

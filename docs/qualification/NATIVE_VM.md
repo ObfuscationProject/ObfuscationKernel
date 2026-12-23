@@ -86,22 +86,36 @@ quarantine. The pool does not reallocate that frame. `OK_NATIVE_FRAMES` reports
 canonical handle for diagnostics. Explicit `clear()` failure leaves the lease in
 its mapping owner for correction or retry before that final teardown.
 
-Each VM operation stages a fallibly allocated candidate page list and coalesced `MemoryMap`, then
-creates a replacement hardware address space while the original remains live.
-Only after creation succeeds does it retire the original and publish the new
-space, ownership list and metadata. Unmap releases removed backing only after
-retirement succeeds. Failed allocation, metadata capacity, table creation or old
-table retirement preserves the original mappings and returns staged pages to
-the pool. If a backend also fails to retire freshly created rollback tables,
-staged pages are quarantined rather than reused through live translations; this
-is a fail-closed exceptional path, not a reclamation policy.
+Each VM operation stages its new pages, builds a candidate page list in address
+order and hands both lists to `execution::update_space`. The backend first
+allocates every leaf table the change needs, then clears the translations that
+go away or change frame, waits until no CPU or kernel window uses them, and only
+then writes the new ones. Pages whose record is unchanged keep their
+translation. The handle stays valid. A refusal comes before the first write:
+the original mappings stay and staged pages return to the pool. Afterwards the
+runtime swaps the page lists, updates the `MemoryMap` areas and releases what
+only the old list reached.
+
+The cost follows the size of the change plus a plain copy and comparison of the
+page list. Unchanged records are copied without a lookup each
+(`MappingPages::append`), areas outside the changed range are taken over
+(`updated_memory_map`), and the search for a free place goes from area to area.
+An operation therefore checks the frame tokens of the pages it touches; the
+whole list is checked when the space retires. On a debug x86_64 kernel in QEMU,
+mapping and unmapping 8 KiB in a process that holds 5120 pages takes about
+1.5 ms.
+
+While a page changes its frame it has no translation for a moment; a sibling
+thread that faults on it then repeats the access (`translation_sequence`).
+
+Fixed replacement keeps the old pages until then, so it can fail for lack of
+temporary backing even when its final page count fits the process limit. `fork`
+and exec still create a new space. If a backend fails to retire a space, its
+pages are quarantined rather than reused through live translations.
 One emergency quarantine record retains a candidate if a backend violates its
-advertised 16-slot limit. Exhausting that final record, duplicating a retained
+advertised slot limit. Exhausting that final record, duplicating a retained
 space owner or failing to pin referenced backing stops execution immediately;
 returning would allow a borrowed mapping view or frame to be freed.
-Fixed replacement keeps old pages allocated until their old translations retire.
-Consequently replacement can fail for lack of temporary backing even when its
-final page count fits the process limit.
 
 All operations run serially on the boot CPU after `enter()` has returned to the
 kernel address space. Existing architecture entry/return code performs its
@@ -126,8 +140,9 @@ reserve is the runtime objects' pages plus a sixteenth of the frames free at
 activation, at least 256; user pages never take reserved frames, and
 activation rejects RAM that cannot hold the reserve.
 
-Sixteen coalesced `MemoryMap` areas remain a separate limit. Replacement needs
-the object pages of one more address space while the previous one is live.
+Sixteen coalesced `MemoryMap` areas remain a separate limit. A change
+needs a second page list while the previous one is live, and leaf tables for
+2 MiB regions it populates first; tables it leaves empty stay with the space.
 Capacity failure is reported without destroying the previous image. At least one
 accessible image page must remain; fully inaccessible or empty spaces are not
 supported by all current backends.

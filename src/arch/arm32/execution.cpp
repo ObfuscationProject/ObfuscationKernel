@@ -460,6 +460,71 @@ static u32* leaf_slot(RootTable& root, uptr address, usize* leaf_pages)
     return &reinterpret_cast<LeafTable*>(root_entry & ~uptr{1023})->entries[(address >> 12) & 255u];
 }
 
+// Pages that appear, go or change (execution.hpp). One CPU
+// runs this profile and native entry invalidates the whole TLB.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* stored = lookup(space);
+    if (stored == nullptr)
+    {
+        return Status::invalid_argument("stale native address space");
+    }
+    if (entering)
+    {
+        return Status::busy("cannot update an executing address space");
+    }
+
+    struct Tables
+    {
+        Space& value;
+
+        Status prepare(const PageMapping& page, bool described)
+        {
+            if (!admissible(page))
+            {
+                return Status::invalid_argument("invalid ARM user mapping");
+            }
+            if (page.flags == 0)
+            {
+                return {}; // PROT_NONE has no user translation.
+            }
+            const auto* leaf = leaf_slot(*value.root, page.virtual_address, &value.leaf_pages);
+            if (leaf == nullptr)
+            {
+                return Status::no_memory("user page has no leaf table");
+            }
+            return !described && *leaf ? Status::already_exists("user page has a translation no record describes")
+                                       : Status{};
+        }
+
+        void write(const PageMapping& page)
+        {
+            *leaf_slot(*value.root, page.virtual_address, nullptr) = leaf_entry(page);
+        }
+
+        void clear(uptr address)
+        {
+            *leaf_slot(*value.root, address, nullptr) = 0;
+        }
+
+        void settle()
+        {
+        }
+
+        void publish()
+        {
+        }
+    };
+
+    auto status = update_tables(previous, next, Tables{*stored});
+    if (status)
+    {
+        stored->mappings = next;
+        asm volatile("dsb sy\nisb" ::: "memory");
+    }
+    return status;
+}
+
 static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry& entry)
 {
     if (auto* leaf = leaf_slot(*reinterpret_cast<RootTable*>(entry.key), entry.page.virtual_address, nullptr))

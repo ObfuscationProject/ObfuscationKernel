@@ -502,6 +502,82 @@ Status protect(const AddressSpace& space, MappingView mappings)
     return rewrite(space, *stored, mappings);
 }
 
+// Pages that appear, go or change (execution.hpp), in update_tables' order.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* stored = lookup(space);
+    if (stored == nullptr)
+    {
+        return Status::invalid_argument("stale native address space");
+    }
+
+    struct Tables
+    {
+        const AddressSpace& space;
+        Space& value;
+
+        Status prepare(const PageMapping& page, bool described)
+        {
+            if (!admissible(page))
+            {
+                return Status::invalid_argument("invalid Sv39 user mapping");
+            }
+            if (page.flags == 0)
+            {
+                return {}; // PROT_NONE owns backing without a PTE.
+            }
+            auto& directory_entry = value.middle->entries[(page.virtual_address >> 21) & 511];
+            if ((directory_entry & pte_valid) == 0)
+            {
+                auto table = allocate_table();
+                if (!table)
+                {
+                    return table.status();
+                }
+                // The zeroed table is complete before a lock-free walker can see it.
+                asm volatile("fence rw,rw" ::: "memory");
+                std::atomic_ref<u64>{directory_entry}.store(table_entry(*table.value()), std::memory_order_release);
+                const SpacesGuard guard(spaces_lock);
+                ++value.leaves;
+            }
+            return !described && (*leaf_word(value, page.virtual_address) & pte_valid)
+                       ? Status::already_exists("user page has a translation no record describes")
+                       : Status{};
+        }
+
+        void write(const PageMapping& page)
+        {
+            std::atomic_ref<u64>{*leaf_word(value, page.virtual_address)}.store(
+                leaf_entry(page),
+                std::memory_order_release
+            );
+        }
+
+        void clear(uptr address)
+        {
+            std::atomic_ref<u64>{*leaf_word(value, address)}.store(0, std::memory_order_release);
+        }
+
+        void settle()
+        {
+            publish_leaves(value);
+            static_cast<void>(smp::quiesce_root(space.root));
+        }
+
+        void publish()
+        {
+            publish_leaves(value);
+        }
+    };
+
+    auto status = update_tables(previous, next, Tables{space, *stored});
+    if (status)
+    {
+        stored->mappings = next;
+    }
+    return status;
+}
+
 // Driver-backed pages (execution.hpp). Sv39 without Svpbmt has no page
 // attribute: RAM pages are cached (device_page_attribute grants 0).
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)

@@ -1220,6 +1220,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         // before this new page executes on the serialized boot CPU.
     }
 #endif
+    // The areas so far admitted the segments one by one; from here on they are
+    // the directory's.
+    image.memory = {};
+    if (auto status = page_memory_map(image.pages, image.memory); !status)
+    {
+        return fail(status);
+    }
     auto space = create_page_space(image.pages);
     if (!space)
     {

@@ -174,7 +174,7 @@ public:
         memory::PhysicalFrame* frames_run = frames_;
         if (move_records)
         {
-            auto run = pool.allocate_object_run(record_pages);
+            auto run = pool.allocate_object_run(record_pages, page_size, false);
             if (!run)
             {
                 return run.status();
@@ -183,7 +183,7 @@ public:
         }
         if (move_frames)
         {
-            auto run = pool.allocate_object_run(frame_pages);
+            auto run = pool.allocate_object_run(frame_pages, page_size, false);
             if (!run)
             {
                 if (move_records)
@@ -244,6 +244,64 @@ public:
             return Status::invalid_argument("native mapping frame token is foreign, stale or unbound");
         }
         return insert(mapping, frame);
+    }
+
+    // Appends the records [first, last) of another directory of the same pool
+    // with their exact frame tokens. They are ordered and owned there, so
+    // nothing is looked up per record.
+    Status append(const MappingPages& source, usize first, usize last)
+    {
+        if (first >= last)
+        {
+            return Status::success();
+        }
+        if (!pool_ || source.pool_ != pool_ || source.exact_frames_ != exact_frames_ || last > source.size_)
+        {
+            return Status::fault("native mapping records have a different page owner");
+        }
+        if (published_)
+        {
+            return Status::busy("published mapping metadata cannot gain records");
+        }
+        if (size_ && records_[size_ - 1].virtual_address >= source.records_[first].virtual_address)
+        {
+            return Status::invalid_argument("appended native mapping records are out of order");
+        }
+        if (auto status = reserve(*pool_, size_ + (last - first)); !status)
+        {
+            return status;
+        }
+        const Mapping* records = source.records_ + first;
+        const usize count = last - first;
+        for (usize index = 0; index < count; ++index)
+        {
+            records_[size_ + index] = records[index];
+            reinterpret_cast<u8*>(records_ + reserved_)[size_ + index] = 0;
+        }
+        for (usize index = 0; exact_frames_ && index < count; ++index)
+        {
+            frames_[size_ + index] = source.frames_[first + index];
+        }
+        size_ += count;
+        return Status::success();
+    }
+
+    // Forgets every record outside [first, last): for a directory that no
+    // backend reads any more and whose other pages have another owner.
+    void keep(usize first, usize last)
+    {
+        const usize end = last < size_ ? last : size_;
+        usize count = 0;
+        for (usize index = first; index < end; ++index, ++count)
+        {
+            records_[count] = records_[index];
+            retirement(count) = retirement(index);
+            if (exact_frames_)
+            {
+                frames_[count] = frames_[index];
+            }
+        }
+        size_ = count;
     }
 
     // Copy-on-write resolution is the one in-place edit of a published record:
@@ -318,14 +376,9 @@ public:
         {
             return status;
         }
-        for (usize index = 0; index < source.size(); ++index)
+        if (auto status = result.append(source, 0, source.size()); !status)
         {
-            if (auto status = source.exact_frames_ ? result.push_back(source[index], *source.frame(index))
-                                                   : result.push_back(source[index]);
-                !status)
-            {
-                return status;
-            }
+            return status;
         }
         return result;
     }

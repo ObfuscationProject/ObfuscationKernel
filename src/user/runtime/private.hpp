@@ -473,12 +473,6 @@ bool private_n64_capture(
     const hw::KernelEntryStackView& view
 );
 Status private_n64_completion(const sched::ProcessControlBlock& process, const hw::UserFrame& frame, i64 result);
-bool private_n64_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-);
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
 using PrivatePpcReadiness = Ppc32PersistentReadiness;
@@ -490,9 +484,8 @@ struct PrivatePpcState
     Ppc32ImageAdmission image{};
     Ppc32OwnedLease lease{};
     hw::UserFrame initial_frame{};
-    hw::AddressSpace staged_space{};
     u64 image_generation{};
-    bool initial{}, initial_relocation{}, initial_space{};
+    bool initial{}, initial_relocation{};
 };
 
 extern std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states;
@@ -530,14 +523,6 @@ bool private_ppc_capture(
     const hw::KernelEntryStackView& view
 );
 Status private_ppc_completion(const sched::ProcessControlBlock& process, const hw::UserFrame& frame, i64 result);
-
-void private_ppc_cancel_transactions();
-bool private_ppc_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-);
 #endif
 struct QuarantinedEntryStack
 {
@@ -1033,6 +1018,9 @@ Result<uptr> native_mmap_module(
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page);
+// The memory areas of a whole directory, ascending, neighbours of equal access
+// joined. Every change of a live space keeps its areas in this form.
+Status page_memory_map(const Pages& pages, sched::MemoryMap& map);
 Status discharge_quarantine(QuarantinedSpace& saved, bool all = false, uptr begin = 0, usize size = 0);
 Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();

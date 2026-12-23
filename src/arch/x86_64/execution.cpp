@@ -794,6 +794,83 @@ Status protect(const AddressSpace& space, MappingView mappings)
     return rewrite(space, *value, mappings);
 }
 
+// Pages that appear, go or change (execution.hpp), in update_tables' order.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* value = storage(space);
+    if (value == nullptr)
+    {
+        return Status::not_found("native address-space handle is stale");
+    }
+    if (this_cpu().executing)
+    {
+        return Status::busy("cannot update an address space during native execution");
+    }
+
+    struct Tables
+    {
+        const AddressSpace& space;
+        Space& value;
+
+        Status prepare(const PageMapping& page, bool described)
+        {
+            if (!admissible(page))
+            {
+                return Status::invalid_argument("invalid native user-page mapping or writable executable page");
+            }
+            if (page.flags == 0)
+            {
+                return {}; // PROT_NONE owns backing without a PTE.
+            }
+            auto& directory_entry = value.directory->entries[(page.virtual_address >> 21) & 511];
+            if ((directory_entry & present) == 0)
+            {
+                auto table = allocate_table();
+                if (!table)
+                {
+                    return table.status();
+                }
+                // The zeroed table is complete before a lock-free walker can see it.
+                std::atomic_ref<u64>{directory_entry}.store(
+                    reinterpret_cast<uptr>(table.value()) | present | writable | user,
+                    std::memory_order_release
+                );
+                const SpacesGuard guard(spaces_lock);
+                ++value.tables;
+            }
+            return !described && (*leaf_word(value, page.virtual_address) & present)
+                       ? Status::already_exists("user page has a translation no record describes")
+                       : Status{};
+        }
+
+        void write(const PageMapping& page)
+        {
+            std::atomic_ref<u64>{*leaf_word(value, page.virtual_address)}.store(
+                leaf_entry(page),
+                std::memory_order_release
+            );
+        }
+
+        void clear(uptr address)
+        {
+            std::atomic_ref<u64>{*leaf_word(value, address)}.store(0, std::memory_order_release);
+        }
+
+        void settle()
+        {
+            bump_generation(value);
+            smp::quiesce_root(space.root);
+        }
+
+        void publish()
+        {
+            bump_generation(value);
+        }
+    };
+
+    return update_tables(previous, next, Tables{space, *value});
+}
+
 // Driver-backed pages (execution.hpp). The attribute selects a PAT entry:
 // write-combining is entry 4 (the PAT bit of a 4 KiB leaf, set up on every
 // CPU by prepare_cpu_kernel_mappings), uncached entry 3 (PCD|PWT).

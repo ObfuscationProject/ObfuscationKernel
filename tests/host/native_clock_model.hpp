@@ -62,6 +62,7 @@ bool invalid_capture{};
 bool spaces_enabled{};
 u32 space_generation{100};
 uptr fail_destroy_root{};
+bool fail_update{};
 #endif
 } // namespace mock
 
@@ -172,6 +173,20 @@ Result<AddressSpace> create_space(MappingView)
         return AddressSpace{0x1000 + generation * 0x1000, static_cast<u32>(generation % 16), generation};
     }
 #endif
+    return Status::unsupported();
+}
+
+Status update_space(const AddressSpace& space, MappingView, MappingView next)
+{
+#ifdef OK_SYSCALL_ORIGIN_MODEL
+    if (mock::spaces_enabled)
+    {
+        return !mock::fail_update && space.root && next.valid() ? Status::success()
+                                                                : Status::no_memory("hosted table update control");
+    }
+#endif
+    static_cast<void>(space);
+    static_cast<void>(next);
     return Status::unsupported();
 }
 

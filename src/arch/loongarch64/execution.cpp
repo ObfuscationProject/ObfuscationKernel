@@ -13,13 +13,16 @@ static_assert(offsetof(UserFrame, sp) == 264);
 static_assert(offsetof(UserFrame, fp_state) == 304);
 
 // Refill reads the runtime-owned records directly; a space needs no tables.
+// Its records may move (update_space), so the root that names it is `key`, the
+// slot's generation: no two live spaces share one.
 struct Space
 {
     MappingView pages{};
+    uptr key{};
 };
 
 constinit SpaceTable<Space> spaces;
-// Driver-backed pages (execution.hpp), keyed by their space's records: refill
+// Driver-backed pages (execution.hpp), keyed by their space's root: refill
 // and user copies look here when no record names the page.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{}, executing{};
@@ -55,7 +58,7 @@ const PageMapping* page_at(const Space& space, uptr address)
     {
         return page;
     }
-    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.pages.records), address);
+    return page ? nullptr : device_pages.find(space.key, address);
 }
 
 bool admissible(const PageMapping& page)
@@ -118,7 +121,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            if (space.pages.empty() || !space.pages.valid() || root != reinterpret_cast<uptr>(space.pages.records))
+            if (space.pages.empty() || !space.pages.valid() || root != space.key)
             {
                 report.failure = Status::io_error("native backend has an inconsistent mapping owner");
             }
@@ -189,10 +192,10 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return entry.status();
     }
-    // The published records identify the space; no other live space names them.
-    entry.value()->space.pages = mappings;
-    entry.value()->root = reinterpret_cast<uptr>(mappings.records);
-    return spaces.handle(*entry.value());
+    auto& created = *entry.value();
+    created.space = {mappings, created.generation};
+    created.root = created.space.key;
+    return spaces.handle(created);
 }
 
 // One CPU runs this profile, so each record simply goes through remap().
@@ -232,6 +235,51 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
                                                       : Status::not_found("native user page has no translation");
 }
 
+// Pages that appear, go or change (execution.hpp). Refill reads the records, and native
+// entry runs INVTLB, so the new records are the new translations.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* stored = lookup(space);
+    if (!stored)
+    {
+        return Status::invalid_argument("stale native address space");
+    }
+    if (executing)
+    {
+        return Status::busy("cannot update an executing address space");
+    }
+    MappingView left = previous, entered = next;
+    if (next.empty() || !narrow_change(left, entered))
+    {
+        return Status::invalid_argument("invalid native mapping directory");
+    }
+    auto admitted = for_each_change(
+        left,
+        entered,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (!after)
+            {
+                return Status{};
+            }
+            if (!admissible(*after))
+            {
+                return Status::invalid_argument("invalid native mapping");
+            }
+            if (!before && device_pages.find(stored->key, after->virtual_address))
+            {
+                return Status::already_exists("user page has a translation no record describes");
+            }
+            return Status{};
+        }
+    );
+    if (admitted)
+    {
+        stored->pages = next;
+    }
+    return admitted;
+}
+
 // Driver-backed pages (execution.hpp): refill reads the cache after the records, and native entry runs INVTLB, so the
 // cache entry is the translation. The attribute selects MAT: 1 coherent cached, 2 weakly ordered uncached
 // (write-combining), 0 strongly ordered uncached.
@@ -250,11 +298,11 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("a record describes this user page");
     }
-    if (device_pages.find(reinterpret_cast<uptr>(stored->pages.records), page.virtual_address))
+    if (device_pages.find(stored->key, page.virtual_address))
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    static_cast<void>(device_pages.insert(reinterpret_cast<uptr>(stored->pages.records), page));
+    static_cast<void>(device_pages.insert(stored->key, page));
     return Status::success();
 }
 
@@ -265,7 +313,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
-    return device_pages.clear(reinterpret_cast<uptr>(stored->pages.records), address, pages, [](const auto&) {});
+    return device_pages.clear(stored->key, address, pages, [](const auto&) {});
 }
 
 Status destroy_space(AddressSpace& space)
@@ -279,7 +327,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("native execution is active");
     }
-    device_pages.clear(reinterpret_cast<uptr>(storage->pages.records), 0, 0, [](const auto&) {});
+    device_pages.clear(storage->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*storage);
     space = {};
     return retired;
