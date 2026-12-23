@@ -1,37 +1,66 @@
 #include "ok/user/native_metadata.hpp"
 #include "ok/user/native_metadata_profile.hpp"
+
 #include <cstdio>
 
 using namespace ok;
 using namespace ok::user::native_metadata;
+
 namespace
 {
 usize checks{};
-#define CHECK(expression) do { ++checks; if (!(expression)) { std::fprintf(stderr, "native metadata check failed at %d\n", __LINE__); return false; } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "native metadata check failed at %d\n", __LINE__);                                    \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
-template <typename Word> bool words()
+template <typename Word>
+bool words()
 {
     FixedString<256> copied;
     std::array<char, 257> memory{};
     memory.fill('x');
     usize copied_bytes{};
     const auto base = Word{0x1000};
-    auto copy = [&](Word pointer, char &value) {
+    auto copy = [&](Word pointer, char& value)
+    {
         ++copied_bytes;
-        if (pointer < base || pointer - base >= memory.size()) return false;
+        if (pointer < base || pointer - base >= memory.size())
+        {
+            return false;
+        }
         value = memory[static_cast<usize>(pointer - base)];
         return true;
     };
     memory[255] = 0;
     CHECK(copy_path(base, copied, copy).ok() && copied.size() == 255 && copied_bytes == 256);
-    memory[255] = 'x'; memory[256] = 0; copied_bytes = 0;
+    memory[255] = 'x';
+    memory[256] = 0;
+    copied_bytes = 0;
     CHECK(copy_path(base, copied, copy).code() == StatusCode::name_too_long && copied_bytes == 256);
     copied_bytes = 0;
     CHECK(copy_path(static_cast<Word>(base - 1), copied, copy).code() == StatusCode::fault && copied_bytes == 1);
     usize wrapping_bytes{};
-    CHECK(copy_path(static_cast<Word>(~Word{}), copied, [&](Word, char &value) {
-        ++wrapping_bytes; value = 'x'; return true;
-    }).code() == StatusCode::fault && wrapping_bytes == 1);
+    CHECK(
+        copy_path(
+            static_cast<Word>(~Word{}),
+            copied,
+            [&](Word, char& value)
+            {
+                ++wrapping_bytes;
+                value = 'x';
+                return true;
+            }
+        ).code()
+            == StatusCode::fault
+        && wrapping_bytes == 1
+    );
     using Result = fs::ModeChangeResult;
     usize reads{}, changes{};
     Word address{};
@@ -39,17 +68,24 @@ template <typename Word> bool words()
     std::string_view text = "target";
     Status read_status;
     auto result = Result::applied();
-    auto read = [&](Word pointer, FixedString<256> &path) {
-        ++reads; address = pointer;
+    auto read = [&](Word pointer, FixedString<256>& path)
+    {
+        ++reads;
+        address = pointer;
         return read_status ? path.assign(text) : read_status;
     };
-    auto change = [&](Request request, std::string_view name) {
-        ++changes; seen = request;
+    auto change = [&](Request request, std::string_view name)
+    {
+        ++changes;
+        seen = request;
         if (name != (request.direct_fd ? std::string_view{} : text))
+        {
             return Result::failure(Status::io_error("path callback mismatch"));
+        }
         return result;
     };
-    auto run = [&](Operation call, std::array<Word, 6> arguments, bool native = true) {
+    auto run = [&](Operation call, std::array<Word, 6> arguments, bool native = true)
+    {
         reads = changes = 0;
         return dispatch(native, call, arguments, read, change);
     };
@@ -68,7 +104,13 @@ template <typename Word> bool words()
     CHECK(reads == 0 && seen.fd == 8 && seen.direct_fd && seen.uid == 0xfffffffeU && seen.gid == 0xffffffffU);
     CHECK(run(Operation::fchownat, {cwd, pointer, 1, 2, OK_AT_EMPTY_PATH | OK_AT_SYMLINK_NOFOLLOW}) == 0);
     CHECK(seen.fd == -100 && seen.uid == 1 && seen.gid == 2 && seen.flags == 0x1100U);
-    for (auto call : {Operation::chmod, Operation::fchmod, Operation::fchmodat, Operation::chown, Operation::fchown, Operation::fchownat})
+    for (auto call :
+         {Operation::chmod,
+          Operation::fchmod,
+          Operation::fchmodat,
+          Operation::chown,
+          Operation::fchown,
+          Operation::fchownat})
     {
         std::array<Word, 6> args{};
         args[5] = 1;
@@ -115,7 +157,7 @@ template <typename Word> bool words()
     CHECK(run(Operation::chown, {pointer, 1, 2}) == -5);
     return true;
 }
-}
+} // namespace
 
 int main()
 {
@@ -123,9 +165,18 @@ int main()
     static_assert(ok::user::native_metadata_module_abi == 98);
     static_assert(OK_SYS_CHMOD == 90 && OK_SYS_FCHMOD == 91 && OK_SYS_CHOWN == 92 && OK_SYS_FCHOWN == 93);
     static_assert(OK_SYS_FCHOWNAT == 260 && OK_SYS_FCHMODAT == 268);
-    static_assert(static_cast<u64>(syscall::Number::chmod) == OK_SYS_CHMOD && static_cast<u64>(syscall::Number::fchmod) == OK_SYS_FCHMOD);
-    static_assert(static_cast<u64>(syscall::Number::chown) == OK_SYS_CHOWN && static_cast<u64>(syscall::Number::fchown) == OK_SYS_FCHOWN);
-    static_assert(static_cast<u64>(syscall::Number::fchmodat) == OK_SYS_FCHMODAT && static_cast<u64>(syscall::Number::fchownat) == OK_SYS_FCHOWNAT);
+    static_assert(
+        static_cast<u64>(syscall::Number::chmod) == OK_SYS_CHMOD
+        && static_cast<u64>(syscall::Number::fchmod) == OK_SYS_FCHMOD
+    );
+    static_assert(
+        static_cast<u64>(syscall::Number::chown) == OK_SYS_CHOWN
+        && static_cast<u64>(syscall::Number::fchown) == OK_SYS_FCHOWN
+    );
+    static_assert(
+        static_cast<u64>(syscall::Number::fchmodat) == OK_SYS_FCHMODAT
+        && static_cast<u64>(syscall::Number::fchownat) == OK_SYS_FCHOWNAT
+    );
     static_assert(select(syscall::Number::chmod) == Operation::chmod);
     static_assert(select(syscall::Number::fchmod) == Operation::fchmod);
     static_assert(select(syscall::Number::fchmodat) == Operation::fchmodat);
@@ -133,6 +184,9 @@ int main()
     static_assert(select(syscall::Number::fchown) == Operation::fchown);
     static_assert(select(syscall::Number::fchownat) == Operation::fchownat);
     static_assert(!select(syscall::Number::read));
-    if (!words<u32>() || !words<u64>()) return 1;
+    if (!words<u32>() || !words<u64>())
+    {
+        return 1;
+    }
     std::printf("PASS NATIVE_METADATA_DISPATCH checks=%zu word-models=2 user-execution=0 guest=0\n", checks);
 }

@@ -50,15 +50,21 @@ inline constexpr usize module_mapping_capacity = 256;
 //     the root cleared before. With no lock held.
 //   reference(file) / put(file): the module file table's get_file and fput.
 template <typename B>
-concept ModuleMappingBackend =
-    requires(B &backend, const void *owner, uptr address, usize pages, const hw::PageMapping &page, ModuleFile *file,
-             uptr root) {
-        { backend.clear(owner, address, pages) } -> std::same_as<uptr>;
-        { backend.insert(owner, page) } -> std::same_as<Status>;
-        { backend.quiesce(root) };
-        { backend.reference(file) } -> std::same_as<Status>;
-        { backend.put(file) } -> std::same_as<Status>;
-    };
+concept ModuleMappingBackend = requires(
+    B& backend,
+    const void* owner,
+    uptr address,
+    usize pages,
+    const hw::PageMapping& page,
+    ModuleFile* file,
+    uptr root
+) {
+    { backend.clear(owner, address, pages) } -> std::same_as<uptr>;
+    { backend.insert(owner, page) } -> std::same_as<Status>;
+    { backend.quiesce(root) };
+    { backend.reference(file) } -> std::same_as<Status>;
+    { backend.put(file) } -> std::same_as<Status>;
+};
 
 // A fault in progress: what prepare found, holding its own file reference
 // (put by the caller after the module's fault, with no lock held).
@@ -67,8 +73,8 @@ struct ModuleFaultTicket
     u32 slot{};
     u32 generation{};
     u32 zap{};
-    ModuleFile *file{};
-    void *object{};
+    ModuleFile* file{};
+    void* object{};
     u64 page{};
     uptr address{};
     u8 flags{};
@@ -86,56 +92,113 @@ enum class ModuleCommit : u8
 // map_open, then map_close followed by the area's file put). Small enough for
 // a kernel stack: an operation that would overflow it stops at a cursor, and
 // its caller runs the calls and resumes (ModuleMappingTable::drain).
-template <usize N = 16, usize Roots = 8> class ModulePendingCalls
+template <usize N = 16, usize Roots = 8>
+class ModulePendingCalls
 {
-  public:
+public:
     struct Call
     {
-        ModuleFile *file{};
-        void *object{};
+        ModuleFile* file{};
+        void* object{};
         bool open{};
     };
+
     // Room for one more area's root and two calls.
-    [[nodiscard]] bool room() const { return calls_ + 2 <= N && roots_count_ < Roots; }
+    [[nodiscard]] bool room() const
+    {
+        return calls_ + 2 <= N && roots_count_ < Roots;
+    }
+
     void add_root(uptr root)
     {
-        if (!root) return;
+        if (!root)
+        {
+            return;
+        }
         for (usize index = 0; index < roots_count_; ++index)
-            if (roots_[index] == root) return;
-        if (roots_count_ < roots_.size()) roots_[roots_count_++] = root;
-        else overflow_ = true;
+        {
+            if (roots_[index] == root)
+            {
+                return;
+            }
+        }
+        if (roots_count_ < roots_.size())
+        {
+            roots_[roots_count_++] = root;
+        }
+        else
+        {
+            overflow_ = true;
+        }
     }
-    void add_call(ModuleFile *file, void *object, bool open)
+
+    void add_call(ModuleFile* file, void* object, bool open)
     {
-        if (calls_ < N) list_[calls_++] = {file, object, open};
-        else overflow_ = true;
+        if (calls_ < N)
+        {
+            list_[calls_++] = {file, object, open};
+        }
+        else
+        {
+            overflow_ = true;
+        }
     }
-    template <ModuleMappingBackend Backend> Status run(Backend &backend)
+
+    template <ModuleMappingBackend Backend>
+    Status run(Backend& backend)
     {
         Status result{};
-        for (usize index = 0; index < roots_count_; ++index) backend.quiesce(roots_[index]);
+        for (usize index = 0; index < roots_count_; ++index)
+        {
+            backend.quiesce(roots_[index]);
+        }
         for (usize index = 0; index < calls_; ++index)
-            if (list_[index].open) list_[index].file->operations->map_open(*list_[index].file, list_[index].object);
+        {
+            if (list_[index].open)
+            {
+                list_[index].file->operations->map_open(*list_[index].file, list_[index].object);
+            }
+        }
         for (usize index = 0; index < calls_; ++index)
+        {
             if (!list_[index].open)
             {
                 list_[index].file->operations->map_close(*list_[index].file, list_[index].object);
-                if (auto status = backend.put(list_[index].file); !status && result) result = status;
+                if (auto status = backend.put(list_[index].file); !status && result)
+                {
+                    result = status;
+                }
             }
+        }
         roots_count_ = calls_ = 0;
-        if (overflow_) return Status::overflow("module mapping pending calls overflowed");
+        if (overflow_)
+        {
+            return Status::overflow("module mapping pending calls overflowed");
+        }
         return result;
     }
+
     [[nodiscard]] usize opens() const
     {
         usize count = 0;
-        for (usize index = 0; index < calls_; ++index) count += list_[index].open ? 1 : 0;
+        for (usize index = 0; index < calls_; ++index)
+        {
+            count += list_[index].open ? 1 : 0;
+        }
         return count;
     }
-    [[nodiscard]] usize closes() const { return calls_ - opens(); }
-    [[nodiscard]] usize roots() const { return roots_count_; }
 
-  private:
+    [[nodiscard]] usize closes() const
+    {
+        return calls_ - opens();
+    }
+
+    [[nodiscard]] usize roots() const
+    {
+        return roots_count_;
+    }
+
+private:
     std::array<Call, N> list_{};
     usize calls_{};
     std::array<uptr, Roots> roots_{};
@@ -143,48 +206,71 @@ template <usize N = 16, usize Roots = 8> class ModulePendingCalls
     bool overflow_{};
 };
 
-template <ModuleMappingBackend Backend> class ModuleMappingTable
+template <ModuleMappingBackend Backend>
+class ModuleMappingTable
 {
-  public:
+public:
     struct Area
     {
-        const void *owner{};
+        const void* owner{};
         uptr begin{};
         usize pages{};
-        ModuleFile *file{};
-        void *object{};
+        ModuleFile* file{};
+        void* object{};
         u64 first_page{};
         u32 generation{};
         u32 zap{};
         u8 flags{};
         bool used{};
-        [[nodiscard]] uptr end() const { return begin + pages * hw::page_size; }
+
+        [[nodiscard]] uptr end() const
+        {
+            return begin + pages * hw::page_size;
+        }
     };
+
     struct Statistics
     {
-        usize areas{}, made{}, closed{}, opened{}, faults{}, installs{}, stale{}, zaps{}, zapped_areas{},
-            cleared{};
+        usize areas{}, made{}, closed{}, opened{}, faults{}, installs{}, stale{}, zaps{}, zapped_areas{}, cleared{};
     };
+
     using Pending = ModulePendingCalls<>;
 
     constexpr ModuleMappingTable() = default;
-    ModuleMappingTable(const ModuleMappingTable &) = delete;
-    ModuleMappingTable &operator=(const ModuleMappingTable &) = delete;
+    ModuleMappingTable(const ModuleMappingTable&) = delete;
+    ModuleMappingTable& operator=(const ModuleMappingTable&) = delete;
 
-    Backend &backend() { return backend_; }
+    Backend& backend()
+    {
+        return backend_;
+    }
 
     // A new area (the caller holds the owner's mm and gives the area its own
     // file reference, which the area's map_close drop returns).
-    Result<u32> add(const void *owner, uptr begin, usize pages, ModuleFile *file, void *object, u64 first_page,
-                    u8 flags)
+    Result<u32> add(
+        const void* owner,
+        uptr begin,
+        usize pages,
+        ModuleFile* file,
+        void* object,
+        u64 first_page,
+        u8 flags
+    )
     {
         if (!owner || !file || !pages || (begin & (hw::page_size - 1)) || pages > (~uptr{0} - begin) / hw::page_size)
+        {
             return Status::invalid_argument("invalid module mapping area");
+        }
         const Guard guard(lock_);
         if (overlap_locked(owner, begin, begin + pages * hw::page_size))
+        {
             return Status::already_exists("module mapping areas overlap");
-        auto *area = free_locked();
-        if (!area) return Status::no_memory("module mapping table is full");
+        }
+        auto* area = free_locked();
+        if (!area)
+        {
+            return Status::no_memory("module mapping table is full");
+        }
         *area = {owner, begin, pages, file, object, first_page, next_generation(), 0, flags, true};
         ++statistics_.made;
         return static_cast<u32>(area - areas_.data());
@@ -192,70 +278,105 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
 
     // Whether any area of `owner` meets [begin, end), and the highest end of
     // those that do (first-fit placement steps past it).
-    [[nodiscard]] std::optional<uptr> occupied(const void *owner, uptr begin, uptr end) const
+    [[nodiscard]] std::optional<uptr> occupied(const void* owner, uptr begin, uptr end) const
     {
         const Guard guard(lock_);
         std::optional<uptr> last;
-        for (const auto &area : areas_)
+        for (const auto& area : areas_)
+        {
             if (area.used && area.owner == owner && area.begin < end && begin < area.end())
-                if (!last || area.end() > *last) last = area.end();
+            {
+                if (!last || area.end() > *last)
+                {
+                    last = area.end();
+                }
+            }
+        }
         return last;
     }
+
     // Pages of `owner`'s areas inside [begin, end).
-    [[nodiscard]] usize pages_in(const void *owner, uptr begin, uptr end) const
+    [[nodiscard]] usize pages_in(const void* owner, uptr begin, uptr end) const
     {
         const Guard guard(lock_);
         usize pages = 0;
-        for (const auto &area : areas_)
+        for (const auto& area : areas_)
+        {
             if (area.used && area.owner == owner && area.begin < end && begin < area.end())
             {
                 const uptr from = begin > area.begin ? begin : area.begin;
                 const uptr to = end < area.end() ? end : area.end();
                 pages += (to - from) / hw::page_size;
             }
+        }
         return pages;
     }
+
     // Whether every area of `owner` that meets [begin, end) lies inside it.
-    [[nodiscard]] bool whole_areas(const void *owner, uptr begin, uptr end) const
+    [[nodiscard]] bool whole_areas(const void* owner, uptr begin, uptr end) const
     {
         const Guard guard(lock_);
-        for (const auto &area : areas_)
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end() &&
-                (area.begin < begin || area.end() > end))
+        for (const auto& area : areas_)
+        {
+            if (area.used && area.owner == owner && area.begin < end && begin < area.end()
+                && (area.begin < begin || area.end() > end))
+            {
                 return false;
+            }
+        }
         return true;
     }
-    [[nodiscard]] usize areas_of(const void *owner) const
+
+    [[nodiscard]] usize areas_of(const void* owner) const
     {
         const Guard guard(lock_);
         usize count = 0;
-        for (const auto &area : areas_) count += area.used && area.owner == owner;
+        for (const auto& area : areas_)
+        {
+            count += area.used && area.owner == owner;
+        }
         return count;
     }
 
     // The area of `address` and a ticket for its page, with a file reference.
-    std::optional<ModuleFaultTicket> prepare(const void *owner, uptr address)
+    std::optional<ModuleFaultTicket> prepare(const void* owner, uptr address)
     {
         const Guard guard(lock_);
-        for (auto &area : areas_)
+        for (auto& area : areas_)
+        {
             if (area.used && area.owner == owner && address >= area.begin && address < area.end())
             {
-                if (!backend_.reference(area.file)) return std::nullopt;
+                if (!backend_.reference(area.file))
+                {
+                    return std::nullopt;
+                }
                 ++statistics_.faults;
                 const uptr page = address & ~uptr{hw::page_size - 1};
-                return ModuleFaultTicket{static_cast<u32>(&area - areas_.data()), area.generation, area.zap,
-                                         area.file, area.object, area.first_page + (page - area.begin) / hw::page_size,
-                                         page, area.flags};
+                return ModuleFaultTicket{
+                    static_cast<u32>(&area - areas_.data()),
+                    area.generation,
+                    area.zap,
+                    area.file,
+                    area.object,
+                    area.first_page + (page - area.begin) / hw::page_size,
+                    page,
+                    area.flags
+                };
             }
+        }
         return std::nullopt;
     }
+
     // Installs `page` (the ticket's address, the area's flags) if the area is
     // unchanged since prepare (the caller holds the owner's mm).
-    ModuleCommit commit(const ModuleFaultTicket &ticket, hw::PageMapping page)
+    ModuleCommit commit(const ModuleFaultTicket& ticket, hw::PageMapping page)
     {
         const Guard guard(lock_);
-        if (ticket.slot >= areas_.size()) return ModuleCommit::failed;
-        auto &area = areas_[ticket.slot];
+        if (ticket.slot >= areas_.size())
+        {
+            return ModuleCommit::failed;
+        }
+        auto& area = areas_[ticket.slot];
         if (!area.used || area.generation != ticket.generation || area.zap != ticket.zap)
         {
             ++statistics_.stale;
@@ -264,7 +385,10 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
         page.virtual_address = ticket.address;
         page.flags = area.flags;
         const auto status = backend_.insert(area.owner, page);
-        if (!status && status.code() != StatusCode::already_exists) return ModuleCommit::failed;
+        if (!status && status.code() != StatusCode::already_exists)
+        {
+            return ModuleCommit::failed;
+        }
         ++statistics_.installs;
         return ModuleCommit::installed;
     }
@@ -274,7 +398,7 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
     // and moves those areas' zap counts, then quiesces the spaces. Returns
     // the number of areas it touched. A fault that commits between two
     // chunks installs into an area a later chunk still zaps.
-    Result<usize> zap(const void *object, u64 first_page, u64 pages)
+    Result<usize> zap(const void* object, u64 first_page, u64 pages)
     {
         usize touched = 0;
         const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
@@ -289,19 +413,28 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
                 const Guard guard(lock_);
                 for (; cursor < areas_.size() && pending.room(); ++cursor)
                 {
-                    auto &area = areas_[cursor];
-                    if (!area.used || area.object != object) continue;
+                    auto& area = areas_[cursor];
+                    if (!area.used || area.object != object)
+                    {
+                        continue;
+                    }
                     const u64 area_last = area.first_page + area.pages;
                     const u64 from = first_page > area.first_page ? first_page : area.first_page;
                     const u64 to = last < area_last ? last : area_last;
-                    if (from >= to) continue;
+                    if (from >= to)
+                    {
+                        continue;
+                    }
                     ++area.zap;
                     ++touched;
                     ++statistics_.zapped_areas;
                     clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
                 }
             }
-            if (auto status = pending.run(backend_); !status) return status;
+            if (auto status = pending.run(backend_); !status)
+            {
+                return status;
+            }
         }
         return touched;
     }
@@ -312,25 +445,34 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
     // The caller holds the owner's mm; drain() runs the pending calls.
     // Returns true when done, false when `pending` filled first (resume with
     // the same cursor after running it).
-    Result<bool> remove(const void *owner, uptr begin, uptr end, Pending &pending, usize &cursor)
+    Result<bool> remove(const void* owner, uptr begin, uptr end, Pending& pending, usize& cursor)
     {
         const Guard guard(lock_);
         if (cursor == 0)
         {
             // A split needs a free slot: check first, so a refusal changes nothing.
             usize splits = 0, free = 0;
-            for (const auto &area : areas_)
+            for (const auto& area : areas_)
             {
                 splits += area.used && area.owner == owner && area.begin < begin && area.end() > end;
                 free += !area.used;
             }
-            if (splits > free) return Status::no_memory("module mapping table is full");
+            if (splits > free)
+            {
+                return Status::no_memory("module mapping table is full");
+            }
         }
         for (; cursor < areas_.size(); ++cursor)
         {
-            auto &area = areas_[cursor];
-            if (!area.used || area.owner != owner || area.end() <= begin || area.begin >= end) continue;
-            if (!pending.room()) return false;
+            auto& area = areas_[cursor];
+            if (!area.used || area.owner != owner || area.end() <= begin || area.begin >= end)
+            {
+                continue;
+            }
+            if (!pending.room())
+            {
+                return false;
+            }
             const uptr cut_begin = begin > area.begin ? begin : area.begin;
             const uptr cut_end = end < area.end() ? end : area.end();
             clear_locked(area, cut_begin, (cut_end - cut_begin) / hw::page_size, pending);
@@ -344,11 +486,24 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
             ++area.generation; // A fault prepared before the cut asks again.
             if (cut_begin > area.begin && cut_end < area.end())
             {
-                auto *tail = free_locked();
-                if (!tail || !backend_.reference(area.file)) return Status::fault("module mapping split lost its slot");
+                auto* tail = free_locked();
+                if (!tail || !backend_.reference(area.file))
+                {
+                    return Status::fault("module mapping split lost its slot");
+                }
                 const usize skipped = (cut_end - area.begin) / hw::page_size;
-                *tail = {owner, cut_end, area.pages - skipped, area.file, area.object, area.first_page + skipped,
-                         next_generation(), 0, area.flags, true};
+                *tail = {
+                    owner,
+                    cut_end,
+                    area.pages - skipped,
+                    area.file,
+                    area.object,
+                    area.first_page + skipped,
+                    next_generation(),
+                    0,
+                    area.flags,
+                    true
+                };
                 area.pages = (cut_begin - area.begin) / hw::page_size;
                 pending.add_call(area.file, area.object, true);
                 ++statistics_.opened;
@@ -362,7 +517,9 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
                 area.begin = cut_end;
             }
             else
+            {
                 area.pages = (cut_begin - area.begin) / hw::page_size;
+            }
         }
         return true;
     }
@@ -370,26 +527,38 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
     // fork: every area of `parent` gains a copy for `child` (map_open, and a
     // file reference for the copy). The child's space holds no translation
     // yet. The caller holds the parent's mm. Resumable like remove().
-    Result<bool> copy(const void *parent, const void *child, Pending &pending, usize &cursor)
+    Result<bool> copy(const void* parent, const void* child, Pending& pending, usize& cursor)
     {
         const Guard guard(lock_);
         if (cursor == 0)
         {
             usize needed = 0, free = 0;
-            for (const auto &area : areas_)
+            for (const auto& area : areas_)
             {
                 needed += area.used && area.owner == parent;
                 free += !area.used;
             }
-            if (needed > free) return Status::no_memory("module mapping table is full");
+            if (needed > free)
+            {
+                return Status::no_memory("module mapping table is full");
+            }
         }
         for (; cursor < areas_.size(); ++cursor)
         {
             const auto area = areas_[cursor];
-            if (!area.used || area.owner != parent) continue;
-            if (!pending.room()) return false;
-            auto *copy = free_locked();
-            if (!copy || !backend_.reference(area.file)) return Status::fault("module mapping copy lost its slot");
+            if (!area.used || area.owner != parent)
+            {
+                continue;
+            }
+            if (!pending.room())
+            {
+                return false;
+            }
+            auto* copy = free_locked();
+            if (!copy || !backend_.reference(area.file))
+            {
+                return Status::fault("module mapping copy lost its slot");
+            }
             *copy = area;
             copy->owner = child;
             copy->generation = next_generation();
@@ -405,7 +574,8 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
     // pending calls between chunks and after the last; `step(pending,
     // cursor)` is one call of it. Every pending call is run even after a
     // failure.
-    template <typename Step> Status drain(Step &&step)
+    template <typename Step>
+    Status drain(Step&& step)
     {
         usize cursor = 0;
         for (;;)
@@ -413,41 +583,56 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
             Pending pending;
             const auto done = step(pending, cursor);
             const auto ran = pending.run(backend_);
-            if (!done) return done.status();
-            if (!ran) return ran;
-            if (done.value()) return Status::success();
+            if (!done)
+            {
+                return done.status();
+            }
+            if (!ran)
+            {
+                return ran;
+            }
+            if (done.value())
+            {
+                return Status::success();
+            }
         }
     }
 
     // Process exit and exec: every area of `owner` goes (the caller holds the
     // owner's mm or the process is dead).
-    Status detach(const void *owner)
+    Status detach(const void* owner)
     {
-        return drain([&](Pending &pending, usize &cursor) { return remove(owner, 0, ~uptr{0}, pending, cursor); });
+        return drain([&](Pending& pending, usize& cursor) { return remove(owner, 0, ~uptr{0}, pending, cursor); });
     }
 
     // mprotect over areas: an area wholly inside [begin, end) takes `flags`
     // and loses its translations (the next touch installs them with the new
     // access); a range that cuts an area is refused. Returns whether any area
     // met the range. The caller holds the owner's mm.
-    Result<bool> protect(const void *owner, uptr begin, uptr end, u8 flags, Pending &pending)
+    Result<bool> protect(const void* owner, uptr begin, uptr end, u8 flags, Pending& pending)
     {
         const Guard guard(lock_);
         bool met = false;
-        for (const auto &area : areas_)
+        for (const auto& area : areas_)
+        {
             if (area.used && area.owner == owner && area.begin < end && begin < area.end())
             {
                 if (area.begin < begin || area.end() > end)
+                {
                     return Status::invalid_argument("mprotect would split a module mapping");
+                }
                 met = true;
             }
-        for (auto &area : areas_)
+        }
+        for (auto& area : areas_)
+        {
             if (area.used && area.owner == owner && area.begin >= begin && area.end() <= end)
             {
                 area.flags = flags;
                 ++area.generation;
                 clear_locked(area, area.begin, area.pages, pending);
             }
+        }
         return met;
     }
 
@@ -456,41 +641,67 @@ template <ModuleMappingBackend Backend> class ModuleMappingTable
         const Guard guard(lock_);
         auto copy = statistics_;
         copy.areas = 0;
-        for (const auto &area : areas_) copy.areas += area.used;
+        for (const auto& area : areas_)
+        {
+            copy.areas += area.used;
+        }
         return copy;
     }
+
     // A copy of one area (tests and diagnostics).
     [[nodiscard]] std::optional<Area> area(u32 slot) const
     {
         const Guard guard(lock_);
-        if (slot >= areas_.size() || !areas_[slot].used) return std::nullopt;
+        if (slot >= areas_.size() || !areas_[slot].used)
+        {
+            return std::nullopt;
+        }
         return areas_[slot];
     }
 
-  private:
+private:
     using Lock = smp::RankedSpinLock<smp::LockRank::module_maps>;
     using Guard = Lock::Guard;
 
-    bool overlap_locked(const void *owner, uptr begin, uptr end) const
+    bool overlap_locked(const void* owner, uptr begin, uptr end) const
     {
-        for (const auto &area : areas_)
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end()) return true;
+        for (const auto& area : areas_)
+        {
+            if (area.used && area.owner == owner && area.begin < end && begin < area.end())
+            {
+                return true;
+            }
+        }
         return false;
     }
-    Area *free_locked()
+
+    Area* free_locked()
     {
-        for (auto &area : areas_)
-            if (!area.used) return &area;
+        for (auto& area : areas_)
+        {
+            if (!area.used)
+            {
+                return &area;
+            }
+        }
         return nullptr;
     }
+
     u32 next_generation()
     {
-        if (++generation_ == 0) generation_ = 1;
+        if (++generation_ == 0)
+        {
+            generation_ = 1;
+        }
         return generation_;
     }
-    void clear_locked(const Area &area, uptr address, usize pages, Pending &pending)
+
+    void clear_locked(const Area& area, uptr address, usize pages, Pending& pending)
     {
-        if (!pages) return;
+        if (!pages)
+        {
+            return;
+        }
         statistics_.cleared += pages;
         pending.add_root(backend_.clear(area.owner, address, pages));
     }
@@ -508,5 +719,5 @@ namespace ok::user::native
 {
 // The kernel's table's zap (src/user/runtime/module_files.cpp), linked only
 // where the native runtime is: native_module_unmap_mapping_range calls it.
-Status zap_module_mappings(const void *object, u64 first_page, u64 pages) __attribute__((weak));
+Status zap_module_mappings(const void* object, u64 first_page, u64 pages) __attribute__((weak));
 } // namespace ok::user::native

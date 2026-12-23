@@ -17,14 +17,8 @@
  * then the guest powers off.
  */
 #define _GNU_SOURCE
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -32,12 +26,19 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <time.h>
-#include <termios.h>
 #include <unistd.h>
+
+#include <dirent.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
 
 static char cmdline_text[1024];
 
-static void say(const char *format, ...)
+static void say(const char* format, ...)
 {
     va_list list;
     va_start(list, format);
@@ -58,10 +59,12 @@ static void halt_now(int code)
     nanosleep(&settle, NULL);
     reboot(RB_POWER_OFF);
     for (;;)
+    {
         pause();
+    }
 }
 
-static void must(int ok, const char *what)
+static void must(int ok, const char* what)
 {
     if (!ok)
     {
@@ -72,43 +75,69 @@ static void must(int ok, const char *what)
 
 static void load_modules(void)
 {
-    static const char *names[] = {"crc16", "crc32c_generic", "crc32c-intel", "libcrc32c", "mbcache", "jbd2", "ext4",
-                                  "virtio", "virtio_ring", "virtio_pci_legacy_dev", "virtio_pci_modern_dev",
-                                  "virtio_pci", "virtio_blk"};
+    static const char* names[] = {
+        "crc16",
+        "crc32c_generic",
+        "crc32c-intel",
+        "libcrc32c",
+        "mbcache",
+        "jbd2",
+        "ext4",
+        "virtio",
+        "virtio_ring",
+        "virtio_pci_legacy_dev",
+        "virtio_pci_modern_dev",
+        "virtio_pci",
+        "virtio_blk"
+    };
     const size_t count = sizeof(names) / sizeof(names[0]);
     int loaded[sizeof(names) / sizeof(names[0])] = {0};
     for (int pass = 0; pass < 6; ++pass)
+    {
         for (size_t i = 0; i < count; ++i)
         {
             if (loaded[i])
+            {
                 continue;
+            }
             char path[128];
             snprintf(path, sizeof(path), "/modules/%s.ko", names[i]);
             int fd = open(path, O_RDONLY | O_CLOEXEC);
             if (fd < 0)
+            {
                 continue;
+            }
             long result = syscall(SYS_finit_module, fd, "", 0);
             if (result == 0 || errno == EEXIST)
+            {
                 loaded[i] = 1;
+            }
             close(fd);
         }
+    }
     for (size_t i = 0; i < count; ++i)
+    {
         if (!loaded[i] && strcmp(names[i], "crc32c-intel") != 0)
+        {
             say("OK_LINUX_NOTE module %s not loaded\n", names[i]);
+        }
+    }
 }
 
-static uint64_t fnv(uint64_t hash, const unsigned char *data, size_t size)
+static uint64_t fnv(uint64_t hash, const unsigned char* data, size_t size)
 {
     for (size_t i = 0; i < size; ++i)
+    {
         hash = (hash ^ data[i]) * 1099511628211ull;
+    }
     return hash;
 }
 
 #define MAX_LINES 8192
-static char *lines[MAX_LINES];
+static char* lines[MAX_LINES];
 static size_t line_count;
 
-static void add_line(const char *text)
+static void add_line(const char* text)
 {
     if (line_count == MAX_LINES)
     {
@@ -118,22 +147,24 @@ static void add_line(const char *text)
     lines[line_count++] = strdup(text);
 }
 
-static int by_name(const void *a, const void *b)
+static int by_name(const void* a, const void* b)
 {
-    return strcmp(*(char *const *)a, *(char *const *)b);
+    return strcmp(*(char* const*)a, *(char* const*)b);
 }
 
-static void walk(const char *root, const char *relative)
+static void walk(const char* root, const char* relative)
 {
     char path[2200];
     snprintf(path, sizeof(path), "%s%s", root, relative);
-    DIR *directory = opendir(path);
+    DIR* directory = opendir(path);
     must(directory != NULL, "opendir");
-    struct dirent *entry;
+    struct dirent* entry;
     while ((entry = readdir(directory)))
     {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+        {
             continue;
+        }
         char child[2048], full[2200], line[2400];
         snprintf(child, sizeof(child), "%s/%s", relative, entry->d_name);
         snprintf(full, sizeof(full), "%s%s", root, child);
@@ -149,13 +180,15 @@ static void walk(const char *root, const char *relative)
         uint64_t hash = 1469598103934665603ull;
         char kind = 'f';
         if (S_ISSOCK(status.st_mode))
+        {
             kind = 's'; /* a socket inode: no contents to hash */
+        }
         else if (S_ISLNK(status.st_mode))
         {
             char target[8192];
             ssize_t size = readlink(full, target, sizeof(target));
             must(size >= 0, "readlink");
-            hash = fnv(hash, (const unsigned char *)target, (size_t)size);
+            hash = fnv(hash, (const unsigned char*)target, (size_t)size);
             kind = 'l';
         }
         else
@@ -165,18 +198,28 @@ static void walk(const char *root, const char *relative)
             unsigned char buffer[65536];
             ssize_t got;
             while ((got = read(fd, buffer, sizeof(buffer))) > 0)
+            {
                 hash = fnv(hash, buffer, (size_t)got);
+            }
             must(got == 0, "read for hash");
             close(fd);
         }
-        snprintf(line, sizeof(line), "%c %s size=%llu links=%lu hash=%016llx", kind, child,
-                 (unsigned long long)status.st_size, (unsigned long)status.st_nlink, (unsigned long long)hash);
+        snprintf(
+            line,
+            sizeof(line),
+            "%c %s size=%llu links=%lu hash=%016llx",
+            kind,
+            child,
+            (unsigned long long)status.st_size,
+            (unsigned long)status.st_nlink,
+            (unsigned long long)hash
+        );
         add_line(line);
     }
     closedir(directory);
 }
 
-static void print_tree(const char *label)
+static void print_tree(const char* label)
 {
     line_count = 0;
     walk("/mnt", "");
@@ -190,13 +233,15 @@ static void print_tree(const char *label)
     say("OK_TREE_END %s lines=%zu\n", label, line_count);
 }
 
-static void pattern(unsigned char *out, size_t size, unsigned seed)
+static void pattern(unsigned char* out, size_t size, unsigned seed)
 {
     for (size_t i = 0; i < size; ++i)
+    {
         out[i] = (unsigned char)('a' + (i * 7 + seed * 13 + i / 97) % 26);
+    }
 }
 
-static void write_file(const char *path, size_t size, unsigned seed)
+static void write_file(const char* path, size_t size, unsigned seed)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     must(fd >= 0, path);
@@ -213,16 +258,18 @@ static void write_file(const char *path, size_t size, unsigned seed)
 
 /* "<directory>long-<length>-" followed by letters, <length> bytes in all
  * after the directory (the durable writer's long_name() uses its own letters). */
-static void long_name(char *out, const char *directory, int length, unsigned seed)
+static void long_name(char* out, const char* directory, int length, unsigned seed)
 {
     int used = snprintf(out, 512, "%slong-%d-", directory, length);
     const int prefix = used - (int)strlen(directory);
     for (int i = prefix; i < length; ++i)
+    {
         out[used++] = (char)('a' + (i * 5 + seed * 3) % 26);
+    }
     out[used] = 0;
 }
 
-static int exists(const char *path)
+static int exists(const char* path)
 {
     struct stat status;
     return lstat(path, &status) == 0;
@@ -250,7 +297,9 @@ static void linux_workload(void)
             pattern(buffer, sizeof(buffer), (unsigned)i);
             must(pwrite(fd, buffer, sizeof(buffer), (off_t)i * 8192) == (ssize_t)sizeof(buffer), "pwrite");
             if (i % 50 == 49)
+            {
                 must(fsync(fd) == 0, "fsync fragmented");
+            }
         }
         must(close(fd) == 0, "close fragmented");
     }
@@ -258,15 +307,29 @@ static void linux_workload(void)
     for (int i = 0; i < 600; ++i)
     {
         char path[128];
-        snprintf(path, sizeof(path), "/mnt/linux/many/linux-entry-%04d-%c%c%c", i, 'a' + i % 26, 'a' + i / 26 % 26,
-                 'k' + i % 7);
+        snprintf(
+            path,
+            sizeof(path),
+            "/mnt/linux/many/linux-entry-%04d-%c%c%c",
+            i,
+            'a' + i % 26,
+            'a' + i / 26 % 26,
+            'k' + i % 7
+        );
         write_file(path, (size_t)(i % 5) * 300, (unsigned)i);
     }
     for (int i = 0; i < 600; i += 3)
     {
         char path[128];
-        snprintf(path, sizeof(path), "/mnt/linux/many/linux-entry-%04d-%c%c%c", i, 'a' + i % 26, 'a' + i / 26 % 26,
-                 'k' + i % 7);
+        snprintf(
+            path,
+            sizeof(path),
+            "/mnt/linux/many/linux-entry-%04d-%c%c%c",
+            i,
+            'a' + i % 26,
+            'a' + i / 26 % 26,
+            'k' + i % 7
+        );
         must(unlink(path) == 0, "unlink many");
     }
     /* A small directory with small files: inline on inline_data volumes. */
@@ -282,14 +345,18 @@ static void linux_workload(void)
     must(link("/mnt/linux/small.txt", "/mnt/linux/small-hard") == 0, "link");
     /* Files of the durable writer's workload, when present. */
     if (exists("/mnt/small.txt"))
+    {
         must(rename("/mnt/small.txt", "/mnt/linux/small-from-durable.txt") == 0, "rename durable small");
+    }
     if (exists("/mnt/big.bin"))
     {
         must(truncate("/mnt/big.bin", 5000) == 0, "truncate down");
         must(truncate("/mnt/big.bin", 70000) == 0, "truncate up");
     }
     if (exists("/mnt/shrink.bin"))
+    {
         must(unlink("/mnt/shrink.bin") == 0, "unlink durable shrink");
+    }
     /* Long names up to 255 bytes and socket inodes (mknod S_IFSOCK), for the
      * durable writer to read back; Linux also renames and unlinks names the
      * durable writer made. */
@@ -312,7 +379,9 @@ static void linux_workload(void)
         snprintf(nested, sizeof(nested), "%s/%s", name, other);
         write_file(nested, 99, 44);
         if (exists("/mnt/names/sock"))
+        {
             must(unlink("/mnt/names/sock") == 0, "unlink durable socket");
+        }
     }
     /* Two files with the same large attribute: ext4 shares one EA block
      * (h_refcount 2) between them. */
@@ -332,22 +401,28 @@ static void linux_workload(void)
 /* The shared attribute must still read back on whichever file remains. */
 static void report_xattrs(void)
 {
-    static const char *paths[] = {"/mnt/linux/xattr-a", "/mnt/linux/xattr-b"};
+    static const char* paths[] = {"/mnt/linux/xattr-a", "/mnt/linux/xattr-b"};
     unsigned char blob[1000], got[1100];
     pattern(blob, sizeof(blob), 77);
     for (int i = 0; i < 2; ++i)
     {
         if (!exists(paths[i]))
+        {
             continue;
+        }
         ssize_t size = getxattr(paths[i], "user.blob", got, sizeof(got));
-        say("OK_XATTR path=%s ok=%d\n", paths[i] + 4, size == (ssize_t)sizeof(blob) && !memcmp(got, blob, sizeof(blob)));
+        say("OK_XATTR path=%s ok=%d\n",
+            paths[i] + 4,
+            size == (ssize_t)sizeof(blob) && !memcmp(got, blob, sizeof(blob)));
     }
 }
 
 static void dirty_workload(void)
 {
     if (!exists("/mnt/dirty"))
+    {
         must(mkdir("/mnt/dirty", 0755) == 0, "mkdir dirty");
+    }
     /* An open, unlinked file at the kill: an orphan to reclaim (in the
      * orphan file when the feature is on, else on the classic list). */
     write_file("/mnt/dirty/held", 20000, 3);
@@ -385,26 +460,37 @@ int main(void)
         dup2(console, 1);
         dup2(console, 2);
     }
-    char *cmdline = cmdline_text;
+    char* cmdline = cmdline_text;
     int fd = open("/proc/cmdline", O_RDONLY);
     if (fd >= 0)
     {
         ssize_t got = read(fd, cmdline, sizeof(cmdline_text) - 1);
         if (got > 0)
+        {
             cmdline[got] = 0;
+        }
         close(fd);
     }
-    const char *mode = strstr(cmdline, "okmode=");
+    const char* mode = strstr(cmdline, "okmode=");
     char selected[16] = "tree";
     if (mode)
+    {
         sscanf(mode + 7, "%15[a-z]", selected);
-    struct utsname_like { char text[256]; } release = {{0}};
+    }
+
+    struct utsname_like
+    {
+        char text[256];
+    } release = {{0}};
+
     fd = open("/proc/sys/kernel/osrelease", O_RDONLY);
     if (fd >= 0)
     {
         ssize_t got = read(fd, release.text, sizeof(release.text) - 1);
         if (got > 0)
+        {
             release.text[got - 1] = 0;
+        }
         close(fd);
     }
     say("OK_LINUX_BOOT release=%s mode=%s\n", release.text, selected);
@@ -418,7 +504,9 @@ int main(void)
     must(mount("/dev/vda", "/mnt", "ext4", 0, NULL) == 0, "mount ext4");
     say("OK_LINUX_MOUNTED\n");
     if (!strcmp(selected, "dirty"))
+    {
         dirty_workload();
+    }
     print_tree("before");
     report_xattrs();
     if (!strcmp(selected, "write"))

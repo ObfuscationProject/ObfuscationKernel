@@ -1,6 +1,5 @@
-#include "roadmap_tests.hpp"
-
 #include "ok/core/module.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 #include <span>
@@ -12,15 +11,29 @@ namespace
 
 class DebugModule final : public KernelModule
 {
-  public:
-    DebugModule(std::string_view name, std::string_view klass, std::span<const ModuleDependency> dependencies,
-                std::span<const std::string_view> exports, std::span<const std::string_view> required_services,
-                u32 priority, usize *start_sequence = nullptr, usize *stop_sequence = nullptr,
-                ModuleExecution execution = ModuleExecution::inline_core,
-                ModuleThreading threading = ModuleThreading::single_threaded)
-        : name_(name), klass_(klass), dependencies_(dependencies), exports_(exports), requires_(required_services),
-          priority_(priority), start_sequence_(start_sequence), stop_sequence_(stop_sequence), execution_(execution),
-          threading_(threading)
+public:
+    DebugModule(
+        std::string_view name,
+        std::string_view klass,
+        std::span<const ModuleDependency> dependencies,
+        std::span<const std::string_view> exports,
+        std::span<const std::string_view> required_services,
+        u32 priority,
+        usize* start_sequence = nullptr,
+        usize* stop_sequence = nullptr,
+        ModuleExecution execution = ModuleExecution::inline_core,
+        ModuleThreading threading = ModuleThreading::single_threaded
+    )
+        : name_(name)
+        , klass_(klass)
+        , dependencies_(dependencies)
+        , exports_(exports)
+        , requires_(required_services)
+        , priority_(priority)
+        , start_sequence_(start_sequence)
+        , stop_sequence_(stop_sequence)
+        , execution_(execution)
+        , threading_(threading)
     {
     }
 
@@ -55,13 +68,14 @@ class DebugModule final : public KernelModule
             .init_priority = priority_,
             .threading = threading_,
             .capability_mask = capabilities,
-            .resources =
-                ModuleResourceBudget{.max_threads = sched::max_threads_per_process,
-                                     .max_services = exports_.size() == 0 ? static_cast<usize>(4) : exports_.size()},
+            .resources = ModuleResourceBudget{
+                .max_threads = sched::max_threads_per_process,
+                .max_services = exports_.size() == 0 ? static_cast<usize>(4) : exports_.size()
+            },
         };
     }
 
-    Status start(ServiceRegistry &) override
+    Status start(ServiceRegistry&) override
     {
         if (start_sequence_ != nullptr)
         {
@@ -83,20 +97,21 @@ class DebugModule final : public KernelModule
     {
         return started_at_;
     }
+
     [[nodiscard]] usize stopped_at() const
     {
         return stopped_at_;
     }
 
-  private:
+private:
     FixedString<max_module_name> name_{};
     FixedString<max_module_name> klass_{};
     std::span<const ModuleDependency> dependencies_{};
     std::span<const std::string_view> exports_{};
     std::span<const std::string_view> requires_{};
     u32 priority_{0};
-    usize *start_sequence_{nullptr};
-    usize *stop_sequence_{nullptr};
+    usize* start_sequence_{nullptr};
+    usize* stop_sequence_{nullptr};
     ModuleExecution execution_{ModuleExecution::inline_core};
     ModuleThreading threading_{ModuleThreading::single_threaded};
     usize started_at_{0};
@@ -183,8 +198,8 @@ Status test_duplicate_service()
     ModuleManager manager;
     static_cast<void>(manager.register_module(first));
     static_cast<void>(manager.register_module(second));
-    if (manager.start_all().code() != StatusCode::already_exists || second.state() != ModuleState::failed ||
-        manager.services().query_raw("duplicate.service") != &first)
+    if (manager.start_all().code() != StatusCode::already_exists || second.state() != ModuleState::failed
+        || manager.services().query_raw("duplicate.service") != &first)
     {
         return Status::fault("duplicate service was not rejected");
     }
@@ -213,8 +228,9 @@ Status test_dependency_priority_order()
 
 class ManifestOverrideModule final : public KernelModule
 {
-  public:
-    explicit ManifestOverrideModule(ModuleManifest manifest) : manifest_(manifest)
+public:
+    explicit ManifestOverrideModule(ModuleManifest manifest)
+        : manifest_(manifest)
     {
     }
 
@@ -223,7 +239,7 @@ class ManifestOverrideModule final : public KernelModule
         return manifest_;
     }
 
-  private:
+private:
     ModuleManifest manifest_{};
 };
 
@@ -255,15 +271,22 @@ usize module_put_cstr(std::span<std::byte> out, usize offset, std::string_view v
     return offset + value.size() + 1;
 }
 
-usize module_append_cstr(std::span<std::byte> out, usize &cursor, std::string_view value)
+usize module_append_cstr(std::span<std::byte> out, usize& cursor, std::string_view value)
 {
     const auto offset = cursor;
     cursor = module_put_cstr(out, cursor, value);
     return offset;
 }
 
-void module_write_elf64_section(std::span<std::byte> out, usize section_header_offset, u32 name_offset, u32 type,
-                                u64 data_offset, u64 size, u64 entry_size)
+void module_write_elf64_section(
+    std::span<std::byte> out,
+    usize section_header_offset,
+    u32 name_offset,
+    u32 type,
+    u64 data_offset,
+    u64 size,
+    u64 entry_size
+)
 {
     module_write_le32(out, section_header_offset, name_offset);
     module_write_le32(out, section_header_offset + 4, type);
@@ -328,8 +351,7 @@ std::array<std::byte, 1024> make_fake_linux_ko()
 
 Status test_module_abi_contract()
 {
-    static_assert(kernel_module_abi_version == 98,
-                  "the retired ABI controls require the coherent ABI98 header");
+    static_assert(kernel_module_abi_version == 98, "the retired ABI controls require the coherent ABI98 header");
     // This exercises compiled ModuleManifest admission by the real manager.
     // It does not load a binary module or parse an external metadata record.
     {
@@ -340,10 +362,10 @@ Status test_module_abi_contract()
             .abi_version = 64,
         }};
         ModuleManager admission_manager;
-        if (previous_abi.manifest().abi_version != 64 ||
-            admission_manager.register_module(previous_abi).code() != StatusCode::unsupported ||
-            previous_abi.state() != ModuleState::failed || admission_manager.module_count() != 0 ||
-            admission_manager.started_count() != 0 || admission_manager.find("previous-abi64") != nullptr)
+        if (previous_abi.manifest().abi_version != 64
+            || admission_manager.register_module(previous_abi).code() != StatusCode::unsupported
+            || previous_abi.state() != ModuleState::failed || admission_manager.module_count() != 0
+            || admission_manager.started_count() != 0 || admission_manager.find("previous-abi64") != nullptr)
         {
             return Status::fault("compiled previous ABI64 module was not refused before registration");
         }
@@ -357,15 +379,16 @@ Status test_module_abi_contract()
         {
             return status;
         }
-        if (current_abi.state() != ModuleState::created || admission_manager.module_count() != 1 ||
-            admission_manager.started_count() != 0 || admission_manager.find("current-abi74") != &current_abi ||
-            admission_manager.find("previous-abi64") != nullptr || previous_abi.state() != ModuleState::failed)
+        if (current_abi.state() != ModuleState::created || admission_manager.module_count() != 1
+            || admission_manager.started_count() != 0 || admission_manager.find("current-abi74") != &current_abi
+            || admission_manager.find("previous-abi64") != nullptr || previous_abi.state() != ModuleState::failed)
         {
             return Status::fault("compiled current ABI98 module admission control failed");
         }
     }
-    for (const u32 version : std::array<u32, 28>{1, 2, 49, 51, 65, 66, 67, 68, 69, 70, 71, 72, 73, 84, 85, 86, 87, 88,
-                                                            89, 90, 91, 92, 93, 94, 95, 96, 97, kernel_module_abi_version + 1})
+    for (const u32 version :
+         std::array<u32, 28>{1,  2,  49, 51, 65, 66, 67, 68, 69, 70, 71, 72, 73, 84,
+                             85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, kernel_module_abi_version + 1})
     {
         ManifestOverrideModule wrong_abi{ModuleManifest{
             .name = "wrong-abi",
@@ -374,8 +397,8 @@ Status test_module_abi_contract()
             .abi_version = version,
         }};
         ModuleManager wrong_abi_manager;
-        if (wrong_abi_manager.register_module(wrong_abi).code() != StatusCode::unsupported ||
-            wrong_abi.state() != ModuleState::failed || wrong_abi_manager.module_count() != 0)
+        if (wrong_abi_manager.register_module(wrong_abi).code() != StatusCode::unsupported
+            || wrong_abi.state() != ModuleState::failed || wrong_abi_manager.module_count() != 0)
         {
             return Status::fault("unsupported module ABI version was not rejected");
         }
@@ -390,8 +413,8 @@ Status test_module_abi_contract()
         .abi_version = kernel_module_abi_version,
     }};
     ModuleManager capability_manager;
-    if (capability_manager.register_module(missing_capability).code() != StatusCode::denied ||
-        missing_capability.state() != ModuleState::failed)
+    if (capability_manager.register_module(missing_capability).code() != StatusCode::denied
+        || missing_capability.state() != ModuleState::failed)
     {
         return Status::fault("module capability declaration was not enforced");
     }
@@ -452,11 +475,12 @@ Status test_module_image_loader_and_symbol_registry()
                                           "reloc=0x40\n"
                                           "signature=test-signature\n"};
     auto okmod = loader.parse(
-        std::span<const std::byte>{reinterpret_cast<const std::byte *>(okmod_text.data()), okmod_text.size()},
-        arch::Architecture::x86_64);
-    if (!okmod || okmod.value().format != ModuleImageFormat::okmod || okmod.value().name.view() != "virtio-net-ok" ||
-        okmod.value().exports.size() != 1 || okmod.value().imports.size() != 1 ||
-        okmod.value().parameters.size() != 1 || !okmod.value().signed_image || okmod.value().relocation_count != 1)
+        std::span<const std::byte>{reinterpret_cast<const std::byte*>(okmod_text.data()), okmod_text.size()},
+        arch::Architecture::x86_64
+    );
+    if (!okmod || okmod.value().format != ModuleImageFormat::okmod || okmod.value().name.view() != "virtio-net-ok"
+        || okmod.value().exports.size() != 1 || okmod.value().imports.size() != 1
+        || okmod.value().parameters.size() != 1 || !okmod.value().signed_image || okmod.value().relocation_count != 1)
     {
         return Status::fault("okmod image metadata validation failed");
     }
@@ -470,21 +494,21 @@ Status test_module_image_loader_and_symbol_registry()
     {
         return status;
     }
-    if (!okmod.value().imports[0].resolved || okmod.value().imports[0].address != 0xfeed ||
-        symbols.resolve("missing").status().code() != StatusCode::not_found)
+    if (!okmod.value().imports[0].resolved || okmod.value().imports[0].address != 0xfeed
+        || symbols.resolve("missing").status().code() != StatusCode::not_found)
     {
         return Status::fault("module symbol registry validation failed");
     }
 
     auto linux_image = make_fake_linux_ko();
     auto linux_module = loader.parse_linux_ko(linux_image, arch::Architecture::x86_64);
-    if (!linux_module || linux_module.value().format != ModuleImageFormat::linux_ko ||
-        linux_module.value().name.view() != "virtio_blk" ||
-        linux_module.value().architecture != arch::Architecture::x86_64 || !linux_module.value().relocatable ||
-        !linux_module.value().has_modinfo || !linux_module.value().has_kallsyms || !linux_module.value().has_init ||
-        !linux_module.value().has_exit || !linux_module.value().signed_image ||
-        linux_module.value().relocation_count != 1 || linux_module.value().imports.size() != 1 ||
-        linux_module.value().exports.size() != 1 || linux_module.value().parameters.size() < 2)
+    if (!linux_module || linux_module.value().format != ModuleImageFormat::linux_ko
+        || linux_module.value().name.view() != "virtio_blk"
+        || linux_module.value().architecture != arch::Architecture::x86_64 || !linux_module.value().relocatable
+        || !linux_module.value().has_modinfo || !linux_module.value().has_kallsyms || !linux_module.value().has_init
+        || !linux_module.value().has_exit || !linux_module.value().signed_image
+        || linux_module.value().relocation_count != 1 || linux_module.value().imports.size() != 1
+        || linux_module.value().exports.size() != 1 || linux_module.value().parameters.size() < 2)
     {
         return Status::fault("Linux .ko metadata validation failed");
     }
@@ -494,7 +518,7 @@ Status test_module_image_loader_and_symbol_registry()
 
 Status test_kernel_process_backed_module()
 {
-    auto &ops = arch::arch_operations(arch::configured_architecture());
+    auto& ops = arch::arch_operations(arch::configured_architecture());
     static sched::Scheduler scheduler;
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {
@@ -513,16 +537,18 @@ Status test_kernel_process_backed_module()
     }
 
     ModuleManager bound_manager;
-    DebugModule bound_module{"gui-worker",
-                             "gui",
-                             {},
-                             {},
-                             {},
-                             0,
-                             nullptr,
-                             nullptr,
-                             ModuleExecution::kernel_process,
-                             ModuleThreading::per_cpu};
+    DebugModule bound_module{
+        "gui-worker",
+        "gui",
+        {},
+        {},
+        {},
+        0,
+        nullptr,
+        nullptr,
+        ModuleExecution::kernel_process,
+        ModuleThreading::per_cpu
+    };
     if (auto status = bound_manager.bind_kernel_process(scheduler, ops, 0x3000, 0xa000); !status.ok())
     {
         return status;
@@ -536,11 +562,11 @@ Status test_kernel_process_backed_module()
         return status;
     }
     const auto pid = bound_manager.kernel_process_pid();
-    auto *process = scheduler.find(pid);
-    if (pid == 0 || process == nullptr || process->name() != "mod:gui-worker" || !process->background() ||
-        bound_manager.kernel_process_module_count() != 1 || scheduler.background_process_count() != 1 ||
-        process->record_count() != scheduler.cpu_count() || bound_module.state() != ModuleState::started ||
-        module_execution_name(bound_module.manifest().execution) != "kernel-process")
+    auto* process = scheduler.find(pid);
+    if (pid == 0 || process == nullptr || process->name() != "mod:gui-worker" || !process->background()
+        || bound_manager.kernel_process_module_count() != 1 || scheduler.background_process_count() != 1
+        || process->record_count() != scheduler.cpu_count() || bound_module.state() != ModuleState::started
+        || module_execution_name(bound_module.manifest().execution) != "kernel-process")
     {
         return Status::fault("kernel-process module manager binding failed");
     }
@@ -555,7 +581,7 @@ Status test_kernel_process_backed_module()
     return Status::success();
 }
 
-Status test_builtin_module_graph(KernelTestReport &report)
+Status test_builtin_module_graph(KernelTestReport& report)
 {
     usize start_sequence = 0;
     usize stop_sequence = 0;
@@ -565,9 +591,11 @@ Status test_builtin_module_graph(KernelTestReport &report)
     constexpr std::array<std::string_view, 1> required_arch{"arch.ops"};
     constexpr std::array<ModuleDependency, 1> depends_arch{ModuleDependency{.name = "arch", .required = true}};
     constexpr std::array<ModuleDependency, 1> depends_interrupt{
-        ModuleDependency{.name = "interrupt", .required = true}};
+        ModuleDependency{.name = "interrupt", .required = true}
+    };
     constexpr std::array<ModuleDependency, 1> depends_scheduler{
-        ModuleDependency{.name = "scheduler", .required = true}};
+        ModuleDependency{.name = "scheduler", .required = true}
+    };
     constexpr std::array<ModuleDependency, 1> depends_driver{ModuleDependency{.name = "driver-core", .required = true}};
     constexpr std::array<ModuleDependency, 1> depends_vfs{ModuleDependency{.name = "vfs", .required = true}};
     constexpr std::array<ModuleDependency, 2> depends_vfs_and_syscall{
@@ -576,11 +604,19 @@ Status test_builtin_module_graph(KernelTestReport &report)
     };
 
     DebugModule arch_module{"arch", "architecture", {}, arch_exports, {}, 0, &start_sequence, &stop_sequence};
-    DebugModule memory_module{"memory",      "memory", depends_arch,    memory_exports,
-                              required_arch, 10,       &start_sequence, &stop_sequence};
+    DebugModule memory_module{
+        "memory",
+        "memory",
+        depends_arch,
+        memory_exports,
+        required_arch,
+        10,
+        &start_sequence,
+        &stop_sequence
+    };
     DebugModule interrupt_module{"interrupt", "interrupt", depends_arch, {}, {}, 20, &start_sequence, &stop_sequence};
-    DebugModule scheduler_module{"scheduler", "scheduler", depends_interrupt, {},
-                                 {},          30,          &start_sequence,   &stop_sequence};
+    DebugModule
+        scheduler_module{"scheduler", "scheduler", depends_interrupt, {}, {}, 30, &start_sequence, &stop_sequence};
     DebugModule smp_module{"smp", "smp", depends_scheduler, {}, {}, 40, &start_sequence, &stop_sequence};
     DebugModule ipc_module{"ipc", "ipc", depends_scheduler, {}, {}, 50, &start_sequence, &stop_sequence};
     DebugModule syscall_module{"syscall", "syscall", depends_scheduler, {}, {}, 60, &start_sequence, &stop_sequence};
@@ -591,8 +627,19 @@ Status test_builtin_module_graph(KernelTestReport &report)
     DebugModule shell_module{"debug-shell", "shell", depends_vfs, {}, {}, 110, &start_sequence, &stop_sequence};
 
     ModuleManager manager;
-    for (auto *module : {&arch_module, &memory_module, &interrupt_module, &scheduler_module, &smp_module, &ipc_module,
-                         &syscall_module, &driver_module, &vfs_module, &posix_module, &user_module, &shell_module})
+    for (auto* module :
+         {&arch_module,
+          &memory_module,
+          &interrupt_module,
+          &scheduler_module,
+          &smp_module,
+          &ipc_module,
+          &syscall_module,
+          &driver_module,
+          &vfs_module,
+          &posix_module,
+          &user_module,
+          &shell_module})
     {
         if (auto status = manager.register_module(*module); !status.ok())
         {
@@ -607,20 +654,20 @@ Status test_builtin_module_graph(KernelTestReport &report)
     {
         return status;
     }
-    if (manager.failed_count() != 0 || manager.module_count() != 12 || manager.started_count() != 12 ||
-        manager.services().query<DebugModule>("memory.frames") != &memory_module ||
-        manager.services().query_raw("missing.service") != nullptr ||
-        arch_module.started_at() >= memory_module.started_at() ||
-        arch_module.started_at() >= interrupt_module.started_at() ||
-        interrupt_module.started_at() >= scheduler_module.started_at() ||
-        scheduler_module.started_at() >= smp_module.started_at() ||
-        scheduler_module.started_at() >= ipc_module.started_at() ||
-        scheduler_module.started_at() >= syscall_module.started_at() ||
-        interrupt_module.started_at() >= driver_module.started_at() ||
-        driver_module.started_at() >= vfs_module.started_at() || vfs_module.started_at() >= posix_module.started_at() ||
-        syscall_module.started_at() >= posix_module.started_at() ||
-        scheduler_module.started_at() >= user_module.started_at() ||
-        vfs_module.started_at() >= shell_module.started_at())
+    if (manager.failed_count() != 0 || manager.module_count() != 12 || manager.started_count() != 12
+        || manager.services().query<DebugModule>("memory.frames") != &memory_module
+        || manager.services().query_raw("missing.service") != nullptr
+        || arch_module.started_at() >= memory_module.started_at()
+        || arch_module.started_at() >= interrupt_module.started_at()
+        || interrupt_module.started_at() >= scheduler_module.started_at()
+        || scheduler_module.started_at() >= smp_module.started_at()
+        || scheduler_module.started_at() >= ipc_module.started_at()
+        || scheduler_module.started_at() >= syscall_module.started_at()
+        || interrupt_module.started_at() >= driver_module.started_at()
+        || driver_module.started_at() >= vfs_module.started_at() || vfs_module.started_at() >= posix_module.started_at()
+        || syscall_module.started_at() >= posix_module.started_at()
+        || scheduler_module.started_at() >= user_module.started_at()
+        || vfs_module.started_at() >= shell_module.started_at())
     {
         return Status::fault("module manager dependency or service validation failed");
     }
@@ -628,10 +675,10 @@ Status test_builtin_module_graph(KernelTestReport &report)
     {
         return status;
     }
-    if (memory_module.stopped_at() >= arch_module.stopped_at() ||
-        scheduler_module.stopped_at() >= interrupt_module.stopped_at() ||
-        vfs_module.stopped_at() >= driver_module.stopped_at() || posix_module.stopped_at() >= vfs_module.stopped_at() ||
-        shell_module.stopped_at() >= vfs_module.stopped_at())
+    if (memory_module.stopped_at() >= arch_module.stopped_at()
+        || scheduler_module.stopped_at() >= interrupt_module.stopped_at()
+        || vfs_module.stopped_at() >= driver_module.stopped_at() || posix_module.stopped_at() >= vfs_module.stopped_at()
+        || shell_module.stopped_at() >= vfs_module.stopped_at())
     {
         return Status::fault("module manager stop order is not reverse dependency order");
     }
@@ -644,7 +691,7 @@ Status test_builtin_module_graph(KernelTestReport &report)
 
 } // namespace
 
-Status run_module_roadmap_tests(KernelTestReport &report)
+Status run_module_roadmap_tests(KernelTestReport& report)
 {
     if (auto status = test_single_module(); !status.ok())
     {

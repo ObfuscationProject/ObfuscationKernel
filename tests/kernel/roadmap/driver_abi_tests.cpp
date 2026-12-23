@@ -1,7 +1,6 @@
-#include "roadmap_tests.hpp"
-
 #include "native_pci_fixture.hpp"
 #include "ok/driver/abi.hpp"
+#include "roadmap_tests.hpp"
 
 #include <array>
 
@@ -12,7 +11,7 @@ namespace
 
 class LifecycleFakePciDriver final : public driver::OkDriverModule
 {
-  public:
+public:
     [[nodiscard]] driver::OkDriverManifest manifest() const override
     {
         static constexpr std::array ids{
@@ -26,10 +25,10 @@ class LifecycleFakePciDriver final : public driver::OkDriverModule
         };
     }
 
-    Status probe(driver::OkProbeContext &context) override
+    Status probe(driver::OkProbeContext& context) override
     {
-        if (context.device == nullptr || context.mmio == nullptr || context.irq == nullptr || context.dma == nullptr ||
-            context.workqueue == nullptr)
+        if (context.device == nullptr || context.mmio == nullptr || context.irq == nullptr || context.dma == nullptr
+            || context.workqueue == nullptr)
         {
             return Status::invalid_argument("lifecycle fake probe context is incomplete");
         }
@@ -37,7 +36,7 @@ class LifecycleFakePciDriver final : public driver::OkDriverModule
         return Status::success();
     }
 
-    Status attach(driver::OkProbeContext &context) override
+    Status attach(driver::OkProbeContext& context) override
     {
         if (auto status = OkDriverModule::attach(context); !status.ok())
         {
@@ -65,7 +64,7 @@ class LifecycleFakePciDriver final : public driver::OkDriverModule
         return Status::success();
     }
 
-    Status remove(driver::OkProbeContext &context) override
+    Status remove(driver::OkProbeContext& context) override
     {
         if (auto status = OkDriverModule::remove(context); !status.ok())
         {
@@ -111,8 +110,8 @@ Status test_driver_abi_helpers()
     }
 
     driver::OkMutex mutex;
-    if (!mutex.lock().ok() || mutex.lock().code() != StatusCode::would_block || !mutex.unlock().ok() ||
-        mutex.unlock().code() != StatusCode::invalid_argument)
+    if (!mutex.lock().ok() || mutex.lock().code() != StatusCode::would_block || !mutex.unlock().ok()
+        || mutex.unlock().code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver ABI mutex validation failed");
     }
@@ -123,8 +122,8 @@ Status test_driver_abi_helpers()
         return Status::fault("driver ABI unmapped MMIO validation failed");
     }
     mmio.mapped = true;
-    if (!mmio.writel(0, 0x1234).ok() || mmio.readl(0) != 0x1234 ||
-        mmio.writel(driver::ok_mmio_words, 0).code() != StatusCode::invalid_argument)
+    if (!mmio.writel(0, 0x1234).ok() || mmio.readl(0) != 0x1234
+        || mmio.writel(driver::ok_mmio_words, 0).code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver ABI mapped MMIO validation failed");
     }
@@ -147,8 +146,8 @@ Status test_driver_core_runtime_primitives()
     {
         return status;
     }
-    if (active_mapping.mapped || dma.mapping_count() != 0 ||
-        dma.unmap(active_mapping).code() != StatusCode::invalid_argument)
+    if (active_mapping.mapped || dma.mapping_count() != 0
+        || dma.unmap(active_mapping).code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver core DMA unmap validation failed");
     }
@@ -169,32 +168,32 @@ Status test_driver_core_runtime_primitives()
     }
 
     driver::OkTimer timer;
-    if (!timer.arm(99).ok() || !timer.armed || timer.deadline_ticks != 99 || !timer.cancel().ok() || timer.armed ||
-        timer.cancel().code() != StatusCode::invalid_argument)
+    if (!timer.arm(99).ok() || !timer.armed || timer.deadline_ticks != 99 || !timer.cancel().ok() || timer.armed
+        || timer.cancel().code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver core timer validation failed");
     }
 
     driver::OkWaitQueue waiters;
-    if (!waiters.wait(7).ok() || !waiters.waiting(7) || waiters.wait(7).code() != StatusCode::already_exists ||
-        !waiters.wake_one().ok() || waiters.waiting(7) || waiters.wake_one().code() != StatusCode::would_block)
+    if (!waiters.wait(7).ok() || !waiters.waiting(7) || waiters.wait(7).code() != StatusCode::already_exists
+        || !waiters.wake_one().ok() || waiters.waiting(7) || waiters.wake_one().code() != StatusCode::would_block)
     {
         return Status::fault("driver core waitqueue validation failed");
     }
 
     driver::OkSlabAllocator slab;
     auto allocation = slab.allocate(32);
-    if (!allocation || slab.allocation_count() != 1 || !slab.free(allocation.value()).ok() ||
-        slab.allocation_count() != 0 || slab.free(allocation.value()).code() != StatusCode::invalid_argument)
+    if (!allocation || slab.allocation_count() != 1 || !slab.free(allocation.value()).ok()
+        || slab.allocation_count() != 0 || slab.free(allocation.value()).code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver core slab validation failed");
     }
 
     driver::OkKernelThreadRegistry threads;
     auto thread = threads.create("virtio-worker");
-    if (!thread || threads.thread_count() != 1 || threads.find(thread.value()) == nullptr ||
-        !threads.find(thread.value())->running || !threads.stop(thread.value()).ok() ||
-        threads.find(thread.value())->running || threads.stop(thread.value()).code() != StatusCode::invalid_argument)
+    if (!thread || threads.thread_count() != 1 || threads.find(thread.value()) == nullptr
+        || !threads.find(thread.value())->running || !threads.stop(thread.value()).ok()
+        || threads.find(thread.value())->running || threads.stop(thread.value()).code() != StatusCode::invalid_argument)
     {
         return Status::fault("driver core kthread validation failed");
     }
@@ -211,15 +210,15 @@ Status test_driver_resource_manager_and_classes()
     {
         return status;
     }
-    if (resources.add(driver::OkResource{.kind = driver::OkResourceKind::mmio, .base = 0x1080, .length = 0x40})
-            .code() != StatusCode::already_exists)
+    if (resources.add(driver::OkResource{.kind = driver::OkResourceKind::mmio, .base = 0x1080, .length = 0x40}).code()
+        != StatusCode::already_exists)
     {
         return Status::fault("driver resource manager accepted overlapping MMIO resources");
     }
     auto claimed = resources.claim(driver::OkResourceKind::mmio, 0x1000, 0x80);
-    if (!claimed || !claimed.value()->claimed || resources.claimed_count() != 1 ||
-        resources.claim(driver::OkResourceKind::mmio, 0x1000, 0x80).status().code() != StatusCode::busy ||
-        !resources.release(driver::OkResourceKind::mmio, 0x1000).ok() || resources.claimed_count() != 0)
+    if (!claimed || !claimed.value()->claimed || resources.claimed_count() != 1
+        || resources.claim(driver::OkResourceKind::mmio, 0x1000, 0x80).status().code() != StatusCode::busy
+        || !resources.release(driver::OkResourceKind::mmio, 0x1000).ok() || resources.claimed_count() != 0)
     {
         return Status::fault("driver resource claim/release validation failed");
     }
@@ -228,8 +227,8 @@ Status test_driver_resource_manager_and_classes()
         .bus = driver::OkBusType::pci,
         .id = driver::OkDeviceId{.vendor = 0x1af4, .device = 0x1000, .class_code = 0x020000},
     };
-    if (driver::ok_device_class_for(network_device) != driver::OkDeviceClass::network ||
-        driver::ok_device_class_name(driver::OkDeviceClass::network) != "network")
+    if (driver::ok_device_class_for(network_device) != driver::OkDeviceClass::network
+        || driver::ok_device_class_name(driver::OkDeviceClass::network) != "network")
     {
         return Status::fault("driver device class inference failed");
     }
@@ -250,7 +249,7 @@ Status test_driver_resource_manager_and_classes()
             };
         }
 
-        Status probe(driver::OkProbeContext &context) override
+        Status probe(driver::OkProbeContext& context) override
         {
             if (context.resources == nullptr || context.device == nullptr)
             {
@@ -304,53 +303,59 @@ Status test_native_driver_lifecycle()
     const auto manifest = lifecycle.manifest();
     driver::OkDriverOps ops{
         .match =
-            [](const driver::OkDevice &candidate, const driver::OkDriverManifest &driver_manifest) {
-                return candidate.bus == driver_manifest.bus ? Status::success()
-                                                            : Status::not_found("driver did not match");
-            },
+            [](const driver::OkDevice& candidate, const driver::OkDriverManifest& driver_manifest)
+        {
+            return candidate.bus == driver_manifest.bus ? Status::success() : Status::not_found("driver did not match");
+        },
         .probe =
-            [](driver::OkProbeContext &probe_context) {
-                return probe_context.device == nullptr ? Status::invalid_argument("missing probe device")
-                                                       : Status::success();
-            },
+            [](driver::OkProbeContext& probe_context)
+        {
+            return probe_context.device == nullptr ? Status::invalid_argument("missing probe device")
+                                                   : Status::success();
+        },
         .remove =
-            [](driver::OkProbeContext &remove_context) {
-                return remove_context.device == nullptr ? Status::invalid_argument("missing remove device")
-                                                        : Status::success();
-            },
+            [](driver::OkProbeContext& remove_context)
+        {
+            return remove_context.device == nullptr ? Status::invalid_argument("missing remove device")
+                                                    : Status::success();
+        },
     };
     if (!ops.match(device, manifest).ok() || !ops.probe(context).ok() || !ops.remove(context).ok())
     {
         return Status::fault("native driver ops callback validation failed");
     }
 
-    if (!lifecycle.probe(context).ok() || !lifecycle.attach(context).ok() || !device.attached ||
-        !lifecycle.start().ok() || !lifecycle.suspend().ok() || !lifecycle.resume().ok() ||
-        !lifecycle.remove(context).ok() || device.attached || !lifecycle.shutdown().ok())
+    if (!lifecycle.probe(context).ok() || !lifecycle.attach(context).ok() || !device.attached || !lifecycle.start().ok()
+        || !lifecycle.suspend().ok() || !lifecycle.resume().ok() || !lifecycle.remove(context).ok() || device.attached
+        || !lifecycle.shutdown().ok())
     {
         return Status::fault("native driver lifecycle validation failed");
     }
-    if (lifecycle.probes != 1 || lifecycle.attaches != 1 || lifecycle.starts != 1 || lifecycle.suspends != 1 ||
-        lifecycle.resumes != 1 || lifecycle.removes != 1 || lifecycle.shutdowns != 1)
+    if (lifecycle.probes != 1 || lifecycle.attaches != 1 || lifecycle.starts != 1 || lifecycle.suspends != 1
+        || lifecycle.resumes != 1 || lifecycle.removes != 1 || lifecycle.shutdowns != 1)
     {
         return Status::fault("native driver lifecycle counters failed");
     }
 
     driver::OkDriverRegistry registry;
     driver::test::NativeFakePciDriver native;
-    if (auto status = registry.register_device(driver::OkDevice{
-            .bus = driver::OkBusType::platform,
-            .id = driver::OkDeviceId{.vendor = 0x1111, .device = 0x2222, .class_code = 0xff},
-        });
+    if (auto status = registry.register_device(
+            driver::OkDevice{
+                .bus = driver::OkBusType::platform,
+                .id = driver::OkDeviceId{.vendor = 0x1111, .device = 0x2222, .class_code = 0xff},
+            }
+        );
         !status.ok())
     {
         return status;
     }
-    if (auto status = registry.register_device(driver::OkDevice{
-            .bus = driver::OkBusType::pci,
-            .id = driver::OkDeviceId{.vendor = 0x1af4, .device = 0x1000, .class_code = 0x02},
-            .resources = {0x1000, 0, 0, 0, 0, 0},
-        });
+    if (auto status = registry.register_device(
+            driver::OkDevice{
+                .bus = driver::OkBusType::pci,
+                .id = driver::OkDeviceId{.vendor = 0x1af4, .device = 0x1000, .class_code = 0x02},
+                .resources = {0x1000, 0, 0, 0, 0, 0},
+            }
+        );
         !status.ok())
     {
         return status;
@@ -363,8 +368,8 @@ Status test_native_driver_lifecycle()
     {
         return status;
     }
-    if (!native.probed() || registry.device_count() != 2 || registry.driver_count() != 1 ||
-        registry.bound_count() != 1 || registry.mmio().readl(0) != 0x0badc0de || !registry.irq().registered)
+    if (!native.probed() || registry.device_count() != 2 || registry.driver_count() != 1 || registry.bound_count() != 1
+        || registry.mmio().readl(0) != 0x0badc0de || !registry.irq().registered)
     {
         return Status::fault("native driver ABI validation failed");
     }
@@ -382,7 +387,7 @@ Status test_native_driver_lifecycle()
 
 } // namespace
 
-Status run_driver_abi_roadmap_tests(KernelTestReport &report)
+Status run_driver_abi_roadmap_tests(KernelTestReport& report)
 {
     if (auto status = test_driver_abi_helpers(); !status.ok())
     {

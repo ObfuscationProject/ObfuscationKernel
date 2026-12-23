@@ -43,9 +43,9 @@ using sched::KernelTaskEntry;
 using sched::KernelTimer;
 using sched::ModuleWorkQueue;
 using sched::RcuHead;
+using sched::TaskWaitQueue;
 using sched::WaitCondition;
 using sched::WaitMode;
-using sched::TaskWaitQueue;
 using sched::WorkItem;
 using sched::WorkQueueKind;
 
@@ -54,10 +54,13 @@ using sched::WorkQueueKind;
 // A zero-filled kernel object of `size` bytes, aligned to its slab class (a
 // page above 1 KiB), charged to the module. `context` is kernel or atomic
 // (atomic may use the kernel's frame reserve); nothing waits yet.
-Result<void *> native_module_allocate(const NativeModuleContext &context, usize size,
-                                      AllocationContext allocation = AllocationContext::kernel);
+Result<void*> native_module_allocate(
+    const NativeModuleContext& context,
+    usize size,
+    AllocationContext allocation = AllocationContext::kernel
+);
 // Releases an object of this module with the size it was allocated with.
-Status native_module_free(const NativeModuleContext &context, void *object, usize size);
+Status native_module_free(const NativeModuleContext& context, void* object, usize size);
 
 // ---- Row 2: page runs -------------------------------------------------------
 
@@ -66,17 +69,20 @@ inline constexpr usize native_module_max_page_order = memory::module_page_max_or
 // A zero-filled run of 2^order frames, physically contiguous and aligned to
 // its size, holding one reference. The handle names the head frame;
 // `address` is its kernel (direct-map) address.
-Result<memory::PhysicalFrame> native_module_allocate_pages(const NativeModuleContext &context, usize order,
-                                                           AllocationContext allocation = AllocationContext::kernel);
+Result<memory::PhysicalFrame> native_module_allocate_pages(
+    const NativeModuleContext& context,
+    usize order,
+    AllocationContext allocation = AllocationContext::kernel
+);
 // Take or drop a reference on a run's head. Any module may hold one; the last
 // drop frees the run and uncharges the module that allocated it.
-Status native_module_get_pages(const memory::PhysicalFrame &head);
-Status native_module_put_pages(const memory::PhysicalFrame &head);
-[[nodiscard]] Result<u32> native_module_page_references(const memory::PhysicalFrame &head);
+Status native_module_get_pages(const memory::PhysicalFrame& head);
+Status native_module_put_pages(const memory::PhysicalFrame& head);
+[[nodiscard]] Result<u32> native_module_page_references(const memory::PhysicalFrame& head);
 // The module page frame (head or tail) holding a kernel address.
 [[nodiscard]] Result<memory::PhysicalFrame> native_module_page_of(uptr address);
 // The head of the run a module page frame belongs to.
-[[nodiscard]] Result<memory::PhysicalFrame> native_module_page_head(const memory::PhysicalFrame &page);
+[[nodiscard]] Result<memory::PhysicalFrame> native_module_page_head(const memory::PhysicalFrame& page);
 // CPU physical address of an allocated range of kernel RAM (any owner).
 [[nodiscard]] Result<u64> native_module_physical_address(uptr address, usize size);
 
@@ -87,15 +93,23 @@ Status native_module_put_pages(const memory::PhysicalFrame &head);
 // On a profile without kernel translation only a physically contiguous array
 // maps (to its direct alias); a discontiguous one is refused (unsupported).
 // `granted` reports the attribute the profile gave.
-Result<KernelMapping> native_module_vmap(const NativeModuleContext &context, const memory::PhysicalFrame *pages,
-                                         usize count, MappingAttribute attribute = MappingAttribute::cached);
-Status native_module_vunmap(const NativeModuleContext &context, const KernelMapping &mapping);
+Result<KernelMapping> native_module_vmap(
+    const NativeModuleContext& context,
+    const memory::PhysicalFrame* pages,
+    usize count,
+    MappingAttribute attribute = MappingAttribute::cached
+);
+Status native_module_vunmap(const NativeModuleContext& context, const KernelMapping& mapping);
 // ioremap (uncached) and ioremap_wc (write_combining) of a device range that
 // does not overlap managed RAM. The address keeps the offset of `physical`
 // inside its page.
-Result<KernelMapping> native_module_ioremap(const NativeModuleContext &context, u64 physical, usize size,
-                                            MappingAttribute attribute = MappingAttribute::uncached);
-Status native_module_iounmap(const NativeModuleContext &context, const KernelMapping &mapping);
+Result<KernelMapping> native_module_ioremap(
+    const NativeModuleContext& context,
+    u64 physical,
+    usize size,
+    MappingAttribute attribute = MappingAttribute::uncached
+);
+Status native_module_iounmap(const NativeModuleContext& context, const KernelMapping& mapping);
 // The attribute this profile gives a request of `kind`
 // (ok/arch/kernel_mappings.hpp): write-combining falls back where the
 // profile cannot express it.
@@ -116,9 +130,8 @@ Status native_module_dma_sync_for_cpu(u64 bus, usize size, DmaDirection directio
 // A zeroed buffer of at least `size` bytes the CPU and the device share
 // without cache work (an uncached alias on non-coherent profiles), charged to
 // the module as a page run.
-Result<DmaCoherentBuffer> native_module_dma_allocate_coherent(const NativeModuleContext &context, usize size,
-                                                              u64 mask);
-Status native_module_dma_free_coherent(const DmaCoherentBuffer &buffer);
+Result<DmaCoherentBuffer> native_module_dma_allocate_coherent(const NativeModuleContext& context, usize size, u64 mask);
+Status native_module_dma_free_coherent(const DmaCoherentBuffer& buffer);
 // Whether devices on this profile snoop the CPU caches.
 [[nodiscard]] bool native_module_dma_coherent();
 
@@ -139,12 +152,16 @@ Status native_module_dma_free_coherent(const DmaCoherentBuffer &buffer);
 // native_module_task_stop asks it to stop, wakes it, waits for its entry to
 // return, frees it and returns the entry's result (-4 for a task that never
 // ran). A task's record and 16 KiB stack are charged to the module.
-Result<KernelTask *> native_module_task_create(const NativeModuleContext &context, KernelTaskEntry entry,
-                                               void *argument, std::string_view name);
-Status native_module_task_wake(KernelTask *task);
-Result<int> native_module_task_stop(const NativeModuleContext &context, KernelTask *task);
+Result<KernelTask*> native_module_task_create(
+    const NativeModuleContext& context,
+    KernelTaskEntry entry,
+    void* argument,
+    std::string_view name
+);
+Status native_module_task_wake(KernelTask* task);
+Result<int> native_module_task_stop(const NativeModuleContext& context, KernelTask* task);
 [[nodiscard]] bool native_module_task_should_stop();
-[[nodiscard]] KernelTask *native_module_task_current();
+[[nodiscard]] KernelTask* native_module_task_current();
 // Lets every other ready task run once (cond_resched).
 void native_module_task_yield();
 // Whether the caller may wait (false in timer and RCU callbacks).
@@ -153,55 +170,75 @@ void native_module_task_yield();
 // Row 8: work queues. An ordered queue has one worker; an unbound queue up
 // to `max_active` (at most 8). Destroying drains the queue and stops its
 // workers.
-Result<ModuleWorkQueue *> native_module_workqueue_create(const NativeModuleContext &context, std::string_view name,
-                                                         WorkQueueKind kind, usize max_active);
-Status native_module_workqueue_destroy(const NativeModuleContext &context, ModuleWorkQueue *queue);
+Result<ModuleWorkQueue*> native_module_workqueue_create(
+    const NativeModuleContext& context,
+    std::string_view name,
+    WorkQueueKind kind,
+    usize max_active
+);
+Status native_module_workqueue_destroy(const NativeModuleContext& context, ModuleWorkQueue* queue);
 // False when the item was pending already.
-bool native_module_queue_work(ModuleWorkQueue *queue, WorkItem &item);
-bool native_module_queue_delayed_work(const NativeModuleContext &context, ModuleWorkQueue *queue, DelayedWork &work,
-                                      u64 delay_ns);
+bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item);
+bool native_module_queue_delayed_work(
+    const NativeModuleContext& context,
+    ModuleWorkQueue* queue,
+    DelayedWork& work,
+    u64 delay_ns
+);
 // Re-arms pending delayed work (true) or queues it as above (false).
-bool native_module_mod_delayed_work(const NativeModuleContext &context, ModuleWorkQueue *queue, DelayedWork &work,
-                                    u64 delay_ns);
-Status native_module_flush_workqueue(ModuleWorkQueue *queue);
+bool native_module_mod_delayed_work(
+    const NativeModuleContext& context,
+    ModuleWorkQueue* queue,
+    DelayedWork& work,
+    u64 delay_ns
+);
+Status native_module_flush_workqueue(ModuleWorkQueue* queue);
 // True when the item had been pending or running.
-Result<bool> native_module_flush_work(WorkItem &item);
+Result<bool> native_module_flush_work(WorkItem& item);
 // True when a pending item was removed; false after waiting for a running one.
-Result<bool> native_module_cancel_work_sync(WorkItem &item);
-bool native_module_cancel_delayed_work(DelayedWork &work);
-Result<bool> native_module_cancel_delayed_work_sync(DelayedWork &work);
+Result<bool> native_module_cancel_work_sync(WorkItem& item);
+bool native_module_cancel_delayed_work(DelayedWork& work);
+Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work);
 
 // Row 9: one-shot timers and sleeps. `deadline_ns` is absolute monotonic
 // time (arch::monotonic_nanoseconds); callbacks run on CPU 0 within a tick
 // of it, in atomic context. True when the timer was armed before.
-bool native_module_timer_arm(const NativeModuleContext &context, KernelTimer &timer, u64 deadline_ns);
+bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns);
 // True when it was armed and will not run now; _sync also waits for a
 // running callback.
-bool native_module_timer_cancel(KernelTimer &timer);
-Result<bool> native_module_timer_cancel_sync(KernelTimer &timer);
+bool native_module_timer_cancel(KernelTimer& timer);
+Result<bool> native_module_timer_cancel_sync(KernelTimer& timer);
 Status native_module_msleep(u64 milliseconds);
 // Sleeps at least `min_us` (the upper bound is a hint).
 Status native_module_usleep_range(u64 min_us, u64 max_us);
 
 // Row 10: sleeping synchronization.
-Status native_module_wait_event(TaskWaitQueue &queue, WaitCondition condition, void *data, WaitMode mode,
-                                u64 timeout_ns = sched::wait_forever);
+Status native_module_wait_event(
+    TaskWaitQueue& queue,
+    WaitCondition condition,
+    void* data,
+    WaitMode mode,
+    u64 timeout_ns = sched::wait_forever
+);
 // Wakes up to `count` waiting tasks (0: all); returns how many.
-usize native_module_wake_up(TaskWaitQueue &queue, usize count = 0);
-void native_module_complete(Completion &completion);
-void native_module_complete_all(Completion &completion);
-Status native_module_wait_for_completion(Completion &completion, WaitMode mode = WaitMode::uninterruptible,
-                                         u64 timeout_ns = sched::wait_forever);
-bool native_module_try_wait_for_completion(Completion &completion);
-Status native_module_mutex_lock(KernelMutex &mutex, WaitMode mode = WaitMode::uninterruptible);
-bool native_module_mutex_trylock(KernelMutex &mutex);
-Status native_module_mutex_unlock(KernelMutex &mutex);
+usize native_module_wake_up(TaskWaitQueue& queue, usize count = 0);
+void native_module_complete(Completion& completion);
+void native_module_complete_all(Completion& completion);
+Status native_module_wait_for_completion(
+    Completion& completion,
+    WaitMode mode = WaitMode::uninterruptible,
+    u64 timeout_ns = sched::wait_forever
+);
+bool native_module_try_wait_for_completion(Completion& completion);
+Status native_module_mutex_lock(KernelMutex& mutex, WaitMode mode = WaitMode::uninterruptible);
+bool native_module_mutex_trylock(KernelMutex& mutex);
+Status native_module_mutex_unlock(KernelMutex& mutex);
 
 // Row 11: RCU. Read-side sections may not block or wait.
 void native_module_rcu_read_lock();
 void native_module_rcu_read_unlock();
 Status native_module_synchronize_rcu();
-void native_module_call_rcu(const NativeModuleContext &context, RcuHead &head, void (*function)(RcuHead *));
+void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, void (*function)(RcuHead*));
 Status native_module_rcu_barrier();
 
 } // namespace ok

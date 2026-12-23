@@ -7,5 +7,5 @@
 // here. This exports no SDK layout or API.
 namespace ok::user::native
 {
-Status private_signal_before_process_reap(sched::SchedulerState &scheduler);
-}
+Status private_signal_before_process_reap(sched::SchedulerState& scheduler);
+} // namespace ok::user::native

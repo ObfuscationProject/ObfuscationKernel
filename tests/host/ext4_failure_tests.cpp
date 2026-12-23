@@ -1,6 +1,7 @@
+#include "../../src/fs/ext4/latch.hpp"
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
-#include "../../src/fs/ext4/latch.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,38 +19,48 @@
     } while (0)
 using namespace ok;
 using Bytes = std::vector<std::byte>;
-u16 read16(const Bytes &data, usize at)
+
+u16 read16(const Bytes& data, usize at)
 {
     return std::to_integer<u16>(data[at]) | (std::to_integer<u16>(data[at + 1]) << 8);
 }
-u32 read32(const Bytes &data, usize at)
+
+u32 read32(const Bytes& data, usize at)
 {
     return read16(data, at) | (u32{read16(data, at + 2)} << 16);
 }
-void write16(Bytes &data, usize at, u16 value)
+
+void write16(Bytes& data, usize at, u16 value)
 {
     data[at] = std::byte(value);
     data[at + 1] = std::byte(value >> 8);
 }
-void write32(Bytes &data, usize at, u32 value)
+
+void write32(Bytes& data, usize at, u32 value)
 {
     write16(data, at, static_cast<u16>(value));
     write16(data, at + 2, static_cast<u16>(value >> 16));
 }
-std::span<const std::byte> text(const char *value)
+
+std::span<const std::byte> text(const char* value)
 {
-    return {reinterpret_cast<const std::byte *>(value), std::strlen(value)};
+    return {reinterpret_cast<const std::byte*>(value), std::strlen(value)};
 }
+
 class FaultDevice final : public driver::BlockDevice
 {
-  public:
-    explicit FaultDevice(const Bytes &bytes) : cache(bytes), durable(bytes)
+public:
+    explicit FaultDevice(const Bytes& bytes)
+        : cache(bytes)
+        , durable(bytes)
     {
     }
+
     driver::BlockGeometry geometry() const override
     {
         return {cache.size() / 512, 512, true};
     }
+
     bool fails(char operation)
     {
         trace.push_back(operation);
@@ -60,14 +71,18 @@ class FaultDevice final : public driver::BlockDevice
         }
         return false;
     }
+
     Status read_blocks(u64 first, std::span<std::byte> out) override
     {
         CHECK(first * 512 + out.size() <= cache.size());
         if (fails('r'))
+        {
             return Status::fault(message.empty() ? "injected read failure" : message);
+        }
         std::memcpy(out.data(), cache.data() + first * 512, out.size());
         return Status::success();
     }
+
     Status write_blocks(u64 first, std::span<const std::byte> in) override
     {
         CHECK(first * 512 + in.size() <= cache.size());
@@ -75,19 +90,25 @@ class FaultDevice final : public driver::BlockDevice
         if (fails('w'))
         {
             if (partial)
+            {
                 std::memcpy(cache.data() + first * 512, in.data(), in.size() / 2);
+            }
             return Status::fault(message.empty() ? "injected partial write failure" : message);
         }
         std::memcpy(cache.data() + first * 512, in.data(), in.size());
         return Status::success();
     }
+
     Status flush() override
     {
         const bool error = fails('f');
         if (!error || partial)
+        {
             durable = cache; // A failed flush may have persisted everything.
+        }
         return error ? Status::fault(message.empty() ? "injected flush failure" : message) : Status::success();
     }
+
     void arm(usize index, bool partial_io)
     {
         armed = true;
@@ -97,92 +118,103 @@ class FaultDevice final : public driver::BlockDevice
         triggered = false;
         trace.clear();
     }
+
     Bytes cache, durable;
     std::string_view message{}; // Replaces the injected failure's Status text.
     std::vector<char> trace;
     usize calls{}, fail_at{}, writes{};
     bool armed{}, triggered{}, partial{};
 };
-fs::Node *notes(fs::Ext4FileSystem &filesystem)
+
+fs::Node* notes(fs::Ext4FileSystem& filesystem)
 {
-    auto *directory = filesystem.root()->lookup("persist");
+    auto* directory = filesystem.root()->lookup("persist");
     CHECK(directory);
-    auto *file = directory->lookup("notes");
+    auto* file = directory->lookup("notes");
     CHECK(file);
     return file;
 }
-Status mutate(fs::Ext4FileSystem &filesystem, fs::Node &file, int operation)
+
+Status mutate(fs::Ext4FileSystem& filesystem, fs::Node& file, int operation)
 {
     switch (operation)
     {
-    case 0:
-        return file.write(16000, text("allocation failure"));
-    case 1:
-        return file.truncate(1);
-    case 2:
-        return filesystem.root()->create("failure-dir", fs::NodeType::directory);
-    case 3: {
-        auto *directory = filesystem.root()->lookup("persist");
-        return directory ? directory->remove("notes", false) : Status::fault("directory read failed");
-    }
-    case 4:
-        return filesystem.sync();
-    case 5:
-        return filesystem.root()->link("failure-link", file);
-    case 6: {
-        auto *directory = filesystem.root()->lookup("persist");
-        return directory ? directory->rename("notes", *directory, "longer-new-name")
-                         : Status::fault("directory read failed");
-    }
-    case 7: {
-        auto *directory = filesystem.root()->lookup("persist");
-        return directory ? directory->rename("notes", *filesystem.root(), "replace-file")
-                         : Status::fault("directory read failed");
-    }
-    case 8: {
-        auto *directory = filesystem.root()->lookup("persist");
-        return directory ? filesystem.root()->rename("move-dir", *directory, "new-directory")
-                         : Status::fault("directory read failed");
-    }
-    case 9: {
-        auto *directory = filesystem.root()->lookup("persist");
-        return directory ? filesystem.root()->rename("move-dir", *directory, "replace-dir")
-                         : Status::fault("directory read failed");
-    }
-    case 10:
-        return filesystem.root()->create_symlink("failure-symlink", "../persist/notes", 0x12345678, 0x87654321);
-    case 11:
-        return filesystem.root()->create_symlink("failure-symlink", std::string(60, 'x'), 0, 0);
-    case 12: {
-        auto *source = filesystem.root()->lookup("s59");
-        return source ? filesystem.root()->link("failure-symlink", *source) : Status::fault("link read failed");
-    }
-    case 13:
-        return filesystem.root()->rename("s59", *filesystem.root(), "replace-file");
-    case 14:
-        return filesystem.root()->remove("s59", false);
-    case 15:
-        return filesystem.root()->remove("s60", false);
-    case 16:
-        return filesystem.root()->remove("legacy60", false);
-    default:
-        return filesystem.root()->rename("s60", *filesystem.root(), "s59");
+        case 0:
+            return file.write(16000, text("allocation failure"));
+        case 1:
+            return file.truncate(1);
+        case 2:
+            return filesystem.root()->create("failure-dir", fs::NodeType::directory);
+        case 3:
+        {
+            auto* directory = filesystem.root()->lookup("persist");
+            return directory ? directory->remove("notes", false) : Status::fault("directory read failed");
+        }
+        case 4:
+            return filesystem.sync();
+        case 5:
+            return filesystem.root()->link("failure-link", file);
+        case 6:
+        {
+            auto* directory = filesystem.root()->lookup("persist");
+            return directory ? directory->rename("notes", *directory, "longer-new-name")
+                             : Status::fault("directory read failed");
+        }
+        case 7:
+        {
+            auto* directory = filesystem.root()->lookup("persist");
+            return directory ? directory->rename("notes", *filesystem.root(), "replace-file")
+                             : Status::fault("directory read failed");
+        }
+        case 8:
+        {
+            auto* directory = filesystem.root()->lookup("persist");
+            return directory ? filesystem.root()->rename("move-dir", *directory, "new-directory")
+                             : Status::fault("directory read failed");
+        }
+        case 9:
+        {
+            auto* directory = filesystem.root()->lookup("persist");
+            return directory ? filesystem.root()->rename("move-dir", *directory, "replace-dir")
+                             : Status::fault("directory read failed");
+        }
+        case 10:
+            return filesystem.root()->create_symlink("failure-symlink", "../persist/notes", 0x12345678, 0x87654321);
+        case 11:
+            return filesystem.root()->create_symlink("failure-symlink", std::string(60, 'x'), 0, 0);
+        case 12:
+        {
+            auto* source = filesystem.root()->lookup("s59");
+            return source ? filesystem.root()->link("failure-symlink", *source) : Status::fault("link read failed");
+        }
+        case 13:
+            return filesystem.root()->rename("s59", *filesystem.root(), "replace-file");
+        case 14:
+            return filesystem.root()->remove("s59", false);
+        case 15:
+            return filesystem.root()->remove("s60", false);
+        case 16:
+            return filesystem.root()->remove("legacy60", false);
+        default:
+            return filesystem.root()->rename("s60", *filesystem.root(), "s59");
     }
 }
-void namespace_extent_limit(const Bytes &baseline);
+
+void namespace_extent_limit(const Bytes& baseline);
+
 // The first latch since boot keeps its site and the device's Status message,
 // which the interrupt report prints once as OK_EXT4_LATCH; the EIO answers
 // after it carry only a generic text. Runs before every other latch here.
-void latch_cause(const Bytes &baseline)
+void latch_cause(const Bytes& baseline)
 {
-    auto &record = fs::ext4_detail::latch_record;
+    auto& record = fs::ext4_detail::latch_record;
     CHECK(!record.first() && !record.claim_report());
     constexpr std::string_view timeout = "Virtio block completion timed out";
     FaultDevice disk(baseline);
     disk.message = timeout;
     fs::Ext4FileSystem filesystem;
     CHECK(filesystem.mount(disk));
-    auto *file = notes(filesystem);
+    auto* file = notes(filesystem);
     CHECK(file->write(0, text("S")));
     CHECK(!record.first());
     disk.arm(1, false);
@@ -217,12 +249,13 @@ void latch_cause(const Bytes &baseline)
     CHECK(kept.reason.starts_with("quote ' newline   tab   x"));
     std::puts("PASS ext4 latch keeps the first site and device status message and reports it once");
 }
+
 // A legacy namespace change that wrote metadata and then failed without an
 // I/O error latches in NamespaceMutation; the record names that site. Runs in
 // a fresh process, so this is the first latch.
-void namespace_latch(const Bytes &baseline)
+void namespace_latch(const Bytes& baseline)
 {
-    auto &record = fs::ext4_detail::latch_record;
+    auto& record = fs::ext4_detail::latch_record;
     CHECK(!record.first());
     namespace_extent_limit(baseline);
     const auto cause = record.first();
@@ -231,7 +264,8 @@ void namespace_latch(const Bytes &baseline)
     CHECK(record.claim_report() && !record.claim_report());
     std::puts("PASS ext4 latch names an uncommitted namespace mutation");
 }
-void injected_failures(const Bytes &baseline)
+
+void injected_failures(const Bytes& baseline)
 {
     FaultDevice prepared(baseline);
     fs::Ext4FileSystem setup;
@@ -242,26 +276,27 @@ void injected_failures(const Bytes &baseline)
     CHECK(setup.root()->lookup("move-dir")->create("child", fs::NodeType::regular));
     CHECK(setup.root()->lookup("persist")->create("replace-dir", fs::NodeType::directory));
     CHECK(setup.sync());
-    const auto &namespace_baseline = prepared.durable;
+    const auto& namespace_baseline = prepared.durable;
     usize checked = 0;
     for (int operation = 0; operation < 18; ++operation)
     {
         FaultDevice good(namespace_baseline);
         fs::Ext4FileSystem good_fs;
         CHECK(good_fs.mount(good));
-        auto *good_file = notes(good_fs);
+        auto* good_file = notes(good_fs);
         CHECK(good_file->write(0, text("S"))); // Begin with a durable dirty marker.
         CHECK(read16(good.durable, 1082) == 0);
         good.arm(~usize{0}, false);
         CHECK(mutate(good_fs, *good_file, operation));
         const auto operations = good.trace.size();
         for (usize failure = 1; failure <= operations; ++failure)
+        {
             for (bool partial : {false, true})
             {
                 FaultDevice disk(namespace_baseline);
                 fs::Ext4FileSystem filesystem;
                 CHECK(filesystem.mount(disk));
-                auto *file = notes(filesystem);
+                auto* file = notes(filesystem);
                 CHECK(file->write(0, text("S")));
                 disk.arm(failure, partial);
                 CHECK(!mutate(filesystem, *file, operation));
@@ -276,18 +311,20 @@ void injected_failures(const Bytes &baseline)
                 CHECK(read16(disk.cache, 1082) == 0 && read16(disk.durable, 1082) == 0);
                 ++checked;
             }
+        }
     }
     std::printf("PASS %zu injected ext4 read/write/flush failures: dirty marker and sticky quarantine\n", checked);
 }
-void namespace_extent_limit(const Bytes &baseline)
+
+void namespace_extent_limit(const Bytes& baseline)
 {
     FaultDevice disk(baseline);
     fs::Ext4FileSystem filesystem;
     CHECK(filesystem.mount(disk));
-    auto *root = filesystem.root();
+    auto* root = filesystem.root();
     CHECK(root->create("capacity", fs::NodeType::directory));
-    auto *directory = root->lookup("capacity");
-    auto *source = notes(filesystem);
+    auto* directory = root->lookup("capacity");
+    auto* source = notes(filesystem);
     CHECK(directory && source);
     u64 previous_blocks = 0;
     unsigned blockers = 0, links = 0;
@@ -324,7 +361,8 @@ void namespace_extent_limit(const Bytes &baseline)
     CHECK(!root->create("after-capacity", fs::NodeType::regular));
     std::puts("PASS ext4 namespace extent-capacity failure preserves source links and quarantines partial mutation");
 }
-void malformed_metadata(const Bytes &baseline)
+
+void malformed_metadata(const Bytes& baseline)
 {
     const u32 block_size = 1024u << read32(baseline, 1048);
     const u32 first_data = read32(baseline, 1044);
@@ -334,15 +372,25 @@ void malformed_metadata(const Bytes &baseline)
     {
         auto image = baseline;
         if (corruption == 0)
+        {
             write32(image, descriptors + 4, bitmap); // Overlapping allocation bitmaps.
+        }
         if (corruption == 1)
+        {
             write32(image, descriptors + 8, bitmap); // Inode table aliases bitmap.
+        }
         if (corruption == 2)
+        {
             write32(image, descriptors, first_data); // Bitmap overwrites superblock.
+        }
         if (corruption == 3)
+        {
             write16(image, descriptors + 14, 0xffff); // Impossible free-inode count.
+        }
         if (corruption == 4)
+        {
             write32(image, 1024 + 72, 1); // Non-Linux creator uses a different inode ownership layout.
+        }
         FaultDevice disk(image);
         fs::Ext4FileSystem filesystem;
         CHECK(!filesystem.mount(disk));
@@ -358,13 +406,21 @@ void malformed_metadata(const Bytes &baseline)
     {
         auto image = baseline;
         if (corruption == 0)
+        {
             write32(image, root_inode + 60, bitmap); // Freeing/truncating metadata as file data.
+        }
         if (corruption == 1)
+        {
             write16(image, root_inode + 56, 0); // Zero-length extent.
+        }
         if (corruption == 2)
+        {
             write16(image, root_inode + 44, 1); // Wrong inline extent capacity.
+        }
         if (corruption == 3)
+        {
             write32(image, root_inode + 28, 0); // i_blocks underflows during truncate.
+        }
         FaultDevice disk(image);
         fs::Ext4FileSystem filesystem;
         CHECK(filesystem.mount(disk));
@@ -384,9 +440,11 @@ void malformed_metadata(const Bytes &baseline)
     image = baseline;
     usize entry = root_block * block_size;
     while (std::to_integer<u8>(image[entry + 6]) <= 2)
+    {
         entry += read16(image, entry + 4);
+    }
     const auto name_length = std::to_integer<u8>(image[entry + 6]);
-    std::string_view name(reinterpret_cast<const char *>(image.data() + entry + 8), name_length);
+    std::string_view name(reinterpret_cast<const char*>(image.data() + entry + 8), name_length);
     write32(image, entry, read32(image, 1024) + 1);
     FaultDevice invalid_inode(image);
     fs::Ext4FileSystem inode_fs;
@@ -396,31 +454,36 @@ void malformed_metadata(const Bytes &baseline)
     CHECK(invalid_inode.writes == 0);
     std::puts("PASS malformed ext4 group, extent, directory and inode metadata rejected before mutation");
 }
-usize named_inode(const Bytes &image, std::string_view name)
+
+usize named_inode(const Bytes& image, std::string_view name)
 {
     const u32 block_size = 1024u << read32(image, 1048);
     const usize descriptors = (read32(image, 1044) + 1) * block_size;
     const auto inode_size = read16(image, 1112);
     const usize root_inode = read32(image, descriptors + 8) * block_size + inode_size;
     for (u16 extent = 0; extent < read16(image, root_inode + 42); ++extent)
+    {
         for (u16 block = 0; block < read16(image, root_inode + 56 + extent * 12); ++block)
         {
             const usize begin = (read32(image, root_inode + 60 + extent * 12) + block) * block_size;
             for (usize entry = begin; entry < begin + block_size; entry += read16(image, entry + 4))
             {
                 const auto size = std::to_integer<u8>(image[entry + 6]);
-                if (read32(image, entry) && std::string_view(reinterpret_cast<const char *>(image.data() + entry + 8), size) == name)
+                if (read32(image, entry)
+                    && std::string_view(reinterpret_cast<const char*>(image.data() + entry + 8), size) == name)
                 {
                     const auto index = read32(image, entry) - 1;
-                    return read32(image, descriptors + (index / read32(image, 1064)) * 32 + 8) * block_size +
-                           (index % read32(image, 1064)) * inode_size;
+                    return read32(image, descriptors + (index / read32(image, 1064)) * 32 + 8) * block_size
+                           + (index % read32(image, 1064)) * inode_size;
                 }
             }
         }
+    }
     CHECK(false);
     return 0;
 }
-void malformed_symlinks(const Bytes &baseline)
+
+void malformed_symlinks(const Bytes& baseline)
 {
     const u32 block_size = 1024u << read32(baseline, 1048);
     const usize descriptors = (read32(baseline, 1044) + 1) * block_size;
@@ -429,31 +492,65 @@ void malformed_symlinks(const Bytes &baseline)
     for (int corruption = 0; corruption < 17; ++corruption)
     {
         auto image = baseline;
-        const char *name = corruption < 4 ? "s59" : corruption < 15 ? "s60" : "legacy60";
+        const char* name = corruption < 4 ? "s59" : corruption < 15 ? "s60" : "legacy60";
         switch (corruption)
         {
-        case 0: write32(image, short_inode + 4, 60); break;
-        case 1: write32(image, short_inode + 32, 0x80000); break;
-        case 2: image[short_inode + 99] = std::byte{'x'}; break; // Missing trailing NUL.
-        case 3: image[short_inode + 43] = std::byte{0}; break; // Embedded NUL.
-        case 4: write32(image, long_inode + 32, 0x10000000); break; // Inline-data flag.
-        case 5: write32(image, long_inode + 104, 1); break; // External attributes.
-        case 6: write16(image, long_inode + 116, 1); break; // High block accounting.
-        case 7: write32(image, long_inode + 4, block_size); break;
-        case 8: write32(image, long_inode + 28, block_size / 512 + 1); break;
-        case 9: write16(image, long_inode + 42, 0); break; // Hole.
-        case 10: write32(image, long_inode + 52, 1); break;
-        case 11: write16(image, long_inode + 56, 0x8001); break; // Unwritten extent.
-        case 12: write16(image, long_inode + 58, 1); break;
-        case 13: write32(image, long_inode + 60, read32(image, descriptors)); break; // Allocation bitmap.
-        case 14: image[read32(image, long_inode + 60) * block_size + 60] = std::byte{'x'}; break;
-        case 15: write32(image, legacy_inode + 44, 1); break; // Second direct block.
-        case 16: write32(image, legacy_inode + 40, read32(image, descriptors + 8)); break; // Inode table.
+            case 0:
+                write32(image, short_inode + 4, 60);
+                break;
+            case 1:
+                write32(image, short_inode + 32, 0x80000);
+                break;
+            case 2:
+                image[short_inode + 99] = std::byte{'x'};
+                break; // Missing trailing NUL.
+            case 3:
+                image[short_inode + 43] = std::byte{0};
+                break; // Embedded NUL.
+            case 4:
+                write32(image, long_inode + 32, 0x10000000);
+                break; // Inline-data flag.
+            case 5:
+                write32(image, long_inode + 104, 1);
+                break; // External attributes.
+            case 6:
+                write16(image, long_inode + 116, 1);
+                break; // High block accounting.
+            case 7:
+                write32(image, long_inode + 4, block_size);
+                break;
+            case 8:
+                write32(image, long_inode + 28, block_size / 512 + 1);
+                break;
+            case 9:
+                write16(image, long_inode + 42, 0);
+                break; // Hole.
+            case 10:
+                write32(image, long_inode + 52, 1);
+                break;
+            case 11:
+                write16(image, long_inode + 56, 0x8001);
+                break; // Unwritten extent.
+            case 12:
+                write16(image, long_inode + 58, 1);
+                break;
+            case 13:
+                write32(image, long_inode + 60, read32(image, descriptors));
+                break; // Allocation bitmap.
+            case 14:
+                image[read32(image, long_inode + 60) * block_size + 60] = std::byte{'x'};
+                break;
+            case 15:
+                write32(image, legacy_inode + 44, 1);
+                break; // Second direct block.
+            case 16:
+                write32(image, legacy_inode + 40, read32(image, descriptors + 8));
+                break; // Inode table.
         }
         FaultDevice disk(image);
         fs::Ext4FileSystem filesystem;
         CHECK(filesystem.mount(disk));
-        auto *node = filesystem.root()->lookup(name);
+        auto* node = filesystem.root()->lookup(name);
         CHECK(node && !node->read(0, 4096));
         CHECK(!node->write(0, text("unsafe")) && !node->truncate(0));
         CHECK(!filesystem.root()->remove(name, false));
@@ -461,7 +558,8 @@ void malformed_symlinks(const Bytes &baseline)
     }
     std::puts("PASS malformed inline, extent and direct-block symlinks reject unsafe layouts without writes");
 }
-void symlink_capacity(const Bytes &baseline)
+
+void symlink_capacity(const Bytes& baseline)
 {
     auto full = baseline;
     const u32 block_size = 1024u << read32(full, 1048), first = read32(full, 1044);
@@ -475,7 +573,9 @@ void symlink_capacity(const Bytes &baseline)
     {
         const auto bitmap = read32(full, descriptors + group * 32) * block_size;
         for (u32 i = 0; i < block_size; ++i)
+        {
             full[bitmap + i] = std::byte{0xff};
+        }
         write16(full, descriptors + group * 32 + 12, 0);
     }
     FaultDevice disk(full);
@@ -497,6 +597,7 @@ void symlink_capacity(const Bytes &baseline)
     CHECK(filesystem.root()->create_symlink("fits-inline", "target", 0, 0));
     CHECK(filesystem.root()->remove("fits-inline", false) && filesystem.sync());
     for (usize failure = 1; failure <= calls; ++failure)
+    {
         for (bool partial : {false, true})
         {
             FaultDevice faulty(full);
@@ -510,9 +611,14 @@ void symlink_capacity(const Bytes &baseline)
             CHECK(!instance.root()->create_symlink("after-failure", "target", 0, 0));
             CHECK(writes == faulty.writes);
         }
-    std::printf("PASS ext4 symlink allocation rollback restores inode counts/bitmap; %zu rollback I/O faults quarantine\n", calls * 2);
+    }
+    std::printf(
+        "PASS ext4 symlink allocation rollback restores inode counts/bitmap; %zu rollback I/O faults quarantine\n",
+        calls * 2
+    );
 }
-void ownership(const Bytes &baseline)
+
+void ownership(const Bytes& baseline)
 {
     auto image = baseline;
     const u32 block_size = 1024u << read32(image, 1048);
@@ -536,14 +642,15 @@ void ownership(const Bytes &baseline)
     CHECK(filesystem.sync());
     std::puts("PASS ext4 32-bit UID/GID ownership round trips without truncation");
 }
-void cached_lifetime(const Bytes &baseline)
+
+void cached_lifetime(const Bytes& baseline)
 {
     FaultDevice disk(baseline);
     fs::Ext4FileSystem filesystem;
     CHECK(filesystem.mount(disk));
-    auto *root = filesystem.root();
+    auto* root = filesystem.root();
     CHECK(root->create("pinned", fs::NodeType::regular));
-    auto *pinned = root->lookup("pinned");
+    auto* pinned = root->lookup("pinned");
     CHECK(pinned);
     CHECK(pinned->retain());
     CHECK(pinned->write(0, text("retained content")));
@@ -555,7 +662,7 @@ void cached_lifetime(const Bytes &baseline)
         CHECK(root->create("other", fs::NodeType::regular));
         auto retained = root->lookup_child_retained("other");
         CHECK(retained);
-        auto *other = retained.value();
+        auto* other = retained.value();
         CHECK(other != pinned);
         CHECK(other->write(0, text("unrelated")));
         CHECK(root->remove("other", false));
@@ -581,12 +688,21 @@ void cached_lifetime(const Bytes &baseline)
     CHECK(read16(disk.durable, 1082) == 1);
     std::puts("PASS retained unlinked ext4 nodes survive cache reuse; released nodes fail safely");
 }
-int main(int argc, char **argv)
+
+int main(int argc, char** argv)
 {
     testing::ext4_clock::reset();
-    struct LegacyClockGuard { ~LegacyClockGuard() { CHECK(testing::ext4_clock::calls() == 0); } } legacy_clock_guard;
+
+    struct LegacyClockGuard
+    {
+        ~LegacyClockGuard()
+        {
+            CHECK(testing::ext4_clock::calls() == 0);
+        }
+    } legacy_clock_guard;
+
     CHECK(argc == 2 || (argc == 3 && std::string_view(argv[2]) == "namespace-latch"));
-    auto *file = std::fopen(argv[1], "rb");
+    auto* file = std::fopen(argv[1], "rb");
     CHECK(file);
     CHECK(!std::fseek(file, 0, SEEK_END));
     Bytes baseline(static_cast<usize>(std::ftell(file)));

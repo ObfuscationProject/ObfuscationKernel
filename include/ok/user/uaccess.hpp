@@ -34,21 +34,23 @@ inline constexpr usize max_retries = 4;
 // One access attempt, called with or without mm held.
 class Attempt final
 {
-  public:
+public:
     template <typename F>
-        requires(!std::is_same_v<std::remove_cvref_t<F>, Attempt>)
-    explicit Attempt(F &function) noexcept
-        : context_(&function), call_([](void *context) { return (*static_cast<F *>(context))(); })
+    requires(!std::is_same_v<std::remove_cvref_t<F>, Attempt>)
+    explicit Attempt(F& function) noexcept
+        : context_(&function)
+        , call_([](void* context) { return (*static_cast<F*>(context))(); })
     {
     }
+
     [[nodiscard]] Status operator()() const
     {
         return call_(context_);
     }
 
-  private:
-    void *context_;
-    Status (*call_)(void *);
+private:
+    void* context_;
+    Status (*call_)(void*);
 };
 
 } // namespace ok::user::uaccess
@@ -63,45 +65,65 @@ namespace ok::user::native
 // no_process when no live process owns the space and an error otherwise,
 // releasing mm; with `attempt` it runs the attempt before releasing mm and
 // returns its status.
-Status resolve_user_access(const arch::execution::AddressSpace &space, uptr address, usize size, bool write,
-                           const uaccess::Attempt *attempt) __attribute__((weak));
+Status resolve_user_access(
+    const arch::execution::AddressSpace& space,
+    uptr address,
+    usize size,
+    bool write,
+    const uaccess::Attempt* attempt
+) __attribute__((weak));
 } // namespace ok::user::native
 
 namespace ok::user::uaccess
 {
 namespace detail
 {
-inline void count(std::atomic<uptr> smp::EvidenceCpu::*counter) noexcept
+inline void count(std::atomic<uptr> smp::EvidenceCpu::* counter) noexcept
 {
     if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
+    {
         smp::detail::owner_add(smp::evidence_cpus[cpu].*counter);
+    }
 }
 
 // Steps 2-4 above for an access whose first attempt returned `failed`.
-inline Status recover(const hw::AddressSpace &space, uptr address, usize size, bool write, const Attempt &attempt,
-                      Status failed)
+inline Status recover(
+    const hw::AddressSpace& space,
+    uptr address,
+    usize size,
+    bool write,
+    const Attempt& attempt,
+    Status failed
+)
 {
     if (&native::resolve_user_access == nullptr)
+    {
         return failed;
+    }
     for (usize retry = 0; retry < max_retries; ++retry)
     {
         const auto resolved = native::resolve_user_access(space, address, size, write, nullptr);
         if (resolved.code() == StatusCode::not_found)
+        {
             break;
+        }
         // No live process owns the space: nothing to resolve or hold.
         if (resolved.code() == StatusCode::no_process || !resolved)
+        {
             return failed;
+        }
         count(&smp::EvidenceCpu::uaccess_retries);
         if (auto status = attempt(); status)
+        {
             return status;
+        }
     }
     count(&smp::EvidenceCpu::uaccess_held);
     return native::resolve_user_access(space, address, size, write, &attempt);
 }
 } // namespace detail
 
-[[nodiscard]] inline Status copy_from_user(const hw::AddressSpace &space, void *destination, uptr source,
-                                           usize size)
+[[nodiscard]] inline Status copy_from_user(const hw::AddressSpace& space, void* destination, uptr source, usize size)
 {
     static_cast<void>(smp::check_class_wait("copy_from_user under a spin lock"));
     auto once = [&] { return hw::copy_from_user(space, destination, source, size); };
@@ -109,8 +131,12 @@ inline Status recover(const hw::AddressSpace &space, uptr address, usize size, b
     return status ? status : detail::recover(space, source, size, false, Attempt{once}, status);
 }
 
-[[nodiscard]] inline Status copy_to_user(const hw::AddressSpace &space, uptr destination, const void *source,
-                                         usize size)
+[[nodiscard]] inline Status copy_to_user(
+    const hw::AddressSpace& space,
+    uptr destination,
+    const void* source,
+    usize size
+)
 {
     static_cast<void>(smp::check_class_wait("copy_to_user under a spin lock"));
     auto once = [&] { return hw::copy_to_user(space, destination, source, size); };
@@ -120,30 +146,32 @@ inline Status recover(const hw::AddressSpace &space, uptr address, usize size, b
 
 // Whether the range is accessible now, after resolving withheld pages for a
 // write: the check a caller makes before committing to a later copy.
-[[nodiscard]] inline bool user_range(const hw::AddressSpace &space, uptr address, usize size, bool write = false)
+[[nodiscard]] inline bool user_range(const hw::AddressSpace& space, uptr address, usize size, bool write = false)
 {
     static_cast<void>(smp::check_class_wait("user_range under a spin lock"));
-    auto once = [&] {
-        return hw::user_range(space, address, size, write) ? Status{} : Status::fault("user range is not accessible");
-    };
+    auto once = [&]
+    { return hw::user_range(space, address, size, write) ? Status{} : Status::fault("user range is not accessible"); };
     auto status = once();
     return status || detail::recover(space, address, size, write, Attempt{once}, status);
 }
 
 // The raw word pointer of hw::user_word, resolved like copy_to_user for a
 // write. Valid only while the caller holds the owning mm.
-[[nodiscard]] inline Result<u32 *> user_word(const hw::AddressSpace &space, uptr address, bool write)
+[[nodiscard]] inline Result<u32*> user_word(const hw::AddressSpace& space, uptr address, bool write)
 {
     static_cast<void>(smp::check_class_wait("user_word under a spin lock"));
-    Result<u32 *> word = Status::fault();
-    auto once = [&]() -> Status {
+    Result<u32*> word = Status::fault();
+    auto once = [&]() -> Status
+    {
         word = hw::user_word(space, address, write);
         return word ? Status{} : word.status();
     };
     auto status = once();
     if (!status && status.code() != StatusCode::invalid_argument)
+    {
         status = detail::recover(space, address, sizeof(u32), write, Attempt{once}, status);
-    return status ? word : Result<u32 *>(status);
+    }
+    return status ? word : Result<u32*>(status);
 }
 
 enum class WordAccess : u8
@@ -164,16 +192,20 @@ enum class WordResult : u8
 // A lock. needs_resolve is not yet a fault: the caller drops its locks, takes
 // mm, resolves (user_word or a copy) and retries; only an attempt that holds
 // mm yields a genuine fault.
-template <typename Use> [[nodiscard]] WordResult with_user_word(const hw::AddressSpace &space, uptr address,
-                                                                WordAccess access, Use &&use)
+template <typename Use>
+[[nodiscard]] WordResult with_user_word(const hw::AddressSpace& space, uptr address, WordAccess access, Use&& use)
 {
     if (address % sizeof(u32))
+    {
         return WordResult::misaligned;
+    }
     const smp::KernelWindow window(space.root);
     auto word = hw::user_word(space, address, access == WordAccess::write);
     if (!word)
+    {
         return word.status().code() == StatusCode::invalid_argument ? WordResult::misaligned
                                                                     : WordResult::needs_resolve;
+    }
     std::forward<Use>(use)(*word.value());
     return WordResult::done;
 }

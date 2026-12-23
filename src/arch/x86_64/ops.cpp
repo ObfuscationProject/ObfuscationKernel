@@ -63,7 +63,9 @@ void NativeInstructions<Architecture::x86_64>::restore_interrupts(uptr saved) no
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
     if ((saved & 0x200) != 0) // RFLAGS.IF
+    {
         asm volatile("sti" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

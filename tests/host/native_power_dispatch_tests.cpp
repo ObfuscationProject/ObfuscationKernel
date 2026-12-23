@@ -5,8 +5,9 @@
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
-#include "ok/core/shutdown_storage.hpp"
 #include "native_power_backend_model.hpp"
+#include "ok/core/shutdown_storage.hpp"
+
 #include <csetjmp>
 #include <string_view>
 
@@ -15,61 +16,97 @@ namespace
 Status storage_status{};
 usize storage_preflights{}, storage_seals{};
 SystemPowerAction sealed_action{};
-Kernel *boundary_kernel{};
+Kernel* boundary_kernel{};
 Status boundary_status{};
 SystemPowerAction boundary_action{};
 std::jmp_buf boundary_escape;
 
-void advance(Kernel &kernel)
+void advance(Kernel& kernel)
 {
     boundary_kernel = &kernel;
-    if (setjmp(boundary_escape) == 0) ok::detail::desktop_loop(false);
+    if (setjmp(boundary_escape) == 0)
+    {
+        ok::detail::desktop_loop(false);
+    }
 }
+
 // A distribution whose NIC retirement is qualified: it admits shutdown and
 // stops its producers once. The kernel's own network owners stay the subject.
 class NetworkExtension final : public KernelExtension
 {
-  public:
-    static constexpr net::NativeUdpLink link{{2, 0x11, 0x22, 0x33, 0x44, 0x55},
-        {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
-    Result<net::NativeUdpLink> network_link(Kernel &) override { ++links; return link; }
-    Status network_try_transmit(Kernel &, std::span<const std::byte>) override
-    { ++submissions; return transmit; }
-    Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel &, usize) override
+public:
+    static constexpr net::NativeUdpLink
+        link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
+
+    Result<net::NativeUdpLink> network_link(Kernel&) override
     {
-        if (poll_failure != StatusCode::ok) return Status{poll_failure, "hosted NIC failure"};
+        ++links;
+        return link;
+    }
+
+    Status network_try_transmit(Kernel&, std::span<const std::byte>) override
+    {
+        ++submissions;
+        return transmit;
+    }
+
+    Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize) override
+    {
+        if (poll_failure != StatusCode::ok)
+        {
+            return Status{poll_failure, "hosted NIC failure"};
+        }
         return net::NativeUdpTransmitState{0, 8};
     }
-    Result<usize> network_receive(Kernel &kernel, std::span<std::byte>) override
+
+    Result<usize> network_receive(Kernel& kernel, std::span<std::byte>) override
     {
         // The poller is active here: its own pass is never shutdown-qualified.
-        if (probe_during_poll) during_poll = kernel.shutdown_preflight_producers();
+        if (probe_during_poll)
+        {
+            during_poll = kernel.shutdown_preflight_producers();
+        }
         return Status::would_block();
     }
-    Status shutdown_preflight(Kernel &) override { ++preflights; return {}; }
-    Status shutdown_stop_producers(Kernel &) override { ++stops; return {}; }
+
+    Status shutdown_preflight(Kernel&) override
+    {
+        ++preflights;
+        return {};
+    }
+
+    Status shutdown_stop_producers(Kernel&) override
+    {
+        ++stops;
+        return {};
+    }
+
     usize links{}, submissions{}, preflights{}, stops{};
     Status transmit{}, during_poll{};
     StatusCode poll_failure{StatusCode::ok};
     bool probe_during_poll{};
 };
+
 NetworkExtension network;
 
-void setup(Kernel &kernel, KernelExtension *extension = nullptr)
+void setup(Kernel& kernel, KernelExtension* extension = nullptr)
 {
-    KernelConfig config{}; config.extension = extension;
+    KernelConfig config{};
+    config.extension = extension;
     CHECK(kernel.boot(config));
     CHECK(native::activate_pool());
     CHECK(native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    auto made = kernel.scheduler().create_init_process(kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 4096}));
+    auto made = kernel.scheduler().create_init_process(
+        kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 4096})
+    );
     CHECK(made && made.value() == 1);
-    auto &process = *kernel.scheduler().find(1);
+    auto& process = *kernel.scheduler().find(1);
     process.set_credentials(user::root_credentials());
     process.resources().native_space = {0x100000, 0, 1};
     CHECK(native::allocate(process.resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    auto &thread = process.leader();
+    auto& thread = process.leader();
     CHECK(native::prepare_native_thread(thread));
     thread.native_active = true;
     CHECK(native::private_signal_process(kernel, 1));
@@ -82,20 +119,31 @@ void setup(Kernel &kernel, KernelExtension *extension = nullptr)
     native::original_shutdown_owner = {&native::original_shutdown_owner, 1, 1, thread.tid};
     mock::shutdown_backend_owners = 1;
 }
-i64 invoke(Kernel &kernel, syscall::Number number, uptr value, usize reserved = 0)
+
+i64 invoke(Kernel& kernel, syscall::Number number, uptr value, usize reserved = 0)
 {
     hw::Syscall call{static_cast<uptr>(number), {value, 0, 0, 0, 0, 0}};
-    if (reserved) call.arguments[reserved] = 1;
+    if (reserved)
+    {
+        call.arguments[reserved] = 1;
+    }
     bool complete = true;
     const auto result = native::dispatch(kernel, kernel.scheduler().current_pid(), call, complete);
     CHECK(complete);
     return result;
 }
-i64 prepare(Kernel &kernel, uptr action = OK_POWER_HALT)
-{ return invoke(kernel, syscall::Number::power_prepare, action); }
-i64 commit(Kernel &kernel, uptr token = 1)
-{ return invoke(kernel, syscall::Number::power_commit, token); }
-void unchanged(Kernel &kernel, usize preflights)
+
+i64 prepare(Kernel& kernel, uptr action = OK_POWER_HALT)
+{
+    return invoke(kernel, syscall::Number::power_prepare, action);
+}
+
+i64 commit(Kernel& kernel, uptr token = 1)
+{
+    return invoke(kernel, syscall::Number::power_commit, token);
+}
+
+void unchanged(Kernel& kernel, usize preflights)
 {
     const auto report = native::shutdown_report(kernel);
     CHECK(!native_shutdown_pending() && !native::shutdown_admission_closed);
@@ -103,47 +151,78 @@ void unchanged(Kernel &kernel, usize preflights)
     CHECK(report.leased_entries == 1 && mock::shutdown_backend_owners == 1);
     CHECK(storage_preflights == preflights && !storage_seals && !mock::entries && !mock::copies && !mock::outputs);
 }
-void wire(Kernel &kernel)
+
+void wire(Kernel& kernel)
 {
     CHECK(commit(kernel) == -22); // No public reservation, even for original PID1.
     for (const auto number : {syscall::Number::power_prepare, syscall::Number::power_commit})
     {
         CHECK(invoke(kernel, number, 0) == -22);
         CHECK(invoke(kernel, number, OK_POWER_TOKEN_MAX + uptr{1}) == -22);
-        for (usize index = 1; index < 6; ++index) CHECK(invoke(kernel, number, 1, index) == -22);
+        for (usize index = 1; index < 6; ++index)
+        {
+            CHECK(invoke(kernel, number, 1, index) == -22);
+        }
         if constexpr (sizeof(uptr) == 8)
+        {
             CHECK(invoke(kernel, number, static_cast<uptr>(u64{1} << 32) | 1) == -22);
+        }
     }
     CHECK(prepare(kernel, 4) == -22);
     CHECK(prepare(kernel, OK_POWER_REBOOT) == -95);
     CHECK(prepare(kernel, OK_POWER_POWEROFF) == -95);
-    auto &process = *kernel.scheduler().find(1);
+    auto& process = *kernel.scheduler().find(1);
     process.resources().personality = sched::UserPersonality::linux;
     CHECK(prepare(kernel) == -38 && commit(kernel) == -38);
     process.resources().personality = sched::UserPersonality::native;
     unchanged(kernel, 0);
 }
-void credentials(Kernel &kernel, usize expected_preflights, uptr action = OK_POWER_HALT)
+
+void credentials(Kernel& kernel, usize expected_preflights, uptr action = OK_POWER_HALT)
 {
-    auto &process = *kernel.scheduler().find(1);
+    auto& process = *kernel.scheduler().find(1);
     for (unsigned index = 0; index < 7; ++index)
     {
         auto ids = user::root_credentials();
-        if (index == 0) ids.uid = 1;
-        if (index == 1) ids.euid = 1;
-        if (index == 2) ids.suid = 1;
-        if (index == 3) ids.gid = 1;
-        if (index == 4) ids.egid = 1;
-        if (index == 5) ids.sgid = 1;
-        if (index == 6) ids.kernel_space = true;
+        if (index == 0)
+        {
+            ids.uid = 1;
+        }
+        if (index == 1)
+        {
+            ids.euid = 1;
+        }
+        if (index == 2)
+        {
+            ids.suid = 1;
+        }
+        if (index == 3)
+        {
+            ids.gid = 1;
+        }
+        if (index == 4)
+        {
+            ids.egid = 1;
+        }
+        if (index == 5)
+        {
+            ids.sgid = 1;
+        }
+        if (index == 6)
+        {
+            ids.kernel_space = true;
+        }
         process.set_credentials(ids);
         CHECK(prepare(kernel, action) == -1 && commit(kernel) == -1);
         // Identity is checked even on a malformed native request.
         CHECK(invoke(kernel, syscall::Number::power_commit, 0, 5) == -1);
     }
     process.set_credentials(user::root_credentials());
-    process.set_parent(7); CHECK(prepare(kernel, action) == -1 && commit(kernel) == -1); process.set_parent(0);
-    auto peer = kernel.scheduler().create_thread(1, process.leader().context); CHECK(peer);
+    process.set_parent(7);
+    CHECK(prepare(kernel, action) == -1 && commit(kernel) == -1);
+    process.set_parent(0);
+    auto peer = kernel.scheduler().create_thread(1, process.leader().context);
+    CHECK(peer);
     CHECK(prepare(kernel, action) == -1 && commit(kernel) == -1);
     CHECK(kernel.scheduler().set_runnable(1));
     CHECK(kernel.scheduler().activate_thread(1, peer.value()));
@@ -152,15 +231,18 @@ void credentials(Kernel &kernel, usize expected_preflights, uptr action = OK_POW
     CHECK(kernel.scheduler().activate_thread(1, process.leader().tid));
     unchanged(kernel, expected_preflights);
 }
-void policy(Kernel &kernel)
+
+void policy(Kernel& kernel)
 {
     credentials(kernel, 0);
-    auto *process = kernel.scheduler().find(1);
+    auto* process = kernel.scheduler().find(1);
     const auto leader = process->leader().tid;
-    auto made = kernel.scheduler().create_user_process("service", process->leader().context); CHECK(made);
+    auto made = kernel.scheduler().create_user_process("service", process->leader().context);
+    CHECK(made);
     const auto child = made.value();
-    auto *service = kernel.scheduler().find(child);
-    service->set_parent(1); CHECK(kernel.scheduler().find(1)->add_child(child));
+    auto* service = kernel.scheduler().find(child);
+    service->set_parent(1);
+    CHECK(kernel.scheduler().find(1)->add_child(child));
     service->set_credentials(user::root_credentials());
     CHECK(kernel.scheduler().set_runnable(child));
     CHECK(kernel.scheduler().activate_thread(child, service->leader().tid));
@@ -183,13 +265,18 @@ void policy(Kernel &kernel)
     CHECK(!report.retirement_started && report.address_spaces == 1 && report.leased_entries == 1);
     CHECK(!storage_seals && !native::shutdown_admission_closed);
 }
-void preflight(Kernel &kernel)
+
+void preflight(Kernel& kernel)
 {
-    for (const auto status : {Status::unsupported("hosted inventory refusal"),
-                            Status::busy("hosted preflight refusal"), Status::io_error("hosted invariant refusal")})
+    for (const auto status :
+         {Status::unsupported("hosted inventory refusal"),
+          Status::busy("hosted preflight refusal"),
+          Status::io_error("hosted invariant refusal")})
     {
         storage_status = status;
-        const auto expected = status.code() == StatusCode::unsupported ? -95 : status.code() == StatusCode::busy ? -16 : -5;
+        const auto expected = status.code() == StatusCode::unsupported ? -95
+                              : status.code() == StatusCode::busy      ? -16
+                                                                       : -5;
         CHECK(prepare(kernel) == expected);
         CHECK(commit(kernel) == -22);
         unchanged(kernel, storage_preflights);
@@ -198,10 +285,11 @@ void preflight(Kernel &kernel)
     CHECK(prepare(kernel) == 1 && storage_preflights == 4);
     CHECK(!native_shutdown_pending());
 }
-void pending(Kernel &kernel)
+
+void pending(Kernel& kernel)
 {
     CHECK(prepare(kernel) == 1);
-    auto &thread = kernel.scheduler().find(1)->leader();
+    auto& thread = kernel.scheduler().find(1)->leader();
     thread.syscall_pending = true;
     thread.native_frame.registers[14] = OK_SYS_POWER_COMMIT;
     thread.native_frame.registers[9] = 1;
@@ -218,14 +306,18 @@ void pending(Kernel &kernel)
     CHECK(!native::shutdown_admission_closed && !storage_seals && !mock::entries);
     CHECK(!native::step(kernel) && !mock::entries && !native::any_step_active());
 }
-void console(Kernel &kernel)
+
+void console(Kernel& kernel)
 {
     CHECK(kernel.scheduler().shutdown_console_status());
-    auto *init = kernel.scheduler().find(1);
-    auto made = kernel.scheduler().create_user_process("leased-service", init->leader().context); CHECK(made);
+    auto* init = kernel.scheduler().find(1);
+    auto made = kernel.scheduler().create_user_process("leased-service", init->leader().context);
+    CHECK(made);
     const auto child = made.value();
-    kernel.scheduler().find(child)->set_parent(1); CHECK(kernel.scheduler().find(1)->add_child(child));
-    auto epoch = kernel.scheduler().claim_console(child); CHECK(epoch);
+    kernel.scheduler().find(child)->set_parent(1);
+    CHECK(kernel.scheduler().find(1)->add_child(child));
+    auto epoch = kernel.scheduler().claim_console(child);
+    CHECK(epoch);
     CHECK(!kernel.scheduler().shutdown_console_status());
     kernel.scheduler().console_input('s');
     CHECK(kernel.scheduler().console_readable(child, epoch.value()));
@@ -243,24 +335,31 @@ void console(Kernel &kernel)
     CHECK(kernel.scheduler().shutdown_console_status());
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
 }
-void control_references(Kernel &kernel)
+
+void control_references(Kernel& kernel)
 {
-    auto opened = kernel.posix().unix_socket(posix::o_NONBLOCK); CHECK(opened);
+    auto opened = kernel.posix().unix_socket(posix::o_NONBLOCK);
+    CHECK(opened);
     const auto listener = opened.value();
-    auto &resources = kernel.scheduler().find(1)->resources();
+    auto& resources = kernel.scheduler().find(1)->resources();
     const auto listener_id = resources.files.entry(listener)->description;
     CHECK(kernel.posix().bind_unix_description(listener_id, "/tmp/native-power-control.sock"));
     CHECK(kernel.posix().listen_unix_description(listener_id, 4));
     CHECK(kernel.vfs().socket_path_reference_count() == 1 && kernel.scheduler().unix_endpoint_count() == 1);
-    auto duplicate = kernel.posix().duplicate(listener); CHECK(duplicate);
-    auto client = kernel.posix().unix_socket(posix::o_NONBLOCK); CHECK(client);
-    auto connected = kernel.posix().connect_unix_description(resources.files.entry(client.value())->description,
-                                                           "/tmp/native-power-control.sock");
+    auto duplicate = kernel.posix().duplicate(listener);
+    CHECK(duplicate);
+    auto client = kernel.posix().unix_socket(posix::o_NONBLOCK);
+    CHECK(client);
+    auto connected = kernel.posix().connect_unix_description(
+        resources.files.entry(client.value())->description,
+        "/tmp/native-power-control.sock"
+    );
     CHECK(connected && connected.value());
     CHECK(kernel.scheduler().unix_endpoint_count() == 3);
     CHECK(prepare(kernel) == 1); // Valid endpoint owners are still live during reservation.
     CHECK(commit(kernel) == -16);
-    auto accepted = kernel.posix().prepare_unix_accept(listener_id, posix::o_NONBLOCK); CHECK(accepted);
+    auto accepted = kernel.posix().prepare_unix_accept(listener_id, posix::o_NONBLOCK);
+    CHECK(accepted);
     CHECK(!kernel.scheduler().shutdown_endpoint_status() && commit(kernel) == -16);
     CHECK(kernel.posix().close(listener));
     CHECK(kernel.vfs().socket_path_reference_count() == 1 && kernel.scheduler().unix_endpoint_count() == 3);
@@ -271,19 +370,23 @@ void control_references(Kernel &kernel)
     accepted.value().cancel();
     CHECK(kernel.scheduler().unix_endpoint_count() == 0 && !kernel.vfs().socket_path_reference_count());
     CHECK(kernel.scheduler().shutdown_endpoint_status());
-    auto retained = kernel.vfs().resolve_socket({}, "/tmp/native-power-control.sock"); CHECK(retained);
+    auto retained = kernel.vfs().resolve_socket({}, "/tmp/native-power-control.sock");
+    CHECK(retained);
     CHECK(kernel.vfs().socket_path_reference_count() == 1 && commit(kernel) == -16);
     CHECK(retained.value().release());
     // Closing the final OFD releases the binding and pending queue. A linked
     // socket filename remains harmless and does not require unlink policy.
-    auto linked = kernel.vfs().resolve({}, "/tmp/native-power-control.sock"); CHECK(linked);
+    auto linked = kernel.vfs().resolve({}, "/tmp/native-power-control.sock");
+    CHECK(linked);
     CHECK(linked.value().node()->metadata().type == fs::NodeType::socket);
     CHECK(linked.value().release());
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
 }
-void reservations(Kernel &kernel)
+
+void reservations(Kernel& kernel)
 {
-    auto operation = kernel.scheduler().prepare_descriptor(1); CHECK(operation);
+    auto operation = kernel.scheduler().prepare_descriptor(1);
+    CHECK(operation);
     CHECK(!kernel.scheduler().shutdown_endpoint_status());
     CHECK(!kernel.scheduler().unix_endpoint_count() && !kernel.vfs().socket_path_reference_count());
     CHECK(prepare(kernel) == 1 && commit(kernel) == -16);
@@ -293,7 +396,7 @@ void reservations(Kernel &kernel)
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
 }
 
-void clean_action(Kernel &kernel, u32 action)
+void clean_action(Kernel& kernel, u32 action)
 {
     arch::hosted_power::reboot_enabled = true;
     credentials(kernel, 0, action);
@@ -311,7 +414,7 @@ void clean_action(Kernel &kernel, u32 action)
     CHECK(native::shutdown_report(kernel).retirement_completed && !mock::entries);
 }
 
-void reboot_preflight(Kernel &kernel)
+void reboot_preflight(Kernel& kernel)
 {
     arch::hosted_power::reboot_enabled = true;
     arch::hosted_power::reboot_status = Status::busy("controller busy");
@@ -331,7 +434,8 @@ void reboot_preflight(Kernel &kernel)
     advance(kernel);
     CHECK(boundary_status.code() == StatusCode::busy && arch::hosted_power::preflights == before);
 }
-i64 call(Kernel &kernel, syscall::Number number, std::array<uptr, 6> arguments)
+
+i64 call(Kernel& kernel, syscall::Number number, std::array<uptr, 6> arguments)
 {
     hw::Syscall request{static_cast<uptr>(number), arguments};
     bool complete = true;
@@ -339,15 +443,17 @@ i64 call(Kernel &kernel, syscall::Number number, std::array<uptr, 6> arguments)
     CHECK(complete);
     return result;
 }
-i32 udp_socket(Kernel &kernel)
+
+i32 udp_socket(Kernel& kernel)
 {
     const auto fd = call(kernel, syscall::Number::socket, {OK_AF_INET, OK_SOCK_DGRAM, 0, 0, 0, 0});
     CHECK(fd >= 3 && kernel.native_udp().configured() && network.links == 1);
     return static_cast<i32>(fd);
 }
+
 // Halt after the preflight admitted the kernel's network state: the whole
 // coordinator runs, the extension is stopped once and storage is sealed.
-void network_halt(Kernel &kernel)
+void network_halt(Kernel& kernel)
 {
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
     advance(kernel);
@@ -355,9 +461,10 @@ void network_halt(Kernel &kernel)
     CHECK(storage_seals == 1 && sealed_action == SystemPowerAction::halt && network.stops == 1);
     CHECK(native::shutdown_report(kernel).retirement_completed && kernel.native_udp().active_sockets() == 0);
 }
+
 // The reported case: a program used a UDP socket (libuuid's MAC lookup) and
 // closed it. The configured link alone must not refuse the halt.
-void udp_closed(Kernel &kernel)
+void udp_closed(Kernel& kernel)
 {
     const auto fd = udp_socket(kernel);
     CHECK(kernel.native_udp().active_sockets() == 1);
@@ -367,18 +474,20 @@ void udp_closed(Kernel &kernel)
     CHECK(prepare(kernel) == 1 && network.preflights == 2);
     network_halt(kernel);
 }
+
 // An idle endpoint of the original init is closed by native retirement and
 // the resource drain, which the producer check verifies after the drain.
-void udp_open(Kernel &kernel)
+void udp_open(Kernel& kernel)
 {
     static_cast<void>(udp_socket(kernel));
     CHECK(kernel.poll_network());
     CHECK(prepare(kernel) == 1 && kernel.native_udp().active_sockets() == 1);
     network_halt(kernel);
 }
+
 // Accepted frames the NIC has not taken yet, and the poller's own pass, are
 // in-flight work: PREPARE is refused (EBUSY) until the backlog drained.
-void udp_inflight(Kernel &kernel)
+void udp_inflight(Kernel& kernel)
 {
     const auto fd = udp_socket(kernel);
     network.probe_during_poll = true;
@@ -396,12 +505,14 @@ void udp_inflight(Kernel &kernel)
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
 }
+
 // TCP owners stay refused; a closed stream leaves only the network clock,
 // which is not an owner.
-void tcp_owner(Kernel &kernel)
+void tcp_owner(Kernel& kernel)
 {
     CHECK(kernel.activate_native_tcp());
-    auto stream = kernel.native_tcp_operations().open(1); CHECK(stream);
+    auto stream = kernel.native_tcp_operations().open(1);
+    CHECK(stream);
     CHECK(kernel.native_tcp().active_streams() == 1);
     CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
     unchanged(kernel, 0);
@@ -409,8 +520,9 @@ void tcp_owner(Kernel &kernel)
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
 }
+
 // A retired link keeps refusing: its NIC owner is in an unknown state.
-void link_retired(Kernel &kernel)
+void link_retired(Kernel& kernel)
 {
     const auto fd = udp_socket(kernel);
     CHECK(kernel.posix().close(fd));
@@ -433,40 +545,90 @@ namespace ok::detail
 }
 } // namespace ok::detail
 
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem &, ok::SystemPowerAction action)
+extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
     ++storage_preflights;
     return storage_status;
 }
-extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem &, const ok::ShutdownStorageBarrier &barrier)
+
+extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier& barrier)
 {
     ++storage_seals;
     sealed_action = barrier.ticket().action;
     return {};
 }
-int main(int argc, char **argv)
+
+int main(int argc, char** argv)
 {
     CHECK(argc == 2);
     static Kernel kernel;
     const std::string_view mode{argv[1]};
     const bool networked = mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
     setup(kernel, networked ? &network : nullptr);
-    if (mode == "wire") wire(kernel);
-    else if (mode == "policy") policy(kernel);
-    else if (mode == "preflight") preflight(kernel);
-    else if (mode == "pending") pending(kernel);
-    else if (mode == "console") console(kernel);
-    else if (mode == "control") control_references(kernel);
-    else if (mode == "reservations") reservations(kernel);
-    else if (mode == "reboot") clean_action(kernel, OK_POWER_REBOOT);
-    else if (mode == "halt") clean_action(kernel, OK_POWER_HALT);
-    else if (mode == "reboot-preflight") reboot_preflight(kernel);
-    else if (mode == "udp-closed") udp_closed(kernel);
-    else if (mode == "udp-open") udp_open(kernel);
-    else if (mode == "udp-inflight") udp_inflight(kernel);
-    else if (mode == "tcp-owner") tcp_owner(kernel);
-    else if (mode == "link-retired") link_retired(kernel);
-    else CHECK(false);
+    if (mode == "wire")
+    {
+        wire(kernel);
+    }
+    else if (mode == "policy")
+    {
+        policy(kernel);
+    }
+    else if (mode == "preflight")
+    {
+        preflight(kernel);
+    }
+    else if (mode == "pending")
+    {
+        pending(kernel);
+    }
+    else if (mode == "console")
+    {
+        console(kernel);
+    }
+    else if (mode == "control")
+    {
+        control_references(kernel);
+    }
+    else if (mode == "reservations")
+    {
+        reservations(kernel);
+    }
+    else if (mode == "reboot")
+    {
+        clean_action(kernel, OK_POWER_REBOOT);
+    }
+    else if (mode == "halt")
+    {
+        clean_action(kernel, OK_POWER_HALT);
+    }
+    else if (mode == "reboot-preflight")
+    {
+        reboot_preflight(kernel);
+    }
+    else if (mode == "udp-closed")
+    {
+        udp_closed(kernel);
+    }
+    else if (mode == "udp-open")
+    {
+        udp_open(kernel);
+    }
+    else if (mode == "udp-inflight")
+    {
+        udp_inflight(kernel);
+    }
+    else if (mode == "tcp-owner")
+    {
+        tcp_owner(kernel);
+    }
+    else if (mode == "link-retired")
+    {
+        link_retired(kernel);
+    }
+    else
+    {
+        CHECK(false);
+    }
     std::printf("NATIVE_POWER_DISPATCH_PASS mode=%s hosted=1 backend_mock=1 guest=0 isolation=0\n", argv[1]);
 }

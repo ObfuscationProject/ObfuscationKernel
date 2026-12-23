@@ -14,8 +14,16 @@
 
 using namespace ok;
 static usize checks{};
-#define CHECK(expression) do { ++checks; if (!static_cast<bool>(expression)) { \
-    std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression); std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(expression))                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression);                                               \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 namespace
 {
@@ -23,46 +31,93 @@ constinit display::Seat constant_seat; // Kernel contract: no dynamic initialize
 
 class FakeScanout final : public display::ScanoutDevice
 {
-  public:
-    FakeScanout(u32 width, u32 height, u32 pitch) : mode_{width, height, pitch, 0, false}, pixels_(pitch / 4 * height) {}
-    display::ScanoutMode mode() const override { return mode_; }
-    u32 *framebuffer() override { return pixels_.data(); }
-    Status activate() override { ++activations; return activate_status; }
+public:
+    FakeScanout(u32 width, u32 height, u32 pitch)
+        : mode_{width, height, pitch, 0, false}
+        , pixels_(pitch / 4 * height)
+    {
+    }
+
+    display::ScanoutMode mode() const override
+    {
+        return mode_;
+    }
+
+    u32* framebuffer() override
+    {
+        return pixels_.data();
+    }
+
+    Status activate() override
+    {
+        ++activations;
+        return activate_status;
+    }
+
     Status flush(u32 x, u32 y, u32 width, u32 height) override
     {
         ++flushes;
         last_flush = {x, y, width, height};
         return {};
     }
-    Status deactivate() override { ++deactivations; return {}; }
-    u32 pixel(u32 x, u32 y) const { return pixels_[y * (mode_.pitch / 4) + x]; }
+
+    Status deactivate() override
+    {
+        ++deactivations;
+        return {};
+    }
+
+    u32 pixel(u32 x, u32 y) const
+    {
+        return pixels_[y * (mode_.pitch / 4) + x];
+    }
+
     usize activations{}, flushes{}, deactivations{};
     std::array<u32, 4> last_flush{};
     Status activate_status{};
 
-  private:
+private:
     display::ScanoutMode mode_;
     std::vector<u32> pixels_;
 };
 
 class FakeInput final : public display::InputDevice
 {
-  public:
-    u32 capabilities() const override { return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY); }
+public:
+    u32 capabilities() const override
+    {
+        return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY);
+    }
+
     usize poll(std::span<display::InputRecord> events) override
     {
         usize count = 0;
-        while (count < events.size() && next < pending.size()) events[count++] = pending[next++];
+        while (count < events.size() && next < pending.size())
+        {
+            events[count++] = pending[next++];
+        }
         ++polls;
         return count;
     }
+
     void key(u16 code, i32 value)
     {
         pending.push_back({OK_INPUT_TYPE_KEY, code, value});
         pending.push_back({OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0});
     }
-    Status activate() override { ++activations; return {}; }
-    Status deactivate() override { ++deactivations; return {}; }
+
+    Status activate() override
+    {
+        ++activations;
+        return {};
+    }
+
+    Status deactivate() override
+    {
+        ++deactivations;
+        return {};
+    }
+
     std::vector<display::InputRecord> pending;
     usize next{}, polls{}, activations{}, deactivations{};
 };
@@ -70,35 +125,47 @@ class FakeInput final : public display::InputDevice
 // Buffer storage: one heap page vector per buffer, named by words[0].
 std::vector<std::vector<std::byte>> pages;
 usize released{};
+
 Result<display::BufferStorage> allocate(usize length)
 {
     pages.emplace_back(length);
     return display::BufferStorage{{pages.size(), length, 0}};
 }
-const std::byte *page_of(const display::BufferStorage &storage, usize index)
+
+const std::byte* page_of(const display::BufferStorage& storage, usize index)
 {
-    auto &bytes = pages.at(storage.words[0] - 1);
-    return index * display::buffer_page_size < bytes.size() ? bytes.data() + index * display::buffer_page_size : nullptr;
+    auto& bytes = pages.at(storage.words[0] - 1);
+    return index * display::buffer_page_size < bytes.size() ? bytes.data() + index * display::buffer_page_size
+                                                            : nullptr;
 }
-Status release(const display::BufferStorage &)
+
+Status release(const display::BufferStorage&)
 {
     ++released;
     return {};
 }
-void put(const display::BufferRecord &buffer, u32 x, u32 y, u32 value)
+
+void put(const display::BufferRecord& buffer, u32 x, u32 y, u32 value)
 {
     std::memcpy(pages.at(buffer.storage.words[0] - 1).data() + usize{y} * buffer.pitch + x * 4u, &value, 4);
 }
+
 auto alive_set(std::vector<display::SeatPid> live)
 {
-    return [live](display::SeatPid pid) {
+    return [live](display::SeatPid pid)
+    {
         for (auto value : live)
-            if (value == pid) return true;
+        {
+            if (value == pid)
+            {
+                return true;
+            }
+        }
         return false;
     };
 }
 
-void devices_and_lease(display::Seat &seat, FakeScanout &scanout, FakeInput &input)
+void devices_and_lease(display::Seat& seat, FakeScanout& scanout, FakeInput& input)
 {
     CHECK(!seat.has_scanout(0) && seat.scanout_count() == 0);
     CHECK(seat.add_scanout(scanout, "virtio-gpu0").value() == 0);
@@ -127,15 +194,21 @@ void devices_and_lease(display::Seat &seat, FakeScanout &scanout, FakeInput &inp
     CHECK(!seat.take_reclaim()); // Nothing was activated.
 }
 
-void buffers(display::Seat &seat)
+void buffers(display::Seat& seat)
 {
     CHECK(seat.reserve_buffer(10, 1, 10, 10, OK_DISPLAY_FORMAT_XRGB8888, 0).status().code() == StatusCode::no_device);
-    CHECK(seat.reserve_buffer(10, 0, 101, 10, OK_DISPLAY_FORMAT_XRGB8888, 0).status().code() ==
-          StatusCode::invalid_argument);
-    CHECK(seat.reserve_buffer(10, 0, 10, 10, OK_DISPLAY_FORMAT_ARGB8888, 0).status().code() ==
-          StatusCode::invalid_argument);
-    CHECK(seat.reserve_buffer(10, 0, 10, 10, OK_DISPLAY_FORMAT_XRGB8888, 1).status().code() ==
-          StatusCode::invalid_argument);
+    CHECK(
+        seat.reserve_buffer(10, 0, 101, 10, OK_DISPLAY_FORMAT_XRGB8888, 0).status().code()
+        == StatusCode::invalid_argument
+    );
+    CHECK(
+        seat.reserve_buffer(10, 0, 10, 10, OK_DISPLAY_FORMAT_ARGB8888, 0).status().code()
+        == StatusCode::invalid_argument
+    );
+    CHECK(
+        seat.reserve_buffer(10, 0, 10, 10, OK_DISPLAY_FORMAT_XRGB8888, 1).status().code()
+        == StatusCode::invalid_argument
+    );
     auto reserved = seat.reserve_buffer(10, 0, 100, 40, OK_DISPLAY_FORMAT_XRGB8888, 0);
     CHECK(reserved && reserved.value()->handle == 1 && reserved.value()->pitch == 400);
     CHECK(reserved.value()->length == 16384); // 16000 bytes in whole pages.
@@ -152,10 +225,13 @@ void buffers(display::Seat &seat)
     CHECK(display::Seat::offset_of(1) == display::buffer_offset_stride);
     CHECK(seat.owned_buffer(10, 0, 1) && seat.owned_buffer(11, 0, 1).status().code() == StatusCode::denied);
     CHECK(seat.mapped_buffer(10, 0, display::buffer_offset_stride, 16384));
-    CHECK(seat.mapped_buffer(10, 0, display::buffer_offset_stride, 16385).status().code() ==
-          StatusCode::invalid_argument);
-    CHECK(seat.mapped_buffer(10, 0, display::buffer_offset_stride + 4096, 4096).status().code() ==
-          StatusCode::invalid_argument);
+    CHECK(
+        seat.mapped_buffer(10, 0, display::buffer_offset_stride, 16385).status().code() == StatusCode::invalid_argument
+    );
+    CHECK(
+        seat.mapped_buffer(10, 0, display::buffer_offset_stride + 4096, 4096).status().code()
+        == StatusCode::invalid_argument
+    );
     CHECK(seat.mapped_buffer(11, 0, display::buffer_offset_stride, 4096).status().code() == StatusCode::denied);
     CHECK(seat.destroy_buffer(11, 0, 1, release).code() == StatusCode::denied && released == 0);
 
@@ -165,14 +241,15 @@ void buffers(display::Seat &seat)
         auto more = seat.reserve_buffer(12, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
         CHECK(more && seat.commit_buffer(*more.value(), allocate(more.value()->length).value()));
     }
-    CHECK(seat.reserve_buffer(12, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0).status().code() ==
-          StatusCode::system_file_limit);
+    CHECK(
+        seat.reserve_buffer(12, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0).status().code() == StatusCode::system_file_limit
+    );
     CHECK(seat.retire(12, release) && released == display::max_buffers - 1 && seat.buffer_count() == 1);
 }
 
-void present_and_vblank(display::Seat &seat, FakeScanout &scanout)
+void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
 {
-    const auto &buffer = *seat.owned_buffer(10, 0, 1).value();
+    const auto& buffer = *seat.owned_buffer(10, 0, 1).value();
     // Row 10 starts at 4000 and crosses the first page boundary at 4096.
     put(buffer, 0, 0, 0x00112233u);
     put(buffer, 23, 10, 0x00445566u);
@@ -202,11 +279,15 @@ void present_and_vblank(display::Seat &seat, FakeScanout &scanout)
     CHECK(read && read.value() == 1 && events[0].type == OK_DISPLAY_EVENT_VBLANK);
     CHECK(events[0].sequence == presented.value().sequence && events[0].timestamp_ns == presented.value().deadline_ns);
     CHECK(events[0].data == 1 && events[0].size == sizeof(ok_display_event));
-    CHECK(seat.read_display_events(10, 0, presented.value().deadline_ns, events).status().code() ==
-          StatusCode::would_block);
+    CHECK(
+        seat.read_display_events(10, 0, presented.value().deadline_ns, events).status().code()
+        == StatusCode::would_block
+    );
     // Unread flips are bounded.
     for (usize index = 0; index < display::display_event_capacity; ++index)
+    {
         CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of));
+    }
     CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of).status().code() == StatusCode::would_block);
 
     // Ending the lease deactivates the scanout and asks for the rescue console.
@@ -217,17 +298,19 @@ void present_and_vblank(display::Seat &seat, FakeScanout &scanout)
 
 // Key events as the OS burst gate sends them: event n presses (even n) or
 // releases (odd n) letter n / 2, each followed by its SYN report.
-void send_keys(FakeInput &input, usize first, usize count)
+void send_keys(FakeInput& input, usize first, usize count)
 {
     static constexpr std::array<u16, 26> letters{30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
                                                  49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
     for (usize n = first; n < first + count; ++n)
+    {
         input.key(letters[(n / 2) % letters.size()], n % 2 ? OK_INPUT_KEY_RELEASED : OK_INPUT_KEY_PRESSED);
+    }
 }
 
 // Reads the lease holder's queue dry in 64-record chunks, as the runtime's
 // read path copies it out.
-std::vector<ok_input_event> read_all(display::Seat &seat, display::SeatPid pid, u64 now)
+std::vector<ok_input_event> read_all(display::Seat& seat, display::SeatPid pid, u64 now)
 {
     std::vector<ok_input_event> got;
     std::array<ok_input_event, 64> chunk{};
@@ -244,19 +327,24 @@ std::vector<ok_input_event> read_all(display::Seat &seat, display::SeatPid pid, 
 }
 
 // The records read equal the records the device produced from `from` on.
-bool in_order(const std::vector<ok_input_event> &got, const FakeInput &input, usize from)
+bool in_order(const std::vector<ok_input_event>& got, const FakeInput& input, usize from)
 {
-    if (from + got.size() != input.pending.size()) return false;
+    if (from + got.size() != input.pending.size())
+    {
+        return false;
+    }
     for (usize index = 0; index < got.size(); ++index)
     {
-        const auto &sent = input.pending[from + index];
+        const auto& sent = input.pending[from + index];
         if (got[index].type != sent.type || got[index].code != sent.code || got[index].value != sent.value)
+        {
             return false;
+        }
     }
     return true;
 }
 
-void input_burst_and_overflow(display::Seat &seat, FakeInput &input)
+void input_burst_and_overflow(display::Seat& seat, FakeInput& input)
 {
     constexpr usize pass_records = display::input_drain_rounds * display::input_drain_batch;
     CHECK(seat.holds(20) && seat.input_dropped(0) == 0);
@@ -299,11 +387,13 @@ void input_burst_and_overflow(display::Seat &seat, FakeInput &input)
     CHECK(seat.service(130) == 0 && seat.service(131) == 0);
     CHECK(seat.input_dropped(0) == extra);
     got = read_all(seat, 20, 132);
-    CHECK(got.size() == display::input_queue_capacity && seat.input_dropped(0) == extra + 2 &&
-          in_order(got, input, start + 2));
+    CHECK(
+        got.size() == display::input_queue_capacity && seat.input_dropped(0) == extra + 2
+        && in_order(got, input, start + 2)
+    );
 }
 
-void input_queues(display::Seat &seat, FakeInput &input)
+void input_queues(display::Seat& seat, FakeInput& input)
 {
     std::array<ok_input_event, 8> events{};
     // Events from before the lease belong to nobody.
@@ -321,8 +411,10 @@ void input_queues(display::Seat &seat, FakeInput &input)
     CHECK(seat.read_input(20, 1, 5, events).status().code() == StatusCode::no_device);
     input_burst_and_overflow(seat, input);
     auto info = seat.input_info(0);
-    CHECK(info && info.value().queue_capacity == display::input_queue_capacity &&
-          info.value().version == OK_INPUT_UAPI_VERSION);
+    CHECK(
+        info && info.value().queue_capacity == display::input_queue_capacity
+        && info.value().version == OK_INPUT_UAPI_VERSION
+    );
     CHECK(info.value().capabilities == ((1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY)));
     CHECK(std::string_view{info.value().name} == "virtio-input0");
     // Retirement ends the lease and destroys the holder's buffers only.
@@ -335,7 +427,7 @@ void input_queues(display::Seat &seat, FakeInput &input)
     CHECK(seat.retire(10, release) && seat.buffer_count() == 0);
 }
 
-void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInput &input)
+void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInput& input)
 {
     std::array<ok_display_event, 4> events{};
     auto reserved = seat.reserve_buffer(30, 0, 8, 8, OK_DISPLAY_FORMAT_XRGB8888, 0);
@@ -364,7 +456,10 @@ void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInp
     // One LEASE_REVOKED for the former holder, then EACCES like anyone else.
     CHECK(seat.display_readable(30, 0, now));
     auto read = seat.read_display_events(30, 0, now + 2, events);
-    CHECK(read && read.value() == 1 && events[0].type == OK_DISPLAY_EVENT_LEASE_REVOKED && events[0].timestamp_ns == now + 1);
+    CHECK(
+        read && read.value() == 1 && events[0].type == OK_DISPLAY_EVENT_LEASE_REVOKED
+        && events[0].timestamp_ns == now + 1
+    );
     CHECK(seat.read_display_events(30, 0, now + 3, events).status().code() == StatusCode::denied);
     CHECK(seat.present(30, 0, handle, 0, now, page_of).status().code() == StatusCode::denied);
     CHECK(seat.read_display_events(31, 0, now, events).status().code() == StatusCode::denied);
@@ -383,16 +478,34 @@ void readiness_and_revocation(display::Seat &seat, FakeScanout &scanout, FakeInp
 // An absolute device: two axes with their own ranges, one the driver got wrong.
 class TabletInput final : public display::InputDevice
 {
-  public:
-    u32 capabilities() const override { return kinds; }
-    usize poll(std::span<display::InputRecord>) override { return 0; }
+public:
+    u32 capabilities() const override
+    {
+        return kinds;
+    }
+
+    usize poll(std::span<display::InputRecord>) override
+    {
+        return 0;
+    }
+
     Result<display::InputAxis> axis(u16 code) const override
     {
-        if (code == OK_INPUT_ABS_X) return display::InputAxis{0, 32767, 0};
-        if (code == OK_INPUT_ABS_Y) return display::InputAxis{-100, 4000, 12};
-        if (code == 2) return display::InputAxis{7, 7, 0};
+        if (code == OK_INPUT_ABS_X)
+        {
+            return display::InputAxis{0, 32767, 0};
+        }
+        if (code == OK_INPUT_ABS_Y)
+        {
+            return display::InputAxis{-100, 4000, 12};
+        }
+        if (code == 2)
+        {
+            return display::InputAxis{7, 7, 0};
+        }
         return Status::not_found("axis");
     }
+
     u32 kinds{(1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_ABS)};
 };
 
@@ -406,8 +519,10 @@ void axes()
     auto x = seat.input_axis(1, OK_INPUT_ABS_X), y = seat.input_axis(1, OK_INPUT_ABS_Y);
     CHECK(x && x.value().size == sizeof(ok_input_axis_info) && x.value().axis == OK_INPUT_ABS_X);
     CHECK(x && x.value().minimum == 0 && x.value().maximum == 32767 && x.value().resolution == 0);
-    CHECK(y && y.value().axis == OK_INPUT_ABS_Y && y.value().minimum == -100 && y.value().maximum == 4000 &&
-          y.value().resolution == 12);
+    CHECK(
+        y && y.value().axis == OK_INPUT_ABS_Y && y.value().minimum == -100 && y.value().maximum == 4000
+        && y.value().resolution == 12
+    );
     CHECK(y && !y.value().reserved[0] && !y.value().reserved[1] && !y.value().reserved[2]);
     // Unknown axes, an empty range and codes no driver sees are not_found.
     CHECK(seat.input_axis(1, 2).status().code() == StatusCode::not_found);
@@ -415,7 +530,7 @@ void axes()
     CHECK(seat.input_axis(1, 0x10000u).status().code() == StatusCode::not_found);
     // A device without ABS is not asked; the default refuses anyway.
     CHECK(seat.input_axis(0, OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
-    CHECK(static_cast<display::InputDevice &>(keyboard).axis(OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
+    CHECK(static_cast<display::InputDevice&>(keyboard).axis(OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
     tablet.kinds = 1u << OK_INPUT_TYPE_KEY;
     CHECK(seat.input_axis(1, OK_INPUT_ABS_X).status().code() == StatusCode::not_found);
     CHECK(seat.input_axis(2, OK_INPUT_ABS_X).status().code() == StatusCode::no_device);
@@ -424,25 +539,58 @@ void axes()
 // A scanout with two modes whose framebuffer moves on a switch.
 class ModalScanout final : public display::ScanoutDevice
 {
-  public:
-    display::ScanoutMode mode() const override { return mode_at(active_); }
-    u32 *framebuffer() override { return active_ ? large_.data() : small_.data(); }
-    Status activate() override { return {}; }
-    Status flush(u32, u32, u32, u32) override { return {}; }
-    Status deactivate() override { return {}; }
-    usize mode_count() const override { return 2; }
+public:
+    display::ScanoutMode mode() const override
+    {
+        return mode_at(active_);
+    }
+
+    u32* framebuffer() override
+    {
+        return active_ ? large_.data() : small_.data();
+    }
+
+    Status activate() override
+    {
+        return {};
+    }
+
+    Status flush(u32, u32, u32, u32) override
+    {
+        return {};
+    }
+
+    Status deactivate() override
+    {
+        return {};
+    }
+
+    usize mode_count() const override
+    {
+        return 2;
+    }
+
     display::ScanoutMode mode_at(usize index) const override
     {
         return index ? display::ScanoutMode{32, 16, 128, 75000, false} : display::ScanoutMode{16, 8, 64, 0, false};
     }
-    usize active_mode() const override { return active_; }
+
+    usize active_mode() const override
+    {
+        return active_;
+    }
+
     Status set_mode(usize index) override
     {
-        if (index > 1) return Status::invalid_argument("mode");
+        if (index > 1)
+        {
+            return Status::invalid_argument("mode");
+        }
         active_ = index;
         ++switches;
         return {};
     }
+
     usize active_{0}, switches{0};
     std::vector<u32> small_ = std::vector<u32>(16 * 8), large_ = std::vector<u32>(32 * 16);
 };
@@ -454,7 +602,10 @@ void modes()
     CHECK(seat.add_scanout(scanout, "modal0").value() == 0);
     auto info = seat.display_info(0);
     CHECK(info && info.value().mode_count == 2 && info.value().active_mode == 0);
-    CHECK(info.value().modes[0].width == 16 && info.value().modes[1].width == 32 && info.value().modes[1].refresh_mhz == 75000);
+    CHECK(
+        info.value().modes[0].width == 16 && info.value().modes[1].width == 32
+        && info.value().modes[1].refresh_mhz == 75000
+    );
     CHECK(info.value().modes[0].refresh_mhz == display::default_refresh_mhz);
     CHECK(seat.set_mode(40, 0, 1, 0).code() == StatusCode::denied); // No lease.
     CHECK(seat.acquire(40, alive_set({40})));
@@ -474,28 +625,28 @@ void modes()
     CHECK(seat.retire(40, release));
 }
 
-void device_nodes(FakeScanout &scanout, FakeInput &input)
+void device_nodes(FakeScanout& scanout, FakeInput& input)
 {
     static fs::DeviceFileSystem devfs;
-    auto &kernel_seat = display::seat();
+    auto& kernel_seat = display::seat();
     CHECK(!devfs.root().lookup("display0") && !devfs.root().lookup("seat0") && !devfs.root().lookup("input"));
     CHECK(devfs.root().list().value().count == fs::DeviceFileSystem::root_entry_count);
     CHECK(kernel_seat.add_scanout(scanout, "ramfb0").value() == 0);
     CHECK(kernel_seat.add_input(input, "ps2-keyboard0").value() == 0);
     auto listing = devfs.root().list();
     CHECK(listing && listing.value().count == fs::DeviceFileSystem::root_entry_count + 3);
-    auto *display = devfs.root().lookup("display0");
+    auto* display = devfs.root().lookup("display0");
     CHECK(display && display->display_node() == (fs::DisplayNode{fs::DisplayNodeKind::display, 0}));
     auto metadata = display->metadata();
     CHECK(metadata.type == fs::NodeType::device && metadata.attributes.special == (fs::FilesystemDevice{240, 0}));
     CHECK(fs::display_major == OK_DISPLAY_NODE_MAJOR && fs::display_major != fs::drm_major);
     CHECK(!devfs.root().lookup("display1"));
-    auto *seat = devfs.root().lookup("seat0");
+    auto* seat = devfs.root().lookup("seat0");
     CHECK(seat && seat->display_node().kind == fs::DisplayNodeKind::seat);
     CHECK(seat->metadata().attributes.special == (fs::FilesystemDevice{10, 242}));
-    auto *inputs = devfs.root().lookup("input");
+    auto* inputs = devfs.root().lookup("input");
     CHECK(inputs && inputs->list().value().count == 1 && inputs->list().value().entries[0].name.view() == "event0");
-    auto *event = inputs->lookup("event0");
+    auto* event = inputs->lookup("event0");
     CHECK(event && event->display_node() == (fs::DisplayNode{fs::DisplayNodeKind::input, 0}));
     CHECK(event->metadata().attributes.special == (fs::FilesystemDevice{13, 64}));
     CHECK(!inputs->lookup("event1") && inputs->lookup("..") == &devfs.root());
@@ -506,9 +657,9 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
     // device filesystem shows the same.
     static fs::DeviceFileSystem other;
     constexpr user::Credentials root{}, holder{.uid = 71, .gid = 71, .euid = 71, .egid = 71};
-    auto access = [](const fs::Metadata &m) { return std::array<u32, 3>{m.mode & 07777u, m.uid, m.gid}; };
+    auto access = [](const fs::Metadata& m) { return std::array<u32, 3>{m.mode & 07777u, m.uid, m.gid}; };
     using Access = std::array<u32, 3>;
-    for (auto *node : {display, seat, event})
+    for (auto* node : {display, seat, event})
     {
         CHECK(access(node->metadata()) == (Access{0600, 0, 0}));
         CHECK(node->change_owner(71, 71, holder).status().code() == StatusCode::permission);
@@ -522,7 +673,10 @@ void device_nodes(FakeScanout &scanout, FakeInput &input)
         CHECK(node->change_owner(~u32{0}, 0, root).ok());
         CHECK(access(node->metadata()) == (Access{0640, 71, 0}));
         CHECK(node->chmod(0666).code() == StatusCode::permission && node->chown(0, 0).code() == StatusCode::permission);
-        if (node == display) CHECK(access(seat->metadata()) == (Access{0600, 0, 0}));
+        if (node == display)
+        {
+            CHECK(access(seat->metadata()) == (Access{0600, 0, 0}));
+        }
     }
     CHECK(access(other.root().lookup("display0")->metadata()) == (Access{0640, 71, 0}));
     CHECK(access(inputs->list().value().entries[0].metadata) == (Access{0640, 71, 0}));
@@ -549,7 +703,10 @@ int main()
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;
     device_nodes(second, keyboard);
-    std::printf("DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
-                "readiness=1 revoke=1 modes=1 axes=1 access=1 guest=0\n", checks);
+    std::printf(
+        "DISPLAY_SEAT_MODEL_PASS checks=%zu lease=1 buffers=1 present=1 vblank=1 input=1 retire=1 devfs=1 "
+        "readiness=1 revoke=1 modes=1 axes=1 access=1 guest=0\n",
+        checks
+    );
     return 0;
 }

@@ -16,13 +16,29 @@ using namespace ok;
 using namespace ok::smp;
 using hotplug::RecordState;
 static usize checks{};
-#define CHECK(expression) do { ++checks; if (!static_cast<bool>(expression)) { \
-    std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression); std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(expression))                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression);                                               \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 namespace
 {
 // What the model's stop or restart does.
-enum class Outcome : u8 { succeed, busy, timeout, fault, invalid, start_failed };
+enum class Outcome : u8
+{
+    succeed,
+    busy,
+    timeout,
+    fault,
+    invalid,
+    start_failed
+};
 
 struct Model
 {
@@ -37,75 +53,124 @@ struct Model
     // The reason a failed start names (start_failed), and the latest failure's.
     std::string_view start_reason{"tsc-loose"}, reason{};
     // Runs inside stop/restart, while the record is running (abandon races).
-    void (*during)(Model &){};
-    void *service{};
+    void (*during)(Model&){};
+    void* service{};
 };
 
 struct Backend
 {
-    Model *model;
-    [[nodiscard]] bool online(CpuId cpu) const { return model->state[cpu] == CpuState::online; }
+    Model* model;
+
+    [[nodiscard]] bool online(CpuId cpu) const
+    {
+        return model->state[cpu] == CpuState::online;
+    }
+
     [[nodiscard]] hotplug::Refusal refusal(CpuId cpu) const
     {
-        if (cpu == model->knob || model->shutdown) return hotplug::Refusal::busy;
+        if (cpu == model->knob || model->shutdown)
+        {
+            return hotplug::Refusal::busy;
+        }
         switch (model->state[cpu])
         {
-        case CpuState::stopping:
-        case CpuState::starting:
-        case CpuState::boot: return hotplug::Refusal::busy;
-        case CpuState::halted: return hotplug::Refusal::io_error;
-        default: return hotplug::Refusal::none;
+            case CpuState::stopping:
+            case CpuState::starting:
+            case CpuState::boot:
+                return hotplug::Refusal::busy;
+            case CpuState::halted:
+                return hotplug::Refusal::io_error;
+            default:
+                return hotplug::Refusal::none;
         }
     }
+
     bool owner_waiting(u64, u64, sched::WaitTicket ticket)
     {
-        for (const auto &waiting : model->waiting)
-            if (waiting == ticket) return true;
+        for (const auto& waiting : model->waiting)
+        {
+            if (waiting == ticket)
+            {
+                return true;
+            }
+        }
         return false;
     }
+
     Status act(CpuId cpu, bool want)
     {
         ++(want ? model->restarts : model->stops);
         model->clock += 1500;
-        if (model->during) model->during(*model);
+        if (model->during)
+        {
+            model->during(*model);
+        }
         model->reason = {};
         switch (model->outcome)
         {
-        case Outcome::succeed: model->state[cpu] = want ? CpuState::online : CpuState::offline; return {};
-        case Outcome::busy: model->reason = "mask-busy"; return Status::busy("a process allows no other online CPU");
-        case Outcome::timeout:
-            model->state[cpu] = CpuState::stopping;
-            model->reason = "park-timeout";
-            return Status::io_error("did not park");
-        case Outcome::fault:
-            model->state[cpu] = CpuState::offline;
-            model->reason = "leave-fault";
-            return Status::fault("left with a record");
-        case Outcome::invalid: model->reason = "not-online"; return Status::invalid_argument("CPU is not online");
-        case Outcome::start_failed:
-            // A start that gave up leaves the CPU parked and offline.
-            model->state[cpu] = CpuState::offline;
-            model->reason = model->start_reason;
-            return Status::io_error("x86 secondary TSC was not synchronized");
+            case Outcome::succeed:
+                model->state[cpu] = want ? CpuState::online : CpuState::offline;
+                return {};
+            case Outcome::busy:
+                model->reason = "mask-busy";
+                return Status::busy("a process allows no other online CPU");
+            case Outcome::timeout:
+                model->state[cpu] = CpuState::stopping;
+                model->reason = "park-timeout";
+                return Status::io_error("did not park");
+            case Outcome::fault:
+                model->state[cpu] = CpuState::offline;
+                model->reason = "leave-fault";
+                return Status::fault("left with a record");
+            case Outcome::invalid:
+                model->reason = "not-online";
+                return Status::invalid_argument("CPU is not online");
+            case Outcome::start_failed:
+                // A start that gave up leaves the CPU parked and offline.
+                model->state[cpu] = CpuState::offline;
+                model->reason = model->start_reason;
+                return Status::io_error("x86 secondary TSC was not synchronized");
         }
         return {};
     }
-    Status stop(CpuId cpu) { return act(cpu, false); }
-    Status restart(CpuId cpu) { return act(cpu, true); }
+
+    Status stop(CpuId cpu)
+    {
+        return act(cpu, false);
+    }
+
+    Status restart(CpuId cpu)
+    {
+        return act(cpu, true);
+    }
+
     void complete(sched::WaitTicket ticket)
     {
         model->completed.push_back(ticket);
         std::erase(model->waiting, ticket);
     }
-    [[nodiscard]] std::string_view failure() const { return model->reason; }
+
+    [[nodiscard]] std::string_view failure() const
+    {
+        return model->reason;
+    }
+
     bool recover(CpuId cpu)
     {
-        if (!model->parks_late[cpu] || model->state[cpu] != CpuState::stopping) return false;
+        if (!model->parks_late[cpu] || model->state[cpu] != CpuState::stopping)
+        {
+            return false;
+        }
         model->state[cpu] = CpuState::offline;
         return true;
     }
-    [[nodiscard]] u64 now_ns() const { return model->clock; }
+
+    [[nodiscard]] u64 now_ns() const
+    {
+        return model->clock;
+    }
 };
+
 static_assert(hotplug::Backend<Backend>);
 using Service = hotplug::HotplugService<Backend>;
 // The kernel's instance is constant-initialized.
@@ -118,7 +183,11 @@ Model fresh()
     return model;
 }
 
-sched::WaitTicket ticket(u64 tid, u64 generation) { return {.owner = 10, .thread = tid, .generation = generation}; }
+sched::WaitTicket ticket(u64 tid, u64 generation)
+{
+    return {.owner = 10, .thread = tid, .generation = generation};
+}
+
 hotplug::Request request(CpuId cpu, bool want, u64 tid, u64 generation, i64 count = 2)
 {
     return {.cpu = cpu, .want = want, .pid = 10, .tid = tid, .ticket = ticket(tid, generation), .count = count};
@@ -193,7 +262,9 @@ void refusals()
     const auto halted = service->take_failure();
     CHECK(halted && halted->number == 1 && halted->cpu == 3 && halted->want && halted->error == hotplug::errno_io);
     CHECK(halted->reason == "halted" && halted->us == 0 && !service->take_failure());
-    CHECK(service->submit(backend, hotplug::record_capacity, request(3, true, 41, 5)).result == -hotplug::errno_invalid);
+    CHECK(
+        service->submit(backend, hotplug::record_capacity, request(3, true, 41, 5)).result == -hotplug::errno_invalid
+    );
     const auto statistics = service->statistics();
     CHECK(statistics.busy == 5 && statistics.failures == 1 && statistics.requests == 6);
 }
@@ -201,9 +272,16 @@ void refusals()
 // The service maps the CPU state first, then the Status.
 void results()
 {
-    struct Case { Outcome outcome; i64 result; };
-    for (const auto [outcome, expected] : {Case{Outcome::busy, -hotplug::errno_busy}, Case{Outcome::fault, -hotplug::errno_io},
-                                           Case{Outcome::invalid, -hotplug::errno_io}})
+    struct Case
+    {
+        Outcome outcome;
+        i64 result;
+    };
+
+    for (const auto [outcome, expected] :
+         {Case{Outcome::busy, -hotplug::errno_busy},
+          Case{Outcome::fault, -hotplug::errno_io},
+          Case{Outcome::invalid, -hotplug::errno_io}})
     {
         auto model = fresh();
         Backend backend{&model};
@@ -240,7 +318,9 @@ void failure_reports()
     model.outcome = Outcome::succeed;
     const auto again = request(1, true, 61, 2);
     model.waiting.push_back(again.ticket);
-    CHECK(service->submit(backend, 4, again).armed && service->pass(backend) && *service->consume(4, again.ticket) == 2);
+    CHECK(
+        service->submit(backend, 4, again).armed && service->pass(backend) && *service->consume(4, again.ticket) == 2
+    );
     CHECK(model.state[1] == CpuState::online && service->wedged() == 0 && !service->take_failure());
     // A backend that names no reason.
     model.outcome = Outcome::start_failed;
@@ -280,24 +360,35 @@ void orphaned()
     const auto filed = request(1, false, 61, 1);
     CHECK(service->submit(backend, 7, filed).armed);
     CHECK(service->pass(backend) && model.stops == 0 && model.completed.empty());
-    CHECK(service->record(7).state == RecordState::free && service->pending() == 0 && service->statistics().orphaned == 1);
+    CHECK(
+        service->record(7).state == RecordState::free && service->pending() == 0 && service->statistics().orphaned == 1
+    );
 }
 
 // Teardown while armed frees the record; while running moves it to the spare,
 // abandoned, and the service frees it and completes nothing. The lease slot
 // is free at once: a new thread that received it files its own request.
-Service *racing{};
-void abandon_running(Model &) { racing->abandon(8, 10, 71); }
-hotplug::Submission reused{};
-void abandon_then_reuse(Model &model)
+Service* racing{};
+
+void abandon_running(Model&)
 {
     racing->abandon(8, 10, 71);
-    CHECK(racing->record(8).state == RecordState::free && racing->record(Service::spare).state == RecordState::abandoned);
+}
+
+hotplug::Submission reused{};
+
+void abandon_then_reuse(Model& model)
+{
+    racing->abandon(8, 10, 71);
+    CHECK(
+        racing->record(8).state == RecordState::free && racing->record(Service::spare).state == RecordState::abandoned
+    );
     // Another process's thread now holds lease slot 8 and writes another CPU.
     const auto next = request(2, false, 99, 1);
     model.waiting.push_back(next.ticket);
     reused = racing->submit(Backend{&model}, 8, next);
 }
+
 void abandoned()
 {
     auto model = fresh();
@@ -382,9 +473,14 @@ void wedged()
     model.outcome = Outcome::succeed;
     const auto restart = request(2, true, 81, 3);
     model.waiting.push_back(restart.ticket);
-    CHECK(service->submit(backend, 3, restart).armed && service->pass(backend) && *service->consume(3, restart.ticket) == 2);
+    CHECK(
+        service->submit(backend, 3, restart).armed && service->pass(backend)
+        && *service->consume(3, restart.ticket) == 2
+    );
     const auto statistics = service->statistics();
-    CHECK(statistics.wedged == 1 && statistics.failures == 1 && statistics.busy == 1 && model.state[2] == CpuState::online);
+    CHECK(
+        statistics.wedged == 1 && statistics.failures == 1 && statistics.busy == 1 && model.state[2] == CpuState::online
+    );
 }
 
 // The oldest armed request goes first, whatever its slot.
@@ -404,73 +500,161 @@ void parser()
 {
     using hotplug::parse_bool;
     auto parse = [](std::string_view text) { return parse_bool({text.data(), text.size()}); };
-    for (const auto yes : {"1", "1\n", "y", "Y", "t", "T", "on", "On", "oN\n", "yes", "true"}) CHECK(parse(yes) == true);
-    for (const auto no : {"0", "0\n", "n", "N", "f", "F", "of", "off", "OFF\n", "no", "false"}) CHECK(parse(no) == false);
-    for (const auto bad : {"", "x", "2", "o", "ox", " 1", "\n", "-1"}) CHECK(!parse(bad));
+    for (const auto yes : {"1", "1\n", "y", "Y", "t", "T", "on", "On", "oN\n", "yes", "true"})
+    {
+        CHECK(parse(yes) == true);
+    }
+    for (const auto no : {"0", "0\n", "n", "N", "f", "F", "of", "off", "OFF\n", "no", "false"})
+    {
+        CHECK(parse(no) == false);
+    }
+    for (const auto bad : {"", "x", "2", "o", "ox", " 1", "\n", "-1"})
+    {
+        CHECK(!parse(bad));
+    }
 }
 
 // Host threads stand in for CPUs: writers file, consume and sometimes leave
 // while one CPU serves. Every request completes or is dropped exactly once.
 void race()
 {
-    if constexpr (!concurrent_locks) return;
+    if constexpr (!concurrent_locks)
+    {
+        return;
+    }
+
     struct Shared
     {
         std::atomic<bool> state[max_cpus]{};
         std::atomic<usize> completions{}, stops{};
     };
+
     static Shared shared{};
+
     struct RaceBackend
     {
-        [[nodiscard]] bool online(CpuId cpu) const { return shared.state[cpu].load(); }
-        [[nodiscard]] hotplug::Refusal refusal(CpuId) const { return hotplug::Refusal::none; }
-        bool owner_waiting(u64, u64, sched::WaitTicket) { return true; }
-        Status stop(CpuId cpu) { shared.stops.fetch_add(1); shared.state[cpu].store(false); return {}; }
-        Status restart(CpuId cpu) { shared.state[cpu].store(true); return {}; }
-        void complete(sched::WaitTicket) { shared.completions.fetch_add(1); }
-        [[nodiscard]] std::string_view failure() const { return {}; }
-        bool recover(CpuId) { return false; }
-        [[nodiscard]] u64 now_ns() const { return 0; }
+        [[nodiscard]] bool online(CpuId cpu) const
+        {
+            return shared.state[cpu].load();
+        }
+
+        [[nodiscard]] hotplug::Refusal refusal(CpuId) const
+        {
+            return hotplug::Refusal::none;
+        }
+
+        bool owner_waiting(u64, u64, sched::WaitTicket)
+        {
+            return true;
+        }
+
+        Status stop(CpuId cpu)
+        {
+            shared.stops.fetch_add(1);
+            shared.state[cpu].store(false);
+            return {};
+        }
+
+        Status restart(CpuId cpu)
+        {
+            shared.state[cpu].store(true);
+            return {};
+        }
+
+        void complete(sched::WaitTicket)
+        {
+            shared.completions.fetch_add(1);
+        }
+
+        [[nodiscard]] std::string_view failure() const
+        {
+            return {};
+        }
+
+        bool recover(CpuId)
+        {
+            return false;
+        }
+
+        [[nodiscard]] u64 now_ns() const
+        {
+            return 0;
+        }
     };
+
     static hotplug::HotplugService<RaceBackend> service{};
-    for (auto &state : shared.state) state.store(true);
+    for (auto& state : shared.state)
+    {
+        state.store(true);
+    }
     constexpr usize writers = 3, rounds = 2000;
     std::atomic<usize> finished_writers{}, consumed{}, left{};
     std::vector<std::thread> threads;
-    threads.emplace_back([&] {
-        const ScopedHostedCpu cpu(0);
-        RaceBackend backend{};
-        while (finished_writers.load() != writers || service.pending() != 0) static_cast<void>(service.pass(backend));
-    });
-    for (usize writer = 0; writer < writers; ++writer)
-        threads.emplace_back([&, writer] {
-            const ScopedHostedCpu cpu(static_cast<CpuId>(1 + writer));
+    threads.emplace_back(
+        [&]
+        {
+            const ScopedHostedCpu cpu(0);
             RaceBackend backend{};
-            for (usize round = 0; round < rounds; ++round)
+            while (finished_writers.load() != writers || service.pending() != 0)
             {
-                const auto filed = hotplug::Request{.cpu = static_cast<CpuId>(1 + round % 3), .want = round % 2 == 0,
-                                                    .pid = 1, .tid = 100 + writer,
-                                                    .ticket = {1, 100 + writer, round + 1}, .count = 1};
-                const auto submitted = service.submit(backend, writer, filed);
-                if (!submitted.armed) continue;
-                if (round % 7 == 0)
-                {
-                    service.abandon(writer, 1, 100 + writer);
-                    left.fetch_add(1);
-                    // Wait until the service let go of the slot.
-                    while (service.record(writer).state != RecordState::free) std::this_thread::yield();
-                    continue;
-                }
-                while (!service.consume(writer, filed.ticket)) std::this_thread::yield();
-                consumed.fetch_add(1);
+                static_cast<void>(service.pass(backend));
             }
-            finished_writers.fetch_add(1);
-        });
-    for (auto &thread : threads) thread.join();
+        }
+    );
+    for (usize writer = 0; writer < writers; ++writer)
+    {
+        threads.emplace_back(
+            [&, writer]
+            {
+                const ScopedHostedCpu cpu(static_cast<CpuId>(1 + writer));
+                RaceBackend backend{};
+                for (usize round = 0; round < rounds; ++round)
+                {
+                    const auto filed = hotplug::Request{
+                        .cpu = static_cast<CpuId>(1 + round % 3),
+                        .want = round % 2 == 0,
+                        .pid = 1,
+                        .tid = 100 + writer,
+                        .ticket = {1, 100 + writer, round + 1},
+                        .count = 1
+                    };
+                    const auto submitted = service.submit(backend, writer, filed);
+                    if (!submitted.armed)
+                    {
+                        continue;
+                    }
+                    if (round % 7 == 0)
+                    {
+                        service.abandon(writer, 1, 100 + writer);
+                        left.fetch_add(1);
+                        // Wait until the service let go of the slot.
+                        while (service.record(writer).state != RecordState::free)
+                        {
+                            std::this_thread::yield();
+                        }
+                        continue;
+                    }
+                    while (!service.consume(writer, filed.ticket))
+                    {
+                        std::this_thread::yield();
+                    }
+                    consumed.fetch_add(1);
+                }
+                finished_writers.fetch_add(1);
+            }
+        );
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
     const auto statistics = service.statistics();
     CHECK(service.pending() == 0 && consumed.load() + left.load() > 0);
     CHECK(shared.completions.load() >= consumed.load() && shared.completions.load() <= consumed.load() + left.load());
-    for (usize writer = 0; writer < writers; ++writer) CHECK(service.record(writer).state == RecordState::free);
+    for (usize writer = 0; writer < writers; ++writer)
+    {
+        CHECK(service.record(writer).state == RecordState::free);
+    }
     CHECK(statistics.requests == writers * rounds && lock_debug_depth(0) == 0);
 }
 } // namespace
@@ -490,7 +674,10 @@ int main()
     parser();
     race();
     CHECK(constant_service.pending() == 0);
-    std::printf("CPU_HOTPLUG_SERVICE_MODEL_PASS records=%zu concurrent=%d constinit=1 scope=model\n",
-                hotplug::record_capacity, concurrent_locks ? 1 : 0);
+    std::printf(
+        "CPU_HOTPLUG_SERVICE_MODEL_PASS records=%zu concurrent=%d constinit=1 scope=model\n",
+        hotplug::record_capacity,
+        concurrent_locks ? 1 : 0
+    );
     std::printf("checks=%zu\n", checks);
 }

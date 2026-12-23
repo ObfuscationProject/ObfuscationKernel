@@ -1,50 +1,49 @@
 #pragma once
 
-#include "ok/user/cpu_control.hpp"
-#include "ok/user/native_child_wait.hpp"
-#include "ok/user/native_owned_stat_request.hpp"
-#include "ok/user/uaccess.hpp"
-
+#include "ok/abi/linux_access_call.hpp"
+#include "ok/abi/linux_chmod_call.hpp"
+#include "ok/abi/linux_console_ioctl.hpp"
+#include "ok/abi/linux_desktop.hpp"
+#include "ok/abi/linux_directory.hpp"
+#include "ok/abi/linux_memfd.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_open.hpp"
-#include "ok/abi/linux_seek.hpp"
 #include "ok/abi/linux_pipe.hpp"
+#include "ok/abi/linux_poll.hpp"
+#include "ok/abi/linux_seek.hpp"
+#include "ok/abi/linux_select.hpp"
+#include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_socketpair.hpp"
+#include "ok/abi/linux_stat_call.hpp"
+#include "ok/abi/linux_timer.hpp"
 #include "ok/abi/linux_udp_call.hpp"
+#include "ok/arch/clock.hpp"
+#include "ok/core/kernel.hpp"
+#include "ok/net/service_gate.hpp"
+#include "ok/smp/cpu.hpp"
+#include "ok/syscall/linux.hpp"
+#include "ok/time/public_clock.hpp"
+#include "ok/uapi/syscall.h"
+#include "ok/user/clock_set.hpp"
+#include "ok/user/console_control_dispatch.hpp"
+#include "ok/user/cpu_control.hpp"
+#include "ok/user/linux_clone.hpp"
+#include "ok/user/linux_credentials.hpp"
+#include "ok/user/linux_desktop.hpp"
+#include "ok/user/linux_file_io.hpp"
+#include "ok/user/linux_interface_ioctl.hpp"
+#include "ok/user/linux_robust.hpp"
+#include "ok/user/native_child_wait.hpp"
+#include "ok/user/native_futex.hpp"
+#include "ok/user/native_owned_stat_request.hpp"
+#include "ok/user/native_select.hpp"
+#include "ok/user/native_signal_mask.hpp"
+#include "ok/user/native_sleep.hpp"
+#include "ok/user/uaccess.hpp"
 #include "ok/user/unix_message.hpp"
 #include "ok/user/unix_pathname.hpp"
 #include "ok/user/unix_pathname_operation.hpp"
 #include "ok/user/unix_pathname_wait.hpp"
-#include "ok/abi/linux_memfd.hpp"
-#include "ok/abi/linux_desktop.hpp"
-#include "ok/abi/linux_timer.hpp"
-#include "ok/user/linux_desktop.hpp"
-#include "ok/abi/linux_sleep.hpp"
-#include "ok/abi/linux_poll.hpp"
-#include "ok/abi/linux_select.hpp"
-#include "ok/abi/linux_directory.hpp"
-#include "ok/abi/linux_stat_call.hpp"
-#include "ok/abi/linux_chmod_call.hpp"
-#include "ok/abi/linux_access_call.hpp"
-#include "ok/abi/linux_console_ioctl.hpp"
-#include "ok/user/console_control_dispatch.hpp"
-#include "ok/user/linux_interface_ioctl.hpp"
-#include "ok/net/service_gate.hpp"
-#include "ok/user/native_select.hpp"
-#include "ok/user/native_futex.hpp"
-#include "ok/user/linux_clone.hpp"
-#include "ok/user/linux_robust.hpp"
-#include "ok/user/linux_credentials.hpp"
-#include "ok/user/linux_file_io.hpp"
-#include "ok/user/native_signal_mask.hpp"
-#include "ok/user/native_sleep.hpp"
-#include "ok/arch/clock.hpp"
-#include "ok/time/public_clock.hpp"
-#include "ok/user/clock_set.hpp"
-#include "ok/core/kernel.hpp"
-#include "ok/syscall/linux.hpp"
-#include "ok/uapi/syscall.h"
-#include "ok/smp/cpu.hpp"
 
 #include <array>
 #include <utility>
@@ -56,35 +55,50 @@ namespace hw = arch::execution;
 
 // Copy a bounded NUL-terminated pathname one checked byte at a time. A short
 // path may end at a mapping boundary; bytes beyond the terminator are untouched.
-inline Status copy_pathname(const hw::AddressSpace &space, uptr address, FixedString<256> &path)
+inline Status copy_pathname(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
 {
     path.clear();
     for (usize offset = 0; offset < 256; ++offset)
     {
         char value{};
         if (address > ~uptr{0} - offset || !uaccess::copy_from_user(space, &value, address + offset, 1))
+        {
             return Status::fault("Linux pathname is not readable");
+        }
         if (!value)
+        {
             return Status::success();
+        }
         if (!path.append(value))
+        {
             return Status::name_too_long("Linux pathname exceeds supported capacity");
+        }
     }
     return Status::name_too_long("Linux pathname exceeds supported capacity");
 }
 
 // Linux struct utsname: six NUL-padded 65-byte fields on every profile. The
 // personality reports the Linux ABI the adapter follows (6.13).
-template <lu::Profile Profile> i64 linux_uname(Kernel &kernel, const hw::AddressSpace &space, uptr output)
+template <lu::Profile Profile>
+i64 linux_uname(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 {
-    constexpr std::string_view machine =
-        Profile == lu::Profile::i386 ? "i686" : Profile == lu::Profile::x86_64 ? "x86_64" :
-        Profile == lu::Profile::aarch64 ? "aarch64" : Profile == lu::Profile::arm32 ? "armv7l" :
-        Profile == lu::Profile::rv64 ? "riscv64" : Profile == lu::Profile::rv32 ? "riscv32" :
-        Profile == lu::Profile::loongarch64 ? "loongarch64" : Profile == lu::Profile::mips ? "mips" :
-        Profile == lu::Profile::mips64 ? "mips64" : "ppc";
+    constexpr std::string_view machine = Profile == lu::Profile::i386          ? "i686"
+                                         : Profile == lu::Profile::x86_64      ? "x86_64"
+                                         : Profile == lu::Profile::aarch64     ? "aarch64"
+                                         : Profile == lu::Profile::arm32       ? "armv7l"
+                                         : Profile == lu::Profile::rv64        ? "riscv64"
+                                         : Profile == lu::Profile::rv32        ? "riscv32"
+                                         : Profile == lu::Profile::loongarch64 ? "loongarch64"
+                                         : Profile == lu::Profile::mips        ? "mips"
+                                         : Profile == lu::Profile::mips64      ? "mips64"
+                                                                               : "ppc";
     std::array<char, 6 * 65> bytes{};
-    const auto put = [&](usize field, std::string_view text) {
-        for (usize i = 0; i < text.size() && i < 64; ++i) bytes[field * 65 + i] = text[i];
+    const auto put = [&](usize field, std::string_view text)
+    {
+        for (usize i = 0; i < text.size() && i < 64; ++i)
+        {
+            bytes[field * 65 + i] = text[i];
+        }
     };
     const auto native = kernel.posix().uname();
     put(0, "Linux");
@@ -98,22 +112,33 @@ template <lu::Profile Profile> i64 linux_uname(Kernel &kernel, const hw::Address
 
 // Linux struct sysinfo with this profile's word: memory from the discovered
 // frames, no swap or high memory, load averages zero.
-template <lu::Profile Profile> i64 linux_sysinfo(Kernel &kernel, const hw::AddressSpace &space, uptr output)
+template <lu::Profile Profile>
+i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 {
     using Codec = lu::Codec<Profile>;
     constexpr usize word = Codec::profile.word_bytes;
     std::array<u8, word == 8 ? 112 : 64> bytes{};
-    const auto put = [&](usize at, u64 value, usize width) {
+    const auto put = [&](usize at, u64 value, usize width)
+    {
         for (usize i = 0; i < width; ++i)
+        {
             bytes[at + (Codec::profile.big_endian ? width - 1 - i : i)] = static_cast<u8>(value >> (8 * i));
+        }
     };
     const auto info = kernel.posix().system_info();
-    const auto &frames = kernel.memory().frames();
+    const auto& frames = kernel.memory().frames();
     u64 total = static_cast<u64>(frames.total_frames()) * hw::page_size;
     u64 free = static_cast<u64>(frames.free_frames()) * hw::page_size;
     u32 unit = 1;
     if constexpr (word == 4)
-        if (total > 0xffffffffULL) { unit = hw::page_size; total /= unit; free /= unit; }
+    {
+        if (total > 0xffffffffULL)
+        {
+            unit = hw::page_size;
+            total /= unit;
+            free /= unit;
+        }
+    }
     put(0, static_cast<u64>(info.uptime), word);
     put(4 * word, total, word);
     put(5 * word, free, word);
@@ -125,16 +150,25 @@ template <lu::Profile Profile> i64 linux_sysinfo(Kernel &kernel, const hw::Addre
 // chown, lchown, fchown, their 32-bit-ID variants and fchownat. An ID of -1
 // keeps the current one; profiles with chown32 keep 16-bit legacy calls.
 template <lu::Profile Profile>
-i64 linux_chown(Kernel &kernel, const hw::AddressSpace &space, u64 number, const std::array<u64, 6> &a)
+i64 linux_chown(Kernel& kernel, const hw::AddressSpace& space, u64 number, const std::array<u64, 6>& a)
 {
     using Codec = lu::Codec<Profile>;
     using O = lu::Operation;
-    const auto is = [&](O operation) { const auto expected = Codec::syscall_number(operation); return expected && number == *expected; };
-    const bool legacy = Codec::syscall_number(O::chown32).has_value() && (is(O::chown) || is(O::lchown) || is(O::fchown));
+    const auto is = [&](O operation)
+    {
+        const auto expected = Codec::syscall_number(operation);
+        return expected && number == *expected;
+    };
+    const bool legacy =
+        Codec::syscall_number(O::chown32).has_value() && (is(O::chown) || is(O::lchown) || is(O::fchown));
     const bool by_fd = is(O::fchown) || is(O::fchown32), at = is(O::fchownat);
     const u32 flags = at ? static_cast<u32>(a[4]) : (is(O::lchown) || is(O::lchown32)) ? posix::at_SYMLINK_NOFOLLOW : 0;
-    if (flags & ~(posix::at_SYMLINK_NOFOLLOW | posix::at_EMPTY_PATH)) return -22;
-    const auto id = [&](u64 value) {
+    if (flags & ~(posix::at_SYMLINK_NOFOLLOW | posix::at_EMPTY_PATH))
+    {
+        return -22;
+    }
+    const auto id = [&](u64 value)
+    {
         const u32 raw = static_cast<u32>(value);
         return legacy ? (static_cast<u16>(raw) == 0xffff ? ~u32{0} : u32{static_cast<u16>(raw)}) : raw;
     };
@@ -144,23 +178,40 @@ i64 linux_chown(Kernel &kernel, const hw::AddressSpace &space, u64 number, const
     const i32 dirfd = at ? fd : posix::at_FDCWD;
     FixedString<256> path;
     if (!by_fd)
+    {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[at ? 1 : 0]), path); !status.ok())
+        {
             return -syscall::ErrnoMapper::errno_for(status);
+        }
+    }
     if (uid == ~u32{0} || gid == ~u32{0})
     {
         auto current = by_fd ? kernel.posix().fstat(fd) : kernel.posix().statat(dirfd, path.view(), flags);
-        if (!current) return -syscall::ErrnoMapper::errno_for(current.status());
-        if (uid == ~u32{0}) uid = current.value().uid;
-        if (gid == ~u32{0}) gid = current.value().gid;
+        if (!current)
+        {
+            return -syscall::ErrnoMapper::errno_for(current.status());
+        }
+        if (uid == ~u32{0})
+        {
+            uid = current.value().uid;
+        }
+        if (gid == ~u32{0})
+        {
+            gid = current.value().gid;
+        }
     }
     const auto result = by_fd ? kernel.posix().change_owner_fd(fd, uid, gid)
                               : kernel.posix().change_owner_at(dirfd, path.view(), uid, gid, flags);
     switch (result.kind())
     {
-    case fs::ModeChangeResult::Kind::applied: return 0;
-    case fs::ModeChangeResult::Kind::read_only: return -30;
-    case fs::ModeChangeResult::Kind::unavailable: return -95;
-    case fs::ModeChangeResult::Kind::failed: break;
+        case fs::ModeChangeResult::Kind::applied:
+            return 0;
+        case fs::ModeChangeResult::Kind::read_only:
+            return -30;
+        case fs::ModeChangeResult::Kind::unavailable:
+            return -95;
+        case fs::ModeChangeResult::Kind::failed:
+            break;
     }
     return -syscall::ErrnoMapper::errno_for(result.status());
 }
@@ -168,7 +219,7 @@ i64 linux_chown(Kernel &kernel, const hw::AddressSpace &space, u64 number, const
 // utimensat and utimensat_time64: a NULL path names the descriptor, a NULL
 // times pointer means now for both, and UTIME_NOW/UTIME_OMIT select per field.
 template <lu::Profile Profile>
-i64 linux_utimensat(Kernel &kernel, const hw::AddressSpace &space, const std::array<u64, 6> &a, bool time64)
+i64 linux_utimensat(Kernel& kernel, const hw::AddressSpace& space, const std::array<u64, 6>& a, bool time64)
 {
     using Codec = lu::Codec<Profile>;
     constexpr usize word = Codec::profile.word_bytes;
@@ -179,8 +230,13 @@ i64 linux_utimensat(Kernel &kernel, const hw::AddressSpace &space, const std::ar
     if (a[1])
     {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[1]), path); !status.ok())
+        {
             return -syscall::ErrnoMapper::errno_for(status);
-        if (path.view().empty() && !(flags & posix::at_EMPTY_PATH)) return -2;
+        }
+        if (path.view().empty() && !(flags & posix::at_EMPTY_PATH))
+        {
+            return -2;
+        }
     }
     std::array<fs::TimestampChange, 2> times{};
     times[0].kind = times[1].kind = fs::TimestampChange::Kind::now;
@@ -189,11 +245,17 @@ i64 linux_utimensat(Kernel &kernel, const hw::AddressSpace &space, const std::ar
         // time64 records are two 64-bit words; time32 records two native words.
         const usize field = time64 ? 8 : word, record = 2 * field;
         std::array<u8, 32> bytes{};
-        if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), 2 * record)) return -14;
-        const auto get = [&](usize at) {
+        if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), 2 * record))
+        {
+            return -14;
+        }
+        const auto get = [&](usize at)
+        {
             u64 value{};
             for (usize i = 0; i < field; ++i)
+            {
                 value |= u64{bytes[at + i]} << (8 * (Codec::profile.big_endian ? field - 1 - i : i));
+            }
             return value;
         };
         for (usize i = 0; i < 2; ++i)
@@ -201,9 +263,18 @@ i64 linux_utimensat(Kernel &kernel, const hw::AddressSpace &space, const std::ar
             const u64 raw_seconds = get(i * record);
             // A 32-bit kernel reads only the low half of a time64 tv_nsec.
             const u64 nanoseconds = word == 4 ? get(i * record + field) & 0xffffffffULL : get(i * record + field);
-            if (nanoseconds == utime_omit) times[i].kind = fs::TimestampChange::Kind::omit;
-            else if (nanoseconds == utime_now) times[i].kind = fs::TimestampChange::Kind::now;
-            else if (nanoseconds >= 1000000000ULL) return -22;
+            if (nanoseconds == utime_omit)
+            {
+                times[i].kind = fs::TimestampChange::Kind::omit;
+            }
+            else if (nanoseconds == utime_now)
+            {
+                times[i].kind = fs::TimestampChange::Kind::now;
+            }
+            else if (nanoseconds >= 1000000000ULL)
+            {
+                return -22;
+            }
             else
             {
                 const i64 seconds = field == 8 ? static_cast<i64>(raw_seconds)
@@ -219,43 +290,90 @@ i64 linux_utimensat(Kernel &kernel, const hw::AddressSpace &space, const std::ar
 // statfs/fstatfs on LP64 profiles and statfs64/fstatfs64 on ILP32 ones, the
 // calls musl makes, in each architecture's Linux record layout.
 template <lu::Profile Profile>
-i64 linux_statfs(Kernel &kernel, const hw::AddressSpace &space, bool by_fd, bool sized, const std::array<u64, 6> &a)
+i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool sized, const std::array<u64, 6>& a)
 {
     using Codec = lu::Codec<Profile>;
-    struct Field { usize at, width; };
-    struct Layout { Field type, bsize, blocks, bfree, bavail, files, ffree, namelen, frsize, flags; usize size; };
-    constexpr Layout layout = Profile == lu::Profile::mips64 ?
-        Layout{{0, 8}, {8, 8}, {24, 8}, {32, 8}, {56, 8}, {40, 8}, {48, 8}, {72, 8}, {16, 8}, {80, 8}, 128} :
-        Profile == lu::Profile::mips ?
-        Layout{{0, 4}, {4, 4}, {16, 8}, {24, 8}, {48, 8}, {32, 8}, {40, 8}, {64, 4}, {8, 4}, {68, 4}, 96} :
-        Codec::profile.word_bytes == 8 ?
-        Layout{{0, 8}, {8, 8}, {16, 8}, {24, 8}, {32, 8}, {40, 8}, {48, 8}, {64, 8}, {72, 8}, {80, 8}, 120} :
-        Layout{{0, 4}, {4, 4}, {8, 8}, {16, 8}, {24, 8}, {32, 8}, {40, 8}, {56, 4}, {60, 4}, {64, 4},
-               Profile == lu::Profile::i386 || Profile == lu::Profile::arm32 ? 84 : 88};
+
+    struct Field
+    {
+        usize at, width;
+    };
+
+    struct Layout
+    {
+        Field type, bsize, blocks, bfree, bavail, files, ffree, namelen, frsize, flags;
+        usize size;
+    };
+
+    constexpr Layout layout =
+        Profile == lu::Profile::mips64
+            ? Layout{{0, 8}, {8, 8}, {24, 8}, {32, 8}, {56, 8}, {40, 8}, {48, 8}, {72, 8}, {16, 8}, {80, 8}, 128}
+        : Profile == lu::Profile::mips
+            ? Layout{{0, 4}, {4, 4}, {16, 8}, {24, 8}, {48, 8}, {32, 8}, {40, 8}, {64, 4}, {8, 4}, {68, 4}, 96}
+        : Codec::profile.word_bytes == 8
+            ? Layout{{0, 8}, {8, 8}, {16, 8}, {24, 8}, {32, 8}, {40, 8}, {48, 8}, {64, 8}, {72, 8}, {80, 8}, 120}
+            : Layout{
+                  {0, 4},
+                  {4, 4},
+                  {8, 8},
+                  {16, 8},
+                  {24, 8},
+                  {32, 8},
+                  {40, 8},
+                  {56, 4},
+                  {60, 4},
+                  {64, 4},
+                  Profile == lu::Profile::i386 || Profile == lu::Profile::arm32 ? 84 : 88
+              };
     const uptr output = static_cast<uptr>(a[sized ? 2 : 1]);
     // The arm kernel accepts musl's 8-aligned 88-byte record for its packed 84 bytes.
-    if (sized && a[1] != layout.size && !(Profile == lu::Profile::arm32 && a[1] == 88)) return -22;
+    if (sized && a[1] != layout.size && !(Profile == lu::Profile::arm32 && a[1] == 88))
+    {
+        return -22;
+    }
     FixedString<256> path;
     if (!by_fd)
+    {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[0]), path); !status.ok())
+        {
             return -syscall::ErrnoMapper::errno_for(status);
-    auto statistics = kernel.posix().statfs(by_fd ? static_cast<i32>(static_cast<u32>(a[0])) : posix::at_FDCWD,
-                                            path.view());
-    if (!statistics) return -syscall::ErrnoMapper::errno_for(statistics.status());
-    const auto &value = statistics.value();
+        }
+    }
+    auto statistics =
+        kernel.posix().statfs(by_fd ? static_cast<i32>(static_cast<u32>(a[0])) : posix::at_FDCWD, path.view());
+    if (!statistics)
+    {
+        return -syscall::ErrnoMapper::errno_for(statistics.status());
+    }
+    const auto& value = statistics.value();
     std::array<u8, 128> bytes{};
     bool fits = true;
-    const auto put = [&](Field field, u64 data) {
-        if (field.width == 4 && data > 0xffffffffULL) fits = false;
+    const auto put = [&](Field field, u64 data)
+    {
+        if (field.width == 4 && data > 0xffffffffULL)
+        {
+            fits = false;
+        }
         for (usize i = 0; i < field.width; ++i)
+        {
             bytes[field.at + (Codec::profile.big_endian ? field.width - 1 - i : i)] = static_cast<u8>(data >> (8 * i));
+        }
     };
     constexpr u64 st_valid = 0x20, st_rdonly = 1;
-    put(layout.type, value.type); put(layout.bsize, value.block_size); put(layout.blocks, value.blocks);
-    put(layout.bfree, value.free_blocks); put(layout.bavail, value.available_blocks);
-    put(layout.files, value.files); put(layout.ffree, value.free_files); put(layout.namelen, value.name_max);
-    put(layout.frsize, value.block_size); put(layout.flags, st_valid | (value.read_only ? st_rdonly : 0));
-    if (!fits) return -75;
+    put(layout.type, value.type);
+    put(layout.bsize, value.block_size);
+    put(layout.blocks, value.blocks);
+    put(layout.bfree, value.free_blocks);
+    put(layout.bavail, value.available_blocks);
+    put(layout.files, value.files);
+    put(layout.ffree, value.free_files);
+    put(layout.namelen, value.name_max);
+    put(layout.frsize, value.block_size);
+    put(layout.flags, st_valid | (value.read_only ? st_rdonly : 0));
+    if (!fits)
+    {
+        return -75;
+    }
     return uaccess::copy_to_user(space, output, bytes.data(), layout.size) ? 0 : -14;
 }
 
@@ -265,6 +383,7 @@ i64 linux_statfs(Kernel &kernel, const hw::AddressSpace &space, bool by_fd, bool
 // picks without the big kernel lock another CPU may start it at once, which
 // must not happen on the parent's stack (take_vfork_stack).
 inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
+
 [[nodiscard]] inline uptr take_vfork_stack() noexcept
 {
     const auto cpu = smp::current_cpu();
@@ -277,16 +396,25 @@ inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
 // fork that did not take the stack (a hosted model's) gets it written here,
 // after the fact.
 template <lu::Profile Profile, typename Fork>
-i64 linux_vfork(Kernel &kernel, sched::ProcessId, uptr stack, Fork &&fork)
+i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork)
 {
     const auto cpu = smp::current_cpu();
-    if (cpu < smp::max_cpus) vfork_stacks[cpu] = stack;
+    if (cpu < smp::max_cpus)
+    {
+        vfork_stacks[cpu] = stack;
+    }
     const i64 child = fork();
     const uptr pending = take_vfork_stack();
-    if (child <= 0 || !stack || !pending) return child;
-    auto *thread = kernel.scheduler().find_thread(static_cast<sched::ProcessId>(child),
-                                                  static_cast<sched::ThreadId>(child));
-    if (thread) lu::NativeBridge<Profile>::set_stack_pointer(thread->native_frame, stack);
+    if (child <= 0 || !stack || !pending)
+    {
+        return child;
+    }
+    auto* thread =
+        kernel.scheduler().find_thread(static_cast<sched::ProcessId>(child), static_cast<sched::ThreadId>(child));
+    if (thread)
+    {
+        lu::NativeBridge<Profile>::set_stack_pointer(thread->native_frame, stack);
+    }
     return child;
 }
 
@@ -294,59 +422,112 @@ i64 linux_vfork(Kernel &kernel, sched::ProcessId, uptr stack, Fork &&fork)
 // boundary. This adapter does not duplicate file/VM implementation or guess
 // unsupported Linux syscall signatures. Integration must select it per image.
 template <lu::Profile Profile, typename NativeCall, typename PrepareThread = RejectThreadPreparation>
-i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &complete, NativeCall &&native,
-             PrepareThread &&prepare = {})
+i64 dispatch(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    hw::UserFrame& frame,
+    bool& complete,
+    NativeCall&& native,
+    PrepareThread&& prepare = {}
+)
 {
     using Bridge = lu::NativeBridge<Profile>;
     using Codec = lu::Codec<Profile>;
     using Operation = lu::Operation;
-    auto *process = kernel.scheduler().find(pid);
+    auto* process = kernel.scheduler().find(pid);
     if (!process || process->record_count() == 0)
+    {
         return -3;
-    auto &space = process->resources().native_space;
+    }
+    auto& space = process->resources().native_space;
     const auto unix_operation = native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process);
     if (unix_operation != lu::UnixPathCall::none)
     {
-        const auto *caller = kernel.scheduler().current_thread();
-        if (!caller || caller->owner != pid || caller->state != sched::ProcessState::running) return -22;
+        const auto* caller = kernel.scheduler().current_thread();
+        if (!caller || caller->owner != pid || caller->state != sched::ProcessState::running)
+        {
+            return -22;
+        }
         const auto first = Bridge::decode_call(frame, 4);
-        if (!first) return -14;
-        const bool transfer = unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
+        if (!first)
+        {
+            return -14;
+        }
+        const bool transfer =
+            unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
         const usize count = unix_operation == lu::UnixPathCall::getsockopt ? 5 : transfer ? 6 : 4;
         bool dontwait = false;
         if (transfer)
         {
             // send/recv without flags or address are a stream's write and read
             // (blocking, SIGPIPE): the shared descriptor path runs them.
-            auto all = Bridge::decode_call_copying_stack(frame, 6,
-                [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
-            if (!all) return -14;
-            const auto &t = all.value().arguments;
+            auto all = Bridge::decode_call_copying_stack(
+                frame,
+                6,
+                [&](uptr address, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+            );
+            if (!all)
+            {
+                return -14;
+            }
+            const auto& t = all.value().arguments;
             dontwait = (t[3] & lu::UnixMessageCodec<Profile>::dontwait) != 0;
             if (!(t[3] & Codec::word_mask) && !(t[4] & Codec::word_mask))
             {
-                hw::Syscall call{static_cast<uptr>(unix_operation == lu::UnixPathCall::sendto ? syscall::Number::write
-                                                                                               : syscall::Number::read),
-                                 {static_cast<uptr>(t[0]), static_cast<uptr>(t[1] & Codec::word_mask),
-                                  static_cast<uptr>(t[2] & Codec::word_mask), 0, 0, 0}};
+                hw::Syscall call{
+                    static_cast<uptr>(
+                        unix_operation == lu::UnixPathCall::sendto ? syscall::Number::write : syscall::Number::read
+                    ),
+                    {static_cast<uptr>(t[0]),
+                     static_cast<uptr>(t[1] & Codec::word_mask),
+                     static_cast<uptr>(t[2] & Codec::word_mask),
+                     0,
+                     0,
+                     0}
+                };
                 return native(call, complete);
             }
         }
-        const auto run = [&]() -> i64 {
-            return native::unix_pathname<Profile>(kernel.posix(), kernel.scheduler(), *process,
-                unix_operation, first.value().arguments,
-                [&](std::array<u64, 6>) -> Result<std::array<u64, 6>> {
-                    auto copied = Bridge::decode_call_copying_stack(frame, count,
-                        [&](uptr address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); });
-                    if (!copied) return copied.status();
+        const auto run = [&]() -> i64
+        {
+            return native::unix_pathname<Profile>(
+                kernel.posix(),
+                kernel.scheduler(),
+                *process,
+                unix_operation,
+                first.value().arguments,
+                [&](std::array<u64, 6>) -> Result<std::array<u64, 6>>
+                {
+                    auto copied = Bridge::decode_call_copying_stack(
+                        frame,
+                        count,
+                        [&](uptr address, std::span<u8> bytes)
+                        { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+                    );
+                    if (!copied)
+                    {
+                        return copied.status();
+                    }
                     return copied.value().arguments;
                 },
-                [&](u64 address, std::span<u8> bytes) { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
-                [&](u64 address, std::span<const u8> bytes) { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
-                [&](u64 address, usize length) { return uaccess::user_range(space, static_cast<uptr>(address), length, true); });
+                [&](u64 address, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                [&](u64 address, std::span<const u8> bytes)
+                { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+                [&](u64 address, usize length)
+                { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
+            );
         };
-        return native::run_unix_path_call(kernel.scheduler(), *process, unix_operation, first.value().arguments[0],
-                                          dontwait, complete, run);
+        return native::run_unix_path_call(
+            kernel.scheduler(),
+            *process,
+            unix_operation,
+            first.value().arguments[0],
+            dontwait,
+            complete,
+            run
+        );
     }
     const auto snapshot = Bridge::snapshot(frame);
     const u64 number = snapshot.integer[Codec::profile.number_register];
@@ -356,9 +537,9 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     const bool memfd_create = number == Memfd::number;
     const bool direct_socketpair = number == Sockets::numbers.direct;
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
-    const bool legacy_socketcall = Sockets::numbers.legacy_socketcall &&
-                                   number == Sockets::numbers.legacy_socketcall;
-    auto is = [&](Operation operation) {
+    const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
+    auto is = [&](Operation operation)
+    {
         const auto expected = Codec::syscall_number(operation);
         return expected && number == *expected;
     };
@@ -366,64 +547,103 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     {
         using D = lu::DesktopCodec<Profile>;
         auto named = [&](u32 call) { return D::available(call) && number == call; };
-        const bool timer_call = named(D::timerfd_create) || named(D::timerfd_settime) || named(D::timerfd_gettime) ||
-                                named(D::timerfd_settime64) || named(D::timerfd_gettime64);
+        const bool timer_call = named(D::timerfd_create) || named(D::timerfd_settime) || named(D::timerfd_gettime)
+                                || named(D::timerfd_settime64) || named(D::timerfd_gettime64);
         const bool signal_call = named(D::signalfd) || named(D::signalfd4);
-        if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait) ||
-            named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap) ||
-            timer_call || signal_call)
+        if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait)
+            || named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap)
+            || timer_call || signal_call)
         {
-            const auto *thread = kernel.scheduler().current_thread();
-            if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running) return -22;
-            const usize arguments = named(D::epoll_pwait) ? 6 : named(D::mremap) ? 5 :
-                (named(D::epoll_ctl) || named(D::epoll_wait) || named(D::timerfd_settime) ||
-                 named(D::timerfd_settime64) || named(D::signalfd4)) ? 4 :
-                named(D::signalfd) ? 3 :
-                (named(D::flock) || named(D::eventfd2) || named(D::timerfd_create) || named(D::timerfd_gettime) ||
-                 named(D::timerfd_gettime64)) ? 2 : 1;
-            auto decoded_desktop = Bridge::decode_call_copying_stack(frame, arguments,
-                [&](uptr address, std::span<u8> destination) {
-                    return uaccess::copy_from_user(space, destination.data(), address, destination.size());
-                });
-            if (!decoded_desktop) return -14;
-            const auto &d = decoded_desktop.value().arguments;
+            const auto* thread = kernel.scheduler().current_thread();
+            if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running)
+            {
+                return -22;
+            }
+            const usize arguments = named(D::epoll_pwait) ? 6
+                                    : named(D::mremap)    ? 5
+                                    : (named(D::epoll_ctl) || named(D::epoll_wait) || named(D::timerfd_settime)
+                                       || named(D::timerfd_settime64) || named(D::signalfd4))
+                                        ? 4
+                                    : named(D::signalfd) ? 3
+                                    : (named(D::flock) || named(D::eventfd2) || named(D::timerfd_create)
+                                       || named(D::timerfd_gettime) || named(D::timerfd_gettime64))
+                                        ? 2
+                                        : 1;
+            auto decoded_desktop = Bridge::decode_call_copying_stack(
+                frame,
+                arguments,
+                [&](uptr address, std::span<u8> destination)
+                { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+            );
+            if (!decoded_desktop)
+            {
+                return -14;
+            }
+            const auto& d = decoded_desktop.value().arguments;
             const auto int_argument = [&](usize index) { return static_cast<i32>(static_cast<u32>(d[index])); };
-            const auto load = [&](std::span<const u8> bytes) {
+            const auto load = [&](std::span<const u8> bytes)
+            {
                 u64 value{};
                 for (usize i = 0; i < bytes.size(); ++i)
+                {
                     value |= u64{bytes[i]} << (8 * (Codec::profile.big_endian ? bytes.size() - 1 - i : i));
+                }
                 return value;
             };
             if (named(D::epoll_create))
+            {
                 return int_argument(0) <= 0 ? -22 : native::desktop_epoll_create(kernel, pid, false);
+            }
             if (named(D::epoll_create1))
             {
                 const auto flags = static_cast<u32>(d[0]);
-                if (flags & ~D::cloexec) return -22;
+                if (flags & ~D::cloexec)
+                {
+                    return -22;
+                }
                 return native::desktop_epoll_create(kernel, pid, (flags & D::cloexec) != 0);
             }
             if (named(D::epoll_ctl))
             {
                 const auto operation = static_cast<u32>(d[1]);
                 if (operation != D::epoll_ctl_add && operation != D::epoll_ctl_del && operation != D::epoll_ctl_mod)
+                {
                     return -22;
+                }
                 u32 events{};
                 u64 data{};
                 if (operation != D::epoll_ctl_del)
                 {
                     std::array<u8, 16> record{};
-                    if (!uaccess::copy_from_user(space, record.data(), static_cast<uptr>(d[3] & Codec::word_mask),
-                                                 D::event_bytes))
+                    if (!uaccess::copy_from_user(
+                            space,
+                            record.data(),
+                            static_cast<uptr>(d[3] & Codec::word_mask),
+                            D::event_bytes
+                        ))
+                    {
                         return -14;
+                    }
                     events = static_cast<u32>(load(std::span<const u8>{record}.first(4)));
                     data = load(std::span<const u8>{record}.subspan(D::data_offset, 8));
                 }
-                return native::desktop_epoll_control(kernel, pid, int_argument(0), operation, int_argument(2), events, data);
+                return native::desktop_epoll_control(
+                    kernel,
+                    pid,
+                    int_argument(0),
+                    operation,
+                    int_argument(2),
+                    events,
+                    data
+                );
             }
             if (named(D::epoll_wait) || named(D::epoll_pwait))
             {
                 const auto capacity = int_argument(2);
-                if (capacity <= 0) return -22;
+                if (capacity <= 0)
+                {
+                    return -22;
+                }
                 native::PollRequest request{};
                 request.output = static_cast<uptr>(d[1] & Codec::word_mask);
                 request.big_endian = Codec::profile.big_endian;
@@ -434,21 +654,41 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 {
                     using Poll = lu::PollCodec<Profile>;
                     auto now = arch::monotonic_nanoseconds();
-                    if (!now) return -syscall::ErrnoMapper::errno_for(now.status());
-                    const auto end = Poll::end_time(now.value(), {milliseconds / 1000, (milliseconds % 1000) * 1000000});
+                    if (!now)
+                    {
+                        return -syscall::ErrnoMapper::errno_for(now.status());
+                    }
+                    const auto end =
+                        Poll::end_time(now.value(), {milliseconds / 1000, (milliseconds % 1000) * 1000000});
                     const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
-                    request.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
+                    request.timeout = {
+                        static_cast<i64>(deadline / 1000000000),
+                        static_cast<i64>(deadline % 1000000000)
+                    };
                     request.absolute = true;
                 }
                 native::PollSignalMaskScope mask_scope{kernel, pid, complete};
                 if (named(D::epoll_pwait) && (d[4] & Codec::word_mask))
                 {
                     using Mask = native::SignalMaskCodec<Profile>;
-                    if ((d[5] & Codec::word_mask) != Mask::bytes) return -22;
+                    if ((d[5] & Codec::word_mask) != Mask::bytes)
+                    {
+                        return -22;
+                    }
                     std::array<std::byte, Mask::bytes> mask{};
-                    if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(d[4] & Codec::word_mask), mask.size()))
+                    if (!uaccess::copy_from_user(
+                            space,
+                            mask.data(),
+                            static_cast<uptr>(d[4] & Codec::word_mask),
+                            mask.size()
+                        ))
+                    {
                         return -14;
-                    if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result) return result;
+                    }
+                    if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result)
+                    {
+                        return result;
+                    }
                 }
                 native::EpollOutput layout{};
                 layout.capacity = static_cast<u32>(capacity);
@@ -457,244 +697,581 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
                 return native::desktop_epoll_wait(kernel, pid, int_argument(0), request, layout, complete);
             }
             if (named(D::eventfd))
+            {
                 return native::desktop_eventfd(kernel, pid, static_cast<u32>(d[0]), false, false, false);
+            }
             if (named(D::eventfd2))
             {
                 const auto flags = static_cast<u32>(d[1]);
-                if (flags & ~(D::cloexec | D::nonblock | D::efd_semaphore)) return -22;
-                return native::desktop_eventfd(kernel, pid, static_cast<u32>(d[0]), (flags & D::cloexec) != 0,
-                                               (flags & D::nonblock) != 0, (flags & D::efd_semaphore) != 0);
+                if (flags & ~(D::cloexec | D::nonblock | D::efd_semaphore))
+                {
+                    return -22;
+                }
+                return native::desktop_eventfd(
+                    kernel,
+                    pid,
+                    static_cast<u32>(d[0]),
+                    (flags & D::cloexec) != 0,
+                    (flags & D::nonblock) != 0,
+                    (flags & D::efd_semaphore) != 0
+                );
             }
             if (named(D::flock))
             {
                 const auto operation = static_cast<u32>(d[1]);
                 const u32 kind = operation & ~D::lock_nb;
-                if (kind != D::lock_sh && kind != D::lock_ex && kind != D::lock_un) return -22;
-                return native::desktop_flock(kernel, pid, int_argument(0), kind, (operation & D::lock_nb) != 0, complete);
+                if (kind != D::lock_sh && kind != D::lock_ex && kind != D::lock_un)
+                {
+                    return -22;
+                }
+                return native::desktop_flock(
+                    kernel,
+                    pid,
+                    int_argument(0),
+                    kind,
+                    (operation & D::lock_nb) != 0,
+                    complete
+                );
             }
             if (timer_call)
             {
                 using Timer = lu::TimerCodec<Profile>;
-                const auto format = Codec::profile.word_bytes == 8 || named(D::timerfd_settime64) ||
-                        named(D::timerfd_gettime64)
-                    ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+                const auto format =
+                    Codec::profile.word_bytes == 8 || named(D::timerfd_settime64) || named(D::timerfd_gettime64)
+                        ? lu::TimeFormat::kernel_timespec
+                        : lu::TimeFormat::legacy_timespec;
                 const usize record = Timer::itimerspec_bytes(format);
                 if (named(D::timerfd_create))
                 {
                     const auto flags = static_cast<u32>(d[1]);
-                    if (flags & ~(D::cloexec | D::nonblock)) return -22;
-                    return native::desktop_timerfd_create(kernel, pid, int_argument(0), (flags & D::cloexec) != 0,
-                                                          (flags & D::nonblock) != 0);
+                    if (flags & ~(D::cloexec | D::nonblock))
+                    {
+                        return -22;
+                    }
+                    return native::desktop_timerfd_create(
+                        kernel,
+                        pid,
+                        int_argument(0),
+                        (flags & D::cloexec) != 0,
+                        (flags & D::nonblock) != 0
+                    );
                 }
                 std::array<u8, 32> bytes{};
                 u64 value_ns{}, interval_ns{};
                 i64 result{};
-                const auto output = static_cast<uptr>(d[named(D::timerfd_gettime) || named(D::timerfd_gettime64) ? 1 : 3] &
-                                                      Codec::word_mask);
+                const auto output = static_cast<uptr>(
+                    d[named(D::timerfd_gettime) || named(D::timerfd_gettime64) ? 1 : 3] & Codec::word_mask
+                );
                 if (named(D::timerfd_gettime) || named(D::timerfd_gettime64))
+                {
                     result = native::desktop_timerfd_gettime(kernel, pid, int_argument(0), value_ns, interval_ns);
+                }
                 else
                 {
                     const auto flags = static_cast<u32>(d[1]);
-                    if (flags & ~(D::tfd_timer_abstime | D::tfd_timer_cancel_on_set)) return -22;
+                    if (flags & ~(D::tfd_timer_abstime | D::tfd_timer_cancel_on_set))
+                    {
+                        return -22;
+                    }
                     // TFD_TIMER_CANCEL_ON_SET needs an absolute CLOCK_REALTIME timer.
-                    if (flags & D::tfd_timer_cancel_on_set) return -22;
-                    if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(d[2] & Codec::word_mask), record))
+                    if (flags & D::tfd_timer_cancel_on_set)
+                    {
+                        return -22;
+                    }
+                    if (!uaccess::copy_from_user(
+                            space,
+                            bytes.data(),
+                            static_cast<uptr>(d[2] & Codec::word_mask),
+                            record
+                        ))
+                    {
                         return -14;
+                    }
                     auto setting = Timer::decode_itimerspec(std::span<const u8>{bytes}.first(record), format);
-                    if (!setting) return -22;
+                    if (!setting)
+                    {
+                        return -22;
+                    }
                     u64 old_value{}, old_interval{};
-                    result = native::desktop_timerfd_settime(kernel, pid, int_argument(0),
-                                                             (flags & D::tfd_timer_abstime) != 0, setting.value().value,
-                                                             setting.value().interval, old_value, old_interval);
+                    result = native::desktop_timerfd_settime(
+                        kernel,
+                        pid,
+                        int_argument(0),
+                        (flags & D::tfd_timer_abstime) != 0,
+                        setting.value().value,
+                        setting.value().interval,
+                        old_value,
+                        old_interval
+                    );
                     value_ns = old_value;
                     interval_ns = old_interval;
-                    if (!output) return result;
+                    if (!output)
+                    {
+                        return result;
+                    }
                 }
-                if (result) return result;
+                if (result)
+                {
+                    return result;
+                }
                 bytes = {};
                 if (!Timer::encode_itimerspec(std::span<u8>{bytes}.first(record), format, {interval_ns, value_ns}))
+                {
                     return -22;
+                }
                 return uaccess::copy_to_user(space, output, bytes.data(), record) ? 0 : -14;
             }
             if (signal_call)
             {
                 using Mask = native::SignalMaskCodec<Profile>;
                 const auto flags = named(D::signalfd4) ? static_cast<u32>(d[3]) : 0u;
-                if (flags & ~(D::cloexec | D::nonblock)) return -22;
-                if ((d[2] & Codec::word_mask) != Mask::bytes) return -22;
+                if (flags & ~(D::cloexec | D::nonblock))
+                {
+                    return -22;
+                }
+                if ((d[2] & Codec::word_mask) != Mask::bytes)
+                {
+                    return -22;
+                }
                 std::array<std::byte, Mask::bytes> mask{};
-                if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(d[1] & Codec::word_mask), mask.size()))
+                if (!uaccess::copy_from_user(
+                        space,
+                        mask.data(),
+                        static_cast<uptr>(d[1] & Codec::word_mask),
+                        mask.size()
+                    ))
+                {
                     return -14;
-                return native::desktop_signalfd(kernel, pid, int_argument(0), Mask::sanitize(Mask::decode(mask)),
-                                                (flags & D::cloexec) != 0, (flags & D::nonblock) != 0);
+                }
+                return native::desktop_signalfd(
+                    kernel,
+                    pid,
+                    int_argument(0),
+                    Mask::sanitize(Mask::decode(mask)),
+                    (flags & D::cloexec) != 0,
+                    (flags & D::nonblock) != 0
+                );
             }
             // mremap: MREMAP_MAYMOVE only (FIXED and DONTUNMAP are refused).
             const auto flags = static_cast<u32>(d[3]);
-            if (flags & ~D::mremap_maymove) return -22;
-            return native::desktop_mremap(kernel, pid, static_cast<uptr>(d[0] & Codec::word_mask),
-                                          static_cast<usize>(d[1] & Codec::word_mask),
-                                          static_cast<usize>(d[2] & Codec::word_mask), (flags & D::mremap_maymove) != 0);
+            if (flags & ~D::mremap_maymove)
+            {
+                return -22;
+            }
+            return native::desktop_mremap(
+                kernel,
+                pid,
+                static_cast<uptr>(d[0] & Codec::word_mask),
+                static_cast<usize>(d[1] & Codec::word_mask),
+                static_cast<usize>(d[2] & Codec::word_mask),
+                (flags & D::mremap_maymove) != 0
+            );
         }
     }
     std::optional<lu::StatCall> stat_call;
-    if (is(Operation::statx)) stat_call = lu::StatCall::statx;
+    if (is(Operation::statx))
+    {
+        stat_call = lu::StatCall::statx;
+    }
     if constexpr (lu::StatCodec<Profile>::has_kernel_stat)
     {
-        if (is(Operation::fstat)) stat_call = lu::StatCall::fstat;
-        else if (is(Operation::newfstatat)) stat_call = lu::StatCall::newfstatat;
+        if (is(Operation::fstat))
+        {
+            stat_call = lu::StatCall::fstat;
+        }
+        else if (is(Operation::newfstatat))
+        {
+            stat_call = lu::StatCall::newfstatat;
+        }
         if constexpr (Profile == lu::Profile::x86_64)
         {
-            if (is(Operation::stat)) stat_call = lu::StatCall::stat;
-            else if (is(Operation::lstat)) stat_call = lu::StatCall::lstat;
+            if (is(Operation::stat))
+            {
+                stat_call = lu::StatCall::stat;
+            }
+            else if (is(Operation::lstat))
+            {
+                stat_call = lu::StatCall::lstat;
+            }
         }
     }
     if (stat_call)
     {
         // Capture the saved frame, O32 stack word and pathname together before
         // another dispatcher branch can decode or reread user memory.
-        auto captured = native::OwnedStatRequest<Profile>::capture(frame,
-            [&](uptr address, std::span<u8> destination) -> Status {
-                return uaccess::copy_from_user(space, destination.data(), address, destination.size());
-            },
-            [&](u64 address, FixedString<256> &path) -> Status {
-                return copy_pathname(space, static_cast<uptr>(address), path);
-            });
-        if (!captured) return -syscall::ErrnoMapper::errno_for(captured.status());
+        auto captured = native::OwnedStatRequest<Profile>::capture(
+            frame,
+            [&](uptr address, std::span<u8> destination) -> Status
+            { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); },
+            [&](u64 address, FixedString<256>& path) -> Status
+            { return copy_pathname(space, static_cast<uptr>(address), path); }
+        );
+        if (!captured)
+        {
+            return -syscall::ErrnoMapper::errno_for(captured.status());
+        }
         auto payload = captured.value().take();
-        if (!payload) return -syscall::ErrnoMapper::errno_for(payload.status());
+        if (!payload)
+        {
+            return -syscall::ErrnoMapper::errno_for(payload.status());
+        }
         return payload.value().execute_synchronous(
-            [&](lu::StatRequest request, std::string_view path) -> Result<posix::FileStatus> {
+            [&](lu::StatRequest request, std::string_view path) -> Result<posix::FileStatus>
+            {
                 if (request.direct_fd || (path.empty() && request.fd != posix::at_FDCWD))
                 {
-                    const auto *slot = process->fd_table().entry(request.fd);
-                    const auto *description = slot && slot->used
-                        ? kernel.scheduler().open_description(slot->description) : nullptr;
+                    const auto* slot = process->fd_table().entry(request.fd);
+                    const auto* description =
+                        slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
                     if (!description || !description->used)
+                    {
                         return Status::bad_descriptor("Linux fstat descriptor is not live");
+                    }
                     return kernel.posix().fstat(request.fd);
                 }
                 return kernel.posix().statat(request.fd, path, request.flags);
             },
-            [&](u64 address, usize length) -> bool {
-                return uaccess::user_range(space, static_cast<uptr>(address), length, true);
-            },
-            [&](u64 address, std::span<const u8> bytes) -> Status {
-                return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-            });
+            [&](u64 address, usize length) -> bool
+            { return uaccess::user_range(space, static_cast<uptr>(address), length, true); },
+            [&](u64 address, std::span<const u8> bytes) -> Status
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+        );
     }
     std::optional<lu::ChmodCall> chmod_call;
-    if (is(Operation::chmod)) chmod_call = lu::ChmodCall::chmod;
-    else if (is(Operation::fchmod)) chmod_call = lu::ChmodCall::fchmod;
-    else if (is(Operation::fchmodat)) chmod_call = lu::ChmodCall::fchmodat;
-    else if (is(Operation::fchmodat2)) chmod_call = lu::ChmodCall::fchmodat2;
+    if (is(Operation::chmod))
+    {
+        chmod_call = lu::ChmodCall::chmod;
+    }
+    else if (is(Operation::fchmod))
+    {
+        chmod_call = lu::ChmodCall::fchmod;
+    }
+    else if (is(Operation::fchmodat))
+    {
+        chmod_call = lu::ChmodCall::fchmodat;
+    }
+    else if (is(Operation::fchmodat2))
+    {
+        chmod_call = lu::ChmodCall::fchmodat2;
+    }
     std::optional<lu::AccessCall> access_call;
-    if (is(Operation::access)) access_call = lu::AccessCall::access;
-    else if (is(Operation::faccessat)) access_call = lu::AccessCall::faccessat;
-    else if (is(Operation::faccessat2)) access_call = lu::AccessCall::faccessat2;
+    if (is(Operation::access))
+    {
+        access_call = lu::AccessCall::access;
+    }
+    else if (is(Operation::faccessat))
+    {
+        access_call = lu::AccessCall::faccessat;
+    }
+    else if (is(Operation::faccessat2))
+    {
+        access_call = lu::AccessCall::faccessat2;
+    }
     const auto credential_call = linux_credentials::select<Profile>(number);
     if (credential_call || access_call || is(Operation::ioctl))
     {
         // An exported adapter caller cannot select another PCB merely by
         // supplying its PID. Bind identity access before decoding user memory.
-        const auto *thread = kernel.scheduler().current_thread();
+        const auto* thread = kernel.scheduler().current_thread();
         if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running)
+        {
             return -22;
+        }
     }
     usize count = 0;
-    if (credential_call) count = credential_call->arguments;
-    else if (access_call) count = lu::AccessCallAdapter<Profile>::argument_count(*access_call);
-    else if (direct_socketpair) count = 4;
-    else if (direct_message) count = 3;
-    else if (legacy_socketcall) count = 2;
-    else if (chmod_call) count = lu::ChmodCallAdapter<Profile>::argument_count(*chmod_call);
-    else if (is(Operation::fork) || is(Operation::getpid) || is(Operation::getppid) || is(Operation::gettid) ||
-        is(Operation::getpgrp) || is(Operation::setsid) ||
-        is(Operation::getuid) || is(Operation::geteuid) || is(Operation::getgid) || is(Operation::getegid) ||
-        is(Operation::getuid32) || is(Operation::geteuid32) || is(Operation::getgid32) || is(Operation::getegid32))
-        count = 0;
-    else if (is(Operation::ioctl)) count = 3;
-    else if (is(Operation::getpgid) || is(Operation::getsid)) count = 1;
-    else if (is(Operation::setpgid)) count = 2;
-    else if (is(Operation::pread64) || is(Operation::pwrite64))
-        count = Codec::profile.word_bytes == 8 ? 4 : (Codec::profile.aligned_64bit_pairs ? 6 : 5);
-    else if (is(Operation::ftruncate) || is(Operation::ftruncate64) ||
-             is(Operation::truncate) || is(Operation::truncate64))
-        count = Codec::profile.word_bytes == 8 ? 2 :
-            ((is(Operation::ftruncate64) || is(Operation::truncate64)) ?
-                 (Codec::profile.aligned_64bit_pairs ? 4 : 3) : 2);
-    else if (is(Operation::select) || is(Operation::_newselect))
-        count = lu::SelectCodec<Profile>::old_select && is(Operation::select) ? 1 : 5;
-    else if (is(Operation::pselect6) || is(Operation::pselect6_time64)) count = 6;
-    else if (is(Operation::futex) || is(Operation::futex_time64)) count = 4;
-    else if (is(Operation::set_robust_list)) count = 2;
-    else if (is(Operation::get_robust_list)) count = 3;
-    else if (is(Operation::rt_sigprocmask)) count = 4;
-    else if (is(Operation::poll)) count = 3;
-    else if (is(Operation::getdents64)) count = 3;
-    else if (is(Operation::clock_settime) || is(Operation::clock_settime32) || is(Operation::clock_settime64)) count = 2;
-    else if (is(Operation::umask)) count = 1;
-    else if (is(Operation::mkdir)) count = 2;
-    else if (is(Operation::mkdirat)) count = 3;
-    else if (is(Operation::unlink) || is(Operation::rmdir)) count = 1;
-    else if (is(Operation::unlinkat)) count = 3;
-    else if (is(Operation::rename)) count = 2;
-    else if (is(Operation::renameat)) count = 4;
-    else if (is(Operation::renameat2)) count = 5;
-    else if (is(Operation::ppoll) || is(Operation::ppoll_time64)) count = 5;
-    else if (is(Operation::lseek)) count = 3;
-    else if (is(Operation::_llseek)) count = 5;
-    else if (is(Operation::clone)) count = 2;
-    else if (is(Operation::execve)) count = 3;
-    else if (is(Operation::wait4)) count = 4;
-    else if (is(Operation::waitid)) count = 5;
-    else if (is(Operation::chdir) || is(Operation::fchdir)) count = 1;
-    else if (is(Operation::getcwd) || (is(Operation::nanosleep) || is(Operation::nanosleep_time32))) count = 2;
-    else if ((is(Operation::clock_nanosleep) || is(Operation::clock_nanosleep_time32)) || is(Operation::clock_nanosleep_time64)) count = 4;
-    else if ((is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64)) count = 2;
-    else if (is(Operation::readlink)) count = 3;
-    else if (is(Operation::readlinkat)) count = 4;
-    else if (is(Operation::pipe)) count = lu::PipeCodec<Profile>::register_pair ? 0 : 1;
-    else if (is(Operation::pipe2)) count = 2;
-    else if (is(Operation::dup)) count = 1;
-    else if (is(Operation::dup2)) count = 2;
-    else if (is(Operation::dup3) || is(Operation::fcntl) || is(Operation::fcntl64)) count = 3;
-    else if (is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev) ||
-        is(Operation::getrandom) ||
-        is(Operation::mprotect))
-        count = 3;
-    else if (is(Operation::brk) || is(Operation::fsync) || is(Operation::fdatasync) || is(Operation::close) || is(Operation::exit) ||
-             is(Operation::exit_group) || is(Operation::set_tid_address) || is(Operation::set_thread_area) ||
-             is(Operation::arm_set_tls))
-        count = 1;
-    else if (is(Operation::munmap) || is(Operation::arch_prctl) || is(Operation::clock_gettime) ||
-             is(Operation::clock_gettime32) || is(Operation::clock_gettime64))
-        count = 2;
-    else if (is(Operation::open)) count = 3;
-    else if (is(Operation::creat) || memfd_create) count = 2;
-    else if (is(Operation::openat))
+    if (credential_call)
+    {
+        count = credential_call->arguments;
+    }
+    else if (access_call)
+    {
+        count = lu::AccessCallAdapter<Profile>::argument_count(*access_call);
+    }
+    else if (direct_socketpair)
+    {
         count = 4;
-    else if (is(Operation::mmap2) || (Profile != lu::Profile::i386 && is(Operation::mmap)))
-        count = 6;
-    else if (is(Operation::vfork)) count = 0;
-    else if (is(Operation::uname) || is(Operation::sysinfo)) count = 1;
-    else if (is(Operation::sched_getaffinity) || is(Operation::sched_setaffinity) || is(Operation::getcpu)) count = 3;
-    else if (is(Operation::link) || is(Operation::symlink)) count = 2;
-    else if (is(Operation::symlinkat) || is(Operation::chown) || is(Operation::lchown) || is(Operation::fchown) ||
-             is(Operation::chown32) || is(Operation::lchown32) || is(Operation::fchown32))
+    }
+    else if (direct_message)
+    {
         count = 3;
-    else if (is(Operation::linkat) || is(Operation::fchownat)) count = 5;
-    else if (is(Operation::utimensat) || is(Operation::utimensat_time64)) count = 4;
-    else if (Codec::profile.word_bytes == 8 && (is(Operation::statfs) || is(Operation::fstatfs))) count = 2;
-    else if (Codec::profile.word_bytes == 4 && (is(Operation::statfs64) || is(Operation::fstatfs64))) count = 3;
+    }
+    else if (legacy_socketcall)
+    {
+        count = 2;
+    }
+    else if (chmod_call)
+    {
+        count = lu::ChmodCallAdapter<Profile>::argument_count(*chmod_call);
+    }
+    else if (
+        is(Operation::fork) || is(Operation::getpid) || is(Operation::getppid) || is(Operation::gettid)
+        || is(Operation::getpgrp) || is(Operation::setsid) || is(Operation::getuid) || is(Operation::geteuid)
+        || is(Operation::getgid) || is(Operation::getegid) || is(Operation::getuid32) || is(Operation::geteuid32)
+        || is(Operation::getgid32) || is(Operation::getegid32)
+    )
+    {
+        count = 0;
+    }
+    else if (is(Operation::ioctl))
+    {
+        count = 3;
+    }
+    else if (is(Operation::getpgid) || is(Operation::getsid))
+    {
+        count = 1;
+    }
+    else if (is(Operation::setpgid))
+    {
+        count = 2;
+    }
+    else if (is(Operation::pread64) || is(Operation::pwrite64))
+    {
+        count = Codec::profile.word_bytes == 8 ? 4 : (Codec::profile.aligned_64bit_pairs ? 6 : 5);
+    }
+    else if (
+        is(Operation::ftruncate) || is(Operation::ftruncate64) || is(Operation::truncate) || is(Operation::truncate64)
+    )
+    {
+        count = Codec::profile.word_bytes == 8 ? 2
+                                               : ((is(Operation::ftruncate64) || is(Operation::truncate64))
+                                                      ? (Codec::profile.aligned_64bit_pairs ? 4 : 3)
+                                                      : 2);
+    }
+    else if (is(Operation::select) || is(Operation::_newselect))
+    {
+        count = lu::SelectCodec<Profile>::old_select && is(Operation::select) ? 1 : 5;
+    }
+    else if (is(Operation::pselect6) || is(Operation::pselect6_time64))
+    {
+        count = 6;
+    }
+    else if (is(Operation::futex) || is(Operation::futex_time64))
+    {
+        count = 4;
+    }
+    else if (is(Operation::set_robust_list))
+    {
+        count = 2;
+    }
+    else if (is(Operation::get_robust_list))
+    {
+        count = 3;
+    }
+    else if (is(Operation::rt_sigprocmask))
+    {
+        count = 4;
+    }
+    else if (is(Operation::poll))
+    {
+        count = 3;
+    }
+    else if (is(Operation::getdents64))
+    {
+        count = 3;
+    }
+    else if (is(Operation::clock_settime) || is(Operation::clock_settime32) || is(Operation::clock_settime64))
+    {
+        count = 2;
+    }
+    else if (is(Operation::umask))
+    {
+        count = 1;
+    }
+    else if (is(Operation::mkdir))
+    {
+        count = 2;
+    }
+    else if (is(Operation::mkdirat))
+    {
+        count = 3;
+    }
+    else if (is(Operation::unlink) || is(Operation::rmdir))
+    {
+        count = 1;
+    }
+    else if (is(Operation::unlinkat))
+    {
+        count = 3;
+    }
+    else if (is(Operation::rename))
+    {
+        count = 2;
+    }
+    else if (is(Operation::renameat))
+    {
+        count = 4;
+    }
+    else if (is(Operation::renameat2))
+    {
+        count = 5;
+    }
+    else if (is(Operation::ppoll) || is(Operation::ppoll_time64))
+    {
+        count = 5;
+    }
+    else if (is(Operation::lseek))
+    {
+        count = 3;
+    }
+    else if (is(Operation::_llseek))
+    {
+        count = 5;
+    }
+    else if (is(Operation::clone))
+    {
+        count = 2;
+    }
+    else if (is(Operation::execve))
+    {
+        count = 3;
+    }
+    else if (is(Operation::wait4))
+    {
+        count = 4;
+    }
+    else if (is(Operation::waitid))
+    {
+        count = 5;
+    }
+    else if (is(Operation::chdir) || is(Operation::fchdir))
+    {
+        count = 1;
+    }
+    else if (is(Operation::getcwd) || (is(Operation::nanosleep) || is(Operation::nanosleep_time32)))
+    {
+        count = 2;
+    }
+    else if (
+        (is(Operation::clock_nanosleep) || is(Operation::clock_nanosleep_time32))
+        || is(Operation::clock_nanosleep_time64)
+    )
+    {
+        count = 4;
+    }
+    else if ((is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
+    {
+        count = 2;
+    }
+    else if (is(Operation::readlink))
+    {
+        count = 3;
+    }
+    else if (is(Operation::readlinkat))
+    {
+        count = 4;
+    }
+    else if (is(Operation::pipe))
+    {
+        count = lu::PipeCodec<Profile>::register_pair ? 0 : 1;
+    }
+    else if (is(Operation::pipe2))
+    {
+        count = 2;
+    }
+    else if (is(Operation::dup))
+    {
+        count = 1;
+    }
+    else if (is(Operation::dup2))
+    {
+        count = 2;
+    }
+    else if (is(Operation::dup3) || is(Operation::fcntl) || is(Operation::fcntl64))
+    {
+        count = 3;
+    }
+    else if (
+        is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev)
+        || is(Operation::getrandom) || is(Operation::mprotect)
+    )
+    {
+        count = 3;
+    }
+    else if (
+        is(Operation::brk) || is(Operation::fsync) || is(Operation::fdatasync) || is(Operation::close)
+        || is(Operation::exit) || is(Operation::exit_group) || is(Operation::set_tid_address)
+        || is(Operation::set_thread_area) || is(Operation::arm_set_tls)
+    )
+    {
+        count = 1;
+    }
+    else if (
+        is(Operation::munmap) || is(Operation::arch_prctl) || is(Operation::clock_gettime)
+        || is(Operation::clock_gettime32) || is(Operation::clock_gettime64)
+    )
+    {
+        count = 2;
+    }
+    else if (is(Operation::open))
+    {
+        count = 3;
+    }
+    else if (is(Operation::creat) || memfd_create)
+    {
+        count = 2;
+    }
+    else if (is(Operation::openat))
+    {
+        count = 4;
+    }
+    else if (is(Operation::mmap2) || (Profile != lu::Profile::i386 && is(Operation::mmap)))
+    {
+        count = 6;
+    }
+    else if (is(Operation::vfork))
+    {
+        count = 0;
+    }
+    else if (is(Operation::uname) || is(Operation::sysinfo))
+    {
+        count = 1;
+    }
+    else if (is(Operation::sched_getaffinity) || is(Operation::sched_setaffinity) || is(Operation::getcpu))
+    {
+        count = 3;
+    }
+    else if (is(Operation::link) || is(Operation::symlink))
+    {
+        count = 2;
+    }
+    else if (
+        is(Operation::symlinkat) || is(Operation::chown) || is(Operation::lchown) || is(Operation::fchown)
+        || is(Operation::chown32) || is(Operation::lchown32) || is(Operation::fchown32)
+    )
+    {
+        count = 3;
+    }
+    else if (is(Operation::linkat) || is(Operation::fchownat))
+    {
+        count = 5;
+    }
+    else if (is(Operation::utimensat) || is(Operation::utimensat_time64))
+    {
+        count = 4;
+    }
+    else if (Codec::profile.word_bytes == 8 && (is(Operation::statfs) || is(Operation::fstatfs)))
+    {
+        count = 2;
+    }
+    else if (Codec::profile.word_bytes == 4 && (is(Operation::statfs64) || is(Operation::fstatfs64)))
+    {
+        count = 3;
+    }
     else
+    {
         return -38;
-    auto decoded = Bridge::decode_call_copying_stack(frame, count, [&](uptr address, std::span<u8> destination) {
-        return uaccess::copy_from_user(space, destination.data(), address, destination.size());
-    });
+    }
+    auto decoded = Bridge::decode_call_copying_stack(
+        frame,
+        count,
+        [&](uptr address, std::span<u8> destination)
+        { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+    );
     if (!decoded)
+    {
         return -14;
-    const auto &a = decoded.value().arguments;
+    }
+    const auto& a = decoded.value().arguments;
     if (is(Operation::ioctl))
     {
         // Display, input and seat nodes (docs/modules/display-input.md): the
@@ -702,97 +1279,148 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         // the same for both personalities; the native route answers.
         // A native module's file (docs/modules/module-files.md) takes the raw
         // request and argument word the same way; the module interprets them.
-        if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0])));
-            slot && slot->used)
-            if (const auto *open = kernel.scheduler().open_description(slot->description);
-                open && (open->module_file ||
-                         (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
+        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        {
+            if (const auto* open = kernel.scheduler().open_description(slot->description);
+                open
+                && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
             {
-                hw::Syscall call{static_cast<uptr>(syscall::Number::ioctl),
-                                 {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(static_cast<u32>(a[1])),
-                                  static_cast<uptr>(a[2] & Codec::word_mask), 0, 0, 0}};
+                hw::Syscall call{
+                    static_cast<uptr>(syscall::Number::ioctl),
+                    {static_cast<uptr>(static_cast<u32>(a[0])),
+                     static_cast<uptr>(static_cast<u32>(a[1])),
+                     static_cast<uptr>(a[2] & Codec::word_mask),
+                     0,
+                     0,
+                     0}
+                };
                 return native(call, complete);
             }
+        }
         using Ioctl = lu::TtyIoctlCodec<Profile>;
         using TerminalOperation = sched::ConsoleControlOperation;
         // Interface and routing requests on a UDP or TCP socket; on any other
         // descriptor they fall through to the terminal path (ENOTTY).
         if (const auto request = lu::interface_ioctl(a[1]))
         {
-            const auto *slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
-            const auto *description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            const auto* slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
+            const auto* description =
+                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
             // The interface is network service state: the request runs under
             // the network service gate (rank 13, class B: it copies user
             // memory), which a free ioctl does not hold otherwise (its family
             // is fd), as the link poller and the socket services do.
             const net::ServiceScope net_service;
-            if (description && description->references && (description->native_udp_handle || description->native_tcp_handle))
-                return native::linux_interface_ioctl<Profile>(kernel.network_interface(), process->credentials().euid == 0,
-                    *request, a[2] & Codec::word_mask,
-                    [&](u64 address, std::span<u8> bytes) {
-                        return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
-                    },
-                    [&](u64 address, std::span<const u8> bytes) {
-                        return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-                    });
+            if (description && description->references
+                && (description->native_udp_handle || description->native_tcp_handle))
+            {
+                return native::linux_interface_ioctl<Profile>(
+                    kernel.network_interface(),
+                    process->credentials().euid == 0,
+                    *request,
+                    a[2] & Codec::word_mask,
+                    [&](u64 address, std::span<u8> bytes)
+                    { return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                    [&](u64 address, std::span<const u8> bytes)
+                    { return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                );
+            }
         }
         std::optional<TerminalOperation> selected;
-        if (const auto operation = Ioctl::operation(a[1])) selected = static_cast<TerminalOperation>(*operation);
+        if (const auto operation = Ioctl::operation(a[1]))
+        {
+            selected = static_cast<TerminalOperation>(*operation);
+        }
         const auto fd = Ioctl::scalar_argument(a[0]);
         bool parked = false;
         const auto result = console_control::dispatch<Ioctl>(
-            fd, selected, a[2] & Codec::word_mask,
+            fd,
+            selected,
+            a[2] & Codec::word_mask,
             [&](i32 descriptor) { return kernel.posix().terminal_descriptor(descriptor); },
-            [&](const sched::TerminalSubject &subject, TerminalOperation operation) {
-                if (auto status = kernel.posix().terminal_check(subject, operation); !status) return status;
+            [&](const sched::TerminalSubject& subject, TerminalOperation operation)
+            {
+                if (auto status = kernel.posix().terminal_check(subject, operation); !status)
+                {
+                    return status;
+                }
                 return native::terminal_request_gate(kernel, pid, subject, operation, fd, parked);
             },
-            [&](u64 address, std::span<u8> bytes) {
-                return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
-            },
-            [&](const sched::TerminalSubject &subject, const sched::TerminalRequest &request) {
-                return kernel.posix().terminal_control(subject, request);
-            },
-            [&](u64 address, usize bytes) { return uaccess::user_range(space, static_cast<uptr>(address), bytes, true); },
-            [&](u64 address, std::span<const u8> bytes) {
-                return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-            });
+            [&](u64 address, std::span<u8> bytes)
+            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+            [&](const sched::TerminalSubject& subject, const sched::TerminalRequest& request)
+            { return kernel.posix().terminal_control(subject, request); },
+            [&](u64 address, usize bytes)
+            { return uaccess::user_range(space, static_cast<uptr>(address), bytes, true); },
+            [&](u64 address, std::span<const u8> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+        );
         native::terminal_request_done(kernel);
         // A job-control park re-dispatches this call; nothing is published.
-        if (parked) complete = false;
+        if (parked)
+        {
+            complete = false;
+        }
         return result;
     }
     if (direct_message || (legacy_socketcall && (a[0] == 16 || a[0] == 17)))
     {
-        const auto *caller = kernel.scheduler().current_thread();
-        if (!caller || caller->owner != pid || caller->state != sched::ProcessState::running) return -22;
+        const auto* caller = kernel.scheduler().current_thread();
+        if (!caller || caller->owner != pid || caller->state != sched::ProcessState::running)
+        {
+            return -22;
+        }
         std::array<u64, 3> arguments{};
         const bool receive = direct_message ? number == Messages::numbers.recvmsg : a[0] == 17;
         if (legacy_socketcall)
         {
-            if (!Messages::range(a[1], 12)) return -14;
+            if (!Messages::range(a[1], 12))
+            {
+                return -14;
+            }
             std::array<u8, 12> bytes{};
-            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), bytes.size())) return -14;
+            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), bytes.size()))
+            {
+                return -14;
+            }
             for (usize index = 0; index < arguments.size(); ++index)
+            {
                 arguments[index] = Messages::load(std::span<const u8>{bytes}.subspan(index * 4, 4));
+            }
         }
-        else for (usize index = 0; index < arguments.size(); ++index) arguments[index] = a[index];
-        return native::unix_message<Profile>(kernel.posix(), receive, arguments[0], arguments[1], arguments[2],
-            [&](u64 address, std::span<u8> bytes) {
-                return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
-            },
-            [&](u64 address, std::span<const u8> bytes) {
-                return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-            },
-            [&](u64 address, usize length) { return uaccess::user_range(space, static_cast<uptr>(address), length, true); });
+        else
+        {
+            for (usize index = 0; index < arguments.size(); ++index)
+            {
+                arguments[index] = a[index];
+            }
+        }
+        return native::unix_message<Profile>(
+            kernel.posix(),
+            receive,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            [&](u64 address, std::span<u8> bytes)
+            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+            [&](u64 address, std::span<const u8> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+            [&](u64 address, usize length)
+            { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
+        );
     }
     if (memfd_create)
     {
         auto flags = Memfd::decode_flags(static_cast<u32>(a[1]));
-        if (!flags) return -syscall::ErrnoMapper::errno_for(flags.status());
+        if (!flags)
+        {
+            return -syscall::ErrnoMapper::errno_for(flags.status());
+        }
         FixedString<256> name;
         if (auto copied = copy_pathname(space, static_cast<uptr>(a[0]), name); !copied)
+        {
             return -syscall::ErrnoMapper::errno_for(copied);
+        }
         auto created = kernel.posix().memfd_create(name.view(), flags.value());
         return created ? static_cast<i64>(created.value()) : -syscall::ErrnoMapper::errno_for(created.status());
     }
@@ -803,25 +1431,49 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         {
             // Linux socketcall selector 8 is SYS_SOCKETPAIR. Other selectors
             // remain unsupported and do not acquire socket resources.
-            if (a[0] != 8) return -38;
+            if (a[0] != 8)
+            {
+                return -38;
+            }
             std::array<u8, 16> bytes{};
             if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), bytes.size()))
+            {
                 return -14;
+            }
             for (usize item = 0; item < arguments.size(); ++item)
+            {
                 for (usize byte = 0; byte < 4; ++byte)
                 {
                     const usize shift = Codec::profile.big_endian ? 3 - byte : byte;
                     arguments[item] |= static_cast<u64>(bytes[item * 4 + byte]) << (8 * shift);
                 }
+            }
         }
         else
-            for (usize item = 0; item < arguments.size(); ++item) arguments[item] = a[item];
-        if (arguments[0] != 1) return -97; // AF_UNIX only.
+        {
+            for (usize item = 0; item < arguments.size(); ++item)
+            {
+                arguments[item] = a[item];
+            }
+        }
+        if (arguments[0] != 1)
+        {
+            return -97; // AF_UNIX only.
+        }
         auto flags = Sockets::decode_type(static_cast<u32>(arguments[1]));
-        if (!flags || arguments[1] > 0xffffffffu) return -22;
-        if (arguments[2] != 0) return -93; // Protocol zero selects the stream default.
+        if (!flags || arguments[1] > 0xffffffffu)
+        {
+            return -22;
+        }
+        if (arguments[2] != 0)
+        {
+            return -93; // Protocol zero selects the stream default.
+        }
         auto fds = kernel.posix().unix_socketpair(flags.value());
-        if (!fds) return -syscall::ErrnoMapper::errno_for(fds.status());
+        if (!fds)
+        {
+            return -syscall::ErrnoMapper::errno_for(fds.status());
+        }
         const auto encoded = lu::PipeCodec<Profile>::encode(fds.value());
         if (!uaccess::copy_to_user(space, static_cast<uptr>(arguments[3]), encoded.data(), encoded.size()))
         {
@@ -832,28 +1484,45 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         return 0;
     }
     if (credential_call)
-        return linux_credentials::dispatch<Profile>(*process, *credential_call, a,
-            [&](u64 address, std::span<const u8> bytes) {
-                return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-            });
+    {
+        return linux_credentials::dispatch<Profile>(
+            *process,
+            *credential_call,
+            a,
+            [&](u64 address, std::span<const u8> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+        );
+    }
     if (is(Operation::rt_sigprocmask))
     {
-        auto *thread = kernel.scheduler().current_thread();
-        if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running) return -22;
-        return native::update_signal_mask<Profile>(thread->native_signal_mask, static_cast<i32>(a[0]), a[1], a[2], a[3],
-            [&](u64 address, std::span<std::byte> bytes) {
-                return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size());
-            },
-            [&](u64 address, std::span<const std::byte> bytes) {
-                return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size());
-            });
+        auto* thread = kernel.scheduler().current_thread();
+        if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running)
+        {
+            return -22;
+        }
+        return native::update_signal_mask<Profile>(
+            thread->native_signal_mask,
+            static_cast<i32>(a[0]),
+            a[1],
+            a[2],
+            a[3],
+            [&](u64 address, std::span<std::byte> bytes)
+            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+            [&](u64 address, std::span<const std::byte> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+        );
     }
     if (is(Operation::set_robust_list) || is(Operation::get_robust_list))
+    {
         return robust_registration<Profile>(kernel, pid, is(Operation::set_robust_list), a);
-    auto shared = [&](syscall::Number operation) {
+    }
+    auto shared = [&](syscall::Number operation)
+    {
         hw::Syscall call{static_cast<uptr>(operation), {}};
         for (usize i = 0; i < call.arguments.size(); ++i)
+        {
             call.arguments[i] = static_cast<uptr>(a[i]);
+        }
         return native(call, complete);
     };
     if (is(Operation::futex) || is(Operation::futex_time64))
@@ -864,42 +1533,67 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
             const bool compare = (operation & 127U) == 4;
             // REQUEUE's fourth input is a scalar, never a timeout. Only
             // CMP_REQUEUE needs input six; WAIT/WAKE keep four-input decoding.
-            const auto tail = Bridge::decode_call_copying_stack(frame, compare ? 6 : 5,
-                [&](uptr address, std::span<u8> destination) {
-                    return uaccess::copy_from_user(space, destination.data(), address, destination.size());
-                });
-            if (!tail) return -14;
-            const auto &arguments = tail.value().arguments;
-            return native::futex_requeue(kernel, pid,
-                {static_cast<uptr>(arguments[0]), static_cast<uptr>(arguments[4]),
-                 static_cast<u32>(arguments[2]), static_cast<u32>(arguments[3]),
-                 compare ? static_cast<u32>(arguments[5]) : 0U, compare, Codec::profile.big_endian,
+            const auto tail = Bridge::decode_call_copying_stack(
+                frame,
+                compare ? 6 : 5,
+                [&](uptr address, std::span<u8> destination)
+                { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+            );
+            if (!tail)
+            {
+                return -14;
+            }
+            const auto& arguments = tail.value().arguments;
+            return native::futex_requeue(
+                kernel,
+                pid,
+                {static_cast<uptr>(arguments[0]),
+                 static_cast<uptr>(arguments[4]),
+                 static_cast<u32>(arguments[2]),
+                 static_cast<u32>(arguments[3]),
+                 compare ? static_cast<u32>(arguments[5]) : 0U,
+                 compare,
+                 Codec::profile.big_endian,
                  operation & 128 ? native::FutexKeyDomain::private_address_space
-                                 : native::FutexKeyDomain::anonymous_shared_operation});
+                                 : native::FutexKeyDomain::anonymous_shared_operation}
+            );
         }
         if (operation == 5 || operation == 133)
         {
             // Only WAKE_OP consumes the tail. O32 must copy its stacked words;
             // existing four-input WAIT/WAKE never inspect that unused stack.
-            const auto tail = Bridge::decode_call_copying_stack(frame, 6,
-                [&](uptr address, std::span<u8> destination) {
-                    return uaccess::copy_from_user(space, destination.data(), address, destination.size());
-                });
-            if (!tail) return -14;
-            const auto &arguments = tail.value().arguments;
-            return native::futex_wake_operation(kernel, pid,
-                {static_cast<uptr>(arguments[0]), static_cast<uptr>(arguments[4]),
-                 static_cast<u32>(arguments[2]), static_cast<u32>(arguments[3]),
-                 static_cast<u32>(arguments[5]), Codec::profile.big_endian,
+            const auto tail = Bridge::decode_call_copying_stack(
+                frame,
+                6,
+                [&](uptr address, std::span<u8> destination)
+                { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+            );
+            if (!tail)
+            {
+                return -14;
+            }
+            const auto& arguments = tail.value().arguments;
+            return native::futex_wake_operation(
+                kernel,
+                pid,
+                {static_cast<uptr>(arguments[0]),
+                 static_cast<uptr>(arguments[4]),
+                 static_cast<u32>(arguments[2]),
+                 static_cast<u32>(arguments[3]),
+                 static_cast<u32>(arguments[5]),
+                 Codec::profile.big_endian,
                  operation & 128 ? native::FutexKeyDomain::private_address_space
-                                 : native::FutexKeyDomain::anonymous_shared_operation});
+                                 : native::FutexKeyDomain::anonymous_shared_operation}
+            );
         }
         if (operation != 0 && operation != 1 && operation != 128 && operation != 129)
+        {
             return -38;
+        }
         native::FutexRequest request;
         request.operation = (operation & 1) == 0 ? native::FutexOperation::wait : native::FutexOperation::wake;
         request.domain = operation & 128 ? native::FutexKeyDomain::private_address_space
-                                        : native::FutexKeyDomain::anonymous_shared_operation;
+                                         : native::FutexKeyDomain::anonymous_shared_operation;
         request.address = static_cast<uptr>(a[0]);
         request.value = static_cast<u32>(a[2]);
         request.big_endian = Codec::profile.big_endian;
@@ -911,11 +1605,15 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
             std::array<u8, 16> bytes{};
             const auto size = Codec::timespec_size(format);
             if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[3]), size))
+            {
                 return -14;
+            }
             auto timeout = Codec::decode_timespec({bytes.data(), size}, format);
-            if (!timeout || timeout.value().seconds < 0 || timeout.value().nanoseconds < 0 ||
-                timeout.value().nanoseconds >= 1000000000)
+            if (!timeout || timeout.value().seconds < 0 || timeout.value().nanoseconds < 0
+                || timeout.value().nanoseconds >= 1000000000)
+            {
                 return -22;
+            }
             request.timeout = {timeout.value().seconds, timeout.value().nanoseconds};
             request.timed = true;
         }
@@ -923,25 +1621,31 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     }
     if (chmod_call)
     {
-        return lu::ChmodCallAdapter<Profile>::execute(*chmod_call, std::span{a}.first(count),
-            [&](u64 address, FixedString<256> &path) -> Status {
-                return copy_pathname(space, static_cast<uptr>(address), path);
-            },
-            [&](lu::ChmodRequest request, std::string_view path) -> fs::ModeChangeResult {
+        return lu::ChmodCallAdapter<Profile>::execute(
+            *chmod_call,
+            std::span{a}.first(count),
+            [&](u64 address, FixedString<256>& path) -> Status
+            { return copy_pathname(space, static_cast<uptr>(address), path); },
+            [&](lu::ChmodRequest request, std::string_view path) -> fs::ModeChangeResult
+            {
                 if (request.direct_fd)
+                {
                     return kernel.posix().change_mode_fd(request.fd, request.permissions);
+                }
                 return kernel.posix().change_mode_at(request.fd, path, request.permissions, request.flags);
-            });
+            }
+        );
     }
     if (access_call)
     {
-        return lu::AccessCallAdapter<Profile>::execute(*access_call, std::span{a}.first(count),
-            [&](u64 address, FixedString<256> &path) -> Status {
-                return copy_pathname(space, static_cast<uptr>(address), path);
-            },
-            [&](lu::AccessRequest request, std::string_view path) -> Status {
-                return kernel.posix().faccessat(request.fd, path, request.mode, request.flags);
-            });
+        return lu::AccessCallAdapter<Profile>::execute(
+            *access_call,
+            std::span{a}.first(count),
+            [&](u64 address, FixedString<256>& path) -> Status
+            { return copy_pathname(space, static_cast<uptr>(address), path); },
+            [&](lu::AccessRequest request, std::string_view path) -> Status
+            { return kernel.posix().faccessat(request.fd, path, request.mode, request.flags); }
+        );
     }
     if (is(Operation::umask))
     {
@@ -952,14 +1656,22 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
     // two output pointers. The common handlers encode one native word.
     if (is(Operation::sched_getaffinity) || is(Operation::sched_setaffinity) || is(Operation::getcpu))
     {
-        const auto native_number = is(Operation::getcpu) ? syscall::Number::getcpu
-            : is(Operation::sched_getaffinity) ? syscall::Number::sched_getaffinity : syscall::Number::sched_setaffinity;
+        const auto native_number = is(Operation::getcpu)              ? syscall::Number::getcpu
+                                   : is(Operation::sched_getaffinity) ? syscall::Number::sched_getaffinity
+                                                                      : syscall::Number::sched_setaffinity;
         hw::Syscall call{static_cast<uptr>(native_number), {}};
         if (is(Operation::getcpu))
+        {
             call.arguments = {static_cast<uptr>(a[0] & Codec::word_mask), static_cast<uptr>(a[1] & Codec::word_mask)};
+        }
         else
-            call.arguments = {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(static_cast<u32>(a[1])),
-                              static_cast<uptr>(a[2] & Codec::word_mask)};
+        {
+            call.arguments = {
+                static_cast<uptr>(static_cast<u32>(a[0])),
+                static_cast<uptr>(static_cast<u32>(a[1])),
+                static_cast<uptr>(a[2] & Codec::word_mask)
+            };
+        }
         return native(call, complete);
     }
     if (is(Operation::mkdir) || is(Operation::mkdirat))
@@ -967,7 +1679,10 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         const bool relative = is(Operation::mkdirat);
         FixedString<256> path;
         const auto copied = copy_pathname(space, static_cast<uptr>(a[relative ? 1 : 0]), path);
-        if (!copied) return -syscall::ErrnoMapper::errno_for(copied);
+        if (!copied)
+        {
+            return -syscall::ErrnoMapper::errno_for(copied);
+        }
         const auto dirfd = relative ? static_cast<i32>(static_cast<u32>(a[0])) : posix::at_FDCWD;
         // Linux umode_t is unsigned short; mkdir admits only rwx and sticky.
         // Common creation applies umask and parent setgid inheritance once.
@@ -982,90 +1697,148 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         const u32 requested = static_cast<u32>(a[2]);
         const usize capacity = requested < 4096 ? requested : 4096;
         usize written = 0;
-        auto result = kernel.posix().enumerate_directory<posix::DirectoryPolicy::linux>(fd,
-            [&](const fs::DirectoryEntry &entry, u64 cookie) -> Result<usize> {
+        auto result = kernel.posix().enumerate_directory<posix::DirectoryPolicy::linux>(
+            fd,
+            [&](const fs::DirectoryEntry& entry, u64 cookie) -> Result<usize>
+            {
                 const usize size = Directory::record_size(entry.name.view().size());
                 if (requested > 0x7fffffffU || size > capacity - written)
+                {
                     return Status::invalid_argument("Linux directory output count too small");
+                }
                 const uptr address = static_cast<uptr>(a[1]);
                 if (written > ~uptr{0} - address || !uaccess::user_range(space, address + written, size, true))
+                {
                     return Status::fault("Linux directory output range");
+                }
                 std::array<u8, Directory::capacity> bytes{};
                 auto encoded = Directory::encode(entry, cookie, bytes);
-                if (!encoded) return encoded.status();
+                if (!encoded)
+                {
+                    return encoded.status();
+                }
                 if (!uaccess::copy_to_user(space, address + written, bytes.data(), size))
+                {
                     return Status::fault("Linux directory output copy");
+                }
                 written += size;
                 return size;
-            });
+            }
+        );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }
     // The positioned, seek and clock bodies are shared with the free path.
     linux_file_io::ProcessAccess file_access{kernel.posix(), kernel.scheduler(), process->resources()};
     if (is(Operation::pwrite64))
-        if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
-            if (const auto *description = kernel.scheduler().open_description(slot->description);
+    {
+        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        {
+            if (const auto* description = kernel.scheduler().open_description(slot->description);
                 description && description->writable && description->control.kind == fs::ControlNodeKind::cpu_online)
-                return native::cpu_control_write(kernel, pid, description->control.index,
-                                                 static_cast<uptr>(a[1] & Codec::word_mask),
-                                                 static_cast<usize>(a[2] & Codec::word_mask), complete);
+            {
+                return native::cpu_control_write(
+                    kernel,
+                    pid,
+                    description->control.index,
+                    static_cast<uptr>(a[1] & Codec::word_mask),
+                    static_cast<usize>(a[2] & Codec::word_mask),
+                    complete
+                );
+            }
+        }
+    }
     // A native module's file (docs/modules/module-files.md): positioned I/O
     // and lseek go to the native calls, which ask the module (lseek is
     // noop_llseek there).
     if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
-        if (const auto *slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
-            if (const auto *open = kernel.scheduler().open_description(slot->description); open && open->module_file)
+    {
+        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        {
+            if (const auto* open = kernel.scheduler().open_description(slot->description); open && open->module_file)
             {
                 if (is(Operation::lseek) || is(Operation::_llseek))
                 {
                     const u32 whence = static_cast<u32>(a[is(Operation::_llseek) ? 4 : 2]);
-                    if (whence > 2) return -22;
+                    if (whence > 2)
+                    {
+                        return -22;
+                    }
                     if (is(Operation::_llseek))
                     {
                         const u64 position = 0;
-                        if (!uaccess::copy_to_user(space, static_cast<uptr>(a[3] & Codec::word_mask), &position,
-                                                   sizeof(position)))
+                        if (!uaccess::copy_to_user(
+                                space,
+                                static_cast<uptr>(a[3] & Codec::word_mask),
+                                &position,
+                                sizeof(position)
+                            ))
+                        {
                             return -14;
+                        }
                     }
                     return 0;
                 }
                 constexpr usize first = Codec::profile.aligned_64bit_pairs ? 4 : 3;
                 const auto offset = Codec::decode_argument64(decoded.value(), first);
-                if (!offset || static_cast<i64>(offset.value()) < 0) return -22;
-                hw::Syscall call{static_cast<uptr>(is(Operation::pwrite64) ? syscall::Number::pwrite64
-                                                                          : syscall::Number::pread64),
-                                 {static_cast<uptr>(static_cast<u32>(a[0])), static_cast<uptr>(a[1] & Codec::word_mask),
-                                  static_cast<uptr>(a[2] & Codec::word_mask), static_cast<uptr>(offset.value()), 0, 0}};
+                if (!offset || static_cast<i64>(offset.value()) < 0)
+                {
+                    return -22;
+                }
+                hw::Syscall call{
+                    static_cast<uptr>(is(Operation::pwrite64) ? syscall::Number::pwrite64 : syscall::Number::pread64),
+                    {static_cast<uptr>(static_cast<u32>(a[0])),
+                     static_cast<uptr>(a[1] & Codec::word_mask),
+                     static_cast<uptr>(a[2] & Codec::word_mask),
+                     static_cast<uptr>(offset.value()),
+                     0,
+                     0}
+                };
                 return native(call, complete);
             }
+        }
+    }
     if (is(Operation::pread64) || is(Operation::pwrite64))
-        return linux_file_io::linux_positioned_io<Profile>(file_access, is(Operation::pwrite64), decoded.value());
-    if (is(Operation::ftruncate) || is(Operation::ftruncate64) ||
-        is(Operation::truncate) || is(Operation::truncate64))
     {
-        const bool wide = Codec::profile.word_bytes == 8 ||
-            is(Operation::ftruncate64) || is(Operation::truncate64);
+        return linux_file_io::linux_positioned_io<Profile>(file_access, is(Operation::pwrite64), decoded.value());
+    }
+    if (is(Operation::ftruncate) || is(Operation::ftruncate64) || is(Operation::truncate) || is(Operation::truncate64))
+    {
+        const bool wide = Codec::profile.word_bytes == 8 || is(Operation::ftruncate64) || is(Operation::truncate64);
         u64 length = a[1];
         if (wide)
         {
             constexpr usize first = Codec::profile.aligned_64bit_pairs ? 2 : 1;
             const auto decoded_length = Codec::decode_argument64(decoded.value(), first);
-            if (!decoded_length) return -22;
+            if (!decoded_length)
+            {
+                return -22;
+            }
             length = decoded_length.value();
-            if (length > 0x7fffffffffffffffULL) return -22;
+            if (length > 0x7fffffffffffffffULL)
+            {
+                return -22;
+            }
         }
-        else if (static_cast<i32>(static_cast<u32>(length)) < 0) return -22;
+        else if (static_cast<i32>(static_cast<u32>(length)) < 0)
+        {
+            return -22;
+        }
         if (length > static_cast<u64>(~usize{0}))
+        {
             return -static_cast<i64>(*Codec::errno_number(lu::Error::e_overflow));
+        }
         Status status;
         if (is(Operation::ftruncate) || is(Operation::ftruncate64))
-            status = kernel.posix().ftruncate(static_cast<i32>(static_cast<u32>(a[0])),
-                                              static_cast<usize>(length));
+        {
+            status = kernel.posix().ftruncate(static_cast<i32>(static_cast<u32>(a[0])), static_cast<usize>(length));
+        }
         else
         {
             FixedString<256> path;
             if (status = copy_pathname(space, static_cast<uptr>(a[0]), path); !status)
+            {
                 return -syscall::ErrnoMapper::errno_for(status);
+            }
             status = kernel.posix().truncate(path.view(), static_cast<usize>(length));
         }
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
@@ -1077,35 +1850,50 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         const bool precise = is(Operation::pselect6) || is(Operation::pselect6_time64);
         std::array<u64, 5> arguments{a[0], a[1], a[2], a[3], a[4]};
         if constexpr (Select::old_select)
+        {
             if (is(Operation::select))
             {
                 std::array<u8, Select::old_argument_bytes> bytes{};
-                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[0]), bytes.size())) return -14;
+                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[0]), bytes.size()))
+                {
+                    return -14;
+                }
                 arguments = Select::old_arguments(bytes);
             }
+        }
         u64 mask_pointer{}, mask_size{};
         if (precise && a[5])
         {
             std::array<u8, Select::signal_argument_bytes> bytes{};
-            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[5]), bytes.size())) return -14;
+            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[5]), bytes.size()))
+            {
+                return -14;
+            }
             mask_pointer = Poll::word(std::span{bytes}.first(Select::word_bytes));
             mask_size = Poll::word(std::span{bytes}.subspan(Select::word_bytes));
         }
         native::SelectRequest request{};
-        auto &readiness = request.readiness;
+        auto& readiness = request.readiness;
         readiness.big_endian = Codec::profile.big_endian;
         request.sets.word_bytes = Select::word_bytes;
         const auto format = Codec::profile.word_bytes == 8 || is(Operation::pselect6_time64)
-            ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
         const auto time_bytes = precise ? Codec::timespec_size(format) : 2 * Select::word_bytes;
         lu::Timespec interval{};
         if (arguments[4])
         {
             std::array<u8, 16> bytes{};
-            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(arguments[4]), time_bytes)) return -14;
+            if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(arguments[4]), time_bytes))
+            {
+                return -14;
+            }
             auto time = precise ? Codec::decode_timespec({bytes.data(), time_bytes}, format)
                                 : Select::timeval({bytes.data(), time_bytes});
-            if (!time || time.value().seconds < 0) return -22;
+            if (!time || time.value().seconds < 0)
+            {
+                return -22;
+            }
             interval = time.value();
             readiness.immediate = !interval.seconds && !interval.nanoseconds;
             readiness.timed = !readiness.immediate;
@@ -1113,40 +1901,72 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         if (readiness.timed)
         {
             auto now = arch::monotonic_nanoseconds();
-            if (!now) return -syscall::ErrnoMapper::errno_for(now.status());
+            if (!now)
+            {
+                return -syscall::ErrnoMapper::errno_for(now.status());
+            }
             const auto end = Poll::end_time(now.value(), interval);
             const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
             readiness.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
             readiness.absolute = true;
-            readiness.timeout_output = {static_cast<uptr>(arguments[4]), end,
-                static_cast<u8>(time_bytes / 2), Codec::profile.big_endian, precise ? native::PollTimeoutFormat::timespec : native::PollTimeoutFormat::timeval};
+            readiness.timeout_output = {
+                static_cast<uptr>(arguments[4]),
+                end,
+                static_cast<u8>(time_bytes / 2),
+                Codec::profile.big_endian,
+                precise ? native::PollTimeoutFormat::timespec : native::PollTimeoutFormat::timeval
+            };
         }
         native::PollSignalMaskScope mask_scope{kernel, pid, complete};
         if (mask_pointer)
         {
             using Mask = native::SignalMaskCodec<Profile>;
-            if (mask_size != Mask::bytes) return -22;
+            if (mask_size != Mask::bytes)
+            {
+                return -22;
+            }
             std::array<std::byte, Mask::bytes> mask{};
-            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(mask_pointer), mask.size())) return -14;
-            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result) return result;
+            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(mask_pointer), mask.size()))
+            {
+                return -14;
+            }
+            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result)
+            {
+                return result;
+            }
         }
-        auto failed_select = [&](i64 error) {
+        auto failed_select = [&](i64 error)
+        {
             if (readiness.timeout_output.address)
+            {
                 if (auto now = arch::monotonic_nanoseconds(); now)
+                {
                     native::finish_poll_timeout(space, readiness.timeout_output, now.value());
+                }
+            }
             return error;
         };
         const auto count = std::bit_cast<i32>(static_cast<u32>(arguments[0]));
-        if (count < 0) return failed_select(-22);
+        if (count < 0)
+        {
+            return failed_select(-22);
+        }
         // Linux clamps to its allocated fdtable, not RLIMIT or libc FD_SETSIZE.
-        request.sets.count = static_cast<usize>(count) > sched::max_process_fds ? sched::max_process_fds : static_cast<usize>(count);
+        request.sets.count =
+            static_cast<usize>(count) > sched::max_process_fds ? sched::max_process_fds : static_cast<usize>(count);
         const auto bytes_count = Select::mask_bytes(request.sets.count);
         for (usize set = 0; set < request.sets.output.size(); ++set)
         {
             request.sets.output[set] = static_cast<uptr>(arguments[set + 1]);
-            if (!bytes_count || !request.sets.output[set]) continue;
+            if (!bytes_count || !request.sets.output[set])
+            {
+                continue;
+            }
             std::array<u8, Select::max_mask_bytes> bytes{};
-            if (!uaccess::copy_from_user(space, bytes.data(), request.sets.output[set], bytes_count)) return failed_select(-14);
+            if (!uaccess::copy_from_user(space, bytes.data(), request.sets.output[set], bytes_count))
+            {
+                return failed_select(-14);
+            }
             request.sets.interests[set] =
                 Select::mask(std::span<const u8>{bytes}.first(bytes_count)) & Select::valid_bits(request.sets.count);
         }
@@ -1157,7 +1977,8 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         using Poll = lu::PollCodec<Profile>;
         const bool precise = !is(Operation::poll);
         const auto format = Codec::profile.word_bytes == 8 || is(Operation::ppoll_time64)
-            ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
         native::PollRequest request{};
         request.output = static_cast<uptr>(a[0]);
         request.big_endian = Codec::profile.big_endian;
@@ -1172,10 +1993,17 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
             {
                 std::array<u8, 16> bytes{};
                 const auto size = Codec::timespec_size(format);
-                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), size)) return -14;
+                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), size))
+                {
+                    return -14;
+                }
                 auto time = Codec::decode_timespec({bytes.data(), size}, format);
-                if (!time || time.value().seconds < 0) return -22;
-                interval = time.value(); finite = true;
+                if (!time || time.value().seconds < 0)
+                {
+                    return -22;
+                }
+                interval = time.value();
+                finite = true;
             }
         }
         else
@@ -1192,80 +2020,133 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         if (request.timed)
         {
             auto now = arch::monotonic_nanoseconds();
-            if (!now) return -syscall::ErrnoMapper::errno_for(now.status());
+            if (!now)
+            {
+                return -syscall::ErrnoMapper::errno_for(now.status());
+            }
             const auto end = Poll::end_time(now.value(), interval);
             const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
             request.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
             request.absolute = true;
             if (precise)
-                request.timeout_output = {static_cast<uptr>(a[2]), end,
-                    static_cast<u8>(Codec::timespec_size(format) / 2), Codec::profile.big_endian};
+            {
+                request.timeout_output = {
+                    static_cast<uptr>(a[2]),
+                    end,
+                    static_cast<u8>(Codec::timespec_size(format) / 2),
+                    Codec::profile.big_endian
+                };
+            }
         }
         // Linux validates timeout, then mask, then nfds and descriptor input.
         native::PollSignalMaskScope mask_scope{kernel, pid, complete};
         if (precise && a[3])
         {
             using Mask = native::SignalMaskCodec<Profile>;
-            if (a[4] != Mask::bytes) return -22;
+            if (a[4] != Mask::bytes)
+            {
+                return -22;
+            }
             std::array<std::byte, Mask::bytes> mask{};
-            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(a[3]), mask.size())) return -14;
-            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result) return result;
+            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(a[3]), mask.size()))
+            {
+                return -14;
+            }
+            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result)
+            {
+                return result;
+            }
         }
-        auto failed_poll = [&](i64 error) {
+        auto failed_poll = [&](i64 error)
+        {
             if (request.timeout_output.address)
+            {
                 if (auto now = arch::monotonic_nanoseconds(); now)
+                {
                     native::finish_poll_timeout(space, request.timeout_output, now.value());
+                }
+            }
             return error;
         };
         // The Linux syscall takes unsigned int even where musl nfds_t is long.
         const auto nfds = static_cast<u32>(a[1]);
-        if (nfds > sched::max_process_fds) return failed_poll(-22);
+        if (nfds > sched::max_process_fds)
+        {
+            return failed_poll(-22);
+        }
         std::array<u8, Poll::record_size * sched::max_process_fds> bytes{};
         if (!uaccess::copy_from_user(space, bytes.data(), request.output, nfds * Poll::record_size))
+        {
             return failed_poll(-14);
+        }
         std::array<ok_pollfd, sched::max_process_fds> descriptors{};
         for (usize i = 0; i < nfds; ++i)
-            descriptors[i] = Poll::decode(std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size});
+        {
+            descriptors[i] = Poll::decode(
+                std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
+            );
+        }
         request.descriptors = {descriptors.data(), nfds};
         return native::begin_poll(kernel, pid, request, complete);
     }
-    if ((is(Operation::nanosleep) || is(Operation::nanosleep_time32)) || (is(Operation::clock_nanosleep) || is(Operation::clock_nanosleep_time32)) || is(Operation::clock_nanosleep_time64))
+    if ((is(Operation::nanosleep) || is(Operation::nanosleep_time32))
+        || (is(Operation::clock_nanosleep) || is(Operation::clock_nanosleep_time32))
+        || is(Operation::clock_nanosleep_time64))
     {
         const bool clock_sleep = !(is(Operation::nanosleep) || is(Operation::nanosleep_time32));
         const i32 clock = clock_sleep ? static_cast<i32>(static_cast<u32>(a[0])) : 1;
         const bool absolute = clock_sleep && (static_cast<u32>(a[1]) & 1U);
         // Relative realtime sleep measures elapsed time. Absolute realtime
         // timers require a separate wall-clock adjustment and wake contract.
-        if (clock != 1 && (clock != 0 || absolute)) return -22;
+        if (clock != 1 && (clock != 0 || absolute))
+        {
+            return -22;
+        }
         const auto format = Codec::profile.word_bytes == 8 || is(Operation::clock_nanosleep_time64)
-            ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
         std::array<u8, 16> bytes{};
         const auto size = Codec::timespec_size(format);
         if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[clock_sleep ? 2 : 0]), size))
+        {
             return -14;
+        }
         auto request = Codec::decode_timespec({bytes.data(), size}, format);
-        if (!request || request.value().seconds < 0) return -22;
+        if (!request || request.value().seconds < 0)
+        {
+            return -22;
+        }
         auto now = arch::monotonic_nanoseconds();
-        if (!now) return -syscall::ErrnoMapper::errno_for(now.status());
+        if (!now)
+        {
+            return -syscall::ErrnoMapper::errno_for(now.status());
+        }
         const auto deadline = lu::linux_sleep_deadline(now.value(), request.value(), absolute);
-        const posix::ClockTime target{static_cast<i64>(deadline / 1000000000),
-                                      static_cast<i64>(deadline % 1000000000)};
+        const posix::ClockTime target{static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
         auto status = native::begin_sleep(kernel, pid, now.value(), target, true, complete);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::lseek) || is(Operation::_llseek))
+    {
         return linux_file_io::linux_lseek<Profile>(file_access, is(Operation::_llseek), decoded.value());
+    }
     if (is(Operation::pipe) || is(Operation::pipe2))
     {
         using Pipes = lu::PipeCodec<Profile>;
         const bool registers = Pipes::register_pair && is(Operation::pipe);
         auto flags = Pipes::decode_flags(is(Operation::pipe2) ? static_cast<u32>(a[1]) : 0);
-        if (!flags) return -22;
+        if (!flags)
+        {
+            return -22;
+        }
         const auto output = static_cast<uptr>(a[0]);
         // Linux reserves resources before copyout. Common admission preserves
         // global ENFILE and per-process EMFILE precedence over output EFAULT.
         auto fds = kernel.posix().pipe(flags.value());
-        if (!fds) return -syscall::ErrnoMapper::errno_for(fds.status());
+        if (!fds)
+        {
+            return -syscall::ErrnoMapper::errno_for(fds.status());
+        }
         if (registers)
         {
             // Linux sysm_pipe/musl MIPS assembly uses v0/v1, not a user pointer.
@@ -1282,8 +2163,8 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         }
         return 0;
     }
-    if (is(Operation::dup) || is(Operation::dup2) || is(Operation::dup3) ||
-        is(Operation::fcntl) || is(Operation::fcntl64))
+    if (is(Operation::dup) || is(Operation::dup2) || is(Operation::dup3) || is(Operation::fcntl)
+        || is(Operation::fcntl64))
     {
         using Flags = lu::OpenCodec<Profile>;
         const auto fd = static_cast<i32>(a[0]);
@@ -1292,107 +2173,201 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         constexpr auto capacity = static_cast<u32>(posix::max_open_files);
         // Linux dup3 validates flags and equality before looking up oldfd.
         if (is(Operation::dup3) && ((argument & ~Flags::cloexec) || fd == target))
+        {
             return -22;
-        const auto *slot = process->resources().files.entry(fd);
-        const auto *description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        }
+        const auto* slot = process->resources().files.entry(fd);
+        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
         if (!description)
+        {
             return -9;
-        auto result_value = [](const auto &result) -> i64 {
-            return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
-        };
+        }
+        auto result_value = [](const auto& result) -> i64
+        { return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status()); };
         if (is(Operation::dup))
+        {
             return result_value(kernel.posix().duplicate(fd));
+        }
         if (is(Operation::dup2) || is(Operation::dup3))
         {
-            if (static_cast<u32>(target) >= capacity) return -9;
-            return result_value(kernel.posix().duplicate_to(fd, target,
-                is(Operation::dup3) && (argument & Flags::cloexec) ? posix::o_CLOEXEC : 0));
+            if (static_cast<u32>(target) >= capacity)
+            {
+                return -9;
+            }
+            return result_value(kernel.posix().duplicate_to(
+                fd,
+                target,
+                is(Operation::dup3) && (argument & Flags::cloexec) ? posix::o_CLOEXEC : 0
+            ));
         }
         const auto command = static_cast<u32>(a[1]);
         switch (command)
         {
-        case 0: // F_DUPFD
-        case 1030: // F_DUPFD_CLOEXEC
-            if (argument >= capacity) return -22;
-            return result_value(kernel.posix().duplicate(fd, static_cast<i32>(argument),
-                command == 1030 ? posix::o_CLOEXEC : 0));
-        case 1: // F_GETFD
-        case 2: // F_SETFD: only the low FD_CLOEXEC bit has meaning.
-            return result_value(kernel.posix().fcntl(fd, command, argument));
-        case 3: // F_GETFL does not expose create/truncate/exclusive/CLOEXEC bits.
-            return Flags::status_flags(*description);
-        case 4: { // F_SETFL: access and creation flags are immutable/ignored.
-            if (argument & (Flags::direct | Flags::noatime | Flags::asynchronous))
-                return -22; // These selected mutable capabilities remain unsupported.
-            const u32 flags = ((argument & Flags::append) ? posix::o_APPEND : 0) |
-                              ((argument & Flags::nonblock) ? posix::o_NONBLOCK : 0);
-            return result_value(kernel.posix().fcntl(fd, posix::f_SETFL, flags));
-        }
-        case Memfd::f_add_seals: {
-            auto seals = Memfd::decode_seals(argument);
-            return seals ? result_value(kernel.posix().fcntl(fd, posix::f_ADD_SEALS, seals.value()))
-                         : -syscall::ErrnoMapper::errno_for(seals.status());
-        }
-        case Memfd::f_get_seals:
-            return result_value(kernel.posix().fcntl(fd, posix::f_GET_SEALS, 0));
-        default:
-            return -22; // No pointer/locking command is interpreted as a scalar.
+            case 0:    // F_DUPFD
+            case 1030: // F_DUPFD_CLOEXEC
+                if (argument >= capacity)
+                {
+                    return -22;
+                }
+                return result_value(
+                    kernel.posix().duplicate(fd, static_cast<i32>(argument), command == 1030 ? posix::o_CLOEXEC : 0)
+                );
+            case 1: // F_GETFD
+            case 2: // F_SETFD: only the low FD_CLOEXEC bit has meaning.
+                return result_value(kernel.posix().fcntl(fd, command, argument));
+            case 3: // F_GETFL does not expose create/truncate/exclusive/CLOEXEC bits.
+                return Flags::status_flags(*description);
+            case 4:
+            { // F_SETFL: access and creation flags are immutable/ignored.
+                if (argument & (Flags::direct | Flags::noatime | Flags::asynchronous))
+                {
+                    return -22; // These selected mutable capabilities remain unsupported.
+                }
+                const u32 flags = ((argument & Flags::append) ? posix::o_APPEND : 0)
+                                  | ((argument & Flags::nonblock) ? posix::o_NONBLOCK : 0);
+                return result_value(kernel.posix().fcntl(fd, posix::f_SETFL, flags));
+            }
+            case Memfd::f_add_seals:
+            {
+                auto seals = Memfd::decode_seals(argument);
+                return seals ? result_value(kernel.posix().fcntl(fd, posix::f_ADD_SEALS, seals.value()))
+                             : -syscall::ErrnoMapper::errno_for(seals.status());
+            }
+            case Memfd::f_get_seals:
+                return result_value(kernel.posix().fcntl(fd, posix::f_GET_SEALS, 0));
+            default:
+                return -22; // No pointer/locking command is interpreted as a scalar.
         }
     }
     if (is(Operation::getcwd))
     {
         auto current = kernel.posix().current_directory();
         if (!current)
+        {
             return -syscall::ErrnoMapper::errno_for(current.status());
+        }
         const auto path = current.value();
         const usize bytes = path.size() + 1;
         if (a[1] < bytes)
+        {
             return -34; // Linux ERANGE, including a zero syscall buffer size.
+        }
         // Validate/copy only the returned NUL-terminated path, not unused tail
         // capacity. Linux's raw syscall returns its size including the NUL.
         if (!uaccess::copy_to_user(space, static_cast<uptr>(a[0]), path.data(), bytes))
+        {
             return -14;
+        }
         return static_cast<i64>(bytes);
     }
-    if (is(Operation::link)) return shared(syscall::Number::link);
-    if (is(Operation::symlink)) return shared(syscall::Number::symlink);
-    if (is(Operation::symlinkat)) return shared(syscall::Number::symlinkat);
+    if (is(Operation::link))
+    {
+        return shared(syscall::Number::link);
+    }
+    if (is(Operation::symlink))
+    {
+        return shared(syscall::Number::symlink);
+    }
+    if (is(Operation::symlinkat))
+    {
+        return shared(syscall::Number::symlinkat);
+    }
     if (is(Operation::linkat))
     {
         // Linux AT_SYMLINK_FOLLOW and AT_EMPTY_PATH are the only flags.
-        if (static_cast<u32>(a[4]) & ~(0x400U | posix::at_EMPTY_PATH)) return -22;
+        if (static_cast<u32>(a[4]) & ~(0x400U | posix::at_EMPTY_PATH))
+        {
+            return -22;
+        }
         return shared(syscall::Number::linkat);
     }
-    if (is(Operation::chown) || is(Operation::lchown) || is(Operation::fchown) || is(Operation::chown32) ||
-        is(Operation::lchown32) || is(Operation::fchown32) || is(Operation::fchownat))
+    if (is(Operation::chown) || is(Operation::lchown) || is(Operation::fchown) || is(Operation::chown32)
+        || is(Operation::lchown32) || is(Operation::fchown32) || is(Operation::fchownat))
+    {
         return linux_chown<Profile>(kernel, space, number, a);
+    }
     if (is(Operation::utimensat) || is(Operation::utimensat_time64))
-        return linux_utimensat<Profile>(kernel, space, a, is(Operation::utimensat_time64) || Codec::profile.word_bytes == 8);
+    {
+        return linux_utimensat<Profile>(
+            kernel,
+            space,
+            a,
+            is(Operation::utimensat_time64) || Codec::profile.word_bytes == 8
+        );
+    }
     if (is(Operation::statfs) || is(Operation::fstatfs) || is(Operation::statfs64) || is(Operation::fstatfs64))
-        return linux_statfs<Profile>(kernel, space, is(Operation::fstatfs) || is(Operation::fstatfs64),
-                                     is(Operation::statfs64) || is(Operation::fstatfs64), a);
-    if (is(Operation::uname)) return linux_uname<Profile>(kernel, space, static_cast<uptr>(a[0]));
-    if (is(Operation::sysinfo)) return linux_sysinfo<Profile>(kernel, space, static_cast<uptr>(a[0]));
+    {
+        return linux_statfs<Profile>(
+            kernel,
+            space,
+            is(Operation::fstatfs) || is(Operation::fstatfs64),
+            is(Operation::statfs64) || is(Operation::fstatfs64),
+            a
+        );
+    }
+    if (is(Operation::uname))
+    {
+        return linux_uname<Profile>(kernel, space, static_cast<uptr>(a[0]));
+    }
+    if (is(Operation::sysinfo))
+    {
+        return linux_sysinfo<Profile>(kernel, space, static_cast<uptr>(a[0]));
+    }
     if (is(Operation::vfork))
+    {
         return linux_vfork<Profile>(kernel, pid, 0, [&] { return shared(syscall::Number::fork); });
-    if (is(Operation::chdir)) return shared(syscall::Number::chdir);
-    if (is(Operation::fchdir)) return shared(syscall::Number::fchdir);
-    if (is(Operation::unlink)) return shared(syscall::Number::unlink);
-    if (is(Operation::rmdir)) return shared(syscall::Number::rmdir);
-    if (is(Operation::unlinkat)) return shared(syscall::Number::unlinkat);
-    if (is(Operation::rename)) return shared(syscall::Number::rename);
-    if (is(Operation::renameat)) return shared(syscall::Number::renameat);
+    }
+    if (is(Operation::chdir))
+    {
+        return shared(syscall::Number::chdir);
+    }
+    if (is(Operation::fchdir))
+    {
+        return shared(syscall::Number::fchdir);
+    }
+    if (is(Operation::unlink))
+    {
+        return shared(syscall::Number::unlink);
+    }
+    if (is(Operation::rmdir))
+    {
+        return shared(syscall::Number::rmdir);
+    }
+    if (is(Operation::unlinkat))
+    {
+        return shared(syscall::Number::unlinkat);
+    }
+    if (is(Operation::rename))
+    {
+        return shared(syscall::Number::rename);
+    }
+    if (is(Operation::renameat))
+    {
+        return shared(syscall::Number::renameat);
+    }
     if (is(Operation::renameat2))
     {
         // The fifth Linux argument is an unsigned int, including the O32
         // stack word. Only zero has the ordinary renameat semantics below.
         const u32 flags = static_cast<u32>(a[4]);
         constexpr u32 no_replace = 1, exchange = 2, whiteout = 4;
-        if (flags & ~(no_replace | exchange | whiteout)) return -22;
-        if ((flags & exchange) && (flags & (no_replace | whiteout))) return -22;
-        if (flags) return -95;
+        if (flags & ~(no_replace | exchange | whiteout))
+        {
+            return -22;
+        }
+        if ((flags & exchange) && (flags & (no_replace | whiteout)))
+        {
+            return -22;
+        }
+        if (flags)
+        {
+            return -95;
+        }
         hw::Syscall call{static_cast<uptr>(syscall::Number::renameat), {}};
-        for (usize i = 0; i < 4; ++i) call.arguments[i] = static_cast<uptr>(a[i]);
+        for (usize i = 0; i < 4; ++i)
+        {
+            call.arguments[i] = static_cast<uptr>(a[i]);
+        }
         return native(call, complete);
     }
     if (is(Operation::readlink) || is(Operation::readlinkat))
@@ -1402,21 +2377,46 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         // Linux's syscall parameter is int even where musl accepts size_t.
         const i32 capacity = static_cast<i32>(a[length_slot]);
         if (capacity <= 0)
+        {
             return -22;
+        }
         hw::Syscall call{static_cast<uptr>(relative ? syscall::Number::readlinkat : syscall::Number::readlink), {}};
         for (usize i = 0; i < call.arguments.size(); ++i)
+        {
             call.arguments[i] = static_cast<uptr>(a[i]);
+        }
         call.arguments[length_slot] = static_cast<u32>(capacity);
         return native(call, complete);
     }
-    if (is(Operation::getpid)) return shared(syscall::Number::getpid);
-    if (is(Operation::getppid)) return shared(syscall::Number::getppid);
+    if (is(Operation::getpid))
+    {
+        return shared(syscall::Number::getpid);
+    }
+    if (is(Operation::getppid))
+    {
+        return shared(syscall::Number::getppid);
+    }
     std::optional<syscall::Number> session_operation;
-    if (is(Operation::setpgid)) session_operation = syscall::Number::setpgid;
-    else if (is(Operation::getpgid)) session_operation = syscall::Number::getpgid;
-    else if (is(Operation::getpgrp)) session_operation = syscall::Number::getpgrp;
-    else if (is(Operation::setsid)) session_operation = syscall::Number::setsid;
-    else if (is(Operation::getsid)) session_operation = syscall::Number::getsid;
+    if (is(Operation::setpgid))
+    {
+        session_operation = syscall::Number::setpgid;
+    }
+    else if (is(Operation::getpgid))
+    {
+        session_operation = syscall::Number::getpgid;
+    }
+    else if (is(Operation::getpgrp))
+    {
+        session_operation = syscall::Number::getpgrp;
+    }
+    else if (is(Operation::setsid))
+    {
+        session_operation = syscall::Number::setsid;
+    }
+    else if (is(Operation::getsid))
+    {
+        session_operation = syscall::Number::getsid;
+    }
     if (session_operation)
     {
         hw::Syscall call{static_cast<uptr>(*session_operation), {}};
@@ -1424,81 +2424,153 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         // register bits, then extend the selected value to the native word.
         // Unused arguments stay zero rather than inheriting register garbage.
         for (usize index = 0; index < count; ++index)
+        {
             call.arguments[index] = static_cast<uptr>(static_cast<i64>(static_cast<i32>(static_cast<u32>(a[index]))));
+        }
         return native(call, complete);
     }
     // Leaders and peers use the scheduler's common non-reused task-ID domain.
-    if (is(Operation::gettid)) return shared(syscall::Number::gettid);
-    auto identity = [&](Operation old_call, Operation wide_call, syscall::Number native_call) -> i64 {
+    if (is(Operation::gettid))
+    {
+        return shared(syscall::Number::gettid);
+    }
+    auto identity = [&](Operation old_call, Operation wide_call, syscall::Number native_call) -> i64
+    {
         // The shared native boundary verifies the current caller before
         // reading canonical PCB identity. Legacy getters use Linux high2low.
         const auto value = shared(native_call);
-        if (value < 0) return value;
+        if (value < 0)
+        {
+            return value;
+        }
         if (is(old_call) && Codec::syscall_number(wide_call))
+        {
             return value > 65535 ? 65534 : value;
+        }
         return value;
     };
     if (is(Operation::getuid) || is(Operation::getuid32))
+    {
         return identity(Operation::getuid, Operation::getuid32, syscall::Number::getuid);
+    }
     if (is(Operation::geteuid) || is(Operation::geteuid32))
+    {
         return identity(Operation::geteuid, Operation::geteuid32, syscall::Number::geteuid);
+    }
     if (is(Operation::getgid) || is(Operation::getgid32))
+    {
         return identity(Operation::getgid, Operation::getgid32, syscall::Number::getgid);
+    }
     if (is(Operation::getegid) || is(Operation::getegid32))
+    {
         return identity(Operation::getegid, Operation::getegid32, syscall::Number::getegid);
-    if (is(Operation::fork)) return shared(syscall::Number::fork);
+    }
+    if (is(Operation::fork))
+    {
+        return shared(syscall::Number::fork);
+    }
     if (is(Operation::clone))
     {
         // Native O32 entry rejects a stack whose 32-bit SP+32 is negative.
         // Its individual stack-word faults become zero, unlike generic copies.
         if constexpr (Profile == lu::Profile::mips)
-            if ((static_cast<u32>(frame.sp) + u32{32}) & 0x80000000U) return -14;
+        {
+            if ((static_cast<u32>(frame.sp) + u32{32}) & 0x80000000U)
+            {
+                return -14;
+            }
+        }
         constexpr u64 child_exit_signal = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 18 : 17;
         const u32 flags = static_cast<u32>(a[0]);
-        if (((flags & clone_flags::thread) && !(flags & clone_flags::sighand)) ||
-            ((flags & clone_flags::sighand) && !(flags & clone_flags::vm))) return -22;
+        if (((flags & clone_flags::thread) && !(flags & clone_flags::sighand))
+            || ((flags & clone_flags::sighand) && !(flags & clone_flags::vm)))
+        {
+            return -22;
+        }
         if (flags == child_exit_signal)
         {
-            if (a[1] != 0) return -22;
+            if (a[1] != 0)
+            {
+                return -22;
+            }
             return shared(syscall::Number::fork);
         }
         constexpr u32 vfork = 0x4000;
         if (flags == (vfork | child_exit_signal) || flags == (clone_flags::vm | vfork | child_exit_signal))
-            return linux_vfork<Profile>(kernel, pid, static_cast<uptr>(a[1]), [&] { return shared(syscall::Number::fork); });
+        {
+            return linux_vfork<Profile>(
+                kernel,
+                pid,
+                static_cast<uptr>(a[1]),
+                [&] { return shared(syscall::Number::fork); }
+            );
+        }
         if ((flags & clone_flags::shared_group) != clone_flags::shared_group || (flags & ~clone_flags::supported))
+        {
             return -38;
-        auto arguments = [&]() -> Result<lu::Call> {
-            if constexpr (Profile != lu::Profile::mips) return Bridge::decode_call(frame, 5);
+        }
+        auto arguments = [&]() -> Result<lu::Call>
+        {
+            if constexpr (Profile != lu::Profile::mips)
+            {
+                return Bridge::decode_call(frame, 5);
+            }
             else
             {
                 auto result = Bridge::decode_call(frame, 4);
-                if (!result) return result;
+                if (!result)
+                {
+                    return result;
+                }
                 std::array<u8, 4> word{};
                 const u32 source = static_cast<u32>(frame.sp) + u32{16};
                 if (uaccess::copy_from_user(space, word.data(), source, word.size()))
+                {
                     for (usize i = 0; i < 4; ++i)
-                        result.value().arguments[4] |= static_cast<u64>(word[i]) << (8 * (Codec::profile.big_endian ? 3 - i : i));
+                    {
+                        result.value().arguments[4] |= static_cast<u64>(word[i])
+                                                       << (8 * (Codec::profile.big_endian ? 3 - i : i));
+                    }
+                }
                 result.value().argument_count = 5;
                 return result;
             }
         }();
-        if (!arguments) return -14;
+        if (!arguments)
+        {
+            return -14;
+        }
         return clone_thread<Profile>(kernel, pid, frame, arguments.value(), std::forward<PrepareThread>(prepare));
     }
-    if (is(Operation::execve)) return shared(syscall::Number::execve);
+    if (is(Operation::execve))
+    {
+        return shared(syscall::Number::execve);
+    }
     if (is(Operation::wait4))
     {
         // Linux pid_t/options remain 32-bit scalars on LP64. WNOHANG 1,
         // WUNTRACED 2 and WCONTINUED 8; rusage is not implemented.
         const u32 options = static_cast<u32>(a[2]);
         const i32 selector = static_cast<i32>(a[0]);
-        if ((options & ~11U) || a[3]) return -22;
-        if (selector == (-2147483647 - 1)) return -3;
-        native::ChildWaitRequest request{selector, static_cast<uptr>(a[1]), (options & 1U) != 0, false,
-            Codec::profile.big_endian};
+        if ((options & ~11U) || a[3])
+        {
+            return -22;
+        }
+        if (selector == (-2147483647 - 1))
+        {
+            return -3;
+        }
+        native::ChildWaitRequest
+            request{selector, static_cast<uptr>(a[1]), (options & 1U) != 0, false, Codec::profile.big_endian};
         // Selector 0 names the caller's group when the call is made.
-        if (selector == 0) request.group = process->process_group_id();
-        else if (selector < -1) request.group = static_cast<u32>(-static_cast<i64>(selector));
+        if (selector == 0)
+        {
+            request.group = process->process_group_id();
+        }
+        else if (selector < -1)
+        {
+            request.group = static_cast<u32>(-static_cast<i64>(selector));
+        }
         request.stopped = (options & 2U) != 0;
         request.continued = (options & 8U) != 0;
         request.raw_options = options;
@@ -1509,17 +2581,31 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         // RV32 musl implements waitpid through waitid: P_ALL, P_PID and
         // P_PGID (0 = the caller's group); WEXITED 4, WSTOPPED 2, WCONTINUED
         // 8, WNOHANG 1 and WNOWAIT 0x01000000. No rusage.
-        if constexpr (Profile != lu::Profile::rv32) return -38;
+        if constexpr (Profile != lu::Profile::rv32)
+        {
+            return -38;
+        }
         else
         {
             const u32 kind = static_cast<u32>(a[0]), id = static_cast<u32>(a[1]);
             const u32 options = static_cast<u32>(a[3]);
             constexpr u32 nowait = 0x01000000U;
-            if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU) ||
-                (options & ~(15U | nowait)) || !(options & 14U) || a[4]) return -22;
-            native::ChildWaitRequest request{kind == 0 ? -1 : static_cast<i32>(id),
-                static_cast<uptr>(a[2]), (options & 1U) != 0, true, Codec::profile.big_endian};
-            if (kind == 2) request.group = id ? id : process->process_group_id();
+            if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
+                || (options & ~(15U | nowait)) || !(options & 14U) || a[4])
+            {
+                return -22;
+            }
+            native::ChildWaitRequest request{
+                kind == 0 ? -1 : static_cast<i32>(id),
+                static_cast<uptr>(a[2]),
+                (options & 1U) != 0,
+                true,
+                Codec::profile.big_endian
+            };
+            if (kind == 2)
+            {
+                request.group = id ? id : process->process_group_id();
+            }
             request.exited = (options & 4U) != 0;
             request.stopped = (options & 2U) != 0;
             request.continued = (options & 8U) != 0;
@@ -1539,49 +2625,84 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         const i32 dirfd = relative ? static_cast<i32>(static_cast<u32>(a[0])) : posix::at_FDCWD;
         auto request = Open::decode(flags);
         if (!request)
+        {
             return -22;
+        }
         FixedString<256> path;
         if (auto status = copy_pathname(space, static_cast<uptr>(a[relative ? 1 : 0]), path); !status.ok())
+        {
             return -syscall::ErrnoMapper::errno_for(status);
+        }
         // O_NOCTTY is decoded into the native flag: the common service skips
         // the automatic controlling-terminal acquisition of a /dev/pts open.
-        auto opened = kernel.posix().openat_limited(dirfd, path.view(), request.value().native_flags,
-                                                    mode & 07777u, Open::max_regular_size(request.value()));
+        auto opened = kernel.posix().openat_limited(
+            dirfd,
+            path.view(),
+            request.value().native_flags,
+            mode & 07777u,
+            Open::max_regular_size(request.value())
+        );
         return opened ? static_cast<i64>(opened.value()) : -syscall::ErrnoMapper::errno_for(opened.status());
     }
-    if (is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev) ||
-        is(Operation::close))
+    if (is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev)
+        || is(Operation::close))
     {
-        const auto *slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        const auto *description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-        if (!description || ((is(Operation::read) || is(Operation::readv)) && !description->readable) ||
-            ((is(Operation::write) || is(Operation::writev)) && !description->writable))
+        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
+        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        if (!description || ((is(Operation::read) || is(Operation::readv)) && !description->readable)
+            || ((is(Operation::write) || is(Operation::writev)) && !description->writable))
+        {
             return -9;
+        }
     }
     if (is(Operation::read))
+    {
         return shared(syscall::Number::read);
+    }
     if (is(Operation::write))
+    {
         return shared(syscall::Number::write);
+    }
     if (is(Operation::readv))
+    {
         return shared(syscall::Number::readv);
+    }
     if (is(Operation::writev))
+    {
         return shared(syscall::Number::writev);
+    }
     if (is(Operation::getrandom))
+    {
         return shared(syscall::Number::getrandom);
+    }
     if (is(Operation::close))
+    {
         return shared(syscall::Number::close);
+    }
     if (is(Operation::fsync))
+    {
         return shared(syscall::Number::fsync);
+    }
     if (is(Operation::fdatasync))
+    {
         return shared(syscall::Number::fdatasync);
+    }
     if (is(Operation::exit))
+    {
         return shared(syscall::Number::exit);
+    }
     if (is(Operation::exit_group))
+    {
         return shared(syscall::Number::exit_group);
+    }
     if (is(Operation::mprotect))
+    {
         return shared(syscall::Number::mprotect);
+    }
     if (is(Operation::munmap))
+    {
         return shared(syscall::Number::munmap);
+    }
     if (is(Operation::brk))
     {
         // Linux's raw syscall returns the unchanged break on failure. Libc
@@ -1595,100 +2716,148 @@ i64 dispatch(Kernel &kernel, sched::ProcessId pid, hw::UserFrame &frame, bool &c
         constexpr u64 fixed = 0x10;
         const bool anonymous_mapping = (a[3] & anonymous) != 0;
         const u64 mapping_type = a[3] & 3;
-        if ((mapping_type != 1 && mapping_type != 2) ||
-            (a[3] & ~fixed) != (mapping_type | (anonymous_mapping ? anonymous : 0)) ||
-            (anonymous_mapping && a[5] != 0))
+        if ((mapping_type != 1 && mapping_type != 2)
+            || (a[3] & ~fixed) != (mapping_type | (anonymous_mapping ? anonymous : 0))
+            || (anonymous_mapping && a[5] != 0))
+        {
             return -22;
+        }
         u64 byte_offset = a[5];
         if (is(Operation::mmap2))
         {
-            if (byte_offset > (~uptr{0} >> 12)) return -22;
+            if (byte_offset > (~uptr{0} >> 12))
+            {
+                return -22;
+            }
             byte_offset *= 4096;
         }
-        if (byte_offset > ~uptr{0}) return -22;
+        if (byte_offset > ~uptr{0})
+        {
+            return -22;
+        }
         hw::Syscall call{static_cast<uptr>(syscall::Number::mmap), {}};
         for (usize i = 0; i < call.arguments.size(); ++i)
+        {
             call.arguments[i] = static_cast<uptr>(a[i]);
-        call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE) |
-                            (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) |
-                            ((a[3] & fixed) ? OK_MAP_FIXED : 0);
+        }
+        call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE)
+                            | (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) | ((a[3] & fixed) ? OK_MAP_FIXED : 0);
         call.arguments[5] = static_cast<uptr>(byte_offset);
         return native(call, complete);
     }
     if (is(Operation::clock_settime) || is(Operation::clock_settime32) || is(Operation::clock_settime64))
     {
         if (static_cast<u32>(a[0]) != 0)
+        {
             return -22;
-        const auto format = is(Operation::clock_settime64)
-                                ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+        }
+        const auto format =
+            is(Operation::clock_settime64) ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
         std::array<u8, 16> record{};
         const usize size = Codec::timespec_size(format);
         if (!uaccess::copy_from_user(space, record.data(), static_cast<uptr>(a[1]), size))
+        {
             return -14;
+        }
         auto value = Codec::decode_timespec({record.data(), size}, format);
         if (!value)
+        {
             return -22;
+        }
         const auto status = user::set_realtime_checked(
-            {value.value().seconds, value.value().nanoseconds}, process->credentials(),
-            [](time::EpochTime epoch) { return arch::set_realtime_now(epoch); });
+            {value.value().seconds, value.value().nanoseconds},
+            process->credentials(),
+            [](time::EpochTime epoch) { return arch::set_realtime_now(epoch); }
+        );
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
-    if (is(Operation::clock_gettime) || is(Operation::clock_gettime32) || is(Operation::clock_gettime64) ||
-        (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
-        return linux_file_io::linux_clock_record<Profile>(space, decoded.value(),
+    if (is(Operation::clock_gettime) || is(Operation::clock_gettime32) || is(Operation::clock_gettime64)
+        || (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
+    {
+        return linux_file_io::linux_clock_record<Profile>(
+            space,
+            decoded.value(),
             (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64),
-            is(Operation::clock_gettime64) || is(Operation::clock_getres_time64));
+            is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
+        );
+    }
 
     if (is(Operation::set_tid_address))
     {
         // Linux records the caller's pointer without accessing its mapping.
-        auto *thread = kernel.scheduler().current_thread();
+        auto* thread = kernel.scheduler().current_thread();
         if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running)
+        {
             return -22;
-        if (thread->tid > 0x7fffffffU) return -75;
+        }
+        if (thread->tid > 0x7fffffffU)
+        {
+            return -75;
+        }
         thread->tls.clear_tid_address = static_cast<uptr>(a[0]);
         return static_cast<i64>(thread->tid);
     }
     uptr pointer = static_cast<uptr>(a[0]);
     if constexpr (Profile == lu::Profile::x86_64)
+    {
         if (is(Operation::set_thread_area))
+        {
             return -38;
+        }
+    }
     if (is(Operation::arch_prctl))
     {
         if (a[0] != 0x1002)
+        {
             return -22;
+        }
         pointer = static_cast<uptr>(a[1]);
     }
     if constexpr (Profile == lu::Profile::i386)
     {
         if (!is(Operation::set_thread_area))
+        {
             return -38;
+        }
         std::array<u32, 4> descriptor{};
-        if (!uaccess::copy_from_user(space, descriptor.data(), pointer, sizeof(descriptor)) ||
-            !uaccess::user_range(space, pointer, sizeof(descriptor), true))
+        if (!uaccess::copy_from_user(space, descriptor.data(), pointer, sizeof(descriptor))
+            || !uaccess::user_range(space, pointer, sizeof(descriptor), true))
+        {
             return -14;
-        if ((descriptor[0] != ~u32{0} && descriptor[0] != Bridge::i386_tls_entry) || descriptor[2] != 0xfffff ||
-            descriptor[3] != 0x51)
+        }
+        if ((descriptor[0] != ~u32{0} && descriptor[0] != Bridge::i386_tls_entry) || descriptor[2] != 0xfffff
+            || descriptor[3] != 0x51)
+        {
             return -22;
+        }
         const auto base = descriptor[1];
         if (base != 0 && (base < hw::user_begin || base >= hw::user_end))
+        {
             return -22;
+        }
         descriptor[0] = Bridge::i386_tls_entry;
         if (!uaccess::copy_to_user(space, pointer, descriptor.data(), sizeof(descriptor)))
+        {
             return -14;
+        }
         pointer = base;
     }
     // Native n64 transports the entire Linux unsigned-long TLS value. The
     // emulated RDHWR returns this word; neither this call nor entry dereferences it.
     if constexpr (Profile != lu::Profile::mips64)
+    {
         if (pointer != 0 && (pointer < hw::user_begin || pointer >= hw::user_end))
+        {
             return -22;
+        }
+    }
     return Bridge::set_thread_pointer(frame, {pointer}, Bridge::thread_pointer_route) ? 0 : -22;
 }
 
 // Only errors produced by this bounded adapter/shared open/read-write/anonymous-VM
 // path are covered. Other Linux operations require their own complete errno map.
-template <lu::Profile Profile> Status complete(hw::UserFrame &frame, i64 result)
+template <lu::Profile Profile>
+Status complete(hw::UserFrame& frame, i64 result)
 {
     using Codec = lu::Codec<Profile>;
     using Bridge = lu::NativeBridge<Profile>;
@@ -1696,23 +2865,22 @@ template <lu::Profile Profile> Status complete(hw::UserFrame &frame, i64 result)
     // Terminal opens return ENXIO and ENOSPC unchanged: both are one number on
     // every profile, MIPS included.
     static_assert(*Codec::errno_number(lu::Error::e_nxio) == 6 && *Codec::errno_number(lu::Error::e_nospc) == 28);
-    if constexpr (Codec::profile.word_bytes == 4 &&
-                  Codec::profile.error_convention == lu::ErrorConvention::negative)
+    if constexpr (Codec::profile.word_bytes == 4 && Codec::profile.error_convention == lu::ErrorConvention::negative)
     {
         // Scalar IDs are unsigned values with no Linux errno interpretation.
         // Preserve valid high uid32/gid32 values without weakening the generic
         // syscall return codec's reserved-negative-error-range contract.
         const auto number = Bridge::snapshot(frame).integer[Codec::profile.number_register];
-        auto identity = [&](Operation legacy, Operation wide) {
-            const auto selected = Codec::syscall_number(wide).has_value() ?
-                Codec::syscall_number(wide) : Codec::syscall_number(legacy);
+        auto identity = [&](Operation legacy, Operation wide)
+        {
+            const auto selected =
+                Codec::syscall_number(wide).has_value() ? Codec::syscall_number(wide) : Codec::syscall_number(legacy);
             return selected && number == *selected;
         };
-        if (result >= 0 && static_cast<u64>(result) <= 0xffffffffULL &&
-            (identity(Operation::getuid, Operation::getuid32) ||
-             identity(Operation::geteuid, Operation::geteuid32) ||
-             identity(Operation::getgid, Operation::getgid32) ||
-             identity(Operation::getegid, Operation::getegid32)))
+        if (result >= 0 && static_cast<u64>(result) <= 0xffffffffULL
+            && (identity(Operation::getuid, Operation::getuid32) || identity(Operation::geteuid, Operation::geteuid32)
+                || identity(Operation::getgid, Operation::getgid32)
+                || identity(Operation::getegid, Operation::getegid32)))
         {
             constexpr usize slot = Profile == lu::Profile::i386 ? 7 : Codec::profile.return_register;
             frame.registers[slot] = static_cast<uptr>(result);
@@ -1720,34 +2888,75 @@ template <lu::Profile Profile> Status complete(hw::UserFrame &frame, i64 result)
         }
     }
     if (result < -4095)
+    {
         return Status::invalid_argument("Linux bootstrap result is outside the errno range");
+    }
     u32 error = result < 0 ? static_cast<u32>(-result) : 0;
     if (error == 3)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_srch);
+    }
     else if (error == 38)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_nosys);
+    }
     else if (error == 75)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_overflow);
+    }
     else if (error == 30)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_rofs);
+    }
     else if (error == 110)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_timedout);
+    }
     else if (error == 95)
+    {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_opnotsupp);
+    }
     // Interface ioctls (ok/user/linux_interface_ioctl.hpp).
     else if (error == 99)
+    {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrnotavail);
+    }
     else if (error == 100)
+    {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netdown);
+    }
     else if (error == 101)
+    {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
-    if (error == 111) error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
-    else if (error == 106) error = lu::tcp_errno_eisconn[static_cast<usize>(Profile)];
-    else if (error == 107) error = lu::tcp_errno_enotconn[static_cast<usize>(Profile)];
-    else if (error == 88) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_notsock);
-    else if (error == 98) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrinuse);
-    else if (error == 98) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_afnosupport);
-    else if (error == 93) error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_protonosupport);
+    }
+    if (error == 111)
+    {
+        error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
+    }
+    else if (error == 106)
+    {
+        error = lu::tcp_errno_eisconn[static_cast<usize>(Profile)];
+    }
+    else if (error == 107)
+    {
+        error = lu::tcp_errno_enotconn[static_cast<usize>(Profile)];
+    }
+    else if (error == 88)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_notsock);
+    }
+    else if (error == 98)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_addrinuse);
+    }
+    else if (error == 98)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_afnosupport);
+    }
+    else if (error == 93)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_protonosupport);
+    }
     error = lu::OpenCodec<Profile>::pathname_errno(error);
     return lu::NativeBridge<Profile>::encode_return(frame, {error ? 0 : static_cast<u64>(result), error});
 }

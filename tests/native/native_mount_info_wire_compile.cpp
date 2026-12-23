@@ -1,12 +1,12 @@
 /* Emitted native C++ layout and constants; compile-only evidence. */
 #include <ok/uapi/syscall.h>
-#include <cstddef>
-#include "ok/user/native_mount_info.hpp"
 #include "ok/core/module.hpp"
+#include "ok/user/native_mount_info.hpp"
+
+#include <cstddef>
 static_assert(sizeof(struct ok_mount_info) == 288, "fixed mount inventory wire");
 static_assert(sizeof(struct ok_mount_info) <= 1024, "bounded mount output");
-__attribute__((used, section(".ok_mount_wire_cpp")))
-extern const uint32_t ok_mount_wire_cpp[] = {
+__attribute__((used, section(".ok_mount_wire_cpp"))) extern const uint32_t ok_mount_wire_cpp[] = {
     OK_UAPI_VERSION_MAJOR,
     OK_UAPI_VERSION_MINOR,
     OK_UAPI_VERSION_PATCH,
@@ -40,11 +40,17 @@ extern const uint32_t ok_mount_wire_cpp[] = {
 };
 
 static_assert(ok::kernel_module_abi_version == 98);
-extern ok::Status mount_compile_snapshot(ok::u32, ok::fs::MountSnapshot &);
+extern ok::Status mount_compile_snapshot(ok::u32, ok::fs::MountSnapshot&);
 extern bool mount_compile_range(ok::u64, ok::usize);
 extern bool mount_compile_copy(ok::u64, std::span<const ok::u8>);
-ok::i64 mount_compile_dispatch(const std::array<ok::u64, 6> &arguments)
+
+ok::i64 mount_compile_dispatch(const std::array<ok::u64, 6>& arguments)
 {
-    return ok::user::native_mount_info::dispatch(true, arguments, mount_compile_snapshot,
-                                                mount_compile_range, mount_compile_copy);
+    return ok::user::native_mount_info::dispatch(
+        true,
+        arguments,
+        mount_compile_snapshot,
+        mount_compile_range,
+        mount_compile_copy
+    );
 }

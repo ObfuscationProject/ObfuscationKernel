@@ -10,50 +10,71 @@
 
 using namespace ok;
 using namespace ok::sched;
+
 namespace
 {
 usize checks{};
-#define CHECK(condition) do { ++checks; if (!static_cast<bool>(condition)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 struct Identity
 {
     ProcessId pid{}, parent{}, group{}, session{};
     bool exec{};
-    bool operator==(const Identity &) const = default;
+    bool operator==(const Identity&) const = default;
 };
 
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_user_context({0x400000, 0x800000})};
+
     Fixture()
     {
         auto init = scheduler.create_init_process(context);
         CHECK(init && init.value() == user_init_pid);
         CHECK(scheduler.set_runnable(init.value()));
     }
+
     ProcessId fork(ProcessId parent = user_init_pid)
     {
         auto child = scheduler.fork_process(parent);
         CHECK(child);
         return child.value();
     }
-    ProcessControlBlock &process(ProcessId pid)
+
+    ProcessControlBlock& process(ProcessId pid)
     {
-        auto *process = scheduler.find(pid);
+        auto* process = scheduler.find(pid);
         CHECK(process);
         return *process;
     }
+
     auto identities() const
     {
         StaticVector<Identity, max_processes> result;
-        for (const auto &process : scheduler.processes())
-            CHECK(result.push_back({process.pid(), process.parent_pid(), process.process_group_id(),
-                                    process.session_id(), process.has_execed()}));
+        for (const auto& process : scheduler.processes())
+        {
+            CHECK(result.push_back(
+                {process.pid(),
+                 process.parent_pid(),
+                 process.process_group_id(),
+                 process.session_id(),
+                 process.has_execed()}
+            ));
+        }
         return result;
     }
+
     void ids(ProcessId pid, ProcessId group, ProcessId session)
     {
         const auto pgid = scheduler.process_group(user_init_pid, static_cast<i32>(pid));
@@ -64,15 +85,24 @@ struct Fixture
 };
 
 template <typename Operation>
-void refuse(Fixture &fixture, Operation operation, StatusCode code)
+void refuse(Fixture& fixture, Operation operation, StatusCode code)
 {
     const auto before = fixture.identities();
     const auto result = operation();
-    if constexpr (std::is_same_v<decltype(result), const Status>) CHECK(result.code() == code);
-    else CHECK(!result && result.status().code() == code);
+    if constexpr (std::is_same_v<decltype(result), const Status>)
+    {
+        CHECK(result.code() == code);
+    }
+    else
+    {
+        CHECK(!result && result.status().code() == code);
+    }
     const auto after = fixture.identities();
     CHECK(before.size() == after.size());
-    for (usize index = 0; index < before.size(); ++index) CHECK(before[index] == after[index]);
+    for (usize index = 0; index < before.size(); ++index)
+    {
+        CHECK(before[index] == after[index]);
+    }
 }
 
 void initial_membership_and_fork()
@@ -140,7 +170,7 @@ void successful_exec_marker_and_fork_reset()
 {
     Fixture f;
     const auto child = f.fork();
-    auto &process = f.process(child);
+    auto& process = f.process(child);
     CHECK(!process.has_execed());
     process.resources().prepared_descriptor_operations = 1;
     MemoryMap memory;
@@ -258,10 +288,11 @@ void departed_leaders_reparent_and_compaction()
 void controlling_terminal_derivation()
 {
     Fixture f;
-    auto &s = f.scheduler;
+    auto& s = f.scheduler;
     const auto leader = f.fork();
     CHECK(s.create_session(leader));
-    const auto open = [&](auto bind) {
+    const auto open = [&](auto bind)
+    {
         const auto made = s.allocate_description({.readable = true, .writable = true, .flags = 2u});
         CHECK(made);
         CHECK(s.retain_description(made.value()));
@@ -269,11 +300,17 @@ void controlling_terminal_derivation()
         return made.value();
     };
     private_pty::Handle master{};
-    const auto master_id = open([&](u16 id) {
-        const auto bound = s.bind_pty_multiplexer(id);
-        if (bound) master = bound.value();
-        return bound.ok();
-    });
+    const auto master_id = open(
+        [&](u16 id)
+        {
+            const auto bound = s.bind_pty_multiplexer(id);
+            if (bound)
+            {
+                master = bound.value();
+            }
+            return bound.ok();
+        }
+    );
     CHECK(s.set_pty_lock(master_id, false));
     const private_pty::Handle pts{master.slot, master.generation, private_pty::Side::slave};
     const auto slave_id = open([&](u16 id) { return s.bind_pty_slave(id, pts).ok(); });
@@ -293,12 +330,16 @@ void controlling_terminal_derivation()
     CHECK(s.create_session(other));
     CHECK(!s.controlling_terminal(f.process(other)) && !s.terminal_job_facts(other, ref).is_ctty);
     // Requests of the running caller, as the ioctl dispatch makes them.
-    const auto request = [&](ProcessId pid, ConsoleControlOperation operation, i32 scalar = 0) -> Status {
+    const auto request = [&](ProcessId pid, ConsoleControlOperation operation, i32 scalar = 0) -> Status
+    {
         f.process(pid).leader().native_active = true;
         CHECK(s.activate(pid));
         const auto subject = s.terminal_subject(slave_id);
         CHECK(subject);
-        if (auto status = s.terminal_check(subject.value(), operation); !status) return status;
+        if (auto status = s.terminal_check(subject.value(), operation); !status)
+        {
+            return status;
+        }
         TerminalRequest value{};
         value.operation = operation;
         value.scalar = scalar;
@@ -313,30 +354,43 @@ void controlling_terminal_derivation()
     CHECK(f.process(heir).ctty_detached() && !s.controlling_terminal(f.process(heir)));
     CHECK(s.create_session(heir) && !f.process(heir).ctty_detached());
     CHECK(s.controlling_terminal(f.process(leader)) == ref && s.controlling_terminal(f.process(job)) == ref);
-    auto *terminal = s.terminal(ref);
+    auto* terminal = s.terminal(ref);
     CHECK(terminal && !terminal->outbox_count);
     CHECK(request(leader, Op::set_foreground, static_cast<i32>(job)) && terminal->foreground == job);
     CHECK(request(leader, Op::detach));
-    CHECK(terminal->outbox_count == 2 && terminal->outbox[0] == (TerminalOutboxEntry{job, tty::TerminalSignal::hup, true}) &&
-          terminal->outbox[1] == (TerminalOutboxEntry{job, tty::TerminalSignal::cont, true}));
+    CHECK(
+        terminal->outbox_count == 2 && terminal->outbox[0] == (TerminalOutboxEntry{job, tty::TerminalSignal::hup, true})
+        && terminal->outbox[1] == (TerminalOutboxEntry{job, tty::TerminalSignal::cont, true})
+    );
     CHECK(!terminal->session && !terminal->foreground);
     CHECK(!s.controlling_terminal(f.process(leader)) && !s.controlling_terminal(f.process(job)));
-    while (terminal->outbox_count) static_cast<void>(terminal->take_outbox());
+    while (terminal->outbox_count)
+    {
+        static_cast<void>(terminal->take_outbox());
+    }
     // A re-acquire gives members forked earlier the terminal again (tty.md
     // section 14, item 12); a member that detached itself stays detached.
     CHECK(s.acquire_terminal(ref, f.process(leader), true, AcquireMode::ioctl));
     CHECK(s.controlling_terminal(f.process(job)) == ref && !s.controlling_terminal(f.process(member)));
     CHECK(request(leader, Op::set_foreground, static_cast<i32>(job)));
     CHECK(s.exit_process(leader, 0));
-    CHECK(terminal->outbox_count == 1 && terminal->outbox[0] == (TerminalOutboxEntry{job, tty::TerminalSignal::hup, true}));
+    CHECK(
+        terminal->outbox_count == 1 && terminal->outbox[0] == (TerminalOutboxEntry{job, tty::TerminalSignal::hup, true})
+    );
     CHECK(!terminal->session && !s.controlling_terminal(f.process(job)));
     static_cast<void>(terminal->take_outbox());
     CHECK(s.acquire_terminal(ref, f.process(heir), true, AcquireMode::open));
     CHECK(s.release_description(master_id));
-    CHECK(terminal->outbox_count == 2 && terminal->outbox[0] == (TerminalOutboxEntry{heir, tty::TerminalSignal::hup, false}) &&
-          terminal->outbox[1] == (TerminalOutboxEntry{heir, tty::TerminalSignal::cont, false}));
+    CHECK(
+        terminal->outbox_count == 2
+        && terminal->outbox[0] == (TerminalOutboxEntry{heir, tty::TerminalSignal::hup, false})
+        && terminal->outbox[1] == (TerminalOutboxEntry{heir, tty::TerminalSignal::cont, false})
+    );
     CHECK(!terminal->session && !s.controlling_terminal(f.process(heir)));
-    while (terminal->outbox_count) static_cast<void>(terminal->take_outbox());
+    while (terminal->outbox_count)
+    {
+        static_cast<void>(terminal->take_outbox());
+    }
     CHECK(s.release_description(slave_id));
 }
 } // namespace

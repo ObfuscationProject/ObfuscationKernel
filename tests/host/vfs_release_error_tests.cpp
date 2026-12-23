@@ -8,58 +8,97 @@
 
 using namespace ok;
 
-#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #condition); std::abort(); } } while (false)
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(condition))                                                                                              \
+        {                                                                                                              \
+            std::fprintf(stderr, "%d: %s\n", __LINE__, #condition);                                                    \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 struct CountedNode final : fs::Node
 {
-    explicit CountedNode(fs::NodeType kind, std::string_view edge) : kind(kind), edge(edge) {}
+    explicit CountedNode(fs::NodeType kind, std::string_view edge)
+        : kind(kind)
+        , edge(edge)
+    {
+    }
+
     fs::NodeType kind;
     std::string_view edge;
     std::string_view link_target{};
-    CountedNode *parent{};
-    std::array<CountedNode *, 8> children{};
+    CountedNode* parent{};
+    std::array<CountedNode*, 8> children{};
     usize child_count{}, pins{}, retains{}, releases{}, fail_release_at{}, queries{}, fail_query_at{};
     usize mutations{};
     bool fail_mutation{}, published{};
-    CountedNode *created{};
+    CountedNode* created{};
     std::string_view release_message{"cleanup failed"};
 
-    void add(CountedNode &node)
+    void add(CountedNode& node)
     {
         CHECK(child_count < children.size());
         children[child_count++] = &node;
         node.parent = this;
     }
-    void drained() const { CHECK(pins == 0 && retains == releases); }
-    std::string_view name() const override { return edge; }
+
+    void drained() const
+    {
+        CHECK(pins == 0 && retains == releases);
+    }
+
+    std::string_view name() const override
+    {
+        return edge;
+    }
+
     fs::Metadata metadata() const override
     {
         return {.type = kind, .size = link_target.size(), .mode = fs::mode_for(kind, 0777), .link_count = 1};
     }
+
     Result<fs::Metadata> query_metadata() const override
     {
-        auto *self = const_cast<CountedNode *>(this);
-        if (++self->queries == fail_query_at) return Status::io_error("primary metadata failure");
+        auto* self = const_cast<CountedNode*>(this);
+        if (++self->queries == fail_query_at)
+        {
+            return Status::io_error("primary metadata failure");
+        }
         return metadata();
     }
+
     Result<fs::FileBuffer> read(usize, usize count) const override
     {
         fs::FileBuffer result{};
         result.size = count < link_target.size() ? count : link_target.size();
-        for (usize i = 0; i < result.size; ++i) result.data[i] = static_cast<std::byte>(link_target[i]);
+        for (usize i = 0; i < result.size; ++i)
+        {
+            result.data[i] = static_cast<std::byte>(link_target[i]);
+        }
         return result;
     }
+
     Status write(usize, std::span<const std::byte>) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
+
     Status truncate(usize) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
-    Status retain() override { ++pins; ++retains; return {}; }
+
+    Status retain() override
+    {
+        ++pins;
+        ++retains;
+        return {};
+    }
+
     Status release() override
     {
         CHECK(pins);
@@ -67,55 +106,97 @@ struct CountedNode final : fs::Node
         ++releases;
         return releases == fail_release_at ? Status::io_error(release_message) : Status{};
     }
-    Status expose_borrowed_identity() override { return {}; }
-    fs::Node *lookup(std::string_view child) override
+
+    Status expose_borrowed_identity() override
     {
-        if (child == ".") return this;
-        if (child == "..") return parent ? parent : this;
+        return {};
+    }
+
+    fs::Node* lookup(std::string_view child) override
+    {
+        if (child == ".")
+        {
+            return this;
+        }
+        if (child == "..")
+        {
+            return parent ? parent : this;
+        }
         for (usize i = 0; i < child_count; ++i)
-            if ((children[i] != created || published) && children[i]->edge == child) return children[i];
+        {
+            if ((children[i] != created || published) && children[i]->edge == child)
+            {
+                return children[i];
+            }
+        }
         return nullptr;
     }
-    Status create(std::string_view, fs::NodeType) override { return Status::unsupported(); }
-    Result<fs::Node *> create_child_retained(std::string_view name, const fs::InitialNodeAttributes &) override
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Result<fs::Node*> create_child_retained(std::string_view name, const fs::InitialNodeAttributes&) override
     {
         ++mutations;
-        if (fail_mutation) return Status::no_space("primary mutation failure");
-        if (!created || created->edge != name) return Status::unsupported();
+        if (fail_mutation)
+        {
+            return Status::no_space("primary mutation failure");
+        }
+        if (!created || created->edge != name)
+        {
+            return Status::unsupported();
+        }
         published = true;
-        if (auto status = created->retain(); !status) return status;
-        return static_cast<fs::Node *>(created);
+        if (auto status = created->retain(); !status)
+        {
+            return status;
+        }
+        return static_cast<fs::Node*>(created);
     }
+
     Status chmod(u32) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
+
     Status chown(u32, u32) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
-    Status link(std::string_view, fs::Node &) override
+
+    Status link(std::string_view, fs::Node&) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
-    Status rename(std::string_view, fs::Node &, std::string_view) override
+
+    Status rename(std::string_view, fs::Node&, std::string_view) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
+
     Status remove(std::string_view, bool) override
     {
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
-    Result<FixedString<96>> directory_path(const fs::Node &root) const override
+
+    Result<FixedString<96>> directory_path(const fs::Node& root) const override
     {
         FixedString<96> result;
-        if (&root == this) static_cast<void>(result.assign("/"));
-        else static_cast<void>(result.assign("/dir"));
+        if (&root == this)
+        {
+            static_cast<void>(result.assign("/"));
+        }
+        else
+        {
+            static_cast<void>(result.assign("/dir"));
+        }
         return result;
     }
 };
@@ -141,9 +222,15 @@ struct Fixture
         symlink.link_target = "dir/file";
         CHECK(vfs->mount("/", root));
     }
+
     ~Fixture()
     {
-        root.drained(); dir.drained(); file.drained(); symlink.drained(); created.drained(); mounted.drained();
+        root.drained();
+        dir.drained();
+        file.drained();
+        symlink.drained();
+        created.drained();
+        mounted.drained();
     }
 };
 

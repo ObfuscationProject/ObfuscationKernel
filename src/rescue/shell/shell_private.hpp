@@ -42,7 +42,7 @@ inline std::string_view after_first_word(std::string_view value)
 
 inline std::span<const std::byte> as_bytes(std::string_view text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
 inline Result<u64> parse_unsigned(std::string_view text)

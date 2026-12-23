@@ -23,7 +23,7 @@ namespace ok::arch::riscv
 // a line before it completes it.
 class Plic final
 {
-  public:
+public:
     static constexpr uptr base = 0x0c000000;
 
     [[nodiscard]] static constexpr u8 hart_context(uptr hart)
@@ -35,18 +35,22 @@ class Plic final
         return static_cast<u8>(2 * hart);
 #endif
     }
+
     [[nodiscard]] static constexpr uptr enable(usize context)
     {
         return base + 0x2000 + 0x80 * context;
     }
+
     [[nodiscard]] static constexpr uptr threshold(usize context)
     {
         return base + 0x200000 + 0x1000 * context;
     }
+
     [[nodiscard]] static constexpr uptr priority(interrupt::IrqLine line)
     {
         return base + 4 * line;
     }
+
     [[nodiscard]] static constexpr uptr claim_complete(usize context)
     {
         return base + 0x200004 + 0x1000 * context;
@@ -59,31 +63,42 @@ class Plic final
         for (ok::smp::CpuId cpu = 0; cpu < ok::smp::max_cpus; ++cpu)
         {
             if ((online & (u32{1} << cpu)) == 0)
+            {
                 continue;
+            }
             const auto context = cpu_context(cpu);
             for (usize word = 0; word < line_count() / 32; ++word)
+            {
                 reg(enable(context) + 4 * word) = 0;
+            }
             reg(threshold(context)) = 0;
         }
         contexts_.fill(cpu_context(0));
         initialized_ = true;
         return Status::success();
     }
+
     Status configure(interrupt::IrqLine line, interrupt::IrqTrigger)
     {
         if (auto status = admit(line); !status.ok())
+        {
             return status;
+        }
         reg(priority(line)) = 0;
         return Status::success();
     }
+
     // One store, so a masked source keeps its enable bit for the completion.
     Status mask(interrupt::IrqLine line)
     {
         if (auto status = admit(line); !status.ok())
+        {
             return status;
+        }
         reg(priority(line)) = 0;
         return Status::success();
     }
+
     // QEMU's PLIC re-evaluates its interrupt outputs on a threshold write but
     // not on an enable write. A source that became pending while masked, from
     // a device that will not raise its line again (a 16550 holding one byte),
@@ -93,7 +108,9 @@ class Plic final
     Status unmask(interrupt::IrqLine line)
     {
         if (auto status = admit(line); !status.ok())
+        {
             return status;
+        }
         const auto context = contexts_[line];
         const uptr word = enable(context) + 4 * (line / 32);
         reg(word) = reg(word) | (1u << (line % 32));
@@ -101,6 +118,7 @@ class Plic final
         reg(threshold(context)) = 0;
         return Status::success();
     }
+
     // Moves the source's enable bit to `cpu`'s context; the priority keeps
     // its masked state. Callers move a line only after its claim completed
     // (the top half completes before the router moves it), because a
@@ -108,12 +126,18 @@ class Plic final
     Status route(interrupt::IrqLine line, ok::smp::CpuId cpu)
     {
         if (auto status = admit(line); !status.ok())
+        {
             return status;
+        }
         if (cpu >= ok::smp::max_cpus || (cpu != 0 && (ok::smp::online_mask() & (u32{1} << cpu)) == 0))
+        {
             return Status::invalid_argument("PLIC route names an offline hart");
+        }
         const auto next = cpu_context(cpu), previous = contexts_[line];
         if (next == previous)
+        {
             return Status::success();
+        }
         const u32 bit = 1u << (line % 32);
         const uptr old_word = enable(previous) + 4 * (line / 32), new_word = enable(next) + 4 * (line / 32);
         if ((reg(old_word) & bit) != 0)
@@ -125,40 +149,49 @@ class Plic final
         contexts_[line] = next;
         return Status::success();
     }
+
     Status acknowledge(interrupt::IrqLine line)
     {
         return admit(line);
     }
+
     Status end_of_interrupt(interrupt::IrqLine line)
     {
         if (!initialized_ || line == 0 || line >= line_count())
+        {
             return Status::invalid_argument("PLIC source out of range");
+        }
         complete(line);
         return Status::success();
     }
+
     [[nodiscard]] usize line_count() const
     {
         return 128;
     }
+
     [[nodiscard]] std::string_view name() const
     {
         return "qemu-virt-plic";
     }
+
     // Claims the highest-priority source pending for this hart; 0 when none.
     static u32 claim()
     {
         return reg(claim_complete(current_context()));
     }
+
     static void complete(u32 source)
     {
         reg(claim_complete(current_context())) = source;
     }
 
-  private:
-    static volatile u32 &reg(uptr address)
+private:
+    static volatile u32& reg(uptr address)
     {
-        return *reinterpret_cast<volatile u32 *>(address);
+        return *reinterpret_cast<volatile u32*>(address);
     }
+
     [[nodiscard]] static u8 current_context()
     {
 #if __riscv_xlen == 32
@@ -169,22 +202,30 @@ class Plic final
         return hart_context(hart);
 #endif
     }
+
     [[nodiscard]] static u8 cpu_context(ok::smp::CpuId cpu)
     {
         return hart_context(static_cast<uptr>(ok::smp::cpu_record(cpu).hardware_id));
     }
+
     [[nodiscard]] Status admit(interrupt::IrqLine line) const
     {
         if (!initialized_)
+        {
             return Status::not_initialized("PLIC not initialized");
+        }
         if (line == 0 || line >= line_count())
+        {
             return Status::invalid_argument("PLIC source out of range");
+        }
         return Status::success();
     }
+
     // The context each source is enabled in (when unmasked).
     std::array<u8, 128> contexts_{};
     bool initialized_{false};
 };
+
 static_assert(interrupt::IrqChip<Plic> && interrupt::RoutableIrqChip<Plic>);
 
 } // namespace ok::arch::riscv

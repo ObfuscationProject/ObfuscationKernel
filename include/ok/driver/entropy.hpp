@@ -12,7 +12,7 @@ namespace ok::driver
 // lifetime while installed in PosixService.
 class EntropySource
 {
-  public:
+public:
     virtual ~EntropySource() = default;
     virtual Status fill(std::span<std::byte> out) = 0;
 };

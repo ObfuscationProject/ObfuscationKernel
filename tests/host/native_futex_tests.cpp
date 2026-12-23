@@ -5,18 +5,22 @@ namespace
 {
 constexpr uptr word = hw::user_begin + 128;
 constexpr uptr time_address = hw::user_begin + 1024;
+
 struct Owner
 {
     sched::ProcessId pid{};
     std::array<sched::ThreadId, sched::max_threads_per_process> tids{};
 };
-Owner owner(Kernel &kernel, usize count)
+
+Owner owner(Kernel& kernel, usize count)
 {
     auto result = kernel.scheduler().create_user_process(
-        "futex-model", kernel.arch().make_user_context({hw::user_begin, hw::user_end - hw::page_size}));
+        "futex-model",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - hw::page_size})
+    );
     CHECK(result);
     Owner result_owner{result.value(), {}};
-    auto *process = kernel.scheduler().find(result_owner.pid);
+    auto* process = kernel.scheduler().find(result_owner.pid);
     result_owner.tids[0] = process->leader().tid;
     for (usize i = 1; i < count; ++i)
     {
@@ -25,27 +29,35 @@ Owner owner(Kernel &kernel, usize count)
         result_owner.tids[i] = created.value();
     }
     CHECK(kernel.scheduler().set_runnable(result_owner.pid));
-    for (auto &thread : process->thread_records())
+    for (auto& thread : process->thread_records())
+    {
         thread.native_active = true;
+    }
     return result_owner;
 }
-void activate(Kernel &kernel, Owner owner, usize index)
+
+void activate(Kernel& kernel, Owner owner, usize index)
 {
     CHECK(kernel.scheduler().activate_thread(owner.pid, owner.tids[index]));
 }
+
 void put(usize offset, usize width, u64 value, bool big = false)
 {
     for (usize i = 0; i < width; ++i)
+    {
         mock::memory[offset + i] = static_cast<std::byte>(value >> (8 * (big ? width - i - 1 : i)));
+    }
 }
+
 native::FutexRequest request(native::FutexOperation operation, u32 value = 7, uptr address = word)
 {
     return {operation, address, value, {}, false, false};
 }
-memory::ObjectHandle wait(Kernel &kernel, Owner owner, usize index, bool timed = false)
+
+memory::ObjectHandle wait(Kernel& kernel, Owner owner, usize index, bool timed = false)
 {
     activate(kernel, owner, index);
-    auto *thread = kernel.scheduler().current_thread();
+    auto* thread = kernel.scheduler().current_thread();
     thread->syscall_pending = true;
     thread->native_frame.registers[0] = 0x123456;
     auto r = request(native::FutexOperation::wait);
@@ -56,12 +68,17 @@ memory::ObjectHandle wait(Kernel &kernel, Owner owner, usize index, bool timed =
     CHECK(thread->wait_reason == sched::ThreadWaitReason::futex && thread->wait_key == word);
     CHECK(thread->state == sched::ProcessState::blocked && !thread->native_deadline.armed());
     for (auto entry : native::futex_waits)
+    {
         if (entry.pid == owner.pid && entry.tid == owner.tids[index])
+        {
             return entry.object;
+        }
+    }
     CHECK(false);
     return {};
 }
-i64 wake(Kernel &kernel, Owner owner, usize index, u32 count, uptr address = word)
+
+i64 wake(Kernel& kernel, Owner owner, usize index, u32 count, uptr address = word)
 {
     activate(kernel, owner, index);
     bool done = true;
@@ -71,13 +88,14 @@ i64 wake(Kernel &kernel, Owner owner, usize index, u32 count, uptr address = wor
     CHECK(done && copies == mock::copies);
     return result;
 }
+
 // The owner's resume as the step runs it once the waiter is picked: the
 // result its completed WAIT produces (empty when it produces none).
-std::optional<i64> resume(Kernel &kernel, Owner owner, usize index)
+std::optional<i64> resume(Kernel& kernel, Owner owner, usize index)
 {
     activate(kernel, owner, index);
-    auto *process = kernel.scheduler().find(owner.pid);
-    auto *thread = kernel.scheduler().current_thread();
+    auto* process = kernel.scheduler().find(owner.pid);
+    auto* thread = kernel.scheduler().current_thread();
     bool complete = true;
     const auto result = native::resume_owned_wait(kernel, *process, *thread, complete);
     if (result)
@@ -88,13 +106,15 @@ std::optional<i64> resume(Kernel &kernel, Owner owner, usize index)
     }
     return result;
 }
+
 // Deadline expiry as a step runs it.
-void expire(Kernel &kernel, u64 now)
+void expire(Kernel& kernel, u64 now)
 {
     std::array<u16, sched::max_processes> due{};
     static_cast<void>(kernel.scheduler().expire_deadlines(now, due));
 }
-void lifetimes(Kernel &kernel)
+
+void lifetimes(Kernel& kernel)
 {
     auto a = owner(kernel, 4), b = owner(kernel, 2);
     put(128, 4, 7);
@@ -102,7 +122,7 @@ void lifetimes(Kernel &kernel)
     auto foreign = wait(kernel, b, 1);
     CHECK(wake(kernel, a, 0, 9, word + 4) == 0);
     CHECK(wake(kernel, a, 0, 0) == 1);
-    auto *peer = kernel.scheduler().find_thread(a.pid, a.tids[1]);
+    auto* peer = kernel.scheduler().find_thread(a.pid, a.tids[1]);
     // The waker completed the wait; the frame and the record stay the owner's.
     CHECK(peer->wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(peer->syscall_pending && peer->native_frame.registers[0] == 0x123456);
@@ -174,7 +194,9 @@ void lifetimes(Kernel &kernel)
     CHECK(!native::futex_objects.resolve(made_runnable) && !peer->syscall_pending);
     CHECK(static_cast<i64>(peer->native_frame.registers[0]) == -4);
     activate(kernel, a, 1);
-    auto timed = request(native::FutexOperation::wait); timed.timed = true; timed.timeout = {0,17};
+    auto timed = request(native::FutexOperation::wait);
+    timed.timed = true;
+    timed.timeout = {0, 17};
     bool done = true;
     mock::copy_clock_step = 20;
     CHECK(native::private_futex(kernel, a.pid, timed, done) == -110 && done);
@@ -189,19 +211,24 @@ void lifetimes(Kernel &kernel)
     CHECK(kernel.scheduler().exit_process(a.pid, 0));
     CHECK(kernel.scheduler().exit_process(b.pid, 0));
     for (u32 index = 0; index < native::futex_bucket_count; ++index)
+    {
         CHECK(!native::futex_buckets[index].head && !native::futex_buckets[index].tail);
+    }
 }
 
-template <lu::Profile P> void adapter(Kernel &kernel, Owner a, usize number_slot, std::array<usize, 4> slots)
+template <lu::Profile P>
+void adapter(Kernel& kernel, Owner a, usize number_slot, std::array<usize, 4> slots)
 {
     using C = lu::Codec<P>;
     constexpr bool big = C::profile.big_endian;
-    auto *thread = kernel.scheduler().find_thread(a.pid, a.tids[0]);
+    auto* thread = kernel.scheduler().find_thread(a.pid, a.tids[0]);
     for (auto op : {lu::Operation::futex, lu::Operation::futex_time64})
     {
         auto number = C::syscall_number(op);
         if (!number)
+        {
             continue;
+        }
         const usize width =
             C::profile.word_bytes == 8 || number == C::syscall_number(lu::Operation::futex_time64) ? 8 : 4;
         auto stamp = [&](i64 sec, u64 ns)
@@ -219,10 +246,17 @@ template <lu::Profile P> void adapter(Kernel &kernel, Owner a, usize number_slot
             frame.sp = 0;
             const std::array<u64, 4> arguments{ptr, operation, value, timeout};
             for (usize i = 0; i < 4; ++i)
+            {
                 frame.registers[slots[i]] = arguments[i];
+            }
             done = true;
-            return user::linux_bootstrap::dispatch<P>(kernel, a.pid, frame, done, [&](hw::Syscall call, bool &complete)
-                                                      { return native::dispatch(kernel, a.pid, call, complete); });
+            return user::linux_bootstrap::dispatch<P>(
+                kernel,
+                a.pid,
+                frame,
+                done,
+                [&](hw::Syscall call, bool& complete) { return native::dispatch(kernel, a.pid, call, complete); }
+            );
         };
         auto retire = [&]
         {
@@ -243,13 +277,17 @@ template <lu::Profile P> void adapter(Kernel &kernel, Owner a, usize number_slot
         CHECK(invoke(128, 7, 0) == -14);
         const auto copies = mock::copies;
         for (uptr address : {uptr{0}, uptr{4}, hw::user_begin + 16384, hw::user_end - 4})
+        {
             CHECK(invoke(129, 0, address, 1) == 0);
+        }
         CHECK(mock::copies == copies);
         CHECK(invoke(129, 1, hw::user_end) == -14);
         CHECK(invoke(129, 1, word + 1) == -22);
         // REQUEUE is covered by the dedicated SDK67 runtime and signal models.
         for (u64 unsupported : {2, 6, 9, 10, 128 + 9, 128 + 256})
+        {
             CHECK(invoke(unsupported, 7, 0, 1) == -38);
+        }
         // Ordinary operations require canonical backing; this hosted fixture has none.
         CHECK(invoke(0, 8) == -14 && done);
         CHECK(invoke(1, 1, 0) == -14 && done);
@@ -262,16 +300,24 @@ template <lu::Profile P> void adapter(Kernel &kernel, Owner a, usize number_slot
         CHECK(invoke(128, 7, word, time_address) == 0 && !done);
         CHECK(thread->state == sched::ProcessState::blocked);
         for (auto entry : native::futex_waits)
+        {
             if (entry.pid == a.pid)
+            {
                 CHECK(native::futex_objects.resolve(entry.object).value()->timeout.deadline() == mock::now + 17);
+            }
+        }
         retire();
         if (width == 8)
         {
             stamp(__INT64_MAX__, 999999999);
             CHECK(invoke(128, 7, word, time_address) == 0 && !done);
             for (auto entry : native::futex_waits)
+            {
                 if (entry.pid == a.pid)
+                {
                     CHECK(native::futex_objects.resolve(entry.object).value()->timeout.deadline() == lu::ktime_maximum);
+                }
+            }
             retire();
             if constexpr (C::profile.word_bytes == 4)
             {
@@ -288,7 +334,8 @@ template <lu::Profile P> void adapter(Kernel &kernel, Owner a, usize number_slot
         CHECK(!native::futex_objects.accounting().live_objects);
     }
 }
-void pressure(Kernel &kernel)
+
+void pressure(Kernel& kernel)
 {
     CHECK(native::activate_pool());
     const auto quota = native::page_pool.user_capacity_count();
@@ -303,12 +350,14 @@ void pressure(Kernel &kernel)
     // All object quotas coexist despite exhaustion of all user allocations.
     // Raw pipe objects exercise reserve coexistence here, not pipe I/O.
     std::array<memory::ObjectHandle, native::pipe_read_capacity> pipe_reads{};
-    for (auto &object : pipe_reads)
+    for (auto& object : pipe_reads)
     {
-        auto made = native::pipe_read_objects.create(); CHECK(made); object = made.value();
+        auto made = native::pipe_read_objects.create();
+        CHECK(made);
+        object = made.value();
     }
     std::array<memory::ObjectHandle, sched::max_processes> polls{};
-    for (auto &p : polls)
+    for (auto& p : polls)
     {
         auto object = native::poll_objects.create();
         CHECK(object);
@@ -323,7 +372,9 @@ void pressure(Kernel &kernel)
     {
         owners[i] = owner(kernel, 8);
         for (usize j = 0; j < 8; ++j)
+        {
             waits[index++] = wait(kernel, owners[i], j);
+        }
     }
     // New runtime services and mapping metadata have their own reserve. Hold
     // the unused remainder so this still tests complete physical exhaustion.
@@ -331,14 +382,15 @@ void pressure(Kernel &kernel)
     const auto unused_reserve = native::page_pool.free_count();
     for (usize i = 0; i < unused_reserve; ++i)
     {
-        auto held = native::page_pool.allocate_kernel_page(); CHECK(held);
+        auto held = native::page_pool.allocate_kernel_page();
+        CHECK(held);
         reserve_holds[i] = std::move(held.value());
     }
     CHECK(!native::page_pool.allocate_kernel_page());
     CHECK(native::page_pool.free_count() == 0 && native::page_pool.object_count() == native::kernel_reserve_pages);
     owners[8] = owner(kernel, 1);
     activate(kernel, owners[8], 0);
-    auto *thread = kernel.scheduler().current_thread();
+    auto* thread = kernel.scheduler().current_thread();
     const auto ticket = thread->wait_registration.ticket();
     const auto allocations = native::page_pool.allocations();
     bool done = true;
@@ -358,20 +410,34 @@ void pressure(Kernel &kernel)
     CHECK(native::futex_objects.accounting().destructions - before.destructions == 65);
     CHECK(native::page_pool.free_count() == native::futex_object_pages);
     for (auto p : polls)
+    {
         CHECK(native::poll_objects.destroy(p));
+    }
     CHECK(native::poll_objects.trim_empty_pages());
     CHECK(native::page_pool.free_count() == native::futex_object_pages + native::poll_object_pages);
-    for (auto object : pipe_reads) CHECK(native::pipe_read_objects.destroy(object));
+    for (auto object : pipe_reads)
+    {
+        CHECK(native::pipe_read_objects.destroy(object));
+    }
     CHECK(native::pipe_read_objects.trim_empty_pages());
-    CHECK(native::page_pool.free_count() == native::futex_object_pages + native::poll_object_pages + native::pipe_read_object_pages);
-    for (usize i = 0; i < unused_reserve; ++i) CHECK(native::page_pool.release_kernel_page(reserve_holds[i]));
+    CHECK(
+        native::page_pool.free_count()
+        == native::futex_object_pages + native::poll_object_pages + native::pipe_read_object_pages
+    );
+    for (usize i = 0; i < unused_reserve; ++i)
+    {
+        CHECK(native::page_pool.release_kernel_page(reserve_holds[i]));
+    }
     CHECK(native::page_pool.free_count() == native::kernel_reserve_pages);
     CHECK(native::page_pool.object_count() == 0 && native::page_pool.quarantined_kernel_page_count() == 0);
     for (usize i = 0; i < quota; ++i)
+    {
         CHECK(native::page_pool.release(users[i]));
+    }
     CHECK(native::page_pool.allocations() == native::page_pool.releases());
 }
 } // namespace
+
 int main()
 {
     static Kernel kernel;
@@ -391,6 +457,8 @@ int main()
     CHECK(kernel.scheduler().exit_process(a.pid, 0));
     pressure(kernel);
     CHECK(native::runtime_status());
-    std::puts("PASS hosted private futex: profiles=10 registrations=64 overflow=ENOMEM destructions=65 guest=0 "
-              "hardware_isolation=0 smp=0");
+    std::puts(
+        "PASS hosted private futex: profiles=10 registrations=64 overflow=ENOMEM destructions=65 guest=0 "
+        "hardware_isolation=0 smp=0"
+    );
 }

@@ -1,6 +1,7 @@
 #include "ok/posix/posix.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/syscall/linux.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,7 +24,7 @@ static_assert(std::is_same_v<sched::Thread, sched::ThreadControlBlock>);
 
 std::span<const std::byte> bytes(std::string_view value)
 {
-    return {reinterpret_cast<const std::byte *>(value.data()), value.size()};
+    return {reinterpret_cast<const std::byte*>(value.data()), value.size()};
 }
 
 struct Fixture
@@ -32,6 +33,7 @@ struct Fixture
     sched::Scheduler scheduler;
     driver::ConsoleDriver console;
     posix::PosixService posix;
+
     Fixture()
     {
         CHECK(console.start());
@@ -42,14 +44,18 @@ struct Fixture
         CHECK(vfs.chmod("/data", 0666));
         CHECK(vfs.write_file("/data", bytes("abcdefghij")));
     }
+
     ~Fixture()
     {
         static_cast<void>(scheduler.drain_all_resources());
     }
+
     sched::ProcessId create(std::string_view name)
     {
         auto result = scheduler.create_user_process(
-            name, arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0}));
+            name,
+            arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+        );
         CHECK(result);
         CHECK(scheduler.set_runnable(result.value()));
         return result.value();
@@ -101,7 +107,7 @@ void test_fork_dup_offsets_and_lifetime()
     CHECK(f.posix.activate(parent));
     auto fd = f.posix.open("/data", posix::o_RDWR | posix::o_CLOEXEC);
     CHECK(fd);
-    auto &owned = f.scheduler.find(parent)->fd_table();
+    auto& owned = f.scheduler.find(parent)->fd_table();
     sched::FileDescriptorTable metadata;
     CHECK(metadata.open_slot(7));
     CHECK(!metadata.clone_from(owned) && metadata.contains(7) && metadata.open_count() == 1);
@@ -453,59 +459,73 @@ void test_renamed_and_detached_directory_resources()
 
 class RetainedNode final : public fs::Node
 {
-  public:
-    explicit RetainedNode(fs::Node &backing) : backing_(backing)
+public:
+    explicit RetainedNode(fs::Node& backing)
+        : backing_(backing)
     {
     }
+
     usize retained{}, released{};
     Status retain_status{};
+
     std::string_view name() const override
     {
         return backing_.name();
     }
+
     fs::Metadata metadata() const override
     {
         return backing_.metadata();
     }
+
     Result<fs::FileBuffer> read(usize offset, usize count) const override
     {
         return backing_.read(offset, count);
     }
+
     Status write(usize offset, std::span<const std::byte> data) override
     {
         return backing_.write(offset, data);
     }
+
     Status retain() override
     {
         if (!retain_status)
+        {
             return retain_status;
+        }
         ++retained;
         return Status::success();
     }
+
     Status release() override
     {
         ++released;
         return Status::success();
     }
-    Node *lookup(std::string_view name) override
+
+    Node* lookup(std::string_view name) override
     {
         return backing_.lookup(name);
     }
+
     Status create(std::string_view name, fs::NodeType type) override
     {
         return backing_.create(name, type);
     }
+
     Status chmod(u32 mode) override
     {
         return backing_.chmod(mode);
     }
+
     Status chown(u32 uid, u32 gid) override
     {
         return backing_.chown(uid, gid);
     }
 
-  private:
-    fs::Node &backing_;
+private:
+    fs::Node& backing_;
 };
 
 void test_retained_open_description_lifetime()
@@ -564,8 +584,10 @@ void test_positioned_io_and_descriptor_errors()
     CHECK(errno_for(f.posix.pwrite(pipe.value()[1], bytes("x"), 0).status()) == 29);
     CHECK(errno_for(f.posix.fsync(pipe.value()[1])) == 22);
     std::array<std::byte, sched::pipe_capacity + 1> large{};
-    const posix::IoVector vectors[] = {{reinterpret_cast<uptr>(large.data()), large.size()},
-                                       {reinterpret_cast<uptr>(large.data()), 1}};
+    const posix::IoVector vectors[] = {
+        {reinterpret_cast<uptr>(large.data()), large.size()},
+        {reinterpret_cast<uptr>(large.data()), 1}
+    };
     CHECK(f.posix.writev(pipe.value()[1], vectors).value() == sched::pipe_capacity);
     CHECK(f.scheduler.find(pid)->state() != sched::ProcessState::blocked);
     CHECK(f.posix.read(pipe.value()[0], large).value() == sched::pipe_capacity);
@@ -596,12 +618,13 @@ void test_exec_metadata_and_rollback()
     auto kept = f.posix.open("/data", posix::o_RDONLY);
     CHECK(closed && kept);
     CHECK(
-        f.scheduler.create_thread(pid, arch::configured_arch_operations().make_user_context({0x500000, 0x810000, 0})));
+        f.scheduler.create_thread(pid, arch::configured_arch_operations().make_user_context({0x500000, 0x810000, 0}))
+    );
     CHECK(f.posix.arch_prctl(posix::arch_SET_FS, 0x1234));
     sched::MemoryMap map;
-    CHECK(map.add_area({.base = 0x600000,
-                        .length = 4096,
-                        .permissions = memory::page_read | memory::page_execute | memory::page_user}));
+    CHECK(map.add_area(
+        {.base = 0x600000, .length = 4096, .permissions = memory::page_read | memory::page_execute | memory::page_user}
+    ));
     auto context = arch::configured_arch_operations().make_user_context({0x600000, 0x900000, 0});
     auto bad = context;
     bad.architecture = arch::configured_architecture() == arch::Architecture::x86_64 ? arch::Architecture::rv64
@@ -610,7 +633,7 @@ void test_exec_metadata_and_rollback()
     CHECK(f.scheduler.find(pid)->fd_table().contains(closed.value()));
     CHECK(f.scheduler.find(pid)->record_count() == 2);
     CHECK(f.posix.exec(pid, context, map));
-    auto *process = f.scheduler.find(pid);
+    auto* process = f.scheduler.find(pid);
     CHECK(process && process->record_count() == 1 && process->leader().context.program_counter == 0x600000);
     CHECK(process->leader().tls.fs_base == 0);
     CHECK(!process->fd_table().contains(closed.value()) && process->fd_table().contains(kept.value()));
@@ -687,13 +710,16 @@ void test_orphan_reaping_and_native_ownership()
         CHECK(f.scheduler.open_description_count() == 4);
     }
     const auto orphan = f.create("native-backing-guard");
-    auto &resources = f.scheduler.find(orphan)->resources();
+    auto& resources = f.scheduler.find(orphan)->resources();
     alignas(4096) static std::array<std::byte, 4096> metadata_backing{};
     static memory::FrameAllocator metadata_frames;
     static memory::FrameMetadataStorage<2048> metadata_frames_metadata;
     static user::native::NativePagePool metadata_pool;
-    const memory::MemoryRegion metadata_region{reinterpret_cast<uptr>(metadata_backing.data()),
-        metadata_backing.size(), memory::RegionType::usable};
+    const memory::MemoryRegion metadata_region{
+        reinterpret_cast<uptr>(metadata_backing.data()),
+        metadata_backing.size(),
+        memory::RegionType::usable
+    };
     CHECK(metadata_frames.initialize({&metadata_region, 1}, 4096, metadata_frames_metadata.bytes));
     CHECK(metadata_pool.activate(metadata_frames, user::native::NativePagePool::Source::linker_reserved, 1));
     CHECK(resources.native_pages.reserve(metadata_pool, 1));
@@ -712,8 +738,8 @@ void test_exit_status_and_signal_status()
 {
     static Fixture f;
     const auto parent = f.create("exit-status-parent");
-    const std::array<i32, 7> codes{
-        0, 23, -1, -256, 256, std::numeric_limits<i32>::min(), std::numeric_limits<i32>::max()};
+    const std::array<i32, 7>
+        codes{0, 23, -1, -256, 256, std::numeric_limits<i32>::min(), std::numeric_limits<i32>::max()};
     const std::array<i32, 7> expected{0, 23 << 8, 255 << 8, 0, 0, 0, 255 << 8};
     for (usize i = 0; i < codes.size(); ++i)
     {
@@ -746,36 +772,41 @@ void test_exit_status_and_signal_status()
 void test_elf_validation_and_failed_exec()
 {
     constexpr auto architecture = arch::configured_architecture();
-    const auto machine = [] {
+    const auto machine = []
+    {
         switch (architecture)
         {
-        case arch::Architecture::x86_64:
-            return 0x3eu;
-        case arch::Architecture::i386:
-            return 3u;
-        case arch::Architecture::aarch64:
-            return 0xb7u;
-        case arch::Architecture::arm32:
-            return 0x28u;
-        case arch::Architecture::rv32:
-        case arch::Architecture::rv64:
-            return 0xf3u;
-        case arch::Architecture::mips:
-        case arch::Architecture::mips64:
-            return 8u;
-        case arch::Architecture::ppc:
-            return 0x14u;
-        case arch::Architecture::loongarch64:
-            return 0x102u;
+            case arch::Architecture::x86_64:
+                return 0x3eu;
+            case arch::Architecture::i386:
+                return 3u;
+            case arch::Architecture::aarch64:
+                return 0xb7u;
+            case arch::Architecture::arm32:
+                return 0x28u;
+            case arch::Architecture::rv32:
+            case arch::Architecture::rv64:
+                return 0xf3u;
+            case arch::Architecture::mips:
+            case arch::Architecture::mips64:
+                return 8u;
+            case arch::Architecture::ppc:
+                return 0x14u;
+            case arch::Architecture::loongarch64:
+                return 0x102u;
         }
         return 0u;
     }();
     std::array<std::byte, 192> image{};
-    auto set = [&](usize offset, usize width, u64 value, bool big = false) {
+    auto set = [&](usize offset, usize width, u64 value, bool big = false)
+    {
         for (usize i = 0; i < width; ++i)
+        {
             image[offset + i] = static_cast<std::byte>((value >> ((big ? width - i - 1 : i) * 8)) & 0xffu);
+        }
     };
-    auto reset = [&](bool big = false) {
+    auto reset = [&](bool big = false)
+    {
         image = {};
         image[0] = std::byte{0x7f};
         image[1] = std::byte{'E'};
@@ -904,8 +935,10 @@ void test_unified_path_resolver()
     CHECK(f.posix.stat("relative").value().type == fs::NodeType::regular);
     CHECK(f.posix.statat(held.value(), "relative", posix::at_SYMLINK_NOFOLLOW).value().type == fs::NodeType::symlink);
     CHECK(f.posix.statat(held.value(), "", posix::at_EMPTY_PATH));
-    CHECK(f.posix.statat(held.value(), "", posix::at_EMPTY_PATH | 0x80000000u).status().code() ==
-          StatusCode::invalid_argument);
+    CHECK(
+        f.posix.statat(held.value(), "", posix::at_EMPTY_PATH | 0x80000000u).status().code()
+        == StatusCode::invalid_argument
+    );
     std::array<std::byte, 4> target{};
     CHECK(f.posix.readlinkat(held.value(), "relative", target).value() == target.size());
     CHECK(std::memcmp(target.data(), "../.", target.size()) == 0);
@@ -934,7 +967,10 @@ void test_unified_path_resolver()
     CHECK(f.posix.statat(held.value(), "hard-link", posix::at_SYMLINK_NOFOLLOW).value().link_count == 2);
     CHECK(f.posix.rename("hard-link", "renamed-link"));
     CHECK(f.posix.unlink("renamed-link"));
-    CHECK(f.posix.stat("/data") && f.posix.statat(held.value(), "relative", posix::at_SYMLINK_NOFOLLOW).value().link_count == 1);
+    CHECK(
+        f.posix.stat("/data")
+        && f.posix.statat(held.value(), "relative", posix::at_SYMLINK_NOFOLLOW).value().link_count == 1
+    );
     CHECK(f.posix.rename("/a/tree", "/b/moved"));
     CHECK(f.posix.getcwd() == "/b/moved");
     CHECK(f.posix.stat("relative") && f.posix.statat(held.value(), "absolute"));
@@ -965,7 +1001,7 @@ void test_deadline_lifecycle()
     static Fixture f;
     const auto pid = f.create("deadline-owner");
     CHECK(f.posix.activate(pid));
-    auto &thread = f.scheduler.find(pid)->leader();
+    auto& thread = f.scheduler.find(pid)->leader();
     auto generation = thread.native_deadline.arm(10, 1, 0, false);
     CHECK(generation);
     CHECK(f.scheduler.block_current(sched::ThreadWaitReason::deadline, generation.value()));
@@ -992,7 +1028,9 @@ void test_open_admission_and_errors()
     CHECK(f.posix.activate(pid));
     CHECK(f.posix.set_identity(0, 0));
     for (usize i = 3; i < sched::max_process_fds; ++i)
+    {
         CHECK(f.posix.duplicate(0));
+    }
     auto failure = f.posix.open("/blocked-by-fd", posix::o_WRONLY | posix::o_CREAT | posix::o_TRUNC);
     CHECK(!failure && failure.status().code() == StatusCode::process_file_limit);
     CHECK(syscall::ErrnoMapper::errno_for(failure.status()) == 24);
@@ -1000,7 +1038,9 @@ void test_open_admission_and_errors()
     CHECK(f.posix.open("/data", posix::o_WRONLY | posix::o_TRUNC).status().code() == StatusCode::process_file_limit);
     CHECK(f.posix.stat("/data").value().size == 10);
     for (usize i = 3; i < sched::max_process_fds; ++i)
+    {
         CHECK(f.posix.close(static_cast<i32>(i)));
+    }
     CHECK(f.scheduler.open_description_count() == 3);
     StaticVector<u16, sched::max_open_descriptions> held;
     while (true)
@@ -1021,9 +1061,13 @@ void test_open_admission_and_errors()
     CHECK(f.posix.open("/data", posix::o_WRONLY | posix::o_TRUNC).status().code() == StatusCode::system_file_limit);
     CHECK(f.posix.stat("/data").value().size == 10);
     for (const auto id : held)
+    {
         CHECK(f.scheduler.release_description(id));
+    }
     for (usize attempt = 0; attempt < 1000; ++attempt)
+    {
         CHECK(f.posix.open("/missing", posix::o_RDONLY).status().code() == StatusCode::not_found);
+    }
     CHECK(f.scheduler.open_description_count() == 3);
     CHECK(f.posix.open("/data", posix::o_DIRECTORY).status().code() == StatusCode::not_directory);
     CHECK(f.posix.open("/a", posix::o_WRONLY).status().code() == StatusCode::is_directory);
@@ -1032,8 +1076,10 @@ void test_open_admission_and_errors()
     CHECK(f.posix.open("/data", 0x80000000u | posix::o_TRUNC).status().code() == StatusCode::invalid_argument);
     CHECK(f.posix.open("/invalid-access", 3 | posix::o_CREAT).status().code() == StatusCode::invalid_argument);
     CHECK(f.posix.stat("/invalid-access").status().code() == StatusCode::not_found);
-    CHECK(f.posix.open("/invalid-directory", posix::o_DIRECTORY | posix::o_CREAT).status().code() ==
-          StatusCode::invalid_argument);
+    CHECK(
+        f.posix.open("/invalid-directory", posix::o_DIRECTORY | posix::o_CREAT).status().code()
+        == StatusCode::invalid_argument
+    );
     CHECK(f.posix.stat("/invalid-directory").status().code() == StatusCode::not_found);
     CHECK(f.posix.stat("/data").value().size == 10);
     CHECK(f.scheduler.open_description_count() == 3);
@@ -1061,9 +1107,9 @@ void test_open_admission_and_errors()
     CHECK(f.scheduler.open_description_count() == 3);
     std::puts("PASS hosted append open: initial read offset zero, append write follows read at current EOF");
     std::puts(
-        "PASS hosted open admission: EMFILE/ENFILE without create/truncate, pin cleanup, directory and flag errors");
+        "PASS hosted open admission: EMFILE/ENFILE without create/truncate, pin cleanup, directory and flag errors"
+    );
 }
-
 
 void test_fork_capacity_and_tid_identity()
 {
@@ -1073,18 +1119,20 @@ void test_fork_capacity_and_tid_identity()
     const auto leader_tid = f.scheduler.current_tid(0);
     CHECK(f.posix.gettid() == leader_tid && f.posix.getpid() == parent);
     // Deliberately advance the TID sequence independently of process IDs.
-    auto another_thread = f.scheduler.create_thread(parent,
-        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0}));
+    auto another_thread = f.scheduler.create_thread(
+        parent,
+        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+    );
     CHECK(another_thread && another_thread.value() != leader_tid);
     auto fd = f.posix.open("/data", posix::o_RDONLY);
     CHECK(fd);
-    auto *entry = f.scheduler.find(parent)->fd_table().entry(fd.value());
+    auto* entry = f.scheduler.find(parent)->fd_table().entry(fd.value());
     const auto description = entry->description;
     const auto base_refs = f.scheduler.open_description(description)->references;
     static RetainedNode cwd(*f.vfs.lookup("/a"));
     CHECK(cwd.retain());
-    auto &resources = f.scheduler.find(parent)->resources();
-    auto *original_cwd = resources.cwd_node;
+    auto& resources = f.scheduler.find(parent)->resources();
+    auto* original_cwd = resources.cwd_node;
     resources.cwd_node = &cwd;
     cwd.retain_status = Status::overflow("injected cwd reference overflow");
     const auto failed_pin = f.posix.fork(parent);
@@ -1137,21 +1185,30 @@ void test_fork_capacity_and_tid_identity()
     std::array<sched::ProcessId, sched::max_processes> fillers{};
     count = 0;
     while (f.scheduler.process_count() < sched::max_processes)
+    {
         fillers[count++] = f.create("table-filler");
+    }
     CHECK(f.scheduler.find(parent)->children().empty());
     CHECK(f.posix.fork(parent).status().code() == StatusCode::would_block);
     CHECK(f.scheduler.create_process("other", {}).status().code() == StatusCode::overflow);
     CHECK(syscall::ErrnoMapper::errno_for(Status::overflow("unrelated")) == 75);
     for (usize i = 0; i < count; ++i)
+    {
         CHECK(f.posix.exit(fillers[i], 0));
+    }
     // Reaping orphans is an existing separate scheduler path.
     for (usize i = 0; i < count; ++i)
+    {
         CHECK(f.scheduler.reap_process(fillers[i]));
+    }
     CHECK(f.scheduler.process_count() == 1);
     reused = f.posix.fork(parent);
     CHECK(reused && f.posix.exit(reused.value(), 0));
     CHECK(f.posix.wait(parent, reused.value()));
-    std::puts("PASS hosted fork capacity: EAGAIN, unchanged unrelated EOVERFLOW, descriptor accounting, reap/retry and true TID");
+    std::puts(
+        "PASS hosted fork capacity: EAGAIN, unchanged unrelated EOVERFLOW, descriptor accounting, reap/retry and true "
+        "TID"
+    );
 }
 
 void test_unix_socketpair_lifetime_and_streams()
@@ -1220,10 +1277,18 @@ void test_unix_socketpair_lifetime_and_streams()
 
     // Both buffer reservations and both OFDs must roll back at a process limit.
     std::array<i32, sched::max_process_fds - 4> held{};
-    for (auto &fd : held) { auto added = f.posix.duplicate(1); CHECK(added); fd = added.value(); }
+    for (auto& fd : held)
+    {
+        auto added = f.posix.duplicate(1);
+        CHECK(added);
+        fd = added.value();
+    }
     CHECK(f.posix.unix_socketpair().status().code() == StatusCode::process_file_limit);
     CHECK(f.scheduler.open_description_count() == baseline);
-    for (auto fd : held) CHECK(f.posix.close(fd));
+    for (auto fd : held)
+    {
+        CHECK(f.posix.close(fd));
+    }
     CHECK(f.posix.unix_socketpair());
     CHECK(f.posix.close(3) && f.posix.close(4));
     CHECK(f.scheduler.open_description_count() == baseline);
@@ -1248,15 +1313,16 @@ void test_memory_limits_and_fork_inheritance()
     static Fixture f;
     const auto parent = f.create("limits");
     CHECK(f.posix.activate(parent));
-    auto &parent_limits = f.scheduler.find(parent)->resources().memory_limits;
+    auto& parent_limits = f.scheduler.find(parent)->resources().memory_limits;
     CHECK(sched::MemoryLimits::update(parent_limits.data, {32 * 4096, 64 * 4096}, false) == 0);
     auto child = f.posix.fork();
     CHECK(child);
-    auto &child_limits = f.scheduler.find(child.value())->resources().memory_limits;
+    auto& child_limits = f.scheduler.find(child.value())->resources().memory_limits;
     CHECK(child_limits.data.current == 32 * 4096 && child_limits.data.maximum == 64 * 4096);
     CHECK(sched::MemoryLimits::update(child_limits.data, {4096, 4096}, false) == 0);
     CHECK(parent_limits.data.current == 32 * 4096);
 }
+
 // Steps on different CPUs publish clock readings in any order; an older one
 // never moves the POSIX clock back, while the resolution follows the latest.
 void test_monotonic_time_moves_forward_only()
@@ -1297,6 +1363,8 @@ int main()
     test_exit_status_and_signal_status();
     test_elf_validation_and_failed_exec();
     test_memory_limits_and_fork_inheritance();
-    std::puts("PASS canonical owner, process isolation, shared offsets, exec, exit/wait, pipe wakeup, orphan reaping, "
-              "exit status, rename/link lifetimes and retained directories");
+    std::puts(
+        "PASS canonical owner, process isolation, shared offsets, exec, exit/wait, pipe wakeup, orphan reaping, "
+        "exit status, rename/link lifetimes and retained directories"
+    );
 }

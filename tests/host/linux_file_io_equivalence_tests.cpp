@@ -6,6 +6,7 @@
 // Linux profiles with a hosted mapping/copy backend. No guest executes; the
 // hardware lane is the OS SMP stress gate.
 #include "native_runtime_units.hpp"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -26,28 +27,35 @@ namespace lu = ok::abi::linux_user;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
 namespace ok::user::native
 {
 // Gives a thread a live origin record, as its trapped Linux read leaves one.
 struct SyscallOriginTestAccess
 {
-    static void live(SyscallOrigins &table, const sched::ThreadControlBlock &thread)
+    static void live(SyscallOrigins& table, const sched::ThreadControlBlock& thread)
     {
-        table.pool_ = const_cast<SyscallOrigins::Pool *>(thread.entry_stack.pool);
-        auto &record = table.records_[thread.entry_stack.slot];
+        table.pool_ = const_cast<SyscallOrigins::Pool*>(thread.entry_stack.pool);
+        auto& record = table.records_[thread.entry_stack.slot];
         record.identity.lease = thread.entry_stack;
         record.identity.pid = thread.owner;
         record.identity.tid = thread.tid;
         record.live = true;
     }
-    static void clear(SyscallOrigins &table, const sched::ThreadControlBlock &thread, SyscallOrigins::Pool *pool)
+
+    static void clear(SyscallOrigins& table, const sched::ThreadControlBlock& thread, SyscallOrigins::Pool* pool)
     {
         table.records_[thread.entry_stack.slot] = {};
         table.pool_ = pool;
     }
-    static SyscallOrigins::Pool *pool(SyscallOrigins &table) { return table.pool_; }
+
+    static SyscallOrigins::Pool* pool(SyscallOrigins& table)
+    {
+        return table.pool_;
+    }
 };
 } // namespace ok::user::native
+
 namespace mock
 {
 alignas(16) std::array<std::byte, 96 * 1024> memory{};
@@ -57,30 +65,72 @@ ok::usize first_argument_slot{};
 // Runs once after the next copy to user memory: between two chunks of a read.
 std::function<void()> after_copy_out;
 } // namespace mock
+
 namespace ok::arch
 {
-Status initialize_clock() { return Status::success(); }
-Result<u64> monotonic_nanoseconds() { return u64{3000000042}; }
-u64 clock_resolution_ns() { return 1; }
+Status initialize_clock()
+{
+    return Status::success();
+}
+
+Result<u64> monotonic_nanoseconds()
+{
+    return u64{3000000042};
+}
+
+u64 clock_resolution_ns()
+{
+    return 1;
+}
 } // namespace ok::arch
+
 namespace ok::arch::execution
 {
-bool supported() noexcept { return false; }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
-Status initialize() { return Status::unsupported(); }
-Result<AddressSpace> create_space(MappingView) { return Status::unsupported(); }
-Status destroy_space(AddressSpace &space)
+bool supported() noexcept
+{
+    return false;
+}
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
+Status initialize()
+{
+    return Status::unsupported();
+}
+
+Result<AddressSpace> create_space(MappingView)
+{
+    return Status::unsupported();
+}
+
+Status destroy_space(AddressSpace& space)
 {
     space = {};
     return Status::success();
 }
-Result<Trap> enter(AddressSpace &, UserFrame &) { return Status::unsupported(); }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+
+Result<Trap> enter(AddressSpace&, UserFrame&)
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
+    return Status::unsupported();
+}
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
+{
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
     return enter(space, frame);
 }
+
 UserFrame initial_frame(uptr pc, uptr sp)
 {
     UserFrame f{};
@@ -88,36 +138,67 @@ UserFrame initial_frame(uptr pc, uptr sp)
     f.sp = sp;
     return f;
 }
-Syscall syscall(const UserFrame &f)
+
+Syscall syscall(const UserFrame& f)
 {
     Syscall call{};
     call.arguments[0] = f.registers[mock::first_argument_slot];
     return call;
 }
-void set_return_value(UserFrame &f, i64 v) { f.registers[0] = static_cast<uptr>(v); }
-bool user_range(const AddressSpace &, uptr address, usize size, bool)
+
+void set_return_value(UserFrame& f, i64 v)
 {
-    return !size || (address >= user_begin && address - user_begin < mock::memory.size() &&
-                     size <= mock::memory.size() - (address - user_begin));
+    f.registers[0] = static_cast<uptr>(v);
 }
-Status copy_from_user(const AddressSpace &s, void *out, uptr address, usize size)
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool)
 {
-    if (!user_range(s, address, size, false)) return Status::fault();
-    if (size) std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    return !size
+           || (address >= user_begin && address - user_begin < mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin));
+}
+
+Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
+{
+    if (!user_range(s, address, size, false))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &s, uptr address, const void *in, usize size)
+
+Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
-    if (!user_range(s, address, size, true)) return Status::fault();
-    if (size) std::memcpy(mock::memory.data() + address - user_begin, in, size);
-    if (auto hook = std::exchange(mock::after_copy_out, nullptr)) hook();
+    if (!user_range(s, address, size, true))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    }
+    if (auto hook = std::exchange(mock::after_copy_out, nullptr))
+    {
+        hook();
+    }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 {
-    if (address % sizeof(u32)) return Status::invalid_argument();
-    if (!user_range(s, address, sizeof(u32), write)) return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
+    if (address % sizeof(u32))
+    {
+        return Status::invalid_argument();
+    }
+    if (!user_range(s, address, sizeof(u32), write))
+    {
+        return Status::fault();
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
 }
 } // namespace ok::arch::execution
 
@@ -128,12 +209,17 @@ namespace
 // every other provider.
 class MemoryNode final : public fs::Node
 {
-  public:
+public:
     std::array<std::byte, 32 * 1024> bytes{};
     usize size{};
     usize syncs{};
     bool concurrent{true};
-    std::string_view name() const override { return "file-io-model"; }
+
+    std::string_view name() const override
+    {
+        return "file-io-model";
+    }
+
     fs::Metadata metadata() const override
     {
         fs::Metadata info{};
@@ -141,40 +227,76 @@ class MemoryNode final : public fs::Node
         info.size = size;
         return info;
     }
+
     Result<fs::FileBuffer> read(usize offset, usize count) const override
     {
         fs::FileBuffer out{};
-        if (offset >= size) return out;
+        if (offset >= size)
+        {
+            return out;
+        }
         out.size = count < size - offset ? count : size - offset;
-        if (out.size > out.data.size()) out.size = out.data.size();
+        if (out.size > out.data.size())
+        {
+            out.size = out.data.size();
+        }
         std::memcpy(out.data.data(), bytes.data() + offset, out.size);
         return out;
     }
+
     Status write(usize offset, std::span<const std::byte> data) override
     {
-        if (offset > bytes.size() || data.size() > bytes.size() - offset) return Status::no_space();
+        if (offset > bytes.size() || data.size() > bytes.size() - offset)
+        {
+            return Status::no_space();
+        }
         std::memcpy(bytes.data() + offset, data.data(), data.size());
-        if (offset + data.size() > size) size = offset + data.size();
+        if (offset + data.size() > size)
+        {
+            size = offset + data.size();
+        }
         return Status::success();
     }
+
     Status sync() override
     {
         ++syncs;
         return Status::success();
     }
-    bool concurrent_io() const override { return concurrent; }
-    fs::Node *lookup(std::string_view) override { return nullptr; }
-    Status create(std::string_view, fs::NodeType) override { return Status::unsupported(); }
-    Status chmod(u32) override { return Status::unsupported(); }
-    Status chown(u32, u32) override { return Status::unsupported(); }
+
+    bool concurrent_io() const override
+    {
+        return concurrent;
+    }
+
+    fs::Node* lookup(std::string_view) override
+    {
+        return nullptr;
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported();
+    }
 };
 
 constexpr uptr stack = hw::user_begin + 1024;
 constexpr uptr input = hw::user_begin + 4096, output = hw::user_begin + 32768, record = hw::user_begin + 256;
 
-template <lu::Profile P> struct Model
+template <lu::Profile P>
+struct Model
 {
-    Kernel &kernel;
+    Kernel& kernel;
     sched::ProcessId pid;
     usize number_slot;
     std::array<usize, 6> slots;
@@ -186,7 +308,15 @@ template <lu::Profile P> struct Model
     {
         using Codec = lu::Codec<P>;
         auto number = Codec::syscall_number(operation);
-        if (!number) std::fprintf(stderr, "%s: no number for operation %u\n", Codec::profile.name, static_cast<unsigned>(operation));
+        if (!number)
+        {
+            std::fprintf(
+                stderr,
+                "%s: no number for operation %u\n",
+                Codec::profile.name,
+                static_cast<unsigned>(operation)
+            );
+        }
         CHECK(number);
         hw::UserFrame f{};
         f.sp = stack;
@@ -202,45 +332,67 @@ template <lu::Profile P> struct Model
         for (usize i = 0; i < 6; ++i)
         {
             if constexpr (P == lu::Profile::mips)
+            {
                 if (i >= 4)
                 {
                     for (usize byte = 0; byte < 4; ++byte)
+                    {
                         mock::memory[1024 + i * 4 + byte] = static_cast<std::byte>(args[i] >> (8 * (3 - byte)));
+                    }
                     continue;
                 }
+            }
             f.registers[slots[i]] = static_cast<uptr>(args[i]);
         }
         return f;
     }
+
     // The kernel-lock path: the Linux dispatcher and the native boundary.
-    i64 locked(const hw::UserFrame &call)
+    i64 locked(const hw::UserFrame& call)
     {
         auto f = call;
         bool done = true;
-        const auto result = user::linux_bootstrap::dispatch<P>(kernel, pid, f, done,
-            [&](hw::Syscall request, bool &complete) { return native::dispatch(kernel, pid, request, complete); });
+        const auto result = user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            f,
+            done,
+            [&](hw::Syscall request, bool& complete) { return native::dispatch(kernel, pid, request, complete); }
+        );
         CHECK(done && user::linux_bootstrap::complete<P>(f, result));
         return result;
     }
-    sched::ThreadControlBlock &thread() { return kernel.scheduler().find(pid)->leader(); }
-    // The step's route for the frame pending on the process's thread.
-    native::SyscallRoute route(const hw::UserFrame &call)
+
+    sched::ThreadControlBlock& thread()
     {
-        auto &t = thread();
+        return kernel.scheduler().find(pid)->leader();
+    }
+
+    // The step's route for the frame pending on the process's thread.
+    native::SyscallRoute route(const hw::UserFrame& call)
+    {
+        auto& t = thread();
         t.native_frame = call;
         return native::route_linux<P>(kernel, *kernel.scheduler().find(pid), t);
     }
+
     // The free path: routed free as a file call, then free_file_call with the
     // caller bound, as the step runs it without the kernel lock.
-    i64 free(const hw::UserFrame &call)
+    i64 free(const hw::UserFrame& call)
     {
-        auto &process = *kernel.scheduler().find(pid);
-        auto &t = thread();
+        auto& process = *kernel.scheduler().find(pid);
+        auto& t = thread();
         auto routed = route(call);
         if (routed.family != smp::KernelFamily::file_io || !routed.free || routed.bail_out)
         {
-            std::fprintf(stderr, "%s: file call not routed free (family %u free %d bail %d)\n",
-                         lu::Codec<P>::profile.name, static_cast<unsigned>(routed.family), routed.free, routed.bail_out);
+            std::fprintf(
+                stderr,
+                "%s: file call not routed free (family %u free %d bail %d)\n",
+                lu::Codec<P>::profile.name,
+                static_cast<unsigned>(routed.family),
+                routed.free,
+                routed.bail_out
+            );
             std::abort();
         }
         t.syscall_pending = true;
@@ -257,8 +409,9 @@ template <lu::Profile P> struct Model
         CHECK(complete);
         return result;
     }
+
     // A file call the route sends to the kernel lock (a bail-out).
-    void bails(const hw::UserFrame &call)
+    void bails(const hw::UserFrame& call)
     {
         auto routed = route(call);
         CHECK(routed.family == smp::KernelFamily::file_io && !routed.free && routed.bail_out);
@@ -266,20 +419,20 @@ template <lu::Profile P> struct Model
     }
 };
 
-usize offset_of(Kernel &kernel, sched::ProcessId pid, posix::Fd fd)
+usize offset_of(Kernel& kernel, sched::ProcessId pid, posix::Fd fd)
 {
-    const auto *slot = kernel.scheduler().find(pid)->fd_table().entry(fd);
+    const auto* slot = kernel.scheduler().find(pid)->fd_table().entry(fd);
     return kernel.scheduler().open_description(slot->description)->offset;
 }
 
 template <lu::Profile P>
-void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 6> slots)
+void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 6> slots)
 {
     using O = lu::Operation;
     Model<P> model{kernel, pid, number_slot, slots};
     mock::first_argument_slot = slots[0];
-    auto &process = *kernel.scheduler().find(pid);
-    auto &t = model.thread();
+    auto& process = *kernel.scheduler().find(pid);
+    auto& t = model.thread();
     const auto saved_state = t.state;
     const bool saved_active = t.native_active;
     const auto saved_personality = process.resources().personality;
@@ -292,26 +445,36 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     auto a = kernel.posix().open("/file-io-a", posix::o_CREAT | posix::o_TRUNC | posix::o_RDWR, 0600);
     auto b = kernel.posix().open("/file-io-b", posix::o_CREAT | posix::o_TRUNC | posix::o_RDWR, 0600);
     CHECK(a && b);
-    auto description = [&](posix::Fd fd) {
-        return kernel.scheduler().open_description(process.fd_table().entry(fd)->description);
-    };
+    auto description = [&](posix::Fd fd)
+    { return kernel.scheduler().open_description(process.fd_table().entry(fd)->description); };
     MemoryNode na, nb;
     auto *ra = description(a.value())->node, *rb = description(b.value())->node;
     description(a.value())->node = &na;
     description(b.value())->node = &nb;
     for (usize i = 0; i < 20000; ++i)
+    {
         mock::memory[input - hw::user_begin + i] = static_cast<std::byte>('a' + i % 26);
+    }
     const auto fa = static_cast<u64>(a.value()), fb = static_cast<u64>(b.value());
     // One call on each path; results, positions and files must agree.
-    auto both = [&](O operation, std::array<u64, 6> args, int wide = -1) {
+    auto both = [&](O operation, std::array<u64, 6> args, int wide = -1)
+    {
         auto sa = args, sb = args;
         sa[0] = fa;
         sb[0] = fb;
         std::array<std::byte, 20000> out_a{};
-        std::fill(mock::memory.begin() + (output - hw::user_begin), mock::memory.begin() + (output - hw::user_begin) + 20000, std::byte{0});
+        std::fill(
+            mock::memory.begin() + (output - hw::user_begin),
+            mock::memory.begin() + (output - hw::user_begin) + 20000,
+            std::byte{0}
+        );
         const auto ra_ = model.free(model.frame(operation, sa, wide));
         std::memcpy(out_a.data(), mock::memory.data() + (output - hw::user_begin), out_a.size());
-        std::fill(mock::memory.begin() + (output - hw::user_begin), mock::memory.begin() + (output - hw::user_begin) + 20000, std::byte{0});
+        std::fill(
+            mock::memory.begin() + (output - hw::user_begin),
+            mock::memory.begin() + (output - hw::user_begin) + 20000,
+            std::byte{0}
+        );
         const auto rb_ = model.locked(model.frame(operation, sb, wide));
         CHECK(ra_ == rb_);
         CHECK(!std::memcmp(out_a.data(), mock::memory.data() + (output - hw::user_begin), out_a.size()));
@@ -323,9 +486,12 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     // lseek, or on a profile with only _llseek (rv32) _llseek: the free path
     // on `a`, the kernel-lock path on `b`.
     constexpr bool has_lseek = lu::Codec<P>::syscall_number(O::lseek).has_value();
-    auto seek = [&](i64 offset, u64 whence) -> i64 {
+    auto seek = [&](i64 offset, u64 whence) -> i64
+    {
         if constexpr (has_lseek)
+        {
             return both(O::lseek, {0, static_cast<u64>(offset), whence});
+        }
         std::array<i64, 2> results{};
         for (usize k = 0; k < 2; ++k)
         {
@@ -372,7 +538,9 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(both(O::read, {0, 0, 1}) == -14);
     CHECK(both(O::pread64, {0, output, 1, static_cast<u64>(-1)}, 3) == -22);
     if constexpr (has_lseek)
+    {
         CHECK(both(O::lseek, {0, 0, 3}) == -22);
+    }
     CHECK(seek(0, 0) == 0);
     static_cast<void>(both(O::read, {0, output, 1 << 20}));
     // A closed descriptor routes free and fails EBADF there, as under the
@@ -380,8 +548,10 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(model.free(model.frame(O::read, {~u64{0} >> 33, output, 1})) == -9);
     CHECK(model.locked(model.frame(O::read, {~u64{0} >> 33, output, 1})) == -9);
     // O_APPEND writes at the end on both paths.
-    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND) &&
-          kernel.posix().fcntl(b.value(), posix::f_SETFL, posix::o_APPEND));
+    CHECK(
+        kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND)
+        && kernel.posix().fcntl(b.value(), posix::f_SETFL, posix::o_APPEND)
+    );
     CHECK(seek(0, 0) == 0);
     CHECK(both(O::write, {0, input, 7}) == 7 && na.size == 8200);
     CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0) && kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
@@ -393,12 +563,14 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     na.concurrent = true;
     // Identity through the kernel-lock path (the free path runs the same
     // dispatcher for it).
-    CHECK(model.locked(model.frame(O::getpid, {})) == static_cast<i64>(pid) &&
-          model.locked(model.frame(O::gettid, {})) == static_cast<i64>(t.tid));
+    CHECK(
+        model.locked(model.frame(O::getpid, {})) == static_cast<i64>(pid)
+        && model.locked(model.frame(O::gettid, {})) == static_cast<i64>(t.tid)
+    );
     if constexpr (P == lu::Profile::x86_64)
     {
-        auto *shared = description(a.value());
-        auto *lock = kernel.scheduler().position_lock(shared);
+        auto* shared = description(a.value());
+        auto* lock = kernel.scheduler().position_lock(shared);
         CHECK(lock != nullptr);
 
         // A read staged in several chunks holds the description's position
@@ -410,29 +582,44 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
             constexpr usize chunk = sched::pipe_capacity;
             na.size = 3 * chunk;
             for (usize i = 0; i < na.size; ++i)
+            {
                 na.bytes[i] = static_cast<std::byte>(i / chunk * 64 + i % 61);
+            }
             shared->offset = 0;
-            std::fill(mock::memory.begin() + (output - hw::user_begin),
-                      mock::memory.begin() + (output - hw::user_begin) + 2 * chunk, std::byte{0});
+            std::fill(
+                mock::memory.begin() + (output - hw::user_begin),
+                mock::memory.begin() + (output - hw::user_begin) + 2 * chunk,
+                std::byte{0}
+            );
             std::atomic<bool> entered{false}, done{false};
             Result<usize> second = usize{0};
             std::array<std::byte, chunk> second_out{};
             std::thread reader;
-            mock::after_copy_out = [&] {
+            mock::after_copy_out = [&]
+            {
                 // A free call of the same process on CPU 1 reads the description.
-                reader = std::thread([&] {
-                    const smp::ScopedHostedCpu cpu(1);
-                    smp::set_cpu_mode(1, smp::mode_kernel_free);
-                    kernel.posix().bind_cpu_caller(1, process, t);
-                    entered.store(true);
-                    second = kernel.posix().read(a.value(), second_out);
-                    kernel.posix().unbind_cpu_caller(1);
-                    smp::clear_cpu_mode(1, smp::mode_kernel_free);
-                    done.store(true);
-                });
-                while (!entered.load()) std::this_thread::yield();
+                reader = std::thread(
+                    [&]
+                    {
+                        const smp::ScopedHostedCpu cpu(1);
+                        smp::set_cpu_mode(1, smp::mode_kernel_free);
+                        kernel.posix().bind_cpu_caller(1, process, t);
+                        entered.store(true);
+                        second = kernel.posix().read(a.value(), second_out);
+                        kernel.posix().unbind_cpu_caller(1);
+                        smp::clear_cpu_mode(1, smp::mode_kernel_free);
+                        done.store(true);
+                    }
+                );
+                while (!entered.load())
+                {
+                    std::this_thread::yield();
+                }
                 // Room for the second reader to take the position if it were free.
-                for (int spin = 0; spin < 200000 && !done.load(); ++spin) std::this_thread::yield();
+                for (int spin = 0; spin < 200000 && !done.load(); ++spin)
+                {
+                    std::this_thread::yield();
+                }
             };
             const auto staged_violations = smp::lock_violation_count(0) + smp::lock_violation_count(1);
             const auto call = model.frame(O::read, {fa, output, 2 * chunk});
@@ -455,8 +642,11 @@ void equivalence(Kernel &kernel, sched::ProcessId pid, usize number_slot, std::a
     t.state = saved_state;
     t.native_active = saved_active;
     process.resources().personality = saved_personality;
-    std::printf("PASS Linux file I/O equivalence %s: the free path equals the kernel-lock path; a provider without "
-                "its own gate stays under the lock\n", lu::Codec<P>::profile.name);
+    std::printf(
+        "PASS Linux file I/O equivalence %s: the free path equals the kernel-lock path; a provider without "
+        "its own gate stays under the lock\n",
+        lu::Codec<P>::profile.name
+    );
 }
 } // namespace
 
@@ -464,8 +654,10 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
-    auto made = kernel.scheduler().create_user_process("file-io-model",
-        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+    auto made = kernel.scheduler().create_user_process(
+        "file-io-model",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
     CHECK(made && kernel.posix().activate(made.value()));
     const auto pid = made.value();
     native::started = true;

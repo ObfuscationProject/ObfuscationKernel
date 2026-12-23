@@ -1,5 +1,6 @@
 #include "ok/abi/linux_udp_address.hpp"
 #include "ok/abi/linux_udp_call.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -9,9 +10,22 @@ namespace
 using namespace ok;
 using namespace ok::abi::linux_user;
 usize checks{};
-#define CHECK(expression) do { ++checks; if (!(expression)) { \
-    std::fprintf(stderr, "LINUX_UDP_ADDRESS_MODEL_FAIL line=%d checks=%zu: %s\n", __LINE__, checks, #expression); \
-    std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(                                                                                              \
+                stderr,                                                                                                \
+                "LINUX_UDP_ADDRESS_MODEL_FAIL line=%d checks=%zu: %s\n",                                               \
+                __LINE__,                                                                                              \
+                checks,                                                                                                \
+                #expression                                                                                            \
+            );                                                                                                         \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 template <Profile Selected>
 concept AvailableCodec = requires { typename Ipv4SocketAddressCodec<Selected>; };
@@ -22,10 +36,8 @@ void vectors()
 {
     using Address = Ipv4SocketAddressCodec<Selected>;
     // Literal vectors independently name the target family and network port.
-    constexpr std::array<u8, 16> little{2, 0, 0xd4, 0x31, 192, 0, 2, 9,
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34};
-    constexpr std::array<u8, 16> big{0, 2, 0xd4, 0x31, 192, 0, 2, 9,
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34};
+    constexpr std::array<u8, 16> little{2, 0, 0xd4, 0x31, 192, 0, 2, 9, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34};
+    constexpr std::array<u8, 16> big{0, 2, 0xd4, 0x31, 192, 0, 2, 9, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34};
     constexpr std::array<u8, 16> little_output{2, 0, 0xd4, 0x31, 192, 0, 2, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     constexpr std::array<u8, 16> big_output{0, 2, 0xd4, 0x31, 192, 0, 2, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     const auto input = Big ? big : little;
@@ -40,10 +52,8 @@ void vectors()
     CHECK(Address::encode(output, {2, 54321, {192, 0, 2, 9}}).ok());
     CHECK(output == (Big ? big_output : little_output));
 
-    constexpr std::array<u8, 16> unknown_little{0xcd, 0xab, 0x12, 0x34, 203, 0, 113, 4,
-        0, 0, 0, 0, 0, 0, 0, 0};
-    constexpr std::array<u8, 16> unknown_big{0xab, 0xcd, 0x12, 0x34, 203, 0, 113, 4,
-        0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<u8, 16> unknown_little{0xcd, 0xab, 0x12, 0x34, 203, 0, 113, 4, 0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<u8, 16> unknown_big{0xab, 0xcd, 0x12, 0x34, 203, 0, 113, 4, 0, 0, 0, 0, 0, 0, 0, 0};
     decoded = Address::decode(Big ? unknown_big : unknown_little);
     CHECK(decoded.ok() && decoded.value().family == 0xabcd && decoded.value().port == 0x1234);
     CHECK((decoded.value().address == net::wire::Ipv4{203, 0, 113, 4}));
@@ -56,8 +66,7 @@ void vectors()
     CHECK(decoded.ok() && decoded.value().family == 0 && decoded.value().port == 0);
     CHECK((decoded.value().address == net::wire::Ipv4{}));
     CHECK(Address::encode(output, {0, 0, {}}).ok() && output == unspecified);
-    constexpr std::array<u8, 16> maximum{0xff, 0xff, 0xff, 0xff, 255, 255, 255, 255,
-        0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<u8, 16> maximum{0xff, 0xff, 0xff, 0xff, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0};
     decoded = Address::decode(maximum);
     CHECK(decoded.ok() && decoded.value().family == 65535 && decoded.value().port == 65535);
     CHECK((decoded.value().address == net::wire::Ipv4{255, 255, 255, 255}));
@@ -68,18 +77,27 @@ void vectors()
     const auto before = invalid;
     for (usize length = 0; length <= invalid.size(); ++length)
     {
-        if (length == Address::record_size) continue;
-        CHECK(Address::decode(std::span<const u8>{invalid}.first(length)).status().code() == StatusCode::invalid_argument);
-        CHECK(Address::encode(std::span<u8>{invalid}.first(length), {2, 54321, {192, 0, 2, 9}}).code() == StatusCode::invalid_argument);
+        if (length == Address::record_size)
+        {
+            continue;
+        }
+        CHECK(
+            Address::decode(std::span<const u8>{invalid}.first(length)).status().code() == StatusCode::invalid_argument
+        );
+        CHECK(
+            Address::encode(std::span<u8>{invalid}.first(length), {2, 54321, {192, 0, 2, 9}}).code()
+            == StatusCode::invalid_argument
+        );
         CHECK(invalid == before);
     }
     // Publication touches only the selected copied record, including padding.
     CHECK(Address::encode(std::span<u8>{invalid}.subspan(5, 16), {2, 54321, {192, 0, 2, 9}}).ok());
-    const auto &expected = Big ? big_output : little_output;
+    const auto& expected = Big ? big_output : little_output;
     CHECK(std::equal(expected.begin(), expected.end(), invalid.begin() + 5));
     CHECK(std::all_of(invalid.begin(), invalid.begin() + 5, [](u8 b) { return b == 0x6e; }));
     CHECK(std::all_of(invalid.begin() + 21, invalid.end(), [](u8 b) { return b == 0x6e; }));
 }
+
 template <Profile Selected, bool Big>
 void ipv6_vectors()
 {
@@ -87,12 +105,12 @@ void ipv6_vectors()
     static_assert(Address::record_size == 28 && Address::minimum_size == 24 && udp_af_inet6 == 10);
     static_assert(UdpConstants<Selected>::af_inet6 == 10);
     // Family and scope_id follow the profile; port and flowinfo are network order.
-    constexpr std::array<u8, 28> little{10, 0, 0xd4, 0x31, 0x01, 0x02, 0x03, 0x04,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x78, 0x56, 0x34, 0x12};
-    constexpr std::array<u8, 28> big{0, 10, 0xd4, 0x31, 0x01, 0x02, 0x03, 0x04,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x12, 0x34, 0x56, 0x78};
+    constexpr std::array<u8, 28> little{10, 0, 0xd4, 0x31, 0x01, 0x02, 0x03, 0x04, 0x20, 0x01, 0x0d, 0xb8, 0,    0,
+                                        0,  0, 0,    0,    0,    0,    0,    0,    0,    0x09, 0x78, 0x56, 0x34, 0x12};
+    constexpr std::array<u8, 28> big{0, 10, 0xd4, 0x31, 0x01, 0x02, 0x03, 0x04, 0x20, 0x01, 0x0d, 0xb8, 0,    0,
+                                     0, 0,  0,    0,    0,    0,    0,    0,    0,    0x09, 0x12, 0x34, 0x56, 0x78};
     constexpr net::wire::Ipv6 documentation{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09};
-    const auto &input = Big ? big : little;
+    const auto& input = Big ? big : little;
     auto decoded = Address::decode(input);
     CHECK(decoded.ok() && decoded.value().family == 10 && decoded.value().port == 54321);
     CHECK(decoded.value().flowinfo == 0x01020304u && decoded.value().scope_id == 0x12345678u);
@@ -107,17 +125,31 @@ void ipv6_vectors()
     {
         std::array<u8, 32> bytes{};
         if (length != 24 && length != 28)
-            CHECK(Address::decode(std::span<const u8>{bytes}.first(length)).status().code() == StatusCode::invalid_argument);
+        {
+            CHECK(
+                Address::decode(std::span<const u8>{bytes}.first(length)).status().code()
+                == StatusCode::invalid_argument
+            );
+        }
         if (length != 28)
+        {
             CHECK(Address::encode(std::span<u8>{bytes}.first(length), {}).code() == StatusCode::invalid_argument);
+        }
     }
     // Copied input admits 24..128 bytes; scope_id is read only from a full record.
     std::array<u8, 128> copied{};
     copied.fill(0x77);
-    for (usize at = 0; at < input.size(); ++at) copied[at] = input[at];
+    for (usize at = 0; at < input.size(); ++at)
+    {
+        copied[at] = input[at];
+    }
     for (usize length : {usize{0}, usize{2}, usize{16}, usize{23}, usize{129}})
-        CHECK(UdpWire<Selected>::decode_ipv6_address(std::span<const u8>{copied.data(), length}).status().code() ==
-              StatusCode::invalid_argument);
+    {
+        CHECK(
+            UdpWire<Selected>::decode_ipv6_address(std::span<const u8>{copied.data(), length}).status().code()
+            == StatusCode::invalid_argument
+        );
+    }
     for (usize length : {usize{24}, usize{27}, usize{28}, usize{128}})
     {
         decoded = UdpWire<Selected>::decode_ipv6_address(std::span<const u8>{copied}.first(length));
@@ -128,25 +160,33 @@ void ipv6_vectors()
     // Names: an IPv4 address keeps the exact sockaddr_in output.
     auto name = encode_socket_name<Selected>(net::IpAddress{192, 0, 2, 9}, 54321);
     std::array<u8, 16> ipv4{};
-    CHECK(name.ok() && name.value().size == 16 &&
-          Ipv4SocketAddressCodec<Selected>::encode(ipv4, {2, 54321, {192, 0, 2, 9}}).ok());
+    CHECK(
+        name.ok() && name.value().size == 16
+        && Ipv4SocketAddressCodec<Selected>::encode(ipv4, {2, 54321, {192, 0, 2, 9}}).ok()
+    );
     CHECK(std::equal(ipv4.begin(), ipv4.end(), name.value().bytes.begin()));
     // IPv6 names carry flowinfo 0 and scope 1 only for link-local addresses.
     name = encode_socket_name<Selected>(net::IpAddress{documentation}, 54321);
     CHECK(name.ok() && name.value().size == 28 && name.value().record().size() == 28);
     decoded = Address::decode(name.value().record());
-    CHECK(decoded.ok() && decoded.value().family == 10 && decoded.value().flowinfo == 0 && decoded.value().scope_id == 0);
+    CHECK(
+        decoded.ok() && decoded.value().family == 10 && decoded.value().flowinfo == 0 && decoded.value().scope_id == 0
+    );
     constexpr net::wire::Ipv6 link{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56};
     name = encode_socket_name<Selected>(net::IpAddress{link}, 0);
     decoded = Address::decode(name.value().record());
-    CHECK(decoded.ok() && decoded.value().scope_id == 1 && decoded.value().port == 0 && decoded.value().address == link);
+    CHECK(
+        decoded.ok() && decoded.value().scope_id == 1 && decoded.value().port == 0 && decoded.value().address == link
+    );
     CHECK(name.value().bytes[Big ? 27 : 24] == 1);
     name = encode_socket_name<Selected>(net::IpAddress{net::wire::Ipv6{}}, 0);
     decoded = Address::decode(name.value().record());
-    CHECK(decoded.ok() && decoded.value().family == 10 && decoded.value().scope_id == 0 &&
-          decoded.value().address == net::wire::Ipv6{});
+    CHECK(
+        decoded.ok() && decoded.value().family == 10 && decoded.value().scope_id == 0
+        && decoded.value().address == net::wire::Ipv6{}
+    );
 }
-}
+} // namespace
 
 int main()
 {

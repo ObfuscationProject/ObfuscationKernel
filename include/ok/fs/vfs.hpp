@@ -1,23 +1,20 @@
 #pragma once
 
-#include "ok/sched/wait_registration.hpp"
-
-#include "ok/user/user.hpp"
-
+#include "ok/core/fixed.hpp"
+#include "ok/core/types.hpp"
 #include "ok/fs/attributes.hpp"
 #include "ok/fs/control_node.hpp"
+#include "ok/fs/display_node.hpp"
 #include "ok/fs/mode_change.hpp"
+#include "ok/fs/module_device.hpp"
 #include "ok/fs/mount_retention.hpp"
 #include "ok/fs/mount_snapshot.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
-#include "ok/fs/display_node.hpp"
-#include "ok/fs/module_device.hpp"
 #include "ok/fs/terminal_node.hpp"
-
-#include "ok/core/fixed.hpp"
-#include "ok/core/types.hpp"
+#include "ok/sched/wait_registration.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/smp/smp.hpp"
+#include "ok/user/user.hpp"
 
 #include <array>
 #include <cstddef>
@@ -93,16 +90,16 @@ inline constexpr u32 access_read = 4u;
 {
     switch (type)
     {
-    case NodeType::directory:
-        return mode_directory;
-    case NodeType::regular:
-        return mode_regular;
-    case NodeType::device:
-        return mode_character_device;
-    case NodeType::symlink:
-        return mode_symlink;
-    case NodeType::socket:
-        return mode_socket;
+        case NodeType::directory:
+            return mode_directory;
+        case NodeType::regular:
+            return mode_regular;
+        case NodeType::device:
+            return mode_character_device;
+        case NodeType::symlink:
+            return mode_symlink;
+        case NodeType::socket:
+            return mode_socket;
     }
     return mode_regular;
 }
@@ -145,8 +142,8 @@ struct InitialNodeAttributes
     u32 gid{default_gid};
 };
 
-[[nodiscard]] bool has_access(const Metadata &metadata, Credentials credentials, u32 access);
-[[nodiscard]] Status require_access(const Metadata &metadata, Credentials credentials, u32 access);
+[[nodiscard]] bool has_access(const Metadata& metadata, Credentials credentials, u32 access);
+[[nodiscard]] Status require_access(const Metadata& metadata, Credentials credentials, u32 access);
 
 struct FileBuffer
 {
@@ -158,7 +155,12 @@ struct FileBuffer
 // time, or set to an explicit epoch value.
 struct TimestampChange
 {
-    enum class Kind : u8 { omit, now, value };
+    enum class Kind : u8
+    {
+        omit,
+        now,
+        value
+    };
     Kind kind{Kind::omit};
     i64 seconds{};
     u32 nanoseconds{};
@@ -187,16 +189,21 @@ class VirtualFileSystem;
 class FilePageCache;
 
 // Internal topology checks must not be reported as directory access events.
-enum class DirectoryReadIntent : u8 { access, inspection };
+enum class DirectoryReadIntent : u8
+{
+    access,
+    inspection
+};
 
 class Node
 {
-  public:
+public:
     virtual ~Node() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
     virtual Status write(usize offset, std::span<const std::byte> data) = 0;
+
     // O_APPEND (spec 4.13): writes `data` at the end of the file as one step
     // and returns the offset written at. A provider overrides it to read the
     // size and write under one hold of its lock or operation gate, so that no
@@ -205,99 +212,131 @@ class Node
     virtual Result<usize> append(std::span<const std::byte> data)
     {
         auto current = query_metadata();
-        if (!current) return current.status();
+        if (!current)
+        {
+            return current.status();
+        }
         const auto offset = current.value().size;
-        if (auto status = write(offset, data); !status) return status;
+        if (auto status = write(offset, data); !status)
+        {
+            return status;
+        }
         return offset;
     }
+
     virtual Status truncate(usize)
     {
         return Status::unsupported("truncate unavailable");
     }
+
     virtual Status sync()
     {
         return Status::success();
     }
+
     // A stronger opt-in storage boundary. RAM and unqualified providers must
     // never turn an ordinary no-op sync into persistent-storage admission.
     virtual Status sync_persistent()
     {
         return Status::unsupported("node has no persistent synchronization contract");
     }
+
     virtual Status retain()
     {
         return Status::success();
     }
+
     // Release consumes one successful retain even if deferred cleanup fails.
     virtual Status release()
     {
         return Status::success();
     }
+
     virtual Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const
     {
         return Status::unsupported("directory listing unavailable");
     }
+
     // At most one listing of entries from position `start` in directory
     // order; a full listing may be followed by more. Providers whose
     // directories can exceed one listing override this; the default slices list().
-    virtual Result<DirectoryListing> list_from(usize start, DirectoryReadIntent intent = DirectoryReadIntent::access) const
+    virtual Result<DirectoryListing> list_from(
+        usize start,
+        DirectoryReadIntent intent = DirectoryReadIntent::access
+    ) const
     {
         auto listing = list(intent);
-        if (!listing || !start) return listing;
-        auto &value = listing.value();
+        if (!listing || !start)
+        {
+            return listing;
+        }
+        auto& value = listing.value();
         const usize kept = start < value.count ? value.count - start : 0;
-        for (usize i = 0; i < kept; ++i) value.entries[i] = value.entries[start + i];
+        for (usize i = 0; i < kept; ++i)
+        {
+            value.entries[i] = value.entries[start + i];
+        }
         value.count = kept;
         return listing;
     }
+
     virtual Status remove(std::string_view, bool)
     {
         return Status::unsupported("remove unavailable");
     }
+
     // Sets the access and modification times and the change time to now.
     // Permission follows Linux utimensat and is the caller's to check.
     virtual Status set_times(TimestampChange, TimestampChange)
     {
         return Status::unsupported("timestamp changes unavailable");
     }
+
     virtual Result<FilesystemStatistics> filesystem_statistics() const
     {
         return Status::unsupported("filesystem statistics unavailable");
     }
-    [[nodiscard]] virtual const void *filesystem_identity() const
+
+    [[nodiscard]] virtual const void* filesystem_identity() const
     {
         return nullptr;
     }
+
     // A terminal device node (/dev/tty, /dev/console, /dev/ptmx, /dev/pts/N).
     // open() converts it through the scheduler, which re-validates the node.
     [[nodiscard]] virtual TerminalNode terminal_node() const
     {
         return {};
     }
+
     // A kernel control attribute (/sys). open() records it in the open file
     // description; writes to a cpu_online node go to the CPU hotplug service.
     [[nodiscard]] virtual ControlNode control_node() const
     {
         return {};
     }
+
     // A display, input or seat device node (/dev/displayN, /dev/input/eventN,
     // /dev/seat0); the native runtime routes its descriptors to seat0.
     [[nodiscard]] virtual DisplayNode display_node() const
     {
         return {};
     }
+
     // A native module's character device node (/dev/dri/card0); POSIX open
     // makes its description a module file (docs/modules/module-files.md).
     [[nodiscard]] virtual ModuleDevice module_device() const
     {
         return {};
     }
+
     // A provider that caches file contents exposes the node-owned page cache;
     // null means uncached I/O through read/write.
-    [[nodiscard]] virtual FilePageCache *page_cache()
+    [[nodiscard]] virtual FilePageCache* page_cache()
     {
         return nullptr;
     }
+
     // Legacy raw pointers carry no releasable lifetime token. Success promises
     // that this object's identity cannot be recycled for the owner's lifetime.
     // Recycling providers must record this exposure atomically while a lookup
@@ -307,79 +346,111 @@ class Node
     {
         return Status::unsupported("provider has no stable borrowed identity contract");
     }
-    virtual Status link(std::string_view, Node &)
+
+    virtual Status link(std::string_view, Node&)
     {
         return Status::unsupported("hard links unavailable");
     }
-    virtual Status rename(std::string_view, Node &, std::string_view)
+
+    virtual Status rename(std::string_view, Node&, std::string_view)
     {
         return Status::unsupported("rename unavailable");
     }
+
     // Path relative to a filesystem directory root, rebuilt from live entries.
-    virtual Result<FixedString<96>> directory_path(const Node &) const
+    virtual Result<FixedString<96>> directory_path(const Node&) const
     {
         return Status::unsupported("directory path reconstruction unavailable");
     }
+
     // Directories expose their actual parent through lookup(".."); filesystem
     // roots return themselves. VFS handles mount crossing and confined roots.
-    virtual Node *lookup(std::string_view child) = 0;
+    virtual Node* lookup(std::string_view child) = 0;
     virtual Status create(std::string_view name, NodeType type) = 0;
+
     // Success returns a stable, provider-owned borrowed node with final initial
     // attributes. Unsupported providers must reject before changing storage;
     // callers must not emulate this with post-publication chmod/chown.
-    virtual Result<Node *> create_child(std::string_view, const InitialNodeAttributes &)
+    virtual Result<Node*> create_child(std::string_view, const InitialNodeAttributes&)
     {
         return Status::unsupported("initial child attributes are unavailable");
     }
+
     // Success transfers one retain with the final initial attributes. A provider
     // that recycles storage must override this creation-to-retain handoff.
-    virtual Result<Node *> create_child_retained(std::string_view name,
-                                                const InitialNodeAttributes &attributes)
+    virtual Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
     {
         auto created = create_child(name, attributes);
-        if (!created) return created.status();
-        if (!created.value()) return Status::io_error("creation provider returned no child");
-        if (auto status = created.value()->retain(); !status) return status;
+        if (!created)
+        {
+            return created.status();
+        }
+        if (!created.value())
+        {
+            return Status::io_error("creation provider returned no child");
+        }
+        if (auto status = created.value()->retain(); !status)
+        {
+            return status;
+        }
         return created.value();
     }
+
     // Publish the target and ownership together; callers must not initialize an
     // already visible symlink through a later write/chown operation.
     virtual Status create_symlink(std::string_view, std::string_view, u32, u32)
     {
         return Status::unsupported("filesystem symlink creation is unavailable");
     }
+
     virtual Status chmod(u32 mode) = 0;
+
     // Public checked metadata mutation; unsupported providers refuse by default.
     virtual ModeChangeResult change_mode(u32, user::Credentials)
     {
         return ModeChangeResult::unavailable();
     }
+
     virtual ModeChangeResult change_owner(u32, u32, user::Credentials)
     {
         return ModeChangeResult::unavailable();
     }
+
     virtual Status chown(u32 uid, u32 gid) = 0;
+
     // Checked filesystem service operations. Infallible in-memory nodes may use
     // the defaults; I/O-backed nodes must override without discarding errors.
     [[nodiscard]] virtual Result<Metadata> query_metadata() const
     {
         return metadata();
     }
-    virtual Result<Node *> lookup_child(std::string_view child)
+
+    virtual Result<Node*> lookup_child(std::string_view child)
     {
-        auto *node = lookup(child);
-        return node ? Result<Node *>{node} : Result<Node *>{Status::not_found("directory entry not found")};
+        auto* node = lookup(child);
+        return node ? Result<Node*>{node} : Result<Node*>{Status::not_found("directory entry not found")};
     }
+
     // Success transfers one retain to the caller. Providers that can recycle
     // node storage concurrently must make lookup and retain one operation.
-    virtual Result<Node *> lookup_child_retained(std::string_view child)
+    virtual Result<Node*> lookup_child_retained(std::string_view child)
     {
         auto found = lookup_child(child);
-        if (!found) return found.status();
-        if (!found.value()) return Status::io_error("lookup provider returned no child");
-        if (auto status = found.value()->retain(); !status) return status;
+        if (!found)
+        {
+            return found.status();
+        }
+        if (!found.value())
+        {
+            return Status::io_error("lookup provider returned no child");
+        }
+        if (auto status = found.value()->retain(); !status)
+        {
+            return status;
+        }
         return found.value();
     }
+
     // True when read, write, sync and query_metadata serialize themselves
     // across CPUs (a filesystem operation gate), so a free syscall may call
     // them without the big kernel lock. Every other provider stays under it.
@@ -391,9 +462,9 @@ class Node
 
 struct PathHandle
 {
-    Node *node{nullptr};
+    Node* node{nullptr};
     usize mount_id{0};
-    bool operator==(const PathHandle &) const = default;
+    bool operator==(const PathHandle&) const = default;
 };
 
 struct ResolveContext
@@ -416,37 +487,48 @@ enum class FinalComponent : u8
 
 class PathReference final
 {
-  public:
+public:
     ~PathReference()
     {
         static_cast<void>(release());
     }
+
     // Consume this reference even when filesystem cleanup fails. Successful
     // service boundaries call this explicitly before publishing their result.
     [[nodiscard]] Status release()
     {
-        auto *node = handle_.node;
+        auto* node = handle_.node;
         handle_ = {};
         return node ? node->release() : Status::success();
     }
-    PathReference(const PathReference &) = delete;
-    PathReference &operator=(const PathReference &) = delete;
-    PathReference(PathReference &&other) noexcept : handle_(other.handle_)
+
+    PathReference(const PathReference&) = delete;
+    PathReference& operator=(const PathReference&) = delete;
+
+    PathReference(PathReference&& other) noexcept
+        : handle_(other.handle_)
     {
         other.handle_ = {};
     }
+
     [[nodiscard]] PathHandle handle() const
     {
         return handle_;
     }
-    [[nodiscard]] Node *node() const
+
+    [[nodiscard]] Node* node() const
     {
         return handle_.node;
     }
 
-  private:
+private:
     friend class VirtualFileSystem;
-    explicit PathReference(PathHandle handle) : handle_(handle) {}
+
+    explicit PathReference(PathHandle handle)
+        : handle_(handle)
+    {
+    }
+
     PathHandle handle_{};
 };
 
@@ -454,41 +536,87 @@ class PathReference final
 // every token; a retained node alone does not keep a mount attached.
 class SocketPathReference final
 {
-  public:
+public:
     ~SocketPathReference();
-    SocketPathReference(const SocketPathReference &) = delete;
-    SocketPathReference &operator=(const SocketPathReference &) = delete;
-    SocketPathReference &operator=(SocketPathReference &&) = delete;
-    SocketPathReference(SocketPathReference &&other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)), handle_(std::exchange(other.handle_, PathHandle{})) {}
-    [[nodiscard]] Node *get() const { return handle_.node; }
-    [[nodiscard]] PathHandle handle() const { return handle_; }
-    [[nodiscard]] bool valid() const { return owner_ && handle_.node; }
-    [[nodiscard]] bool same_identity(const SocketPathReference &other) const
-    { return valid() && other.valid() && owner_ == other.owner_ && handle_ == other.handle_; }
+    SocketPathReference(const SocketPathReference&) = delete;
+    SocketPathReference& operator=(const SocketPathReference&) = delete;
+    SocketPathReference& operator=(SocketPathReference&&) = delete;
+
+    SocketPathReference(SocketPathReference&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr))
+        , handle_(std::exchange(other.handle_, PathHandle{}))
+    {
+    }
+
+    [[nodiscard]] Node* get() const
+    {
+        return handle_.node;
+    }
+
+    [[nodiscard]] PathHandle handle() const
+    {
+        return handle_;
+    }
+
+    [[nodiscard]] bool valid() const
+    {
+        return owner_ && handle_.node;
+    }
+
+    [[nodiscard]] bool same_identity(const SocketPathReference& other) const
+    {
+        return valid() && other.valid() && owner_ == other.owner_ && handle_ == other.handle_;
+    }
+
     [[nodiscard]] Status release();
-  private:
+
+private:
     friend class VirtualFileSystem;
-    SocketPathReference(VirtualFileSystem &owner, PathHandle handle) : owner_(&owner), handle_(handle) {}
-    VirtualFileSystem *owner_{};
+
+    SocketPathReference(VirtualFileSystem& owner, PathHandle handle)
+        : owner_(&owner)
+        , handle_(handle)
+    {
+    }
+
+    VirtualFileSystem* owner_{};
     PathHandle handle_{};
 };
 
 // A namespace attachment identity, without ownership of provider storage.
 class VfsMountHandle final
 {
-  public:
+public:
     VfsMountHandle() = default;
-    [[nodiscard]] bool valid() const { return owner_ && id_; }
-    [[nodiscard]] usize id() const { return id_; }
-  private:
+
+    [[nodiscard]] bool valid() const
+    {
+        return owner_ && id_;
+    }
+
+    [[nodiscard]] usize id() const
+    {
+        return id_;
+    }
+
+private:
     friend class VirtualFileSystem;
-    VfsMountHandle(const VirtualFileSystem &owner, usize id) : owner_(&owner), id_(id) {}
-    const VirtualFileSystem *owner_{};
+
+    VfsMountHandle(const VirtualFileSystem& owner, usize id)
+        : owner_(&owner)
+        , id_(id)
+    {
+    }
+
+    const VirtualFileSystem* owner_{};
     usize id_{};
 };
 
-enum class OwnedMountKind : u8 { provider, ram };
+enum class OwnedMountKind : u8
+{
+    provider,
+    ram
+};
 
 struct OwnedMountExpectation
 {
@@ -501,67 +629,81 @@ struct OwnedMountExpectation
 
 class RamNode final : public Node
 {
-  public:
+public:
     RamNode() = default;
 
-    Status configure(std::string_view name, NodeType type, FileBuffer *data);
+    Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
-    Status attach_child(RamNode &child, std::string_view name = {});
+    Status attach_child(RamNode& child, std::string_view name = {});
     Status detach_child(std::string_view child);
 
     [[nodiscard]] std::string_view name() const override
     {
         return name_.view();
     }
+
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
+
     // Data and metadata change under the node's own lock (WP7a: RAM file
     // I/O runs without the kernel lock).
-    [[nodiscard]] bool concurrent_io() const override { return true; }
+    [[nodiscard]] bool concurrent_io() const override
+    {
+        return true;
+    }
+
     Status retain() override;
     Status release() override;
     Status expose_borrowed_identity() override;
-    const void *filesystem_identity() const override
+
+    const void* filesystem_identity() const override
     {
         return owner_;
     }
-    Status link(std::string_view name, Node &target) override;
-    Status rename(std::string_view old_name, Node &new_parent, std::string_view new_name) override;
-    Result<FixedString<96>> directory_path(const Node &root) const override;
-    Node *lookup(std::string_view child) override;
-    Result<Node *> lookup_child_retained(std::string_view child) override;
+
+    Status link(std::string_view name, Node& target) override;
+    Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
+    Result<FixedString<96>> directory_path(const Node& root) const override;
+    Node* lookup(std::string_view child) override;
+    Result<Node*> lookup_child_retained(std::string_view child) override;
     Status create(std::string_view name, NodeType type) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     ModeChangeResult change_owner(u32 uid, u32 gid, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
     [[nodiscard]] Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
-    [[nodiscard]] Result<DirectoryListing> list_from(usize start,
-        DirectoryReadIntent = DirectoryReadIntent::access) const override;
+    [[nodiscard]] Result<DirectoryListing> list_from(
+        usize start,
+        DirectoryReadIntent = DirectoryReadIntent::access
+    ) const override;
     [[nodiscard]] Result<FilesystemStatistics> filesystem_statistics() const override;
-    [[nodiscard]] FileBuffer *writable_storage() const
+
+    [[nodiscard]] FileBuffer* writable_storage() const
     {
         return data_;
     }
+
     [[nodiscard]] bool used() const
     {
         return used_;
     }
+
     [[nodiscard]] NodeType type() const
     {
         return metadata_.type;
     }
 
-  private:
+private:
     friend class VirtualFileSystem;
     [[nodiscard]] bool reusable() const;
-    Status configure_locked(std::string_view name, NodeType type, FileBuffer *data);
+    Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
-    Result<Node *> with_child_identity(std::string_view child, Operation &&operation);
+    Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
+
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
     // ram_topology and the directory's lock; configuring a node leaves its own
@@ -569,61 +711,73 @@ class RamNode final : public Node
     struct Child
     {
         FixedString<max_path_segment> name{};
-        RamNode *node{nullptr};
-        Child *next{nullptr};
+        RamNode* node{nullptr};
+        Child* next{nullptr};
     };
-    [[nodiscard]] Child *child_entry(std::string_view name) const;
-    [[nodiscard]] Node *find_child(std::string_view child);
+
+    [[nodiscard]] Child* child_entry(std::string_view name) const;
+    [[nodiscard]] Node* find_child(std::string_view child);
     // A free entry for a new name of `child`: its embedded one, or for a
     // further hard link one of the VFS's pool. Null when that is exhausted.
-    [[nodiscard]] Child *free_entry(RamNode &child);
-    void append_child(Child &entry, std::string_view name, RamNode &child);
-    void unlink_child(Child &entry);
-    VirtualFileSystem *owner_{nullptr};
-    RamNode *parent_{nullptr};
+    [[nodiscard]] Child* free_entry(RamNode& child);
+    void append_child(Child& entry, std::string_view name, RamNode& child);
+    void unlink_child(Child& entry);
+    VirtualFileSystem* owner_{nullptr};
+    RamNode* parent_{nullptr};
     u32 references_{0};
     bool used_{false};
     bool borrowed_identity_exposed_{false};
     FixedString<max_path_segment> name_{};
     Metadata metadata_{};
-    FileBuffer *data_{nullptr};
+    FileBuffer* data_{nullptr};
     std::span<const std::byte> readonly_data_{};
     bool readonly_{false};
     Child entry_{};
-    Child *first_child_{nullptr};
-    Child *last_child_{nullptr};
+    Child* first_child_{nullptr};
+    Child* last_child_{nullptr};
     usize child_count_{0};
     mutable smp::SpinLock lock_{};
 };
 
 class VirtualFileSystem final
 {
-  public:
+public:
     VirtualFileSystem();
     ~VirtualFileSystem();
-    VirtualFileSystem(const VirtualFileSystem &) = delete;
-    VirtualFileSystem &operator=(const VirtualFileSystem &) = delete;
-    VirtualFileSystem(VirtualFileSystem &&) = delete;
-    VirtualFileSystem &operator=(VirtualFileSystem &&) = delete;
+    VirtualFileSystem(const VirtualFileSystem&) = delete;
+    VirtualFileSystem& operator=(const VirtualFileSystem&) = delete;
+    VirtualFileSystem(VirtualFileSystem&&) = delete;
+    VirtualFileSystem& operator=(VirtualFileSystem&&) = delete;
 
     void set_mode(FileSystemMode mode)
     {
         smp::ScopedSpinLock guard(lock_);
         mode_ = mode;
     }
+
     [[nodiscard]] FileSystemMode mode() const
     {
         smp::ScopedSpinLock guard(lock_);
         return mode_;
     }
+
     // Borrowed compatibility requires the provider to outlive this VFS.
-    Status mount_borrowed(std::string_view path, Node &root);
-    Status mount(std::string_view path, Node &root) { return mount_borrowed(path, root); }
+    Status mount_borrowed(std::string_view path, Node& root);
+
+    Status mount(std::string_view path, Node& root)
+    {
+        return mount_borrowed(path, root);
+    }
+
     Result<VfsMountHandle> mount_owned(std::string_view path, MountedRootReference root);
     // Publish an empty RAM directory from this VFS's pool over an existing
     // directory. All admission and initial attributes precede publication.
-    Result<VfsMountHandle> mount_ram_owned(std::string_view path, u32 mode = 0755u,
-                                          u32 uid = default_uid, u32 gid = default_gid);
+    Result<VfsMountHandle> mount_ram_owned(
+        std::string_view path,
+        u32 mode = 0755u,
+        u32 uid = default_uid,
+        u32 gid = default_gid
+    );
     // Check the exact attached owner inventory without callbacks or effects.
     // This snapshot grants no admission barrier, owner drain or seal proof;
     // callers must recheck after closing producers and before consuming mounts.
@@ -631,38 +785,80 @@ class VirtualFileSystem final
     // Copy one of nine fixed inventory rows without provider callbacks. Slot 0
     // is the underlying RAM namespace; rows 1 through 8 include tombstones.
     // Rejection leaves output unchanged. Observation grants no lifetime or seal.
-    [[nodiscard]] Status mount_snapshot(u32 slot, MountSnapshot &output) const;
+    [[nodiscard]] Status mount_snapshot(u32 slot, MountSnapshot& output) const;
     // After the producer barrier and scheduler drain: RAM references must be
     // exactly the VFS's own mount holds, including detached namespace history.
     // Provider reference ownership is checked by its original clean seal.
     [[nodiscard]] Status shutdown_reference_status() const;
     Status detach(VfsMountHandle mount);
-    Result<PathReference> resolve(const ResolveContext &context, std::string_view path,
-                                  FinalComponent policy = FinalComponent::follow);
-    Status create(const ResolveContext &context, std::string_view path, NodeType type,
-                  u32 mode, u32 uid, u32 gid, std::string_view target = {}, bool follow_final = false);
-    Result<PathReference> create_file(const ResolveContext &context, std::string_view path, u32 mode,
-                                      u32 uid, u32 gid, bool follow_final);
-    Result<SocketPathReference> create_socket(const ResolveContext &context, std::string_view path, u32 mode);
+    Result<PathReference> resolve(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy = FinalComponent::follow
+    );
+    Status create(
+        const ResolveContext& context,
+        std::string_view path,
+        NodeType type,
+        u32 mode,
+        u32 uid,
+        u32 gid,
+        std::string_view target = {},
+        bool follow_final = false
+    );
+    Result<PathReference> create_file(
+        const ResolveContext& context,
+        std::string_view path,
+        u32 mode,
+        u32 uid,
+        u32 gid,
+        bool follow_final
+    );
+    Result<SocketPathReference> create_socket(const ResolveContext& context, std::string_view path, u32 mode);
     // Traversal checks and final socket write permission use one captured ID pair.
-    Result<SocketPathReference> resolve_socket(const ResolveContext &context, std::string_view path);
+    Result<SocketPathReference> resolve_socket(const ResolveContext& context, std::string_view path);
+
     [[nodiscard]] usize socket_path_reference_count() const
-    { smp::ScopedSpinLock guard(lock_); return socket_path_references_; }
+    {
+        smp::ScopedSpinLock guard(lock_);
+        return socket_path_references_;
+    }
+
     [[nodiscard]] usize ram_mount_count() const
-    { smp::ScopedSpinLock guard(lock_); return ram_mounts_; }
+    {
+        smp::ScopedSpinLock guard(lock_);
+        return ram_mounts_;
+    }
+
     [[nodiscard]] usize ram_detach_count() const
-    { smp::ScopedSpinLock guard(lock_); return ram_detaches_; }
-    Status link(const ResolveContext &source_context, std::string_view source,
-                const ResolveContext &target_context, std::string_view target);
-    Status rename(const ResolveContext &source_context, std::string_view source,
-                  const ResolveContext &target_context, std::string_view target);
-    Status remove(const ResolveContext &context, std::string_view path, bool directory);
+    {
+        smp::ScopedSpinLock guard(lock_);
+        return ram_detaches_;
+    }
+
+    Status link(
+        const ResolveContext& source_context,
+        std::string_view source,
+        const ResolveContext& target_context,
+        std::string_view target
+    );
+    Status rename(
+        const ResolveContext& source_context,
+        std::string_view source,
+        const ResolveContext& target_context,
+        std::string_view target
+    );
+    Status remove(const ResolveContext& context, std::string_view path, bool directory);
     Status create(std::string_view path, NodeType type);
     // Exact root-owned boot metadata, before publication. Existing directories
     // must already match; mounted providers and symlink traversal are refused.
     Status import_archive_directory(std::string_view path, u32 mode);
-    Status create_readonly_file(std::string_view path, std::span<const std::byte> data, u32 mode = 0555u,
-                                bool replace = false);
+    Status create_readonly_file(
+        std::string_view path,
+        std::span<const std::byte> data,
+        u32 mode = 0555u,
+        bool replace = false
+    );
     Status link(std::string_view oldpath, std::string_view newpath);
     Status rename(std::string_view oldpath, std::string_view newpath);
     Status unlink(std::string_view path);
@@ -674,54 +870,86 @@ class VirtualFileSystem final
     Result<DirectoryListing> list(std::string_view path);
     Result<Metadata> stat(std::string_view path);
     // Caller retains node identity through this checked snapshot.
-    Result<Metadata> query_metadata(Node &node) const;
-    [[nodiscard]] Node *lookup(std::string_view path, usize *mount_id = nullptr);
+    Result<Metadata> query_metadata(Node& node) const;
+    [[nodiscard]] Node* lookup(std::string_view path, usize* mount_id = nullptr);
     // Zero is the underlying RAM namespace; mounted roots have stable nonzero IDs.
     // Automatic selection is for inspection only. Directory handles retain an ID.
     static constexpr usize automatic_mount_id = ~usize{0};
-    Result<FixedString<96>> directory_path(Node &directory, usize mount_id = automatic_mount_id);
+    Result<FixedString<96>> directory_path(Node& directory, usize mount_id = automatic_mount_id);
     // The scheduler's terminal namespace, attached once before the device
     // filesystem is (DeviceFileSystem::attach_terminals); the same object again
     // succeeds, another one is busy.
-    Status attach_terminal_namespace(TerminalNamespace &terminals);
-    [[nodiscard]] TerminalNamespace *terminal_namespace() const;
+    Status attach_terminal_namespace(TerminalNamespace& terminals);
+    [[nodiscard]] TerminalNamespace* terminal_namespace() const;
     // The device number of a registered (mounted) filesystem identity.
-    [[nodiscard]] Result<FilesystemDevice> filesystem_device(const void *identity) const;
+    [[nodiscard]] Result<FilesystemDevice> filesystem_device(const void* identity) const;
 
     // A certificate proves only that admission failed before provider effects.
     // Moving transfers the one enqueue attempt; it never grants an operation.
     class OperationContention final
     {
-      public:
+    public:
         OperationContention() = default;
-        OperationContention(const OperationContention &) = delete;
-        OperationContention &operator=(const OperationContention &) = delete;
-        OperationContention(OperationContention &&other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), serial_(std::exchange(other.serial_, 0)) {}
-        OperationContention &operator=(OperationContention &&) = delete;
-        [[nodiscard]] bool valid() const { return owner_ && serial_; }
-      private:
+        OperationContention(const OperationContention&) = delete;
+        OperationContention& operator=(const OperationContention&) = delete;
+
+        OperationContention(OperationContention&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr))
+            , serial_(std::exchange(other.serial_, 0))
+        {
+        }
+
+        OperationContention& operator=(OperationContention&&) = delete;
+
+        [[nodiscard]] bool valid() const
+        {
+            return owner_ && serial_;
+        }
+
+    private:
         friend class VirtualFileSystem;
-        OperationContention(const VirtualFileSystem &owner, u64 serial) : owner_(&owner), serial_(serial) {}
-        const VirtualFileSystem *owner_{};
+
+        OperationContention(const VirtualFileSystem& owner, u64 serial)
+            : owner_(&owner)
+            , serial_(serial)
+        {
+        }
+
+        const VirtualFileSystem* owner_{};
         u64 serial_{};
     };
+
     struct MetadataAdmission
     {
         Result<Metadata> result;
         OperationContention contention;
-        explicit MetadataAdmission(Result<Metadata> value) : result(std::move(value)) {}
+
+        explicit MetadataAdmission(Result<Metadata> value)
+            : result(std::move(value))
+        {
+        }
+
         MetadataAdmission(Result<Metadata> value, OperationContention pending)
-            : result(std::move(value)), contention(std::move(pending)) {}
+            : result(std::move(value))
+            , contention(std::move(pending))
+        {
+        }
     };
+
     // One read-only request spans resolve/query/checked release. No ambient
     // permit lets a provider's reentrant call borrow this operation.
-    [[nodiscard]] MetadataAdmission try_stat_absolute(std::string_view path, Credentials credentials,
-                                                      FinalComponent policy = FinalComponent::follow);
-    [[nodiscard]] Result<bool> queue_certified_operation_wait(OperationContention &&contention,
-                                                             sched::WaitTicket ticket, const void *consumer);
-    [[nodiscard]] Result<sched::WaitTicket> take_ready_certified_operation_wait(const void *consumer);
-    [[nodiscard]] Status cancel_certified_operation_wait(sched::WaitTicket ticket, const void *consumer);
+    [[nodiscard]] MetadataAdmission try_stat_absolute(
+        std::string_view path,
+        Credentials credentials,
+        FinalComponent policy = FinalComponent::follow
+    );
+    [[nodiscard]] Result<bool> queue_certified_operation_wait(
+        OperationContention&& contention,
+        sched::WaitTicket ticket,
+        const void* consumer
+    );
+    [[nodiscard]] Result<sched::WaitTicket> take_ready_certified_operation_wait(const void* consumer);
+    [[nodiscard]] Status cancel_certified_operation_wait(sched::WaitTicket ticket, const void* consumer);
 
     // Optional restart adapter: arm the scheduler's exact wait first, enqueue,
     // and complete immediately when false is returned. Drain ready tokens via
@@ -732,7 +960,7 @@ class VirtualFileSystem final
     [[nodiscard]] Result<sched::WaitTicket> take_ready_operation_wait();
     [[nodiscard]] Status cancel_operation_wait(sched::WaitTicket ticket);
 
-  private:
+private:
     friend class SocketPathReference;
     friend class RamNode;
     // One namespace operation spans callbacks, but its admission memory lock
@@ -741,37 +969,76 @@ class VirtualFileSystem final
     // change the namespace at once (RAM topology under ram_topology, each
     // provider under its own gate); mount, detach and the boot imports hold
     // it exclusive (spec 4.13). Admission never waits for the gate.
-    enum class OperationMode : u8 { shared, exclusive };
+    enum class OperationMode : u8
+    {
+        shared,
+        exclusive
+    };
+
     class OperationGuard final
     {
-      public:
-        explicit OperationGuard(const VirtualFileSystem &owner, OperationContention *contention = nullptr,
-                                OperationMode mode = OperationMode::shared)
-            : owner_(owner), admission_(owner.enter_operation(contention, mode)) {}
-        OperationGuard(const OperationGuard &) = delete;
-        OperationGuard &operator=(const OperationGuard &) = delete;
-        ~OperationGuard() { if (admission_) owner_.leave_operation(admission_.value()); }
-        [[nodiscard]] explicit operator bool() const { return bool(admission_); }
-        [[nodiscard]] Status status() const { return admission_.status(); }
-      private:
-        const VirtualFileSystem &owner_;
+    public:
+        explicit OperationGuard(
+            const VirtualFileSystem& owner,
+            OperationContention* contention = nullptr,
+            OperationMode mode = OperationMode::shared
+        )
+            : owner_(owner)
+            , admission_(owner.enter_operation(contention, mode))
+        {
+        }
+
+        OperationGuard(const OperationGuard&) = delete;
+        OperationGuard& operator=(const OperationGuard&) = delete;
+
+        ~OperationGuard()
+        {
+            if (admission_)
+            {
+                owner_.leave_operation(admission_.value());
+            }
+        }
+
+        [[nodiscard]] explicit operator bool() const
+        {
+            return bool(admission_);
+        }
+
+        [[nodiscard]] Status status() const
+        {
+            return admission_.status();
+        }
+
+    private:
+        const VirtualFileSystem& owner_;
         Result<u64> admission_;
     };
-    [[nodiscard]] Result<u64> enter_operation(OperationContention *contention = nullptr,
-                                              OperationMode mode = OperationMode::shared) const;
+
+    [[nodiscard]] Result<u64> enter_operation(
+        OperationContention* contention = nullptr,
+        OperationMode mode = OperationMode::shared
+    ) const;
     void leave_operation(u64 serial) const;
+
     // Some CPU holds the namespace gate, shared or exclusive.
     [[nodiscard]] bool operation_active() const
     {
         return namespace_.exclusive_held() || namespace_.shared_holders() != 0;
     }
-    enum class OperationWaitPhase : u8 { unused, waiting, ready };
+    enum class OperationWaitPhase : u8
+    {
+        unused,
+        waiting,
+        ready
+    };
+
     struct OperationWait
     {
         sched::WaitTicket ticket{};
         OperationWaitPhase phase{OperationWaitPhase::unused};
-        const void *consumer{};
+        const void* consumer{};
     };
+
     struct Resolution
     {
         PathHandle object{};
@@ -779,55 +1046,78 @@ class VirtualFileSystem final
         bool trailing_slash{false};
         std::optional<PathReference> retained{};
     };
-    Result<PathReference> create_unlocked(const ResolveContext &context, std::string_view path, NodeType type,
-                                          u32 mode, u32 uid, u32 gid, std::string_view target, bool follow_final,
-                                          bool socket_reference = false);
+
+    Result<PathReference> create_unlocked(
+        const ResolveContext& context,
+        std::string_view path,
+        NodeType type,
+        u32 mode,
+        u32 uid,
+        u32 gid,
+        std::string_view target,
+        bool follow_final,
+        bool socket_reference = false
+    );
     [[nodiscard]] Status admit_socket_reference(PathHandle handle) const;
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
-    [[nodiscard]] Status retire_ram_tree(RamNode &root);
-    void complete_metadata(const Node &node, Metadata &metadata) const;
+    [[nodiscard]] Status retire_ram_tree(RamNode& root);
+    void complete_metadata(const Node& node, Metadata& metadata) const;
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
-    [[nodiscard]] Result<Resolution> resolve_unlocked(const ResolveContext &context, std::string_view path,
-                                                     FinalComponent policy);
-    [[nodiscard]] Status parent_access(const ResolveContext &context, PathHandle parent, Node *victim = nullptr);
-    [[nodiscard]] Result<bool> protects_mount(Node &node);
-    [[nodiscard]] Node *lookup_unlocked(std::string_view path, usize *mount_id = nullptr);
-    [[nodiscard]] RamNode *allocate_node(std::string_view name, NodeType type, bool readonly = false);
+    [[nodiscard]] Result<Resolution> resolve_unlocked(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy
+    );
+    [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
+    [[nodiscard]] Result<bool> protects_mount(Node& node);
+    [[nodiscard]] Node* lookup_unlocked(std::string_view path, usize* mount_id = nullptr);
+    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false);
     [[nodiscard]] FilesystemStatistics ram_statistics() const;
-    [[nodiscard]] FileBuffer *allocate_file_buffer(NodeType type);
-    void release_file_buffer(FileBuffer *buffer);
-    [[nodiscard]] Node *parent_for(std::string_view path, FixedString<name_capacity> &leaf,
-                                   usize *mount_id = nullptr);
-    [[nodiscard]] static bool next_segment(std::string_view path, usize &cursor, std::string_view &segment);
+    [[nodiscard]] FileBuffer* allocate_file_buffer(NodeType type);
+    void release_file_buffer(FileBuffer* buffer);
+    [[nodiscard]] Node* parent_for(std::string_view path, FixedString<name_capacity>& leaf, usize* mount_id = nullptr);
+    [[nodiscard]] static bool next_segment(std::string_view path, usize& cursor, std::string_view& segment);
 
-    [[nodiscard]] RamNode *ram_node(Node *node);
-    enum class MountPhase : u8 { unused, borrowed, owned, owned_ram, detached };
+    [[nodiscard]] RamNode* ram_node(Node* node);
+    enum class MountPhase : u8
+    {
+        unused,
+        borrowed,
+        owned,
+        owned_ram,
+        detached
+    };
+
     struct Mount
     {
         [[nodiscard]] bool attached() const
-        { return phase == MountPhase::borrowed || phase == MountPhase::owned || phase == MountPhase::owned_ram; }
+        {
+            return phase == MountPhase::borrowed || phase == MountPhase::owned || phase == MountPhase::owned_ram;
+        }
+
         MountPhase phase{MountPhase::unused};
         FixedString<256> path{};
-        Node *root{nullptr};
-        Node *covered{nullptr};
+        Node* root{nullptr};
+        Node* covered{nullptr};
         usize covered_mount_id{0};
         std::optional<PathReference> covered_reference{};
         std::optional<MountedRootReference> root_reference{};
         std::optional<PathReference> ram_root_reference{};
         usize socket_references{};
     };
+
     FilesystemIdentities<9> identities_{};
-    TerminalNamespace *terminals_{};
+    TerminalNamespace* terminals_{};
     IdentitySequence<> inode_sequence_{};
     FileSystemMode mode_{FileSystemMode::ram_only};
     std::array<RamNode, max_ram_nodes> nodes_{};
     std::array<RamNode::Child, max_ram_link_entries> link_entries_{}; // under ram_topology_
     std::array<FileBuffer, max_ram_file_buffers> file_buffers_{};
     std::array<bool, max_ram_file_buffers> file_buffer_used_{};
-    RamNode *root_{nullptr};
+    RamNode* root_{nullptr};
     usize socket_path_references_{}, ram_mounts_{}, ram_detaches_{};
     mutable u64 operation_serial_{};
     // The vfs_namespace gate: mounts_ and mount crossing (spec 2, rank 14).

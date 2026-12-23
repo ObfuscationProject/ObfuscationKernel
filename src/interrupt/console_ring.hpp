@@ -23,12 +23,17 @@ namespace ok::interrupt
 // quiet(false) turns it back on once take() has emptied the FIFO.
 struct NoQuiet
 {
-    void operator()(bool) const {}
+    void operator()(bool) const
+    {
+    }
 };
-template <usize Capacity> class ConsoleRing final
+
+template <usize Capacity>
+class ConsoleRing final
 {
-  public:
-    template <typename Read, typename Quiet = NoQuiet> void fill(Read read, Quiet quiet = {})
+public:
+    template <typename Read, typename Quiet = NoQuiet>
+    void fill(Read read, Quiet quiet = {})
     {
         refill(read);
         if (backlog_ && !quiet_)
@@ -37,17 +42,24 @@ template <usize Capacity> class ConsoleRing final
             quiet_ = true;
         }
         if (head_ != tail_)
+        {
             post_event(EventSource::console);
+        }
     }
 
-    template <typename Read, typename Quiet = NoQuiet> int take(Read read, Quiet quiet = {})
+    template <typename Read, typename Quiet = NoQuiet>
+    int take(Read read, Quiet quiet = {})
     {
         if (head_ == tail_)
         {
             if (!event_driven(EventSource::console))
+            {
                 return read();
+            }
             if (!backlog_)
+            {
                 return -1;
+            }
             refill(read);
             if (!backlog_ && quiet_)
             {
@@ -55,16 +67,21 @@ template <usize Capacity> class ConsoleRing final
                 quiet_ = false;
             }
             if (head_ == tail_)
+            {
                 return -1;
+            }
         }
         const int value = bytes_[tail_++ % Capacity];
         if (head_ != tail_ || backlog_)
+        {
             post_event(EventSource::console);
+        }
         return value;
     }
 
-  private:
-    template <typename Read> void refill(Read read)
+private:
+    template <typename Read>
+    void refill(Read read)
     {
         backlog_ = true;
         while (head_ - tail_ < Capacity)

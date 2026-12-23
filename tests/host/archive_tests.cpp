@@ -1,4 +1,5 @@
 #include "ok/fs/archive.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -16,11 +17,15 @@ using namespace ok;
     } while (false)
 
 using Blob = std::vector<std::byte>;
-void write32(Blob &blob, usize at, u32 value)
+
+void write32(Blob& blob, usize at, u32 value)
 {
     for (usize i = 0; i < 4; ++i)
+    {
         blob[at + i] = static_cast<std::byte>((value >> (i * 8)) & 0xffu);
+    }
 }
+
 Blob header(u32 count)
 {
     Blob blob(16);
@@ -29,7 +34,8 @@ Blob header(u32 count)
     write32(blob, 8, count);
     return blob;
 }
-usize record(Blob &blob, std::string_view path, std::span<const std::byte> data, u32 mode)
+
+usize record(Blob& blob, std::string_view path, std::span<const std::byte> data, u32 mode)
 {
     const auto begin = blob.size();
     blob.resize(begin + 16);
@@ -37,30 +43,38 @@ usize record(Blob &blob, std::string_view path, std::span<const std::byte> data,
     write32(blob, begin + 4, static_cast<u32>(data.size()));
     write32(blob, begin + 8, mode);
     for (const auto c : path)
+    {
         blob.push_back(static_cast<std::byte>(c));
+    }
     blob.insert(blob.end(), data.begin(), data.end());
     while (blob.size() % 8)
+    {
         blob.push_back(std::byte{});
+    }
     return begin;
 }
-void check_rejected_without_files(const Blob &blob)
+
+void check_rejected_without_files(const Blob& blob)
 {
     fs::VirtualFileSystem vfs;
     CHECK(!fs::mount_archive(vfs, blob));
     CHECK(vfs.lookup("/bin") == nullptr);
     CHECK(vfs.lookup("/payload") == nullptr);
 }
+
 void test_large_readonly_files()
 {
     auto blob = header(2);
     record(blob, "/bin", {}, fs::mode_directory | 0755);
     Blob payload(2 * fs::max_file_data + 37);
     for (usize i = 0; i < payload.size(); ++i)
+    {
         payload[i] = static_cast<std::byte>((i * 17 + 5) & 0xffu);
+    }
     record(blob, "/bin/large", payload, fs::mode_regular | 0555);
     fs::VirtualFileSystem vfs;
     CHECK(fs::mount_archive(vfs, blob));
-    auto *node = vfs.lookup("/bin/large");
+    auto* node = vfs.lookup("/bin/large");
     CHECK(node);
     CHECK(node->metadata().size == payload.size());
     CHECK((node->metadata().mode & 0777) == 0555);
@@ -74,7 +88,9 @@ void test_large_readonly_files()
         const auto remaining = payload.size() - offset;
         CHECK(chunk.value().size == (remaining < fs::max_file_data ? remaining : fs::max_file_data));
         for (usize i = 0; i < chunk.value().size; ++i)
+        {
             CHECK(chunk.value().data[i] == payload[offset + i]);
+        }
         offset += chunk.value().size;
     }
     CHECK(node->read(offset, 9999).value().size == 0);
@@ -83,6 +99,7 @@ void test_large_readonly_files()
     CHECK(vfs.write_file("/bin/large", {payload.data(), 1}).code() == StatusCode::denied);
     CHECK(node->metadata().size == payload.size());
 }
+
 void test_archive_does_not_use_writable_file_pool()
 {
     auto blob = header(42);
@@ -90,7 +107,9 @@ void test_archive_does_not_use_writable_file_pool()
     record(blob, "/work", {}, fs::mode_directory | 0755);
     std::array<std::byte, 1> byte{std::byte{42}};
     for (unsigned i = 0; i < 40; ++i)
+    {
         record(blob, "/bin/a" + std::to_string(i), byte, fs::mode_regular | 0444);
+    }
     fs::VirtualFileSystem vfs;
     CHECK(fs::mount_archive(vfs, blob));
     for (usize i = 0; i < fs::max_ram_file_buffers; ++i)
@@ -102,6 +121,7 @@ void test_archive_does_not_use_writable_file_pool()
     CHECK(!vfs.create("/work/full", fs::NodeType::regular));
     CHECK(vfs.read_file("/bin/a39").value().data[0] == byte[0]);
 }
+
 // An archive that would leave the running system without nodes is refused
 // whole; the largest admitted one leaves the reserve free.
 void test_archive_leaves_the_runtime_reserve()
@@ -114,22 +134,32 @@ void test_archive_leaves_the_runtime_reserve()
         for (usize directory = 0; records < count; ++directory)
         {
             const auto parent = "/d" + std::to_string(directory);
-            record(blob, parent, {}, fs::mode_directory | 0755); ++records;
+            record(blob, parent, {}, fs::mode_directory | 0755);
+            ++records;
             for (usize file = 0; file < fs::max_child_nodes && records < count; ++file, ++records)
+            {
                 record(blob, parent + "/f" + std::to_string(file), {}, fs::mode_regular | 0444);
+            }
         }
         auto vfs = std::make_unique<fs::VirtualFileSystem>();
         const auto status = fs::mount_archive(*vfs, blob);
         const auto statistics = vfs->lookup("/tmp")->filesystem_statistics();
         CHECK(statistics && statistics.value().files == fs::max_ram_nodes);
         if (count == most)
+        {
             // The constructor's root, /dev and /tmp come out of the reserve.
             CHECK(status && statistics.value().free_files == fs::ram_runtime_reserve - 3);
+        }
         else
-            CHECK(status.code() == StatusCode::no_space && !vfs->lookup("/d0") &&
-                  statistics.value().free_files == fs::max_ram_nodes - 3);
+        {
+            CHECK(
+                status.code() == StatusCode::no_space && !vfs->lookup("/d0")
+                && statistics.value().free_files == fs::max_ram_nodes - 3
+            );
+        }
     }
 }
+
 void test_malformed_archive()
 {
     auto good = header(2);
@@ -148,7 +178,8 @@ void test_malformed_archive()
         check_rejected_without_files(bad);
     }
     for (const auto [field, value] : std::array<std::array<u32, 2>, 4>{
-             {{0, 0xffffffffu}, {4, 0xffffffffu}, {8, fs::mode_character_device}, {12, 1}}})
+             {{0, 0xffffffffu}, {4, 0xffffffffu}, {8, fs::mode_character_device}, {12, 1}}
+         })
     {
         auto bad = good;
         write32(bad, file_record + field, value);
@@ -161,12 +192,20 @@ void test_malformed_archive()
     trailing.push_back(std::byte{});
     check_rejected_without_files(trailing);
     auto padding = header(1);
-    record(padding, "/payload", {reinterpret_cast<const std::byte *>("x"), 1}, fs::mode_regular | 0444);
+    record(padding, "/payload", {reinterpret_cast<const std::byte*>("x"), 1}, fs::mode_regular | 0444);
     CHECK(padding.back() == std::byte{});
     padding.back() = std::byte{1};
     check_rejected_without_files(padding);
-    for (const std::string &path : std::vector<std::string>{"relative", "/", "/bin/", "/../payload", "/bin/../payload",
-                                                            "/./payload", "/bin//app", "/" + std::string(32, 'a')})
+    for (const std::string& path : std::vector<std::string>{
+             "relative",
+             "/",
+             "/bin/",
+             "/../payload",
+             "/bin/../payload",
+             "/./payload",
+             "/bin//app",
+             "/" + std::string(32, 'a')
+         })
     {
         auto invalid = header(1);
         record(invalid, path, {}, fs::mode_regular | 0555);
@@ -179,7 +218,7 @@ void test_malformed_archive()
     CHECK(fs::mount_archive(empty, header(0)));
 }
 
-void directory_mode(fs::VirtualFileSystem &vfs, std::string_view path, u32 permissions)
+void directory_mode(fs::VirtualFileSystem& vfs, std::string_view path, u32 permissions)
 {
     const auto metadata = vfs.stat(path);
     CHECK(metadata);
@@ -191,7 +230,7 @@ void directory_mode(fs::VirtualFileSystem &vfs, std::string_view path, u32 permi
 void test_exact_directory_metadata()
 {
     auto owner = std::make_unique<fs::VirtualFileSystem>();
-    auto &vfs = *owner;
+    auto& vfs = *owner;
     auto blob = header(7);
     record(blob, "/tmp", {}, fs::mode_directory | 01777);
     record(blob, "/private", {}, fs::mode_directory | 0700);
@@ -217,7 +256,7 @@ void test_exact_directory_metadata()
 void test_existing_directory_collisions()
 {
     auto owner = std::make_unique<fs::VirtualFileSystem>();
-    auto &vfs = *owner;
+    auto& vfs = *owner;
     auto old_tmp = header(1);
     record(old_tmp, "/tmp", {}, fs::mode_directory | 0777);
     CHECK(!fs::mount_archive(vfs, old_tmp));
@@ -255,11 +294,17 @@ void test_existing_directory_collisions()
 
 class ArchiveProvider final : public fs::Node
 {
-  public:
+public:
     mutable usize calls{}, reentrant_checks{};
     usize mutations{};
-    fs::VirtualFileSystem *reenter{};
-    std::string_view name() const override { ++calls; return "archive-provider"; }
+    fs::VirtualFileSystem* reenter{};
+
+    std::string_view name() const override
+    {
+        ++calls;
+        return "archive-provider";
+    }
+
     fs::Metadata metadata() const override
     {
         ++calls;
@@ -270,21 +315,59 @@ class ArchiveProvider final : public fs::Node
         }
         return {.type = fs::NodeType::directory, .mode = fs::mode_directory | 0755};
     }
-    fs::Node *lookup(std::string_view) override { ++calls; return nullptr; }
-    Result<fs::FileBuffer> read(usize, usize) const override { ++calls; return fs::FileBuffer{}; }
-    Status write(usize, std::span<const std::byte>) override { ++calls; ++mutations; return {}; }
-    Status create(std::string_view, fs::NodeType) override { ++calls; ++mutations; return {}; }
-    Status chmod(u32) override { ++calls; ++mutations; return {}; }
-    Status chown(u32, u32) override { ++calls; ++mutations; return {}; }
+
+    fs::Node* lookup(std::string_view) override
+    {
+        ++calls;
+        return nullptr;
+    }
+
+    Result<fs::FileBuffer> read(usize, usize) const override
+    {
+        ++calls;
+        return fs::FileBuffer{};
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        ++calls;
+        ++mutations;
+        return {};
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        ++calls;
+        ++mutations;
+        return {};
+    }
+
+    Status chmod(u32) override
+    {
+        ++calls;
+        ++mutations;
+        return {};
+    }
+
+    Status chown(u32, u32) override
+    {
+        ++calls;
+        ++mutations;
+        return {};
+    }
+
     Result<fs::DirectoryListing> list(fs::DirectoryReadIntent) const override
-    { ++calls; return fs::DirectoryListing{}; }
+    {
+        ++calls;
+        return fs::DirectoryListing{};
+    }
 };
 
 void test_mounted_directory_boundary()
 {
     ArchiveProvider provider;
     auto owner = std::make_unique<fs::VirtualFileSystem>();
-    auto &vfs = *owner;
+    auto& vfs = *owner;
     CHECK(vfs.create("/mount", fs::NodeType::directory));
     CHECK(vfs.mount("/mount", provider));
     provider.calls = 0;
@@ -320,7 +403,7 @@ void test_foreign_ram_directory_boundary()
     fs::RamNode foreign;
     CHECK(foreign.configure("foreign", fs::NodeType::directory, nullptr));
     auto owner = std::make_unique<fs::VirtualFileSystem>();
-    auto *root = static_cast<fs::RamNode *>(owner->lookup("/"));
+    auto* root = static_cast<fs::RamNode*>(owner->lookup("/"));
     CHECK(root && root->attach_child(foreign));
     CHECK(!owner->import_archive_directory("/foreign", 0755));
     CHECK(!owner->import_archive_directory("/foreign/new", 0755));
@@ -330,9 +413,14 @@ void test_foreign_ram_directory_boundary()
 
 void test_archive_mode_validation_precedes_import()
 {
-    for (const u32 mode : {fs::mode_directory | 04755, fs::mode_directory | 01000000000u,
-                          fs::mode_regular | 01755, fs::mode_regular | 02755, fs::mode_regular | 04755,
-                          fs::mode_regular | 07755, fs::mode_regular | 01000000000u})
+    for (const u32 mode :
+         {fs::mode_directory | 04755,
+          fs::mode_directory | 01000000000u,
+          fs::mode_regular | 01755,
+          fs::mode_regular | 02755,
+          fs::mode_regular | 04755,
+          fs::mode_regular | 07755,
+          fs::mode_regular | 01000000000u})
     {
         auto owner = std::make_unique<fs::VirtualFileSystem>();
         auto blob = header(3);
@@ -344,12 +432,23 @@ void test_archive_mode_validation_precedes_import()
         directory_mode(*owner, "/tmp", 01777);
     }
     auto owner = std::make_unique<fs::VirtualFileSystem>();
-    for (const std::string &path : std::vector<std::string>{"relative", "/", "/bin/", "/../child", "/./child",
-                                                          "/bin//child", "/" + std::string(32, 'a'),
-                                                          std::string("/bin\0/child", 11)})
+    for (const std::string& path : std::vector<std::string>{
+             "relative",
+             "/",
+             "/bin/",
+             "/../child",
+             "/./child",
+             "/bin//child",
+             "/" + std::string(32, 'a'),
+             std::string("/bin\0/child", 11)
+         })
+    {
         CHECK(!owner->import_archive_directory(path, 0755));
+    }
     for (const u32 mode : {04000u, 010000u, 01000000000u})
+    {
         CHECK(!owner->import_archive_directory("/invalid", mode));
+    }
     CHECK(owner->lookup("/invalid") == nullptr);
 }
 

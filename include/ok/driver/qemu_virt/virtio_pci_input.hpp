@@ -6,9 +6,10 @@
 namespace ok::driver::qemu_virt
 {
 
-template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
+template <uptr PciEcamBase, uptr PciMmioBase>
+class VirtioPciInputDevice final
 {
-  public:
+public:
     bool initialize(VirtioInputKind kind)
     {
         if (initialized_)
@@ -18,8 +19,8 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
         initialized_ = true;
         for (u8 slot = first_pci_slot; slot < max_pci_slots; ++slot)
         {
-            if (pci_config_read16(slot, pci_vendor_id) != virtio_vendor_id ||
-                pci_config_read16(slot, pci_device_id) != virtio_modern_input_device_id)
+            if (pci_config_read16(slot, pci_vendor_id) != virtio_vendor_id
+                || pci_config_read16(slot, pci_device_id) != virtio_modern_input_device_id)
             {
                 continue;
             }
@@ -50,17 +51,20 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
     {
         return ready_ ? slot_ : 0;
     }
+
     // PCI interrupt pin (1 = INTA .. 4 = INTD), or 0 when there is none.
     [[nodiscard]] u8 interrupt_pin() const
     {
         return ready_ ? pci_config_read8(slot_, pci_interrupt_pin) : 0;
     }
+
     // Once the line is bound only the interrupt bottom half reads the ISR,
     // which deasserts INTx.
     void bind_interrupt()
     {
         interrupt_bound_ = ready_;
     }
+
     void acknowledge()
     {
         if (ready_ && isr_cfg_ != 0)
@@ -70,7 +74,7 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
         }
     }
 
-    bool poll(VirtioInputEvent &event)
+    bool poll(VirtioInputEvent& event)
     {
         if (!ready_)
         {
@@ -89,7 +93,7 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
         return true;
     }
 
-  private:
+private:
     static constexpr u8 first_pci_slot = 1;
     static constexpr u8 max_pci_slots = 32;
     static constexpr uptr pci_slot_stride = 0x10000;
@@ -172,24 +176,24 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
         u16 available_event;
     };
 
-    static volatile u8 &mmio8(uptr address)
+    static volatile u8& mmio8(uptr address)
     {
-        return *reinterpret_cast<volatile u8 *>(address);
+        return *reinterpret_cast<volatile u8*>(address);
     }
 
-    static volatile u16 &mmio16(uptr address)
+    static volatile u16& mmio16(uptr address)
     {
-        return *reinterpret_cast<volatile u16 *>(address);
+        return *reinterpret_cast<volatile u16*>(address);
     }
 
-    static volatile u32 &mmio32(uptr address)
+    static volatile u32& mmio32(uptr address)
     {
-        return *reinterpret_cast<volatile u32 *>(address);
+        return *reinterpret_cast<volatile u32*>(address);
     }
 
-    static volatile u64 &mmio64(uptr address)
+    static volatile u64& mmio64(uptr address)
     {
-        return *reinterpret_cast<volatile u64 *>(address);
+        return *reinterpret_cast<volatile u64*>(address);
     }
 
     static uptr pci_config_address(u8 slot, u16 offset)
@@ -317,8 +321,8 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
     {
         const bool has_keyboard_key =
             event_bit_supported(input_event_key, input_key_a) || event_bit_supported(input_event_key, input_key_enter);
-        const bool has_relative_motion = event_bit_supported(input_event_relative, input_relative_x) ||
-                                         event_bit_supported(input_event_relative, input_relative_y);
+        const bool has_relative_motion = event_bit_supported(input_event_relative, input_relative_x)
+                                         || event_bit_supported(input_event_relative, input_relative_y);
         const bool has_mouse_button = event_bit_supported(input_event_key, input_button_left);
         if (kind == VirtioInputKind::keyboard)
         {
@@ -430,9 +434,9 @@ template <uptr PciEcamBase, uptr PciMmioBase> class VirtioPciInputDevice final
     alignas(16) Descriptor descriptors_storage_[queue_size]{};
     alignas(16) AvailableRing available_storage_{};
     alignas(16) UsedRing used_storage_{};
-    Descriptor *descriptors_{descriptors_storage_};
-    AvailableRing *available_{&available_storage_};
-    UsedRing *used_{&used_storage_};
+    Descriptor* descriptors_{descriptors_storage_};
+    AvailableRing* available_{&available_storage_};
+    UsedRing* used_{&used_storage_};
     alignas(16) VirtioInputEvent events_[queue_size]{};
 };
 

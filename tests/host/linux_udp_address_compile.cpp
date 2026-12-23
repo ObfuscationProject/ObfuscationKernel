@@ -23,4 +23,4 @@ template class Ipv4SocketAddressCodec<Profile::mips64>;
 template class Ipv6SocketAddressCodec<Profile::mips64>;
 template class Ipv4SocketAddressCodec<Profile::ppc>;
 template class Ipv6SocketAddressCodec<Profile::ppc>;
-}
+} // namespace ok::abi::linux_user

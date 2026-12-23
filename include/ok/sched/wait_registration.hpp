@@ -14,7 +14,7 @@ struct WaitTicket
     // without a search; 0xffff for a registration outside the scheduler.
     u16 index{0xffff};
 
-    [[nodiscard]] constexpr bool operator==(const WaitTicket &) const = default;
+    [[nodiscard]] constexpr bool operator==(const WaitTicket&) const = default;
 };
 
 enum class WaitCompletion : u8
@@ -46,15 +46,21 @@ inline constexpr usize wake_source_count = 4;
 // thread identities are never reused.
 class WaitRegistration final
 {
-  public:
+public:
     Result<WaitTicket> arm(u64 owner, u64 thread, u16 index = 0xffff)
     {
         if (owner == 0 || thread == 0)
+        {
             return Status::invalid_argument("wait requires process and thread identities");
+        }
         if (active_)
+        {
             return Status::busy("thread already owns a wait registration");
+        }
         if (ticket_.generation == ~u64{0})
+        {
             return Status::overflow("wait registration generation exhausted");
+        }
         ticket_ = {owner, thread, ticket_.generation + 1, index};
         completion_ = WaitCompletion::none;
         source_ = WakeSource::thread;
@@ -70,10 +76,12 @@ class WaitRegistration final
     // A timeout is always a timer wake, whatever `source` the caller names.
     bool complete(WaitTicket ticket, WaitCompletion completion, WakeSource source = WakeSource::thread)
     {
-        if (!pending(ticket) ||
-            (completion != WaitCompletion::ready && completion != WaitCompletion::timeout &&
-             completion != WaitCompletion::cancelled && completion != WaitCompletion::interrupted))
+        if (!pending(ticket)
+            || (completion != WaitCompletion::ready && completion != WaitCompletion::timeout
+                && completion != WaitCompletion::cancelled && completion != WaitCompletion::interrupted))
+        {
             return false;
+        }
         completion_ = completion;
         source_ = completion == WaitCompletion::timeout ? WakeSource::timer : source;
         active_ = false;
@@ -85,13 +93,28 @@ class WaitRegistration final
         return complete(ticket_, WaitCompletion::cancelled);
     }
 
-    [[nodiscard]] WaitTicket ticket() const { return ticket_; }
-    [[nodiscard]] bool active() const { return active_; }
-    [[nodiscard]] WaitCompletion completion() const { return completion_; }
-    // Meaningful once the wait completed; reset by the next arm().
-    [[nodiscard]] WakeSource source() const { return source_; }
+    [[nodiscard]] WaitTicket ticket() const
+    {
+        return ticket_;
+    }
 
-  private:
+    [[nodiscard]] bool active() const
+    {
+        return active_;
+    }
+
+    [[nodiscard]] WaitCompletion completion() const
+    {
+        return completion_;
+    }
+
+    // Meaningful once the wait completed; reset by the next arm().
+    [[nodiscard]] WakeSource source() const
+    {
+        return source_;
+    }
+
+private:
     // Test-only fault injection reaches the otherwise impractical u64 boundary;
     // production has no generation reset or restoration operation.
     friend struct WaitRegistrationTestAccess;

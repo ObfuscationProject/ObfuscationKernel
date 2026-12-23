@@ -44,9 +44,9 @@ Status UserManager::add_user(UserId uid, GroupId gid, std::string_view name, std
     return users_.push_back(account);
 }
 
-const UserAccount *UserManager::find_by_name(std::string_view name) const
+const UserAccount* UserManager::find_by_name(std::string_view name) const
 {
-    for (const auto &account : users_)
+    for (const auto& account : users_)
     {
         if (account.name.view() == name)
         {
@@ -56,9 +56,9 @@ const UserAccount *UserManager::find_by_name(std::string_view name) const
     return nullptr;
 }
 
-const UserAccount *UserManager::find_by_uid(UserId uid) const
+const UserAccount* UserManager::find_by_uid(UserId uid) const
 {
-    for (const auto &account : users_)
+    for (const auto& account : users_)
     {
         if (account.uid == uid && !account.kernel_space)
         {
@@ -68,9 +68,9 @@ const UserAccount *UserManager::find_by_uid(UserId uid) const
     return nullptr;
 }
 
-const UserAccount *UserManager::find_by_gid(GroupId gid) const
+const UserAccount* UserManager::find_by_gid(GroupId gid) const
 {
-    for (const auto &account : users_)
+    for (const auto& account : users_)
     {
         if (account.gid == gid && !account.kernel_space)
         {
@@ -82,7 +82,7 @@ const UserAccount *UserManager::find_by_gid(GroupId gid) const
 
 Result<Credentials> UserManager::credentials_for(std::string_view name) const
 {
-    const auto *account = find_by_name(name);
+    const auto* account = find_by_name(name);
     if (account == nullptr)
     {
         return Status::not_found("user account not found");
@@ -107,7 +107,7 @@ bool UserManager::can_switch(Credentials current, Credentials target) const
     return current.uid == target.uid && current.gid == target.gid;
 }
 
-Status SimulatedUserModeGateway::enter(arch::UserEntry entry, arch::CpuContext &context)
+Status SimulatedUserModeGateway::enter(arch::UserEntry entry, arch::CpuContext& context)
 {
     if (entry.instruction_pointer == 0 || entry.stack_pointer == 0)
     {
@@ -121,17 +121,18 @@ Status SimulatedUserModeGateway::enter(arch::UserEntry entry, arch::CpuContext &
     return Status::success();
 }
 
-UserSpaceManager::UserSpaceManager(UserModeGateway *gateway) : gateway_(gateway == nullptr ? &owned_gateway_ : gateway)
+UserSpaceManager::UserSpaceManager(UserModeGateway* gateway)
+    : gateway_(gateway == nullptr ? &owned_gateway_ : gateway)
 {
 }
 
-UserModeGateway &UserSpaceManager::default_gateway()
+UserModeGateway& UserSpaceManager::default_gateway()
 {
     static SimulatedUserModeGateway gateway;
     return gateway;
 }
 
-Status UserSpaceManager::enter_process(sched::ProcessId pid, arch::UserEntry entry, arch::CpuContext &context)
+Status UserSpaceManager::enter_process(sched::ProcessId pid, arch::UserEntry entry, arch::CpuContext& context)
 {
     if (pid == 0)
     {
@@ -146,7 +147,7 @@ Status UserSpaceManager::enter_process(sched::ProcessId pid, arch::UserEntry ent
     return Status::success();
 }
 
-Status UserSpaceManager::switch_credentials(Credentials &active, std::string_view name) const
+Status UserSpaceManager::switch_credentials(Credentials& active, std::string_view name) const
 {
     auto target = users_.credentials_for(name);
     if (!target)

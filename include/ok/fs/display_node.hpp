@@ -33,21 +33,21 @@ struct DisplayNode
 {
     DisplayNodeKind kind{};
     u32 index{};
-    constexpr bool operator==(const DisplayNode &) const = default;
+    constexpr bool operator==(const DisplayNode&) const = default;
 };
 
 [[nodiscard]] constexpr FilesystemDevice display_device_number(DisplayNode node)
 {
     switch (node.kind)
     {
-    case DisplayNodeKind::display:
-        return {display_major, node.index};
-    case DisplayNodeKind::input:
-        return {input_major, input_minor_base + node.index};
-    case DisplayNodeKind::seat:
-        return {seat_major, seat_minor};
-    case DisplayNodeKind::none:
-        break;
+        case DisplayNodeKind::display:
+            return {display_major, node.index};
+        case DisplayNodeKind::input:
+            return {input_major, input_minor_base + node.index};
+        case DisplayNodeKind::seat:
+            return {seat_major, seat_minor};
+        case DisplayNodeKind::none:
+            break;
     }
     return {};
 }

@@ -1,9 +1,10 @@
 #pragma once
 
-#include "ok/net/wire.hpp"
-#include "ok/net/interface.hpp"
 #include "ok/net/address.hpp"
+#include "ok/net/interface.hpp"
 #include "ok/net/native_udp_readiness_sequence.hpp"
+#include "ok/net/wire.hpp"
+
 #include <array>
 #include <span>
 
@@ -20,7 +21,14 @@ struct NativeUdpLink
 
 // `unbound`: a valid datagram no socket accepts (the caller may answer with
 // ICMP port unreachable).
-enum class NativeUdpFrameKind : u8 { dropped, arp_reply, udp_queued, unbound };
+enum class NativeUdpFrameKind : u8
+{
+    dropped,
+    arp_reply,
+    udp_queued,
+    unbound
+};
+
 struct NativeUdpFrame
 {
     NativeUdpFrameKind kind{NativeUdpFrameKind::dropped};
@@ -36,7 +44,12 @@ struct NativeUdpReadiness
     bool terminal{};
     // An ICMP error is pending; the next receive or send reports it.
     bool error{};
-    [[nodiscard]] bool readable() const { return queued_datagrams != 0; }
+
+    [[nodiscard]] bool readable() const
+    {
+        return queued_datagrams != 0;
+    }
+
     [[nodiscard]] bool may_wait(u64 observed) const
     {
         return !readable() && !error && !terminal && sequence == observed;
@@ -49,7 +62,7 @@ struct NativeUdpBindingSnapshot
     bool bound{};
     IpAddress address{};
     u16 port{};
-    [[nodiscard]] bool operator==(const NativeUdpBindingSnapshot &) const = default;
+    [[nodiscard]] bool operator==(const NativeUdpBindingSnapshot&) const = default;
 };
 
 struct NativeUdpPeerSnapshot
@@ -57,7 +70,7 @@ struct NativeUdpPeerSnapshot
     bool associated{};
     IpAddress address{};
     u16 port{};
-    [[nodiscard]] bool operator==(const NativeUdpPeerSnapshot &) const = default;
+    [[nodiscard]] bool operator==(const NativeUdpPeerSnapshot&) const = default;
 };
 
 // Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
@@ -67,12 +80,17 @@ struct NativeUdpPeerSnapshot
 struct NativeUdpOptions
 {
     bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
-    [[nodiscard]] bool operator==(const NativeUdpOptions &) const = default;
+    [[nodiscard]] bool operator==(const NativeUdpOptions&) const = default;
 };
 
 // How an IPv4 or IPv6 destination leaves: by a unicast route, as an IPv4
 // limited or directed broadcast, or not at all.
-enum class NativeUdpRoute : u8 { unreachable, unicast, broadcast };
+enum class NativeUdpRoute : u8
+{
+    unreachable,
+    unicast,
+    broadcast
+};
 
 struct NativeUdpDatagram
 {
@@ -83,37 +101,46 @@ struct NativeUdpDatagram
 
 class NativeUdpService final
 {
-  public:
+public:
     static constexpr usize socket_capacity = 16;
     static constexpr usize queue_capacity = 2;
     static constexpr usize datagram_capacity = 1472;
     static constexpr usize frame_capacity = 1514;
 
     NativeUdpService() = default;
+
     explicit NativeUdpService(NativeUdpReadinessCapacity capacity)
-        : readiness_sequence_{capacity} {}
-    NativeUdpService(const NativeUdpService &) = delete;
-    NativeUdpService &operator=(const NativeUdpService &) = delete;
-    NativeUdpService(NativeUdpService &&) = delete;
-    NativeUdpService &operator=(NativeUdpService &&) = delete;
+        : readiness_sequence_{capacity}
+    {
+    }
+
+    NativeUdpService(const NativeUdpService&) = delete;
+    NativeUdpService& operator=(const NativeUdpService&) = delete;
+    NativeUdpService(NativeUdpService&&) = delete;
+    NativeUdpService& operator=(NativeUdpService&&) = delete;
 
     // With an attached interface, configure() also configures it from the
     // link: the local address as a /24, the peer as default gateway and
     // permanent neighbour, plus IPv6 link-local autoconfiguration. Routing
     // and neighbour resolution then replace the static peer checks; without
     // one the service keeps the static peer profile.
-    Status attach_interface(EthernetInterface &interface);
-    [[nodiscard]] EthernetInterface *interface() const { return interface_; }
+    Status attach_interface(EthernetInterface& interface);
+
+    [[nodiscard]] EthernetInterface* interface() const
+    {
+        return interface_;
+    }
+
     Status configure(NativeUdpLink link);
     // Interface mode only: the attached interface takes `config`; the static
     // peer fields stay unset and every route comes from the interface. The
     // configuration may omit IPv4 (an address acquired later, by DHCP):
     // datagrams then leave from 0.0.0.0 and only broadcasts reach sockets.
-    Status configure(const InterfaceConfig &config);
+    Status configure(const InterfaceConfig& config);
     // A unicast destination with a route.
-    [[nodiscard]] bool reachable(const IpAddress &destination) const;
-    [[nodiscard]] NativeUdpRoute route(const IpAddress &destination) const;
-    [[nodiscard]] bool local_address(const IpAddress &address) const;
+    [[nodiscard]] bool reachable(const IpAddress& destination) const;
+    [[nodiscard]] NativeUdpRoute route(const IpAddress& destination) const;
+    [[nodiscard]] bool local_address(const IpAddress& address) const;
     // A socket's family is fixed at open; addresses of the other family are
     // refused. IPv6 sockets need the attached interface.
     Result<u32> open(Family family = Family::ipv4);
@@ -134,14 +161,24 @@ class NativeUdpService final
     // IPv4 source is the socket's address, else the interface's current one,
     // else 0.0.0.0; a bound address the interface no longer holds is
     // invalid_argument (Linux EINVAL). Broadcast needs the option (denied).
-    Result<usize> build_datagram(u32 handle, IpAddress destination, u16 port,
-                                 wire::Bytes payload, std::span<std::byte> frame);
+    Result<usize> build_datagram(
+        u32 handle,
+        IpAddress destination,
+        u16 port,
+        wire::Bytes payload,
+        std::span<std::byte> frame
+    );
     Result<NativeUdpFrame> ingest(wire::Bytes frame, std::span<std::byte> reply);
     // An ICMP error quoting a datagram local -> peer. As Linux does without
     // IP_RECVERR, only a hard "refused" error on a connected socket is kept;
     // the next receive or send reports it once (ECONNREFUSED).
-    Result<bool> icmp_error(const IpAddress &local, u16 local_port, const IpAddress &peer, u16 peer_port,
-                            wire::IcmpErrorClass error);
+    Result<bool> icmp_error(
+        const IpAddress& local,
+        u16 local_port,
+        const IpAddress& peer,
+        u16 peer_port,
+        wire::IcmpErrorClass error
+    );
     // Returns and clears a pending error (success when none).
     Status take_error(u32 handle);
     // A complete IPv4 or IPv6 packet the interface accepted for a local address.
@@ -157,22 +194,27 @@ class NativeUdpService final
     Result<NativeUdpDatagram> peek(u32 handle) const;
     Status consume(u32 handle);
     [[nodiscard]] usize active_sockets() const;
+
     // Visits each socket handle whose receive readiness moved (a datagram was
     // queued, an ICMP error arrived or the socket closed) since the previous
     // call, once.
     template <class Visit>
-        requires requires(Visit &visit, u32 handle) { visit(handle); }
-    usize take_changed(Visit &&visit)
+    requires requires(Visit& visit, u32 handle) { visit(handle); }
+    usize take_changed(Visit&& visit)
     {
         usize count = 0;
         for (usize i = 0; i < sockets_.size(); ++i)
+        {
             if (sockets_[i].changed)
             {
                 sockets_[i].changed = false;
-                visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1)); ++count;
+                visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1));
+                ++count;
             }
+        }
         return count;
     }
+
     // Whether socket slot `slot` (1-based, the UDP poll channel key) has a
     // readiness move take_changed has not visited yet: a wake its channel is
     // still owed (spec 4.10).
@@ -180,16 +222,29 @@ class NativeUdpService final
     {
         return slot >= 1 && slot <= sockets_.size() && sockets_[slot - 1].changed;
     }
-    [[nodiscard]] u64 dropped_frames() const { return dropped_frames_; }
-    [[nodiscard]] const NativeUdpLink &link() const { return link_; }
-    [[nodiscard]] bool configured() const { return configured_; }
-    [[nodiscard]] Status status() const
+
+    [[nodiscard]] u64 dropped_frames() const
     {
-        return readiness_sequence_.terminal()
-            ? Status::io_error("native UDP receive readiness is exhausted") : Status::success();
+        return dropped_frames_;
     }
 
-  private:
+    [[nodiscard]] const NativeUdpLink& link() const
+    {
+        return link_;
+    }
+
+    [[nodiscard]] bool configured() const
+    {
+        return configured_;
+    }
+
+    [[nodiscard]] Status status() const
+    {
+        return readiness_sequence_.terminal() ? Status::io_error("native UDP receive readiness is exhausted")
+                                              : Status::success();
+    }
+
+private:
     struct Datagram
     {
         IpAddress source{};
@@ -197,6 +252,7 @@ class NativeUdpService final
         usize size{};
         std::array<std::byte, datagram_capacity> bytes{};
     };
+
     struct Socket
     {
         bool used{}, bound{}, retired{}, associated{}, address_locked{}, port_locked{}, changed{}, refused{};
@@ -210,17 +266,18 @@ class NativeUdpService final
         usize head{}, count{};
         std::array<Datagram, queue_capacity> queue{};
     };
-    [[nodiscard]] Socket *find(u32 handle);
-    [[nodiscard]] const Socket *find(u32 handle) const;
+
+    [[nodiscard]] Socket* find(u32 handle);
+    [[nodiscard]] const Socket* find(u32 handle) const;
     [[nodiscard]] bool port_used(u16 port) const;
-    [[nodiscard]] Result<IpAddress> local_source(const Socket &socket, const IpAddress &destination) const;
+    [[nodiscard]] Result<IpAddress> local_source(const Socket& socket, const IpAddress& destination) const;
     [[nodiscard]] Result<u16> ephemeral_port();
     NativeUdpFrame drop();
-    Result<NativeUdpFrame> queue(const IpAddress &source, const IpAddress &destination, const wire::Udp &udp);
+    Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
 
     std::array<Socket, socket_capacity> sockets_{};
     NativeUdpLink link_{};
-    EthernetInterface *interface_{};
+    EthernetInterface* interface_{};
     bool configured_{};
     u16 next_identifier_{0x9000};
     u16 next_ephemeral_{49152};

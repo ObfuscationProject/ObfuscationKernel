@@ -9,13 +9,23 @@
 using namespace ok;
 using namespace ok::arch::execution;
 
-#define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "mapping-view:%d: %s\n", __LINE__, #value); std::abort(); } } while (false)
+#define CHECK(value)                                                                                                   \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(value))                                                                                                  \
+        {                                                                                                              \
+            std::fprintf(stderr, "mapping-view:%d: %s\n", __LINE__, #value);                                           \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 int main()
 {
     std::array<PageMapping, 64> records{};
     for (usize index = 0; index < records.size(); ++index)
+    {
         records[index].virtual_address = user_begin + index * 2 * page_size;
+    }
     MappingView empty;
     CHECK(empty.valid() && empty.empty() && !empty.find(user_begin));
 
@@ -36,12 +46,15 @@ int main()
     records[5].virtual_address = user_begin + 10 * page_size;
     CHECK(full.valid());
 
-    MappingView absent{static_cast<const PageMapping *>(nullptr), 1};
+    MappingView absent{static_cast<const PageMapping*>(nullptr), 1};
     CHECK(!absent.valid());
     MappingView over{records.data(), user_window_pages + 1};
     CHECK(!over.valid());
     over.count = std::numeric_limits<usize>::max();
     CHECK(!over.valid());
 
-    std::puts("PASS mapping view: contiguous records, ascending order, page lookup, absent and over-window rejection; hosted=1 guest=0");
+    std::puts(
+        "PASS mapping view: contiguous records, ascending order, page lookup, absent and over-window rejection; "
+        "hosted=1 guest=0"
+    );
 }

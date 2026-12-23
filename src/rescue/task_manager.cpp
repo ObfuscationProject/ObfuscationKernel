@@ -7,13 +7,13 @@ namespace ok::apps
 namespace
 {
 
+using gui::gui_glyph_height;
+using gui::gui_glyph_width;
 using gui::GuiCompositor;
 using gui::Rect;
 using gui::SurfaceId;
-using gui::WindowState;
-using gui::gui_glyph_height;
-using gui::gui_glyph_width;
 using gui::taskbar_height;
+using gui::WindowState;
 
 constexpr Rect task_manager_bounds{.x = 52, .y = 28, .width = 356, .height = 196};
 constexpr u32 background_color = 0xff101820u;
@@ -25,7 +25,8 @@ constexpr u32 bar_io_color = 0xffffcc66u;
 constexpr u32 text_color = 0xffd8f3ffu;
 constexpr u32 muted_text_color = 0xff9fc6d2u;
 
-template <usize Capacity> Status append_decimal(FixedString<Capacity> &out, u64 value)
+template <usize Capacity>
+Status append_decimal(FixedString<Capacity>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -70,7 +71,8 @@ template <usize Capacity> Status append_decimal(FixedString<Capacity> &out, u64 
     return Status::success();
 }
 
-template <usize Capacity> Status append_padded(FixedString<Capacity> &out, std::string_view text, usize width)
+template <usize Capacity>
+Status append_padded(FixedString<Capacity>& out, std::string_view text, usize width)
 {
     const auto count = text.size() < width ? text.size() : width;
     if (auto status = out.append(text.substr(0, count)); !status.ok())
@@ -87,7 +89,8 @@ template <usize Capacity> Status append_padded(FixedString<Capacity> &out, std::
     return Status::success();
 }
 
-template <usize Capacity> Status append_padded_decimal(FixedString<Capacity> &out, u64 value, usize width)
+template <usize Capacity>
+Status append_padded_decimal(FixedString<Capacity>& out, u64 value, usize width)
 {
     FixedString<32> number;
     if (auto status = append_decimal(number, value); !status.ok())
@@ -104,7 +107,8 @@ template <usize Capacity> Status append_padded_decimal(FixedString<Capacity> &ou
     return out.append(number.view());
 }
 
-template <usize Capacity> Status append_percent(FixedString<Capacity> &out, u64 value)
+template <usize Capacity>
+Status append_percent(FixedString<Capacity>& out, u64 value)
 {
     if (auto status = append_decimal(out, value); !status.ok())
     {
@@ -117,24 +121,24 @@ std::string_view process_state_label(sched::ProcessState state)
 {
     switch (state)
     {
-    case sched::ProcessState::created:
-        return "new";
-    case sched::ProcessState::runnable:
-        return "run";
-    case sched::ProcessState::running:
-        return "cpu";
-    case sched::ProcessState::blocked:
-        return "wait";
-    case sched::ProcessState::zombie:
-        return "zombie";
-    case sched::ProcessState::exited:
-        return "exit";
+        case sched::ProcessState::created:
+            return "new";
+        case sched::ProcessState::runnable:
+            return "run";
+        case sched::ProcessState::running:
+            return "cpu";
+        case sched::ProcessState::blocked:
+            return "wait";
+        case sched::ProcessState::zombie:
+            return "zombie";
+        case sched::ProcessState::exited:
+            return "exit";
     }
     return "?";
 }
 
 // A stopped process keeps its scheduler state; the job-control overlay wins.
-std::string_view process_display_state(const sched::ProcessControlBlock &process)
+std::string_view process_display_state(const sched::ProcessControlBlock& process)
 {
     return process.job_control().stopped ? "stop" : process_state_label(process.state());
 }
@@ -143,19 +147,22 @@ std::string_view scheduler_mode_label(sched::SchedulingMode mode)
 {
     switch (mode)
     {
-    case sched::SchedulingMode::cooperative:
-        return "cooperative";
-    case sched::SchedulingMode::round_robin:
-        return "round-robin";
-    case sched::SchedulingMode::per_cpu_round_robin:
-        return "per-cpu-rr";
+        case sched::SchedulingMode::cooperative:
+            return "cooperative";
+        case sched::SchedulingMode::round_robin:
+            return "round-robin";
+        case sched::SchedulingMode::per_cpu_round_robin:
+            return "per-cpu-rr";
     }
     return "unknown";
 }
 
-template <usize Capacity> Status append_process_line(FixedString<Capacity> &out,
-                                                     const sched::ProcessControlBlock &process,
-                                                     u8 process_usage_percent)
+template <usize Capacity>
+Status append_process_line(
+    FixedString<Capacity>& out,
+    const sched::ProcessControlBlock& process,
+    u8 process_usage_percent
+)
 {
     if (auto status = append_padded_decimal(out, process.pid(), 5); !status.ok())
     {
@@ -204,26 +211,32 @@ template <usize Capacity> Status append_process_line(FixedString<Capacity> &out,
     return out.append('\n');
 }
 
-Status draw_line(GuiCompositor &compositor, SurfaceId surface, u32 row, std::string_view text, u32 foreground,
-                 u32 background)
+Status draw_line(
+    GuiCompositor& compositor,
+    SurfaceId surface,
+    u32 row,
+    std::string_view text,
+    u32 foreground,
+    u32 background
+)
 {
     return compositor.draw_text(surface, 2, row, text, foreground, background);
 }
 
-usize visible_process_rows(const gui::SurfaceInfo &info)
+usize visible_process_rows(const gui::SurfaceInfo& info)
 {
     const auto rows = info.bounds.height / gui_glyph_height;
     return rows > 15 ? rows - 15 : static_cast<usize>(0);
 }
 
-usize max_process_scroll(Kernel &kernel, const gui::SurfaceInfo &info)
+usize max_process_scroll(Kernel& kernel, const gui::SurfaceInfo& info)
 {
     const auto visible = visible_process_rows(info);
     const auto count = kernel.scheduler().process_count();
     return count > visible ? count - visible : static_cast<usize>(0);
 }
 
-Status fill_rect_if_non_empty(GuiCompositor &compositor, SurfaceId surface, Rect rect, u32 rgba)
+Status fill_rect_if_non_empty(GuiCompositor& compositor, SurfaceId surface, Rect rect, u32 rgba)
 {
     if (rect.width == 0 || rect.height == 0)
     {
@@ -234,12 +247,12 @@ Status fill_rect_if_non_empty(GuiCompositor &compositor, SurfaceId surface, Rect
 
 } // namespace
 
-void KernelTaskManager::update_usage_sample(const sched::Scheduler &scheduler)
+void KernelTaskManager::update_usage_sample(const sched::Scheduler& scheduler)
 {
     const auto total_dispatches = scheduler.total_dispatches();
-    const auto total_delta =
-        has_usage_sample_ && total_dispatches >= last_total_dispatches_ ? total_dispatches - last_total_dispatches_
-                                                                        : total_dispatches;
+    const auto total_delta = has_usage_sample_ && total_dispatches >= last_total_dispatches_
+                                 ? total_dispatches - last_total_dispatches_
+                                 : total_dispatches;
 
     for (usize i = 0; i < smp::max_cpus; ++i)
     {
@@ -249,10 +262,9 @@ void KernelTaskManager::update_usage_sample(const sched::Scheduler &scheduler)
             continue;
         }
         const auto stats = scheduler.cpu_stats(static_cast<smp::CpuId>(i));
-        const auto total =
-            has_usage_sample_ && stats.dispatches >= last_cpu_dispatches_[i]
-                ? stats.dispatches - last_cpu_dispatches_[i]
-                : stats.dispatches;
+        const auto total = has_usage_sample_ && stats.dispatches >= last_cpu_dispatches_[i]
+                               ? stats.dispatches - last_cpu_dispatches_[i]
+                               : stats.dispatches;
         const auto busy = has_usage_sample_ && stats.busy_dispatches >= last_cpu_busy_dispatches_[i]
                               ? stats.busy_dispatches - last_cpu_busy_dispatches_[i]
                               : stats.busy_dispatches;
@@ -262,7 +274,7 @@ void KernelTaskManager::update_usage_sample(const sched::Scheduler &scheduler)
     }
 
     process_usage_sample_count_ = 0;
-    for (const auto &process : scheduler.processes())
+    for (const auto& process : scheduler.processes())
     {
         if (process_usage_sample_count_ >= process_usage_samples_.size())
         {
@@ -284,7 +296,8 @@ void KernelTaskManager::update_usage_sample(const sched::Scheduler &scheduler)
         const auto process_delta = has_usage_sample_ && found_previous && current_ticks >= previous_ticks
                                        ? current_ticks - previous_ticks
                                        : current_ticks;
-        const auto usage = total_delta == 0 ? static_cast<u8>(0) : static_cast<u8>((process_delta * 100u) / total_delta);
+        const auto usage =
+            total_delta == 0 ? static_cast<u8>(0) : static_cast<u8>((process_delta * 100u) / total_delta);
         process_usage_samples_[process_usage_sample_count_++] = ProcessUsageSample{
             .pid = process.pid(),
             .accounted_ticks = current_ticks,
@@ -328,8 +341,13 @@ u8 KernelTaskManager::sampled_process_usage_percent(sched::ProcessId pid) const
     return process_usage_percent(pid);
 }
 
-Status KernelTaskManager::open(GuiCompositor &compositor, Kernel &kernel, user::Credentials credentials,
-                               sched::ProcessId process_id, TaskMonitorProgram program)
+Status KernelTaskManager::open(
+    GuiCompositor& compositor,
+    Kernel& kernel,
+    user::Credentials credentials,
+    sched::ProcessId process_id,
+    TaskMonitorProgram program
+)
 {
     credentials_ = credentials;
     process_id_ = process_id;
@@ -375,7 +393,7 @@ Status KernelTaskManager::open(GuiCompositor &compositor, Kernel &kernel, user::
     return render(compositor, kernel);
 }
 
-Status KernelTaskManager::refresh(GuiCompositor &compositor, Kernel &kernel)
+Status KernelTaskManager::refresh(GuiCompositor& compositor, Kernel& kernel)
 {
     if (surface_id_ == 0)
     {
@@ -384,7 +402,7 @@ Status KernelTaskManager::refresh(GuiCompositor &compositor, Kernel &kernel)
     return render(compositor, kernel);
 }
 
-Status KernelTaskManager::handle_key(GuiCompositor &compositor, Kernel &kernel, int key)
+Status KernelTaskManager::handle_key(GuiCompositor& compositor, Kernel& kernel, int key)
 {
     if (surface_id_ == 0)
     {
@@ -415,7 +433,7 @@ Status KernelTaskManager::handle_key(GuiCompositor &compositor, Kernel &kernel, 
     return Status::success();
 }
 
-Status KernelTaskManager::scroll_processes(GuiCompositor &compositor, Kernel &kernel, i32 rows)
+Status KernelTaskManager::scroll_processes(GuiCompositor& compositor, Kernel& kernel, i32 rows)
 {
     if (surface_id_ == 0 || rows == 0)
     {
@@ -449,7 +467,7 @@ Status KernelTaskManager::scroll_processes(GuiCompositor &compositor, Kernel &ke
     return render(compositor, kernel);
 }
 
-Status KernelTaskManager::close(GuiCompositor &compositor)
+Status KernelTaskManager::close(GuiCompositor& compositor)
 {
     if (surface_id_ == 0)
     {
@@ -488,10 +506,10 @@ void KernelTaskManager::mark_closed()
     has_usage_sample_ = false;
 }
 
-Status KernelTaskManager::render_tui(Kernel &kernel, FixedString<4096> &out) const
+Status KernelTaskManager::render_tui(Kernel& kernel, FixedString<4096>& out) const
 {
     out.clear();
-    auto &scheduler = kernel.scheduler();
+    auto& scheduler = kernel.scheduler();
     const auto net = kernel.network().stats();
     const auto disk = kernel.disk().io_stats();
     const auto disk_geometry = kernel.disk().geometry();
@@ -677,9 +695,10 @@ Status KernelTaskManager::render_tui(Kernel &kernel, FixedString<4096> &out) con
     {
         return status;
     }
-    for (const auto &process : scheduler.processes())
+    for (const auto& process : scheduler.processes())
     {
-        if (auto status = append_process_line(out, process, scheduler.process_usage_percent(process.pid())); !status.ok())
+        if (auto status = append_process_line(out, process, scheduler.process_usage_percent(process.pid()));
+            !status.ok())
         {
             return status;
         }
@@ -687,10 +706,10 @@ Status KernelTaskManager::render_tui(Kernel &kernel, FixedString<4096> &out) con
     return Status::success();
 }
 
-Status KernelTaskManager::render_top_tui(Kernel &kernel, FixedString<4096> &out) const
+Status KernelTaskManager::render_top_tui(Kernel& kernel, FixedString<4096>& out) const
 {
     out.clear();
-    auto &scheduler = kernel.scheduler();
+    auto& scheduler = kernel.scheduler();
     const auto dispatches = scheduler.total_dispatches();
 
     if (auto status = out.append("top - "); !status.ok())
@@ -772,7 +791,7 @@ Status KernelTaskManager::render_top_tui(Kernel &kernel, FixedString<4096> &out)
     {
         return status;
     }
-    for (const auto &process : scheduler.processes())
+    for (const auto& process : scheduler.processes())
     {
         if (auto status = append_padded_decimal(out, process.pid(), 5); !status.ok())
         {
@@ -787,8 +806,10 @@ Status KernelTaskManager::render_top_tui(Kernel &kernel, FixedString<4096> &out)
         {
             user_label = "kernel";
         }
-        else if (const auto *account = kernel.user_space().users().find_by_uid(process.credentials().euid);
-                 account != nullptr)
+        else if (
+            const auto* account = kernel.user_space().users().find_by_uid(process.credentials().euid);
+            account != nullptr
+        )
         {
             user_label = account->name.view();
         }
@@ -844,7 +865,7 @@ Status KernelTaskManager::render_top_tui(Kernel &kernel, FixedString<4096> &out)
     return Status::success();
 }
 
-Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
+Status KernelTaskManager::render(GuiCompositor& compositor, Kernel& kernel)
 {
     auto info = compositor.surface_info(surface_id_);
     if (!info)
@@ -864,30 +885,39 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
+            compositor,
+            surface_id_,
             Rect{.x = 2, .y = 2, .width = width > 4 ? width - 4 : 0, .height = gui_glyph_height * 2},
-            title_color);
+            title_color
+        );
         !status.ok())
     {
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = 2, .y = static_cast<i32>(gui_glyph_height * 3), .width = width > 4 ? width - 4 : 0,
-                 .height = height > gui_glyph_height * 3 + 4 ? height - gui_glyph_height * 3 - 4 : 0},
-            panel_color);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = 2,
+                .y = static_cast<i32>(gui_glyph_height * 3),
+                .width = width > 4 ? width - 4 : 0,
+                .height = height > gui_glyph_height * 3 + 4 ? height - gui_glyph_height * 3 - 4 : 0
+            },
+            panel_color
+        );
         !status.ok())
     {
         return status;
     }
 
-    const auto title_text = program_ == TaskMonitorProgram::top ? std::string_view{"TOP"} : std::string_view{"TASK MANAGER"};
+    const auto title_text =
+        program_ == TaskMonitorProgram::top ? std::string_view{"TOP"} : std::string_view{"TASK MANAGER"};
     if (auto status = draw_line(compositor, surface_id_, 1, title_text, text_color, title_color); !status.ok())
     {
         return status;
     }
 
-    auto &scheduler = kernel.scheduler();
+    auto& scheduler = kernel.scheduler();
     update_usage_sample(scheduler);
     FixedString<160> summary;
     if (auto status = summary.assign("CPU cores="); !status.ok())
@@ -946,17 +976,26 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
         }
         const auto y = static_cast<i32>(row * gui_glyph_height + 3);
         if (auto status = fill_rect_if_non_empty(
-                compositor, surface_id_, Rect{.x = static_cast<i32>(bar_left), .y = y, .width = bar_width, .height = 5},
-                0xff0d141cu);
+                compositor,
+                surface_id_,
+                Rect{.x = static_cast<i32>(bar_left), .y = y, .width = bar_width, .height = 5},
+                0xff0d141cu
+            );
             !status.ok())
         {
             return status;
         }
         if (auto status = fill_rect_if_non_empty(
-                compositor, surface_id_,
-                Rect{.x = static_cast<i32>(bar_left), .y = y,
-                     .width = static_cast<u32>((static_cast<u64>(bar_width) * usage) / 100u), .height = 5},
-                bar_cpu_color);
+                compositor,
+                surface_id_,
+                Rect{
+                    .x = static_cast<i32>(bar_left),
+                    .y = y,
+                    .width = static_cast<u32>((static_cast<u64>(bar_width) * usage) / 100u),
+                    .height = 5
+                },
+                bar_cpu_color
+            );
             !status.ok())
         {
             return status;
@@ -1003,19 +1042,31 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = 2, .y = static_cast<i32>(12 * gui_glyph_height), .width = width > 4 ? width - 4 : 0,
-                 .height = gui_glyph_height},
-            header_color);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = 2,
+                .y = static_cast<i32>(12 * gui_glyph_height),
+                .width = width > 4 ? width - 4 : 0,
+                .height = gui_glyph_height
+            },
+            header_color
+        );
         !status.ok())
     {
         return status;
     }
     if (auto status = fill_rect_if_non_empty(
-            compositor, surface_id_,
-            Rect{.x = static_cast<i32>(width > 94 ? width - 94 : 4), .y = static_cast<i32>(12 * gui_glyph_height + 3),
-                 .width = 74, .height = 5},
-            bar_io_color);
+            compositor,
+            surface_id_,
+            Rect{
+                .x = static_cast<i32>(width > 94 ? width - 94 : 4),
+                .y = static_cast<i32>(12 * gui_glyph_height + 3),
+                .width = 74,
+                .height = 5
+            },
+            bar_io_color
+        );
         !status.ok())
     {
         return status;
@@ -1025,8 +1076,8 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
         return status;
     }
 
-    if (auto status = draw_line(compositor, surface_id_, 14, "  PID STAT CPU PRI THR COMMAND", muted_text_color,
-                                panel_color);
+    if (auto status =
+            draw_line(compositor, surface_id_, 14, "  PID STAT CPU PRI THR COMMAND", muted_text_color, panel_color);
         !status.ok())
     {
         return status;
@@ -1040,7 +1091,7 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
     }
     usize rendered = 0;
     usize skipped = 0;
-    for (const auto &process : scheduler.processes())
+    for (const auto& process : scheduler.processes())
     {
         if (skipped < process_scroll_)
         {
@@ -1057,7 +1108,8 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
             break;
         }
         FixedString<160> process_line;
-        if (auto status = append_process_line(process_line, process, process_usage_percent(process.pid())); !status.ok())
+        if (auto status = append_process_line(process_line, process, process_usage_percent(process.pid()));
+            !status.ok())
         {
             return status;
         }
@@ -1067,10 +1119,16 @@ Status KernelTaskManager::render(GuiCompositor &compositor, Kernel &kernel)
         }
         const auto row_color = (rendered % 2) == 0 ? 0xff111c24u : panel_color;
         if (auto status = fill_rect_if_non_empty(
-                compositor, surface_id_,
-                Rect{.x = 2, .y = static_cast<i32>(row * gui_glyph_height), .width = width > 4 ? width - 4 : 0,
-                     .height = gui_glyph_height},
-                row_color);
+                compositor,
+                surface_id_,
+                Rect{
+                    .x = 2,
+                    .y = static_cast<i32>(row * gui_glyph_height),
+                    .width = width > 4 ? width - 4 : 0,
+                    .height = gui_glyph_height
+                },
+                row_color
+            );
             !status.ok())
         {
             return status;

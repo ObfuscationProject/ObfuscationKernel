@@ -1,4 +1,5 @@
 #include "ok/abi/linux_native.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 using namespace ok;
@@ -14,13 +15,13 @@ using Frame = arch::execution::UserFrame;
         }                                                                                                              \
     } while (false)
 
-bool same(const Frame &left, const Frame &right)
+bool same(const Frame& left, const Frame& right)
 {
-    return left.registers == right.registers && left.pc == right.pc && left.sp == right.sp &&
-           left.flags == right.flags && left.fs_base == right.fs_base && left.gs_base == right.gs_base &&
-           left.fp_state == right.fp_state;
+    return left.registers == right.registers && left.pc == right.pc && left.sp == right.sp && left.flags == right.flags
+           && left.fs_base == right.fs_base && left.gs_base == right.gs_base && left.fp_state == right.fp_state;
 }
-void condition(Frame &frame, u32 value)
+
+void condition(Frame& frame, u32 value)
 {
     // PowerPC execution.S uses absolute offset 440 = fp_state + 280, big endian.
     frame.fp_state[280] = static_cast<u8>(value >> 24);
@@ -28,30 +29,40 @@ void condition(Frame &frame, u32 value)
     frame.fp_state[282] = static_cast<u8>(value >> 8);
     frame.fp_state[283] = static_cast<u8>(value);
 }
+
 Frame seed()
 {
     Frame frame{};
     for (usize i = 0; i < frame.registers.size(); ++i)
+    {
         frame.registers[i] = static_cast<uptr>(0xdeadbeef00000100ULL + i);
+    }
     frame.pc = 0x40010000;
     frame.sp = 0x70012340;
     frame.flags = 0xabcdefff;
     frame.fs_base = 0x40023000;
     frame.gs_base = 0x40034000;
     for (usize i = 0; i < frame.fp_state.size(); ++i)
+    {
         frame.fp_state[i] = static_cast<u8>(i ^ 0x5a);
+    }
     condition(frame, 0x8b35a79f);
     return frame;
 }
 
-template <Profile Selected> void profile(usize number_slot, std::array<usize, 6> slots, usize return_slot)
+template <Profile Selected>
+void profile(usize number_slot, std::array<usize, 6> slots, usize return_slot)
 {
     using Bridge = NativeBridge<Selected>;
     using C = Codec<Selected>;
     auto frame = seed();
     if constexpr (C::profile.word_bytes == 8)
+    {
         for (usize i = 0; i < 32; ++i)
+        {
             frame.registers[i] = 0x100 + i;
+        }
+    }
     frame.registers[number_slot] = C::profile.word_bytes == 4 ? 0xbeef000000001234ULL : 0x1234;
     const auto original = frame;
     constexpr std::array<u8, 24> stack{0, 0, 0, 0, 0,    0,    0,    0,    0,    0,    0,    0,
@@ -86,41 +97,61 @@ template <Profile Selected> void profile(usize number_slot, std::array<usize, 6>
         CHECK(snapshot.integer[16] == 0);
     }
     else if constexpr (Selected == Profile::aarch64)
+    {
         CHECK(snapshot.integer[30] == 0x11e && snapshot.integer[31] == 0);
+    }
     else if constexpr (Selected == Profile::arm32)
+    {
         CHECK(snapshot.integer[13] == frame.sp && snapshot.integer[15] == frame.pc && snapshot.integer[16] == 0);
+    }
     else if constexpr (Selected == Profile::ppc)
     {
         CHECK(snapshot.condition == 0x8b35a79f && snapshot.condition != frame.flags);
-        CHECK(snapshot.integer[1] == frame.sp && snapshot.integer[2] == frame.fs_base &&
-              snapshot.integer[13] == frame.gs_base);
+        CHECK(
+            snapshot.integer[1] == frame.sp && snapshot.integer[2] == frame.fs_base
+            && snapshot.integer[13] == frame.gs_base
+        );
     }
     else
     {
         CHECK(snapshot.integer[0] == 0);
         if constexpr (Selected == Profile::rv32 || Selected == Profile::rv64)
+        {
             CHECK(snapshot.integer[2] == frame.sp);
+        }
         else if constexpr (Selected == Profile::loongarch64)
+        {
             CHECK(snapshot.integer[3] == frame.sp);
+        }
         else
+        {
             CHECK(snapshot.integer[29] == frame.sp && snapshot.integer[26] == 0 && snapshot.integer[27] == 0);
+        }
     }
     auto expected = original;
     CHECK(Bridge::encode_return(frame, Return{0, 5}));
     expected.registers[return_slot] = C::profile.error_convention == ErrorConvention::negative ? C::word_mask - 4 : 5;
     if constexpr (Selected == Profile::mips || Selected == Profile::mips64)
+    {
         expected.registers[7] = 1;
+    }
     if constexpr (Selected == Profile::ppc)
+    {
         condition(expected, 0x9b35a79f);
+    }
     CHECK(same(frame, expected));
     auto result = Bridge::decode_return(frame);
     CHECK(result && result.value().error == 5 && result.value().value == 0);
     CHECK(Bridge::encode_return(frame, Return{0x5678, 0}));
     expected.registers[return_slot] = 0x5678;
     if constexpr (Selected == Profile::mips || Selected == Profile::mips64)
+    {
         expected.registers[7] = 0;
+    }
     if constexpr (Selected == Profile::ppc)
+    {
         condition(expected, 0x8b35a79f);
+    }
     CHECK(same(frame, expected));
     result = Bridge::decode_return(frame);
     CHECK(result && result.value().value == 0x5678 && !result.value().error);
@@ -142,14 +173,17 @@ template <Profile Selected> void profile(usize number_slot, std::array<usize, 6>
         condition(timeout_golden, 0x9b35a79f);
     }
     else
-        timeout_golden.registers[return_slot] = C::profile.word_bytes == 4
-            ? 0xffffff92ULL : 0xffffffffffffff92ULL;
+    {
+        timeout_golden.registers[return_slot] = C::profile.word_bytes == 4 ? 0xffffff92ULL : 0xffffffffffffff92ULL;
+    }
     CHECK(Bridge::encode_return(timeout_frame, Return{0, *C::errno_number(Error::e_timedout)}));
     CHECK(same(timeout_frame, timeout_golden));
     const auto timeout_result = Bridge::decode_return(timeout_frame);
     CHECK(timeout_result && timeout_result.value().error == timeout && timeout_result.value().value == 0);
     if constexpr (C::profile.word_bytes == 4)
+    {
         CHECK(!Bridge::encode_return(frame, Return{0x100000000ULL, 0}) && same(frame, expected));
+    }
     else
     {
         frame = original;
@@ -167,7 +201,9 @@ template <Profile Selected> void profile(usize number_slot, std::array<usize, 6>
     CHECK(Bridge::set_thread_pointer(frame, {0x40012340}, wrong_route).code() == StatusCode::unsupported);
     CHECK(same(frame, original));
     if constexpr (Selected == Profile::mips || Selected == Profile::mips64)
+    {
         CHECK(!Bridge::set_thread_pointer(frame, {0x40012340})); // No implicit hardware UserLocal claim.
+    }
     CHECK(Bridge::set_thread_pointer(frame, {0x40012340}, Bridge::thread_pointer_route));
     if constexpr (Selected == Profile::i386)
     {
@@ -175,25 +211,34 @@ template <Profile Selected> void profile(usize number_slot, std::array<usize, 6>
         tls_expected.registers[8] = 0x3b;
     }
     else if constexpr (Selected == Profile::arm32)
+    {
         tls_expected.gs_base = 0x40012340;
+    }
     else if constexpr (Selected == Profile::rv32 || Selected == Profile::rv64)
+    {
         tls_expected.registers[4] = 0x40012340;
+    }
     else if constexpr (Selected == Profile::loongarch64 || Selected == Profile::ppc)
     {
         tls_expected.registers[2] = 0x40012340;
         tls_expected.fs_base = 0x40012340;
     }
     else
+    {
         tls_expected.fs_base = 0x40012340;
+    }
     CHECK(same(frame, tls_expected));
     if constexpr (C::profile.word_bytes == 4)
     {
         CHECK(!Bridge::set_thread_pointer(frame, {0x100000000ULL}, Bridge::thread_pointer_route));
         CHECK(same(frame, tls_expected));
     }
-    std::printf("PASS %s native frame bridge model: registers, widths, returns, flags and TLS route\n",
-                C::profile.name);
+    std::printf(
+        "PASS %s native frame bridge model: registers, widths, returns, flags and TLS route\n",
+        C::profile.name
+    );
 }
+
 void stack_copy_boundary()
 {
     using Bridge = NativeBridge<Profile::mips>;
@@ -202,12 +247,15 @@ void stack_copy_boundary()
     const auto original = frame;
     unsigned copies = 0;
     usize expected_size = 8;
-    auto copy = [&](uptr source, std::span<u8> destination) {
+    auto copy = [&](uptr source, std::span<u8> destination)
+    {
         ++copies;
         CHECK(source == (frame.sp & 0xffffffffULL) + 16 && destination.size() == expected_size);
         constexpr u8 data[]{0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67};
         for (usize i = 0; i < destination.size(); ++i)
+        {
             destination[i] = data[i];
+        }
         return Status::success();
     };
     auto six = Bridge::decode_call_copying_stack(frame, 6, copy);
@@ -219,7 +267,8 @@ void stack_copy_boundary()
     CHECK(five && copies == 2 && five.value().arguments[4] == 0x89abcdef);
     CHECK(Bridge::decode_call_copying_stack(frame, 4, copy) && copies == 2);
     CHECK(!Bridge::decode_call_copying_stack(frame, 7, copy) && copies == 2);
-    auto fault = [](uptr, std::span<u8> out) {
+    auto fault = [](uptr, std::span<u8> out)
+    {
         out[0] = 0xff;
         return Status::fault("copy failed");
     };
@@ -235,13 +284,15 @@ void stack_copy_boundary()
     CHECK(Bridge::decode_call_copying_stack(frame, 4, copy) && copies == 3);
     Frame other{};
     other.registers[14] = 1;
-    auto no_copy = [&](uptr, std::span<u8>) {
+    auto no_copy = [&](uptr, std::span<u8>)
+    {
         ++copies;
         return Status::fault();
     };
     CHECK(NativeBridge<Profile::x86_64>::decode_call_copying_stack(other, 6, no_copy) && copies == 3);
     std::puts("PASS explicit O32 copy boundary: exact slots, overflow, failure, no unnecessary user reads");
 }
+
 int main()
 {
     profile<Profile::i386>(7, {4, 6, 5, 1, 0, 2}, 7);

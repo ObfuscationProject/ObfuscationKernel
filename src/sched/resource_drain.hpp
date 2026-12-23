@@ -9,15 +9,22 @@ namespace ok::sched
 namespace
 {
 
-void count_resource_event(usize &count)
+void count_resource_event(usize& count)
 {
-    if (count != ~usize{0}) ++count;
+    if (count != ~usize{0})
+    {
+        ++count;
+    }
 }
 
 struct ResourceDrainAdmission
 {
-    bool &active;
-    ~ResourceDrainAdmission() { active = false; }
+    bool& active;
+
+    ~ResourceDrainAdmission()
+    {
+        active = false;
+    }
 };
 
 } // namespace

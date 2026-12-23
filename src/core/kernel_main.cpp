@@ -1,16 +1,16 @@
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
-#include "ok/fs/page_cache.hpp"
+#include "ok/arch/terminal_power.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/fs/page_cache.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_lock.hpp"
-#include "ok/sched/kernel_task_loop.hpp"
-#include "ok/arch/terminal_power.hpp"
 #include "ok/user/runtime.hpp"
 
 #include <string_view>
@@ -38,17 +38,21 @@ void platform_write(std::string_view text)
     }
 }
 
-[[maybe_unused]] void debug_write(void *, std::string_view text)
+[[maybe_unused]] void debug_write(void*, std::string_view text)
 {
     for (char value : text)
+    {
         ok_platform_console_write_char(value);
+    }
 }
 
 // The interrupt report before the shutdown line, once the service runs.
 void report_interrupts()
 {
     if (native_userland_started)
+    {
         ok::user::native::report_interrupts();
+    }
 }
 
 [[noreturn]] void halt_forever()
@@ -77,7 +81,8 @@ namespace ok::detail
     {
         static_cast<void>(ok::ok_debug_shell_show_gui());
     }
-    const auto shutdown_boundary = [] {
+    const auto shutdown_boundary = []
+    {
         NativeShutdownBoundary boundary;
         auto action = ok_advance_native_shutdown(boundary);
         if (!action)
@@ -91,13 +96,21 @@ namespace ok::detail
         {
             report_interrupts();
             if (action.value() == SystemPowerAction::halt)
+            {
                 platform_write("OK_SHUTDOWN clean=1 action=halt\n");
+            }
             else if (action.value() == SystemPowerAction::reboot)
+            {
                 platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
+            }
             else if (action.value() == SystemPowerAction::poweroff)
+            {
                 platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
+            }
             else
+            {
                 arch::terminal_power_action(SystemPowerAction::none);
+            }
             arch::terminal_power_action(action.value());
         }
     };
@@ -118,7 +131,10 @@ namespace ok::detail
         constexpr bool forced = false;
 #endif
         const bool unlocked = native_userland_started && !forced;
-        if (unlocked) ok::smp::bkl_unlock();
+        if (unlocked)
+        {
+            ok::smp::bkl_unlock();
+        }
         static_cast<void>(ok::interrupt::drain_platform_irqs());
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
@@ -127,26 +143,35 @@ namespace ok::detail
         // CPU's loop touches the hook state, so it runs outside the BKL too
         // (inside it on the forced arm and before native userland starts).
         if (auto now = ok::arch::monotonic_nanoseconds(); now)
+        {
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
             {
                 platform_write("OK_STORAGE_HOUSEKEEPING failed=");
                 platform_write(status.message());
                 platform_write("\n");
             }
+        }
         // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
         // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
         // native userland runs, like the bottom halves above.
         const bool tasks_worked = ok::sched::run_kernel_tasks();
-        if (unlocked) ok::interrupt::lock_kernel_serving_interrupts();
+        if (unlocked)
+        {
+            ok::interrupt::lock_kernel_serving_interrupts();
+        }
         static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
         // User CPU hotplug: one request from /sys/devices/system/cpu per pass.
         if (native_userland_started)
+        {
             static_cast<void>(ok::smp::hotplug_service_pass());
+        }
 #if defined(OK_SMP_HOTPLUG_TEST)
         // Debug knob: cycles the highest secondary CPU while userland runs.
         if (native_userland_started)
+        {
             ok::smp::hotplug_test_pass();
+        }
 #endif
         if (!ok::ok_userland_status().ok())
         {
@@ -167,10 +192,16 @@ namespace ok::detail
             {
                 // The raw byte: ICRNL in the console termios maps CR to LF.
                 if (native_userland_started)
-                    ok::ok_userland_input(static_cast<char>(serial),
-                                          ok::interrupt::event_wake_source(EventSource::console));
+                {
+                    ok::ok_userland_input(
+                        static_cast<char>(serial),
+                        ok::interrupt::event_wake_source(EventSource::console)
+                    );
+                }
                 else
+                {
                     static_cast<void>(ok::ok_gui_key_event(serial));
+                }
                 did_work = true;
             }
         }
@@ -194,7 +225,9 @@ namespace ok::detail
         // driver, or whose native runtime did not start the service, keep
         // polling.
         if (did_work)
+        {
             ok::smp::bkl_mark_work();
+        }
         bool waited = false;
         if (!did_work && !ok::interrupt::events_posted() && ok::smp::hotplug::pending() == 0)
         {
@@ -204,19 +237,23 @@ namespace ok::detail
             waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
             ok::sched::kernel_tasks_idle(false);
             if (!waited)
+            {
                 desktop_idle();
+            }
             ok::interrupt::lock_kernel_serving_interrupts();
         }
         // Without native userland the rescue GUI's tick is paced by loop passes,
         // and an idle pass now lasts until the next interrupt: tick once per wait.
         if (waited && !native_userland_started)
+        {
             static_cast<void>(ok::ok_debug_shell_tick());
+        }
     }
 }
 
-} // namespace
+} // namespace ok::detail
 
-extern "C" void ok_platform_display_write_line(const char *text, ok::usize size)
+extern "C" void ok_platform_display_write_line(const char* text, ok::usize size)
 {
     for (ok::usize i = 0; i < size; ++i)
     {
@@ -225,7 +262,7 @@ extern "C" void ok_platform_display_write_line(const char *text, ok::usize size)
     ok_platform_display_write_char('\n');
 }
 
-extern "C" ok::KernelExtension *ok_boot_extension() __attribute__((weak));
+extern "C" ok::KernelExtension* ok_boot_extension() __attribute__((weak));
 extern "C" ok::fs::BootArchive ok_boot_archive() __attribute__((weak));
 
 extern "C" [[noreturn]] void kernel_main()
@@ -251,7 +288,7 @@ extern "C" [[noreturn]] void kernel_main()
 
     // Boot memory is discovered once, before any translation changes.
     [[maybe_unused]] auto status = ok::user::native::prepare_memory();
-    if (const auto &boot_memory = ok::boot::kernel_boot_memory(); status.ok() && boot_memory.map != nullptr)
+    if (const auto& boot_memory = ok::boot::kernel_boot_memory(); status.ok() && boot_memory.map != nullptr)
     {
         config.kernel.physical_memory = boot_memory.map;
         config.kernel.direct_map_offset = boot_memory.direct_offset;
@@ -263,7 +300,10 @@ extern "C" [[noreturn]] void kernel_main()
         ok::arch::discover_terminal_power([](std::string_view text) { platform_write(text); });
         ok::arch::discover_realtime_source([](std::string_view text) { platform_write(text); });
     }
-    if (status.ok()) status = ok::ok_kernel_entry(config);
+    if (status.ok())
+    {
+        status = ok::ok_kernel_entry(config);
+    }
     if (status.ok() && ok_boot_archive != nullptr)
     {
         auto native = ok::ok_start_userland(ok_boot_archive());
@@ -273,7 +313,9 @@ extern "C" [[noreturn]] void kernel_main()
             platform_write(native.message());
             platform_write("\n");
             if (native.code() != ok::StatusCode::unsupported)
+            {
                 status = native;
+            }
         }
         else
         {
@@ -285,7 +327,9 @@ extern "C" [[noreturn]] void kernel_main()
     // Native userland is driven with console/input and GUI services. It may
     // contain persistent runnable tasks or deadlines, so never drain it first.
     if (status.ok() && native_userland_started)
+    {
         ok::detail::desktop_loop(false);
+    }
     ok_platform_debug_exit(status.ok() ? 0x10u : 0x11u);
     if (status.ok())
     {
@@ -302,9 +346,12 @@ extern "C" [[noreturn]] void kernel_main()
         if (config.kernel.extension != nullptr)
         {
             status = ok::ok_start_boot_extension();
-            for (char value : std::string_view{status.ok() ? "OK_BOOT_EXTENSION boot=complete\n"
-                                                           : "OK_BOOT_EXTENSION boot=failed\n"})
+            for (char value : std::string_view{
+                     status.ok() ? "OK_BOOT_EXTENSION boot=complete\n" : "OK_BOOT_EXTENSION boot=failed\n"
+                 })
+            {
                 ok_platform_console_write_char(value);
+            }
             if (!status.ok())
             {
                 ok_platform_debug_exit(0x11u);
@@ -321,10 +368,10 @@ extern "C" [[noreturn]] void kernel_main()
     halt_forever();
 }
 
-extern "C" void *memcpy(void *destination, const void *source, ok::usize count)
+extern "C" void* memcpy(void* destination, const void* source, ok::usize count)
 {
-    auto *out = static_cast<ok::u8 *>(destination);
-    const auto *in = static_cast<const ok::u8 *>(source);
+    auto* out = static_cast<ok::u8*>(destination);
+    const auto* in = static_cast<const ok::u8*>(source);
     for (ok::usize i = 0; i < count; ++i)
     {
         out[i] = in[i];
@@ -332,10 +379,10 @@ extern "C" void *memcpy(void *destination, const void *source, ok::usize count)
     return destination;
 }
 
-extern "C" void *memmove(void *destination, const void *source, ok::usize count)
+extern "C" void* memmove(void* destination, const void* source, ok::usize count)
 {
-    auto *out = static_cast<ok::u8 *>(destination);
-    const auto *in = static_cast<const ok::u8 *>(source);
+    auto* out = static_cast<ok::u8*>(destination);
+    const auto* in = static_cast<const ok::u8*>(source);
     if (out < in)
     {
         for (ok::usize i = 0; i < count; ++i)
@@ -353,9 +400,9 @@ extern "C" void *memmove(void *destination, const void *source, ok::usize count)
     return destination;
 }
 
-extern "C" void *memset(void *destination, int value, ok::usize count)
+extern "C" void* memset(void* destination, int value, ok::usize count)
 {
-    auto *out = static_cast<ok::u8 *>(destination);
+    auto* out = static_cast<ok::u8*>(destination);
     for (ok::usize i = 0; i < count; ++i)
     {
         out[i] = static_cast<ok::u8>(value);
@@ -363,10 +410,10 @@ extern "C" void *memset(void *destination, int value, ok::usize count)
     return destination;
 }
 
-extern "C" int memcmp(const void *lhs, const void *rhs, ok::usize count)
+extern "C" int memcmp(const void* lhs, const void* rhs, ok::usize count)
 {
-    const auto *left = static_cast<const ok::u8 *>(lhs);
-    const auto *right = static_cast<const ok::u8 *>(rhs);
+    const auto* left = static_cast<const ok::u8*>(lhs);
+    const auto* right = static_cast<const ok::u8*>(rhs);
     for (ok::usize i = 0; i < count; ++i)
     {
         if (left[i] != right[i])
@@ -377,21 +424,21 @@ extern "C" int memcmp(const void *lhs, const void *rhs, ok::usize count)
     return 0;
 }
 
-extern "C" void *memchr(const void *memory, int value, ok::usize count)
+extern "C" void* memchr(const void* memory, int value, ok::usize count)
 {
-    const auto *bytes = static_cast<const ok::u8 *>(memory);
+    const auto* bytes = static_cast<const ok::u8*>(memory);
     const auto needle = static_cast<ok::u8>(value);
     for (ok::usize i = 0; i < count; ++i)
     {
         if (bytes[i] == needle)
         {
-            return const_cast<ok::u8 *>(&bytes[i]);
+            return const_cast<ok::u8*>(&bytes[i]);
         }
     }
     return nullptr;
 }
 
-extern "C" ok::usize strlen(const char *text)
+extern "C" ok::usize strlen(const char* text)
 {
     ok::usize size = 0;
     while (text[size] != '\0')
@@ -406,27 +453,27 @@ extern "C" int atexit(void (*)())
     return 0;
 }
 
-extern "C" int __cxa_atexit(void (*)(void *), void *, void *)
+extern "C" int __cxa_atexit(void (*)(void*), void*, void*)
 {
     return 0;
 }
 
 extern "C"
 {
-    void *__dso_handle = nullptr;
+    void* __dso_handle = nullptr;
 }
 
-extern "C" int __cxa_guard_acquire(ok::u64 *guard)
+extern "C" int __cxa_guard_acquire(ok::u64* guard)
 {
     return (*guard & 1u) == 0 ? 1 : 0;
 }
 
-extern "C" void __cxa_guard_release(ok::u64 *guard)
+extern "C" void __cxa_guard_release(ok::u64* guard)
 {
     *guard |= 1u;
 }
 
-extern "C" void __cxa_guard_abort(ok::u64 *)
+extern "C" void __cxa_guard_abort(ok::u64*)
 {
 }
 
@@ -445,16 +492,19 @@ namespace std
 
 } // namespace std
 
-void operator delete(void *) noexcept
+void operator delete(void*) noexcept
 {
 }
-void operator delete(void *, ok::usize) noexcept
+
+void operator delete(void*, ok::usize) noexcept
 {
 }
-void operator delete[](void *) noexcept
+
+void operator delete[](void*) noexcept
 {
 }
-void operator delete[](void *, ok::usize) noexcept
+
+void operator delete[](void*, ok::usize) noexcept
 {
 }
 
@@ -463,19 +513,19 @@ namespace __cxxabiv1
 
 class __class_type_info
 {
-  public:
+public:
     virtual ~__class_type_info();
 };
 
 class __si_class_type_info : public __class_type_info
 {
-  public:
+public:
     ~__si_class_type_info() override;
 };
 
 class __vmi_class_type_info : public __class_type_info
 {
-  public:
+public:
     ~__vmi_class_type_info() override;
 };
 

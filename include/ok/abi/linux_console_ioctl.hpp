@@ -15,7 +15,7 @@ struct ConsoleIoctlRequest
 // This codec only handles copied scalar words/bytes. The adapter owns descriptor
 // authority, error ordering and checked user copies; no user pointer is followed.
 template <Profile Target>
-    requires SupportedProfile<Target>
+requires SupportedProfile<Target>
 struct ConsoleIoctlCodec final
 {
     static constexpr usize pid_bytes = 4;
@@ -23,9 +23,11 @@ struct ConsoleIoctlCodec final
     [[nodiscard]] static constexpr std::optional<u32> number(ConsoleIoctlOperation operation)
     {
         const auto index = static_cast<usize>(operation);
-        const auto &numbers = Codec<Target>::profile.console_ioctls;
+        const auto& numbers = Codec<Target>::profile.console_ioctls;
         if (index >= numbers.size())
+        {
             return std::nullopt;
+        }
         return numbers[index];
     }
 
@@ -33,10 +35,14 @@ struct ConsoleIoctlCodec final
     {
         // Linux sys_ioctl takes an unsigned int request even on 64-bit ABIs.
         const u32 request = static_cast<u32>(command);
-        const auto &numbers = Codec<Target>::profile.console_ioctls;
+        const auto& numbers = Codec<Target>::profile.console_ioctls;
         for (usize index = 0; index < numbers.size(); ++index)
+        {
             if (numbers[index] == request)
+            {
                 return static_cast<ConsoleIoctlOperation>(index);
+            }
+        }
         return std::nullopt;
     }
 
@@ -48,18 +54,23 @@ struct ConsoleIoctlCodec final
     [[nodiscard]] static Result<ConsoleIoctlRequest> decode(std::span<const u64> arguments)
     {
         if (arguments.size() != 3)
+        {
             return Status::fault("Linux console ioctl argument frame is incomplete");
+        }
         const auto selected = operation(arguments[1]);
         if (!selected)
+        {
             return Status::not_terminal("Linux console ioctl request is outside the bounded profile");
-        return ConsoleIoctlRequest{scalar_argument(arguments[0]), *selected,
-                                   arguments[2] & Codec<Target>::word_mask};
+        }
+        return ConsoleIoctlRequest{scalar_argument(arguments[0]), *selected, arguments[2] & Codec<Target>::word_mask};
     }
 
     [[nodiscard]] static Result<i32> decode_pid(std::span<const u8> bytes)
     {
         if (bytes.size() != pid_bytes)
+        {
             return Status::fault("Linux console ioctl PID copy must be exactly four bytes");
+        }
         u32 value{};
         for (usize index = 0; index < pid_bytes; ++index)
         {
@@ -72,7 +83,9 @@ struct ConsoleIoctlCodec final
     [[nodiscard]] static Status encode_pid(std::span<u8> bytes, i32 pid)
     {
         if (bytes.size() != pid_bytes)
+        {
             return Status::fault("Linux console ioctl PID copy must be exactly four bytes");
+        }
         const u32 value = std::bit_cast<u32>(pid);
         for (usize index = 0; index < pid_bytes; ++index)
         {

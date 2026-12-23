@@ -28,6 +28,7 @@ struct ModuleId
     FixedString<max_module_name> name{};
 
     ModuleId() = default;
+
     explicit ModuleId(std::string_view value)
     {
         static_cast<void>(name.assign(value));
@@ -175,27 +176,32 @@ struct ModuleImageInfo
 
 class ModuleSymbolRegistry final
 {
-  public:
+public:
     Status export_symbol(std::string_view name, uptr address);
     Result<uptr> resolve(std::string_view name) const;
-    Status resolve_imports(ModuleImageInfo &image) const;
+    Status resolve_imports(ModuleImageInfo& image) const;
+
     [[nodiscard]] usize symbol_count() const
     {
         return symbols_.size();
     }
 
-  private:
+private:
     StaticVector<ModuleSymbol, max_module_symbols> symbols_;
 };
 
 class ModuleImageLoader final
 {
-  public:
+public:
     Result<ModuleImageInfo> parse(std::span<const std::byte> image, arch::Architecture fallback_architecture) const;
-    Result<ModuleImageInfo> parse_okmod(std::span<const std::byte> image,
-                                        arch::Architecture fallback_architecture) const;
-    Result<ModuleImageInfo> parse_linux_ko(std::span<const std::byte> image,
-                                           arch::Architecture fallback_architecture) const;
+    Result<ModuleImageInfo> parse_okmod(
+        std::span<const std::byte> image,
+        arch::Architecture fallback_architecture
+    ) const;
+    Result<ModuleImageInfo> parse_linux_ko(
+        std::span<const std::byte> image,
+        arch::Architecture fallback_architecture
+    ) const;
 };
 
 struct ModuleManifest
@@ -219,35 +225,38 @@ struct ModuleManifest
 
 class KernelService
 {
-  public:
+public:
     virtual ~KernelService() = default;
     [[nodiscard]] virtual std::string_view service_id() const = 0;
 };
 
 class ServiceRegistry final
 {
-  public:
-    Status register_service(std::string_view service_id, void *service);
-    [[nodiscard]] void *query_raw(std::string_view service_id) const;
+public:
+    Status register_service(std::string_view service_id, void* service);
+    [[nodiscard]] void* query_raw(std::string_view service_id) const;
+
     [[nodiscard]] bool contains(std::string_view service_id) const
     {
         return query_raw(service_id) != nullptr;
     }
+
     [[nodiscard]] usize service_count() const
     {
         return services_.size();
     }
 
-    template <typename T> [[nodiscard]] T *query(std::string_view service_id) const
+    template <typename T>
+    [[nodiscard]] T* query(std::string_view service_id) const
     {
-        return static_cast<T *>(query_raw(service_id));
+        return static_cast<T*>(query_raw(service_id));
     }
 
-  private:
+private:
     struct Entry
     {
         std::string_view service_id{};
-        void *service{nullptr};
+        void* service{nullptr};
     };
 
     StaticVector<Entry, max_kernel_services> services_;
@@ -255,34 +264,41 @@ class ServiceRegistry final
 
 class KernelModule
 {
-  public:
+public:
     virtual ~KernelModule() = default;
     [[nodiscard]] virtual ModuleManifest manifest() const = 0;
+
     virtual Status probe()
     {
         return Status::success();
     }
-    virtual Status init(ServiceRegistry &)
+
+    virtual Status init(ServiceRegistry&)
     {
         return Status::success();
     }
-    virtual Status start(ServiceRegistry &)
+
+    virtual Status start(ServiceRegistry&)
     {
         return Status::success();
     }
+
     virtual Status stop()
     {
         return Status::success();
     }
+
     virtual Status shutdown()
     {
         return Status::success();
     }
+
     [[nodiscard]] virtual Status shutdown_preflight() const
     {
         return Status::unsupported("module producer retirement is unqualified");
     }
-    [[nodiscard]] virtual void *service(std::string_view)
+
+    [[nodiscard]] virtual void* service(std::string_view)
     {
         return this;
     }
@@ -291,27 +307,31 @@ class KernelModule
     {
         return state_;
     }
+
     [[nodiscard]] std::string_view failure_message() const
     {
         return failure_message_;
     }
+
     [[nodiscard]] usize restart_count() const
     {
         return restart_count_;
     }
 
-  private:
+private:
     friend class ModuleManager;
 
     void set_state(ModuleState state)
     {
         state_ = state;
     }
+
     void fail(std::string_view message)
     {
         state_ = ModuleState::failed;
         failure_message_ = message;
     }
+
     void clear_failure()
     {
         failure_message_ = {};
@@ -324,7 +344,7 @@ class KernelModule
 
 class ModuleManager final
 {
-  public:
+public:
     struct ModuleProcessRestart
     {
         FixedString<sched::max_process_name> process_name{};
@@ -332,50 +352,58 @@ class ModuleManager final
         sched::ProcessId pid{0};
     };
 
-    Status register_module(KernelModule &module);
-    Status bind_kernel_process(sched::Scheduler &scheduler, arch::ArchOperations &arch, uptr entry, uptr stack);
+    Status register_module(KernelModule& module);
+    Status bind_kernel_process(sched::Scheduler& scheduler, arch::ArchOperations& arch, uptr entry, uptr stack);
     Status start_all();
     Status start_registered_module(std::string_view name);
     Status restart_module(std::string_view name);
-    Status supervise_kernel_processes(StaticVector<ModuleProcessRestart, max_kernel_modules> &restarts);
+    Status supervise_kernel_processes(StaticVector<ModuleProcessRestart, max_kernel_modules>& restarts);
     Status stop_all();
     Status shutdown_all();
     [[nodiscard]] Status shutdown_preflight() const;
     Status close_shutdown_admission();
     Result<sched::ProcessId> ensure_kernel_process();
 
-    [[nodiscard]] KernelModule *find(std::string_view name) const;
+    [[nodiscard]] KernelModule* find(std::string_view name) const;
+
     [[nodiscard]] bool has_module(std::string_view name) const
     {
         return find(name) != nullptr;
     }
+
     [[nodiscard]] usize module_count() const
     {
         return modules_.size();
     }
+
     [[nodiscard]] usize failed_count() const;
+
     [[nodiscard]] usize started_count() const
     {
         return started_order_.size();
     }
+
     [[nodiscard]] sched::ProcessId kernel_process_pid() const
     {
         return kernel_process_pid_;
     }
+
     [[nodiscard]] usize kernel_process_module_count() const
     {
         return kernel_process_modules_;
     }
-    [[nodiscard]] ServiceRegistry &services()
-    {
-        return services_;
-    }
-    [[nodiscard]] const ServiceRegistry &services() const
+
+    [[nodiscard]] ServiceRegistry& services()
     {
         return services_;
     }
 
-  private:
+    [[nodiscard]] const ServiceRegistry& services() const
+    {
+        return services_;
+    }
+
+private:
     struct ModuleProcessRecord
     {
         FixedString<max_module_name> module_name{};
@@ -392,25 +420,25 @@ class ModuleManager final
     [[nodiscard]] Result<usize> index_of(std::string_view name) const;
     Status sort_modules();
     Status visit(usize index);
-    Status check_dependencies(KernelModule &module) const;
-    Status validate_manifest(KernelModule &module) const;
-    Status check_required_services(KernelModule &module) const;
-    Status publish_services(KernelModule &module);
-    Status transition(KernelModule &module, ModuleState next, Status status);
-    [[nodiscard]] bool started_order_contains(const KernelModule &module) const;
-    Status record_started(KernelModule &module);
-    Status start_module(KernelModule &module);
-    Result<sched::ProcessId> ensure_kernel_process(KernelModule &module);
+    Status check_dependencies(KernelModule& module) const;
+    Status validate_manifest(KernelModule& module) const;
+    Status check_required_services(KernelModule& module) const;
+    Status publish_services(KernelModule& module);
+    Status transition(KernelModule& module, ModuleState next, Status status);
+    [[nodiscard]] bool started_order_contains(const KernelModule& module) const;
+    Status record_started(KernelModule& module);
+    Status start_module(KernelModule& module);
+    Result<sched::ProcessId> ensure_kernel_process(KernelModule& module);
     Status ensure_kernel_process_threads(sched::ProcessId pid, ModuleThreading threading, usize slot);
 
-    StaticVector<KernelModule *, max_kernel_modules> modules_;
+    StaticVector<KernelModule*, max_kernel_modules> modules_;
     StaticVector<usize, max_kernel_modules> sorted_order_;
-    StaticVector<KernelModule *, max_kernel_modules> started_order_;
+    StaticVector<KernelModule*, max_kernel_modules> started_order_;
     StaticVector<ModuleProcessRecord, max_kernel_modules> module_processes_;
     std::array<VisitState, max_kernel_modules> visit_state_{};
     ServiceRegistry services_;
-    sched::Scheduler *kernel_process_scheduler_{nullptr};
-    arch::ArchOperations *kernel_process_arch_{nullptr};
+    sched::Scheduler* kernel_process_scheduler_{nullptr};
+    arch::ArchOperations* kernel_process_arch_{nullptr};
     sched::ProcessId kernel_process_pid_{0};
     uptr kernel_process_entry_{0};
     uptr kernel_process_stack_{0};

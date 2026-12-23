@@ -15,26 +15,43 @@ struct NativeUdpReadinessCapacity
 template <u64 DefaultMaximum = ~u64{0}>
 class NativeUdpReadinessSequence final
 {
-  public:
+public:
     static_assert(DefaultMaximum > 0);
     NativeUdpReadinessSequence() = default;
+
     // Capacity belongs to a new zero-born owner and can never change later.
     explicit NativeUdpReadinessSequence(NativeUdpReadinessCapacity capacity)
-        : maximum_{capacity.maximum}, terminal_{capacity.maximum == 0} {}
-    NativeUdpReadinessSequence(const NativeUdpReadinessSequence &) = delete;
-    NativeUdpReadinessSequence &operator=(const NativeUdpReadinessSequence &) = delete;
-    NativeUdpReadinessSequence(NativeUdpReadinessSequence &&) = delete;
-    NativeUdpReadinessSequence &operator=(NativeUdpReadinessSequence &&) = delete;
+        : maximum_{capacity.maximum}
+        , terminal_{capacity.maximum == 0}
+    {
+    }
 
-    [[nodiscard]] u64 value() const { return value_; }
-    [[nodiscard]] bool terminal() const { return terminal_; }
+    NativeUdpReadinessSequence(const NativeUdpReadinessSequence&) = delete;
+    NativeUdpReadinessSequence& operator=(const NativeUdpReadinessSequence&) = delete;
+    NativeUdpReadinessSequence(NativeUdpReadinessSequence&&) = delete;
+    NativeUdpReadinessSequence& operator=(NativeUdpReadinessSequence&&) = delete;
+
+    [[nodiscard]] u64 value() const
+    {
+        return value_;
+    }
+
+    [[nodiscard]] bool terminal() const
+    {
+        return terminal_;
+    }
+
     [[nodiscard]] bool unchanged(u64 observed) const
     {
         return !terminal_ && observed == value_;
     }
+
     bool advance()
     {
-        if (terminal_) return false;
+        if (terminal_)
+        {
+            return false;
+        }
         if (value_ == maximum_)
         {
             terminal_ = true;
@@ -44,7 +61,7 @@ class NativeUdpReadinessSequence final
         return true;
     }
 
-  private:
+private:
     const u64 maximum_{DefaultMaximum};
     u64 value_{};
     bool terminal_{};

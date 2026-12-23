@@ -39,12 +39,12 @@ class ModuleFileOperations;
 // its own state elsewhere and finds the record from this address.
 struct ModuleFile
 {
-    ModuleFileOperations *operations;
-    void *private_data; // The module's, per open: set by open() or at creation.
-    void *driver_data;  // The region's (character devices); null for anonymous files.
+    ModuleFileOperations* operations;
+    void* private_data; // The module's, per open: set by open() or at creation.
+    void* driver_data;  // The region's (character devices); null for anonymous files.
     u32 major;          // 0 for anonymous files.
     u32 minor;
-    u32 flags;          // Access mode (OK_O_RDONLY/WRONLY/RDWR) and OK_O_NONBLOCK as opened.
+    u32 flags; // Access mode (OK_O_RDONLY/WRONLY/RDWR) and OK_O_NONBLOCK as opened.
     u32 reserved;
 };
 
@@ -53,7 +53,7 @@ struct ModuleFile
 // calling process.
 struct ModuleCall
 {
-    const void *space; // Opaque: the caller's address space; null for a kernel caller.
+    const void* space; // Opaque: the caller's address space; null for a kernel caller.
     u32 pid;
     u32 tid;
     u32 uid;
@@ -104,7 +104,7 @@ struct ModuleMapRequest
 // and the object page the mapping's first page shows.
 struct ModuleMapping
 {
-    void *object;
+    void* object;
     u64 first_page;
 };
 
@@ -126,57 +126,79 @@ struct ModuleFault
 // default, as in Linux's file_operations.
 class ModuleFileOperations
 {
-  public:
+public:
     // A path open of one of the region's nodes (never for anonymous files).
     // Sets file.private_data; a failure ends the open with its status.
-    virtual Status open(ModuleFile &, const ModuleCall &) { return Status::success(); }
+    virtual Status open(ModuleFile&, const ModuleCall&)
+    {
+        return Status::success();
+    }
+
     // The last reference went: the last descriptor closed and every module
     // reference was dropped. Called once, with no ModuleCall (it may run at a
     // process's exit or from another process's close). May wait.
-    virtual void release(ModuleFile &file) = 0;
+    virtual void release(ModuleFile& file) = 0;
+
     // ioctl with the raw request number and argument word (a user pointer
     // for DRM). May wait in place (module-services.md, rows 8 to 11).
-    virtual i64 ioctl(ModuleFile &, const ModuleCall &, u32 /*command*/, uptr /*argument*/) { return -25; } // ENOTTY
+    virtual i64 ioctl(ModuleFile&, const ModuleCall&, u32 /*command*/, uptr /*argument*/)
+    {
+        return -25;
+    } // ENOTTY
+
     // read and write. The kernel calls read as if the file were
     // non-blocking: return -EAGAIN (-11) when nothing is ready; the kernel
     // parks a blocking caller until native_module_file_wake.
-    virtual i64 read(ModuleFile &, const ModuleCall &, uptr /*buffer*/, usize /*size*/, u64 & /*position*/)
+    virtual i64 read(ModuleFile&, const ModuleCall&, uptr /*buffer*/, usize /*size*/, u64& /*position*/)
     {
         return -22; // EINVAL
     }
-    virtual i64 write(ModuleFile &, const ModuleCall &, uptr /*buffer*/, usize /*size*/, u64 & /*position*/)
+
+    virtual i64 write(ModuleFile&, const ModuleCall&, uptr /*buffer*/, usize /*size*/, u64& /*position*/)
     {
         return -22;
     }
+
     // The ready mask (module_poll_*). Must not wait. `call` is null when the
     // kernel re-reads readiness outside a call (an epoll scan from another
     // process).
-    virtual u32 poll(ModuleFile &, const ModuleCall *) { return module_poll_in | module_poll_out; }
+    virtual u32 poll(ModuleFile&, const ModuleCall*)
+    {
+        return module_poll_in | module_poll_out;
+    }
+
     // Row 15. mmap validates the request (the offset names an object, the
     // length fits it) and fills `mapping`; no page is mapped yet. A success
     // means one map_close later for this mapping, even if the kernel then
     // fails to place it. Called with no kernel lock held.
-    virtual i64 mmap(ModuleFile &, const ModuleCall &, const ModuleMapRequest &, ModuleMapping &)
+    virtual i64 mmap(ModuleFile&, const ModuleCall&, const ModuleMapRequest&, ModuleMapping&)
     {
         return -19; // ENODEV
     }
+
     // A process touched object page `page` (the mapping's first_page plus
     // the page's offset in it), or a kernel copy did. Called with no kernel
     // lock held, on any CPU, possibly from several processes at once; may
     // wait (a reservation lock, a buffer move). Fills `fault`; a negative
     // errno ends the access (SIGBUS for the process, EFAULT for a copy).
-    virtual i64 fault(ModuleFile &, void * /*object*/, u64 /*page*/, ModuleFault &)
+    virtual i64 fault(ModuleFile&, void* /*object*/, u64 /*page*/, ModuleFault&)
     {
         return -14; // EFAULT
     }
+
     // A mapping of `object` was duplicated (fork, or a partial munmap split
     // it); each copy is closed on its own.
-    virtual void map_open(ModuleFile &, void * /*object*/) {}
+    virtual void map_open(ModuleFile&, void* /*object*/)
+    {
+    }
+
     // A mapping of `object` went (munmap, exit, exec), after its
     // translations were cleared on every CPU. Once per mapping and copy.
-    virtual void map_close(ModuleFile &, void * /*object*/) {}
+    virtual void map_close(ModuleFile&, void* /*object*/)
+    {
+    }
 
-  protected:
+protected:
     ~ModuleFileOperations() = default;
 };
 
@@ -189,21 +211,32 @@ struct ModuleCharRegion;
 // 256) for `operations`. Major 0 picks a free one from 254 down to 234
 // (skipping 240); the kernel's own majors (1, 4, 5, 10, 13, 136, 240) are
 // refused. `name` must outlive the region (module rodata does).
-Result<ModuleCharRegion *> native_module_register_chrdev(const NativeModuleContext &context, u32 major,
-                                                         u32 first_minor, u32 count, std::string_view name,
-                                                         ModuleFileOperations &operations, void *driver_data);
+Result<ModuleCharRegion*> native_module_register_chrdev(
+    const NativeModuleContext& context,
+    u32 major,
+    u32 first_minor,
+    u32 count,
+    std::string_view name,
+    ModuleFileOperations& operations,
+    void* driver_data
+);
 // Withdraws the region and its nodes; busy while one of its files is open.
-Status native_module_unregister_chrdev(const NativeModuleContext &context, ModuleCharRegion *region);
-[[nodiscard]] u32 native_module_chrdev_major(const ModuleCharRegion *region);
+Status native_module_unregister_chrdev(const NativeModuleContext& context, ModuleCharRegion* region);
+[[nodiscard]] u32 native_module_chrdev_major(const ModuleCharRegion* region);
 // Publishes /dev/NAME or /dev/DIR/NAME (one directory level; components of
 // 1 to 31 bytes of [A-Za-z0-9_.-]) for one minor of the region.
-Status native_module_chrdev_add_node(const NativeModuleContext &context, ModuleCharRegion *region, u32 minor,
-                                     std::string_view path, u32 mode);
-Status native_module_chrdev_remove_node(const NativeModuleContext &context, ModuleCharRegion *region, u32 minor);
+Status native_module_chrdev_add_node(
+    const NativeModuleContext& context,
+    ModuleCharRegion* region,
+    u32 minor,
+    std::string_view path,
+    u32 mode
+);
+Status native_module_chrdev_remove_node(const NativeModuleContext& context, ModuleCharRegion* region, u32 minor);
 // Wakes the processes waiting to read or polling the file. Any context but an
 // interrupt top half; it takes the wait channel buckets (rank wait_hash, 50)
 // and task locks, so no lock ranked at or above wait_hash may be held.
-void native_module_file_wake(ModuleFile *file);
+void native_module_file_wake(ModuleFile* file);
 
 // ---- Row 13: user copies ----------------------------------------------------
 
@@ -211,33 +244,37 @@ void native_module_file_wake(ModuleFile *file);
 // mapped with the needed access, an address outside user space or a wrapped
 // range is Status::fault (-EFAULT for the caller). No spin lock may be held
 // across a copy.
-Status native_module_copy_from_user(const ModuleCall &call, void *destination, uptr source, usize size);
-Status native_module_copy_to_user(const ModuleCall &call, uptr destination, const void *source, usize size);
+Status native_module_copy_from_user(const ModuleCall& call, void* destination, uptr source, usize size);
+Status native_module_copy_to_user(const ModuleCall& call, uptr destination, const void* source, usize size);
 // One naturally aligned value of 1, 2, 4 or 8 bytes (get_user / put_user).
-Status native_module_get_user(const ModuleCall &call, uptr source, void *value, usize size);
-Status native_module_put_user(const ModuleCall &call, uptr destination, const void *value, usize size);
+Status native_module_get_user(const ModuleCall& call, uptr source, void* value, usize size);
+Status native_module_put_user(const ModuleCall& call, uptr destination, const void* value, usize size);
 // Whether [address, address + size) lies in the caller's user range (access_ok).
-[[nodiscard]] bool native_module_user_range(const ModuleCall &call, uptr address, usize size, bool write);
+[[nodiscard]] bool native_module_user_range(const ModuleCall& call, uptr address, usize size, bool write);
 
 // ---- Row 14: anonymous files ------------------------------------------------
 
 // A file of `operations` not tied to a device, holding one reference for the
 // module. `flags`: access mode and OK_O_NONBLOCK. `name` (like
 // "[dma-buf]") must outlive the file.
-Result<ModuleFile *> native_module_anon_file_create(const NativeModuleContext &context,
-                                                    ModuleFileOperations &operations, void *private_data, u32 flags,
-                                                    std::string_view name);
+Result<ModuleFile*> native_module_anon_file_create(
+    const NativeModuleContext& context,
+    ModuleFileOperations& operations,
+    void* private_data,
+    u32 flags,
+    std::string_view name
+);
 // Installs the file in the caller's descriptor table at the lowest free
 // descriptor (OK_O_CLOEXEC in fd_flags sets close-on-exec); the new open
 // description takes its own reference. Returns the descriptor.
-Result<i32> native_module_file_install(const ModuleCall &call, ModuleFile *file, u32 fd_flags);
+Result<i32> native_module_file_install(const ModuleCall& call, ModuleFile* file, u32 fd_flags);
 // fget: the module file a descriptor of the caller names, with a reference.
 // bad_descriptor when it names none; invalid_argument when `expected` is not
 // null and the file has other operations.
-Result<ModuleFile *> native_module_file_get(const ModuleCall &call, i32 fd, const ModuleFileOperations *expected);
+Result<ModuleFile*> native_module_file_get(const ModuleCall& call, i32 fd, const ModuleFileOperations* expected);
 // get_file and fput; the last put, whoever drops it, calls release.
-Status native_module_file_reference(ModuleFile *file);
-Status native_module_file_put(ModuleFile *file);
+Status native_module_file_reference(ModuleFile* file);
+Status native_module_file_put(ModuleFile* file);
 
 // ---- Row 15: driver-backed user mappings ------------------------------------
 
@@ -248,8 +285,7 @@ Status native_module_file_put(ModuleFile *file);
 // May wait (other CPUs' windows): no spin lock may be held; the module's own
 // mutexes may. Never takes a process's mm, so a fault waiting for the module
 // cannot deadlock against it.
-Status native_module_unmap_mapping_range(const NativeModuleContext &context, void *object, u64 first_page,
-                                         u64 pages);
+Status native_module_unmap_mapping_range(const NativeModuleContext& context, void* object, u64 first_page, u64 pages);
 
 // ---- Row 16: sysfs description of a module device ---------------------------
 
@@ -275,7 +311,10 @@ struct ModuleSysfsDevice
     u32 class_code; // 0x030000 for a VGA-compatible display controller.
 };
 
-Status native_module_sysfs_device(const NativeModuleContext &context, ModuleCharRegion *region,
-                                  const ModuleSysfsDevice &device);
+Status native_module_sysfs_device(
+    const NativeModuleContext& context,
+    ModuleCharRegion* region,
+    const ModuleSysfsDevice& device
+);
 
 } // namespace ok

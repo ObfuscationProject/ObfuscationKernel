@@ -1,28 +1,43 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+
 #include <array>
 
 namespace ok::fs
 {
 enum class Attribute : u32
 {
-    inode = 1, device = 2, access_time = 4, modification_time = 8, change_time = 16, blocks512 = 32,
+    inode = 1,
+    device = 2,
+    access_time = 4,
+    modification_time = 8,
+    change_time = 16,
+    blocks512 = 32,
     special_device = 64, // A device node's own number (st_rdev).
 };
 // kernel_fixed: a kernel-defined node (devfs) with constant epoch timestamps.
-enum class TimestampSource : u8 { unavailable, readonly_ext4, maintained_ext4, kernel_fixed };
+enum class TimestampSource : u8
+{
+    unavailable,
+    readonly_ext4,
+    maintained_ext4,
+    kernel_fixed
+};
+
 struct EpochTimestamp
 {
     i64 seconds{};
     u32 nanoseconds{};
     TimestampSource source{TimestampSource::unavailable};
 };
+
 struct FilesystemDevice
 {
     u32 major{}, minor{};
-    bool operator==(const FilesystemDevice &) const = default;
+    bool operator==(const FilesystemDevice&) const = default;
 };
+
 struct FileAttributes
 {
     u64 inode{};
@@ -30,21 +45,33 @@ struct FileAttributes
     u32 valid{};
     FilesystemDevice special{}; // Valid with Attribute::special_device, device nodes only.
     EpochTimestamp access{}, modification{}, change{};
-    [[nodiscard]] bool has(Attribute field) const { return (valid & static_cast<u32>(field)) != 0; }
-    void mark(Attribute field) { valid |= static_cast<u32>(field); }
+
+    [[nodiscard]] bool has(Attribute field) const
+    {
+        return (valid & static_cast<u32>(field)) != 0;
+    }
+
+    void mark(Attribute field)
+    {
+        valid |= static_cast<u32>(field);
+    }
 };
 
 // Serialized owner-local allocation. Failed requests cannot wrap or reuse IDs.
 template <u64 Maximum = ~u64{0}>
 class IdentitySequence final
 {
-  public:
+public:
     [[nodiscard]] Result<u64> next()
     {
-        if (last_ == Maximum) return Status::overflow("object identity exhausted");
+        if (last_ == Maximum)
+        {
+            return Status::overflow("object identity exhausted");
+        }
         return ++last_;
     }
-  private:
+
+private:
     u64 last_{};
 };
 
@@ -54,31 +81,58 @@ class IdentitySequence final
 template <usize Capacity = 9, u32 MaximumMinor = ~u32{0}>
 class FilesystemIdentities final
 {
-  public:
-    [[nodiscard]] Result<FilesystemDevice> admit(const void *provider)
+public:
+    [[nodiscard]] Result<FilesystemDevice> admit(const void* provider)
     {
-        if (!provider) return Status::unsupported("filesystem has no identity provider");
-        for (const auto &entry : entries_)
-            if (entry.provider == provider) return entry.device;
-        for (auto &entry : entries_)
+        if (!provider)
+        {
+            return Status::unsupported("filesystem has no identity provider");
+        }
+        for (const auto& entry : entries_)
+        {
+            if (entry.provider == provider)
+            {
+                return entry.device;
+            }
+        }
+        for (auto& entry : entries_)
+        {
             if (!entry.provider)
             {
                 auto identity = sequence_.next();
-                if (!identity) return identity.status();
+                if (!identity)
+                {
+                    return identity.status();
+                }
                 entry = {provider, {0, static_cast<u32>(identity.value())}};
                 return entry.device;
             }
+        }
         return Status::no_memory("filesystem identity registry full");
     }
-    [[nodiscard]] Result<FilesystemDevice> find(const void *provider) const
+
+    [[nodiscard]] Result<FilesystemDevice> find(const void* provider) const
     {
         if (provider)
-            for (const auto &entry : entries_)
-                if (entry.provider == provider) return entry.device;
+        {
+            for (const auto& entry : entries_)
+            {
+                if (entry.provider == provider)
+                {
+                    return entry.device;
+                }
+            }
+        }
         return Status::not_found("unregistered filesystem identity");
     }
-  private:
-    struct Entry { const void *provider{}; FilesystemDevice device{}; };
+
+private:
+    struct Entry
+    {
+        const void* provider{};
+        FilesystemDevice device{};
+    };
+
     std::array<Entry, Capacity> entries_{};
     IdentitySequence<MaximumMinor> sequence_{};
 };

@@ -1,14 +1,14 @@
+#include "interrupt/console_ring.hpp"
+#include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/wait_queue.hpp"
+#include "ok/smp/bringup.hpp"
+#include "ok/smp/cpu.hpp"
 #include "ok/time/clocksource.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "ok/time/latency_histogram.hpp"
-#include "ok/abi/linux_timer.hpp"
 #include "ok/user/native_signal_info.hpp"
-#include "interrupt/console_ring.hpp"
-#include "ok/smp/bringup.hpp"
-#include "ok/smp/cpu.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -18,26 +18,27 @@
 
 using namespace ok;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 struct Serviced
 {
     int calls{0};
     interrupt::IrqLine last{0};
-    interrupt::ModelIrqChip *chip{nullptr};
+    interrupt::ModelIrqChip* chip{nullptr};
     bool masked_during{false};
 };
-static void service(void *context, interrupt::IrqLine line)
+
+static void service(void* context, interrupt::IrqLine line)
 {
-    auto &seen = *static_cast<Serviced *>(context);
+    auto& seen = *static_cast<Serviced*>(context);
     ++seen.calls;
     seen.last = line;
     seen.masked_during = seen.chip->masked(line);
@@ -87,13 +88,25 @@ static void check_irq_router()
     CHECK(router.unbind(3, service, &other).ok() && chip.masked(3) && !router.bound(3));
     // A line holds at most max_line_handlers handlers.
     Serviced many[interrupt::IrqRouter<interrupt::ModelIrqChip>::max_line_handlers + 1]{};
-    for (auto &entry : many)
+    for (auto& entry : many)
+    {
         entry.chip = &chip;
+    }
     for (usize i = 0; i < interrupt::IrqRouter<interrupt::ModelIrqChip>::max_line_handlers; ++i)
+    {
         CHECK(router.bind(5, interrupt::IrqTrigger::level, service, &many[i]).ok());
-    CHECK(router.bind(5, interrupt::IrqTrigger::level, service,
-                      &many[interrupt::IrqRouter<interrupt::ModelIrqChip>::max_line_handlers]).code() ==
-          StatusCode::overflow);
+    }
+    CHECK(
+        router
+            .bind(
+                5,
+                interrupt::IrqTrigger::level,
+                service,
+                &many[interrupt::IrqRouter<interrupt::ModelIrqChip>::max_line_handlers]
+            )
+            .code()
+        == StatusCode::overflow
+    );
     CHECK(router.controller_errors() == 0);
 }
 
@@ -127,7 +140,9 @@ static void check_irq_routing()
     CHECK(router.follow(8, 1) && router.target(8) == 1 && chip.routed(8) == 1 && !router.follow(8, 1));
     CHECK(router.retarget(8, 1).ok() && !router.follow(8, 3) && router.target(8) == 1 && chip.routed(8) == 1);
     CHECK(!router.follow(9, 1) && !router.bound(9));
-    CHECK(router.unbind(8, service, &first).ok() && router.bind(8, interrupt::IrqTrigger::level, service, &first, 2).ok());
+    CHECK(
+        router.unbind(8, service, &first).ok() && router.bind(8, interrupt::IrqTrigger::level, service, &first, 2).ok()
+    );
     CHECK(router.follow(8, 3) && router.target(8) == 3 && chip.routed(8) == 3);
     CHECK(router.unbind(8, service, &first).ok());
 }
@@ -150,47 +165,97 @@ static void check_irq_retarget_away()
     // Line 3 is in flight on CPU 2: its top half ran, the drain did not.
     CHECK(router.top_half(3) && chip.masked(3));
     usize asked = 0;
-    const usize moved = router.retarget_away(2, [&](interrupt::IrqLine line) {
-        ++asked;
-        // Line 4 has nowhere else to go.
-        return line == 4 ? smp::CpuId{2} : smp::CpuId{1};
-    });
+    const usize moved = router.retarget_away(
+        2,
+        [&](interrupt::IrqLine line)
+        {
+            ++asked;
+            // Line 4 has nowhere else to go.
+            return line == 4 ? smp::CpuId{2} : smp::CpuId{1};
+        }
+    );
     CHECK(moved == 1 && asked == 2);
     CHECK(router.target(3) == 1 && chip.routed(3) == 1 && router.target(4) == 2 && chip.routed(4) == 2);
     CHECK(router.target(5) == 1 && chip.routed(5) == 1 && !router.bound(7) && chip.routed(7) == 2);
     CHECK(router.pending() && router.drain() == 1 && a.calls == 1 && !chip.masked(3));
     CHECK(chip.completed(3) == 1 && router.controller_errors() == 0);
     // No line left on CPU 3; nothing is asked or moved.
-    CHECK(router.retarget_away(3, [&](interrupt::IrqLine) {
-        ++asked;
-        return smp::CpuId{0};
-    }) == 0 && asked == 2);
+    CHECK(
+        router.retarget_away(
+            3,
+            [&](interrupt::IrqLine)
+            {
+                ++asked;
+                return smp::CpuId{0};
+            }
+        ) == 0
+        && asked == 2
+    );
 }
 
 // A routable model chip that, like the I/O APIC, GICv2 and the PLIC, refuses
 // a CPU outside the online mask (CPU 0 is always routable).
 class OnlineModelIrqChip final
 {
-  public:
-    Status initialize() { return chip_.initialize(); }
-    Status configure(interrupt::IrqLine line, interrupt::IrqTrigger trigger) { return chip_.configure(line, trigger); }
-    Status mask(interrupt::IrqLine line) { return chip_.mask(line); }
-    Status unmask(interrupt::IrqLine line) { return chip_.unmask(line); }
-    Status acknowledge(interrupt::IrqLine line) { return chip_.acknowledge(line); }
-    Status end_of_interrupt(interrupt::IrqLine line) { return chip_.end_of_interrupt(line); }
-    [[nodiscard]] usize line_count() const { return chip_.line_count(); }
-    [[nodiscard]] std::string_view name() const { return chip_.name(); }
+public:
+    Status initialize()
+    {
+        return chip_.initialize();
+    }
+
+    Status configure(interrupt::IrqLine line, interrupt::IrqTrigger trigger)
+    {
+        return chip_.configure(line, trigger);
+    }
+
+    Status mask(interrupt::IrqLine line)
+    {
+        return chip_.mask(line);
+    }
+
+    Status unmask(interrupt::IrqLine line)
+    {
+        return chip_.unmask(line);
+    }
+
+    Status acknowledge(interrupt::IrqLine line)
+    {
+        return chip_.acknowledge(line);
+    }
+
+    Status end_of_interrupt(interrupt::IrqLine line)
+    {
+        return chip_.end_of_interrupt(line);
+    }
+
+    [[nodiscard]] usize line_count() const
+    {
+        return chip_.line_count();
+    }
+
+    [[nodiscard]] std::string_view name() const
+    {
+        return chip_.name();
+    }
+
     Status route(interrupt::IrqLine line, smp::CpuId cpu)
     {
         if (cpu != 0 && (cpu >= smp::max_cpus || (smp::online_mask() & (u32{1} << cpu)) == 0))
+        {
             return Status{StatusCode::invalid_argument, "route names an offline CPU"};
+        }
         return chip_.route(line, cpu);
     }
-    [[nodiscard]] smp::CpuId routed(interrupt::IrqLine line) const { return chip_.routed(line); }
 
-  private:
+    [[nodiscard]] smp::CpuId routed(interrupt::IrqLine line) const
+    {
+        return chip_.routed(line);
+    }
+
+private:
     interrupt::ModelIrqChip chip_;
 };
+
 static_assert(interrupt::RoutableIrqChip<OnlineModelIrqChip>);
 
 // Hotplug's leaving order (bringup.cpp leave()): the CPU clears its online
@@ -224,12 +289,17 @@ static void check_irq_follow_against_leave()
     {
         smp::detail::online.store(0b111);
         std::atomic<bool> go{false};
-        std::thread top_half([&] {
-            while (!go.load(std::memory_order_acquire))
-                ;
-            for (int attempt = 0; attempt < 8; ++attempt)
-                static_cast<void>(router.follow(static_cast<interrupt::IrqLine>(3 + (attempt & 1)), 2));
-        });
+        std::thread top_half(
+            [&]
+            {
+                while (!go.load(std::memory_order_acquire))
+                    ;
+                for (int attempt = 0; attempt < 8; ++attempt)
+                {
+                    static_cast<void>(router.follow(static_cast<interrupt::IrqLine>(3 + (attempt & 1)), 2));
+                }
+            }
+        );
         go.store(true, std::memory_order_release);
         smp::detail::online.fetch_and(~u32{0b100}, std::memory_order_seq_cst);
         static_cast<void>(router.retarget_away(2, [](interrupt::IrqLine) { return smp::CpuId{0}; }));
@@ -245,18 +315,23 @@ static void check_irq_follow_against_leave()
 // line stays masked while they run, and every top half is serviced.
 struct ConcurrentLine
 {
-    interrupt::ModelIrqChip *chip{nullptr};
+    interrupt::ModelIrqChip* chip{nullptr};
     std::atomic<int> running{0};
     std::atomic<usize> calls{0};
     std::atomic<bool> overlapped{false}, unmasked{false};
 };
-static void concurrent_service(void *context, interrupt::IrqLine line)
+
+static void concurrent_service(void* context, interrupt::IrqLine line)
 {
-    auto &state = *static_cast<ConcurrentLine *>(context);
+    auto& state = *static_cast<ConcurrentLine*>(context);
     if (state.running.fetch_add(1) != 0)
+    {
         state.overlapped = true;
+    }
     if (!state.chip->masked(line))
+    {
         state.unmasked = true;
+    }
     // Long enough for another drainer to try the same line.
     std::this_thread::yield();
     state.calls.fetch_add(1);
@@ -272,8 +347,14 @@ static void check_irq_router_concurrency()
     for (usize index = 0; index < lines.size(); ++index)
     {
         lines[index].chip = &chip;
-        CHECK(router.bind(static_cast<interrupt::IrqLine>(10 + index), interrupt::IrqTrigger::level,
-                          concurrent_service, &lines[index], static_cast<smp::CpuId>(index))
+        CHECK(router
+                  .bind(
+                      static_cast<interrupt::IrqLine>(10 + index),
+                      interrupt::IrqTrigger::level,
+                      concurrent_service,
+                      &lines[index],
+                      static_cast<smp::CpuId>(index)
+                  )
                   .ok());
     }
     constexpr usize rounds = 20000;
@@ -281,11 +362,18 @@ static void check_irq_router_concurrency()
     std::atomic<usize> drained{0};
     std::vector<std::thread> drainers;
     for (smp::CpuId cpu = 1; cpu <= 3; ++cpu)
-        drainers.emplace_back([&, cpu] {
-            smp::ScopedHostedCpu hosted(cpu);
-            while (producing.load() || router.pending())
-                drained.fetch_add(router.drain());
-        });
+    {
+        drainers.emplace_back(
+            [&, cpu]
+            {
+                smp::ScopedHostedCpu hosted(cpu);
+                while (producing.load() || router.pending())
+                {
+                    drained.fetch_add(router.drain());
+                }
+            }
+        );
+    }
     {
         smp::ScopedHostedCpu hosted(0);
         // The device raises a line only while it is unmasked, as a controller
@@ -294,12 +382,16 @@ static void check_irq_router_concurrency()
         {
             const auto line = static_cast<interrupt::IrqLine>(10 + round % lines.size());
             if (!chip.masked(line))
+            {
                 CHECK(router.top_half(line));
+            }
         }
         producing = false;
     }
-    for (auto &thread : drainers)
+    for (auto& thread : drainers)
+    {
         thread.join();
+    }
     drained.fetch_add(router.drain());
     usize delivered = 0, serviced = 0;
     for (usize index = 0; index < lines.size(); ++index)
@@ -319,21 +411,61 @@ static void check_irq_router_concurrency()
 // pending again while it runs.
 class EdgeModelIrqChip final
 {
-  public:
-    Status initialize() { return chip_.initialize(); }
-    Status configure(interrupt::IrqLine line, interrupt::IrqTrigger trigger) { return chip_.configure(line, trigger); }
-    Status mask(interrupt::IrqLine line) { return chip_.mask(line); }
-    Status unmask(interrupt::IrqLine line) { return chip_.unmask(line); }
-    Status acknowledge(interrupt::IrqLine line) { return chip_.acknowledge(line); }
-    Status end_of_interrupt(interrupt::IrqLine line) { return chip_.end_of_interrupt(line); }
-    [[nodiscard]] usize line_count() const { return chip_.line_count(); }
-    [[nodiscard]] std::string_view name() const { return chip_.name(); }
-    [[nodiscard]] bool loses_masked_edges() const { return true; }
-    [[nodiscard]] bool masked(interrupt::IrqLine line) const { return chip_.masked(line); }
+public:
+    Status initialize()
+    {
+        return chip_.initialize();
+    }
 
-  private:
+    Status configure(interrupt::IrqLine line, interrupt::IrqTrigger trigger)
+    {
+        return chip_.configure(line, trigger);
+    }
+
+    Status mask(interrupt::IrqLine line)
+    {
+        return chip_.mask(line);
+    }
+
+    Status unmask(interrupt::IrqLine line)
+    {
+        return chip_.unmask(line);
+    }
+
+    Status acknowledge(interrupt::IrqLine line)
+    {
+        return chip_.acknowledge(line);
+    }
+
+    Status end_of_interrupt(interrupt::IrqLine line)
+    {
+        return chip_.end_of_interrupt(line);
+    }
+
+    [[nodiscard]] usize line_count() const
+    {
+        return chip_.line_count();
+    }
+
+    [[nodiscard]] std::string_view name() const
+    {
+        return chip_.name();
+    }
+
+    [[nodiscard]] bool loses_masked_edges() const
+    {
+        return true;
+    }
+
+    [[nodiscard]] bool masked(interrupt::IrqLine line) const
+    {
+        return chip_.masked(line);
+    }
+
+private:
     interrupt::ModelIrqChip chip_;
 };
+
 static_assert(interrupt::IrqChip<EdgeModelIrqChip>);
 
 // A handler a test holds inside its bottom half until released, and whose
@@ -342,20 +474,27 @@ struct HeldHandler
 {
     std::atomic<bool> entered{false}, release{false}, poisoned{false}, used_after_free{false};
     std::atomic<int> calls{0};
-    interrupt::IrqRouter<EdgeModelIrqChip> *router{nullptr};
+    interrupt::IrqRouter<EdgeModelIrqChip>* router{nullptr};
     interrupt::IrqLine refire{0xff};
 };
-static void held_service(void *context, interrupt::IrqLine line)
+
+static void held_service(void* context, interrupt::IrqLine line)
 {
-    auto &held = *static_cast<HeldHandler *>(context);
+    auto& held = *static_cast<HeldHandler*>(context);
     held.entered.store(true);
     // An edge of the same line while its handlers run (an unmasked line).
     if (held.refire == line && held.calls.load() == 0)
+    {
         CHECK(held.router->top_half(line));
+    }
     while (!held.release.load())
+    {
         std::this_thread::yield();
+    }
     if (held.poisoned.load())
+    {
         held.used_after_free = true;
+    }
     held.calls.fetch_add(1);
 }
 
@@ -379,25 +518,37 @@ static void check_irq_unbind_waits_for_running()
             smp::ScopedHostedCpu hosted(0);
             CHECK(router.top_half(5));
         }
-        std::thread drainer([&] {
-            smp::ScopedHostedCpu hosted(1);
-            CHECK(router.drain() == 1);
-        });
+        std::thread drainer(
+            [&]
+            {
+                smp::ScopedHostedCpu hosted(1);
+                CHECK(router.drain() == 1);
+            }
+        );
         while (!held.entered.load())
+        {
             std::this_thread::yield();
+        }
         CHECK(router.running(5) && router.running());
         std::atomic<bool> unbound{false};
-        std::thread unbinder([&] {
-            smp::ScopedHostedCpu hosted(2);
-            CHECK(router.unbind(5, held_service, &held).ok());
-            unbound.store(true);
-        });
+        std::thread unbinder(
+            [&]
+            {
+                smp::ScopedHostedCpu hosted(2);
+                CHECK(router.unbind(5, held_service, &held).ok());
+                unbound.store(true);
+            }
+        );
         // The handler is removed at once (a new top half is unclaimed), but
         // unbind() keeps waiting while the old snapshot runs.
         while (router.bound(5))
+        {
             std::this_thread::yield();
+        }
         for (int spin = 0; spin < 20; ++spin)
+        {
             std::this_thread::yield();
+        }
         CHECK(!unbound.load() && held.calls.load() == 0);
         ++waited;
         held.release.store(true);
@@ -420,15 +571,22 @@ static void check_irq_unbind_waits_for_running()
         CHECK(router.top_half(6));
     }
     std::atomic<usize> first{0};
-    std::thread runner([&] {
-        smp::ScopedHostedCpu hosted(1);
-        first.store(router.drain());
-    });
+    std::thread runner(
+        [&]
+        {
+            smp::ScopedHostedCpu hosted(1);
+            first.store(router.drain());
+        }
+    );
     while (!edge.entered.load())
+    {
         std::this_thread::yield();
+    }
     // The refired edge is pending while the line runs on CPU 1.
     while (!router.pending())
+    {
         std::this_thread::yield();
+    }
     {
         smp::ScopedHostedCpu hosted(2);
         CHECK(router.drain() == 0 && router.pending());
@@ -448,17 +606,20 @@ static void check_irq_unbind_waits_for_running()
 }
 
 // A handler that unbinds its own line does not wait for itself.
-static void self_unbinding_service(void *context, interrupt::IrqLine line);
+static void self_unbinding_service(void* context, interrupt::IrqLine line);
+
 struct SelfUnbinding
 {
-    interrupt::IrqRouter<EdgeModelIrqChip> *router{};
+    interrupt::IrqRouter<EdgeModelIrqChip>* router{};
     bool unbound{};
 };
-static void self_unbinding_service(void *context, interrupt::IrqLine line)
+
+static void self_unbinding_service(void* context, interrupt::IrqLine line)
 {
-    auto &state = *static_cast<SelfUnbinding *>(context);
+    auto& state = *static_cast<SelfUnbinding*>(context);
     state.unbound = state.router->unbind(line, self_unbinding_service, context).ok();
 }
+
 static void check_irq_self_unbind()
 {
     EdgeModelIrqChip chip;
@@ -475,15 +636,17 @@ static void check_irq_self_unbind()
 // and leaves it pending for the next drain instead of staying on it.
 struct Flooding
 {
-    interrupt::IrqRouter<EdgeModelIrqChip> *router{};
+    interrupt::IrqRouter<EdgeModelIrqChip>* router{};
     int calls{};
 };
-static void flooding_service(void *context, interrupt::IrqLine line)
+
+static void flooding_service(void* context, interrupt::IrqLine line)
 {
-    auto &state = *static_cast<Flooding *>(context);
+    auto& state = *static_cast<Flooding*>(context);
     ++state.calls;
     CHECK(state.router->top_half(line));
 }
+
 static void check_irq_flood_bounded()
 {
     EdgeModelIrqChip chip;
@@ -531,24 +694,46 @@ static void check_wait_queue_enlist()
     sched::WaitQueue<2> first, second;
     sched::WaitRegistration a, b;
     CHECK(first.enlist(a).code() == StatusCode::invalid_argument);
-    auto ta = a.arm(1, 10); auto tb = b.arm(1, 11);
+    auto ta = a.arm(1, 10);
+    auto tb = b.arm(1, 11);
     CHECK(ta && tb && first.enlist(a) && second.enlist(a) && first.enlist(b));
     CHECK(first.enlist(a).code() == StatusCode::already_exists && first.waiting() == 2);
     CHECK(second.wake_one(sched::WakeSource::interrupt) && a.completion() == sched::WaitCompletion::ready);
     // The stale entry for a is skipped; b is the next live waiter.
-    auto again = a.arm(1, 10); CHECK(again);
+    auto again = a.arm(1, 10);
+    CHECK(again);
     CHECK(first.wake_one(sched::WakeSource::interrupt) && b.completion() == sched::WaitCompletion::ready);
     CHECK(a.pending(again.value()) && first.waiting() == 0);
     // notify keeps waiters its visitor declines and drops the ones it took.
     CHECK(first.enlist(a));
     usize seen = 0;
-    CHECK(first.notify([&](sched::WaitTicket t) { ++seen; return t != again.value(); }) == 0 && seen == 1);
+    CHECK(
+        first.notify(
+            [&](sched::WaitTicket t)
+            {
+                ++seen;
+                return t != again.value();
+            }
+        ) == 0
+        && seen == 1
+    );
     CHECK(first.waiting() == 1 && a.pending(again.value()));
     CHECK(a.complete(again.value(), sched::WaitCompletion::ready));
     seen = 0;
-    CHECK(first.notify([&](sched::WaitTicket) { ++seen; return true; }) == 0 && seen == 0 && first.waiting() == 0);
+    CHECK(
+        first.notify(
+            [&](sched::WaitTicket)
+            {
+                ++seen;
+                return true;
+            }
+        ) == 0
+        && seen == 0 && first.waiting() == 0
+    );
     // A full queue counts stale entries as free.
-    auto t1 = a.arm(1, 10); auto t2 = b.arm(1, 11); CHECK(t1 && t2 && second.enlist(a) && second.enlist(b));
+    auto t1 = a.arm(1, 10);
+    auto t2 = b.arm(1, 11);
+    CHECK(t1 && t2 && second.enlist(a) && second.enlist(b));
     CHECK(a.cancel() && second.prune() == 1 && second.waiting() == 1);
 }
 
@@ -605,6 +790,7 @@ static void check_event_sources()
 // A post from a CPU other than the consumer sends the consumer one IPI per
 // idle-to-posted change; the consumer's own posts send none.
 static std::array<usize, smp::max_cpus> model_ipis{};
+
 static void check_event_consumer_ipi()
 {
     using interrupt::EventSource;
@@ -637,7 +823,12 @@ struct ModelUart
 {
     int fifo[600]{};
     usize head{0}, tail{0}, reads{0};
-    void receive(int value) { fifo[head++] = value; }
+
+    void receive(int value)
+    {
+        fifo[head++] = value;
+    }
+
     int read()
     {
         ++reads;
@@ -666,25 +857,39 @@ static void check_console_ring()
     // A burst larger than the ring: the handler leaves the rest in the FIFO
     // and take() refills from it once the ring drains, posting until empty.
     for (int value = 0; value < 10; ++value)
+    {
         uart.receive('0' + value);
+    }
     ring.fill(read);
     for (int value = 0; value < 10; ++value)
+    {
         CHECK(interrupt::take_event(EventSource::console) && ring.take(read) == '0' + value);
+    }
     CHECK(!interrupt::take_event(EventSource::console));
     // A level UART: a full ring with bytes left in the FIFO turns its receive
     // interrupt off once, and take() turns it on again after emptying the FIFO.
     int quiet_calls = 0;
     bool quiet = false;
-    const auto set_quiet = [&](bool value) { ++quiet_calls; quiet = value; };
+    const auto set_quiet = [&](bool value)
+    {
+        ++quiet_calls;
+        quiet = value;
+    };
     for (int value = 0; value < 6; ++value)
+    {
         uart.receive('A' + value);
+    }
     ring.fill(read, set_quiet);
     CHECK(quiet && quiet_calls == 1);
     ring.fill(read, set_quiet);
     CHECK(quiet && quiet_calls == 1);
     for (int value = 0; value < 4; ++value)
+    {
         CHECK(interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'A' + value && quiet);
-    CHECK(interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'E' && !quiet && quiet_calls == 2);
+    }
+    CHECK(
+        interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'E' && !quiet && quiet_calls == 2
+    );
     CHECK(interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'F');
     CHECK(!interrupt::take_event(EventSource::console) && quiet_calls == 2);
 }
@@ -778,12 +983,23 @@ static void check_timer_codec()
     using X = lu::TimerCodec<lu::Profile::x86_64>;
     // itimerval: interval first, four longs of seconds and microseconds.
     std::array<u8, X::itimerval_bytes> v{};
-    v[0] = 1; v[8] = 0x20; v[9] = 0xa1; v[10] = 0x07; v[25] = 0x10;
+    v[0] = 1;
+    v[8] = 0x20;
+    v[9] = 0xa1;
+    v[10] = 0x07;
+    v[25] = 0x10;
     auto decoded = X::decode_itimerval(v);
     CHECK(decoded && decoded.value() == (lu::TimerValue{1'500'000'000, 4'096'000}));
-    v[8] = 0x40; v[9] = 0x42; v[10] = 0x0f;
+    v[8] = 0x40;
+    v[9] = 0x42;
+    v[10] = 0x0f;
     CHECK(!X::decode_itimerval(v));
-    v = {}; v[16] = 0xff; for (usize i = 17; i < 24; ++i) v[i] = 0xff;
+    v = {};
+    v[16] = 0xff;
+    for (usize i = 17; i < 24; ++i)
+    {
+        v[i] = 0xff;
+    }
     CHECK(!X::decode_itimerval(v));
     X::encode_itimerval(v, {1'500'000'999, 3});
     CHECK(v[0] == 1 && v[8] == 0x20 && v[9] == 0xa1 && v[10] == 0x07 && v[16] == 0 && v[24] == 0);
@@ -795,12 +1011,21 @@ static void check_timer_codec()
     // Legacy and time64 itimerspec on i386; time64 ignores the high nsec half.
     using I = lu::TimerCodec<lu::Profile::i386>;
     std::array<u8, 32> spec{};
-    spec[8] = 5; spec[12] = 0xff; spec[13] = 0xc9; spec[14] = 0x9a; spec[15] = 0x3b;
+    spec[8] = 5;
+    spec[12] = 0xff;
+    spec[13] = 0xc9;
+    spec[14] = 0x9a;
+    spec[15] = 0x3b;
     auto legacy = I::decode_itimerspec({spec.data(), 16}, lu::TimeFormat::legacy_timespec);
     CHECK(legacy && legacy.value() == (lu::TimerValue{0, 5'999'999'999}));
-    spec[12] = 0x00; spec[13] = 0xca;
+    spec[12] = 0x00;
+    spec[13] = 0xca;
     CHECK(!I::decode_itimerspec({spec.data(), 16}, lu::TimeFormat::legacy_timespec));
-    spec = {}; spec[16] = 2; spec[24] = 7; spec[28] = 0xff; spec[31] = 0xff;
+    spec = {};
+    spec[16] = 2;
+    spec[24] = 7;
+    spec[28] = 0xff;
+    spec[31] = 0xff;
     auto wide = I::decode_itimerspec(spec, lu::TimeFormat::kernel_timespec);
     CHECK(wide && wide.value() == (lu::TimerValue{0, 2'000'000'007}));
     // A legacy record keeps the low 32 bits of the seconds, like put_old_timespec32.
@@ -808,12 +1033,19 @@ static void check_timer_codec()
     CHECK(spec[8] == 5 && spec[9] == 0 && spec[12] == 0);
     // sigevent: the value word in target order, then signo, notify and tid.
     std::array<u8, X::sigevent_bytes> event{};
-    event[0] = 0x88; event[7] = 0x11; event[8] = 40; event[12] = 4; event[16] = 0x39; event[17] = 0x30;
+    event[0] = 0x88;
+    event[7] = 0x11;
+    event[8] = 40;
+    event[12] = 4;
+    event[16] = 0x39;
+    event[17] = 0x30;
     const auto x = X::decode_sigevent(event);
     CHECK(x.value == 0x1100000000000088ULL && x.signal == 40 && x.notify == 4 && x.thread == 12345);
     using M = lu::TimerCodec<lu::Profile::mips64>;
     std::array<u8, M::sigevent_bytes> big{};
-    big[3] = 7; big[11] = 50; big[15] = 0;
+    big[3] = 7;
+    big[11] = 50;
+    big[15] = 0;
     const auto m = M::decode_sigevent(big);
     CHECK(m.value == (u64{7} << 32) && m.signal == 50 && m.notify == 0);
 }
@@ -838,7 +1070,9 @@ static void check_timer_records()
     CHECK(queue.enqueue({41, -6, 7, 8}) == Queue::Enqueue::queued);
     queue.discard_timers();
     CHECK(!queue.timer_queued(14, 3) && !queue.timer_queued(40, 2));
-    CHECK(queue.peek({}, delivery) && delivery.info.signal == 41 && queue.consume(delivery) && !queue.peek({}, delivery));
+    CHECK(
+        queue.peek({}, delivery) && delivery.info.signal == 41 && queue.consume(delivery) && !queue.peek({}, delivery)
+    );
     // Generic senders cannot forge timer records or timer payloads.
     CHECK(queue.enqueue({40, -2, 0, 0}) == Queue::Enqueue::invalid);
     CHECK(queue.enqueue({40, -6, 1, 2, 0, 3}) == Queue::Enqueue::invalid);
@@ -855,16 +1089,26 @@ static void check_timer_records()
     const sched::PendingSignalInfo timer{40, -2, 0, 0, 0, 5, 3, 0x1122334455667788ULL};
     CHECK(X::encode(timer, bytes) && X::frame_valid(timer));
     CHECK(bytes[0] == std::byte{40} && bytes[8] == std::byte{0xfe} && bytes[11] == std::byte{0xff});
-    CHECK(bytes[16] == std::byte{5} && bytes[20] == std::byte{3} && bytes[24] == std::byte{0x88} && bytes[31] == std::byte{0x11});
+    CHECK(
+        bytes[16] == std::byte{5} && bytes[20] == std::byte{3} && bytes[24] == std::byte{0x88}
+        && bytes[31] == std::byte{0x11}
+    );
     using I = user::native::SignalInfoCodec<abi::linux_user::Profile::i386>;
-    CHECK(I::encode(timer, bytes) && bytes[12] == std::byte{5} && bytes[16] == std::byte{3} &&
-          bytes[20] == std::byte{0x88} && bytes[23] == std::byte{0x55} && bytes[24] == std::byte{0});
+    CHECK(
+        I::encode(timer, bytes) && bytes[12] == std::byte{5} && bytes[16] == std::byte{3}
+        && bytes[20] == std::byte{0x88} && bytes[23] == std::byte{0x55} && bytes[24] == std::byte{0}
+    );
     using B = user::native::SignalInfoCodec<abi::linux_user::Profile::mips64>;
     const sched::PendingSignalInfo big{40, -3, 0, 0, 0, 5, 3, 0x0000000700000000ULL};
     CHECK(B::encode(big, bytes) && bytes[3] == std::byte{40} && bytes[7] == std::byte{0xfd});
-    CHECK(bytes[19] == std::byte{5} && bytes[23] == std::byte{3} && bytes[27] == std::byte{7} && bytes[31] == std::byte{0});
+    CHECK(
+        bytes[19] == std::byte{5} && bytes[23] == std::byte{3} && bytes[27] == std::byte{7} && bytes[31] == std::byte{0}
+    );
     // ITIMER_REAL sends SIGALRM as SI_KERNEL; other kernel signals keep their gate.
-    CHECK(X::frame_valid(sched::PendingSignalInfo{14, 128, 0, 0}) && !X::frame_valid(sched::PendingSignalInfo{10, 128, 0, 0}));
+    CHECK(
+        X::frame_valid(sched::PendingSignalInfo{14, 128, 0, 0})
+        && !X::frame_valid(sched::PendingSignalInfo{10, 128, 0, 0})
+    );
 }
 
 static void check_latency_histogram()
@@ -889,7 +1133,9 @@ static void check_latency_histogram()
     H histogram;
     CHECK(histogram.count() == 0 && histogram.percentile(500) == 0 && histogram.mean() == 0);
     for (u64 value = 1; value <= 100; ++value)
+    {
         histogram.record(value * 1000);
+    }
     CHECK(histogram.count() == 100 && histogram.minimum() == 1000 && histogram.maximum() == 100000);
     CHECK(histogram.mean() == 50500);
     const auto median = histogram.percentile(500), tail = histogram.percentile(990);
@@ -901,19 +1147,27 @@ static void check_latency_histogram()
     interrupt::record_timer_latency(interrupt::TimerWake::idle, 12, 1193182);
     interrupt::record_timer_latency(interrupt::TimerWake::user, 40, 10000000);
     interrupt::record_timer_latency(interrupt::TimerWake::user, 2, 10000000);
-    CHECK(interrupt::timer_latency(interrupt::TimerWake::idle).count() == 1 &&
-          interrupt::timer_latency(interrupt::TimerWake::idle).maximum() == 10057);
-    CHECK(interrupt::timer_latency(interrupt::TimerWake::user).count() == 2 &&
-          interrupt::timer_latency(interrupt::TimerWake::user).minimum() == 200 &&
-          interrupt::timer_latency(interrupt::TimerWake::user).maximum() == 4000);
+    CHECK(
+        interrupt::timer_latency(interrupt::TimerWake::idle).count() == 1
+        && interrupt::timer_latency(interrupt::TimerWake::idle).maximum() == 10057
+    );
+    CHECK(
+        interrupt::timer_latency(interrupt::TimerWake::user).count() == 2
+        && interrupt::timer_latency(interrupt::TimerWake::user).minimum() == 200
+        && interrupt::timer_latency(interrupt::TimerWake::user).maximum() == 4000
+    );
     interrupt::count_device_wait(interrupt::DeviceWait::block, true);
     interrupt::count_device_wait(interrupt::DeviceWait::block, true);
     interrupt::count_device_wait(interrupt::DeviceWait::block, false);
     interrupt::count_device_wait(interrupt::DeviceWait::transmit, true);
-    CHECK(interrupt::device_wait_statistics(interrupt::DeviceWait::block).interrupt == 2 &&
-          interrupt::device_wait_statistics(interrupt::DeviceWait::block).polled == 1);
-    CHECK(interrupt::device_wait_statistics(interrupt::DeviceWait::entropy).interrupt == 0 &&
-          interrupt::device_wait_statistics(interrupt::DeviceWait::transmit).interrupt == 1);
+    CHECK(
+        interrupt::device_wait_statistics(interrupt::DeviceWait::block).interrupt == 2
+        && interrupt::device_wait_statistics(interrupt::DeviceWait::block).polled == 1
+    );
+    CHECK(
+        interrupt::device_wait_statistics(interrupt::DeviceWait::entropy).interrupt == 0
+        && interrupt::device_wait_statistics(interrupt::DeviceWait::transmit).interrupt == 1
+    );
 }
 
 int main()

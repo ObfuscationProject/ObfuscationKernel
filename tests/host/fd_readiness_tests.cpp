@@ -1,4 +1,5 @@
 #include "ok/posix/posix.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,10 +15,12 @@ using namespace ok;
     } while (false)
 using Events = posix::ReadyEvents;
 constexpr Events io_events = Events::readable | Events::writable;
+
 std::span<const std::byte> bytes(std::string_view value)
 {
-    return {reinterpret_cast<const std::byte *>(value.data()), value.size()};
+    return {reinterpret_cast<const std::byte*>(value.data()), value.size()};
 }
+
 struct Fixture
 {
     sched::Scheduler scheduler;
@@ -25,36 +28,43 @@ struct Fixture
     driver::ConsoleDriver console;
     posix::PosixService service;
     sched::ProcessId pid;
+
     Fixture()
     {
         CHECK(console.start());
         CHECK(service.initialize(vfs, console, scheduler));
         CHECK(vfs.create("/file", fs::NodeType::regular));
         auto process = scheduler.create_user_process(
-            "readiness-model", arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0}));
+            "readiness-model",
+            arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+        );
         CHECK(process);
         pid = process.value();
         CHECK(scheduler.set_runnable(pid) && service.activate(pid));
     }
+
     void running()
     {
-        const auto *process = scheduler.find(pid);
+        const auto* process = scheduler.find(pid);
         CHECK(process && process->state() == sched::ProcessState::running);
         CHECK(process->leader().state == sched::ProcessState::running);
         CHECK(process->leader().wait_reason == sched::ThreadWaitReason::none);
     }
+
     void ready(posix::Fd fd, Events expected, Events requested = io_events)
     {
         auto result = service.ready_events(fd, requested);
         CHECK(result && result.value().events == expected && !result.value().console_input);
     }
+
     u16 description(posix::Fd fd)
     {
-        auto *slot = scheduler.find(service.getpid())->fd_table().entry(fd);
+        auto* slot = scheduler.find(service.getpid())->fd_table().entry(fd);
         CHECK(slot && slot->used);
         return slot->description;
     }
 };
+
 void nonblocking_and_atomic_writes()
 {
     static Fixture f;
@@ -74,8 +84,10 @@ void nonblocking_and_atomic_writes()
     f.ready(reader, Events::none);
     f.ready(writer, Events::writable);
     std::array<std::byte, sched::pipe_capacity + 1> data{};
-    for (auto &byte : data)
+    for (auto& byte : data)
+    {
         byte = std::byte{'A'};
+    }
     CHECK(f.service.read(reader, data).status().code() == StatusCode::would_block);
     f.running();
     CHECK(f.service.read(reader, {}).value() == 0 && f.service.write(writer, {}).value() == 0);
@@ -95,7 +107,9 @@ void nonblocking_and_atomic_writes()
     f.running();
     CHECK(f.service.read(reader, data).value() == sched::pipe_capacity);
     for (usize i = 0; i < sched::pipe_capacity - 2; ++i)
+    {
         CHECK(data[i] == std::byte{'A'});
+    }
     CHECK(data[sched::pipe_capacity - 2] == std::byte{'B'} && data[sched::pipe_capacity - 1] == std::byte{'C'});
     CHECK(f.service.writev(writer, vector).value() == 3);
     CHECK(f.service.read(reader, data).value() == 3 && std::memcmp(data.data(), "XYZ", 3) == 0);
@@ -109,6 +123,7 @@ void nonblocking_and_atomic_writes()
     f.running();
     CHECK(f.service.close(writer));
 }
+
 void shared_status_and_peer_close()
 {
     static Fixture f;
@@ -143,6 +158,7 @@ void shared_status_and_peer_close()
     CHECK(f.service.activate(f.pid) && f.service.wait(f.pid, child.value()));
     CHECK(f.scheduler.open_description_count() == 3);
 }
+
 void description_pins_and_fd_reuse()
 {
     static Fixture f;
@@ -184,6 +200,7 @@ void description_pins_and_fd_reuse()
     f.ready(pair.value()[1], Events::error);
     CHECK(f.service.close(pair.value()[1]) && f.scheduler.open_description_count() == 3);
 }
+
 void synchronous_files_console_and_blocking_default()
 {
     static Fixture f;
@@ -203,8 +220,10 @@ void synchronous_files_console_and_blocking_default()
     CHECK(pair);
     CHECK(f.service.write(pair.value()[1], bytes("data")).value() == 4);
     std::array<std::byte, 8> scattered{};
-    const posix::IoVector vectors[] = {{reinterpret_cast<uptr>(scattered.data()), 4},
-                                       {reinterpret_cast<uptr>(scattered.data() + 4), 4}};
+    const posix::IoVector vectors[] = {
+        {reinterpret_cast<uptr>(scattered.data()), 4},
+        {reinterpret_cast<uptr>(scattered.data() + 4), 4}
+    };
     CHECK(f.service.readv(pair.value()[0], vectors).value() == 4);
     CHECK(std::memcmp(scattered.data(), "data", 4) == 0);
     f.running();
@@ -218,11 +237,12 @@ void synchronous_files_console_and_blocking_default()
     CHECK(f.service.read(pair.value()[0], data).value() == 0);
     CHECK(f.service.close(pair.value()[0]));
 }
+
 void capacity_failure_is_atomic()
 {
     static Fixture f;
     std::array<posix::Fd, sched::max_process_fds - 4> aliases{};
-    for (auto &fd : aliases)
+    for (auto& fd : aliases)
     {
         auto copied = f.service.duplicate(1);
         CHECK(copied);
@@ -234,7 +254,9 @@ void capacity_failure_is_atomic()
     CHECK(f.service.open_file_count() == sched::max_process_fds - 1);
     CHECK(f.scheduler.open_description_count() == descriptions);
     for (const auto fd : aliases)
+    {
         CHECK(f.service.close(fd));
+    }
     for (usize i = 0; i < sched::max_process_pipes * 2; ++i)
     {
         auto pair = f.service.pipe(posix::o_NONBLOCK | posix::o_CLOEXEC);
@@ -243,6 +265,7 @@ void capacity_failure_is_atomic()
     }
     CHECK(f.scheduler.open_description_count() == 3);
 }
+
 void node_pin_survives_unlink()
 {
     static Fixture f;
@@ -256,7 +279,7 @@ void node_pin_survives_unlink()
     CHECK(f.vfs.write_file("/file", bytes("replacement")));
     auto replacement = f.service.open("/file", posix::o_RDONLY);
     CHECK(replacement && replacement.value() == old.value() && f.description(replacement.value()) != held);
-    auto *description = f.scheduler.open_description(held);
+    auto* description = f.scheduler.open_description(held);
     CHECK(description && description->node && description->references == 1);
     auto contents = description->node->read(0, 16);
     CHECK(contents && contents.value().size == 8 && std::memcmp(contents.value().data.data(), "original", 8) == 0);
@@ -267,6 +290,7 @@ void node_pin_survives_unlink()
     CHECK(std::memcmp(buffer.data(), "replacement", 11) == 0);
     CHECK(f.service.close(replacement.value()) && f.scheduler.open_description_count() == 3);
 }
+
 int main()
 {
     nonblocking_and_atomic_writes();
@@ -275,6 +299,8 @@ int main()
     synchronous_files_console_and_blocking_default();
     capacity_failure_is_atomic();
     node_pin_survives_unlink();
-    std::puts("PASS descriptor readiness model: nonblocking state, PIPE_BUF, shared flags, close/reuse pins, "
-              "EOF/HUP/ERR, console ownership");
+    std::puts(
+        "PASS descriptor readiness model: nonblocking state, PIPE_BUF, shared flags, close/reuse pins, "
+        "EOF/HUP/ERR, console ownership"
+    );
 }

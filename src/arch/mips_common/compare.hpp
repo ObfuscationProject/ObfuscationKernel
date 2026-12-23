@@ -19,7 +19,9 @@ inline u32 arm_compare(u32 period)
         asm volatile("mtc0 %0, $11\n\tehb" : : "r"(compare) : "memory");
         asm volatile("mfc0 %0, $9" : "=r"(now));
         if (u32{now - start} < period)
+        {
             return compare;
+        }
     }
 }
 

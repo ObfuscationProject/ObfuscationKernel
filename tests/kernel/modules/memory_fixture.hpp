@@ -21,7 +21,7 @@ inline constexpr std::string_view device_name{"module-memory-0"};
 inline constexpr usize held_object_bytes = 100;
 inline constexpr usize held_object_charge = 128; // Its slab class.
 inline constexpr usize held_page_order = 3;
-inline constexpr usize coherent_bytes = 5000;    // Two pages: an order-1 run.
+inline constexpr usize coherent_bytes = 5000; // Two pages: an order-1 run.
 inline constexpr usize coherent_order = 1;
 inline constexpr usize heap_sizes_tested = 9;
 
@@ -32,24 +32,24 @@ inline constexpr usize heap_sizes_tested = 9;
 
 struct HeapReport
 {
-    u32 allocated{0};  // Objects allocated and verified.
-    u32 refusals{0};   // Refused calls that left the heap unchanged.
-    uptr held{0};      // The kept object.
+    u32 allocated{0}; // Objects allocated and verified.
+    u32 refusals{0};  // Refused calls that left the heap unchanged.
+    uptr held{0};     // The kept object.
 };
 
 struct PageReport
 {
-    u32 runs{0};            // Runs allocated, written, referenced and dropped.
+    u32 runs{0}; // Runs allocated, written, referenced and dropped.
     u32 refusals{0};
     memory::PhysicalFrame held{};
-    u64 held_physical{0};   // As native_module_physical_address reported it.
+    u64 held_physical{0}; // As native_module_physical_address reported it.
 };
 
 struct DmaReport
 {
-    u32 maps{0};            // Map, sync and unmap sequences that passed.
+    u32 maps{0}; // Map, sync and unmap sequences that passed.
     u32 refusals{0};
-    u64 mapped_bus{0};      // Bus address of the mapped run, and its kernel address.
+    u64 mapped_bus{0}; // Bus address of the mapped run, and its kernel address.
     uptr mapped_address{0};
     bool coherent_profile{false};
     DmaCoherentBuffer coherent{};
@@ -58,14 +58,14 @@ struct DmaReport
 // The kernel check calls into the module only through this interface.
 class MemoryFixtureDevice
 {
-  public:
-    virtual Status exercise_heap(HeapReport &report) = 0;
-    virtual Status exercise_pages(PageReport &report) = 0;
-    virtual Status exercise_dma(DmaReport &report) = 0;
+public:
+    virtual Status exercise_heap(HeapReport& report) = 0;
+    virtual Status exercise_pages(PageReport& report) = 0;
+    virtual Status exercise_dma(DmaReport& report) = 0;
     // Drops the module's own references to what it kept.
     virtual Status release_held() = 0;
 
-  protected:
+protected:
     ~MemoryFixtureDevice() = default;
 };
 

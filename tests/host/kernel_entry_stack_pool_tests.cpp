@@ -1,7 +1,7 @@
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 
-#include <cstdio>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 #if defined(OK_HOSTED_LOCK_MODEL)
@@ -14,8 +14,15 @@ namespace ok::memory
 {
 struct KernelEntryStackPoolTestAccess
 {
-    static void last_generation(KernelEntryStackPool &pool) { pool.generation_ = ~u64{0} - 1; }
-    static void last_epoch(KernelEntryStackPool &pool) { pool.epoch_ = ~u64{0} - 1; }
+    static void last_generation(KernelEntryStackPool& pool)
+    {
+        pool.generation_ = ~u64{0} - 1;
+    }
+
+    static void last_epoch(KernelEntryStackPool& pool)
+    {
+        pool.epoch_ = ~u64{0} - 1;
+    }
 };
 } // namespace ok::memory
 
@@ -36,7 +43,7 @@ alignas(Pool::page_size) std::array<std::byte, Pool::arena_bytes> other_backing{
 // Atomic: the race models check from several host threads.
 std::atomic<usize> checks{};
 
-void check(bool condition, const char *message)
+void check(bool condition, const char* message)
 {
     ++checks;
     if (!condition)
@@ -45,18 +52,22 @@ void check(bool condition, const char *message)
         std::exit(1);
     }
 }
-void status(Status result, StatusCode expected, const char *message)
+
+void status(Status result, StatusCode expected, const char* message)
 {
     check(result.code() == expected, message);
 }
-void zero(std::span<const std::byte> bytes, const char *message)
+
+void zero(std::span<const std::byte> bytes, const char* message)
 {
     for (auto byte : bytes)
+    {
         if (byte != std::byte{})
         {
             check(false, message);
             return;
         }
+    }
     check(true, message);
 }
 
@@ -64,15 +75,28 @@ void initialization_and_owner_checks()
 {
     Pool pool, other;
     View empty;
-    check(!empty.valid() && !empty.lower() && !empty.top() && !empty.owner_pid() && !empty.owner_tid(),
-          "default view is inert");
+    check(
+        !empty.valid() && !empty.lower() && !empty.top() && !empty.owner_pid() && !empty.owner_tid(),
+        "default view is inert"
+    );
     status(pool.reserve({1, 1}).status(), StatusCode::not_initialized, "uninitialized reserve denied");
     status(pool.activate({}), StatusCode::invalid_argument, "null arena rejected");
-    status(pool.activate(std::span(backing).first(backing.size() - 1)), StatusCode::invalid_argument, "short arena rejected");
-    status(pool.activate({backing.data() + 1, backing.size()}), StatusCode::invalid_argument, "misaligned arena rejected");
+    status(
+        pool.activate(std::span(backing).first(backing.size() - 1)),
+        StatusCode::invalid_argument,
+        "short arena rejected"
+    );
+    status(
+        pool.activate({backing.data() + 1, backing.size()}),
+        StatusCode::invalid_argument,
+        "misaligned arena rejected"
+    );
     const uptr wrapping = ~uptr{0} - Pool::page_size + 1;
-    status(pool.activate({reinterpret_cast<std::byte *>(wrapping), Pool::arena_bytes}), StatusCode::invalid_argument,
-           "wrapping arena rejected before touching it");
+    status(
+        pool.activate({reinterpret_cast<std::byte*>(wrapping), Pool::arena_bytes}),
+        StatusCode::invalid_argument,
+        "wrapping arena rejected before touching it"
+    );
     check(pool.accounting().backing_bytes == 0, "failed initialization does not publish backing");
     check(pool.activate(backing).ok() && other.activate(other_backing).ok(), "two separately backed pools initialize");
     status(pool.activate(backing), StatusCode::already_exists, "reinitialization cannot revive stale views");
@@ -82,42 +106,65 @@ void initialization_and_owner_checks()
     check(first.ok(), "reserve first owner");
     const Handle handle = first.value();
     const auto top = pool.top(handle, {1, 2});
-    check(top.ok() && top.value() == reinterpret_cast<uptr>(backing.data()) + Pool::canary_bytes + Pool::usable_bytes,
-          "inactive top query uses canonical bounds");
+    check(
+        top.ok() && top.value() == reinterpret_cast<uptr>(backing.data()) + Pool::canary_bytes + Pool::usable_bytes,
+        "inactive top query uses canonical bounds"
+    );
     check(pool.validate_inactive(handle, {1, 2}).ok(), "healthy inactive preflight succeeds");
     status(pool.reserve({1, 2}).status(), StatusCode::already_exists, "duplicate thread lease rejected");
     status(other.release(handle, {1, 2}), StatusCode::invalid_argument, "foreign pool handle rejected");
     status(pool.release(handle, {2, 2}), StatusCode::denied, "wrong PID cannot release lease");
     status(pool.release(handle, {1, 3}), StatusCode::denied, "wrong TID cannot release lease");
-    Handle bad = handle; bad.slot = Pool::capacity;
+    Handle bad = handle;
+    bad.slot = Pool::capacity;
     status(pool.release(bad, {1, 2}), StatusCode::invalid_argument, "invalid slot rejected");
-    bad = handle; ++bad.generation;
+    bad = handle;
+    ++bad.generation;
     status(pool.release(bad, {1, 2}), StatusCode::not_found, "forged generation rejected");
-    status(pool.activate_entry(handle, {1, 2}, ok::smp::max_cpus).status(), StatusCode::invalid_argument,
-           "out-of-range CPU rejected");
+    status(
+        pool.activate_entry(handle, {1, 2}, ok::smp::max_cpus).status(),
+        StatusCode::invalid_argument,
+        "out-of-range CPU rejected"
+    );
     status(pool.activate_entry(handle, {9, 2}, 0).status(), StatusCode::denied, "foreign activation denied");
     auto activated = pool.activate_entry(handle, {1, 2}, 0);
     check(activated.ok(), "activate owned lease");
     const View view = activated.value();
     check(view.valid() && view.owner_pid() == 1 && view.owner_tid() == 2, "view binds canonical owner");
-    check(view.lower() % Pool::page_size == 0 && view.top() % Pool::page_size == 0 &&
-          view.top() - view.lower() == Pool::usable_bytes, "view exposes full aligned 64 KiB stack");
+    check(
+        view.lower() % Pool::page_size == 0 && view.top() % Pool::page_size == 0
+            && view.top() - view.lower() == Pool::usable_bytes,
+        "view exposes full aligned 64 KiB stack"
+    );
     status(pool.validate_inactive(handle, {1, 2}), StatusCode::busy, "inactive preflight rejects active lease");
     status(pool.top(handle, {1, 2}).status(), StatusCode::busy, "inactive top query rejects active lease");
-    check(view.contains(view.lower()) && view.contains(view.top() - 1) && !view.contains(view.top()) &&
-          !view.contains(view.lower() - 1) && !view.contains(view.lower(), ~usize{0}), "capture range bounds checked");
+    check(
+        view.contains(view.lower()) && view.contains(view.top() - 1) && !view.contains(view.top())
+            && !view.contains(view.lower() - 1) && !view.contains(view.lower(), ~usize{0}),
+        "capture range bounds checked"
+    );
     status(pool.release(handle, {1, 2}), StatusCode::busy, "active stack cannot be wiped");
     status(pool.activate_entry(handle, {1, 2}, 0).status(), StatusCode::busy, "nested activation denied");
-    status(pool.activate_entry(handle, {1, 2}, 1).status(), StatusCode::busy, "active lease cannot run on a second CPU");
+    status(
+        pool.activate_entry(handle, {1, 2}, 1).status(),
+        StatusCode::busy,
+        "active lease cannot run on a second CPU"
+    );
     {
         auto second = pool.reserve({5, 6});
         check(second.ok(), "reserve a second CPU's lease");
         auto parallel = pool.activate_entry(second.value(), {5, 6}, 1);
         check(parallel.ok() && pool.accounting().active_slots == 2, "two CPUs hold one active lease each");
         check(pool.active_epoch(second.value(), {5, 6}, parallel.value()).ok(), "second CPU's view names its lease");
-        status(pool.deactivate_entry(second.value(), {5, 6}, 0), StatusCode::denied, "another CPU cannot deactivate it");
-        check(pool.deactivate_entry(second.value(), {5, 6}, 1).ok() && view.valid(),
-              "deactivating one CPU leaves the other active");
+        status(
+            pool.deactivate_entry(second.value(), {5, 6}, 0),
+            StatusCode::denied,
+            "another CPU cannot deactivate it"
+        );
+        check(
+            pool.deactivate_entry(second.value(), {5, 6}, 1).ok() && view.valid(),
+            "deactivating one CPU leaves the other active"
+        );
         check(pool.release(second.value(), {5, 6}).ok(), "release the second CPU's lease");
     }
     status(pool.deactivate_entry(handle, {1, 2}, 1), StatusCode::denied, "wrong CPU cannot deactivate");
@@ -131,16 +178,24 @@ void initialization_and_owner_checks()
     check(pool.release(handle, {1, 2}).ok(), "release inactive owned stack");
     status(pool.release(handle, {1, 2}), StatusCode::not_found, "double release rejected");
     auto reused = pool.reserve({3, 4});
-    check(reused.ok() && reused.value().slot == handle.slot && reused.value().generation != handle.generation,
-          "released slot reuse receives fresh generation");
-    status(pool.activate_entry(handle, {1, 2}, 0).status(), StatusCode::not_found, "stale handle cannot activate reused slot");
+    check(
+        reused.ok() && reused.value().slot == handle.slot && reused.value().generation != handle.generation,
+        "released slot reuse receives fresh generation"
+    );
+    status(
+        pool.activate_entry(handle, {1, 2}, 0).status(),
+        StatusCode::not_found,
+        "stale handle cannot activate reused slot"
+    );
     check(pool.release(reused.value(), {3, 4}).ok(), "release reused slot");
     zero(std::span(backing).first(Pool::slot_stride), "release wipes full slot including canaries");
     const auto accounting = pool.accounting();
-    check(accounting.leased_slots == 0 && accounting.active_slots == 0 && accounting.quarantined_slots == 0 &&
-          accounting.reservations == 3 && accounting.releases == 3 && accounting.activations == 3 &&
-          accounting.peak_slots == 2 && accounting.backing_bytes == Pool::arena_bytes,
-          "ownership and activation accounting remains exact");
+    check(
+        accounting.leased_slots == 0 && accounting.active_slots == 0 && accounting.quarantined_slots == 0
+            && accounting.reservations == 3 && accounting.releases == 3 && accounting.activations == 3
+            && accounting.peak_slots == 2 && accounting.backing_bytes == Pool::arena_bytes,
+        "ownership and activation accounting remains exact"
+    );
 }
 
 void capacity_and_storage()
@@ -152,26 +207,39 @@ void capacity_and_storage()
     for (usize i = 0; i < Pool::capacity; ++i)
     {
         const Owner owner{7, i + 1};
-        auto handle = pool.reserve(owner); check(handle.ok(), "reserve all 128 leases");
+        auto handle = pool.reserve(owner);
+        check(handle.ok(), "reserve all 128 leases");
         handles[i] = handle.value();
-        auto view = pool.activate_entry(handles[i], owner, 0); check(view.ok(), "activate each reserved lease");
+        auto view = pool.activate_entry(handles[i], owner, 0);
+        check(view.ok(), "activate each reserved lease");
         views[i] = view.value();
-        auto *bytes = reinterpret_cast<std::byte *>(view.value().lower());
+        auto* bytes = reinterpret_cast<std::byte*>(view.value().lower());
         zero({bytes, Pool::usable_bytes}, "new usable stack bytes are zero");
-        bytes[0] = std::byte{0x13}; bytes[Pool::usable_bytes - 1] = std::byte{0x37};
+        bytes[0] = std::byte{0x13};
+        bytes[Pool::usable_bytes - 1] = std::byte{0x37};
         if (i)
-            status(pool.activate_entry(handles[0], {7, 1}, 0).status(), StatusCode::busy,
-                   "only one active lease across owners");
+        {
+            status(
+                pool.activate_entry(handles[0], {7, 1}, 0).status(),
+                StatusCode::busy,
+                "only one active lease across owners"
+            );
+        }
         check(pool.deactivate_entry(handles[i], owner, 0).ok(), "complete each activation");
     }
     status(pool.reserve({9, 9}).status(), StatusCode::no_memory, "capacity exhaustion is explicit");
-    check(pool.accounting().leased_slots == 128 && pool.accounting().leased_usable_bytes == 8 * 1024 * 1024,
-          "canary backing charge distinct from usable stack bytes");
+    check(
+        pool.accounting().leased_slots == 128 && pool.accounting().leased_usable_bytes == 8 * 1024 * 1024,
+        "canary backing charge distinct from usable stack bytes"
+    );
     for (usize i = 0; i < Pool::capacity; ++i)
     {
         check(!views[i].valid(), "saved activation stays inactive");
         auto bytes = std::span(backing).subspan(i * Pool::slot_stride + Pool::canary_bytes, Pool::usable_bytes);
-        check(bytes.front() == std::byte{0x13} && bytes.back() == std::byte{0x37}, "disjoint leases preserve their bytes");
+        check(
+            bytes.front() == std::byte{0x13} && bytes.back() == std::byte{0x37},
+            "disjoint leases preserve their bytes"
+        );
         check(pool.release(handles[i], {7, i + 1}).ok(), "release all leases");
     }
     zero(backing, "full retirement wipes arena");
@@ -182,31 +250,62 @@ void guard_failure(bool suffix, unsigned path)
 {
     Pool pool;
     check(pool.activate(backing).ok(), "corruption arena initialization");
-    auto lease = pool.reserve({20, 21}); auto healthy = pool.reserve({20, 22});
+    auto lease = pool.reserve({20, 21});
+    auto healthy = pool.reserve({20, 22});
     check(lease.ok() && healthy.ok(), "two leases before corruption");
     View active;
     if (path == 1)
     {
         auto view = pool.activate_entry(lease.value(), {20, 21}, 0);
-        check(view.ok(), "activate before corruption"); active = view.value();
+        check(view.ok(), "activate before corruption");
+        active = view.value();
     }
     const usize index = suffix ? Pool::canary_bytes + Pool::usable_bytes + 731 : 511;
     backing[index] ^= std::byte{1};
     if (path == 1)
-        status(pool.deactivate_entry(lease.value(), {20, 21}, 0), StatusCode::fault, "deactivation detects canary corruption");
+    {
+        status(
+            pool.deactivate_entry(lease.value(), {20, 21}, 0),
+            StatusCode::fault,
+            "deactivation detects canary corruption"
+        );
+    }
     else if (path == 2)
-        status(pool.validate_inactive(lease.value(), {20, 21}), StatusCode::fault, "inactive preflight detects canary corruption");
+    {
+        status(
+            pool.validate_inactive(lease.value(), {20, 21}),
+            StatusCode::fault,
+            "inactive preflight detects canary corruption"
+        );
+    }
     else if (path == 3)
-        status(pool.activate_entry(lease.value(), {20, 21}, 0).status(), StatusCode::fault, "activation detects canary corruption");
+    {
+        status(
+            pool.activate_entry(lease.value(), {20, 21}, 0).status(),
+            StatusCode::fault,
+            "activation detects canary corruption"
+        );
+    }
     else
+    {
         status(pool.release(lease.value(), {20, 21}), StatusCode::fault, "release detects canary corruption");
-    check(!active.valid() && pool.accounting().active_slots == 0 && pool.accounting().quarantined_slots == 1,
-          "corruption revokes views but keeps quarantined backing owned");
+    }
+    check(
+        !active.valid() && pool.accounting().active_slots == 0 && pool.accounting().quarantined_slots == 1,
+        "corruption revokes views but keeps quarantined backing owned"
+    );
     status(pool.reserve({30, 31}).status(), StatusCode::fault, "corrupted pool does not issue new leases");
-    status(pool.activate_entry(healthy.value(), {20, 22}, 0).status(), StatusCode::fault, "corrupted pool cannot resume execution");
+    status(
+        pool.activate_entry(healthy.value(), {20, 22}, 0).status(),
+        StatusCode::fault,
+        "corrupted pool cannot resume execution"
+    );
     status(pool.release(lease.value(), {20, 21}), StatusCode::fault, "quarantined stack cannot be freed");
     check(pool.release(healthy.value(), {20, 22}).ok(), "unrelated healthy lease can still retire");
-    check(pool.accounting().leased_slots == 1 && pool.accounting().releases == 1, "quarantine accounting does not pretend to reclaim");
+    check(
+        pool.accounting().leased_slots == 1 && pool.accounting().releases == 1,
+        "quarantine accounting does not pretend to reclaim"
+    );
 }
 
 void counter_exhaustion()
@@ -221,7 +320,11 @@ void counter_exhaustion()
     auto view = pool.activate_entry(last.value(), {90, 91}, 0);
     check(view.ok(), "final activation epoch is usable");
     check(pool.deactivate_entry(last.value(), {90, 91}, 0).ok(), "final epoch can deactivate");
-    status(pool.activate_entry(last.value(), {90, 91}, 0).status(), StatusCode::overflow, "activation epoch never wraps");
+    status(
+        pool.activate_entry(last.value(), {90, 91}, 0).status(),
+        StatusCode::overflow,
+        "activation epoch never wraps"
+    );
     check(!view.value().valid(), "exhausted activation cannot revive old view");
     check(pool.release(last.value(), {90, 91}).ok(), "counter exhaustion still permits retirement");
 }
@@ -236,48 +339,66 @@ void concurrent_leases()
     check(pool.activate(backing).ok(), "race arena activation");
     std::atomic<u64> foreign{0}, activations{0};
     std::atomic<bool> done{false};
-    ok::test::race(5, [&](unsigned cpu) {
-        if (cpu == 5)
+    ok::test::race(
+        5,
+        [&](unsigned cpu)
         {
-            while (!done.load())
+            if (cpu == 5)
             {
-                const auto accounting = pool.accounting();
-                check(accounting.active_slots <= 4 && accounting.quarantined_slots == 0, "race accounting");
+                while (!done.load())
+                {
+                    const auto accounting = pool.accounting();
+                    check(accounting.active_slots <= 4 && accounting.quarantined_slots == 0, "race accounting");
+                }
+                return;
             }
-            return;
+            ok::test::Sequence random{cpu * 37u};
+            for (u64 round = 1; round <= 3000; ++round)
+            {
+                const Owner owner{cpu, round};
+                auto handle = pool.reserve(owner);
+                check(handle.ok(), "race reserve");
+                auto view = pool.activate_entry(handle.value(), owner, static_cast<u16>(cpu));
+                check(view.ok() && view.value().valid() && view.value().owner_tid() == round, "race activation");
+                auto* stack = reinterpret_cast<u64*>(view.value().top() - 64);
+                for (usize i = 0; i < 8; ++i)
+                {
+                    stack[i] = round * 8 + i + cpu;
+                }
+                if (random.next() % 3 == 0)
+                {
+                    std::this_thread::yield();
+                }
+                for (usize i = 0; i < 8; ++i)
+                {
+                    if (stack[i] != round * 8 + i + cpu)
+                    {
+                        ++foreign;
+                    }
+                }
+                check(pool.deactivate_entry(handle.value(), owner, static_cast<u16>(cpu)).ok(), "race deactivate");
+                check(pool.release(handle.value(), owner).ok(), "race release");
+                activations.fetch_add(1);
+            }
+            if (cpu == 4)
+            {
+                done.store(true);
+            }
         }
-        ok::test::Sequence random{cpu * 37u};
-        for (u64 round = 1; round <= 3000; ++round)
-        {
-            const Owner owner{cpu, round};
-            auto handle = pool.reserve(owner);
-            check(handle.ok(), "race reserve");
-            auto view = pool.activate_entry(handle.value(), owner, static_cast<u16>(cpu));
-            check(view.ok() && view.value().valid() && view.value().owner_tid() == round, "race activation");
-            auto *stack = reinterpret_cast<u64 *>(view.value().top() - 64);
-            for (usize i = 0; i < 8; ++i)
-                stack[i] = round * 8 + i + cpu;
-            if (random.next() % 3 == 0)
-                std::this_thread::yield();
-            for (usize i = 0; i < 8; ++i)
-                if (stack[i] != round * 8 + i + cpu)
-                    ++foreign;
-            check(pool.deactivate_entry(handle.value(), owner, static_cast<u16>(cpu)).ok(), "race deactivate");
-            check(pool.release(handle.value(), owner).ok(), "race release");
-            activations.fetch_add(1);
-        }
-        if (cpu == 4)
-            done.store(true);
-    });
+    );
     done.store(true);
     const auto accounting = pool.accounting();
-    check(foreign == 0 && accounting.leased_slots == 0 && accounting.active_slots == 0 &&
-              accounting.quarantined_slots == 0 && accounting.releases == activations.load(),
-          "race leases balance");
+    check(
+        foreign == 0 && accounting.leased_slots == 0 && accounting.active_slots == 0
+            && accounting.quarantined_slots == 0 && accounting.releases == activations.load(),
+        "race leases balance"
+    );
     zero(backing, "race leaves the arena clean");
     check(ok::test::lock_violations() == 0 && ok::test::lock_checks() == 0, "race lock order");
-    std::printf("kernel-entry-stack-pool race cpus=4 leases=%llu foreign=0\n",
-                static_cast<unsigned long long>(activations.load()));
+    std::printf(
+        "kernel-entry-stack-pool race cpus=4 leases=%llu foreign=0\n",
+        static_cast<unsigned long long>(activations.load())
+    );
 }
 #endif
 } // namespace

@@ -61,7 +61,9 @@ void NativeInstructions<Architecture::arm32>::restore_interrupts(uptr saved) noe
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__arm__)
     if ((saved & 0x80) == 0) // CPSR.I clear: IRQs were unmasked.
+    {
         asm volatile("cpsie i" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

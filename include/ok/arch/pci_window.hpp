@@ -31,31 +31,47 @@ struct PciDriverWindow
 
 inline constexpr u64 pci_driver_slot_size = 0x100000;
 
-template <Architecture A> [[nodiscard]] consteval PciDriverWindow pci_driver_window()
+template <Architecture A>
+[[nodiscard]] consteval PciDriverWindow pci_driver_window()
 {
     using enum Architecture;
     constexpr u64 size = 32 * pci_driver_slot_size;
     if constexpr (A == i386 || A == x86_64)
+    {
         return {0xe0000000, size};
+    }
     else if constexpr (A == loongarch64)
+    {
         return {0x50000000, size};
+    }
     else if constexpr (A == mips || A == mips64)
+    {
         return {0x10000000, size};
+    }
     else if constexpr (A == ppc)
+    {
         return {0xc0000000, size};
+    }
     else
+    {
         return {};
+    }
 }
 
 // Where a slot goes when firmware put another device over its place in the
 // window above; the size is 0 on the profiles that have no such place.
-template <Architecture A> [[nodiscard]] consteval PciDriverWindow pci_driver_spare_window()
+template <Architecture A>
+[[nodiscard]] consteval PciDriverWindow pci_driver_spare_window()
 {
     using enum Architecture;
     if constexpr (A == i386 || A == x86_64)
+    {
         return {0xf8000000, 32 * pci_driver_slot_size};
+    }
     else
+    {
         return {};
+    }
 }
 
 // The window of one slot on the configured profile, as the bus sees it (MIPS
@@ -64,7 +80,7 @@ template <Architecture A> [[nodiscard]] consteval PciDriverWindow pci_driver_spa
 {
     constexpr auto first = pci_driver_window<configured_architecture()>();
     constexpr auto second = pci_driver_spare_window<configured_architecture()>();
-    const auto &window = spare ? second : first;
+    const auto& window = spare ? second : first;
     return window.size != 0 && slot < 32 ? static_cast<uptr>(window.base + slot * pci_driver_slot_size) : 0;
 }
 

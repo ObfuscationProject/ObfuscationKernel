@@ -3,13 +3,13 @@
 namespace ok::arch
 {
 
-ArchOperations &configured_arch_operations()
+ArchOperations& configured_arch_operations()
 {
     static ArchOperations operations;
     return operations;
 }
 
-ArchOperations &arch_operations(Architecture architecture)
+ArchOperations& arch_operations(Architecture architecture)
 {
     if (!validate_architecture(architecture).ok())
     {

@@ -5,12 +5,23 @@
 
 using namespace ok;
 using namespace ok::abi::linux_user;
+
 namespace
 {
 usize checks{};
-#define CHECK(expression) do { ++checks; if (!(expression)) { std::fprintf(stderr, "chmod call check failed at %d\n", __LINE__); return false; } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expression))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "chmod call check failed at %d\n", __LINE__);                                         \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
-template <Profile P> bool profile()
+template <Profile P>
+bool profile()
 {
     using Adapter = ChmodCallAdapter<P>;
     using Result = fs::ModeChangeResult;
@@ -20,17 +31,24 @@ template <Profile P> bool profile()
     std::string_view text = "target";
     Status read_status;
     auto result = Result::applied();
-    auto read = [&](u64 pointer, FixedString<256> &path) {
-        ++reads; address = pointer;
+    auto read = [&](u64 pointer, FixedString<256>& path)
+    {
+        ++reads;
+        address = pointer;
         return read_status ? path.assign(text) : read_status;
     };
-    auto change = [&](ChmodRequest request, std::string_view name) {
-        ++changes; seen = request;
+    auto change = [&](ChmodRequest request, std::string_view name)
+    {
+        ++changes;
+        seen = request;
         if (!request.direct_fd && name != text)
+        {
             return Result::failure(Status::io_error("path callback mismatch"));
+        }
         return result;
     };
-    auto run = [&](ChmodCall call, std::span<const u64> words) {
+    auto run = [&](ChmodCall call, std::span<const u64> words)
+    {
         reads = changes = 0;
         return Adapter::execute(call, words, read, change);
     };
@@ -74,21 +92,26 @@ template <Profile P> bool profile()
     CHECK(run(ChmodCall::fchmod, descriptor) == -9);
     result = Result::applied();
     std::array<u64, 2> path{0x8000, 07777};
-    constexpr bool legacy = P == Profile::i386 || P == Profile::x86_64 || P == Profile::arm32 ||
-                            P == Profile::mips || P == Profile::mips64 || P == Profile::ppc;
+    constexpr bool legacy = P == Profile::i386 || P == Profile::x86_64 || P == Profile::arm32 || P == Profile::mips
+                            || P == Profile::mips64 || P == Profile::ppc;
     CHECK(run(ChmodCall::chmod, path) == (legacy ? 0 : -38));
     CHECK(reads == (legacy ? 1u : 0u) && changes == (legacy ? 1u : 0u));
     for (usize count = 0; count < 4; ++count)
+    {
         CHECK(run(ChmodCall::fchmodat2, {words.data(), count}) == -14 && reads == 0 && changes == 0);
+    }
     return true;
 }
-}
+} // namespace
 
 int main()
 {
-    if (!(profile<Profile::i386>() && profile<Profile::x86_64>() && profile<Profile::aarch64>() &&
-          profile<Profile::arm32>() && profile<Profile::rv64>() && profile<Profile::rv32>() &&
-          profile<Profile::loongarch64>() && profile<Profile::mips>() && profile<Profile::mips64>() && profile<Profile::ppc>()))
+    if (!(profile<Profile::i386>() && profile<Profile::x86_64>() && profile<Profile::aarch64>()
+          && profile<Profile::arm32>() && profile<Profile::rv64>() && profile<Profile::rv32>()
+          && profile<Profile::loongarch64>() && profile<Profile::mips>() && profile<Profile::mips64>()
+          && profile<Profile::ppc>()))
+    {
         return 1;
+    }
     std::printf("PASS CHMOD_CALL_MODEL checks=%zu profiles=10 user-execution=0 guest=0\n", checks);
 }

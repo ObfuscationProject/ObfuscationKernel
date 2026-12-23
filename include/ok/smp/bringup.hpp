@@ -13,7 +13,10 @@
 #include <atomic>
 #include <string_view>
 
-namespace ok { class Kernel; }
+namespace ok
+{
+class Kernel;
+} // namespace ok
 
 namespace ok::smp
 {
@@ -82,44 +85,53 @@ inline constinit void (*ipi_sender)(CpuId cpu, u64 hardware_id) noexcept {};
 inline constinit void (*ipi_wake)() noexcept {};
 } // namespace detail
 
-[[nodiscard]] inline CpuRecord &cpu_record(CpuId cpu) noexcept
+[[nodiscard]] inline CpuRecord& cpu_record(CpuId cpu) noexcept
 {
     return detail::records[cpu < max_cpus ? cpu : 0];
 }
+
 [[nodiscard]] inline usize discovered_cpus() noexcept
 {
     return detail::discovered.load(std::memory_order_acquire);
 }
+
 [[nodiscard]] inline u32 online_mask() noexcept
 {
     return detail::online.load(std::memory_order_acquire);
 }
+
 [[nodiscard]] constexpr usize cpu_count(u32 mask) noexcept
 {
     usize count = 0;
     for (; mask != 0; mask &= mask - 1)
+    {
         ++count;
+    }
     return count;
 }
+
 [[nodiscard]] inline usize online_cpus() noexcept
 {
     return cpu_count(online_mask());
 }
+
 [[nodiscard]] inline u32 started_mask() noexcept
 {
     return detail::started.load(std::memory_order_acquire);
 }
+
 [[nodiscard]] inline usize started_cpus() noexcept
 {
     return cpu_count(started_mask());
 }
-[[nodiscard]] const BringupReport &bringup_report() noexcept;
+
+[[nodiscard]] const BringupReport& bringup_report() noexcept;
 
 // Boot CPU, once: discover the CPUs, start every enabled secondary on its own
 // stack, check that each one receives an IPI, and print the OK_SMP hardware
 // line. A profile or machine that cannot start secondaries reports UP and
 // changes nothing else.
-Status start_secondary_cpus(Kernel &kernel);
+Status start_secondary_cpus(Kernel& kernel);
 
 // CPU hotplug of a started secondary (CPU 0 never leaves). The caller runs
 // on CPU 0 under the hotplug turn, holds no spin lock and is not `cpu`. A
@@ -135,12 +147,12 @@ Status start_secondary_cpus(Kernel &kernel);
 // per-CPU state and parks (x86: cli;hlt until INIT; aarch64: PSCI CPU_OFF;
 // rv64: the boot park loop). Returns once it parked, or fails after a timeout
 // with the CPU stopping. Nothing it could still touch is freed.
-Status stop_secondary_cpu(Kernel &kernel, CpuId cpu);
+Status stop_secondary_cpu(Kernel& kernel, CpuId cpu);
 // Restart: a parked CPU starts again on its own stack through the
 // architecture's start path (x86 repeats the TSC handshake), comes online with
 // its reported identity, rejoins the online mask and the scheduler, and must
 // answer one IPI.
-Status restart_secondary_cpu(Kernel &kernel, CpuId cpu);
+Status restart_secondary_cpu(Kernel& kernel, CpuId cpu);
 // Why the latest of those two calls failed, as a report token, empty after a
 // success; CPU 0 reads it right after the call. Stop: request, turn-busy,
 // not-online, mask-busy, scheduler, park-timeout, leave-fault. Restart:
@@ -157,7 +169,9 @@ struct HotplugStatistics
     usize failures{};
     CpuId cpu{};
 };
+
 [[nodiscard]] HotplugStatistics hotplug_statistics() noexcept;
+
 // A failed cycle of that test: its number (1-based), the step that failed
 // (stop, restart, or state: the CPU was not offline to restart) and that
 // step's status message. `cycle` is 0 while none failed.
@@ -167,6 +181,7 @@ struct HotplugFailure
     std::string_view phase{};
     std::string_view reason{};
 };
+
 // The first and the latest failed cycle.
 [[nodiscard]] HotplugFailure hotplug_failure(bool first) noexcept;
 // One pass of that test from CPU 0's kernel loop (kernel lock held, no record
@@ -176,8 +191,10 @@ void hotplug_test_pass() noexcept;
 inline void send_ipi(CpuId cpu, u32 reasons) noexcept
 {
     if (cpu >= max_cpus || (online_mask() & (u32{1} << cpu)) == 0 || detail::ipi_sender == nullptr)
+    {
         return;
-    auto &record = cpu_record(cpu);
+    }
+    auto& record = cpu_record(cpu);
     record.ipi_pending.fetch_or(reasons, std::memory_order_release);
     cpu_record(current_cpu()).ipis_sent.fetch_add(1, std::memory_order_relaxed);
     detail::ipi_sender(cpu, record.hardware_id);
@@ -188,7 +205,7 @@ inline void send_ipi(CpuId cpu, u32 reasons) noexcept
 inline u32 receive_ipi() noexcept
 {
     const auto cpu = current_cpu();
-    auto &record = cpu_record(cpu);
+    auto& record = cpu_record(cpu);
     const auto reasons = record.ipi_pending.exchange(0, std::memory_order_acquire);
     record.ipis_received.fetch_add(1, std::memory_order_release);
     // A publication's IPI (ok/arch/code_publication.hpp) and a kernel window
@@ -196,7 +213,9 @@ inline u32 receive_ipi() noexcept
     arch::synchronize_published_code();
     arch::synchronize_kernel_mappings();
     if (detail::ipi_wake != nullptr)
+    {
         detail::ipi_wake();
+    }
     return reasons;
 }
 
@@ -226,7 +245,7 @@ inline void local_tick() noexcept
 // that space.
 inline void begin_user(uptr root) noexcept
 {
-    auto &record = cpu_record(current_cpu());
+    auto& record = cpu_record(current_cpu());
     record.user_root.store(root, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_acq_rel);
     record.user_entries.fetch_add(1, std::memory_order_relaxed);
@@ -235,7 +254,7 @@ inline void begin_user(uptr root) noexcept
 
 inline void end_user() noexcept
 {
-    auto &record = cpu_record(current_cpu());
+    auto& record = cpu_record(current_cpu());
     record.user_root.store(0, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_release);
 }
@@ -248,9 +267,11 @@ inline void begin_kernel_window(uptr root) noexcept
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus)
+    {
         return;
-    auto &record = cpu_record(cpu);
-    auto &depth = detail::kernel_window_depth[cpu];
+    }
+    auto& record = cpu_record(cpu);
+    auto& depth = detail::kernel_window_depth[cpu];
     if (depth++ != 0)
     {
         // Widened before this window validates anything, with the same fence
@@ -263,8 +284,10 @@ inline void begin_kernel_window(uptr root) noexcept
         return;
     }
     record.kernel_root.store(root, std::memory_order_relaxed);
-    record.kernel_generation.store(record.kernel_generation.load(std::memory_order_relaxed) + 1,
-                                   std::memory_order_relaxed);
+    record.kernel_generation.store(
+        record.kernel_generation.load(std::memory_order_relaxed) + 1,
+        std::memory_order_relaxed
+    );
     set_cpu_mode(cpu, cpu_mode_window);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     detail::owner_add(evidence_cpus[cpu].kernel_windows);
@@ -274,13 +297,19 @@ inline void end_kernel_window() noexcept
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus || detail::kernel_window_depth[cpu] == 0)
+    {
         return;
+    }
     if (--detail::kernel_window_depth[cpu] != 0)
+    {
         return;
+    }
     clear_cpu_mode(cpu, cpu_mode_window);
-    auto &record = cpu_record(cpu);
-    record.kernel_generation.store(record.kernel_generation.load(std::memory_order_relaxed) + 1,
-                                   std::memory_order_release);
+    auto& record = cpu_record(cpu);
+    record.kernel_generation.store(
+        record.kernel_generation.load(std::memory_order_relaxed) + 1,
+        std::memory_order_release
+    );
 }
 
 [[nodiscard]] inline bool in_kernel_window() noexcept
@@ -291,17 +320,19 @@ inline void end_kernel_window() noexcept
 
 class KernelWindow final
 {
-  public:
+public:
     explicit KernelWindow(uptr root) noexcept
     {
         begin_kernel_window(root);
     }
+
     ~KernelWindow()
     {
         end_kernel_window();
     }
-    KernelWindow(const KernelWindow &) = delete;
-    KernelWindow &operator=(const KernelWindow &) = delete;
+
+    KernelWindow(const KernelWindow&) = delete;
+    KernelWindow& operator=(const KernelWindow&) = delete;
 };
 
 // Before a translation under `root` changes or its tables are freed, after
@@ -317,11 +348,15 @@ inline u32 quiesce_root(uptr root) noexcept
 {
     static_cast<void>(check_class_wait("quiesce_root under a spin lock"));
     if (lock_debug_holds_above(current_cpu(), LockRank::mm))
+    {
         detail::kernel_assert(&KernelCpu::depth_asserts, "quiesce_root above mm");
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const auto mask = online_mask();
     if ((mask & (mask - 1)) == 0)
+    {
         return 0;
+    }
     const auto self = current_cpu();
     std::array<u32, max_cpus> user_observed{};
     std::array<u32, max_cpus> kernel_observed{};
@@ -330,8 +365,10 @@ inline u32 quiesce_root(uptr root) noexcept
     for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
     {
         if (cpu == self || (mask & (u32{1} << cpu)) == 0)
+        {
             continue;
-        auto &record = cpu_record(cpu);
+        }
+        auto& record = cpu_record(cpu);
         const auto kernel = record.kernel_generation.load(std::memory_order_acquire);
         const auto kernel_root = record.kernel_root.load(std::memory_order_relaxed);
         if ((kernel & 1) != 0 && (root == 0 || kernel_root == 0 || kernel_root == root))
@@ -341,7 +378,9 @@ inline u32 quiesce_root(uptr root) noexcept
         }
         const auto generation = record.user_generation.load(std::memory_order_acquire);
         if ((generation & 1) == 0 || (root != 0 && record.user_root.load(std::memory_order_relaxed) != root))
+        {
             continue;
+        }
         user_observed[cpu] = generation;
         user_waiting |= u32{1} << cpu;
         send_ipi(cpu, ipi_kick);
@@ -353,7 +392,9 @@ inline u32 quiesce_root(uptr root) noexcept
         detail::owner_add(evidence_cpus[self < max_cpus ? self : 0].quiesce_rounds);
     }
     if (waited == 0)
+    {
         return 0;
+    }
     const SpinningScope spinning;
     while ((user_waiting | kernel_waiting) != 0)
     {
@@ -363,12 +404,16 @@ inline u32 quiesce_root(uptr root) noexcept
         for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
         {
             const auto bit = u32{1} << cpu;
-            if ((user_waiting & bit) != 0 &&
-                cpu_record(cpu).user_generation.load(std::memory_order_acquire) != user_observed[cpu])
+            if ((user_waiting & bit) != 0
+                && cpu_record(cpu).user_generation.load(std::memory_order_acquire) != user_observed[cpu])
+            {
                 user_waiting &= ~bit;
-            if ((kernel_waiting & bit) != 0 &&
-                cpu_record(cpu).kernel_generation.load(std::memory_order_acquire) != kernel_observed[cpu])
+            }
+            if ((kernel_waiting & bit) != 0
+                && cpu_record(cpu).kernel_generation.load(std::memory_order_acquire) != kernel_observed[cpu])
+            {
                 kernel_waiting &= ~bit;
+            }
         }
         serve_while_spinning();
         arch::ArchOperations{}.spin_pause();

@@ -1,9 +1,10 @@
-#include "ok/core/types.hpp"
-#include "ok/core/entry.hpp"
 #include "ok/interrupt/platform.hpp"
+
+#include "../../interrupt/console_ring.hpp"
+#include "ok/core/entry.hpp"
+#include "ok/core/types.hpp"
 #include "ok/driver/qemu_virt/ramfb.hpp"
 #include "ok/driver/qemu_virt/virtio_input.hpp"
-#include "../../interrupt/console_ring.hpp"
 
 namespace
 {
@@ -32,9 +33,9 @@ char pending_keyboard_input[3]{};
 ok::usize pending_keyboard_input_size = 0;
 ok::usize pending_keyboard_input_cursor = 0;
 
-volatile ok::u32 &mmio32(ok::uptr address)
+volatile ok::u32& mmio32(ok::uptr address)
 {
-    return *reinterpret_cast<volatile ok::u32 *>(address);
+    return *reinterpret_cast<volatile ok::u32*>(address);
 }
 
 void uart_write_char(char value)
@@ -49,15 +50,16 @@ void uart_write_char(char value)
     mmio32(uart_dr) = static_cast<ok::u32>(static_cast<unsigned char>(value));
 }
 
-void flush_virtio_mouse_motion(ok::i32 &dx, ok::i32 &dy, bool &changed)
+void flush_virtio_mouse_motion(ok::i32& dx, ok::i32& dy, bool& changed)
 {
     if (!changed)
     {
         return;
     }
     RamFb::move_pointer(dx, dy, virtio_mouse_left);
-    static_cast<void>(ok::ok_gui_mouse_position_event(RamFb::gui_pointer_x(), RamFb::gui_pointer_y(),
-                                                      virtio_mouse_left));
+    static_cast<void>(
+        ok::ok_gui_mouse_position_event(RamFb::gui_pointer_x(), RamFb::gui_pointer_y(), virtio_mouse_left)
+    );
     RamFb::redraw_pointer_after_gui_present();
     dx = 0;
     dy = 0;
@@ -66,8 +68,11 @@ void flush_virtio_mouse_motion(ok::i32 &dx, ok::i32 &dy, bool &changed)
 
 void poll_virtio_mouse()
 {
-    virtio_mouse.initialize(virtio_input_bases, sizeof(virtio_input_bases) / sizeof(virtio_input_bases[0]),
-                            ok::driver::qemu_virt::VirtioInputKind::mouse);
+    virtio_mouse.initialize(
+        virtio_input_bases,
+        sizeof(virtio_input_bases) / sizeof(virtio_input_bases[0]),
+        ok::driver::qemu_virt::VirtioInputKind::mouse
+    );
     ok::driver::qemu_virt::VirtioInputEvent event{};
     ok::i32 dx = 0;
     ok::i32 dy = 0;
@@ -93,14 +98,17 @@ void poll_virtio_mouse()
                 wheel += value;
             }
         }
-        else if (event.type == ok::driver::qemu_virt::input_event_key &&
-                 event.code == ok::driver::qemu_virt::input_button_left)
+        else if (
+            event.type == ok::driver::qemu_virt::input_event_key
+            && event.code == ok::driver::qemu_virt::input_button_left
+        )
         {
             flush_virtio_mouse_motion(dx, dy, changed);
             virtio_mouse_left = event.value != 0;
             RamFb::move_pointer(0, 0, virtio_mouse_left);
-            static_cast<void>(ok::ok_gui_mouse_position_event(RamFb::gui_pointer_x(), RamFb::gui_pointer_y(),
-                                                              virtio_mouse_left));
+            static_cast<void>(
+                ok::ok_gui_mouse_position_event(RamFb::gui_pointer_x(), RamFb::gui_pointer_y(), virtio_mouse_left)
+            );
             RamFb::redraw_pointer_after_gui_present();
         }
     }
@@ -137,8 +145,11 @@ int poll_virtio_keyboard()
     {
         return pending;
     }
-    virtio_keyboard.initialize(virtio_input_bases, sizeof(virtio_input_bases) / sizeof(virtio_input_bases[0]),
-                               ok::driver::qemu_virt::VirtioInputKind::keyboard);
+    virtio_keyboard.initialize(
+        virtio_input_bases,
+        sizeof(virtio_input_bases) / sizeof(virtio_input_bases[0]),
+        ok::driver::qemu_virt::VirtioInputKind::keyboard
+    );
     ok::driver::qemu_virt::VirtioInputEvent event{};
     while (virtio_keyboard.poll(event))
     {
@@ -189,9 +200,11 @@ int poll_virtio_keyboard()
             queue_keyboard_escape('B');
             return pop_pending_keyboard_input();
         }
-        const char value =
-            ok::driver::qemu_virt::map_linux_key_code(event.code, virtio_left_shift || virtio_right_shift,
-                                                      virtio_left_control || virtio_right_control);
+        const char value = ok::driver::qemu_virt::map_linux_key_code(
+            event.code,
+            virtio_left_shift || virtio_right_shift,
+            virtio_left_control || virtio_right_control
+        );
         if (value != 0)
         {
             return static_cast<unsigned char>(value);
@@ -202,24 +215,28 @@ int poll_virtio_keyboard()
 
 // Keyboard and mouse events arrive on their virtio-mmio lines; the loop reads
 // the queues only after an interrupt, until both are drained.
-void input_interrupt(void *device, ok::interrupt::IrqLine)
+void input_interrupt(void* device, ok::interrupt::IrqLine)
 {
-    static_cast<ok::driver::qemu_virt::VirtioInputDevice *>(device)->acknowledge();
+    static_cast<ok::driver::qemu_virt::VirtioInputDevice*>(device)->acknowledge();
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
 }
 
 // An absent device leaves nothing to poll; a present one needs its line.
-bool bind_input(ok::driver::qemu_virt::VirtioInputDevice &device, ok::driver::qemu_virt::VirtioInputKind kind)
+bool bind_input(ok::driver::qemu_virt::VirtioInputDevice& device, ok::driver::qemu_virt::VirtioInputKind kind)
 {
     if (!device.initialize(virtio_input_bases, sizeof(virtio_input_bases) / sizeof(virtio_input_bases[0]), kind))
+    {
         return true;
+    }
     const auto line = ok::interrupt::virtio_mmio_line((device.base() - virtio_input_bases[0]) / 0x200);
     return line && ok::interrupt::bind_platform_irq(line.value().line, line.value().trigger, input_interrupt, &device);
 }
 
 } // namespace
 
-extern "C" void ok_platform_console_init() {}
+extern "C" void ok_platform_console_init()
+{
+}
 
 extern "C" void ok_platform_console_write_char(char value)
 {
@@ -243,8 +260,13 @@ extern "C" void ok_platform_display_write_char(char value)
     RamFb::write_char(value);
 }
 
-extern "C" void ok_platform_display_gui_pixel(ok::u32 logical_width, ok::u32 logical_height, ok::u32 x, ok::u32 y,
-                                              ok::u32 color)
+extern "C" void ok_platform_display_gui_pixel(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    ok::u32 x,
+    ok::u32 y,
+    ok::u32 color
+)
 {
     RamFb::draw_gui_pixel(logical_width, logical_height, x, y, color);
 }
@@ -254,8 +276,12 @@ extern "C" void ok_platform_display_gui_frame_begin(ok::u32, ok::u32)
     RamFb::begin_gui_frame();
 }
 
-extern "C" void ok_platform_display_gui_frame(ok::u32 logical_width, ok::u32 logical_height, const ok::u32 *pixels,
-                                              ok::usize pixel_count)
+extern "C" void ok_platform_display_gui_frame(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    const ok::u32* pixels,
+    ok::usize pixel_count
+)
 {
     RamFb::draw_gui_frame(logical_width, logical_height, pixels, pixel_count);
 }
@@ -270,7 +296,9 @@ extern "C" void ok_platform_display_debug_marker()
     RamFb::draw_debug_marker();
 }
 
-extern "C" void ok_platform_debug_exit(ok::u32) {}
+extern "C" void ok_platform_debug_exit(ok::u32)
+{
+}
 
 extern "C" void ok_platform_halt()
 {
@@ -289,7 +317,9 @@ extern "C" int ok_platform_input_poll()
     poll_virtio_mouse();
     const int key = poll_virtio_keyboard();
     if (key >= 0)
+    {
         ok::interrupt::post_event(ok::interrupt::EventSource::input);
+    }
     return key;
 }
 
@@ -305,7 +335,9 @@ constinit ok::interrupt::ConsoleRing<256> uart_ring{};
 int read_uart()
 {
     if ((mmio32(uart_fr) & uart_fr_rxfe) != 0)
+    {
         return -1;
+    }
     return static_cast<int>(mmio32(uart_dr) & 0xffu);
 }
 
@@ -320,7 +352,8 @@ void quiet_uart(bool quiet)
     const auto mask = mmio32(uart_imsc);
     mmio32(uart_imsc) = quiet ? mask & ~uart_receive_interrupts : mask | uart_receive_interrupts;
 }
-void uart_interrupt(void *, ok::interrupt::IrqLine)
+
+void uart_interrupt(void*, ok::interrupt::IrqLine)
 {
     uart_ring.fill(read_uart, quiet_uart);
 }
@@ -328,17 +361,19 @@ void uart_interrupt(void *, ok::interrupt::IrqLine)
 
 extern "C" ok::Status ok_platform_bind_irqs()
 {
-    if (bind_input(virtio_keyboard, ok::driver::qemu_virt::VirtioInputKind::keyboard) &&
-        bind_input(virtio_mouse, ok::driver::qemu_virt::VirtioInputKind::mouse))
+    if (bind_input(virtio_keyboard, ok::driver::qemu_virt::VirtioInputKind::keyboard)
+        && bind_input(virtio_mouse, ok::driver::qemu_virt::VirtioInputKind::mouse))
     {
         ok::interrupt::drive_events(ok::interrupt::EventSource::input);
         // Events queued before the lines were bound.
         ok::interrupt::post_event(ok::interrupt::EventSource::input);
     }
-    if (auto status = ok::interrupt::bind_platform_irq(uart_irq, ok::interrupt::IrqTrigger::level, uart_interrupt,
-                                                       nullptr);
+    if (auto status =
+            ok::interrupt::bind_platform_irq(uart_irq, ok::interrupt::IrqTrigger::level, uart_interrupt, nullptr);
         !status.ok())
+    {
         return status;
+    }
     mmio32(uart_icr) = uart_receive_interrupts;
     mmio32(uart_imsc) = mmio32(uart_imsc) | uart_receive_interrupts;
     ok::interrupt::drive_events(ok::interrupt::EventSource::console);

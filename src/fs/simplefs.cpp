@@ -40,9 +40,9 @@ void write_le64(std::span<std::byte> data, usize offset, u64 value)
     write_le32(data, offset + 4, static_cast<u32>((value >> 32) & 0xffff'ffffull));
 }
 
-void clear_block(Block &block)
+void clear_block(Block& block)
 {
-    for (auto &byte : block)
+    for (auto& byte : block)
     {
         byte = std::byte{0};
     }
@@ -61,10 +61,13 @@ bool ranges_overlap(u32 left_start, u32 left_count, u32 right_start, u32 right_c
 
 } // namespace
 
-Status SimpleDiskFileSystem::format(driver::BlockDevice &device, std::string_view label)
+Status SimpleDiskFileSystem::format(driver::BlockDevice& device, std::string_view label)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     const auto geometry = device.geometry();
     if (geometry.block_size != driver::block_sector_size)
     {
@@ -116,10 +119,13 @@ Status SimpleDiskFileSystem::format(driver::BlockDevice &device, std::string_vie
     return Status::success();
 }
 
-Status SimpleDiskFileSystem::mount(driver::BlockDevice &device)
+Status SimpleDiskFileSystem::mount(driver::BlockDevice& device)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     device_ = &device;
     mounted_ = true;
     if (auto status = load_info(); !status.ok())
@@ -135,7 +141,10 @@ Status SimpleDiskFileSystem::mount(driver::BlockDevice &device)
 Result<SimpleFsInfo> SimpleDiskFileSystem::info() const
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (!mounted_)
     {
         return Status::not_initialized("SimpleFS is not mounted");
@@ -146,7 +155,10 @@ Result<SimpleFsInfo> SimpleDiskFileSystem::info() const
 Result<SimpleFsDirectoryListing> SimpleDiskFileSystem::list_root()
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -164,7 +176,7 @@ Result<SimpleFsDirectoryListing> SimpleDiskFileSystem::list_root()
         {
             continue;
         }
-        auto &out = listing.entries[listing.count++];
+        auto& out = listing.entries[listing.count++];
         if (auto status = out.name.assign(entry.value().name.view()); !status.ok())
         {
             return status;
@@ -186,7 +198,10 @@ Result<SimpleFsDirectoryListing> SimpleDiskFileSystem::list_root()
 Status SimpleDiskFileSystem::create(std::string_view path, NodeType type)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -233,7 +248,10 @@ Status SimpleDiskFileSystem::create(std::string_view path, NodeType type)
 Status SimpleDiskFileSystem::unlink(std::string_view path)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -258,7 +276,10 @@ Status SimpleDiskFileSystem::unlink(std::string_view path)
 Status SimpleDiskFileSystem::chmod(std::string_view path, u32 mode)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -281,7 +302,10 @@ Status SimpleDiskFileSystem::chmod(std::string_view path, u32 mode)
 Status SimpleDiskFileSystem::chown(std::string_view path, u32 uid, u32 gid)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -305,7 +329,10 @@ Status SimpleDiskFileSystem::chown(std::string_view path, u32 uid, u32 gid)
 Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const std::byte> data)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -352,8 +379,10 @@ Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const s
             {
                 block[i] = data[written + i];
             }
-            if (auto status = device_->write_blocks(start_block + block_index,
-                                                    std::span<const std::byte>(block.data(), block.size()));
+            if (auto status = device_->write_blocks(
+                    start_block + block_index,
+                    std::span<const std::byte>(block.data(), block.size())
+                );
                 !status.ok())
             {
                 return status;
@@ -372,7 +401,10 @@ Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const s
 Result<FileBuffer> SimpleDiskFileSystem::read_file(std::string_view path)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -402,8 +434,10 @@ Result<FileBuffer> SimpleDiskFileSystem::read_file(std::string_view path)
     usize copied = 0;
     for (u32 block_index = 0; block_index < entry.value().block_count && copied < out.size; ++block_index)
     {
-        if (auto status = device_->read_blocks(entry.value().start_block + block_index,
-                                               std::span<std::byte>(block.data(), block.size()));
+        if (auto status = device_->read_blocks(
+                entry.value().start_block + block_index,
+                std::span<std::byte>(block.data(), block.size())
+            );
             !status.ok())
         {
             return status;
@@ -422,7 +456,10 @@ Result<FileBuffer> SimpleDiskFileSystem::read_file(std::string_view path)
 Result<usize> SimpleDiskFileSystem::read_file_into(std::string_view path, std::span<std::byte> out)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -451,8 +488,10 @@ Result<usize> SimpleDiskFileSystem::read_file_into(std::string_view path, std::s
     const auto size = static_cast<usize>(entry.value().size);
     for (u32 block_index = 0; block_index < entry.value().block_count && copied < size; ++block_index)
     {
-        if (auto status = device_->read_blocks(entry.value().start_block + block_index,
-                                               std::span<std::byte>(block.data(), block.size()));
+        if (auto status = device_->read_blocks(
+                entry.value().start_block + block_index,
+                std::span<std::byte>(block.data(), block.size())
+            );
             !status.ok())
         {
             return status;
@@ -471,7 +510,10 @@ Result<usize> SimpleDiskFileSystem::read_file_into(std::string_view path, std::s
 Result<Metadata> SimpleDiskFileSystem::stat(std::string_view path)
 {
     const ProviderGuard guard(gate_);
-    if (!guard.status()) return guard.status();
+    if (!guard.status())
+    {
+        return guard.status();
+    }
     if (auto status = ensure_mounted(); !status.ok())
     {
         return status;
@@ -517,8 +559,7 @@ Result<SimpleDiskFileSystem::DiskEntry> SimpleDiskFileSystem::read_entry(usize i
     const auto byte_offset = index * simplefs_entry_size;
     const auto block_number = 1 + byte_offset / driver::block_sector_size;
     const auto block_offset = byte_offset % driver::block_sector_size;
-    if (auto status =
-            device_->read_blocks(block_number, std::span<std::byte>(block.data(), block.size()));
+    if (auto status = device_->read_blocks(block_number, std::span<std::byte>(block.data(), block.size()));
         !status.ok())
     {
         return status;
@@ -544,7 +585,7 @@ Result<SimpleDiskFileSystem::DiskEntry> SimpleDiskFileSystem::read_entry(usize i
         entry.link_count = entry.type == NodeType::directory ? 2u : 1u;
     }
 
-    const auto *name = reinterpret_cast<const char *>(block.data() + block_offset + 16);
+    const auto* name = reinterpret_cast<const char*>(block.data() + block_offset + 16);
     usize name_size = 0;
     while (name_size + 1 < simplefs_name_capacity && name[name_size] != '\0')
     {
@@ -557,7 +598,7 @@ Result<SimpleDiskFileSystem::DiskEntry> SimpleDiskFileSystem::read_entry(usize i
     return entry;
 }
 
-Status SimpleDiskFileSystem::write_entry(usize index, const DiskEntry &entry)
+Status SimpleDiskFileSystem::write_entry(usize index, const DiskEntry& entry)
 {
     if (index >= simplefs_max_entries)
     {
@@ -653,8 +694,8 @@ Result<u32> SimpleDiskFileSystem::allocate_extent(u32 required_blocks, usize ign
             {
                 return entry.status();
             }
-            if (entry.value().used &&
-                ranges_overlap(candidate, required_blocks, entry.value().start_block, entry.value().block_count))
+            if (entry.value().used
+                && ranges_overlap(candidate, required_blocks, entry.value().start_block, entry.value().block_count))
             {
                 collision = true;
                 break;
@@ -756,7 +797,7 @@ Status SimpleDiskFileSystem::load_info()
         return Status::invalid_argument("SimpleFS superblock does not match block device");
     }
 
-    const auto *label = reinterpret_cast<const char *>(block.data() + 24);
+    const auto* label = reinterpret_cast<const char*>(block.data() + 24);
     usize label_size = 0;
     while (label_size + 1 < simplefs_label_capacity && label[label_size] != '\0')
     {

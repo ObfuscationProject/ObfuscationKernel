@@ -1,5 +1,4 @@
 #include "ok/apps/shell.hpp"
-
 #include "ok/core/kernel.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "shell_private.hpp"
@@ -177,7 +176,7 @@ Status KernelDebugShell::command_simplefs(std::string_view args)
         }
         for (usize i = 0; i < listing.value().count; ++i)
         {
-            const auto &entry = listing.value().entries[i];
+            const auto& entry = listing.value().entries[i];
             if (auto status = append_node_type(entry.metadata.type); !status.ok())
             {
                 return status;

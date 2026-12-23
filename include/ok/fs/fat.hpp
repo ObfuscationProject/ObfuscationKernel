@@ -39,24 +39,25 @@ struct FatMountInfo
 
 class FatVolume final
 {
-  public:
+public:
     Status mount(std::span<const std::byte> image);
-    Status mount(driver::BlockDevice &device);
+    Status mount(driver::BlockDevice& device);
     [[nodiscard]] Result<FatMountInfo> info() const;
     Status read_sector(u64 sector, std::span<std::byte> out) const;
+
     [[nodiscard]] bool mounted() const
     {
         return mounted_;
     }
 
-  private:
+private:
     Status parse_boot_sector(std::span<const std::byte> sector);
     Status parse_fat32(std::span<const std::byte> sector);
     Status parse_exfat(std::span<const std::byte> sector);
 
     bool mounted_{false};
     std::span<const std::byte> image_{};
-    driver::BlockDevice *device_{nullptr};
+    driver::BlockDevice* device_{nullptr};
     FatMountInfo info_{};
     std::array<std::byte, fat_boot_sector_size> boot_sector_{};
 };

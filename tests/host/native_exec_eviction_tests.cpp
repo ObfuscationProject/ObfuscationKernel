@@ -13,82 +13,147 @@
 // (step_* below): its pick, its user entry through enter_unlocked (the kernel
 // lock released around a mock trap), the frozen check and put_prev, and the
 // dispatch of a kept syscall after the thaw.
+#include "native_clock_model.hpp"
+
 #include <atomic>
 #include <thread>
-#include "native_clock_model.hpp"
+
 namespace ok::user::native
 {
 struct SyscallOriginTestAccess
 {
-    static u16 &borrows(SyscallOrigins &table, memory::KernelEntryStackHandle lease)
-    { return table.records_[lease.slot].linux_udp_borrows; }
-    static smp::PerCpuSequence &images(SyscallOrigins &table) { return table.image_sequence_; }
-    static bool owns(SyscallOrigins &table, memory::KernelEntryStackHandle lease, u64 pid, u64 tid)
+    static u16& borrows(SyscallOrigins& table, memory::KernelEntryStackHandle lease)
     {
-        const auto &identity = table.records_[lease.slot].identity;
+        return table.records_[lease.slot].linux_udp_borrows;
+    }
+
+    static smp::PerCpuSequence& images(SyscallOrigins& table)
+    {
+        return table.image_sequence_;
+    }
+
+    static bool owns(SyscallOrigins& table, memory::KernelEntryStackHandle lease, u64 pid, u64 tid)
+    {
+        const auto& identity = table.records_[lease.slot].identity;
         return identity.lease == lease && identity.pid == pid && identity.tid == tid && identity.image != 0;
     }
-    static bool live(SyscallOrigins &table, memory::KernelEntryStackHandle lease)
-    { return table.records_[lease.slot].live || table.records_[lease.slot].bound; }
+
+    static bool live(SyscallOrigins& table, memory::KernelEntryStackHandle lease)
+    {
+        return table.records_[lease.slot].live || table.records_[lease.slot].bound;
+    }
 };
+
 struct VfsStatContinuationTestAccess
 {
-    template <typename Table> static smp::PerCpuSequence &images(Table &table) { return table.images_; }
+    template <typename Table>
+    static smp::PerCpuSequence& images(Table& table)
+    {
+        return table.images_;
+    }
 };
 } // namespace ok::user::native
+
 namespace console
 {
 std::array<char, 4096> text{};
 usize size{};
-std::string_view view() { return {text.data(), size}; }
+
+std::string_view view()
+{
+    return {text.data(), size};
+}
 } // namespace console
+
 extern "C" void ok_platform_console_write_char(char value)
 {
-    if (console::size < console::text.size()) console::text[console::size++] = value;
+    if (console::size < console::text.size())
+    {
+        console::text[console::size++] = value;
+    }
 }
+
 namespace
 {
 usize checks{};
-#define EXPECT(x) do { ++checks; CHECK(x); } while (false)
+#define EXPECT(x)                                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        CHECK(x);                                                                                                      \
+    } while (false)
 constexpr smp::CpuId other_cpu = 1;
 constexpr uptr path_address = hw::user_begin + 512;
 
 // A two-segment static native ELF for the configured architecture.
 std::array<std::byte, 4112> elf{};
+
 void put(usize offset, u64 value, usize bytes)
 {
-    for (usize i = 0; i < bytes; ++i) elf[offset + i] = static_cast<std::byte>(value >> (8 * i));
+    for (usize i = 0; i < bytes; ++i)
+    {
+        elf[offset + i] = static_cast<std::byte>(value >> (8 * i));
+    }
 }
+
 void make_elf()
 {
     const u16 machine = []
     {
         switch (arch::configured_arch_operations().architecture())
         {
-        case arch::Architecture::x86_64: return u16{0x3e};
-        case arch::Architecture::i386: return u16{0x03};
-        case arch::Architecture::aarch64: return u16{0xb7};
-        case arch::Architecture::arm32: return u16{0x28};
-        case arch::Architecture::rv64: case arch::Architecture::rv32: return u16{0xf3};
-        case arch::Architecture::mips: case arch::Architecture::mips64: return u16{0x08};
-        case arch::Architecture::ppc: return u16{0x14};
-        case arch::Architecture::loongarch64: return u16{0x102};
+            case arch::Architecture::x86_64:
+                return u16{0x3e};
+            case arch::Architecture::i386:
+                return u16{0x03};
+            case arch::Architecture::aarch64:
+                return u16{0xb7};
+            case arch::Architecture::arm32:
+                return u16{0x28};
+            case arch::Architecture::rv64:
+            case arch::Architecture::rv32:
+                return u16{0xf3};
+            case arch::Architecture::mips:
+            case arch::Architecture::mips64:
+                return u16{0x08};
+            case arch::Architecture::ppc:
+                return u16{0x14};
+            case arch::Architecture::loongarch64:
+                return u16{0x102};
         }
         return u16{0};
     }();
     const uptr base = hw::user_begin;
-    for (usize i = 0; i < 4; ++i) elf[i] = static_cast<std::byte>("\x7f" "ELF"[i]);
-    put(4, 2, 1); put(5, 1, 1); put(6, 1, 1);
-    put(16, 2, 2); put(18, machine, 2); put(20, 1, 4); put(24, base + 0x100, 8); put(32, 64, 8);
-    put(52, 64, 2); put(54, 56, 2); put(56, 2, 2);
-    const std::array<std::array<u64, 7>, 2> segments{{{5, 0, base, 512, 4096, 4096, 0},
-                                                       {6, 4096, base + 0x1000, 16, 4096, 4096, 0}}};
+    for (usize i = 0; i < 4; ++i)
+    {
+        elf[i] = static_cast<std::byte>("\x7f"
+                                        "ELF"[i]);
+    }
+    put(4, 2, 1);
+    put(5, 1, 1);
+    put(6, 1, 1);
+    put(16, 2, 2);
+    put(18, machine, 2);
+    put(20, 1, 4);
+    put(24, base + 0x100, 8);
+    put(32, 64, 8);
+    put(52, 64, 2);
+    put(54, 56, 2);
+    put(56, 2, 2);
+    const std::array<std::array<u64, 7>, 2> segments{
+        {{5, 0, base, 512, 4096, 4096, 0}, {6, 4096, base + 0x1000, 16, 4096, 4096, 0}}
+    };
     for (usize i = 0; i < segments.size(); ++i)
     {
         const usize at = 64 + i * 56;
-        put(at, 1, 4); put(at + 4, segments[i][0], 4); put(at + 8, segments[i][1], 8);
-        put(at + 16, segments[i][2], 8); put(at + 24, segments[i][2], 8); put(at + 32, segments[i][3], 8);
-        put(at + 40, segments[i][4], 8); put(at + 48, segments[i][5], 8);
+        put(at, 1, 4);
+        put(at + 4, segments[i][0], 4);
+        put(at + 8, segments[i][1], 8);
+        put(at + 16, segments[i][2], 8);
+        put(at + 24, segments[i][2], 8);
+        put(at + 32, segments[i][3], 8);
+        put(at + 40, segments[i][4], 8);
+        put(at + 48, segments[i][5], 8);
     }
     elf[256] = std::byte{0xc3};
 }
@@ -98,29 +163,49 @@ struct Group
     sched::ProcessId pid{};
     sched::ThreadId sibling{};
 };
-sched::ProcessControlBlock &process(Kernel &kernel, sched::ProcessId pid) { return *kernel.scheduler().find(pid); }
-sched::ThreadControlBlock &thread(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid)
-{ return *kernel.scheduler().find_thread(pid, tid); }
 
-Group create(Kernel &kernel)
+sched::ProcessControlBlock& process(Kernel& kernel, sched::ProcessId pid)
 {
-    native::Arguments arguments; CHECK(arguments.push_argv("image"));
-    auto image = native::load(kernel, "/image", arguments); CHECK(image);
-    auto made = kernel.scheduler().create_user_process("exec-eviction",
-        kernel.arch().make_user_context({image.value().frame.pc, image.value().frame.sp})); CHECK(made);
-    auto &p = process(kernel, made.value());
-    CHECK(native::prepare_native_thread(p.leader())); CHECK(native::install(p, image.value()));
-    auto sibling = kernel.scheduler().create_thread_prepared(p.pid(), p.leader().context, [](auto &created)
-        { created.native_active = true; return native::prepare_native_thread(created); });
+    return *kernel.scheduler().find(pid);
+}
+
+sched::ThreadControlBlock& thread(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
+{
+    return *kernel.scheduler().find_thread(pid, tid);
+}
+
+Group create(Kernel& kernel)
+{
+    native::Arguments arguments;
+    CHECK(arguments.push_argv("image"));
+    auto image = native::load(kernel, "/image", arguments);
+    CHECK(image);
+    auto made = kernel.scheduler().create_user_process(
+        "exec-eviction",
+        kernel.arch().make_user_context({image.value().frame.pc, image.value().frame.sp})
+    );
+    CHECK(made);
+    auto& p = process(kernel, made.value());
+    CHECK(native::prepare_native_thread(p.leader()));
+    CHECK(native::install(p, image.value()));
+    auto sibling = kernel.scheduler().create_thread_prepared(
+        p.pid(),
+        p.leader().context,
+        [](auto& created)
+        {
+            created.native_active = true;
+            return native::prepare_native_thread(created);
+        }
+    );
     CHECK(sibling);
     CHECK(kernel.scheduler().set_runnable(p.pid()));
     return {p.pid(), sibling.value()};
 }
 
 // What CPU `other_cpu` holds while it runs `tid` in user mode.
-void run_elsewhere(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid)
+void run_elsewhere(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
 {
-    auto &running = thread(kernel, pid, tid);
+    auto& running = thread(kernel, pid, tid);
     EXPECT(kernel.scheduler().mark_on_cpu(pid, tid, other_cpu));
     EXPECT(native::entry_stacks.activate_entry(running.entry_stack, {pid, tid}, other_cpu));
 }
@@ -132,43 +217,82 @@ void run_elsewhere(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid)
 // runs first under the kernel lock (another CPU's kill).
 class OtherCpu
 {
-  public:
-    OtherCpu(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, bool syscall = false,
-             void (*before_return)(Kernel &, sched::ProcessId) = nullptr, bool keep_lease = false)
-        : kernel_(kernel), pid_(pid), tid_(tid), syscall_(syscall), before_(before_return), keep_lease_(keep_lease),
-          cpu_([this] { run(); })
+public:
+    OtherCpu(
+        Kernel& kernel,
+        sched::ProcessId pid,
+        sched::ThreadId tid,
+        bool syscall = false,
+        void (*before_return)(Kernel&, sched::ProcessId) = nullptr,
+        bool keep_lease = false
+    )
+        : kernel_(kernel)
+        , pid_(pid)
+        , tid_(tid)
+        , syscall_(syscall)
+        , before_(before_return)
+        , keep_lease_(keep_lease)
+        , cpu_([this] { run(); })
     {
     }
-    ~OtherCpu() { join(); }
-    void release() { release_.store(true, std::memory_order_release); }
+
+    ~OtherCpu()
+    {
+        join();
+    }
+
+    void release()
+    {
+        release_.store(true, std::memory_order_release);
+    }
+
     void join()
     {
         release();
-        if (cpu_.joinable()) cpu_.join();
+        if (cpu_.joinable())
+        {
+            cpu_.join();
+        }
     }
-    [[nodiscard]] bool frozen_seen() const { return frozen_.load(std::memory_order_acquire); }
 
-  private:
+    [[nodiscard]] bool frozen_seen() const
+    {
+        return frozen_.load(std::memory_order_acquire);
+    }
+
+private:
     void run()
     {
         const smp::ScopedHostedCpu hosted{other_cpu};
         while (!release_.load(std::memory_order_acquire) && !kernel_.scheduler().frozen(pid_))
+        {
             std::this_thread::yield();
+        }
         smp::bkl_lock(); // The post-user relock (enter_unlocked).
-        if (before_) before_(kernel_, pid_);
-        auto &running = thread(kernel_, pid_, tid_);
-        if (!keep_lease_) CHECK(native::entry_stacks.deactivate_entry(running.entry_stack, {pid_, tid_}, other_cpu));
+        if (before_)
+        {
+            before_(kernel_, pid_);
+        }
+        auto& running = thread(kernel_, pid_, tid_);
+        if (!keep_lease_)
+        {
+            CHECK(native::entry_stacks.deactivate_entry(running.entry_stack, {pid_, tid_}, other_cpu));
+        }
         const bool frozen = smp::bkl_thread_frozen(pid_);
-        if (frozen && syscall_) running.syscall_pending = true;
+        if (frozen && syscall_)
+        {
+            running.syscall_pending = true;
+        }
         frozen_.store(frozen, std::memory_order_release);
         kernel_.scheduler().put_prev(other_cpu);
         smp::bkl_unlock();
     }
-    Kernel &kernel_;
+
+    Kernel& kernel_;
     sched::ProcessId pid_;
     sched::ThreadId tid_;
     bool syscall_;
-    void (*before_)(Kernel &, sched::ProcessId);
+    void (*before_)(Kernel&, sched::ProcessId);
     bool keep_lease_;
     std::atomic<bool> release_{false};
     std::atomic<bool> frozen_{false};
@@ -176,9 +300,10 @@ class OtherCpu
 };
 
 // The caller's step: under the kernel lock, as the step dispatches.
-i64 call(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller, u64 number, uptr argument, bool &complete)
+i64 call(Kernel& kernel, sched::ProcessId pid, sched::ThreadId caller, u64 number, uptr argument, bool& complete)
 {
-    EXPECT(kernel.scheduler().activate_thread(pid, caller)); EXPECT(kernel.posix().activate(pid));
+    EXPECT(kernel.scheduler().activate_thread(pid, caller));
+    EXPECT(kernel.posix().activate(pid));
     complete = true;
     console::size = 0;
     smp::bkl_lock();
@@ -187,31 +312,42 @@ i64 call(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller, u64 numbe
     smp::bkl_unlock();
     return result;
 }
-i64 exec(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller, bool &complete)
+
+i64 exec(Kernel& kernel, sched::ProcessId pid, sched::ThreadId caller, bool& complete)
 {
     return call(kernel, pid, caller, OK_SYS_EXECVE, path_address, complete);
 }
+
 // The old eviction report is gone: a quiesced exec takes no entry over.
-bool nothing_reported() { return console::view().find("OK_NATIVE_EXEC_EVICT") == std::string_view::npos; }
+bool nothing_reported()
+{
+    return console::view().find("OK_NATIVE_EXEC_EVICT") == std::string_view::npos;
+}
+
 // The new image's leader takes the exec caller's CPU (0) and is queued only
 // by that step's put_prev: picks take no kernel lock, so a leader queued
 // inside exec could start elsewhere before the exec finished.
-void step_queues_leader(Kernel &kernel, sched::ProcessId pid)
+void step_queues_leader(Kernel& kernel, sched::ProcessId pid)
 {
-    const auto &leader = process(kernel, pid).leader();
-    EXPECT(leader.state == sched::ProcessState::runnable && leader.on_cpu == 0 &&
-           leader.queued_cpu == sched::no_cpu && kernel.scheduler().current_tid(0) == pid);
+    const auto& leader = process(kernel, pid).leader();
+    EXPECT(
+        leader.state == sched::ProcessState::runnable && leader.on_cpu == 0 && leader.queued_cpu == sched::no_cpu
+        && kernel.scheduler().current_tid(0) == pid
+    );
     smp::bkl_lock(); // The exec's step still holds the kernel lock.
     kernel.scheduler().put_prev(0);
     smp::bkl_unlock();
-    EXPECT(leader.state == sched::ProcessState::runnable && leader.on_cpu == sched::no_cpu &&
-           leader.queued_cpu != sched::no_cpu && kernel.scheduler().current_tid(0) == 0);
+    EXPECT(
+        leader.state == sched::ProcessState::runnable && leader.on_cpu == sched::no_cpu
+        && leader.queued_cpu != sched::no_cpu && kernel.scheduler().current_tid(0) == 0
+    );
 }
+
 // A quiesced sibling is off its CPU with its frame, lease and pending call,
 // and is queued again once the group thawed.
-void thawed(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, uptr pc, bool pending)
+void thawed(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, uptr pc, bool pending)
 {
-    const auto &sibling = thread(kernel, pid, tid);
+    const auto& sibling = thread(kernel, pid, tid);
     EXPECT(!kernel.scheduler().frozen(pid) && kernel.scheduler().transition(pid) == sched::GroupTransition::none);
     EXPECT(sibling.on_cpu == sched::no_cpu && sibling.queued_cpu != sched::no_cpu);
     EXPECT(sibling.native_frame.pc == pc && sibling.syscall_pending == pending);
@@ -228,15 +364,24 @@ struct Snapshot
     smp::CpuId on_cpu{};
     memory::KernelEntryStackAccounting stacks{};
 };
-Snapshot snapshot(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid)
+
+Snapshot snapshot(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
 {
-    const auto &running = thread(kernel, pid, tid);
-    return {process(kernel, pid).resources().native_space, process(kernel, pid).record_count(), running.entry_stack,
-            running.native_frame.pc, running.kernel_stack_top, running.on_cpu, native::entry_stacks.accounting()};
+    const auto& running = thread(kernel, pid, tid);
+    return {
+        process(kernel, pid).resources().native_space,
+        process(kernel, pid).record_count(),
+        running.entry_stack,
+        running.native_frame.pc,
+        running.kernel_stack_top,
+        running.on_cpu,
+        native::entry_stacks.accounting()
+    };
 }
+
 // Nothing of the sibling or of the group changed but its placement: the
 // exec quiesced it and thawed the group again.
-void untouched(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, const Snapshot &before, bool running = true)
+void untouched(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, const Snapshot& before, bool running = true)
 {
     const auto after = snapshot(kernel, pid, tid);
     EXPECT(native::same_space(after.space, before.space) && after.threads == before.threads);
@@ -246,24 +391,29 @@ void untouched(Kernel &kernel, sched::ProcessId pid, sched::ThreadId tid, const 
     EXPECT(after.stacks.leased_slots == before.stacks.leased_slots);
     EXPECT(after.stacks.reservations == before.stacks.reservations && after.stacks.quarantined_slots == 0);
     EXPECT(!kernel.scheduler().frozen(pid) && thread(kernel, pid, tid).queued_cpu != sched::no_cpu);
-    if (running) EXPECT(native::runtime_status().ok() && native::started);
+    if (running)
+    {
+        EXPECT(native::runtime_status().ok() && native::started);
+    }
 }
 
-void retire(Kernel &kernel, sched::ProcessId pid)
+void retire(Kernel& kernel, sched::ProcessId pid)
 {
     native::release_process(kernel, pid);
-    EXPECT(kernel.scheduler().exit_process(pid, 0)); EXPECT(kernel.scheduler().reap_orphans());
+    EXPECT(kernel.scheduler().exit_process(pid, 0));
+    EXPECT(kernel.scheduler().reap_orphans());
 }
 
 // exec quiesces the group first (spec 4.8): every refusal comes after the
 // sibling left its CPU, and thaws the group. The sibling keeps its frame
 // and its trapped syscall, and is queued again; no user progress is lost.
-void refused_exec_thaws_sibling(Kernel &kernel)
+void refused_exec_thaws_sibling(Kernel& kernel)
 {
     const auto g = create(kernel);
     thread(kernel, g.pid, g.sibling).native_frame.pc = hw::user_begin + 0x123;
     bool complete{};
-    const auto refuse = [&](auto &&arm, auto &&disarm, bool keep_lease = false) {
+    const auto refuse = [&](auto&& arm, auto&& disarm, bool keep_lease = false)
+    {
         run_elsewhere(kernel, g.pid, g.sibling);
         const auto before = snapshot(kernel, g.pid, g.sibling);
         arm();
@@ -275,18 +425,26 @@ void refused_exec_thaws_sibling(Kernel &kernel)
         }
         disarm();
         if (keep_lease)
-            EXPECT(native::entry_stacks.deactivate_entry(thread(kernel, g.pid, g.sibling).entry_stack,
-                                                         {g.pid, g.sibling}, other_cpu));
+        {
+            EXPECT(
+                native::entry_stacks
+                    .deactivate_entry(thread(kernel, g.pid, g.sibling).entry_stack, {g.pid, g.sibling}, other_cpu)
+            );
+        }
         untouched(kernel, g.pid, g.sibling, before);
         thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, true);
         thread(kernel, g.pid, g.sibling).syscall_pending = false;
     };
     // Scheduler preflight: a prepared UNIX receive refuses exec.
-    refuse([&] { process(kernel, g.pid).resources().unix_receive_operations = 1; },
-           [&] { process(kernel, g.pid).resources().unix_receive_operations = 0; });
+    refuse(
+        [&] { process(kernel, g.pid).resources().unix_receive_operations = 1; },
+        [&] { process(kernel, g.pid).resources().unix_receive_operations = 0; }
+    );
     // Entry stack preparation: the caller's stack top disagrees with its lease.
-    refuse([&] { thread(kernel, g.pid, g.pid).kernel_stack_top ^= 16; },
-           [&] { thread(kernel, g.pid, g.pid).kernel_stack_top ^= 16; });
+    refuse(
+        [&] { thread(kernel, g.pid, g.pid).kernel_stack_top ^= 16; },
+        [&] { thread(kernel, g.pid, g.pid).kernel_stack_top ^= 16; }
+    );
     // A sibling whose lease is still active after the quiesce (a step that
     // did not deactivate it) refuses the commit's escrow.
     refuse([] {}, [] {}, true);
@@ -297,7 +455,7 @@ void refused_exec_thaws_sibling(Kernel &kernel)
 // the claimer's kick, while the caller holds the kernel lock (it is released
 // for the wait), and is erased by the commit. Its trapped execve, a second
 // exec of the group, stays pending and never runs (Linux de_thread).
-void exec_quiesces_sibling(Kernel &kernel)
+void exec_quiesces_sibling(Kernel& kernel)
 {
     const auto g = create(kernel);
     const auto old_space = process(kernel, g.pid).resources().native_space;
@@ -313,7 +471,7 @@ void exec_quiesces_sibling(Kernel &kernel)
         EXPECT(cpu.frozen_seen());
     }
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && p.leader().entry_stack == leader_lease);
     EXPECT(!native::same_space(old_space, p.resources().native_space));
     EXPECT(!kernel.scheduler().frozen(g.pid) && kernel.scheduler().transition(g.pid) == sched::GroupTransition::none);
@@ -326,7 +484,7 @@ void exec_quiesces_sibling(Kernel &kernel)
 
 // A sibling calls exec while the leader runs on CPU 1: the leader's lease
 // becomes the new image's, and the caller's is released.
-void exec_quiesces_leader(Kernel &kernel)
+void exec_quiesces_leader(Kernel& kernel)
 {
     const auto g = create(kernel);
     const auto leader_lease = thread(kernel, g.pid, g.pid).entry_stack;
@@ -340,7 +498,7 @@ void exec_quiesces_leader(Kernel &kernel)
         EXPECT(cpu.frozen_seen());
     }
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && p.leader().entry_stack == leader_lease);
     step_queues_leader(kernel, g.pid);
     EXPECT(native::entry_stacks.validate_inactive(leader_lease, {g.pid, g.pid}));
@@ -350,7 +508,7 @@ void exec_quiesces_leader(Kernel &kernel)
 }
 
 // Without a thread on another CPU nothing waits, as on one CPU.
-void exec_without_other_cpu(Kernel &kernel)
+void exec_without_other_cpu(Kernel& kernel)
 {
     const auto g = create(kernel);
     bool complete{};
@@ -362,11 +520,12 @@ void exec_without_other_cpu(Kernel &kernel)
 // Exit beats exec (spec 4.8): a kill from another CPU lands while the exec
 // claimer waits with the kernel lock released. The exec's commit check finds
 // the pending exit, and the caller exits the group in place of the exec.
-void kill_from_other_cpu(Kernel &kernel, sched::ProcessId pid)
+void kill_from_other_cpu(Kernel& kernel, sched::ProcessId pid)
 {
     native::request_group_exit(kernel, pid, {0, 9});
 }
-void exit_beats_exec(Kernel &kernel)
+
+void exit_beats_exec(Kernel& kernel)
 {
     const auto g = create(kernel);
     const auto old_space = process(kernel, g.pid).resources().native_space;
@@ -379,10 +538,13 @@ void exit_beats_exec(Kernel &kernel)
         EXPECT(cpu.frozen_seen());
     }
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.state() == sched::ProcessState::zombie && p.wait_status() == 9);
     EXPECT(!p.resources().native_space.root && !native::same_space(old_space, p.resources().native_space));
-    for (const auto &member : p.thread_records()) EXPECT(!member.entry_stack.pool && !member.native_active);
+    for (const auto& member : p.thread_records())
+    {
+        EXPECT(!member.entry_stack.pool && !member.native_active);
+    }
     EXPECT(native::entry_stacks.accounting().active_slots == 0 && kernel.scheduler().current_tid(other_cpu) == 0);
     EXPECT(kernel.scheduler().reap_orphans());
 }
@@ -390,7 +552,7 @@ void exit_beats_exec(Kernel &kernel)
 // exit_group with a sibling in user mode on CPU 1 (spec 4.8): the caller
 // claims exit and waits with the kernel lock released; the sibling's frozen
 // check takes it off its CPU, and the group retires every lease.
-void exit_group_quiesces_sibling(Kernel &kernel)
+void exit_group_quiesces_sibling(Kernel& kernel)
 {
     const auto g = create(kernel);
     run_elsewhere(kernel, g.pid, g.sibling);
@@ -402,9 +564,12 @@ void exit_group_quiesces_sibling(Kernel &kernel)
         EXPECT(cpu.frozen_seen());
     }
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.state() == sched::ProcessState::zombie && p.exit_code() == 5);
-    for (const auto &member : p.thread_records()) EXPECT(!member.entry_stack.pool && !member.native_active);
+    for (const auto& member : p.thread_records())
+    {
+        EXPECT(!member.entry_stack.pool && !member.native_active);
+    }
     EXPECT(native::entry_stacks.accounting().active_slots == 0 && kernel.scheduler().current_tid(other_cpu) == 0);
     EXPECT(kernel.scheduler().reap_orphans());
 }
@@ -416,25 +581,32 @@ void exit_group_quiesces_sibling(Kernel &kernel)
 // sibling's call finishes, its step's put_prev takes it off CPU 1 and the
 // exit completes. Holding the gate across the wait would leave CPU 1
 // spinning for it and the quiesce waiting for CPU 1.
-void exit_group_releases_signal_gate(Kernel &kernel)
+void exit_group_releases_signal_gate(Kernel& kernel)
 {
     const auto g = create(kernel);
     run_elsewhere(kernel, g.pid, g.sibling);
     std::atomic<bool> gated{false};
-    std::thread cpu([&] {
-        const smp::ScopedHostedCpu hosted{other_cpu};
-        while (!kernel.scheduler().frozen(g.pid)) std::this_thread::yield();
+    std::thread cpu(
+        [&]
         {
-            // The free signal call, as the step dispatches it: no kernel lock.
-            const native::SignalHold signals;
-            EXPECT(native::signal_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
-            gated.store(true, std::memory_order_release);
+            const smp::ScopedHostedCpu hosted{other_cpu};
+            while (!kernel.scheduler().frozen(g.pid))
+            {
+                std::this_thread::yield();
+            }
+            {
+                // The free signal call, as the step dispatches it: no kernel lock.
+                const native::SignalHold signals;
+                EXPECT(native::signal_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
+                gated.store(true, std::memory_order_release);
+            }
+            auto& running = thread(kernel, g.pid, g.sibling);
+            CHECK(native::entry_stacks.deactivate_entry(running.entry_stack, {g.pid, g.sibling}, other_cpu));
+            kernel.scheduler().put_prev(other_cpu);
         }
-        auto &running = thread(kernel, g.pid, g.sibling);
-        CHECK(native::entry_stacks.deactivate_entry(running.entry_stack, {g.pid, g.sibling}, other_cpu));
-        kernel.scheduler().put_prev(other_cpu);
-    });
-    EXPECT(kernel.scheduler().activate_thread(g.pid, g.pid)); EXPECT(kernel.posix().activate(g.pid));
+    );
+    EXPECT(kernel.scheduler().activate_thread(g.pid, g.pid));
+    EXPECT(kernel.posix().activate(g.pid));
     bool complete = true;
     smp::bkl_lock();
     i64 result{};
@@ -449,7 +621,7 @@ void exit_group_releases_signal_gate(Kernel &kernel)
     cpu.join();
     EXPECT(result == 0 && !complete && gated.load());
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.state() == sched::ProcessState::zombie && p.exit_code() == 6);
     EXPECT(native::entry_stacks.accounting().active_slots == 0 && kernel.scheduler().current_tid(other_cpu) == 0);
     EXPECT(kernel.scheduler().reap_orphans());
@@ -460,8 +632,13 @@ void exit_group_releases_signal_gate(Kernel &kernel)
 // scheduler commit: exec returns without writing the caller's frame. Nothing
 // was committed: the quiesced sibling is thawed with its frame, the group is
 // as it was.
-void expect_stopped(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller, bool elsewhere,
-                    sched::ThreadId sibling)
+void expect_stopped(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool elsewhere,
+    sched::ThreadId sibling
+)
 {
     const auto space = process(kernel, pid).resources().native_space;
     const auto threads = process(kernel, pid).record_count();
@@ -476,7 +653,9 @@ void expect_stopped(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller
         EXPECT(cpu.frozen_seen());
     }
     else
+    {
         EXPECT(exec(kernel, pid, caller, complete) == 0 && !complete && nothing_reported());
+    }
     EXPECT(!native::runtime_status().ok() && !native::started);
     EXPECT(native::same_space(process(kernel, pid).resources().native_space, space));
     EXPECT(process(kernel, pid).record_count() == threads && thread(kernel, pid, caller).native_frame.pc == pc);
@@ -484,37 +663,38 @@ void expect_stopped(Kernel &kernel, sched::ProcessId pid, sched::ThreadId caller
     native::runtime_failure = Status::success();
     native::started = true;
 }
-void breach_after_quiesce_stops(Kernel &kernel)
+
+void breach_after_quiesce_stops(Kernel& kernel)
 {
     const auto g = create(kernel);
     thread(kernel, g.pid, g.sibling).native_frame.pc = hw::user_begin + 0x123;
     const auto leader_lease = thread(kernel, g.pid, g.pid).entry_stack;
     // A futex wait whose object no longer resolves (cancel_futex).
-    auto &futex = native::futex_waits.back();
+    auto& futex = native::futex_waits.back();
     futex = {g.pid, g.sibling, {&native::futex_objects, 0, 0, ~u64{0}}};
     expect_stopped(kernel, g.pid, g.pid, true, g.sibling);
     thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, false);
     futex = {};
     // A native UDP receive whose object no longer resolves.
-    auto &udp = native::native_udp_receive_waits.back();
+    auto& udp = native::native_udp_receive_waits.back();
     udp = {g.pid, g.sibling, {&native::native_udp_receive_objects, 0, 0, ~u64{0}}};
     expect_stopped(kernel, g.pid, g.pid, true, g.sibling);
     thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, false);
     udp = {};
     // A live Linux UDP borrow on the new leader's syscall origin record.
-    auto &borrows = native::SyscallOriginTestAccess::borrows(native::syscall_origins, leader_lease);
+    auto& borrows = native::SyscallOriginTestAccess::borrows(native::syscall_origins, leader_lease);
     borrows = 1;
     expect_stopped(kernel, g.pid, g.pid, true, g.sibling);
     thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, false);
     borrows = 0;
     // Exhausted syscall origin and VFS continuation image sequences.
     // (The sequences are per CPU: the calling CPU's count is exhausted.)
-    auto &origin_images = native::SyscallOriginTestAccess::images(native::syscall_origins);
+    auto& origin_images = native::SyscallOriginTestAccess::images(native::syscall_origins);
     const auto origin_saved = origin_images.exchange_count(smp::PerCpuSequence::limit);
     expect_stopped(kernel, g.pid, g.pid, true, g.sibling);
     thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, false);
     origin_images.exchange_count(origin_saved);
-    auto &vfs_images = native::VfsStatContinuationTestAccess::images(native::vfs_continuations);
+    auto& vfs_images = native::VfsStatContinuationTestAccess::images(native::vfs_continuations);
     const auto vfs_saved = vfs_images.exchange_count(smp::PerCpuSequence::limit);
     expect_stopped(kernel, g.pid, g.pid, true, g.sibling);
     thawed(kernel, g.pid, g.sibling, hw::user_begin + 0x123, false);
@@ -530,11 +710,18 @@ void breach_after_quiesce_stops(Kernel &kernel)
 // lease is left for the new leader. The sibling on the other CPU was
 // quiesced and is thawed with its frame; once a lease is free the same exec
 // quiesces it again and succeeds.
-void leaseless_leader_exec(Kernel &kernel)
+void leaseless_leader_exec(Kernel& kernel)
 {
     const auto g = create(kernel);
-    auto caller = kernel.scheduler().create_thread_prepared(g.pid, thread(kernel, g.pid, g.pid).context,
-        [](auto &created) { created.native_active = true; return native::prepare_native_thread(created); });
+    auto caller = kernel.scheduler().create_thread_prepared(
+        g.pid,
+        thread(kernel, g.pid, g.pid).context,
+        [](auto& created)
+        {
+            created.native_active = true;
+            return native::prepare_native_thread(created);
+        }
+    );
     EXPECT(caller);
     EXPECT(native::retire_native_thread(thread(kernel, g.pid, g.pid)));
     EXPECT(kernel.scheduler().exit_thread(g.pid, g.pid));
@@ -548,7 +735,10 @@ void leaseless_leader_exec(Kernel &kernel)
     for (; held < holds.size(); ++held)
     {
         auto reserved = native::entry_stacks.reserve({1000 + held, 1000 + held});
-        if (!reserved) break;
+        if (!reserved)
+        {
+            break;
+        }
         holds[held] = reserved.value();
     }
     EXPECT(held && native::entry_stacks.accounting().leased_slots == memory::KernelEntryStackPool::capacity);
@@ -563,7 +753,10 @@ void leaseless_leader_exec(Kernel &kernel)
     }
     untouched(kernel, g.pid, g.sibling, full);
     EXPECT(native::entry_stacks.accounting().releases == full.stacks.releases);
-    for (usize i = 0; i < held; ++i) EXPECT(native::entry_stacks.release(holds[i], {1000 + i, 1000 + i}));
+    for (usize i = 0; i < held; ++i)
+    {
+        EXPECT(native::entry_stacks.release(holds[i], {1000 + i, 1000 + i}));
+    }
     EXPECT(native::entry_stacks.accounting().leased_slots == leased);
     run_elsewhere(kernel, g.pid, g.sibling);
     {
@@ -573,23 +766,26 @@ void leaseless_leader_exec(Kernel &kernel)
         EXPECT(cpu.frozen_seen());
     }
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && p.leader().entry_stack.pool);
     EXPECT(p.leader().entry_stack != sibling_lease && p.leader().entry_stack != caller_lease);
     // The revived leader is queued: nothing else would select the new image.
     step_queues_leader(kernel, g.pid);
     EXPECT(!native::entry_stacks.validate_inactive(sibling_lease, {g.pid, g.sibling}));
     EXPECT(!native::entry_stacks.validate_inactive(caller_lease, {g.pid, caller.value()}));
-    EXPECT(native::entry_stacks.accounting().active_slots == 0 &&
-           native::entry_stacks.accounting().leased_slots == leased - 1);
+    EXPECT(
+        native::entry_stacks.accounting().active_slots == 0
+        && native::entry_stacks.accounting().leased_slots == leased - 1
+    );
     static_cast<void>(before);
     retire(kernel, g.pid);
 }
+
 // The leader waits in a CPU hotplug write when a sibling calls exec. The
 // leader's TCB, lease and wait ticket carry over to the new image, so its
 // request goes with the old image: the new image never sees its result. The
 // new image's only thread keeps the caller's affinity, not the leader's.
-void exec_drops_leader_hotplug_request(Kernel &kernel)
+void exec_drops_leader_hotplug_request(Kernel& kernel)
 {
     // CPU 1 is online for the service's checks.
     smp::cpu_record(1).state.store(static_cast<u8>(smp::CpuState::online));
@@ -600,11 +796,12 @@ void exec_drops_leader_hotplug_request(Kernel &kernel)
     std::memcpy(mock::memory.data() + (text - hw::user_begin), "0\n", 2);
     const auto before = smp::hotplug::statistics();
     // The process's activation picks a thread; then the leader is made current.
-    EXPECT(kernel.posix().activate(g.pid)); EXPECT(kernel.scheduler().activate_thread(g.pid, g.pid));
+    EXPECT(kernel.posix().activate(g.pid));
+    EXPECT(kernel.scheduler().activate_thread(g.pid, g.pid));
     EXPECT(kernel.scheduler().current_tid(0) == g.pid);
     bool complete = true;
     EXPECT(native::cpu_control_write(kernel, g.pid, 1, text, 2, complete) == 0 && !complete);
-    const auto &leader = thread(kernel, g.pid, g.pid);
+    const auto& leader = thread(kernel, g.pid, g.pid);
     const auto ticket = leader.wait_registration.ticket();
     EXPECT(leader.state == sched::ProcessState::blocked && leader.wait_reason == sched::ThreadWaitReason::cpu_hotplug);
     EXPECT(leader.wait_registration.pending(ticket) && smp::hotplug::pending() == 1);
@@ -614,7 +811,7 @@ void exec_drops_leader_hotplug_request(Kernel &kernel)
     EXPECT(kernel.posix().activate(0));
     EXPECT(exec(kernel, g.pid, g.sibling, complete) == 0 && !complete && nothing_reported());
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid);
     EXPECT(p.leader().wait_registration.ticket() == ticket && !p.leader().wait_registration.active());
     // The parked leader carries the new image: nothing but its queue entry
@@ -639,7 +836,7 @@ void exec_drops_leader_hotplug_request(Kernel &kernel)
 // thread of the group on CPU 1 the kill sets the pending exit that thread
 // applies at its next pick, and returns at once too; a group none of whose
 // threads is on a CPU ends at once, under CPU 0's claim.
-void kill_never_waits(Kernel &kernel)
+void kill_never_waits(Kernel& kernel)
 {
     smp::detail::online.store(0x3);
     const auto g = create(kernel);
@@ -702,53 +899,75 @@ void kill_never_waits(Kernel &kernel)
 // put_prev takes the thread off the CPU.
 std::atomic<bool> in_user{false};
 std::atomic<sched::ProcessId> hold_pid{0};
-void hold_in_user(hw::AddressSpace &, hw::UserFrame &, const hw::KernelEntryStackView &)
+
+void hold_in_user(hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&)
 {
     in_user.store(true, std::memory_order_release);
     if (const auto pid = hold_pid.load(std::memory_order_acquire))
-        while (!native::runtime_kernel->scheduler().frozen(pid)) std::this_thread::yield();
+    {
+        while (!native::runtime_kernel->scheduler().frozen(pid))
+        {
+            std::this_thread::yield();
+        }
+    }
 }
-bool step_on_other_cpu(Kernel &kernel)
+
+bool step_on_other_cpu(Kernel& kernel)
 {
     bool stepped{};
-    std::thread cpu([&] {
-        const smp::ScopedHostedCpu hosted{other_cpu};
-        smp::bkl_lock();
-        stepped = native::step(kernel);
-        smp::bkl_unlock();
-    });
+    std::thread cpu(
+        [&]
+        {
+            const smp::ScopedHostedCpu hosted{other_cpu};
+            smp::bkl_lock();
+            stepped = native::step(kernel);
+            smp::bkl_unlock();
+        }
+    );
     cpu.join();
     return stepped;
 }
+
 // The sibling may run only on CPU 1 and the caller only on CPU 0; the
 // sibling's entry is in CPU 1's queue.
-void confine(Kernel &kernel, const Group &g)
+void confine(Kernel& kernel, const Group& g)
 {
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     kernel.scheduler().store_thread_affinity(p, thread(kernel, g.pid, g.pid), 0x1);
     kernel.scheduler().store_thread_affinity(p, thread(kernel, g.pid, g.sibling), 0x2);
     for (const smp::CpuId cpu : {smp::CpuId{0}, other_cpu})
-        while (kernel.scheduler().dequeue_thread(cpu)) {}
+    {
+        while (kernel.scheduler().dequeue_thread(cpu))
+        {
+        }
+    }
     EXPECT(kernel.scheduler().enqueue_thread(g.pid, g.sibling));
     EXPECT(kernel.scheduler().enqueue_thread(g.pid, g.pid));
     EXPECT(thread(kernel, g.pid, g.sibling).queued_cpu == other_cpu);
 }
+
 constexpr uptr sibling_pc = hw::user_begin + 0x123;
 constexpr uptr untouched_result = 0x5a5a;
+
 bool mips_profile()
 {
     const auto architecture = arch::configured_arch_operations().architecture();
     return architecture == arch::Architecture::mips || architecture == arch::Architecture::mips64;
 }
+
 hw::Trap trap_of(hw::TrapKind kind)
 {
     // On MIPS the syscall sits in a branch delay slot (Cause.BD, ExcCode 8).
-    if (kind == hw::TrapKind::syscall && mips_profile()) return {kind, 8, (8u << 2) | 0x80000000u};
+    if (kind == hw::TrapKind::syscall && mips_profile())
+    {
+        return {kind, 8, (8u << 2) | 0x80000000u};
+    }
     return {kind, 256};
 }
+
 // Runs the sibling's step on CPU 1 while the caller's exec runs on CPU 0
 // holding the kernel lock; returns the exec's result.
-i64 exec_against_step(Kernel &kernel, const Group &g, bool &complete)
+i64 exec_against_step(Kernel& kernel, const Group& g, bool& complete)
 {
     in_user.store(false);
     hold_pid.store(g.pid);
@@ -756,13 +975,19 @@ i64 exec_against_step(Kernel &kernel, const Group &g, bool &complete)
     i64 result{};
     {
         bool stepped{};
-        std::thread cpu([&] {
-            const smp::ScopedHostedCpu hosted{other_cpu};
-            smp::bkl_lock();
-            stepped = native::step(kernel);
-            smp::bkl_unlock();
-        });
-        while (!in_user.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::thread cpu(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{other_cpu};
+                smp::bkl_lock();
+                stepped = native::step(kernel);
+                smp::bkl_unlock();
+            }
+        );
+        while (!in_user.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
         result = exec(kernel, g.pid, g.pid, complete);
         cpu.join();
         EXPECT(stepped);
@@ -778,11 +1003,11 @@ i64 exec_against_step(Kernel &kernel, const Group &g, bool &complete)
 // and the thaw queued the sibling on CPU 1. Its next step dispatches the
 // kept syscall exactly once, as the trap it was, without entering user mode;
 // after any other trap it enters user mode again.
-void step_frozen_sibling_thaws(Kernel &kernel, hw::TrapKind kind)
+void step_frozen_sibling_thaws(Kernel& kernel, hw::TrapKind kind)
 {
     const auto g = create(kernel);
     confine(kernel, g);
-    auto &sibling = thread(kernel, g.pid, g.sibling);
+    auto& sibling = thread(kernel, g.pid, g.sibling);
     sibling.native_frame.pc = sibling_pc;
     sibling.native_frame.registers[14] = OK_SYS_GETPID;
     sibling.native_frame.registers[0] = untouched_result;
@@ -816,7 +1041,9 @@ void step_frozen_sibling_thaws(Kernel &kernel, hw::TrapKind kind)
         EXPECT(!sibling.syscall_pending && !sibling.syscall_deferred && !sibling.syscall_delay_slot);
     }
     else
+    {
         EXPECT(mock::entries == entries + 2 && !sibling.syscall_pending);
+    }
     EXPECT(sibling.on_cpu == sched::no_cpu && kernel.scheduler().current_tid(other_cpu) == 0);
     EXPECT(!native::entry_stacks.active_on(other_cpu));
     retire(kernel, g.pid);
@@ -825,11 +1052,11 @@ void step_frozen_sibling_thaws(Kernel &kernel, hw::TrapKind kind)
 // exec commits with the sibling quiesced by its own step: the sibling's
 // trapped syscall (its origin record staged at its entry, never dispatched)
 // goes with the old image, and its lease and records are released.
-void step_sibling_erased_by_exec(Kernel &kernel)
+void step_sibling_erased_by_exec(Kernel& kernel)
 {
     const auto g = create(kernel);
     confine(kernel, g);
-    auto &sibling = thread(kernel, g.pid, g.sibling);
+    auto& sibling = thread(kernel, g.pid, g.sibling);
     const auto sibling_lease = sibling.entry_stack;
     sibling.native_frame.registers[14] = OK_SYS_GETPID;
     EXPECT(native::SyscallOriginTestAccess::owns(native::syscall_origins, sibling_lease, g.pid, g.sibling));
@@ -837,7 +1064,7 @@ void step_sibling_erased_by_exec(Kernel &kernel)
     bool complete{};
     EXPECT(exec_against_step(kernel, g, complete) == 0 && !complete && nothing_reported());
     EXPECT(native::runtime_status().ok() && native::started);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.record_count() == 1 && p.leader().tid == g.pid && !kernel.scheduler().frozen(g.pid));
     EXPECT(!kernel.scheduler().find_thread(g.pid, g.sibling) && kernel.scheduler().current_tid(other_cpu) == 0);
     EXPECT(!native::entry_stacks.validate_inactive(sibling_lease, {g.pid, g.sibling}));
@@ -851,13 +1078,13 @@ void step_sibling_erased_by_exec(Kernel &kernel)
 // A kill accepted before an exit_group decides the group's status (Linux
 // do_group_exit after SIGNAL_GROUP_EXIT): the kill lands while the caller
 // already trapped exit_group(0), which then exits with SIGKILL.
-void exit_group_after_kill_reports_kill(Kernel &kernel)
+void exit_group_after_kill_reports_kill(Kernel& kernel)
 {
     const auto g = create(kernel);
     native::request_group_exit(kernel, g.pid, {0, 9});
     bool complete{};
     EXPECT(call(kernel, g.pid, g.pid, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
-    auto &p = process(kernel, g.pid);
+    auto& p = process(kernel, g.pid);
     EXPECT(p.state() == sched::ProcessState::zombie && p.wait_status() == 9);
     EXPECT(kernel.scheduler().reap_orphans());
 }
@@ -865,7 +1092,7 @@ void exit_group_after_kill_reports_kill(Kernel &kernel)
 // A CPU running no thread of the group claims with its own identity: a
 // second such exit claim while the first waits is another's, never its own,
 // and leaves the group to the first.
-void kernel_claimers_are_distinct(Kernel &kernel)
+void kernel_claimers_are_distinct(Kernel& kernel)
 {
     const auto g = create(kernel);
     run_elsewhere(kernel, g.pid, g.sibling);
@@ -874,12 +1101,15 @@ void kernel_claimers_are_distinct(Kernel &kernel)
     const auto second = sched::SchedulerState::kernel_claimer(1);
     EXPECT(first != second && first > sched::max_task_id && second > sched::max_task_id);
     EXPECT(kernel.scheduler().claim_transition(g.pid, first, sched::GroupTransition::exit).outcome == Outcome::claimed);
-    EXPECT(kernel.scheduler().claim_transition(g.pid, second, sched::GroupTransition::exit).outcome ==
-           Outcome::exit_held);
+    EXPECT(
+        kernel.scheduler().claim_transition(g.pid, second, sched::GroupTransition::exit).outcome == Outcome::exit_held
+    );
     EXPECT(kernel.scheduler().claim_transition(g.pid, first, sched::GroupTransition::exit).outcome == Outcome::held);
     EXPECT(!kernel.scheduler().group_quiesced(g.pid, first));
-    EXPECT(native::entry_stacks.deactivate_entry(thread(kernel, g.pid, g.sibling).entry_stack, {g.pid, g.sibling},
-                                                 other_cpu));
+    EXPECT(
+        native::entry_stacks
+            .deactivate_entry(thread(kernel, g.pid, g.sibling).entry_stack, {g.pid, g.sibling}, other_cpu)
+    );
     {
         const smp::ScopedHostedCpu hosted{other_cpu};
         kernel.scheduler().put_prev(other_cpu);
@@ -896,13 +1126,18 @@ void kernel_claimers_are_distinct(Kernel &kernel)
 
 int main()
 {
-    static Kernel kernel; CHECK(kernel.boot({})); CHECK(kernel.posix().activate(0));
+    static Kernel kernel;
+    CHECK(kernel.boot({}));
+    CHECK(kernel.posix().activate(0));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(0x3));
-    native::runtime_kernel = &kernel; native::started = true; mock::spaces_enabled = true;
+    native::runtime_kernel = &kernel;
+    native::started = true;
+    mock::spaces_enabled = true;
     // The runtime's frozen check (installed when it starts serving threads).
     smp::bkl_frozen_check = native::group_frozen;
-    make_elf(); CHECK(kernel.vfs().create_readonly_file("/image", elf, 0755));
+    make_elf();
+    CHECK(kernel.vfs().create_readonly_file("/image", elf, 0755));
     std::memcpy(mock::memory.data() + (path_address - hw::user_begin), "/image", 7);
     refused_exec_thaws_sibling(kernel);
     exec_quiesces_sibling(kernel);
@@ -920,7 +1155,9 @@ int main()
     // The sibling's own step from here on (the runtime's user entry).
     native::shared_capture.set_entry(native::enter_unlocked);
     for (const auto kind : {hw::TrapKind::syscall, hw::TrapKind::timer, hw::TrapKind::page_fault})
+    {
         step_frozen_sibling_thaws(kernel, kind);
+    }
     step_sibling_erased_by_exec(kernel);
     native::shared_capture.set_entry(nullptr);
     const auto stacks = native::entry_stacks.accounting();
@@ -929,7 +1166,10 @@ int main()
     EXPECT(smp::check_total(smp::KernelCheck::quiesce_timeouts) == 0);
     // Lock order and the class rule hold across the kernel lock's release
     // inside the dispatcher (OK_LOCK_DEBUG, OK_HOSTED_LOCK_MODEL).
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) EXPECT(smp::lock_violation_count(cpu) == 0);
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        EXPECT(smp::lock_violation_count(cpu) == 0);
+    }
     EXPECT(smp::check_total(smp::KernelCheck::class_rule) == 0);
     std::printf("PASS native exec eviction checks=%zu scope=hosted-model model_cpus=2 guest=0 smp=0\n", checks);
 }

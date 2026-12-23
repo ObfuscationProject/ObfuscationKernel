@@ -1,4 +1,5 @@
 #include "ok/driver/abi.hpp"
+
 #include "ok/smp/lock.hpp"
 
 namespace ok::driver
@@ -10,7 +11,7 @@ namespace
 constinit smp::RankedSpinLock<smp::LockRank::driver_abi> driver_abi_lock{};
 using DriverAbiGuard = smp::RankedSpinLock<smp::LockRank::driver_abi>::Guard;
 
-bool id_matches(const OkDeviceId &driver_id, const OkDeviceId &device_id)
+bool id_matches(const OkDeviceId& driver_id, const OkDeviceId& device_id)
 {
     const bool vendor = driver_id.vendor == 0xffff'ffffu || driver_id.vendor == device_id.vendor;
     const bool device = driver_id.device == 0xffff'ffffu || driver_id.device == device_id.device;
@@ -18,7 +19,7 @@ bool id_matches(const OkDeviceId &driver_id, const OkDeviceId &device_id)
     return vendor && device && klass;
 }
 
-bool resource_overlaps(const OkResource &left, const OkResource &right)
+bool resource_overlaps(const OkResource& left, const OkResource& right)
 {
     if (left.kind != right.kind)
     {
@@ -41,7 +42,7 @@ Status OkResourceManager::add(OkResource resource)
     {
         return Status::invalid_argument("resource length is zero");
     }
-    for (const auto &existing : resources_)
+    for (const auto& existing : resources_)
     {
         if (resource_overlaps(existing, resource))
         {
@@ -51,9 +52,9 @@ Status OkResourceManager::add(OkResource resource)
     return resources_.push_back(resource);
 }
 
-Result<OkResource *> OkResourceManager::claim(OkResourceKind kind, uptr base, usize length)
+Result<OkResource*> OkResourceManager::claim(OkResourceKind kind, uptr base, usize length)
 {
-    for (auto &resource : resources_)
+    for (auto& resource : resources_)
     {
         if (resource.kind != kind || resource.base != base)
         {
@@ -75,7 +76,7 @@ Result<OkResource *> OkResourceManager::claim(OkResourceKind kind, uptr base, us
 
 Status OkResourceManager::release(OkResourceKind kind, uptr base)
 {
-    for (auto &resource : resources_)
+    for (auto& resource : resources_)
     {
         if (resource.kind != kind || resource.base != base)
         {
@@ -94,7 +95,7 @@ Status OkResourceManager::release(OkResourceKind kind, uptr base)
 usize OkResourceManager::claimed_count() const
 {
     usize count = 0;
-    for (const auto &resource : resources_)
+    for (const auto& resource : resources_)
     {
         if (resource.claimed)
         {
@@ -104,9 +105,9 @@ usize OkResourceManager::claimed_count() const
     return count;
 }
 
-const OkResource *OkResourceManager::find(OkResourceKind kind, uptr base) const
+const OkResource* OkResourceManager::find(OkResourceKind kind, uptr base) const
 {
-    for (const auto &resource : resources_)
+    for (const auto& resource : resources_)
     {
         if (resource.kind == kind && resource.base == base)
         {
@@ -178,7 +179,7 @@ Status OkTimer::cancel()
     return Status::success();
 }
 
-Result<OkDmaMapping> OkDmaMapper::map(OkDmaBuffer &buffer, usize size, OkDmaDirection direction)
+Result<OkDmaMapping> OkDmaMapper::map(OkDmaBuffer& buffer, usize size, OkDmaDirection direction)
 {
     if (size == 0 || size > buffer.bytes.size() || (buffer.size != 0 && size > buffer.size))
     {
@@ -203,7 +204,7 @@ Result<OkDmaMapping> OkDmaMapper::map(OkDmaBuffer &buffer, usize size, OkDmaDire
     return Status::overflow("DMA mapping table is full");
 }
 
-Status OkDmaMapper::unmap(OkDmaMapping &mapping)
+Status OkDmaMapper::unmap(OkDmaMapping& mapping)
 {
     if (!mapping.mapped)
     {
@@ -289,7 +290,7 @@ bool OkWaitQueue::waiting(u32 token) const
     return false;
 }
 
-Result<void *> OkSlabAllocator::allocate(usize size)
+Result<void*> OkSlabAllocator::allocate(usize size)
 {
     const DriverAbiGuard guard(driver_abi_lock);
     if (size == 0 || size > slots_[0].size())
@@ -304,12 +305,12 @@ Result<void *> OkSlabAllocator::allocate(usize size)
         }
         used_[i] = true;
         ++allocation_count_;
-        return static_cast<void *>(slots_[i].data());
+        return static_cast<void*>(slots_[i].data());
     }
     return Status::no_memory("slab allocator is full");
 }
 
-Status OkSlabAllocator::free(void *pointer)
+Status OkSlabAllocator::free(void* pointer)
 {
     const DriverAbiGuard guard(driver_abi_lock);
     if (pointer == nullptr)
@@ -356,7 +357,7 @@ Result<u32> OkKernelThreadRegistry::create(std::string_view name)
 
 Status OkKernelThreadRegistry::stop(u32 id)
 {
-    for (auto &thread : threads_)
+    for (auto& thread : threads_)
     {
         if (thread.id != id)
         {
@@ -372,9 +373,9 @@ Status OkKernelThreadRegistry::stop(u32 id)
     return Status::not_found("kernel thread was not found");
 }
 
-const OkKernelThread *OkKernelThreadRegistry::find(u32 id) const
+const OkKernelThread* OkKernelThreadRegistry::find(u32 id) const
 {
-    for (const auto &thread : threads_)
+    for (const auto& thread : threads_)
     {
         if (thread.id == id)
         {
@@ -384,19 +385,19 @@ const OkKernelThread *OkKernelThreadRegistry::find(u32 id) const
     return nullptr;
 }
 
-bool OkDriverModule::match(const OkDevice &device) const
+bool OkDriverModule::match(const OkDevice& device) const
 {
     const auto driver_manifest = manifest();
     if (driver_manifest.bus != device.bus)
     {
         return false;
     }
-    if (driver_manifest.device_class != OkDeviceClass::generic &&
-        driver_manifest.device_class != ok_device_class_for(device))
+    if (driver_manifest.device_class != OkDeviceClass::generic
+        && driver_manifest.device_class != ok_device_class_for(device))
     {
         return false;
     }
-    for (const auto &id : driver_manifest.ids)
+    for (const auto& id : driver_manifest.ids)
     {
         if (id_matches(id, device.id))
         {
@@ -406,7 +407,7 @@ bool OkDriverModule::match(const OkDevice &device) const
     return false;
 }
 
-Status OkDriverModule::attach(OkProbeContext &context)
+Status OkDriverModule::attach(OkProbeContext& context)
 {
     if (context.device == nullptr)
     {
@@ -431,7 +432,7 @@ Status OkDriverModule::resume()
     return Status::success();
 }
 
-Status OkDriverModule::remove(OkProbeContext &context)
+Status OkDriverModule::remove(OkProbeContext& context)
 {
     if (context.device != nullptr)
     {
@@ -450,7 +451,7 @@ Status OkDriverRegistry::register_device(OkDevice device)
     return devices_.push_back(device);
 }
 
-Status OkDriverRegistry::register_driver(OkDriverModule &driver)
+Status OkDriverRegistry::register_driver(OkDriverModule& driver)
 {
     return drivers_.push_back(&driver);
 }
@@ -465,24 +466,26 @@ Status OkDriverRegistry::bind_all()
         static_cast<void>(resources_.add(OkResource{.kind = OkResourceKind::irq, .base = irq_.vector, .length = 1}));
     }
     bound_count_ = 0;
-    for (auto &device : devices_)
+    for (auto& device : devices_)
     {
         if (device.device_class == OkDeviceClass::generic)
         {
             device.device_class = ok_device_class_for(device);
         }
-        for (auto *driver : drivers_)
+        for (auto* driver : drivers_)
         {
             if (!driver->match(device))
             {
                 continue;
             }
-            OkProbeContext context{.device = &device,
-                                   .mmio = &mmio_,
-                                   .irq = &irq_,
-                                   .resources = &resources_,
-                                   .dma = &dma_,
-                                   .workqueue = &workqueue_};
+            OkProbeContext context{
+                .device = &device,
+                .mmio = &mmio_,
+                .irq = &irq_,
+                .resources = &resources_,
+                .dma = &dma_,
+                .workqueue = &workqueue_
+            };
             if (auto status = driver->probe(context); !status.ok())
             {
                 return status;
@@ -504,24 +507,26 @@ Status OkDriverRegistry::bind_all()
 
 Status OkDriverRegistry::remove_all()
 {
-    for (auto &device : devices_)
+    for (auto& device : devices_)
     {
         if (!device.attached)
         {
             continue;
         }
-        for (auto *driver : drivers_)
+        for (auto* driver : drivers_)
         {
             if (!driver->match(device))
             {
                 continue;
             }
-            OkProbeContext context{.device = &device,
-                                   .mmio = &mmio_,
-                                   .irq = &irq_,
-                                   .resources = &resources_,
-                                   .dma = &dma_,
-                                   .workqueue = &workqueue_};
+            OkProbeContext context{
+                .device = &device,
+                .mmio = &mmio_,
+                .irq = &irq_,
+                .resources = &resources_,
+                .dma = &dma_,
+                .workqueue = &workqueue_
+            };
             if (auto status = driver->remove(context); !status.ok())
             {
                 return status;
@@ -536,7 +541,7 @@ Status OkDriverRegistry::remove_all()
     return Status::success();
 }
 
-OkDeviceClass ok_device_class_for(const OkDevice &device)
+OkDeviceClass ok_device_class_for(const OkDevice& device)
 {
     if (device.device_class != OkDeviceClass::generic)
     {
@@ -545,17 +550,17 @@ OkDeviceClass ok_device_class_for(const OkDevice &device)
     const auto klass = (device.id.class_code >> 16u) & 0xffu;
     switch (klass)
     {
-    case 0x01:
-        return OkDeviceClass::block;
-    case 0x02:
-        return OkDeviceClass::network;
-    case 0x03:
-        return OkDeviceClass::display;
-    case 0x09:
-    case 0x0c:
-        return OkDeviceClass::input;
-    default:
-        return OkDeviceClass::generic;
+        case 0x01:
+            return OkDeviceClass::block;
+        case 0x02:
+            return OkDeviceClass::network;
+        case 0x03:
+            return OkDeviceClass::display;
+        case 0x09:
+        case 0x0c:
+            return OkDeviceClass::input;
+        default:
+            return OkDeviceClass::generic;
     }
 }
 
@@ -563,16 +568,16 @@ std::string_view ok_device_class_name(OkDeviceClass device_class)
 {
     switch (device_class)
     {
-    case OkDeviceClass::generic:
-        return "generic";
-    case OkDeviceClass::block:
-        return "block";
-    case OkDeviceClass::network:
-        return "network";
-    case OkDeviceClass::input:
-        return "input";
-    case OkDeviceClass::display:
-        return "display";
+        case OkDeviceClass::generic:
+            return "generic";
+        case OkDeviceClass::block:
+            return "block";
+        case OkDeviceClass::network:
+            return "network";
+        case OkDeviceClass::input:
+            return "input";
+        case OkDeviceClass::display:
+            return "display";
     }
     return "unknown";
 }

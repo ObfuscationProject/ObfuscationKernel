@@ -11,113 +11,158 @@
 #error "Ordinary signal runtime tests cannot select private diagnostics"
 #endif
 static_assert(!native::native_signal_diagnostics);
-namespace capture {
+
+namespace capture
+{
 std::array<char, 65536> serial{};
 usize used{};
-}
+} // namespace capture
+
 extern "C" void ok_platform_console_write_char(char value)
 {
     CHECK(capture::used < capture::serial.size());
     capture::serial[capture::used++] = value;
 }
 
-
-namespace {
-void admin_policy(Kernel &kernel)
+namespace
+{
+void admin_policy(Kernel& kernel)
 {
     for (u64 disposition : {u64{0}, u64{1}, handler})
-        for (bool blocked : {false, true}) for (bool no_wait : {false, true})
+    {
+        for (bool blocked : {false, true})
         {
-            const auto parent = create(kernel); action(kernel, parent, disposition, no_wait ? Actions::no_child_wait : 0);
-            kernel.scheduler().find_thread(parent, parent)->native_signal_mask.set(sigchld, blocked);
-            const auto child = fork(kernel, parent);
-            expect(kernel.kill_process(child).ok());
-            const auto *completed = kernel.scheduler().find(child); expect(completed != nullptr);
-            expect(completed->state() == sched::ProcessState::zombie && completed->wait_status() == 9);
-            expect(!completed->resources().native_space.root && completed->resources().native_pages.empty());
-            expect(!completed->leader().entry_stack.pool && !native::private_signal_find(child));
-            const bool notified = disposition != 1 && (disposition > 1 || blocked);
-            const bool autoreap = disposition == 1 || no_wait;
-            expect(native::private_signal_find(parent)->shared.pending_mask().contains(sigchld) == notified);
-            if (notified)
+            for (bool no_wait : {false, true})
             {
-                const auto info = pending(parent).info;
-                expect(info.sender_pid == child && info.code == 2 && info.child_status == 9);
+                const auto parent = create(kernel);
+                action(kernel, parent, disposition, no_wait ? Actions::no_child_wait : 0);
+                kernel.scheduler().find_thread(parent, parent)->native_signal_mask.set(sigchld, blocked);
+                const auto child = fork(kernel, parent);
+                expect(kernel.kill_process(child).ok());
+                const auto* completed = kernel.scheduler().find(child);
+                expect(completed != nullptr);
+                expect(completed->state() == sched::ProcessState::zombie && completed->wait_status() == 9);
+                expect(!completed->resources().native_space.root && completed->resources().native_pages.empty());
+                expect(!completed->leader().entry_stack.pool && !native::private_signal_find(child));
+                const bool notified = disposition != 1 && (disposition > 1 || blocked);
+                const bool autoreap = disposition == 1 || no_wait;
+                expect(native::private_signal_find(parent)->shared.pending_mask().contains(sigchld) == notified);
+                if (notified)
+                {
+                    const auto info = pending(parent).info;
+                    expect(info.sender_pid == child && info.code == 2 && info.child_status == 9);
+                }
+                expect(completed->parent_pid() == (autoreap ? 0 : parent));
+                expect(kernel.kill_process(child).code() == StatusCode::already_exists);
+                expect(native::runtime_status().ok());
+                if (autoreap)
+                {
+                    expect(native::private_child_reap(kernel));
+                }
+                else
+                {
+                    const auto waited = kernel.scheduler().wait_process(parent, child);
+                    expect(waited.ok());
+                }
+                expect(!kernel.scheduler().find(child));
+                release(kernel, parent);
             }
-            expect(completed->parent_pid() == (autoreap ? 0 : parent));
-            expect(kernel.kill_process(child).code() == StatusCode::already_exists);
-            expect(native::runtime_status().ok());
-            if (autoreap) expect(native::private_child_reap(kernel));
-            else { const auto waited = kernel.scheduler().wait_process(parent, child); expect(waited.ok()); }
-            expect(!kernel.scheduler().find(child)); release(kernel, parent);
         }
+    }
 }
-void admin_lineage(Kernel &kernel)
+
+void admin_lineage(Kernel& kernel)
 {
-    const auto parent = create(kernel); action(kernel, parent, handler);
-    const auto child = fork(kernel, parent); peer(kernel, child);
-    raw_exit(kernel, child, child, 17); expect(kernel.kill_process(child).ok());
+    const auto parent = create(kernel);
+    action(kernel, parent, handler);
+    const auto child = fork(kernel, parent);
+    peer(kernel, child);
+    raw_exit(kernel, child, child, 17);
+    expect(kernel.kill_process(child).ok());
     expect(pending(parent).info.child_status == 17 && pending(parent).info.code == 1);
     expect(kernel.scheduler().find(child)->wait_status() == 9);
-    CHECK(kernel.scheduler().wait_process(parent, child)); release(kernel, parent);
+    CHECK(kernel.scheduler().wait_process(parent, child));
+    release(kernel, parent);
     const auto orphan_parent = create(kernel), orphan = fork(kernel, orphan_parent);
-    expect(kernel.kill_process(orphan_parent).ok()); expect(native::private_child_reap(kernel));
+    expect(kernel.kill_process(orphan_parent).ok());
+    expect(native::private_child_reap(kernel));
     expect(!kernel.scheduler().find(orphan_parent) && kernel.scheduler().find(orphan)->parent_pid() == 0);
-    expect(kernel.kill_process(orphan).ok()); expect(native::private_child_reap(kernel));
+    expect(kernel.kill_process(orphan).ok());
+    expect(native::private_child_reap(kernel));
     expect(!kernel.scheduler().find(orphan));
 }
-void admin_failure(Kernel &kernel)
+
+void admin_failure(Kernel& kernel)
 {
-    const auto parent = create(kernel); action(kernel, parent, handler, Actions::no_child_wait);
+    const auto parent = create(kernel);
+    action(kernel, parent, handler, Actions::no_child_wait);
     const auto child = fork(kernel, parent);
     expect(kernel.kill_process(0).code() == StatusCode::invalid_argument);
     expect(kernel.kill_process(0x7fffffff).code() == StatusCode::not_found);
     native::runtime_kernel = nullptr;
     expect(kernel.kill_process(child).code() == StatusCode::not_initialized);
     native::runtime_kernel = &kernel;
-    auto &thread = *kernel.scheduler().find_thread(child, child);
+    auto& thread = *kernel.scheduler().find_thread(child, child);
     const auto lease = thread.entry_stack;
-    auto active = native::entry_stacks.activate_entry(lease, {child, child}, 0); expect(active.ok());
+    auto active = native::entry_stacks.activate_entry(lease, {child, child}, 0);
+    expect(active.ok());
     expect(kernel.kill_process(child).code() == StatusCode::busy);
     CHECK(native::entry_stacks.deactivate_entry(lease, {child, child}, 0));
     expect(native::runtime_status().ok());
     mock::fail_destroy_root = kernel.scheduler().find(child)->resources().native_space.root;
-    expect(!kernel.kill_process(child)); expect(!native::runtime_status() && !native::started);
+    expect(!kernel.kill_process(child));
+    expect(!native::runtime_status() && !native::started);
     expect(kernel.scheduler().find(child)->state() != sched::ProcessState::zombie);
     expect(kernel.scheduler().find(child)->parent_pid() == parent);
     expect(!native::private_signal_find(parent)->shared.pending_mask().contains(sigchld));
-    const auto entries = mock::entries; expect(!native::step(kernel) && mock::entries == entries);
-    native::runtime_failure = Status::success(); release(kernel, child); release(kernel, parent);
+    const auto entries = mock::entries;
+    expect(!native::step(kernel) && mock::entries == entries);
+    native::runtime_failure = Status::success();
+    release(kernel, child);
+    release(kernel, parent);
 }
-void ordinary_signal(Kernel &kernel)
+
+void ordinary_signal(Kernel& kernel)
 {
-    const auto pid = create(kernel); auto &process = *kernel.scheduler().find(pid); auto &thread = process.leader();
-    auto *entry = native::private_signal_table(kernel, pid)->find(10); entry->handler = handler;
-    entry->flags = 0x04000004; entry->restorer = handler + 4;
+    const auto pid = create(kernel);
+    auto& process = *kernel.scheduler().find(pid);
+    auto& thread = process.leader();
+    auto* entry = native::private_signal_table(kernel, pid)->find(10);
+    entry->handler = handler;
+    entry->flags = 0x04000004;
+    entry->restorer = handler + 4;
     expect(native::private_process_kill(kernel, process, pid, 10) == 0);
-    expect(native::private_signal_deliver(kernel, process, thread)); expect(thread.native_frame.pc == handler);
+    expect(native::private_signal_deliver(kernel, process, thread));
+    expect(thread.native_frame.pc == handler);
     expect(thread.native_signal_mask.contains(10));
     expect(native::private_process_kill(kernel, process, 0, 10) == -95);
     expect(native::private_process_kill(kernel, process, pid, Actions::stop_signal) == -95);
     expect(native::private_process_kill(kernel, process, pid, Actions::continue_signal) == -95);
     release(kernel, pid);
 }
-u64 native_process(Kernel &kernel)
+
+u64 native_process(Kernel& kernel)
 {
     const auto pid = create(kernel);
     kernel.scheduler().find(pid)->resources().personality = sched::UserPersonality::native;
     return pid;
 }
-i64 native_kill(Kernel &kernel, u64 sender, i32 target, i32 signal)
+
+i64 native_kill(Kernel& kernel, u64 sender, i32 target, i32 signal)
 {
     activate(kernel, sender, sender);
     bool complete = true;
-    const auto result = native::dispatch(kernel, sender,
-        {OK_SYS_KILL, {static_cast<uptr>(target), static_cast<uptr>(signal)}}, complete);
+    const auto result = native::dispatch(
+        kernel,
+        sender,
+        {OK_SYS_KILL, {static_cast<uptr>(target), static_cast<uptr>(signal)}},
+        complete
+    );
     expect(complete);
     return result;
 }
-void native_kill_contract(Kernel &kernel)
+
+void native_kill_contract(Kernel& kernel)
 {
     const auto sender = native_process(kernel), target = native_process(kernel);
     expect(native_kill(kernel, sender, 0, 0) == 0);
@@ -126,41 +171,57 @@ void native_kill_contract(Kernel &kernel)
     expect(native_kill(kernel, sender, target, -1) == -22);
     expect(native_kill(kernel, sender, target, OK_NATIVE_SIGNAL_MAX + 1) == -22);
     expect(native_kill(kernel, sender, target, 10) == -95);
-    auto &source = *kernel.scheduler().find(sender);
-    auto &recipient = *kernel.scheduler().find(target);
+    auto& source = *kernel.scheduler().find(sender);
+    auto& recipient = *kernel.scheduler().find(target);
     source.set_credentials({.uid = 1001, .gid = 1001, .euid = 1002, .egid = 1001});
     recipient.set_credentials({.uid = 1003, .gid = 1003, .euid = 1004, .egid = 1003, .suid = 1005});
     expect(native_kill(kernel, sender, target, 0) == -1);
     expect(native_kill(kernel, sender, target, OK_SIGKILL) == -1);
     expect(native::private_signal_find(target)->deferred_fatal == 0);
-    auto credentials = recipient.credentials(); credentials.suid = 1002; recipient.set_credentials(credentials);
+    auto credentials = recipient.credentials();
+    credentials.suid = 1002;
+    recipient.set_credentials(credentials);
     expect(native_kill(kernel, sender, target, 0) == 0);
     expect(native::private_signal_find(target)->deferred_fatal == 0);
     source.set_credentials(user::root_credentials());
-    const auto task = kernel.scheduler().create_process("kill-control", kernel.arch().make_kernel_context(1, 2)); CHECK(task);
+    const auto task = kernel.scheduler().create_process("kill-control", kernel.arch().make_kernel_context(1, 2));
+    CHECK(task);
     expect(native_kill(kernel, sender, task.value(), 0) == -95);
-    CHECK(kernel.scheduler().exit_process(task.value(), 0)); CHECK(kernel.scheduler().reap_process(task.value()));
-    release(kernel, target); release(kernel, sender);
+    CHECK(kernel.scheduler().exit_process(task.value(), 0));
+    CHECK(kernel.scheduler().reap_process(task.value()));
+    release(kernel, target);
+    release(kernel, sender);
 }
-void native_kill_lifecycle(Kernel &kernel)
+
+void native_kill_lifecycle(Kernel& kernel)
 {
     for (const auto signal : {OK_SIGTERM, OK_SIGKILL})
     {
         const auto parent = native_process(kernel), child = fork(kernel, parent);
         const auto sibling = peer(kernel, child);
         activate(kernel, child, sibling);
-        const auto pipe = kernel.posix().pipe(0); CHECK(pipe);
-        auto &thread = *kernel.scheduler().find_thread(child, sibling); thread.syscall_pending = true;
+        const auto pipe = kernel.posix().pipe(0);
+        CHECK(pipe);
+        auto& thread = *kernel.scheduler().find_thread(child, sibling);
+        thread.syscall_pending = true;
         bool complete = true;
-        expect(native::dispatch(kernel, child, {OK_SYS_READ,
-            {static_cast<uptr>(pipe.value()[0]), info_address, 1}}, complete) == -11 && !complete);
+        expect(
+            native::dispatch(
+                kernel,
+                child,
+                {OK_SYS_READ, {static_cast<uptr>(pipe.value()[0]), info_address, 1}},
+                complete
+            ) == -11
+            && !complete
+        );
         const auto ticket = thread.wait_registration.ticket();
         expect(native::pipe_read_object(child, sibling).pool != nullptr);
         expect(native_kill(kernel, parent, child, signal) == 0);
         expect(kernel.scheduler().find(child)->state() != sched::ProcessState::zombie);
         expect(native::private_signal_find(child)->deferred_fatal == signal);
         native::deliver_pending_exits(kernel);
-        const auto *completed = kernel.scheduler().find(child); CHECK(completed);
+        const auto* completed = kernel.scheduler().find(child);
+        CHECK(completed);
         expect(completed->state() == sched::ProcessState::zombie && completed->wait_status() == signal);
         expect(completed->parent_pid() == parent && !completed->resources().native_space.root);
         expect(completed->resources().native_pages.empty() && !completed->leader().entry_stack.pool);
@@ -169,14 +230,17 @@ void native_kill_lifecycle(Kernel &kernel)
         expect(native::pipe_read_objects.accounting().live_objects == 0);
         expect(native_kill(kernel, parent, child, 0) == 0);
         expect(native_kill(kernel, parent, child, signal) == 0);
-        const auto waited = kernel.scheduler().wait_process(parent, child); CHECK(waited);
-        expect(!kernel.scheduler().find(child)); release(kernel, parent);
+        const auto waited = kernel.scheduler().wait_process(parent, child);
+        CHECK(waited);
+        expect(!kernel.scheduler().find(child));
+        release(kernel, parent);
     }
     const auto self = native_process(kernel);
     expect(native_kill(kernel, self, self, OK_SIGTERM) == 0);
     expect(native_kill(kernel, self, self, OK_SIGKILL) == 0);
     expect(native_kill(kernel, self, self, OK_SIGTERM) == 0);
-    auto *process = kernel.scheduler().find(self); CHECK(process);
+    auto* process = kernel.scheduler().find(self);
+    CHECK(process);
     expect(process->state() == sched::ProcessState::running && process->leader().native_active);
     expect(native::private_signal_find(self)->deferred_fatal == OK_SIGKILL);
     native::deliver_pending_exits(kernel);
@@ -188,12 +252,14 @@ void native_kill_lifecycle(Kernel &kernel)
     expect(native::private_signal_find(linux)->group_kill);
     native::deliver_pending_exits(kernel);
     expect(kernel.scheduler().find(linux)->wait_status() == OK_SIGKILL);
-    release(kernel, linux); release(kernel, sender);
+    release(kernel, linux);
+    release(kernel, sender);
 }
-void native_admin_guards(Kernel &kernel)
+
+void native_admin_guards(Kernel& kernel)
 {
     const auto target = native_process(kernel);
-    auto &process = *kernel.scheduler().find(target);
+    auto& process = *kernel.scheduler().find(target);
     const auto before = native::entry_stacks.accounting().leased_slots;
     native::runtime_kernel = nullptr;
     expect(kernel.kill_process(target).code() == StatusCode::not_initialized);
@@ -206,16 +272,21 @@ void native_admin_guards(Kernel &kernel)
     expect(kernel.kill_process(target).ok() && !kernel.scheduler().find(target));
     expect(native::runtime_status().ok());
 
-    const auto model = kernel.scheduler().create_user_process("native-admin-model-control",
-        kernel.arch().make_user_context({site, hw::user_begin + 8192})); CHECK(model);
+    const auto model = kernel.scheduler().create_user_process(
+        "native-admin-model-control",
+        kernel.arch().make_user_context({site, hw::user_begin + 8192})
+    );
+    CHECK(model);
     CHECK(kernel.scheduler().set_runnable(model.value()));
-    native::runtime_failure = Status::io_error("unrelated native service failure"); native::started = false;
+    native::runtime_failure = Status::io_error("unrelated native service failure");
+    native::started = false;
     expect(kernel.kill_process(model.value()).ok() && !kernel.scheduler().find(model.value()));
     expect(native::runtime_status().code() == StatusCode::io_error && !native::started);
-    native::runtime_failure = Status::success(); native::started = true;
+    native::runtime_failure = Status::success();
+    native::started = true;
 
     const auto unpublished = native_process(kernel);
-    auto *rollback = kernel.scheduler().find(unpublished);
+    auto* rollback = kernel.scheduler().find(unpublished);
     rollback->set_state(sched::ProcessState::created);
     rollback->leader().state = sched::ProcessState::created;
     rollback->leader().native_active = false;
@@ -223,7 +294,8 @@ void native_admin_guards(Kernel &kernel)
     expect(kernel.kill_process(unpublished).ok() && !kernel.scheduler().find(unpublished));
     expect(native::runtime_status().ok());
 }
-void native_init_protection(Kernel &kernel)
+
+void native_init_protection(Kernel& kernel)
 {
     const auto sender = native_process(kernel), init = create_init(kernel);
     kernel.scheduler().find(init)->resources().personality = sched::UserPersonality::native;
@@ -232,8 +304,11 @@ void native_init_protection(Kernel &kernel)
     expect(native_kill(kernel, sender, init, OK_SIGKILL) == -1);
     release(kernel, sender);
     // An unpublished fork rollback need not have acquired a signal owner.
-    const auto unpublished = kernel.scheduler().create_user_process("unpublished-adoption-control",
-        kernel.arch().make_user_context({site, hw::user_begin + 8192})); CHECK(unpublished);
+    const auto unpublished = kernel.scheduler().create_user_process(
+        "unpublished-adoption-control",
+        kernel.arch().make_user_context({site, hw::user_begin + 8192})
+    );
+    CHECK(unpublished);
     expect(kernel.scheduler().user_adoption_target(unpublished.value()) == 0);
     expect(!native::private_signal_find(unpublished.value()));
     native::finish(kernel, unpublished.value(), 127);
@@ -251,20 +326,27 @@ void native_init_protection(Kernel &kernel)
         raw_exit(kernel, service, service, 17, true);
         expect(kernel.scheduler().find(descendant)->parent_pid() == init);
         expect(kernel.scheduler().find(zombie)->parent_pid() == init);
-        const auto *owner = native::private_signal_find(descendant); CHECK(owner);
-        expect(owner->lineage.parent == init &&
-               owner->lineage.parent_epoch == native::private_signal_find(init)->epoch &&
-               owner->lineage.parent_tid == init);
+        const auto* owner = native::private_signal_find(descendant);
+        CHECK(owner);
+        expect(
+            owner->lineage.parent == init && owner->lineage.parent_epoch == native::private_signal_find(init)->epoch
+            && owner->lineage.parent_tid == init
+        );
         activate(kernel, descendant, descendant);
         bool complete = true;
         expect(native::dispatch(kernel, descendant, {OK_SYS_GETPPID, {}}, complete) == 1 && complete);
         raw_exit(kernel, descendant, descendant, 23, true);
         for (const auto child : {service, descendant, zombie})
         {
-            activate(kernel, init, init); complete = true;
-            expect(native::dispatch(kernel, init, {OK_SYS_WAIT4, {child, info_address, 0}}, complete)
-                == static_cast<i64>(child) && complete);
-            i32 status{}; std::memcpy(&status, mock::memory.data() + info_address - hw::user_begin, sizeof(status));
+            activate(kernel, init, init);
+            complete = true;
+            expect(
+                native::dispatch(kernel, init, {OK_SYS_WAIT4, {child, info_address, 0}}, complete)
+                    == static_cast<i64>(child)
+                && complete
+            );
+            i32 status{};
+            std::memcpy(&status, mock::memory.data() + info_address - hw::user_begin, sizeof(status));
             expect(status == ((child == service ? 17 : child == descendant ? 23 : 31) << 8));
             expect(!kernel.scheduler().find(child));
         }
@@ -284,21 +366,32 @@ void native_init_protection(Kernel &kernel)
         kernel.scheduler().find(zombie)->resources().personality = sched::UserPersonality::linux;
         raw_exit(kernel, zombie, zombie, 31, true);
         expect(kernel.kill_process(service).ok() && !kernel.scheduler().find(service));
-        expect(kernel.scheduler().find(descendant)->parent_pid() == init &&
-               kernel.scheduler().find(zombie)->parent_pid() == init);
-        const auto *owner = native::private_signal_find(descendant); CHECK(owner);
-        expect(owner->lineage.parent == init &&
-               owner->lineage.parent_epoch == native::private_signal_find(init)->epoch &&
-               owner->lineage.parent_tid == init);
+        expect(
+            kernel.scheduler().find(descendant)->parent_pid() == init
+            && kernel.scheduler().find(zombie)->parent_pid() == init
+        );
+        const auto* owner = native::private_signal_find(descendant);
+        CHECK(owner);
+        expect(
+            owner->lineage.parent == init && owner->lineage.parent_epoch == native::private_signal_find(init)->epoch
+            && owner->lineage.parent_tid == init
+        );
         raw_exit(kernel, descendant, descendant, 23, true);
-        expect(native::private_signal_find(init)->shared.pending_mask().contains(sigchld) ==
-               (personality == sched::UserPersonality::linux));
+        expect(
+            native::private_signal_find(init)->shared.pending_mask().contains(sigchld)
+            == (personality == sched::UserPersonality::linux)
+        );
         for (const auto child : {descendant, zombie})
         {
-            activate(kernel, init, init); bool complete = true;
-            expect(native::dispatch(kernel, init, {OK_SYS_WAIT4, {child, info_address, 0}}, complete)
-                == static_cast<i64>(child) && complete);
-            i32 status{}; std::memcpy(&status, mock::memory.data() + info_address - hw::user_begin, sizeof(status));
+            activate(kernel, init, init);
+            bool complete = true;
+            expect(
+                native::dispatch(kernel, init, {OK_SYS_WAIT4, {child, info_address, 0}}, complete)
+                    == static_cast<i64>(child)
+                && complete
+            );
+            i32 status{};
+            std::memcpy(&status, mock::memory.data() + info_address - hw::user_begin, sizeof(status));
             expect(status == ((child == descendant ? 23 : 31) << 8));
             expect(!kernel.scheduler().find(child));
         }
@@ -311,18 +404,33 @@ void native_init_protection(Kernel &kernel)
     CHECK(kernel.scheduler().exit_process(init, 0));
     expect(kernel.scheduler().reap_process(init).code() == StatusCode::busy);
 }
-}
+} // namespace
+
 int main()
 {
-    static Kernel kernel; CHECK(kernel.boot({})); CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    admin_policy(kernel); admin_lineage(kernel); admin_failure(kernel); ordinary_signal(kernel);
-    native_kill_contract(kernel); native_kill_lifecycle(kernel); native_admin_guards(kernel);
+    static Kernel kernel;
+    CHECK(kernel.boot({}));
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    admin_policy(kernel);
+    admin_lineage(kernel);
+    admin_failure(kernel);
+    ordinary_signal(kernel);
+    native_kill_contract(kernel);
+    native_kill_lifecycle(kernel);
+    native_admin_guards(kernel);
     native_init_protection(kernel);
     expect(native::entry_stacks.accounting().leased_slots == 0);
     const std::string_view serial{capture::serial.data(), capture::used};
     expect(!serial.empty());
-    for (const auto marker : {"OK_NATIVE_CHILD_EXIT", "OK_NATIVE_CHILD_REAP", "OK_NATIVE_SIGNAL_WAIT",
-                              "OK_NATIVE_SLEEP_INTERRUPT", "OK_NATIVE_CHILD_SIGNAL", "N64_PRIVATE_EARLY"})
+    for (const auto marker :
+         {"OK_NATIVE_CHILD_EXIT",
+          "OK_NATIVE_CHILD_REAP",
+          "OK_NATIVE_SIGNAL_WAIT",
+          "OK_NATIVE_SLEEP_INTERRUPT",
+          "OK_NATIVE_CHILD_SIGNAL",
+          "N64_PRIVATE_EARLY"})
+    {
         expect(serial.find(marker) == std::string_view::npos);
+    }
     std::printf("SIGNAL_PRODUCTION_PASS checks=%zu hosted=1 native=0 private_diagnostics=0\n", checks);
 }

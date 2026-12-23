@@ -61,7 +61,9 @@ void NativeInstructions<Architecture::aarch64>::restore_interrupts(uptr saved) n
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__aarch64__)
     if ((saved & 0x80) == 0) // DAIF.I clear: IRQs were unmasked.
+    {
         asm volatile("msr daifclr, #2" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

@@ -7,6 +7,7 @@
 // VM model (native_vm_tests.cpp), which has page tables.
 #include "native_runtime_units.hpp"
 #include "ok/user/linux_bootstrap.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,77 +16,206 @@ using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
 namespace lu = ok::abi::linux_user;
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
-namespace mock {
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            std::fprintf(stderr, "%d: %s\n", __LINE__, #x);                                                            \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
+
+namespace mock
+{
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
-}
-namespace ok::arch {
-Status initialize_clock() { return Status::success(); }
-Result<u64> monotonic_nanoseconds() { return mock::now; }
-u64 clock_resolution_ns() { return 1; }
-}
-namespace ok::arch::execution {
-bool supported() noexcept { return false; }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
-Status initialize() { return Status::unsupported(); }
-Result<AddressSpace> create_space(MappingView) { return Status::unsupported(); }
-Status destroy_space(AddressSpace &space) { space = {}; return Status::success(); }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+} // namespace mock
+
+namespace ok::arch
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
-    auto result = enter(space, frame);
-    if (result) result.value().kernel_stack_pointer = view.lower();
-    return result;
-}
-Result<Trap> enter(AddressSpace &, UserFrame &) { return Status::unsupported(); }
-UserFrame initial_frame(uptr pc, uptr sp) { UserFrame f{}; f.pc=pc; f.sp=sp; return f; }
-Syscall syscall(const UserFrame &) { return {}; }
-void set_return_value(UserFrame &frame, i64 value) { frame.registers[0] = static_cast<uptr>(value); }
-bool user_range(const AddressSpace &, uptr address, usize size, bool) {
-    return size == 0 || (address >= user_begin && address - user_begin <= mock::memory.size() &&
-        size <= mock::memory.size() - (address - user_begin));
-}
-Status copy_from_user(const AddressSpace &space, void *out, uptr address, usize size) {
-    if (!user_range(space, address, size, false)) return Status::fault();
-    if (size) std::memcpy(out, mock::memory.data() + address - user_begin, size);
-    return Status::success();
-}
-Status copy_to_user(const AddressSpace &space, uptr address, const void *in, usize size) {
-    if (!user_range(space, address, size, true)) return Status::fault();
-    if (size) std::memcpy(mock::memory.data() + address - user_begin, in, size);
-    return Status::success();
-}
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+Status initialize_clock()
 {
-    if (address % sizeof(u32)) return Status::invalid_argument();
-    if (!user_range(s, address, sizeof(u32), write)) return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
-}
+    return Status::success();
 }
 
-namespace {
-Kernel *kernel_ptr{};
+Result<u64> monotonic_nanoseconds()
+{
+    return mock::now;
+}
+
+u64 clock_resolution_ns()
+{
+    return 1;
+}
+} // namespace ok::arch
+
+namespace ok::arch::execution
+{
+bool supported() noexcept
+{
+    return false;
+}
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
+Status initialize()
+{
+    return Status::unsupported();
+}
+
+Result<AddressSpace> create_space(MappingView)
+{
+    return Status::unsupported();
+}
+
+Status destroy_space(AddressSpace& space)
+{
+    space = {};
+    return Status::success();
+}
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
+{
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
+    auto result = enter(space, frame);
+    if (result)
+    {
+        result.value().kernel_stack_pointer = view.lower();
+    }
+    return result;
+}
+
+Result<Trap> enter(AddressSpace&, UserFrame&)
+{
+    return Status::unsupported();
+}
+
+UserFrame initial_frame(uptr pc, uptr sp)
+{
+    UserFrame f{};
+    f.pc = pc;
+    f.sp = sp;
+    return f;
+}
+
+Syscall syscall(const UserFrame&)
+{
+    return {};
+}
+
+void set_return_value(UserFrame& frame, i64 value)
+{
+    frame.registers[0] = static_cast<uptr>(value);
+}
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool)
+{
+    return size == 0
+           || (address >= user_begin && address - user_begin <= mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin));
+}
+
+Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize size)
+{
+    if (!user_range(space, address, size, false))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
+    return Status::success();
+}
+
+Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
+{
+    if (!user_range(space, address, size, true))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    }
+    return Status::success();
+}
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
+{
+    if (address % sizeof(u32))
+    {
+        return Status::invalid_argument();
+    }
+    if (!user_range(s, address, sizeof(u32), write))
+    {
+        return Status::fault();
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
+}
+} // namespace ok::arch::execution
+
+namespace
+{
+Kernel* kernel_ptr{};
 sched::ProcessId pid{};
 bool done = true;
+
 // x86_64 frame slots: rax 14, rdi 9, rsi 10, rdx 11, r10 5, r8 7, r9 6.
 i64 linux_call(u64 number, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0)
 {
     hw::UserFrame frame{};
     frame.registers[14] = number;
-    frame.registers[9] = a0; frame.registers[10] = a1; frame.registers[11] = a2;
-    frame.registers[5] = a3; frame.registers[7] = a4; frame.registers[6] = a5;
-    auto shared = [](hw::Syscall call, bool &complete) { return native::dispatch(*kernel_ptr, pid, call, complete); };
+    frame.registers[9] = a0;
+    frame.registers[10] = a1;
+    frame.registers[11] = a2;
+    frame.registers[5] = a3;
+    frame.registers[7] = a4;
+    frame.registers[6] = a5;
+    auto shared = [](hw::Syscall call, bool& complete) { return native::dispatch(*kernel_ptr, pid, call, complete); };
     done = true;
     return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
 }
-uptr ua(usize offset) { return hw::user_begin + offset; }
-template <typename T> void put(usize offset, const T &value) { std::memcpy(mock::memory.data() + offset, &value, sizeof(value)); }
-template <typename T> T get(usize offset) { T value{}; std::memcpy(&value, mock::memory.data() + offset, sizeof(value)); return value; }
+
+uptr ua(usize offset)
+{
+    return hw::user_begin + offset;
+}
+
+template <typename T>
+void put(usize offset, const T& value)
+{
+    std::memcpy(mock::memory.data() + offset, &value, sizeof(value));
+}
+
+template <typename T>
+T get(usize offset)
+{
+    T value{};
+    std::memcpy(&value, mock::memory.data() + offset, sizeof(value));
+    return value;
+}
+
 using D = lu::DesktopCodec<lu::Profile::x86_64>;
+
 // struct epoll_event on x86_64: packed, 12 bytes.
-void put_event(usize offset, u32 events, u64 data) { put(offset, events); put(offset + 4, data); }
+void put_event(usize offset, u32 events, u64 data)
+{
+    put(offset, events);
+    put(offset + 4, data);
+}
 } // namespace
 
 int main()
@@ -93,21 +223,29 @@ int main()
     static Kernel kernel;
     kernel_ptr = &kernel;
     CHECK(kernel.boot({}));
-    auto created = kernel.scheduler().create_user_process("desktop-abi", kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+    auto created = kernel.scheduler().create_user_process(
+        "desktop-abi",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
     CHECK(created);
     pid = created.value();
     CHECK(kernel.posix().activate(pid));
-    auto *process = kernel.scheduler().find(pid);
+    auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
     process->resources().personality = sched::UserPersonality::linux;
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     static_assert(D::event_bytes == 12 && D::data_offset == 4);
-    static_assert(lu::DesktopCodec<lu::Profile::aarch64>::event_bytes == 16 &&
-                  lu::DesktopCodec<lu::Profile::mips>::event_bytes == 16 && lu::DesktopCodec<lu::Profile::i386>::event_bytes == 12);
+    static_assert(
+        lu::DesktopCodec<lu::Profile::aarch64>::event_bytes == 16
+        && lu::DesktopCodec<lu::Profile::mips>::event_bytes == 16
+        && lu::DesktopCodec<lu::Profile::i386>::event_bytes == 12
+    );
     static_assert(!D::available(lu::DesktopCodec<lu::Profile::rv64>::epoll_wait) == false || true);
-    static_assert(lu::DesktopCodec<lu::Profile::rv64>::epoll_wait == lu::unavailable_number &&
-                  lu::DesktopCodec<lu::Profile::rv64>::epoll_pwait == 22);
+    static_assert(
+        lu::DesktopCodec<lu::Profile::rv64>::epoll_wait == lu::unavailable_number
+        && lu::DesktopCodec<lu::Profile::rv64>::epoll_pwait == 22
+    );
 
     // epoll_create/epoll_create1.
     CHECK(linux_call(D::epoll_create, 0) == -22);
@@ -124,20 +262,23 @@ int main()
     const auto readfd = pipes.value()[0], writefd = pipes.value()[1];
     put_event(0, D::epollin, 0x1122334455667788ULL);
     CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, readfd, ua(0)) == 0);
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, readfd, ua(0)) == -17);   // EEXIST
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_mod, writefd, ua(0)) == -2);   // ENOENT
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, epfd, ua(0)) == -22);     // itself
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, readfd, ua(0)) == -17);    // EEXIST
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_mod, writefd, ua(0)) == -2);    // ENOENT
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, epfd, ua(0)) == -22);      // itself
     CHECK(linux_call(D::epoll_ctl, readfd, D::epoll_ctl_add, writefd, ua(0)) == -22); // not epoll
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, 31, ua(0)) == -9);       // EBADF
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, 31, ua(0)) == -9);         // EBADF
     CHECK(linux_call(D::epoll_ctl, epfd, 7, writefd, ua(0)) == -22);
     CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, writefd, hw::user_end) == -14);
     put_event(16, D::epollin | D::epollexclusive | D::epolloneshot, 7);
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, writefd, ua(16)) == -22);  // EXCLUSIVE with ONESHOT
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, writefd, ua(16)) == -22); // EXCLUSIVE with ONESHOT
     std::memcpy(mock::memory.data() + 64, "pool", 5);
     const auto memfd = linux_call(lu::MemfdCodec<lu::Profile::x86_64>::number, ua(64), 0);
-    if (memfd < 0) std::fprintf(stderr, "memfd_create: %lld\n", static_cast<long long>(memfd));
+    if (memfd < 0)
+    {
+        std::fprintf(stderr, "memfd_create: %lld\n", static_cast<long long>(memfd));
+    }
     CHECK(memfd >= 3);
-    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, memfd, ua(0)) == -1);     // EPERM: no poll
+    CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, memfd, ua(0)) == -1); // EPERM: no poll
     // epoll_wait: nothing ready, immediate.
     CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 4, 0) == 0 && done);
     CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 0, 0) == -22);
@@ -164,7 +305,7 @@ int main()
     CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, writefd, 0) == -2);
     // Drain the pipe; a blocking wait parks and a write completes it.
     char drained{};
-    CHECK(kernel.posix().read(readfd, {reinterpret_cast<std::byte *>(&drained), 1}).value() == 1);
+    CHECK(kernel.posix().read(readfd, {reinterpret_cast<std::byte*>(&drained), 1}).value() == 1);
     CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 4, -1) == 0 && !done);
     CHECK(process->state() == sched::ProcessState::blocked);
     CHECK(native::poll_waits[0].pid == pid);
@@ -185,8 +326,18 @@ int main()
     CHECK(kernel.posix().close(readfd));
     std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
     CHECK(kernel.scheduler().epoll_registrations(epoll_id, entries).value() == 0);
-    { const auto r = linux_call(D::epoll_wait, epfd, ua(1024), 4, 0); if (r) std::fprintf(stderr, "empty wait %lld\n", static_cast<long long>(r)); CHECK(r == 0); }
-    std::puts("PASS hosted Linux epoll: create flags, ctl errors, level reports, layout, capacity, oneshot, park and resume, close purge");
+    {
+        const auto r = linux_call(D::epoll_wait, epfd, ua(1024), 4, 0);
+        if (r)
+        {
+            std::fprintf(stderr, "empty wait %lld\n", static_cast<long long>(r));
+        }
+        CHECK(r == 0);
+    }
+    std::puts(
+        "PASS hosted Linux epoll: create flags, ctl errors, level reports, layout, capacity, oneshot, park and resume, "
+        "close purge"
+    );
 
     // eventfd.
     CHECK(linux_call(D::eventfd2, 0, 0x7fff) == -22);
@@ -231,7 +382,9 @@ int main()
     const auto live = kernel.scheduler().desktop_live_objects();
     CHECK(kernel.posix().close(static_cast<i32>(blocking)));
     CHECK(kernel.scheduler().desktop_live_objects() == live - 1);
-    std::puts("PASS hosted Linux eventfd: flags, counter sum, overflow, semaphore, epoll readiness, park and wake, close");
+    std::puts(
+        "PASS hosted Linux eventfd: flags, counter sum, overflow, semaphore, epoll readiness, park and wake, close"
+    );
 
     // flock over the two ends of one pipe (one file, two open descriptions).
     auto locks = kernel.posix().pipe(posix::o_NONBLOCK);
@@ -241,11 +394,11 @@ int main()
     CHECK(linux_call(D::flock, end0, D::lock_ex | D::lock_nb) == 0); // its own lock
     CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == -11);
     CHECK(linux_call(D::flock, end1, D::lock_sh | D::lock_nb) == -11);
-    CHECK(linux_call(D::flock, end0, D::lock_sh) == 0);                // downgrade
-    CHECK(linux_call(D::flock, end1, D::lock_sh | D::lock_nb) == 0);   // shared with it
+    CHECK(linux_call(D::flock, end0, D::lock_sh) == 0);              // downgrade
+    CHECK(linux_call(D::flock, end1, D::lock_sh | D::lock_nb) == 0); // shared with it
     CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == -11);
     CHECK(linux_call(D::flock, end0, D::lock_un) == 0);
-    CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == 0);   // upgrade, alone now
+    CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == 0); // upgrade, alone now
     CHECK(linux_call(D::flock, end0, 3) == -22);
     CHECK(linux_call(D::flock, 30, D::lock_sh) == -9);
     // A blocking request parks; the holder's close releases and wakes it.
@@ -280,8 +433,8 @@ int main()
     CHECK(linux_call(recvfrom, right, ua(520), 16, 0x40, 0, 0) == 10);
     CHECK(std::memcmp(mock::memory.data() + 520, "hellohello", 10) == 0);
     CHECK(linux_call(recvfrom, right, ua(520), 16, 0x40, 0, 0) == -11);
-    CHECK(linux_call(sendto, right, ua(512), 5, 0, 0, 0) == 5);       // plain: the write path
-    CHECK(linux_call(recvfrom, left, ua(540), 16, 0, 0, 0) == 5);     // plain: the read path
+    CHECK(linux_call(sendto, right, ua(512), 5, 0, 0, 0) == 5);   // plain: the write path
+    CHECK(linux_call(recvfrom, left, ua(540), 16, 0, 0, 0) == 5); // plain: the read path
     CHECK(std::memcmp(mock::memory.data() + 540, "hello", 5) == 0);
     // bind/connect: the address length may leave the terminator out.
     const auto server = linux_call(41 /* socket */, 1, 1, 0);
@@ -306,7 +459,8 @@ int main()
     CHECK(linux_call(77, memfd, 40000) == 0 && native::shared_files.info(file).value().pages == 10);
     CHECK(linux_call(77, memfd, 100) == 0 && native::shared_files.info(file).value().pages == 1);
     CHECK(linux_call(72 /* fcntl */, memfd, 1033 /* F_ADD_SEALS */, 2) == -1); // sealing not allowed (EPERM)
-    const auto sealable = linux_call(lu::MemfdCodec<lu::Profile::x86_64>::number, ua(64), 3 /* CLOEXEC|ALLOW_SEALING */);
+    const auto sealable =
+        linux_call(lu::MemfdCodec<lu::Profile::x86_64>::number, ua(64), 3 /* CLOEXEC|ALLOW_SEALING */);
     CHECK(sealable >= 3);
     CHECK(linux_call(77, sealable, 4096) == 0);
     CHECK(linux_call(72, sealable, 1033, 4 /* F_SEAL_GROW */) == 0);
@@ -314,7 +468,10 @@ int main()
     CHECK(linux_call(77, sealable, 100) == 0);
     // write and pwrite64 past the end grow an unsealed file, O_APPEND included.
     std::memcpy(mock::memory.data() + 900, "abcdefgh", 8);
-    CHECK(linux_call(8 /* lseek */, memfd, 0, 2 /* SEEK_END */) == 100 && linux_call(1 /* write */, memfd, ua(900), 8) == 8);
+    CHECK(
+        linux_call(8 /* lseek */, memfd, 0, 2 /* SEEK_END */) == 100
+        && linux_call(1 /* write */, memfd, ua(900), 8) == 8
+    );
     CHECK(linux_call(8, memfd, 0, 1 /* SEEK_CUR */) == 108 && native::shared_files.info(file).value().size == 108);
     CHECK(linux_call(18 /* pwrite64 */, memfd, ua(900), 8, 9000) == 8 && linux_call(8, memfd, 0, 1) == 108);
     CHECK(native::shared_files.info(file).value().size == 9008 && native::shared_files.info(file).value().pages == 3);
@@ -324,26 +481,30 @@ int main()
     CHECK(linux_call(18, sealable, ua(900), 8, 100) == -1); // F_SEAL_GROW: EPERM.
     CHECK(linux_call(18, sealable, ua(900), 8, 92) == 8 && linux_call(72, sealable, 1033, 8 /* F_SEAL_WRITE */) == 0);
     CHECK(linux_call(18, sealable, ua(900), 8, 0) == -1 && linux_call(18, sealable, ua(900), 0, 0) == 0);
-    std::puts("PASS hosted Linux memfd: unsealable without MFD_ALLOW_SEALING, byte sizes, repeated ftruncate, growth by writes, seals bind");
+    std::puts(
+        "PASS hosted Linux memfd: unsealable without MFD_ALLOW_SEALING, byte sizes, repeated ftruncate, growth by "
+        "writes, seals bind"
+    );
 
     // EPOLLET: one report per wake of the target, not per check.
     {
         auto edge = kernel.posix().pipe(posix::o_NONBLOCK);
         CHECK(edge);
         const auto edge_read = edge.value()[0], edge_write = edge.value()[1];
-        const auto edge_pipe = kernel.scheduler().open_description(process->fd_table().entry(edge_write)->description)->pipe;
+        const auto edge_pipe =
+            kernel.scheduler().open_description(process->fd_table().entry(edge_write)->description)->pipe;
         const auto ep = linux_call(D::epoll_create1, 0);
         put_event(0, D::epollin | D::epollet, 0xe1);
         CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_add, edge_read, ua(0)) == 0);
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0);
         CHECK(kernel.scheduler().write_pipe(edge_pipe, {&byte, 1}, true));
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1 && get<u64>(1028) == 0xe1);
-        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0);   // still readable, no new edge
+        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0); // still readable, no new edge
         CHECK(kernel.scheduler().write_pipe(edge_pipe, {&byte, 1}, true));
-        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1);   // more data: a new edge
+        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1); // more data: a new edge
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0);
         CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_mod, edge_read, ua(0)) == 0);
-        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1);   // MOD re-checks a ready target
+        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1); // MOD re-checks a ready target
         // A blocking wait on an edge already reported parks; a write wakes it.
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, -1) == 0 && !done);
         CHECK(kernel.scheduler().write_pipe(edge_pipe, {&byte, 1}, true));
@@ -374,13 +535,17 @@ int main()
         CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
         put_event(16, D::epollin, 0xe4);
         CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_add, edge_read, ua(16)) == 0); // readable pipe
-        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 1 && get<u32>(1024) == D::epollin &&
-              get<u64>(1028) == 0x0e);
+        CHECK(
+            linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 1 && get<u32>(1024) == D::epollin
+            && get<u64>(1028) == 0x0e
+        );
         // poll(2) of an epoll descriptor.
-        put<i32>(1200, static_cast<i32>(ep)); put<i16>(1204, 1); put<i16>(1206, 0);
+        put<i32>(1200, static_cast<i32>(ep));
+        put<i16>(1204, 1);
+        put<i16>(1206, 0);
         CHECK(linux_call(7 /* poll */, ua(1200), 1, 0) == 1 && get<i16>(1206) == 1);
         char sink[8]{};
-        CHECK(kernel.posix().read(edge_read, {reinterpret_cast<std::byte *>(sink), sizeof(sink)}).value() == 3);
+        CHECK(kernel.posix().read(edge_read, {reinterpret_cast<std::byte*>(sink), sizeof(sink)}).value() == 3);
         CHECK(linux_call(7, ua(1200), 1, 0) == 0);
         // A blocking wait on the outer instance parks on the inner's channels.
         CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, -1) == 0 && !done);
@@ -391,28 +556,41 @@ int main()
         const auto nested = native::resume_owned_wait(kernel, *process, process->leader(), complete);
         CHECK(nested && *nested == 1 && complete);
         std::array<i64, 4> chain{};
-        for (auto &instance : chain) instance = linux_call(D::epoll_create1, 0);
+        for (auto& instance : chain)
+        {
+            instance = linux_call(D::epoll_create1, 0);
+        }
         CHECK(linux_call(D::epoll_ctl, chain[0], D::epoll_ctl_add, outer, ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, chain[1], D::epoll_ctl_add, chain[0], ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, chain[2], D::epoll_ctl_add, chain[1], ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, chain[3], D::epoll_ctl_add, chain[2], ua(0)) == -40); // five deep
-        for (auto instance : chain) CHECK(kernel.posix().close(static_cast<i32>(instance)));
+        for (auto instance : chain)
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(instance)));
+        }
         CHECK(kernel.posix().close(static_cast<i32>(outer)));
         CHECK(kernel.posix().close(static_cast<i32>(ep)));
         CHECK(kernel.posix().close(edge_read) && kernel.posix().close(edge_write));
     }
-    std::puts("PASS hosted Linux epoll: EPOLLET edges, park on an edge, ONESHOT with ET, EXCLUSIVE, nesting, poll of an epoll fd, ELOOP");
+    std::puts(
+        "PASS hosted Linux epoll: EPOLLET edges, park on an edge, ONESHOT with ET, EXCLUSIVE, nesting, poll of an "
+        "epoll fd, ELOOP"
+    );
 
     // eventfd through readv and writev (x86_64 readv 19, writev 20).
     {
         const auto vector_fd = linux_call(D::eventfd2, 0, D::nonblock);
         put<u64>(1300, 0x0102030405060708ULL);
-        put<u64>(1400, ua(1300)); put<u64>(1408, 3);
-        put<u64>(1416, ua(1303)); put<u64>(1424, 5);
+        put<u64>(1400, ua(1300));
+        put<u64>(1408, 3);
+        put<u64>(1416, ua(1303));
+        put<u64>(1424, 5);
         CHECK(linux_call(20, vector_fd, ua(1400), 2) == 8);
         put<u64>(1300, 0);
-        put<u64>(1400, ua(1300)); put<u64>(1408, 2);
-        put<u64>(1416, ua(1302)); put<u64>(1424, 6);
+        put<u64>(1400, ua(1300));
+        put<u64>(1408, 2);
+        put<u64>(1416, ua(1302));
+        put<u64>(1424, 6);
         CHECK(linux_call(19, vector_fd, ua(1400), 2) == 8 && get<u64>(1300) == 0x0102030405060708ULL);
         put<u64>(1408, 4);
         CHECK(linux_call(19, vector_fd, ua(1400), 1) == -22); // under eight bytes
@@ -422,9 +600,12 @@ int main()
 
     // timerfd (x86_64: itimerspec is four 8-byte words, interval first).
     {
-        const auto put_spec = [&](usize at, u64 interval, u64 value) {
-            put<i64>(at, static_cast<i64>(interval / 1000000000)); put<i64>(at + 8, static_cast<i64>(interval % 1000000000));
-            put<i64>(at + 16, static_cast<i64>(value / 1000000000)); put<i64>(at + 24, static_cast<i64>(value % 1000000000));
+        const auto put_spec = [&](usize at, u64 interval, u64 value)
+        {
+            put<i64>(at, static_cast<i64>(interval / 1000000000));
+            put<i64>(at + 8, static_cast<i64>(interval % 1000000000));
+            put<i64>(at + 16, static_cast<i64>(value / 1000000000));
+            put<i64>(at + 24, static_cast<i64>(value % 1000000000));
         };
         const auto spec_value = [&](usize at) { return u64(get<i64>(at + 16)) * 1000000000 + u64(get<i64>(at + 24)); };
         const auto spec_interval = [&](usize at) { return u64(get<i64>(at)) * 1000000000 + u64(get<i64>(at + 8)); };
@@ -446,8 +627,10 @@ int main()
         mock::now += 1600000000; // 1.6 s: expirations at 1.0 s and 1.5 s
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1 && get<u64>(1028) == 0x71);
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0); // edge: no new expiration
-        CHECK(linux_call(D::timerfd_gettime, tfd, ua(1500)) == 0 && spec_value(1500) == 400000000 &&
-              spec_interval(1500) == 500000000);
+        CHECK(
+            linux_call(D::timerfd_gettime, tfd, ua(1500)) == 0 && spec_value(1500) == 400000000
+            && spec_interval(1500) == 500000000
+        );
         CHECK(linux_call(0, tfd, ua(256), 8) == 8 && get<u64>(256) == 2);
         CHECK(linux_call(0, tfd, ua(256), 8) == -11);
         mock::now += 500000000;
@@ -481,23 +664,29 @@ int main()
         process->leader().state = sched::ProcessState::running;
         mock::now += 2000000;
         CHECK(linux_call(0, blocking_timer, ua(256), 8) == 8 && done && get<u64>(256) == 1);
-        for (auto fd : {tfd, ep, realtime, blocking_timer}) CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        for (auto fd : {tfd, ep, realtime, blocking_timer})
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
     }
-    std::puts("PASS hosted Linux timerfd: clocks, flags, relative and absolute settings, intervals, gettime, epoll edges, park and wake");
+    std::puts(
+        "PASS hosted Linux timerfd: clocks, flags, relative and absolute settings, intervals, gettime, epoll edges, "
+        "park and wake"
+    );
 
     // signalfd4 (x86_64: an 8-byte mask). Queueing a signal needs the signal
     // runtime, which this harness does not run: the hosted model checks
     // creation, masks and the read contract; the OS compositor gate reads
     // SIGCHLD through libwayland's signalfd source in a guest.
     {
-        put<u64>(1600, u64{1} << 9); // SIGUSR1
+        put<u64>(1600, u64{1} << 9);                                // SIGUSR1
         CHECK(linux_call(D::signalfd4, -1, ua(1600), 4, 0) == -22); // mask size
         CHECK(linux_call(D::signalfd4, -1, ua(1600), 8, 0x4) == -22);
         const auto sfd = linux_call(D::signalfd4, -1, ua(1600), 8, D::nonblock | D::cloexec);
         CHECK(sfd >= 3);
         const auto sfd_id = process->fd_table().entry(static_cast<i32>(sfd))->description;
         CHECK(kernel.scheduler().signalfd_mask(sfd_id).value().contains(10));
-        CHECK(linux_call(0, sfd, ua(1700), 64) == -22);  // below one record
+        CHECK(linux_call(0, sfd, ua(1700), 64) == -22); // below one record
         CHECK(linux_call(1, sfd, ua(1700), 128) == -22);
         CHECK(linux_call(0, sfd, ua(1700), 128) == -11);
         put<u64>(1600, (u64{1} << 9) | (u64{1} << 8) | (u64{1} << 11)); // SIGUSR1, SIGKILL, SIGUSR2
@@ -511,7 +700,10 @@ int main()
         CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 0);
         CHECK(kernel.posix().close(static_cast<i32>(ep)) && kernel.posix().close(static_cast<i32>(sfd)));
     }
-    std::puts("PASS hosted Linux signalfd: mask size, flags, mask replacement without SIGKILL, read contract, epoll registration");
+    std::puts(
+        "PASS hosted Linux signalfd: mask size, flags, mask replacement without SIGKILL, read contract, epoll "
+        "registration"
+    );
 
     // Blocking flagged AF_UNIX transfers park on the stream and retry.
     {
@@ -520,7 +712,7 @@ int main()
         const auto a = stream.value()[0], b = stream.value()[1];
         CHECK(linux_call(recvfrom, b, ua(520), 16, 0x2 /* PEEK */, 0, 0) == -11 && !done);
         CHECK(process->state() == sched::ProcessState::blocked);
-        CHECK(kernel.posix().write(a, {reinterpret_cast<const std::byte *>("ping"), 4}));
+        CHECK(kernel.posix().write(a, {reinterpret_cast<const std::byte*>("ping"), 4}));
         CHECK(process->state() != sched::ProcessState::blocked);
         process->leader().state = sched::ProcessState::running;
         CHECK(linux_call(recvfrom, b, ua(520), 16, 0x2, 0, 0) == 4 && done);
@@ -528,10 +720,14 @@ int main()
         CHECK(linux_call(recvfrom, b, ua(520), 16, 0x40, 0, 0) == -11 && done); // DONTWAIT never parks
         CHECK(kernel.posix().close(a) && kernel.posix().close(b));
     }
-    std::puts("PASS hosted Linux AF_UNIX blocking: flagged recvfrom parks on the stream, wakes on a write, DONTWAIT does not");
+    std::puts(
+        "PASS hosted Linux AF_UNIX blocking: flagged recvfrom parks on the stream, wakes on a write, DONTWAIT does not"
+    );
 
     native::release_process(kernel, pid);
     CHECK(kernel.scheduler().terminate_process(pid, 9));
     CHECK(kernel.scheduler().desktop_live_objects() == 0 && kernel.scheduler().flock_count() == 0);
-    std::puts("PASS hosted Linux desktop ABI teardown: no epoll, eventfd, timerfd, signalfd or lock outlives its process");
+    std::puts(
+        "PASS hosted Linux desktop ABI teardown: no epoll, eventfd, timerfd, signalfd or lock outlives its process"
+    );
 }

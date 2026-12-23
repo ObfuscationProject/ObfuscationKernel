@@ -19,9 +19,9 @@ inline constexpr usize max_acpi_table_bytes = 256 * 1024;
 // kernel its boot identity map.
 struct PhysicalReader
 {
-    using Window = std::span<const std::byte> (*)(void *context, u64 physical, usize size);
+    using Window = std::span<const std::byte> (*)(void* context, u64 physical, usize size);
     Window window{};
-    void *context{};
+    void* context{};
 };
 
 // One MADT I/O APIC: its registers and the first global system interrupt
@@ -65,24 +65,35 @@ struct MadtInterrupts
     [[nodiscard]] constexpr GsiWiring isa_irq(u8 irq) const
     {
         if (irq >= isa_irqs)
+        {
             return {irq, false, false};
+        }
         return overridden[irq] ? isa[irq] : GsiWiring{irq, false, false};
     }
+
     // The wiring of `gsi`: an ISA IRQ's that reaches it, otherwise PCI's.
     [[nodiscard]] constexpr GsiWiring gsi(u32 number) const
     {
         for (u8 irq = 0; irq < isa_irqs; ++irq)
+        {
             if (isa_irq(irq).gsi == number && (overridden[irq] || !reached_by_override(number)))
+            {
                 return isa_irq(irq);
+            }
+        }
         return {number, true, true};
     }
 
-  private:
+private:
     [[nodiscard]] constexpr bool reached_by_override(u32 number) const
     {
         for (u8 irq = 0; irq < isa_irqs; ++irq)
+        {
             if (overridden[irq] && isa[irq].gsi == number)
+            {
                 return true;
+            }
+        }
         return false;
     }
 };
@@ -90,7 +101,7 @@ struct MadtInterrupts
 // Scan the first KiB of the EBDA (real-mode segment at 0x40E) and then
 // 0xE0000-0xFFFFF on 16-byte boundaries for an "RSD PTR " structure whose
 // ACPI 1.0 checksum, and for revision 2+ its length and extended checksum, hold.
-Status find_acpi_rsdp(PhysicalReader reader, u64 &rsdp);
+Status find_acpi_rsdp(PhysicalReader reader, u64& rsdp);
 
 // Follow the XSDT (revision 2+ with a nonzero address) or the RSDT to the MADT
 // and record its usable local APIC and x2APIC entries. Enabled entries are
@@ -100,7 +111,7 @@ Status find_acpi_rsdp(PhysicalReader reader, u64 &rsdp);
 // record the I/O APIC and ISA interrupt source override entries; a malformed
 // one marks them rejected instead of failing the parse. Failure leaves both
 // outputs unchanged; no table length is trusted beyond the reader's window.
-Status parse_acpi_madt(PhysicalReader reader, u64 rsdp, CpuTopologyMap &output, MadtInterrupts *interrupts = nullptr);
+Status parse_acpi_madt(PhysicalReader reader, u64 rsdp, CpuTopologyMap& output, MadtInterrupts* interrupts = nullptr);
 
 // The ACPI controls of a soft power-off and a reset (src/arch/terminal_power.cpp).
 enum class AcpiSpace : u8
@@ -125,9 +136,9 @@ struct AcpiPowerControl
     AcpiRegister pm1b_control{};
     AcpiRegister sleep_control{};
     bool hardware_reduced{};
-    bool s5{};    // DSDT \_S5_ found
-    u8 s5_a{};    // SLP_TYPa
-    u8 s5_b{};    // SLP_TYPb
+    bool s5{};            // DSDT \_S5_ found
+    u8 s5_a{};            // SLP_TYPa
+    u8 s5_b{};            // SLP_TYPb
     AcpiRegister reset{}; // FADT RESET_REG with RESET_REG_SUP set
     u8 reset_value{};
 };
@@ -138,16 +149,17 @@ struct AcpiPowerControl
 // memory and system I/O, and widths other than 1, 2 or 4 bytes, are left
 // absent. Failure leaves output unchanged; no length is trusted beyond the
 // reader's window.
-Status parse_acpi_power(PhysicalReader reader, u64 rsdp, AcpiPowerControl &output);
+Status parse_acpi_power(PhysicalReader reader, u64 rsdp, AcpiPowerControl& output);
 
 // What the FADT says of the PC's CMOS clock.
 struct AcpiCmosClock
 {
-    bool absent{};       // IAPC_BOOT_ARCH: CMOS RTC Not Present
-    u8 century_index{};  // the CENTURY field, a CMOS RAM index; 0 for none
+    bool absent{};      // IAPC_BOOT_ARCH: CMOS RTC Not Present
+    u8 century_index{}; // the CENTURY field, a CMOS RAM index; 0 for none
 };
+
 // A CENTURY outside CMOS RAM (0x0e..0x7f) names no register and reads as 0.
 // Failure leaves output unchanged.
-Status parse_acpi_cmos_clock(PhysicalReader reader, u64 rsdp, AcpiCmosClock &output);
+Status parse_acpi_cmos_clock(PhysicalReader reader, u64 rsdp, AcpiCmosClock& output);
 
 } // namespace ok::boot

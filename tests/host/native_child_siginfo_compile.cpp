@@ -1,5 +1,6 @@
-#include "ok/user/native_signal_info.hpp"
 #include "../../src/user/signals/process_pending.hpp"
+#include "ok/user/native_signal_info.hpp"
+
 #include <cstddef>
 using namespace ok;
 using namespace ok::user::native;
@@ -50,30 +51,57 @@ using Codec = SignalInfoCodec<selected>;
 using Queue = sched::PendingSignals<Codec::maximum_signal>;
 using Shared = ProcessPendingSignals<Codec::maximum_signal>;
 constexpr u32 child = Codec::maximum_signal == 128 ? 18 : 17;
+
 constexpr auto payloads()
 {
     std::array<std::byte, 9 * 128> result{};
-    constexpr std::array<sched::PendingSignalInfo, 9> records{{
-        {child, 1, 0x12345678, 0xfedcba98, 0}, {child, 1, 0x12345678, 0xfedcba98, 165},
-        {child, 1, 0x12345678, 0xfedcba98, 255}, {child, 2, 0x12345678, 0xfedcba98, 1},
-        {child, 2, 0x12345678, 0xfedcba98, Codec::maximum_signal},
-        {child, 0, 0x12345678, 0xfedcba98}, {8, -6, 0x12345678, 0xfedcba98},
-        {8, 128, 0, 0}, {Codec::maximum_signal, 128, 0, 0}}};
+    constexpr std::array<sched::PendingSignalInfo, 9> records{
+        {{child, 1, 0x12345678, 0xfedcba98, 0},
+         {child, 1, 0x12345678, 0xfedcba98, 165},
+         {child, 1, 0x12345678, 0xfedcba98, 255},
+         {child, 2, 0x12345678, 0xfedcba98, 1},
+         {child, 2, 0x12345678, 0xfedcba98, Codec::maximum_signal},
+         {child, 0, 0x12345678, 0xfedcba98},
+         {8, -6, 0x12345678, 0xfedcba98},
+         {8, 128, 0, 0},
+         {Codec::maximum_signal, 128, 0, 0}}
+    };
     for (usize i = 0; i != records.size(); ++i)
-        if (!Codec::encode_into(records[i], result, i * 128)) return std::array<std::byte, 9 * 128>{};
+    {
+        if (!Codec::encode_into(records[i], result, i * 128))
+        {
+            return std::array<std::byte, 9 * 128>{};
+        }
+    }
     return result;
 }
+
 static_assert(Frame::valid_info({static_cast<i32>(child), 1, 1, 0, 165}));
-static_assert(sizeof(Frame::Info) == sizeof(sched::PendingSignalInfo) &&
-              sizeof(sched::PendingSignalInfo) == (alignof(u64) == 8 ? 40 : 36));
+static_assert(
+    sizeof(Frame::Info) == sizeof(sched::PendingSignalInfo)
+    && sizeof(sched::PendingSignalInfo) == (alignof(u64) == 8 ? 40 : 36)
+);
 extern "C" [[gnu::used, gnu::section(".child_payloads")]] const auto child_payloads = payloads();
 extern "C" [[gnu::used, gnu::section(".child_layout")]] const u32 child_layout[] = {
-    sizeof(sched::PendingSignalInfo), alignof(sched::PendingSignalInfo), offsetof(sched::PendingSignalInfo, child_status),
-    sizeof(Frame::Info), alignof(Frame::Info), offsetof(Frame::Info, child_status),
-    sizeof(Queue), alignof(Queue), sizeof(Queue::Delivery), alignof(Queue::Delivery),
-    sizeof(Shared), alignof(Shared), sizeof(Shared::Delivery), alignof(Shared::Delivery),
-    sizeof(sched::ChildExitStatus), alignof(sched::ChildExitStatus)};
-extern "C" bool child_signal_admission(Shared &queue, u32 pid, u32 uid)
+    sizeof(sched::PendingSignalInfo),
+    alignof(sched::PendingSignalInfo),
+    offsetof(sched::PendingSignalInfo, child_status),
+    sizeof(Frame::Info),
+    alignof(Frame::Info),
+    offsetof(Frame::Info, child_status),
+    sizeof(Queue),
+    alignof(Queue),
+    sizeof(Queue::Delivery),
+    alignof(Queue::Delivery),
+    sizeof(Shared),
+    alignof(Shared),
+    sizeof(Shared::Delivery),
+    alignof(Shared::Delivery),
+    sizeof(sched::ChildExitStatus),
+    alignof(sched::ChildExitStatus)
+};
+
+extern "C" bool child_signal_admission(Shared& queue, u32 pid, u32 uid)
 {
     return queue.enqueue_child_exit(sched::ChildExitStatus::normal(165), pid, uid) == Shared::Enqueue::queued;
 }

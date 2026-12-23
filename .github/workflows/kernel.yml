@@ -18,6 +18,11 @@ jobs:
         run: python3 scripts/check_ext4_layout.py
       - name: Check the native runtime split ratchet
         run: python3 scripts/check_runtime_split.py
+      - name: Check the source format
+        run: |
+          python3 -m venv "$RUNNER_TEMP/format"
+          "$RUNNER_TEMP/format/bin/pip" install --quiet clang-format==22.1.8
+          CLANG_FORMAT="$RUNNER_TEMP/format/bin/clang-format" python3 scripts/format.py --check
   # Hosted model suites (scope=model) for the P1 memory, allocator, page cache,
   # VM, IRQ/wait/time and SMP lock mechanisms and the P2 CPU discovery parsers,
   # under ASan and UBSan with the host g++.

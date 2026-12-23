@@ -16,7 +16,9 @@ namespace ok::core
 [[nodiscard]] inline Status check_module_control(user::Credentials credentials)
 {
     if (!user::is_privileged(credentials))
+    {
         return Status::permission("module control requires administrative authority");
+    }
     return Status::success();
 }
 

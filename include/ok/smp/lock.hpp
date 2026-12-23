@@ -42,16 +42,16 @@ enum class LockRank : u8
     module_maps = 44,         // Driver-backed user mappings: areas, zap generations (ok/user/module_mappings.hpp).
     module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
-    device = 48, // A driver's rings; the lowest rank a bottom half takes.
-    module_rcu = 49,       // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).
+    device = 48,     // A driver's rings; the lowest rank a bottom half takes.
+    module_rcu = 49, // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).
     wait_hash = 50,
     module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,
-    module_wait = 53,      // A module wait queue, completion or mutex (a word lock).
+    module_wait = 53, // A module wait queue, completion or mutex (a word lock).
     deadline = 54,
-    module_tasks = 55,     // Kernel task states and the task run queue.
+    module_tasks = 55, // Kernel task states and the task run queue.
     run_queue = 56,
-    module_timers = 57,    // Native module one-shot timers.
+    module_timers = 57, // Native module one-shot timers.
     ipi = 58,
     entry_stack = 60,
     mm_retire = 62,
@@ -113,11 +113,11 @@ struct LockViolation
     LockViolationKind kind{LockViolationKind::order};
     LockRank held{};
     LockRank wanted{};
-    const void *lock{nullptr};
+    const void* lock{nullptr};
     CpuId cpu{0};
 };
 
-using LockViolationHandler = void (*)(const LockViolation &) noexcept;
+using LockViolationHandler = void (*)(const LockViolation&) noexcept;
 // Null only counts violations; a diagnostic hook may log or panic instead.
 OK_KERNEL_STATE LockViolationHandler lock_violation_handler OK_KERNEL_STATE_INIT({});
 
@@ -145,6 +145,7 @@ struct alignas(64) CpuMode
     // Times this CPU started a wait (SpinningScope that set the bit).
     std::atomic<uptr> spins{};
 };
+
 OK_KERNEL_STATE std::array<CpuMode, max_cpus> cpu_modes OK_KERNEL_STATE_INIT({});
 
 [[nodiscard]] inline u32 cpu_mode(CpuId cpu) noexcept
@@ -155,15 +156,23 @@ OK_KERNEL_STATE std::array<CpuMode, max_cpus> cpu_modes OK_KERNEL_STATE_INIT({})
 inline void set_cpu_mode(CpuId cpu, u32 bits) noexcept
 {
     if (cpu < max_cpus)
-        cpu_modes[cpu].bits.store(cpu_modes[cpu].bits.load(std::memory_order_relaxed) | bits,
-                                  std::memory_order_relaxed);
+    {
+        cpu_modes[cpu].bits.store(
+            cpu_modes[cpu].bits.load(std::memory_order_relaxed) | bits,
+            std::memory_order_relaxed
+        );
+    }
 }
 
 inline void clear_cpu_mode(CpuId cpu, u32 bits) noexcept
 {
     if (cpu < max_cpus)
-        cpu_modes[cpu].bits.store(cpu_modes[cpu].bits.load(std::memory_order_relaxed) & ~bits,
-                                  std::memory_order_relaxed);
+    {
+        cpu_modes[cpu].bits.store(
+            cpu_modes[cpu].bits.load(std::memory_order_relaxed) & ~bits,
+            std::memory_order_relaxed
+        );
+    }
 }
 
 // A wait that spins with interrupts masked and holds nothing an interrupt's
@@ -177,7 +186,9 @@ OK_KERNEL_STATE SpinService spin_service OK_KERNEL_STATE_INIT({});
 inline void serve_while_spinning() noexcept
 {
     if (const auto service = spin_service)
+    {
         service();
+    }
 }
 
 // Marks this CPU SPINNING while it waits; a nested scope leaves the outer
@@ -185,26 +196,32 @@ inline void serve_while_spinning() noexcept
 // big kernel lock use it, so overlap evidence never counts a waiting CPU.
 class SpinningScope final
 {
-  public:
-    SpinningScope() noexcept : cpu_(current_cpu())
+public:
+    SpinningScope() noexcept
+        : cpu_(current_cpu())
     {
         if (cpu_ >= max_cpus || (cpu_mode(cpu_) & cpu_mode_spinning) != 0)
+        {
             return;
-        auto &spins = cpu_modes[cpu_].spins;
+        }
+        auto& spins = cpu_modes[cpu_].spins;
         spins.store(spins.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         set_cpu_mode(cpu_, cpu_mode_spinning);
         set_ = true;
     }
+
     ~SpinningScope()
     {
         if (set_)
+        {
             clear_cpu_mode(cpu_, cpu_mode_spinning);
+        }
     }
 
-    SpinningScope(const SpinningScope &) = delete;
-    SpinningScope &operator=(const SpinningScope &) = delete;
+    SpinningScope(const SpinningScope&) = delete;
+    SpinningScope& operator=(const SpinningScope&) = delete;
 
-  private:
+private:
     CpuId cpu_;
     bool set_{false};
 };
@@ -214,24 +231,30 @@ class SpinningScope final
 // top_half_floor taken meanwhile (top_half_asserts).
 class TopHalfScope final
 {
-  public:
-    TopHalfScope() noexcept : cpu_(current_cpu())
+public:
+    TopHalfScope() noexcept
+        : cpu_(current_cpu())
     {
         if (cpu_ >= max_cpus || (cpu_mode(cpu_) & cpu_mode_top_half) != 0)
+        {
             return;
+        }
         set_cpu_mode(cpu_, cpu_mode_top_half);
         set_ = true;
     }
+
     ~TopHalfScope()
     {
         if (set_)
+        {
             clear_cpu_mode(cpu_, cpu_mode_top_half);
+        }
     }
 
-    TopHalfScope(const TopHalfScope &) = delete;
-    TopHalfScope &operator=(const TopHalfScope &) = delete;
+    TopHalfScope(const TopHalfScope&) = delete;
+    TopHalfScope& operator=(const TopHalfScope&) = delete;
 
-  private:
+private:
     CpuId cpu_;
     bool set_{false};
 };
@@ -241,7 +264,7 @@ namespace detail
 // Counters written only by their own CPU: a load and a store, never a
 // read-modify-write atomic (32-bit profiles have no 64-bit one, i386 no
 // compare-exchange).
-inline void owner_add(std::atomic<uptr> &counter, uptr amount = 1) noexcept
+inline void owner_add(std::atomic<uptr>& counter, uptr amount = 1) noexcept
 {
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
@@ -272,52 +295,67 @@ enum class LockStat : u8
 };
 inline constexpr usize lock_stat_count = static_cast<usize>(LockStat::count);
 inline constexpr std::array<std::string_view, lock_stat_count> lock_stat_names{
-    "task_table", "task",          "run_queue",    "wait_hash",   "futex",        "ofd_table",
-    "files",      "pipe",          "tty",          "net_stack",   "mm",           "vfs_namespace",
-    "ofd_position", "fs_provider", "ram_topology", "page_pool",   "frame"};
+    "task_table",
+    "task",
+    "run_queue",
+    "wait_hash",
+    "futex",
+    "ofd_table",
+    "files",
+    "pipe",
+    "tty",
+    "net_stack",
+    "mm",
+    "vfs_namespace",
+    "ofd_position",
+    "fs_provider",
+    "ram_topology",
+    "page_pool",
+    "frame"
+};
 
 [[nodiscard]] constexpr LockStat lock_stat(LockRank rank) noexcept
 {
     switch (rank)
     {
-    case LockRank::task_table:
-        return LockStat::task_table;
-    case LockRank::task:
-        return LockStat::task;
-    case LockRank::run_queue:
-        return LockStat::run_queue;
-    case LockRank::wait_hash:
-        return LockStat::wait_hash;
-    case LockRank::futex_bucket:
-    case LockRank::futex_bucket_second:
-        return LockStat::futex;
-    case LockRank::ofd_table:
-        return LockStat::ofd_table;
-    case LockRank::files:
-        return LockStat::files;
-    case LockRank::pipe:
-        return LockStat::pipe;
-    case LockRank::tty:
-        return LockStat::tty;
-    case LockRank::net_stack:
-    case LockRank::net_service:
-        return LockStat::net_stack;
-    case LockRank::mm:
-        return LockStat::mm;
-    case LockRank::vfs_namespace:
-        return LockStat::vfs_namespace;
-    case LockRank::ofd_position:
-        return LockStat::ofd_position;
-    case LockRank::fs_provider:
-        return LockStat::fs_provider;
-    case LockRank::ram_topology:
-        return LockStat::ram_topology;
-    case LockRank::page_pool:
-        return LockStat::page_pool;
-    case LockRank::frame:
-        return LockStat::frame;
-    default:
-        return LockStat::none;
+        case LockRank::task_table:
+            return LockStat::task_table;
+        case LockRank::task:
+            return LockStat::task;
+        case LockRank::run_queue:
+            return LockStat::run_queue;
+        case LockRank::wait_hash:
+            return LockStat::wait_hash;
+        case LockRank::futex_bucket:
+        case LockRank::futex_bucket_second:
+            return LockStat::futex;
+        case LockRank::ofd_table:
+            return LockStat::ofd_table;
+        case LockRank::files:
+            return LockStat::files;
+        case LockRank::pipe:
+            return LockStat::pipe;
+        case LockRank::tty:
+            return LockStat::tty;
+        case LockRank::net_stack:
+        case LockRank::net_service:
+            return LockStat::net_stack;
+        case LockRank::mm:
+            return LockStat::mm;
+        case LockRank::vfs_namespace:
+            return LockStat::vfs_namespace;
+        case LockRank::ofd_position:
+            return LockStat::ofd_position;
+        case LockRank::fs_provider:
+            return LockStat::fs_provider;
+        case LockRank::ram_topology:
+            return LockStat::ram_topology;
+        case LockRank::page_pool:
+            return LockStat::page_pool;
+        case LockRank::frame:
+            return LockStat::frame;
+        default:
+            return LockStat::none;
     }
 }
 
@@ -328,21 +366,28 @@ struct alignas(64) LockStatCpu
     std::array<std::atomic<uptr>, lock_stat_count> acquired{};
     std::array<std::atomic<uptr>, lock_stat_count> contended{};
 };
+
 OK_KERNEL_STATE std::array<LockStatCpu, max_cpus> lock_stat_cpus OK_KERNEL_STATE_INIT({});
 
 inline void count_lock_contended(LockRank rank, CpuId cpu) noexcept
 {
     if (const auto stat = lock_stat(rank); stat != LockStat::none && cpu < max_cpus)
+    {
         detail::owner_add(lock_stat_cpus[cpu].contended[static_cast<usize>(stat)]);
+    }
 }
 
 [[nodiscard]] inline u64 lock_stat_total(LockStat stat, bool contended) noexcept
 {
     u64 total = 0;
     if (stat == LockStat::none)
+    {
         return total;
-    for (const auto &cpu : lock_stat_cpus)
+    }
+    for (const auto& cpu : lock_stat_cpus)
+    {
         total += (contended ? cpu.contended : cpu.acquired)[static_cast<usize>(stat)].load(std::memory_order_relaxed);
+    }
     return total;
 }
 
@@ -368,36 +413,55 @@ enum class KernelCheck : u8
 };
 inline constexpr usize kernel_check_count = static_cast<usize>(KernelCheck::count);
 inline constexpr std::array<std::string_view, kernel_check_count> kernel_check_names{
-    "held_asserts",  "class_asserts", "window_lock_asserts",   "translation_writer_asserts",
-    "top_half_asserts", "owner_asserts", "queue_asserts",      "pin_asserts",
-    "admit_shadow_mismatch", "quiesce_timeouts", "audit_repairs", "poll_audit_ready"};
+    "held_asserts",
+    "class_asserts",
+    "window_lock_asserts",
+    "translation_writer_asserts",
+    "top_half_asserts",
+    "owner_asserts",
+    "queue_asserts",
+    "pin_asserts",
+    "admit_shadow_mismatch",
+    "quiesce_timeouts",
+    "audit_repairs",
+    "poll_audit_ready"
+};
 
 struct alignas(64) CheckCpu
 {
     std::array<std::atomic<uptr>, kernel_check_count> counts{};
     // The first failed check's site on this CPU, for the report.
-    std::atomic<const char *> first_site{};
+    std::atomic<const char*> first_site{};
 };
+
 OK_KERNEL_STATE std::array<CheckCpu, max_cpus> check_cpus OK_KERNEL_STATE_INIT({});
 
-inline void count_check(KernelCheck check, const char *site) noexcept
+inline void count_check(KernelCheck check, const char* site) noexcept
 {
     const auto cpu = current_cpu();
     if (cpu >= max_cpus || check == KernelCheck::count)
+    {
         return;
-    auto &self = check_cpus[cpu];
+    }
+    auto& self = check_cpus[cpu];
     detail::owner_add(self.counts[static_cast<usize>(check)]);
     if (self.first_site.load(std::memory_order_relaxed) == nullptr)
+    {
         self.first_site.store(site, std::memory_order_relaxed);
+    }
 }
 
 [[nodiscard]] inline u64 check_total(KernelCheck check) noexcept
 {
     u64 total = 0;
     if (check == KernelCheck::count)
+    {
         return total;
-    for (const auto &cpu : check_cpus)
+    }
+    for (const auto& cpu : check_cpus)
+    {
         total += cpu.counts[static_cast<usize>(check)].load(std::memory_order_relaxed);
+    }
     return total;
 }
 
@@ -405,11 +469,11 @@ struct LockDebugCpu
 {
     u8 depth{0};
     std::array<LockRank, lock_debug_capacity> ranks{};
-    std::array<const void *, lock_debug_capacity> locks{};
+    std::array<const void*, lock_debug_capacity> locks{};
     // Self-deadlocking lock() calls that returned without the lock; the
     // matching unlock() consumes one instead of releasing the outer hold.
     u8 refused_depth{0};
-    std::array<const void *, lock_debug_capacity> refused{};
+    std::array<const void*, lock_debug_capacity> refused{};
     u64 violations{0};
     // The deepest nesting this CPU reached.
     u8 max_depth{0};
@@ -428,10 +492,14 @@ inline void lock_rank_violation(LockViolation violation) noexcept
 {
 #if defined(OK_LOCK_DEBUG)
     if (violation.cpu < max_cpus)
+    {
         ++lock_debug_cpus[violation.cpu].violations;
+    }
 #endif
     if (const auto handler = lock_violation_handler; handler != nullptr)
+    {
         handler(violation);
+    }
 }
 
 [[nodiscard]] inline u64 lock_violation_count([[maybe_unused]] CpuId cpu) noexcept
@@ -447,40 +515,50 @@ inline void lock_rank_violation(LockViolation violation) noexcept
 namespace detail
 {
 
-[[nodiscard]] inline usize lock_debug_recorded(const LockDebugCpu &record) noexcept
+[[nodiscard]] inline usize lock_debug_recorded(const LockDebugCpu& record) noexcept
 {
     return record.depth < lock_debug_capacity ? record.depth : lock_debug_capacity;
 }
 
 // The wanted rank must be above every rank this CPU holds.
-inline void lock_debug_check_order(const void *lock, LockRank rank, CpuId cpu) noexcept
+inline void lock_debug_check_order(const void* lock, LockRank rank, CpuId cpu) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return;
-    const auto &record = lock_debug_cpus[cpu];
+    }
+    const auto& record = lock_debug_cpus[cpu];
     LockRank highest{};
     bool holds = false;
     for (usize index = 0; index < lock_debug_recorded(record); ++index)
     {
         if (!holds || record.ranks[index] > highest)
+        {
             highest = record.ranks[index];
+        }
         holds = true;
     }
     if (holds && highest >= rank)
+    {
         lock_rank_violation({LockViolationKind::order, highest, rank, lock, cpu});
+    }
 }
 
 // Checked before waiting, so a self-deadlock is reported instead of spinning.
-[[nodiscard]] inline bool lock_debug_may_wait(const void *lock, LockRank rank, CpuId cpu, bool owned) noexcept
+[[nodiscard]] inline bool lock_debug_may_wait(const void* lock, LockRank rank, CpuId cpu, bool owned) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return true;
+    }
     if (owned)
     {
         lock_rank_violation({LockViolationKind::self_deadlock, rank, rank, lock, cpu});
-        auto &record = lock_debug_cpus[cpu];
+        auto& record = lock_debug_cpus[cpu];
         if (record.refused_depth < lock_debug_capacity)
+        {
             record.refused[record.refused_depth++] = lock;
+        }
         return false;
     }
     lock_debug_check_order(lock, rank, cpu);
@@ -488,51 +566,73 @@ inline void lock_debug_check_order(const void *lock, LockRank rank, CpuId cpu) n
 }
 
 // True when this unlock() matches a refused self-deadlocking lock().
-[[nodiscard]] inline bool lock_debug_consume_refused(const void *lock, CpuId cpu) noexcept
+[[nodiscard]] inline bool lock_debug_consume_refused(const void* lock, CpuId cpu) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return false;
-    auto &record = lock_debug_cpus[cpu];
+    }
+    auto& record = lock_debug_cpus[cpu];
     for (usize index = record.refused_depth; index != 0; --index)
+    {
         if (record.refused[index - 1] == lock)
         {
             for (usize next = index; next < record.refused_depth; ++next)
+            {
                 record.refused[next - 1] = record.refused[next];
+            }
             --record.refused_depth;
             return true;
         }
+    }
     return false;
 }
 
-inline void lock_debug_acquired(const void *lock, LockRank rank, CpuId cpu) noexcept
+inline void lock_debug_acquired(const void* lock, LockRank rank, CpuId cpu) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return;
-    auto &record = lock_debug_cpus[cpu];
+    }
+    auto& record = lock_debug_cpus[cpu];
     if (record.depth < lock_debug_capacity)
     {
         record.ranks[record.depth] = rank;
         record.locks[record.depth] = lock;
     }
     else
+    {
         lock_rank_violation({LockViolationKind::nesting, record.ranks[lock_debug_capacity - 1], rank, lock, cpu});
+    }
     if (record.depth != 0xff)
+    {
         ++record.depth;
+    }
     if (record.depth > record.max_depth)
+    {
         record.max_depth = record.depth;
+    }
     if (const auto stat = lock_stat(rank); stat != LockStat::none)
+    {
         owner_add(lock_stat_cpus[cpu].acquired[static_cast<usize>(stat)]);
+    }
     if (rank < top_half_floor && (cpu_mode(cpu) & cpu_mode_top_half) != 0)
+    {
         count_check(KernelCheck::top_half, "lock below irq_router in a top half");
+    }
     if ((cpu_mode(cpu) & (cpu_mode_window | cpu_mode_top_half)) == cpu_mode_window)
+    {
         count_check(KernelCheck::window_lock, "lock taken inside a kernel window");
+    }
 }
 
-inline void lock_debug_released(const void *lock, LockRank rank, CpuId cpu) noexcept
+inline void lock_debug_released(const void* lock, LockRank rank, CpuId cpu) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return;
-    auto &record = lock_debug_cpus[cpu];
+    }
+    auto& record = lock_debug_cpus[cpu];
     // Holds past the record's capacity were reported when taken and are not tracked.
     if (record.depth > lock_debug_capacity)
     {
@@ -542,12 +642,23 @@ inline void lock_debug_released(const void *lock, LockRank rank, CpuId cpu) noex
     const usize top = record.depth;
     usize index = top;
     while (index != 0 && record.locks[index - 1] != lock)
+    {
         --index;
+    }
     if (index != top)
-        lock_rank_violation({LockViolationKind::unlock_order, top != 0 ? record.ranks[top - 1] : rank,
-                             index != 0 ? record.ranks[index - 1] : rank, lock, cpu});
+    {
+        lock_rank_violation(
+            {LockViolationKind::unlock_order,
+             top != 0 ? record.ranks[top - 1] : rank,
+             index != 0 ? record.ranks[index - 1] : rank,
+             lock,
+             cpu}
+        );
+    }
     if (index == 0)
+    {
         return;
+    }
     for (usize next = index; next < top; ++next)
     {
         record.ranks[next - 1] = record.ranks[next];
@@ -560,11 +671,17 @@ inline void lock_debug_released(const void *lock, LockRank rank, CpuId cpu) noex
 [[nodiscard]] inline bool lock_debug_holds_spin(CpuId cpu) noexcept
 {
     if (cpu >= max_cpus)
+    {
         return false;
-    const auto &record = lock_debug_cpus[cpu];
+    }
+    const auto& record = lock_debug_cpus[cpu];
     for (usize index = 0; index < lock_debug_recorded(record); ++index)
+    {
         if (lock_class(record.ranks[index]) == LockClass::spin)
+        {
             return true;
+        }
+    }
     return false;
 }
 
@@ -597,11 +714,17 @@ inline void lock_debug_released(const void *lock, LockRank rank, CpuId cpu) noex
 {
 #if defined(OK_LOCK_DEBUG)
     if (cpu >= max_cpus)
+    {
         return false;
-    const auto &record = lock_debug_cpus[cpu];
+    }
+    const auto& record = lock_debug_cpus[cpu];
     for (usize index = 0; index < detail::lock_debug_recorded(record); ++index)
+    {
         if (record.ranks[index] > rank)
+        {
             return true;
+        }
+    }
 #endif
     return false;
 }
@@ -609,7 +732,7 @@ inline void lock_debug_released(const void *lock, LockRank rank, CpuId cpu) noex
 // I1 and I2: no class B acquisition, device wait, user copy, quiesce or wait
 // for another CPU while this CPU holds a class A lock. Counted as
 // class_asserts where OK_LOCK_DEBUG records holds; false on a violation.
-inline bool check_class_wait([[maybe_unused]] const char *site) noexcept
+inline bool check_class_wait([[maybe_unused]] const char* site) noexcept
 {
 #if defined(OK_LOCK_DEBUG)
     if (detail::lock_debug_holds_spin(current_cpu()))
@@ -627,21 +750,21 @@ inline bool check_class_wait([[maybe_unused]] const char *site) noexcept
 // this CPU owns it and lock_debug_release when it gives it up. Reentry on
 // the owning CPU is the gate's to refuse; it takes no hold. Release builds
 // compile these to nothing.
-inline void lock_debug_may_wait([[maybe_unused]] const void *gate, [[maybe_unused]] LockRank rank) noexcept
+inline void lock_debug_may_wait([[maybe_unused]] const void* gate, [[maybe_unused]] LockRank rank) noexcept
 {
 #if defined(OK_LOCK_DEBUG)
     detail::lock_debug_check_order(gate, rank, current_cpu());
 #endif
 }
 
-inline void lock_debug_hold([[maybe_unused]] const void *gate, [[maybe_unused]] LockRank rank) noexcept
+inline void lock_debug_hold([[maybe_unused]] const void* gate, [[maybe_unused]] LockRank rank) noexcept
 {
 #if defined(OK_LOCK_DEBUG)
     detail::lock_debug_acquired(gate, rank, current_cpu());
 #endif
 }
 
-inline void lock_debug_release([[maybe_unused]] const void *gate, [[maybe_unused]] LockRank rank) noexcept
+inline void lock_debug_release([[maybe_unused]] const void* gate, [[maybe_unused]] LockRank rank) noexcept
 {
 #if defined(OK_LOCK_DEBUG)
     detail::lock_debug_released(gate, rank, current_cpu());
@@ -654,14 +777,15 @@ inline void lock_debug_release([[maybe_unused]] const void *gate, [[maybe_unused
 // self-deadlock, owner or LIFO violation is reported to lock_rank_violation;
 // a self-deadlocking lock() returns without the lock rather than spin forever.
 // Release builds compile the checks out. A waiting CPU is marked SPINNING.
-template <LockRank Rank> class RankedSpinLock final
+template <LockRank Rank>
+class RankedSpinLock final
 {
-  public:
+public:
     static constexpr LockRank rank = Rank;
 
     constexpr RankedSpinLock() noexcept = default;
-    RankedSpinLock(const RankedSpinLock &) = delete;
-    RankedSpinLock &operator=(const RankedSpinLock &) = delete;
+    RankedSpinLock(const RankedSpinLock&) = delete;
+    RankedSpinLock& operator=(const RankedSpinLock&) = delete;
 
     // True when the lock was held elsewhere and this CPU waited for it.
     bool lock() noexcept
@@ -672,7 +796,8 @@ template <LockRank Rank> class RankedSpinLock final
     // Records this one acquisition at `As` instead of the lock's own rank
     // (Linux spin_lock_nested): the second of two same-rank locks a defined
     // order takes, such as the higher futex bucket of a pair.
-    template <LockRank As> bool lock_as() noexcept
+    template <LockRank As>
+    bool lock_as() noexcept
     {
         static_assert(As > Rank, "lock_as records a rank above the lock's own");
         static_assert(lock_class(As) == lock_class(Rank), "lock_as keeps the lock's class");
@@ -689,7 +814,9 @@ template <LockRank Rank> class RankedSpinLock final
             return;
         }
         if (detail::lock_debug_consume_refused(this, cpu))
+        {
             return;
+        }
         detail::lock_debug_released(this, Rank, cpu);
 #endif
         owner_.store(0, std::memory_order_relaxed);
@@ -702,7 +829,9 @@ template <LockRank Rank> class RankedSpinLock final
     [[nodiscard]] bool try_lock() noexcept
     {
         if (locked_.test(std::memory_order_relaxed) || locked_.test_and_set(std::memory_order_acquire))
+        {
             return false;
+        }
         const auto cpu = current_cpu();
         owner_.store(owner_value(cpu), std::memory_order_relaxed);
 #if defined(OK_LOCK_DEBUG)
@@ -720,24 +849,26 @@ template <LockRank Rank> class RankedSpinLock final
     // For callers that already masked interrupts.
     class Guard final
     {
-      public:
-        explicit Guard(RankedSpinLock &lock) noexcept : lock_(lock)
+    public:
+        explicit Guard(RankedSpinLock& lock) noexcept
+            : lock_(lock)
         {
             lock_.lock();
         }
+
         ~Guard()
         {
             lock_.unlock();
         }
 
-        Guard(const Guard &) = delete;
-        Guard &operator=(const Guard &) = delete;
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
 
-      private:
-        RankedSpinLock &lock_;
+    private:
+        RankedSpinLock& lock_;
     };
 
-  private:
+private:
     [[nodiscard]] static constexpr u32 owner_value(CpuId cpu) noexcept
     {
         return static_cast<u32>(cpu) + 1;
@@ -747,9 +878,15 @@ template <LockRank Rank> class RankedSpinLock final
     {
         const auto cpu = current_cpu();
 #if defined(OK_LOCK_DEBUG)
-        if (!detail::lock_debug_may_wait(this, recorded, cpu,
-                                         owner_.load(std::memory_order_relaxed) == owner_value(cpu)))
+        if (!detail::lock_debug_may_wait(
+                this,
+                recorded,
+                cpu,
+                owner_.load(std::memory_order_relaxed) == owner_value(cpu)
+            ))
+        {
             return false;
+        }
 #endif
         bool waited = false;
         if (locked_.test_and_set(std::memory_order_acquire))
@@ -760,7 +897,9 @@ template <LockRank Rank> class RankedSpinLock final
             do
             {
                 while (locked_.test(std::memory_order_relaxed))
+                {
                     arch::ArchOperations::spin_pause();
+                }
             } while (locked_.test_and_set(std::memory_order_acquire));
         }
         owner_.store(owner_value(cpu), std::memory_order_relaxed);
@@ -778,14 +917,15 @@ template <LockRank Rank> class RankedSpinLock final
 // it never spins. Debug builds keep the owner word and the order checks;
 // release builds keep one plain held byte, so try_lock and
 // owned_by_current_cpu answer as a RankedSpinLock's do in both modes.
-template <LockRank Rank> class UpLock final
+template <LockRank Rank>
+class UpLock final
 {
-  public:
+public:
     static constexpr LockRank rank = Rank;
 
     constexpr UpLock() noexcept = default;
-    UpLock(const UpLock &) = delete;
-    UpLock &operator=(const UpLock &) = delete;
+    UpLock(const UpLock&) = delete;
+    UpLock& operator=(const UpLock&) = delete;
 
     // Never waits.
     bool lock() noexcept
@@ -794,7 +934,8 @@ template <LockRank Rank> class UpLock final
         return false;
     }
 
-    template <LockRank As> bool lock_as() noexcept
+    template <LockRank As>
+    bool lock_as() noexcept
     {
         static_assert(As > Rank, "lock_as records a rank above the lock's own");
         static_assert(lock_class(As) == lock_class(Rank), "lock_as keeps the lock's class");
@@ -812,7 +953,9 @@ template <LockRank Rank> class UpLock final
             return;
         }
         if (detail::lock_debug_consume_refused(this, cpu))
+        {
             return;
+        }
         detail::lock_debug_released(this, Rank, cpu);
         owner_ = 0;
 #else
@@ -825,14 +968,18 @@ template <LockRank Rank> class UpLock final
     {
 #if defined(OK_LOCK_DEBUG)
         if (owner_ != 0)
+        {
             return false;
+        }
         const auto cpu = current_cpu();
         owner_ = owner_value(cpu);
         detail::lock_debug_check_order(this, Rank, cpu);
         detail::lock_debug_acquired(this, Rank, cpu);
 #else
         if (held_)
+        {
             return false;
+        }
         held_ = true;
 #endif
         return true;
@@ -850,24 +997,26 @@ template <LockRank Rank> class UpLock final
 
     class Guard final
     {
-      public:
-        explicit Guard(UpLock &lock) noexcept : lock_(lock)
+    public:
+        explicit Guard(UpLock& lock) noexcept
+            : lock_(lock)
         {
             lock_.lock();
         }
+
         ~Guard()
         {
             lock_.unlock();
         }
 
-        Guard(const Guard &) = delete;
-        Guard &operator=(const Guard &) = delete;
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
 
-      private:
-        UpLock &lock_;
+    private:
+        UpLock& lock_;
     };
 
-  private:
+private:
     [[nodiscard]] static constexpr u32 owner_value(CpuId cpu) noexcept
     {
         return static_cast<u32>(cpu) + 1;
@@ -878,7 +1027,9 @@ template <LockRank Rank> class UpLock final
 #if defined(OK_LOCK_DEBUG)
         const auto cpu = current_cpu();
         if (!detail::lock_debug_may_wait(this, recorded, cpu, owner_ == owner_value(cpu)))
+        {
             return;
+        }
         owner_ = owner_value(cpu);
         detail::lock_debug_acquired(this, recorded, cpu);
 #else
@@ -896,10 +1047,11 @@ template <LockRank Rank> class UpLock final
 // The lock of a class A structure: a spin lock where CPUs run concurrently
 // (or a hosted race test models them), an UpLock elsewhere. Selected at build
 // time; both satisfy the run queue's RunQueueLock shape.
-template <LockRank Rank> using FineLock = std::conditional_t<concurrent_locks, RankedSpinLock<Rank>, UpLock<Rank>>;
+template <LockRank Rank>
+using FineLock = std::conditional_t<concurrent_locks, RankedSpinLock<Rank>, UpLock<Rank>>;
 
 template <typename L>
-concept RankedLock = requires(L &lock, const L &view) {
+concept RankedLock = requires(L& lock, const L& view) {
     { L::rank } -> std::convertible_to<LockRank>;
     lock.lock();
     lock.unlock();
@@ -912,17 +1064,19 @@ static_assert(RankedLock<UpLock<LockRank::task>>);
 // A held-lock annotation: counts held_asserts where OK_LOCK_DEBUG is defined
 // and does nothing otherwise.
 template <typename L>
-    requires requires(const L &lock) {
-        { lock.owned_by_current_cpu() } -> std::same_as<bool>;
-    }
-inline bool check_held([[maybe_unused]] const L &lock, [[maybe_unused]] const char *site) noexcept
+requires requires(const L& lock) {
+    { lock.owned_by_current_cpu() } -> std::same_as<bool>;
+}
+inline bool check_held([[maybe_unused]] const L& lock, [[maybe_unused]] const char* site) noexcept
 {
     if constexpr (lock_debug_enabled)
+    {
         if (!lock.owned_by_current_cpu())
         {
             count_check(KernelCheck::held, site);
             return false;
         }
+    }
     return true;
 }
 
@@ -932,15 +1086,17 @@ inline bool check_held([[maybe_unused]] const L &lock, [[maybe_unused]] const ch
 // holds the token. check_held works through the owner word.
 class TryToken final
 {
-  public:
+public:
     constexpr TryToken() noexcept = default;
-    TryToken(const TryToken &) = delete;
-    TryToken &operator=(const TryToken &) = delete;
+    TryToken(const TryToken&) = delete;
+    TryToken& operator=(const TryToken&) = delete;
 
     [[nodiscard]] bool try_lock() noexcept
     {
         if (taken_.test(std::memory_order_relaxed) || taken_.test_and_set(std::memory_order_acquire))
+        {
             return false;
+        }
         owner_.store(static_cast<u32>(current_cpu()) + 1, std::memory_order_relaxed);
         return true;
     }
@@ -961,7 +1117,7 @@ class TryToken final
         return taken_.test(std::memory_order_relaxed);
     }
 
-  private:
+private:
     std::atomic_flag taken_{};
     std::atomic<u32> owner_{0};
 };
@@ -982,32 +1138,38 @@ struct KernelInterruptMask
     {
         return 0;
     }
-    static void restore_interrupts(uptr) noexcept {}
+
+    static void restore_interrupts(uptr) noexcept
+    {
+    }
 };
 #endif
 static_assert(InterruptMask<KernelInterruptMask>);
 
 // Masks interrupts before acquiring and restores the saved state after
 // releasing, so an interrupt handler on this CPU cannot spin on the lock.
-template <LockRank Rank, InterruptMask Interrupts = KernelInterruptMask> class RankedSpinGuard final
+template <LockRank Rank, InterruptMask Interrupts = KernelInterruptMask>
+class RankedSpinGuard final
 {
-  public:
-    explicit RankedSpinGuard(RankedSpinLock<Rank> &lock) noexcept
-        : lock_(lock), saved_(Interrupts::save_and_disable_interrupts())
+public:
+    explicit RankedSpinGuard(RankedSpinLock<Rank>& lock) noexcept
+        : lock_(lock)
+        , saved_(Interrupts::save_and_disable_interrupts())
     {
         lock_.lock();
     }
+
     ~RankedSpinGuard()
     {
         lock_.unlock();
         Interrupts::restore_interrupts(saved_);
     }
 
-    RankedSpinGuard(const RankedSpinGuard &) = delete;
-    RankedSpinGuard &operator=(const RankedSpinGuard &) = delete;
+    RankedSpinGuard(const RankedSpinGuard&) = delete;
+    RankedSpinGuard& operator=(const RankedSpinGuard&) = delete;
 
-  private:
-    RankedSpinLock<Rank> &lock_;
+private:
+    RankedSpinLock<Rank>& lock_;
     uptr saved_;
 };
 

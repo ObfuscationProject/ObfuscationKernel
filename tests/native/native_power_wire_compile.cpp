@@ -2,6 +2,7 @@
 #include "ok/syscall/syscall.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/native_power_profile.hpp"
+
 #include <limits>
 #include <type_traits>
 
@@ -16,14 +17,22 @@ static_assert(ok::arch::execution::Syscall{}.arguments.size() == OK_UAPI_SYSCALL
 
 extern "C"
 {
-__attribute__((used, section(".ok_power_wire_cpp")))
-extern const ok::u32 ok_power_wire_cpp[] = {
-    OK_UAPI_VERSION_MAJOR, OK_UAPI_VERSION_MINOR, OK_UAPI_VERSION_PATCH, OK_NATIVE_POWER_VERSION,
-    OK_POWER_HALT, OK_POWER_REBOOT, OK_POWER_POWEROFF, OK_POWER_TOKEN_MAX,
-    static_cast<ok::u32>(ok::syscall::Number::power_prepare), static_cast<ok::u32>(ok::syscall::Number::power_commit),
-    sizeof(ok::uptr) * 8,
-    static_cast<ok::u32>(-OK_EPERM), static_cast<ok::u32>(-OK_EINVAL), static_cast<ok::u32>(-OK_EOPNOTSUPP),
-};
+    __attribute__((used, section(".ok_power_wire_cpp"))) extern const ok::u32 ok_power_wire_cpp[] = {
+        OK_UAPI_VERSION_MAJOR,
+        OK_UAPI_VERSION_MINOR,
+        OK_UAPI_VERSION_PATCH,
+        OK_NATIVE_POWER_VERSION,
+        OK_POWER_HALT,
+        OK_POWER_REBOOT,
+        OK_POWER_POWEROFF,
+        OK_POWER_TOKEN_MAX,
+        static_cast<ok::u32>(ok::syscall::Number::power_prepare),
+        static_cast<ok::u32>(ok::syscall::Number::power_commit),
+        sizeof(ok::uptr) * 8,
+        static_cast<ok::u32>(-OK_EPERM),
+        static_cast<ok::u32>(-OK_EINVAL),
+        static_cast<ok::u32>(-OK_EOPNOTSUPP),
+    };
 }
 
 ok::arch::execution::Syscall compile_power_scalar_arguments(ok::u32 token)

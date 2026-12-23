@@ -22,45 +22,47 @@ enum class DispatchMode : u8
 
 class InterruptHandler
 {
-  public:
+public:
     virtual ~InterruptHandler() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
-    virtual Status handle(arch::TrapFrame &frame) = 0;
+    virtual Status handle(arch::TrapFrame& frame) = 0;
 };
 
-using Callback = Status (*)(void *context, arch::TrapFrame &frame);
+using Callback = Status (*)(void* context, arch::TrapFrame& frame);
 
 template <typename F>
-concept InterruptCallable = requires(F function, arch::TrapFrame &frame) {
+concept InterruptCallable = requires(F function, arch::TrapFrame& frame) {
     { function(frame) } -> std::same_as<Status>;
 };
 
 class InterruptDispatcher final
 {
-  public:
+public:
     void set_mode(DispatchMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] DispatchMode mode() const
     {
         return mode_;
     }
-    Status register_handler(Vector vector, InterruptHandler &handler);
-    Status register_callback(Vector vector, std::string_view name, void *context, Callback callback);
-    Status dispatch(arch::TrapFrame &frame);
+
+    Status register_handler(Vector vector, InterruptHandler& handler);
+    Status register_callback(Vector vector, std::string_view name, void* context, Callback callback);
+    Status dispatch(arch::TrapFrame& frame);
     // Dispatch to an explicit vector; used by IrqRouter after the chip acknowledged a line.
-    Status dispatch_vector(Vector vector, arch::TrapFrame &frame);
+    Status dispatch_vector(Vector vector, arch::TrapFrame& frame);
 
     [[nodiscard]] usize handled_count(Vector vector) const;
     [[nodiscard]] bool has_handler(Vector vector) const;
 
-  private:
+private:
     struct Entry
     {
         std::string_view name{};
-        InterruptHandler *handler{nullptr};
-        void *context{nullptr};
+        InterruptHandler* handler{nullptr};
+        void* context{nullptr};
         Callback callback{nullptr};
     };
 
@@ -71,7 +73,7 @@ class InterruptDispatcher final
 
 class InterruptController
 {
-  public:
+public:
     virtual ~InterruptController() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
     virtual Status initialize() = 0;
@@ -81,17 +83,18 @@ class InterruptController
 
 class SimulatedInterruptController final : public InterruptController
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "simulated-interrupt-controller";
     }
+
     Status initialize() override;
     Status enable(Vector vector) override;
     Status disable(Vector vector) override;
     [[nodiscard]] bool enabled(Vector vector) const;
 
-  private:
+private:
     std::array<bool, max_vectors> enabled_{};
     bool initialized_{false};
 };

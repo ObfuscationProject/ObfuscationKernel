@@ -19,15 +19,15 @@ namespace ok::tty
 
 // Destination for pending echo: put() takes a prefix and returns how much it took.
 template <class Sink>
-concept EchoSink = requires(Sink &sink, std::span<const std::byte> bytes) {
+concept EchoSink = requires(Sink& sink, std::span<const std::byte> bytes) {
     { sink.put(bytes) } -> std::convertible_to<usize>;
 };
 
 template <usize ReadCapacity = 4096, usize EchoCapacity = 512>
-    requires(std::has_single_bit(ReadCapacity) && ReadCapacity >= 64 && EchoCapacity >= 16)
+requires(std::has_single_bit(ReadCapacity) && ReadCapacity >= 64 && EchoCapacity >= 16)
 class NTty final
 {
-  public:
+public:
     static constexpr usize read_capacity = ReadCapacity;
     static constexpr usize echo_capacity = EchoCapacity;
     static constexpr usize max_signals = 8;
@@ -41,14 +41,20 @@ class NTty final
         timeout,     // VMIN 0: arm the VTIME timer once from the start of the read
         would_block, // nonblocking and nothing to return: EAGAIN
     };
+
     struct ReadPlan
     {
         usize copy{}, consume{};
         ReadWait wait{ReadWait::none};
         u8 timer_deciseconds{};
         u64 revision{};
-        [[nodiscard]] constexpr u64 timer_nanoseconds() const { return u64{timer_deciseconds} * 100'000'000ULL; }
+
+        [[nodiscard]] constexpr u64 timer_nanoseconds() const
+        {
+            return u64{timer_deciseconds} * 100'000'000ULL;
+        }
     };
+
     struct Input
     {
         usize consumed{}, stored{};
@@ -56,6 +62,7 @@ class NTty final
         u8 signal_count{};
         bool flush_peer_output{}, became_readable{}, echoed{}, stop_output{}, start_output{}, dropped{};
     };
+
     struct Output
     {
         usize consumed{}, produced{};
@@ -66,8 +73,12 @@ class NTty final
     // Feeds terminal input. Bytes that need buffer room and find none stop the
     // call (backpressure) unless `drop_when_full`, which drops them and counts an
     // overrun. A signal character beyond `signal_budget` also stops the call.
-    constexpr Input receive(const Termios &termios, std::span<const std::byte> input, u8 signal_budget,
-                            bool drop_when_full)
+    constexpr Input receive(
+        const Termios& termios,
+        std::span<const std::byte> input,
+        u8 signal_budget,
+        bool drop_when_full
+    )
     {
         Input result{};
         const bool readable = poll_readable(termios);
@@ -76,13 +87,19 @@ class NTty final
         for (const std::byte value : input)
         {
             if (!receive_byte(termios, static_cast<u8>(value), budget, drop_when_full, result))
+            {
                 break;
+            }
             ++result.consumed;
         }
         if (result.consumed)
+        {
             ++revision_;
+        }
         if (echo_rebase_)
+        {
             rebase_columns();
+        }
         result.echoed = echo_written_ != echoed;
         result.became_readable = !readable && poll_readable(termios);
         return result;
@@ -90,22 +107,29 @@ class NTty final
 
     // OPOST output of program data into `out`. A byte is consumed only when its
     // whole expansion fits, so CR LF is never split.
-    constexpr Output process_output(const Termios &termios, std::span<const std::byte> in, std::span<std::byte> out)
+    constexpr Output process_output(const Termios& termios, std::span<const std::byte> in, std::span<std::byte> out)
     {
         Output result{};
         while (result.consumed < in.size())
         {
-            const int produced = output_char(termios, static_cast<u8>(in[result.consumed]),
-                                             out.size() - result.produced,
-                                             [&](u8 byte) { out[result.produced++] = std::byte{byte}; });
+            const int produced = output_char(
+                termios,
+                static_cast<u8>(in[result.consumed]),
+                out.size() - result.produced,
+                [&](u8 byte) { out[result.produced++] = std::byte{byte}; }
+            );
             if (produced < 0)
+            {
                 break;
+            }
             ++result.consumed;
         }
         // The owner flushes echo before program output (as n_tty_write does),
         // so with no echo pending the output moved the written cursor too.
         if (!echo_size_)
+        {
             sync_written_columns();
+        }
         return result;
     }
 
@@ -118,12 +142,14 @@ class NTty final
             write_echo_byte();
         }
         if (!echo_size_)
+        {
             settle_echo();
+        }
         return count;
     }
 
     template <EchoSink Sink>
-    constexpr usize drain_echo(Sink &sink)
+    constexpr usize drain_echo(Sink& sink)
     {
         usize total = 0;
         while (echo_size_)
@@ -132,25 +158,40 @@ class NTty final
             usize taken = sink.put(std::span<const std::byte>{echo_.data() + echo_head_, run});
             taken = taken < run ? taken : run;
             for (usize index = 0; index < taken; ++index)
+            {
                 write_echo_byte();
+            }
             total += taken;
             if (taken < run)
+            {
                 break;
+            }
         }
         if (!echo_size_)
+        {
             settle_echo();
+        }
         return total;
     }
 
-    [[nodiscard]] constexpr usize echo_pending() const { return echo_size_; }
+    [[nodiscard]] constexpr usize echo_pending() const
+    {
+        return echo_size_;
+    }
 
-    [[nodiscard]] constexpr ReadPlan plan_read(const Termios &termios, usize count, bool nonblocking,
-                                               bool timer_expired) const
+    [[nodiscard]] constexpr ReadPlan plan_read(
+        const Termios& termios,
+        usize count,
+        bool nonblocking,
+        bool timer_expired
+    ) const
     {
         ReadPlan plan{};
         plan.revision = revision_;
         if (!count)
+        {
             return plan;
+        }
         const usize available = read_head_ - read_tail_;
         if (termios.lflag & lflag::icanon)
         {
@@ -161,6 +202,7 @@ class NTty final
             }
             const usize span = canon_head_ - read_tail_ < count ? canon_head_ - read_tail_ : count;
             for (usize offset = 0; offset < span; ++offset)
+            {
                 if (line_end(read_tail_ + offset))
                 {
                     // A terminator stored as 0 is the EOF mark: consumed, never copied.
@@ -168,11 +210,14 @@ class NTty final
                     plan.copy = at(read_tail_ + offset) ? offset + 1 : offset;
                     return plan;
                 }
+            }
             plan.copy = plan.consume = span;
             // Filling the buffer exactly also skips an EOF mark that follows (canon_skip_eof).
             const usize next = read_tail_ + span;
             if (span == count && next != canon_head_ && line_end(next) && !at(next))
+            {
                 ++plan.consume;
+            }
             return plan;
         }
         const usize vmin = termios[Cc::min], vtime = termios[Cc::time];
@@ -180,7 +225,9 @@ class NTty final
         if (nonblocking)
         {
             if (!available && (vmin || vtime))
+            {
                 plan.wait = ReadWait::would_block;
+            }
             plan.copy = plan.consume = take;
             return plan;
         }
@@ -192,7 +239,9 @@ class NTty final
         if (!vmin)
         {
             if (available || timer_expired)
+            {
                 plan.copy = plan.consume = take;
+            }
             else
             {
                 plan.wait = ReadWait::timeout;
@@ -207,9 +256,13 @@ class NTty final
             return plan;
         }
         if (!available)
+        {
             plan.wait = ReadWait::input;
+        }
         else if (!vtime)
+        {
             plan.wait = ReadWait::minimum;
+        }
         else
         {
             plan.wait = ReadWait::interbyte;
@@ -220,21 +273,27 @@ class NTty final
 
     // Copies planned bytes from `offset` on without consuming them, so an owner
     // can move a large read in chunks and consume only after every copy worked.
-    constexpr usize preview(const ReadPlan &plan, std::span<std::byte> out, usize offset = 0) const
+    constexpr usize preview(const ReadPlan& plan, std::span<std::byte> out, usize offset = 0) const
     {
         if (offset >= plan.copy)
+        {
             return 0;
+        }
         const usize count = plan.copy - offset < out.size() ? plan.copy - offset : out.size();
         for (usize index = 0; index < count; ++index)
+        {
             out[index] = std::byte{at(read_tail_ + offset + index)};
+        }
         return count;
     }
 
     // Consumes a plan; refused when the state changed since the plan was made.
-    constexpr bool consume(const ReadPlan &plan)
+    constexpr bool consume(const ReadPlan& plan)
     {
         if (plan.revision != revision_ || plan.consume > read_head_ - read_tail_)
+        {
             return false;
+        }
         for (usize index = 0; index < plan.consume; ++index)
         {
             set_line_end(read_tail_, false);
@@ -242,22 +301,28 @@ class NTty final
             ++read_tail_;
         }
         if (canon_head_ - read_tail_ > read_head_ - read_tail_)
+        {
             canon_head_ = read_tail_; // Non-canonical reads may pass a stale canonical head.
+        }
         if (plan.consume)
+        {
             ++revision_;
+        }
         return true;
     }
 
     // n_tty_set_termios: an ICANON change pushes pending input as one line or
     // makes it all readable. Returns whether the terminal became readable.
-    constexpr bool set_termios(const Termios &old, const Termios &next)
+    constexpr bool set_termios(const Termios& old, const Termios& next)
     {
         const bool readable = poll_readable(old);
         if ((old.lflag ^ next.lflag) & lflag::icanon)
         {
             line_end_ = {};
             if (!(next.lflag & lflag::icanon) || read_head_ == read_tail_)
+            {
                 canon_head_ = read_tail_;
+            }
             else
             {
                 set_line_end(read_head_ - 1, true);
@@ -266,7 +331,9 @@ class NTty final
             lnext_ = false;
         }
         if ((old.iflag & iflag::ixon) && !(next.iflag & iflag::ixon))
+        {
             output_stopped_ = false;
+        }
         ++revision_;
         return !readable && poll_readable(next);
     }
@@ -276,7 +343,9 @@ class NTty final
     constexpr void flush_input()
     {
         for (; read_tail_ != read_head_; ++read_tail_)
+        {
             erase(read_[mask(read_tail_)]);
+        }
         line_end_ = {};
         read_head_ = read_tail_ = canon_head_ = 0;
         ++revision_;
@@ -294,101 +363,167 @@ class NTty final
         output_stopped_ = false;
     }
 
-    [[nodiscard]] constexpr bool poll_readable(const Termios &termios) const
+    [[nodiscard]] constexpr bool poll_readable(const Termios& termios) const
     {
         if (termios.lflag & lflag::icanon)
+        {
             return canon_head_ != read_tail_;
+        }
         const usize vmin = termios[Cc::min];
         const usize amount = !termios[Cc::time] && vmin ? vmin : 1;
         return read_head_ - read_tail_ >= amount;
     }
 
     // FIONREAD: canonical counts complete lines without their EOF marks.
-    [[nodiscard]] constexpr usize inq(const Termios &termios) const
+    [[nodiscard]] constexpr usize inq(const Termios& termios) const
     {
         if (!(termios.lflag & lflag::icanon))
+        {
             return read_head_ - read_tail_;
+        }
         usize count = canon_head_ - read_tail_;
         for (usize index = read_tail_; index != canon_head_; ++index)
+        {
             if (line_end(index) && !at(index))
+            {
                 --count;
+            }
+        }
         return count;
     }
 
     // Bytes a writer may push now (master writability), as n_tty receive_room:
     // canonical input stops one slot short, but without a complete line it
     // always takes one more byte (which overwrites the last slot).
-    [[nodiscard]] constexpr usize room(const Termios &termios) const
+    [[nodiscard]] constexpr usize room(const Termios& termios) const
     {
         const usize used = read_head_ - read_tail_;
         if (!(termios.lflag & lflag::icanon))
+        {
             return ReadCapacity - used;
+        }
         if (canon_head_ == read_tail_)
+        {
             return used + 1 < ReadCapacity ? ReadCapacity - 1 - used : 1;
+        }
         return used + 1 < ReadCapacity ? ReadCapacity - 1 - used : 0;
     }
 
     // Output room the OPOST expansion of `value` needs now: process_output
     // consumes a byte only when its whole expansion (CR LF, an XTABS tab) fits.
-    [[nodiscard]] constexpr usize output_width(const Termios &termios, u8 value) const
+    [[nodiscard]] constexpr usize output_width(const Termios& termios, u8 value) const
     {
         if (!(termios.oflag & oflag::opost))
+        {
             return 1;
+        }
         if (value == '\n' && (termios.oflag & oflag::onlcr))
+        {
             return 2;
+        }
         if (value == '\t' && (termios.oflag & oflag::tabdly) == oflag::xtabs)
+        {
             return 8 - (column_ & 7);
+        }
         return 1;
     }
 
     // Whether receive() would report `value` as an ISIG signal character now.
-    [[nodiscard]] constexpr bool signal_character(const Termios &termios, u8 value) const
+    [[nodiscard]] constexpr bool signal_character(const Termios& termios, u8 value) const
     {
         if (termios.iflag & iflag::istrip)
+        {
             value &= 0x7f;
-        return !lnext_ && (termios.lflag & lflag::isig) &&
-               (is(termios, Cc::intr, value) || is(termios, Cc::quit, value) || is(termios, Cc::susp, value));
+        }
+        return !lnext_ && (termios.lflag & lflag::isig)
+               && (is(termios, Cc::intr, value) || is(termios, Cc::quit, value) || is(termios, Cc::susp, value));
     }
 
-    [[nodiscard]] constexpr usize buffered() const { return read_head_ - read_tail_; }
-    [[nodiscard]] constexpr bool output_stopped() const { return output_stopped_; }
-    [[nodiscard]] constexpr u32 column() const { return column_; }
-    [[nodiscard]] constexpr u64 revision() const { return revision_; }
-    [[nodiscard]] constexpr u64 received() const { return received_; }
-    [[nodiscard]] constexpr u32 echo_discarded() const { return echo_discarded_; }
-    [[nodiscard]] constexpr u32 overruns() const { return overruns_; }
+    [[nodiscard]] constexpr usize buffered() const
+    {
+        return read_head_ - read_tail_;
+    }
+
+    [[nodiscard]] constexpr bool output_stopped() const
+    {
+        return output_stopped_;
+    }
+
+    [[nodiscard]] constexpr u32 column() const
+    {
+        return column_;
+    }
+
+    [[nodiscard]] constexpr u64 revision() const
+    {
+        return revision_;
+    }
+
+    [[nodiscard]] constexpr u64 received() const
+    {
+        return received_;
+    }
+
+    [[nodiscard]] constexpr u32 echo_discarded() const
+    {
+        return echo_discarded_;
+    }
+
+    [[nodiscard]] constexpr u32 overruns() const
+    {
+        return overruns_;
+    }
 
     // Diagnostic: every byte outside the unread input and pending echo is zero.
     [[nodiscard]] constexpr bool cleared_outside_live_bytes() const
     {
         for (usize index = 0; index < ReadCapacity; ++index)
+        {
             if (((index - read_tail_) & (ReadCapacity - 1)) >= read_head_ - read_tail_ && read_[index])
+            {
                 return false;
+            }
+        }
         for (usize index = 0; index < EchoCapacity; ++index)
+        {
             if ((index + EchoCapacity - echo_head_) % EchoCapacity >= echo_size_ && echo_[index] != std::byte{})
+            {
                 return false;
+            }
+        }
         return true;
     }
 
-  private:
-    [[nodiscard]] static constexpr usize mask(usize index) { return index & (ReadCapacity - 1); }
-    [[nodiscard]] static constexpr bool control(u8 value) { return value < 0x20 || value == 0x7f; }
-    [[nodiscard]] static constexpr bool continuation(const Termios &termios, u8 value)
+private:
+    [[nodiscard]] static constexpr usize mask(usize index)
+    {
+        return index & (ReadCapacity - 1);
+    }
+
+    [[nodiscard]] static constexpr bool control(u8 value)
+    {
+        return value < 0x20 || value == 0x7f;
+    }
+
+    [[nodiscard]] static constexpr bool continuation(const Termios& termios, u8 value)
     {
         return (termios.iflag & iflag::iutf8) && (value & 0xc0) == 0x80;
     }
+
     // Linux ctype isalnum over Latin-1, used by WERASE.
     [[nodiscard]] static constexpr bool word(u8 value)
     {
-        return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
-               value == '_' || (value >= 0xc0 && value != 0xd7 && value != 0xf7);
+        return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
+               || value == '_' || (value >= 0xc0 && value != 0xd7 && value != 0xf7);
     }
+
     // _POSIX_VDISABLE is 0: an unset slot never matches input.
-    [[nodiscard]] static constexpr bool is(const Termios &termios, Cc slot, u8 value)
+    [[nodiscard]] static constexpr bool is(const Termios& termios, Cc slot, u8 value)
     {
         return termios[slot] && termios[slot] == value;
     }
-    static constexpr void erase(u8 &byte)
+
+    static constexpr void erase(u8& byte)
     {
         if consteval
         {
@@ -396,10 +531,11 @@ class NTty final
         }
         else
         {
-            *reinterpret_cast<volatile u8 *>(&byte) = 0;
+            *reinterpret_cast<volatile u8*>(&byte) = 0;
         }
     }
-    static constexpr void erase(std::byte &byte)
+
+    static constexpr void erase(std::byte& byte)
     {
         if consteval
         {
@@ -407,53 +543,72 @@ class NTty final
         }
         else
         {
-            *reinterpret_cast<volatile u8 *>(&byte) = 0;
+            *reinterpret_cast<volatile u8*>(&byte) = 0;
         }
     }
 
-    [[nodiscard]] constexpr u8 at(usize index) const { return read_[mask(index)]; }
+    [[nodiscard]] constexpr u8 at(usize index) const
+    {
+        return read_[mask(index)];
+    }
+
     [[nodiscard]] constexpr bool line_end(usize index) const
     {
         return (line_end_[mask(index) / 8] >> (mask(index) % 8)) & 1U;
     }
+
     constexpr void set_line_end(usize index, bool value)
     {
         const u8 bit = static_cast<u8>(1U << (mask(index) % 8));
-        auto &cell = line_end_[mask(index) / 8];
+        auto& cell = line_end_[mask(index) / 8];
         cell = value ? static_cast<u8>(cell | bit) : static_cast<u8>(cell & ~bit);
     }
 
     // The n_tty char_map: which bytes take the special path under `termios`.
-    [[nodiscard]] static constexpr bool special(const Termios &termios, u8 value)
+    [[nodiscard]] static constexpr bool special(const Termios& termios, u8 value)
     {
         if (!value)
+        {
             return false;
+        }
         const u32 input = termios.iflag, local = termios.lflag;
         if (value == '\r' && (input & (iflag::igncr | iflag::icrnl)))
+        {
             return true;
+        }
         if (value == '\n' && (input & iflag::inlcr))
+        {
             return true;
+        }
         if (local & lflag::icanon)
         {
-            if (value == '\n' || is(termios, Cc::erase, value) || is(termios, Cc::kill, value) ||
-                is(termios, Cc::eof, value) || is(termios, Cc::eol, value))
+            if (value == '\n' || is(termios, Cc::erase, value) || is(termios, Cc::kill, value)
+                || is(termios, Cc::eof, value) || is(termios, Cc::eol, value))
+            {
                 return true;
-            if ((local & lflag::iexten) && (is(termios, Cc::werase, value) || is(termios, Cc::lnext, value) ||
-                                            is(termios, Cc::eol2, value) ||
-                                            ((local & lflag::echo) && is(termios, Cc::reprint, value))))
+            }
+            if ((local & lflag::iexten)
+                && (is(termios, Cc::werase, value) || is(termios, Cc::lnext, value) || is(termios, Cc::eol2, value)
+                    || ((local & lflag::echo) && is(termios, Cc::reprint, value))))
+            {
                 return true;
+            }
         }
         if ((input & iflag::ixon) && (is(termios, Cc::start, value) || is(termios, Cc::stop, value)))
+        {
             return true;
-        return (local & lflag::isig) &&
-               (is(termios, Cc::intr, value) || is(termios, Cc::quit, value) || is(termios, Cc::susp, value));
+        }
+        return (local & lflag::isig)
+               && (is(termios, Cc::intr, value) || is(termios, Cc::quit, value) || is(termios, Cc::susp, value));
     }
 
     // No room for a byte: backpressure (false), or a counted overrun.
-    constexpr bool full(bool drop_when_full, Input &result)
+    constexpr bool full(bool drop_when_full, Input& result)
     {
         if (!drop_when_full)
+        {
             return false;
+        }
         ++overruns_;
         result.dropped = true;
         return true;
@@ -464,13 +619,17 @@ class NTty final
     // buffer first takes back the newest stored byte, so every special
     // character still works and an ordinary byte overwrites the last slot.
     // With a line queued every byte waits.
-    constexpr bool canonical_room(const Termios &termios)
+    constexpr bool canonical_room(const Termios& termios)
     {
         const usize used = read_head_ - read_tail_;
         if (!(termios.lflag & lflag::icanon) || used + 1 < ReadCapacity)
+        {
             return true;
+        }
         if (canon_head_ != read_tail_)
+        {
             return false;
+        }
         if (used == ReadCapacity)
         {
             --read_head_;
@@ -488,7 +647,9 @@ class NTty final
         ++read_head_;
         ++received_;
         if (terminator)
+        {
             canon_head_ = read_head_;
+        }
     }
 
     // Echo is generated through the output path at once, so column_ is where
@@ -500,12 +661,16 @@ class NTty final
     static constexpr u8 echo_plain = 0, echo_inert = 1, echo_home = 2, echo_set_canon = 4;
 
     // The column effect of one written echo byte (do_output_char, replayed).
-    static constexpr void advance(u32 &column, u32 &canon, u8 value, u8 effect)
+    static constexpr void advance(u32& column, u32& canon, u8 value, u8 effect)
     {
         if (effect & echo_set_canon)
+        {
             canon = column;
+        }
         if ((effect & 3) == echo_inert)
+        {
             return;
+        }
         if ((effect & 3) == echo_home)
         {
             column = canon = 0;
@@ -513,25 +678,30 @@ class NTty final
         }
         switch (value)
         {
-        case '\n':
-            canon = column;
-            break;
-        case '\r':
-            column = canon = 0;
-            break;
-        case '\t':
-            column += 8 - (column & 7);
-            break;
-        case '\b':
-            if (column)
-                --column;
-            break;
-        default:
-            if (!control(value))
-                ++column;
-            break;
+            case '\n':
+                canon = column;
+                break;
+            case '\r':
+                column = canon = 0;
+                break;
+            case '\t':
+                column += 8 - (column & 7);
+                break;
+            case '\b':
+                if (column)
+                {
+                    --column;
+                }
+                break;
+            default:
+                if (!control(value))
+                {
+                    ++column;
+                }
+                break;
         }
     }
+
     constexpr void push_echo(u8 value, u8 effect = echo_plain)
     {
         if (canon_mark_)
@@ -554,6 +724,7 @@ class NTty final
         ++echo_size_;
         ++echo_written_;
     }
+
     // The owner took the oldest pending byte: it is written.
     constexpr void write_echo_byte()
     {
@@ -563,16 +734,19 @@ class NTty final
         echo_head_ = (echo_head_ + 1) % EchoCapacity;
         --echo_size_;
     }
+
     constexpr void settle_echo()
     {
         echo_head_ = 0;
         sync_written_columns();
     }
+
     constexpr void sync_written_columns()
     {
         written_column_ = column_;
         written_canon_column_ = canon_column_;
     }
+
     // After dropped echo: the cursor once the remaining echo is written.
     constexpr void rebase_columns()
     {
@@ -585,14 +759,18 @@ class NTty final
         }
         echo_rebase_ = false;
     }
+
     constexpr void clear_echo()
     {
-        for (auto &byte : echo_)
+        for (auto& byte : echo_)
+        {
             erase(byte);
+        }
         echo_effect_ = {};
         echo_head_ = echo_size_ = 0;
         canon_mark_ = echo_rebase_ = false;
     }
+
     // ISIG flush: pending echo is discarded unwritten, the cursor stays put.
     constexpr void discard_echo()
     {
@@ -600,19 +778,31 @@ class NTty final
         column_ = written_column_;
         canon_column_ = written_canon_column_;
     }
-    constexpr void echo_raw(const Termios &termios, u8 value)
+
+    constexpr void echo_raw(const Termios& termios, u8 value)
     {
         const u32 out = termios.oflag;
-        output_char(termios, value, EchoCapacity, [&](u8 byte) {
-            u8 effect = echo_plain;
-            if (!(out & oflag::opost) || continuation(termios, byte))
-                effect = echo_inert;
-            else if (byte == '\n')
-                effect = (out & oflag::onlret) ? echo_home : value == '\r' ? echo_inert : echo_plain;
-            push_echo(byte, effect);
-        });
+        output_char(
+            termios,
+            value,
+            EchoCapacity,
+            [&](u8 byte)
+            {
+                u8 effect = echo_plain;
+                if (!(out & oflag::opost) || continuation(termios, byte))
+                {
+                    effect = echo_inert;
+                }
+                else if (byte == '\n')
+                {
+                    effect = (out & oflag::onlret) ? echo_home : value == '\r' ? echo_inert : echo_plain;
+                }
+                push_echo(byte, effect);
+            }
+        );
     }
-    constexpr void echo_char(const Termios &termios, u8 value)
+
+    constexpr void echo_char(const Termios& termios, u8 value)
     {
         if ((termios.lflag & lflag::echoctl) && control(value) && value != '\t')
         {
@@ -623,8 +813,9 @@ class NTty final
         }
         echo_raw(termios, value);
     }
+
     // n_tty echo_set_canon_col: the line start column, applied with the echo.
-    constexpr void echo_visible(const Termios &termios, u8 value)
+    constexpr void echo_visible(const Termios& termios, u8 value)
     {
         if (canon_head_ == read_head_)
         {
@@ -636,16 +827,20 @@ class NTty final
         {
             canon_mark_ = false;
             if (!echo_size_)
+            {
                 written_canon_column_ = canon_column_;
+            }
         }
     }
 
     // do_output_char: the produced byte count, or -1 when `space` is too small.
     template <class Put>
-    constexpr int output_char(const Termios &termios, u8 value, usize space, Put &&emit)
+    constexpr int output_char(const Termios& termios, u8 value, usize space, Put&& emit)
     {
         if (!space)
+        {
             return -1;
+        }
         if (!(termios.oflag & oflag::opost))
         {
             emit(value);
@@ -654,54 +849,71 @@ class NTty final
         const u32 out = termios.oflag;
         switch (value)
         {
-        case '\n':
-            if (out & oflag::onlret)
-                column_ = 0;
-            if (out & oflag::onlcr)
-            {
-                if (space < 2)
-                    return -1;
-                canon_column_ = column_ = 0;
-                emit('\r');
-                emit('\n');
-                return 2;
-            }
-            canon_column_ = column_;
-            break;
-        case '\r':
-            if ((out & oflag::onocr) && !column_)
-                return 0;
-            if (out & oflag::ocrnl)
-            {
-                value = '\n';
+            case '\n':
                 if (out & oflag::onlret)
+                {
+                    column_ = 0;
+                }
+                if (out & oflag::onlcr)
+                {
+                    if (space < 2)
+                    {
+                        return -1;
+                    }
                     canon_column_ = column_ = 0;
+                    emit('\r');
+                    emit('\n');
+                    return 2;
+                }
+                canon_column_ = column_;
+                break;
+            case '\r':
+                if ((out & oflag::onocr) && !column_)
+                {
+                    return 0;
+                }
+                if (out & oflag::ocrnl)
+                {
+                    value = '\n';
+                    if (out & oflag::onlret)
+                    {
+                        canon_column_ = column_ = 0;
+                    }
+                    break;
+                }
+                canon_column_ = column_ = 0;
+                break;
+            case '\t':
+            {
+                const u32 spaces = 8 - (column_ & 7);
+                if ((out & oflag::tabdly) == oflag::xtabs)
+                {
+                    if (space < spaces)
+                    {
+                        return -1;
+                    }
+                    column_ += spaces;
+                    for (u32 index = 0; index < spaces; ++index)
+                    {
+                        emit(' ');
+                    }
+                    return static_cast<int>(spaces);
+                }
+                column_ += spaces;
                 break;
             }
-            canon_column_ = column_ = 0;
-            break;
-        case '\t': {
-            const u32 spaces = 8 - (column_ & 7);
-            if ((out & oflag::tabdly) == oflag::xtabs)
-            {
-                if (space < spaces)
-                    return -1;
-                column_ += spaces;
-                for (u32 index = 0; index < spaces; ++index)
-                    emit(' ');
-                return static_cast<int>(spaces);
-            }
-            column_ += spaces;
-            break;
-        }
-        case '\b':
-            if (column_)
-                --column_;
-            break;
-        default:
-            if (!control(value) && !continuation(termios, value))
-                ++column_;
-            break;
+            case '\b':
+                if (column_)
+                {
+                    --column_;
+                }
+                break;
+            default:
+                if (!control(value) && !continuation(termios, value))
+                {
+                    ++column_;
+                }
+                break;
         }
         emit(value);
         return 1;
@@ -711,36 +923,55 @@ class NTty final
     {
         columns &= 7;
         if (!after_tab)
+        {
             columns += canon_column_;
+        }
         for (u32 count = 8 - (columns & 7); count; --count)
         {
             push_echo('\b');
             if (column_)
+            {
                 --column_;
+            }
         }
     }
 
     // n_tty eraser() for VERASE, VWERASE and VKILL (ECHOPRT is not acted on).
-    constexpr void eraser(const Termios &termios, u8 value)
+    constexpr void eraser(const Termios& termios, u8 value)
     {
         if (read_head_ == canon_head_)
+        {
             return;
-        enum class Kind : u8 { erase, word, kill } kind = Kind::kill;
+        }
+        enum class Kind : u8
+        {
+            erase,
+            word,
+            kill
+        } kind = Kind::kill;
         const u32 local = termios.lflag;
         const bool echo = local & lflag::echo;
         if (is(termios, Cc::erase, value))
+        {
             kind = Kind::erase;
+        }
         else if (is(termios, Cc::werase, value))
+        {
             kind = Kind::word;
+        }
         else if (!echo || !(local & lflag::echok) || !(local & lflag::echoke) || !(local & lflag::echoe))
         {
             while (read_head_ != canon_head_)
+            {
                 erase(read_[mask(--read_head_)]);
+            }
             if (echo)
             {
                 echo_char(termios, termios[Cc::kill]);
                 if (local & lflag::echok)
+                {
                     echo_raw(termios, '\n');
+                }
             }
             return;
         }
@@ -750,23 +981,34 @@ class NTty final
             usize head = read_head_;
             u8 last{};
             do
+            {
                 last = at(--head);
-            while (continuation(termios, last) && head != canon_head_);
+            } while (continuation(termios, last) && head != canon_head_);
             if (continuation(termios, last))
+            {
                 break; // Never erase part of a character.
+            }
             if (kind == Kind::word)
             {
                 if (word(last))
+                {
                     ++alnums;
+                }
                 else if (alnums)
+                {
                     break;
+                }
             }
             while (read_head_ != head)
+            {
                 erase(read_[mask(--read_head_)]);
+            }
             if (echo)
             {
                 if (kind == Kind::erase && !(local & lflag::echoe))
+                {
                     echo_char(termios, termios[Cc::erase]);
+                }
                 else if (last == '\t')
                 {
                     u32 columns = 0;
@@ -780,9 +1022,13 @@ class NTty final
                             break;
                         }
                         if (control(before))
+                        {
                             columns += (local & lflag::echoctl) ? 2 : 0;
+                        }
                         else if (!continuation(termios, before))
+                        {
                             ++columns;
+                        }
                     }
                     echo_erase_tab(columns, after_tab);
                 }
@@ -798,51 +1044,79 @@ class NTty final
                 }
             }
             if (kind == Kind::erase)
+            {
                 break;
+            }
         }
     }
 
     // How a stored byte is echoed under ECHO: as typed (ECHOCTL applies), as a
     // plain newline (non-canonical special path), as a line end (NL also under
     // ECHONL) or not at all (the EOF mark).
-    enum class Echo : u8 { visible, newline_raw, line, none };
+    enum class Echo : u8
+    {
+        visible,
+        newline_raw,
+        line,
+        none
+    };
 
     // Stores one byte with its echo; false means backpressure. Canonical room
     // was settled before the byte was processed.
-    constexpr bool store(const Termios &termios, u8 value, bool terminator, bool drop_when_full, Input &result,
-                         Echo mode)
+    constexpr bool store(
+        const Termios& termios,
+        u8 value,
+        bool terminator,
+        bool drop_when_full,
+        Input& result,
+        Echo mode
+    )
     {
         if (read_head_ - read_tail_ >= ReadCapacity)
+        {
             return full(drop_when_full, result);
+        }
         const u32 local = termios.lflag;
         if (mode == Echo::line ? (local & (lflag::echo | lflag::echonl)) : mode != Echo::none && (local & lflag::echo))
         {
             if (mode == Echo::line || (mode == Echo::newline_raw && value == '\n'))
+            {
                 echo_raw(termios, '\n');
+            }
             else
+            {
                 echo_visible(termios, value);
+            }
         }
         put(value, terminator);
         ++result.stored;
         return true;
     }
 
-    constexpr bool receive_byte(const Termios &termios, u8 value, usize budget, bool drop_when_full, Input &result)
+    constexpr bool receive_byte(const Termios& termios, u8 value, usize budget, bool drop_when_full, Input& result)
     {
         if (!canonical_room(termios))
+        {
             return full(drop_when_full, result);
+        }
         const u32 input = termios.iflag, local = termios.lflag;
         if (input & iflag::istrip)
+        {
             value &= 0x7f;
+        }
         if (lnext_)
         {
             if (!store(termios, value, false, drop_when_full, result, Echo::visible))
+            {
                 return false;
+            }
             lnext_ = false;
             return true;
         }
         if (!special(termios, value))
+        {
             return store(termios, value, false, drop_when_full, result, Echo::visible);
+        }
         if ((input & iflag::ixon) && (is(termios, Cc::start, value) || is(termios, Cc::stop, value)))
         {
             output_stopped_ = !is(termios, Cc::start, value);
@@ -858,7 +1132,9 @@ class NTty final
             if (signal != TerminalSignal::hup)
             {
                 if (result.signal_count >= budget)
+                {
                     return false;
+                }
                 result.signals[result.signal_count++] = signal;
                 if (!(local & lflag::noflsh))
                 {
@@ -872,24 +1148,32 @@ class NTty final
                     result.start_output = true;
                 }
                 if (local & lflag::echo)
+                {
                     echo_char(termios, value);
+                }
                 return true;
             }
         }
         if (value == '\r')
         {
             if (input & iflag::igncr)
+            {
                 return true;
+            }
             if (input & iflag::icrnl)
+            {
                 value = '\n';
+            }
         }
         else if (value == '\n' && (input & iflag::inlcr))
+        {
             value = '\r';
+        }
         if (local & lflag::icanon)
         {
             const bool echo = local & lflag::echo, extended = local & lflag::iexten;
-            if (is(termios, Cc::erase, value) || is(termios, Cc::kill, value) ||
-                (extended && is(termios, Cc::werase, value)))
+            if (is(termios, Cc::erase, value) || is(termios, Cc::kill, value)
+                || (extended && is(termios, Cc::werase, value)))
             {
                 eraser(termios, value);
                 return true;
@@ -909,15 +1193,23 @@ class NTty final
                 echo_char(termios, value);
                 echo_raw(termios, '\n');
                 for (usize index = canon_head_; index != read_head_; ++index)
+                {
                     echo_char(termios, at(index));
+                }
                 return true;
             }
             if (value == '\n')
+            {
                 return store(termios, '\n', true, drop_when_full, result, Echo::line);
+            }
             if (is(termios, Cc::eof, value))
+            {
                 return store(termios, 0, true, drop_when_full, result, Echo::none); // EOF mark, never copied.
+            }
             if (is(termios, Cc::eol, value) || (extended && is(termios, Cc::eol2, value)))
+            {
                 return store(termios, value, true, drop_when_full, result, Echo::visible);
+            }
         }
         return store(termios, value, false, drop_when_full, result, Echo::newline_raw);
     }

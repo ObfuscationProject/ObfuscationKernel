@@ -18,14 +18,14 @@ inline constexpr std::string_view interface_name{"ok.test.module-files.v1"};
 inline constexpr std::string_view device_name{"module-files-0"};
 
 // ioctl requests of the fixture's device file.
-inline constexpr u32 echo = 0xc0084d01;       // Copies {in, out} in and out of the caller.
-inline constexpr u32 make_anon = 0x4d02;      // Creates and installs an anonymous file; returns its descriptor.
-inline constexpr u32 get_anon = 0x4d03;       // fget of the argument's descriptor; 1 when it is the fixture's.
-inline constexpr u32 double_value = 0x4d05;   // Returns argument * 2 (no copy).
-inline constexpr u32 anon_value = 0x4d10;     // On an anonymous file: the low byte of its token.
+inline constexpr u32 echo = 0xc0084d01;     // Copies {in, out} in and out of the caller.
+inline constexpr u32 make_anon = 0x4d02;    // Creates and installs an anonymous file; returns its descriptor.
+inline constexpr u32 get_anon = 0x4d03;     // fget of the argument's descriptor; 1 when it is the fixture's.
+inline constexpr u32 double_value = 0x4d05; // Returns argument * 2 (no copy).
+inline constexpr u32 anon_value = 0x4d10;   // On an anonymous file: the low byte of its token.
 // On an anonymous file: wait for the fixture's completion, the argument the
 // timeout in milliseconds; 0, module_restart_syscall (interrupted) or -110.
-inline constexpr u32 wait_done = 0x4d11;               // Interruptible.
+inline constexpr u32 wait_done = 0x4d11; // Interruptible.
 inline constexpr u32 wait_done_uninterruptible = 0x4d12;
 inline constexpr u32 anon_token = 0x5eed1234;
 inline constexpr u32 render_minor = 128;
@@ -58,22 +58,22 @@ struct FilesCounts
 
 class FilesFixtureDevice
 {
-  public:
+public:
     // Registers 226 with dri/card0 and dri/renderD128 and a platform sysfs
     // description, and checks the refusals.
-    virtual Status exercise(FilesReport &report) = 0;
+    virtual Status exercise(FilesReport& report) = 0;
     [[nodiscard]] virtual FilesCounts counts() const = 0;
     // An anonymous file holding the module's reference (dropped by drop_anon).
-    virtual Result<ModuleFile *> make_anon() = 0;
-    virtual Status drop_anon(ModuleFile *file) = 0;
+    virtual Result<ModuleFile*> make_anon() = 0;
+    virtual Status drop_anon(ModuleFile* file) = 0;
     // Makes the device file readable and wakes it.
-    virtual void fill(ModuleFile *file) = 0;
+    virtual void fill(ModuleFile* file) = 0;
     // Unregisters the region.
     virtual Status teardown() = 0;
     // Row 15: an anonymous file holding the module's reference whose mmap
     // shows a two-page buffer object (buffer_offset; page n filled with
     // pattern + n), dropped by drop_anon.
-    virtual Result<ModuleFile *> make_buffer(u8 pattern) = 0;
+    virtual Result<ModuleFile*> make_buffer(u8 pattern) = 0;
     // The module's view of one buffer byte.
     [[nodiscard]] virtual u8 buffer_byte(u32 page, u32 offset) const = 0;
     // "Moves" the buffer: zaps every mapping of it, then refills it.
@@ -88,7 +88,7 @@ class FilesFixtureDevice
     [[nodiscard]] virtual u32 interrupted_waits() const = 0;
     virtual Status stop_done() = 0;
 
-  protected:
+protected:
     ~FilesFixtureDevice() = default;
 };
 

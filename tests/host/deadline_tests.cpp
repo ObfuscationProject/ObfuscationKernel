@@ -1,5 +1,7 @@
 #include "../kernel/points/deadline_checks.hpp"
+
 #include <cstdio>
+
 int main()
 {
     auto status = ok::tests::check_deadline_wait();

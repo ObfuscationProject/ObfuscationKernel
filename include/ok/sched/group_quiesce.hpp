@@ -18,7 +18,7 @@ namespace ok::sched
 {
 
 template <typename Host>
-concept QuiesceHost = requires(Host &host) {
+concept QuiesceHost = requires(Host& host) {
     { host.kernel_lock_held() } -> std::same_as<bool>;
     host.release_kernel_lock();
     host.retake_kernel_lock();
@@ -39,15 +39,23 @@ inline constexpr u64 quiesce_report_ns = 2'000'000'000;
 // quiesce_report_ns without progress counts one quiesce_timeouts and kicks
 // again; the wait continues, since going on while a sibling may run would
 // be unsafe. Returns with the kernel lock held again if it was held.
-template <QuiesceHost Host> void wait_group_quiesced(SchedulerState &scheduler, ProcessId pid, ThreadId claimer,
-                                                    Host &host)
+template <QuiesceHost Host>
+void wait_group_quiesced(SchedulerState& scheduler, ProcessId pid, ThreadId claimer, Host& host)
 {
-    if (scheduler.group_quiesced(pid, claimer)) return;
+    if (scheduler.group_quiesced(pid, claimer))
+    {
+        return;
+    }
     static_cast<void>(smp::check_class_wait("quiesce_group under a spin lock"));
     if (const auto self = smp::current_cpu(); self < smp::max_cpus)
+    {
         smp::detail::owner_add(smp::evidence_cpus[self].group_waits);
+    }
     const bool held = host.kernel_lock_held();
-    if (held) host.release_kernel_lock();
+    if (held)
+    {
+        host.release_kernel_lock();
+    }
     {
         const smp::SpinningScope spinning;
         auto mark = host.now_ns();
@@ -61,12 +69,20 @@ template <QuiesceHost Host> void wait_group_quiesced(SchedulerState &scheduler, 
                 const auto self = smp::current_cpu();
                 const auto cpus = scheduler.group_cpus(pid, claimer);
                 for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-                    if (cpu != self && (cpus & (1u << cpu)) != 0) smp::send_ipi(cpu, smp::ipi_kick);
+                {
+                    if (cpu != self && (cpus & (1u << cpu)) != 0)
+                    {
+                        smp::send_ipi(cpu, smp::ipi_kick);
+                    }
+                }
                 mark = now;
             }
         }
     }
-    if (held) host.retake_kernel_lock();
+    if (held)
+    {
+        host.retake_kernel_lock();
+    }
 }
 
 // Claims `kind` for `claimer` and, once claimed, kicks every CPU that runs
@@ -75,25 +91,40 @@ template <QuiesceHost Host> void wait_group_quiesced(SchedulerState &scheduler, 
 // sets pending_exit and returns lost (exit beats exec at the exec's commit).
 // An exit claim stores in `owed` the status of a kill accepted before it.
 template <QuiesceHost Host>
-QuiesceResult quiesce_group(SchedulerState &scheduler, ProcessId pid, ThreadId claimer, GroupTransition kind,
-                            Host &host, ExitRequest request = {}, std::optional<ExitRequest> *owed = nullptr)
+QuiesceResult quiesce_group(
+    SchedulerState& scheduler,
+    ProcessId pid,
+    ThreadId claimer,
+    GroupTransition kind,
+    Host& host,
+    ExitRequest request = {},
+    std::optional<ExitRequest>* owed = nullptr
+)
 {
     const auto claim = scheduler.claim_transition(pid, claimer, kind, request);
-    if (owed && claim.owed) *owed = claim.owed;
+    if (owed && claim.owed)
+    {
+        *owed = claim.owed;
+    }
     switch (claim.outcome)
     {
-    case SchedulerState::ClaimOutcome::claimed:
-        break;
-    case SchedulerState::ClaimOutcome::held:
-        return QuiesceResult::quiesced;
-    case SchedulerState::ClaimOutcome::departed:
-        return QuiesceResult::departed;
-    default:
-        return QuiesceResult::lost;
+        case SchedulerState::ClaimOutcome::claimed:
+            break;
+        case SchedulerState::ClaimOutcome::held:
+            return QuiesceResult::quiesced;
+        case SchedulerState::ClaimOutcome::departed:
+            return QuiesceResult::departed;
+        default:
+            return QuiesceResult::lost;
     }
     const auto self = smp::current_cpu();
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-        if (cpu != self && (claim.kick & (1u << cpu)) != 0) smp::send_ipi(cpu, smp::ipi_kick);
+    {
+        if (cpu != self && (claim.kick & (1u << cpu)) != 0)
+        {
+            smp::send_ipi(cpu, smp::ipi_kick);
+        }
+    }
     wait_group_quiesced(scheduler, pid, claimer, host);
     return QuiesceResult::quiesced;
 }

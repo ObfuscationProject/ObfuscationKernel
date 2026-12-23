@@ -35,11 +35,11 @@ struct ScanoutMode
 
 class ScanoutDevice
 {
-  public:
+public:
     [[nodiscard]] virtual ScanoutMode mode() const = 0;
     // The device's own scanout memory: mode().pitch * mode().height bytes of
     // native-endian 0x00RRGGBB words, valid while the device is published.
-    [[nodiscard]] virtual u32 *framebuffer() = 0;
+    [[nodiscard]] virtual u32* framebuffer() = 0;
     // The seat lease holder starts presenting: make framebuffer() the visible
     // image (ramfb points the firmware at it; virtio-gpu sets the scanout).
     virtual Status activate() = 0;
@@ -48,17 +48,30 @@ class ScanoutDevice
     // The lease ended. The kernel then lets its rescue console take the
     // display back (ok_platform_display_reclaim).
     virtual Status deactivate() = 0;
+
     // Modes the device can switch to; mode() is the active one. A device with
     // one mode keeps the defaults. set_mode may move framebuffer().
-    [[nodiscard]] virtual usize mode_count() const { return 1; }
-    [[nodiscard]] virtual ScanoutMode mode_at(usize index) const { return index ? ScanoutMode{} : mode(); }
-    [[nodiscard]] virtual usize active_mode() const { return 0; }
+    [[nodiscard]] virtual usize mode_count() const
+    {
+        return 1;
+    }
+
+    [[nodiscard]] virtual ScanoutMode mode_at(usize index) const
+    {
+        return index ? ScanoutMode{} : mode();
+    }
+
+    [[nodiscard]] virtual usize active_mode() const
+    {
+        return 0;
+    }
+
     virtual Status set_mode(usize index)
     {
         return index ? Status::invalid_argument("the device has one mode") : Status::success();
     }
 
-  protected:
+protected:
     ~ScanoutDevice() = default;
 };
 
@@ -81,16 +94,25 @@ struct InputAxis
 
 class InputDevice
 {
-  public:
+public:
     // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
     [[nodiscard]] virtual u32 capabilities() const = 0;
     // Moves the events the hardware has delivered since the last call into
     // `events` (never more than its size) and returns how many it wrote.
     virtual usize poll(std::span<InputRecord> events) = 0;
+
     // A lease starts or ends. A device that shares hardware with the kernel
     // rescue console takes it here and gives it back (lend_rescue_input).
-    virtual Status activate() { return Status::success(); }
-    virtual Status deactivate() { return Status::success(); }
+    virtual Status activate()
+    {
+        return Status::success();
+    }
+
+    virtual Status deactivate()
+    {
+        return Status::success();
+    }
+
     // The range of absolute axis `code` (OK_INPUT_ABS_*); not_found when the
     // device does not report it. A device with OK_INPUT_TYPE_ABS answers for
     // every axis it sends.
@@ -100,7 +122,7 @@ class InputDevice
         return Status::not_found("the input device has no such absolute axis");
     }
 
-  protected:
+protected:
     ~InputDevice() = default;
 };
 

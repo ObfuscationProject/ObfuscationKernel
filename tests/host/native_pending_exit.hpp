@@ -8,20 +8,29 @@
 
 namespace ok::user::native
 {
-inline usize deliver_pending_exits(Kernel &kernel)
+inline usize deliver_pending_exits(Kernel& kernel)
 {
     std::array<sched::ProcessId, sched::max_processes> pending{};
     usize count = 0;
-    for (const auto &process : kernel.scheduler().processes())
-        if (kernel.scheduler().exit_pending(process.pid())) pending[count++] = process.pid();
-    for (usize i = 0; i < count; ++i) static_cast<void>(deliver_pending_exit(kernel, pending[i]));
+    for (const auto& process : kernel.scheduler().processes())
+    {
+        if (kernel.scheduler().exit_pending(process.pid()))
+        {
+            pending[count++] = process.pid();
+        }
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        static_cast<void>(deliver_pending_exit(kernel, pending[i]));
+    }
     return count;
 }
+
 // A model that undoes a fatal decision it provoked (to test the next one)
 // clears the group's pending exit with the signal state's record of it.
-inline void forget_pending_exit(Kernel &kernel, sched::ProcessId pid)
+inline void forget_pending_exit(Kernel& kernel, sched::ProcessId pid)
 {
-    if (auto *state = private_signal_find(pid))
+    if (auto* state = private_signal_find(pid))
     {
         state->group_kill = false;
         state->deferred_fatal = 0;

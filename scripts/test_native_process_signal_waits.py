@@ -49,7 +49,10 @@ def transform(case, original):
 ''' + source[end:]
     if case == 'child_wait_signal':
         # The inherited sender case uses raw tkill; the shared variant uses kill.
-        source = source.replace('from->native_frame.registers[14]=200;', 'from->native_frame.registers[14]=62;')
+        raw = 'from->native_frame.registers[14] = 200;'
+        if source.count(raw) != 1:
+            raise ValueError('the sender case no longer sets its system call where expected')
+        source = source.replace(raw, raw.replace('200', '62'))
     if case == 'pipe_blocking_write':
         begin = source.index('void capture_identity_signal(')
         source = source[:begin] + shared_calls(source[begin:])

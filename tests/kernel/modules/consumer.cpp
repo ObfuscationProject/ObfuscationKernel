@@ -5,9 +5,8 @@
 // "ok-fixture-undeclared", which imports the same symbols without requiring
 // the provider and must be refused.
 
-#include "fixture_interface.hpp"
-
 #include <ok/core/module_abi.hpp>
+#include "fixture_interface.hpp"
 
 namespace
 {
@@ -16,30 +15,38 @@ using namespace ok::test::module_fixture;
 
 class Device final : public FixtureDevice
 {
-  public:
+public:
     u32 compute(u32 x) override
     {
         return module_fixture_provider_add(x, 5) * 2 + provider_scale(x);
     }
+
     std::string_view describe() const override
     {
         return "consumer";
     }
+
     u32 constructed() const override
     {
         return constructed_marker;
     }
 };
+
 Device device;
 
-Status init(NativeModuleContext &context)
+Status init(NativeModuleContext& context)
 {
     native_module_log(context, "init consumer");
-    return native_module_publish_device(context, ModuleDeviceClass::generic, consumer_device, interface_name,
-                                        static_cast<FixtureDevice *>(&device));
+    return native_module_publish_device(
+        context,
+        ModuleDeviceClass::generic,
+        consumer_device,
+        interface_name,
+        static_cast<FixtureDevice*>(&device)
+    );
 }
 
-Status exit(NativeModuleContext &context)
+Status exit(NativeModuleContext& context)
 {
     return native_module_withdraw_device(context, consumer_device);
 }

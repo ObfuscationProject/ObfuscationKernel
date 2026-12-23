@@ -30,18 +30,19 @@
 
 using namespace ok;
 using namespace ok::sched;
+
 namespace
 {
 std::atomic<usize> checks{};
-#define CHECK(condition)                                                                                              \
-    do                                                                                                                \
-    {                                                                                                                 \
-        checks.fetch_add(1, std::memory_order_relaxed);                                                               \
-        if (!static_cast<bool>(condition))                                                                            \
-        {                                                                                                             \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                      \
-            std::abort();                                                                                             \
-        }                                                                                                             \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        checks.fetch_add(1, std::memory_order_relaxed);                                                                \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 constexpr usize cpus = 4;
@@ -50,28 +51,54 @@ constexpr usize cpus = 4;
 // the racing sections of a model: they run as free calls do (WP7a).
 class FreePaths
 {
-  public:
-    FreePaths() { smp::arm_bkl_checks(); }
-    ~FreePaths() { smp::bkl_checks_armed.store(false, std::memory_order_release); }
-    FreePaths(const FreePaths &) = delete;
-    FreePaths &operator=(const FreePaths &) = delete;
+public:
+    FreePaths()
+    {
+        smp::arm_bkl_checks();
+    }
+
+    ~FreePaths()
+    {
+        smp::bkl_checks_armed.store(false, std::memory_order_release);
+    }
+
+    FreePaths(const FreePaths&) = delete;
+    FreePaths& operator=(const FreePaths&) = delete;
 };
+
 u64 bkl_asserts()
 {
     u64 total = 0;
-    for (const auto &cpu : smp::kernel_cpus) total += cpu.bkl_asserts.load(std::memory_order_relaxed);
+    for (const auto& cpu : smp::kernel_cpus)
+    {
+        total += cpu.bkl_asserts.load(std::memory_order_relaxed);
+    }
     return total;
 }
 
 void expect_clean_checks()
 {
     if (const auto asserts = bkl_asserts())
+    {
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-            if (const char *site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
-                std::fprintf(stderr, "bkl_asserts=%llu cpu %u first site %s\n",
-                             static_cast<unsigned long long>(asserts), static_cast<unsigned>(cpu), site);
+        {
+            if (const char* site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
+            {
+                std::fprintf(
+                    stderr,
+                    "bkl_asserts=%llu cpu %u first site %s\n",
+                    static_cast<unsigned long long>(asserts),
+                    static_cast<unsigned>(cpu),
+                    site
+                );
+            }
+        }
+    }
     CHECK(bkl_asserts() == 0);
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) CHECK(smp::lock_violation_count(cpu) == 0);
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        CHECK(smp::lock_violation_count(cpu) == 0);
+    }
     CHECK(smp::check_total(smp::KernelCheck::held) == 0);
     CHECK(smp::check_total(smp::KernelCheck::class_rule) == 0);
     // A pipe endpoint count that differed from a scan of the table.
@@ -81,8 +108,12 @@ void expect_clean_checks()
 // One gate per round: every party arrives, then all leave together.
 class Barrier
 {
-  public:
-    explicit Barrier(usize parties) : parties_(parties) {}
+public:
+    explicit Barrier(usize parties)
+        : parties_(parties)
+    {
+    }
+
     void arrive_and_wait()
     {
         const auto generation = generation_.load(std::memory_order_acquire);
@@ -92,10 +123,13 @@ class Barrier
             generation_.store(generation + 1, std::memory_order_release);
             return;
         }
-        while (generation_.load(std::memory_order_acquire) == generation) std::this_thread::yield();
+        while (generation_.load(std::memory_order_acquire) == generation)
+        {
+            std::this_thread::yield();
+        }
     }
 
-  private:
+private:
     usize parties_;
     std::atomic<usize> arrived_{0};
     std::atomic<usize> generation_{0};
@@ -106,7 +140,10 @@ class Barrier
 void delay(usize round, usize side)
 {
     const usize units = side ? (round * 7 + 3) % 17 : round % 13;
-    for (usize spin = 0; spin < units * 150; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+    for (usize spin = 0; spin < units * 150; ++spin)
+    {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
 }
 
 // Some rounds force the order of the two racing sections (round % 4 == 0:
@@ -114,28 +151,37 @@ void delay(usize round, usize side)
 // orders occur however a loaded host schedules the threads.
 class Order
 {
-  public:
+public:
     // Before a side's racing section: waits while the other side goes first.
     void before(usize round, usize side)
     {
         const auto first = round % 4;
         if (first < 2 && first != side)
-            while (done_.load(std::memory_order_acquire) != round) std::this_thread::yield();
+        {
+            while (done_.load(std::memory_order_acquire) != round)
+            {
+                std::this_thread::yield();
+            }
+        }
     }
+
     // After the section the other side may have to wait for.
     void after(usize round, usize side)
     {
-        if (round % 4 == side) done_.store(round, std::memory_order_release);
+        if (round % 4 == side)
+        {
+            done_.store(round, std::memory_order_release);
+        }
     }
 
-  private:
+private:
     std::atomic<usize> done_{~usize{0}};
 };
 
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
     usize baseline{};
 
@@ -146,6 +192,7 @@ struct Fixture
         scheduler.set_native_userland(true);
         baseline = scheduler.open_description_count();
     }
+
     ProcessId process()
     {
         auto pid = scheduler.create_user_process("files", context);
@@ -154,17 +201,34 @@ struct Fixture
         CHECK(scheduler.set_runnable(pid.value()));
         return pid.value();
     }
-    ProcessResources &resources(ProcessId pid) { return scheduler.find(pid)->resources(); }
-    ThreadControlBlock &thread(ProcessId pid) { return *scheduler.find_thread(pid, pid); }
+
+    ProcessResources& resources(ProcessId pid)
+    {
+        return scheduler.find(pid)->resources();
+    }
+
+    ThreadControlBlock& thread(ProcessId pid)
+    {
+        return *scheduler.find_thread(pid, pid);
+    }
+
     void run(ProcessId pid, smp::CpuId cpu = 0)
     {
         const auto picked = scheduler.pick(cpu);
         CHECK(picked && picked->ref.pid == pid);
     }
-    u16 description(ProcessId pid, i32 fd) { return resources(pid).files.entry(fd)->description; }
+
+    u16 description(ProcessId pid, i32 fd)
+    {
+        return resources(pid).files.entry(fd)->description;
+    }
+
     // Without a process lookup (a lookup of a process that is on no CPU is
     // kernel-lock work, which FreePaths counts).
-    u16 description(ProcessResources &owned, i32 fd) { return owned.files.entry(fd)->description; }
+    u16 description(ProcessResources& owned, i32 fd)
+    {
+        return owned.files.entry(fd)->description;
+    }
 };
 
 // close vs pinned read (spec 3.6): one CPU pins the read end of a pipe (as a
@@ -175,7 +239,7 @@ void close_versus_pinned_read()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     const FreePaths free_paths;
     constexpr usize rounds = 20000;
     Barrier barrier{2};
@@ -183,18 +247,21 @@ void close_versus_pinned_read()
     Order order;
     std::array<i32, 2> fds{};
     u16 reader{}, pipe{};
-    std::thread closer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0; round < rounds; ++round)
+    std::thread closer(
+        [&]
         {
-            barrier.arrive_and_wait();
-            delay(round, 1);
-            order.before(round, 1);
-            CHECK(f.scheduler.close_descriptor(resources, fds[0]));
-            order.after(round, 1);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                order.before(round, 1);
+                CHECK(f.scheduler.close_descriptor(resources, fds[0]));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0; round < rounds; ++round)
@@ -222,18 +289,25 @@ void close_versus_pinned_read()
                     CHECK(pinned->used && pinned->references != 0 && pinned->pipe == pipe && pinned->readable);
                     std::array<std::byte, 4> out{};
                     auto read = f.scheduler.read_pipe(pipe, out, true);
-                    if (read) read_bytes.fetch_add(read.value(), std::memory_order_relaxed);
+                    if (read)
+                    {
+                        read_bytes.fetch_add(read.value(), std::memory_order_relaxed);
+                    }
                     auto ready = f.scheduler.pipe_readiness(pipe);
                     CHECK(ready && ready.value().readers && ready.value().writers);
                 }
                 CHECK(pinned.reset());
             }
             else
+            {
                 late_pins.fetch_add(1, std::memory_order_relaxed);
+            }
             barrier.arrive_and_wait();
             // Both gone: the description is retired; the pipe goes with its writer.
-            CHECK(!f.scheduler.open_description(reader) || f.scheduler.open_description(reader)->pipe != pipe ||
-                  !f.scheduler.open_description(reader)->references);
+            CHECK(
+                !f.scheduler.open_description(reader) || f.scheduler.open_description(reader)->pipe != pipe
+                || !f.scheduler.open_description(reader)->references
+            );
             auto ready = f.scheduler.pipe_readiness(pipe);
             CHECK(ready && !ready.value().readers && ready.value().writers);
             CHECK(f.scheduler.close_descriptor(resources, fds[1]));
@@ -244,8 +318,13 @@ void close_versus_pinned_read()
     closer.join();
     CHECK(pinned_rounds.load() > 0 && late_pins.load() > 0);
     expect_clean_checks();
-    std::printf("close_vs_pinned_read rounds=%zu pinned=%zu late=%zu read=%zu\n", rounds, pinned_rounds.load(),
-                late_pins.load(), read_bytes.load());
+    std::printf(
+        "close_vs_pinned_read rounds=%zu pinned=%zu late=%zu read=%zu\n",
+        rounds,
+        pinned_rounds.load(),
+        late_pins.load(),
+        read_bytes.load()
+    );
 }
 
 // A free syscall's pin dropped against a sibling's close (smp-scaling WP6,
@@ -260,9 +339,10 @@ void close_versus_pin_drop()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     const FreePaths free_paths;
     test::CoverageRounds rounds{20000, 200000};
+
     // A round's plan, published by CPU 0 before the round's first gate.
     enum : u8
     {
@@ -270,26 +350,36 @@ void close_versus_pin_drop()
         dropper_late = 2, // CPU 0 is nudged before it drops the pin.
         closer_late = 4,  // CPU 1 is nudged before it closes.
     };
+
     std::atomic<u8> plan{0};
     Barrier barrier{2};
     std::atomic<usize> dropped{0}, kept{0};
     Order order;
     std::array<i32, 2> fds{};
-    std::thread closer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0;; ++round)
+    std::thread closer(
+        [&]
         {
-            barrier.arrive_and_wait();
-            const auto step = plan.load(std::memory_order_acquire);
-            if (!(step & run)) break;
-            delay(round, 1);
-            if (step & closer_late) test::nudge();
-            order.before(round, 1);
-            CHECK(f.scheduler.close_descriptor(resources, fds[0]));
-            order.after(round, 1);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0;; ++round)
+            {
+                barrier.arrive_and_wait();
+                const auto step = plan.load(std::memory_order_acquire);
+                if (!(step & run))
+                {
+                    break;
+                }
+                delay(round, 1);
+                if (step & closer_late)
+                {
+                    test::nudge();
+                }
+                order.before(round, 1);
+                CHECK(f.scheduler.close_descriptor(resources, fds[0]));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0;; ++round)
@@ -298,7 +388,10 @@ void close_versus_pin_drop()
             // A nudged extension round delays the drop while the close never
             // came first, else the close.
             u8 step = more ? run : 0;
-            if (rounds.nudged()) step |= kept.load() == 0 ? dropper_late : closer_late;
+            if (rounds.nudged())
+            {
+                step |= kept.load() == 0 ? dropper_late : closer_late;
+            }
             plan.store(step, std::memory_order_release);
             if (!more)
             {
@@ -313,7 +406,10 @@ void close_versus_pin_drop()
             CHECK(pinned && pinned.referenced() && pinned.id() == reader);
             barrier.arrive_and_wait();
             delay(round, 0);
-            if (step & dropper_late) test::nudge();
+            if (step & dropper_late)
+            {
+                test::nudge();
+            }
             order.before(round, 0);
             const bool gone = pinned.release_unless_last();
             order.after(round, 0);
@@ -338,8 +434,13 @@ void close_versus_pin_drop()
         }
     }
     closer.join();
-    std::printf("close_vs_pin_drop rounds=%zu min_rounds=%zu dropped=%zu kept=%zu\n", rounds.rounds(),
-                rounds.minimum(), dropped.load(), kept.load());
+    std::printf(
+        "close_vs_pin_drop rounds=%zu min_rounds=%zu dropped=%zu kept=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        dropped.load(),
+        kept.load()
+    );
     std::fflush(stdout);
     CHECK(dropped.load() > 0 && kept.load() > 0);
     expect_clean_checks();
@@ -352,13 +453,14 @@ void two_thread_openat()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     constexpr usize rounds = 20000;
     Barrier barrier{2};
     std::array<i32, 2> got{};
     std::atomic<usize> collisions{0}, swapped{0};
     Order order;
-    const auto open_one = [&](usize who, usize round) {
+    const auto open_one = [&](usize who, usize round)
+    {
         delay(round, who);
         order.before(round, who);
         auto slot = f.scheduler.reserve_descriptor_slot(resources);
@@ -371,15 +473,18 @@ void two_thread_openat()
         CHECK(f.scheduler.install_reserved_descriptor(resources, reserved, description.value()));
         got[who] = slot.value().fd;
     };
-    std::thread second([&] {
-        const smp::ScopedHostedCpu cpu{2};
-        for (usize round = 0; round < rounds; ++round)
+    std::thread second(
+        [&]
         {
-            barrier.arrive_and_wait();
-            open_one(1, round);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{2};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                open_one(1, round);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0; round < rounds; ++round)
@@ -387,12 +492,18 @@ void two_thread_openat()
             barrier.arrive_and_wait();
             open_one(0, round);
             barrier.arrive_and_wait();
-            if (got[0] == got[1]) collisions.fetch_add(1);
+            if (got[0] == got[1])
+            {
+                collisions.fetch_add(1);
+            }
             CHECK(got[0] != got[1]);
-            if (got[0] > got[1]) swapped.fetch_add(1);
+            if (got[0] > got[1])
+            {
+                swapped.fetch_add(1);
+            }
             for (const auto fd : got)
             {
-                const auto *slot = resources.files.entry(fd);
+                const auto* slot = resources.files.entry(fd);
                 CHECK(slot && slot->used && !slot->reservation);
                 CHECK(f.scheduler.close_descriptor(resources, fd));
             }
@@ -413,29 +524,32 @@ void pipe_no_lost_wake()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     auto created = f.scheduler.create_pipe(resources);
     CHECK(created);
     const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
-    const auto &owner = f.thread(pid);
+    const auto& owner = f.thread(pid);
     const FreePaths free_paths;
     constexpr usize rounds = 20000;
     Barrier barrier{2};
     std::atomic<usize> lost{0}, read_first{0};
     Order order;
-    std::thread writer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0; round < rounds; ++round)
+    std::thread writer(
+        [&]
         {
-            barrier.arrive_and_wait();
-            delay(round, 1);
-            order.before(round, 1);
-            const std::byte byte{0x21};
-            CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
-            order.after(round, 1);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                order.before(round, 1);
+                const std::byte byte{0x21};
+                CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0; round < rounds; ++round)
@@ -448,7 +562,9 @@ void pipe_no_lost_wake()
             auto read = f.scheduler.read_pipe(pipe, out, true);
             std::optional<WaitTicket> ticket;
             if (read)
+            {
                 read_first.fetch_add(1, std::memory_order_relaxed);
+            }
             else
             {
                 CHECK(read.status().code() == StatusCode::would_block);
@@ -461,10 +577,15 @@ void pipe_no_lost_wake()
             barrier.arrive_and_wait();
             if (ticket)
             {
-                const auto &thread = owner;
-                if (thread.wait_registration.pending(*ticket)) lost.fetch_add(1);
-                CHECK(!thread.wait_registration.pending(*ticket) &&
-                      thread.wait_registration.completion() == WaitCompletion::ready);
+                const auto& thread = owner;
+                if (thread.wait_registration.pending(*ticket))
+                {
+                    lost.fetch_add(1);
+                }
+                CHECK(
+                    !thread.wait_registration.pending(*ticket)
+                    && thread.wait_registration.completion() == WaitCompletion::ready
+                );
                 // The completed reader takes its byte.
                 f.run(pid);
                 f.scheduler.settle_wait_links(0);
@@ -478,10 +599,17 @@ void pipe_no_lost_wake()
     writer.join();
     CHECK(lost.load() == 0 && read_first.load() > 0 && read_first.load() < rounds);
     CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), pipe) == 0);
-    for (const auto fd : created.value()) CHECK(f.scheduler.close_descriptor(resources, fd));
+    for (const auto fd : created.value())
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
     expect_clean_checks();
-    std::printf("pipe_no_lost_wake rounds=%zu read_first=%zu armed=%zu lost=0\n", rounds, read_first.load(),
-                rounds - read_first.load());
+    std::printf(
+        "pipe_no_lost_wake rounds=%zu read_first=%zu armed=%zu lost=0\n",
+        rounds,
+        read_first.load(),
+        rounds - read_first.load()
+    );
 }
 
 // The AF_UNIX rights collection against a send (spec 4.13): one CPU passes
@@ -496,7 +624,7 @@ void unix_gc_versus_send()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     const FreePaths free_paths;
     constexpr usize rounds = 10000;
     // The seed: a pipe's read end in flight on a live pair.
@@ -513,30 +641,36 @@ void unix_gc_versus_send()
     std::array<i32, 2> sockets{}, pipe_fds{};
     std::atomic<usize> sent{0}, refused{0}, collections{0};
     Order order;
-    std::thread collector([&] {
-        const smp::ScopedHostedCpu cpu{2};
-        for (usize round = 0; round < rounds; ++round)
+    std::thread collector(
+        [&]
         {
-            barrier.arrive_and_wait();
-            delay(round, round & 1);
-            CHECK(f.scheduler.collect_unix_rights());
-            collections.fetch_add(1, std::memory_order_relaxed);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{2};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, round & 1);
+                CHECK(f.scheduler.collect_unix_rights());
+                collections.fetch_add(1, std::memory_order_relaxed);
+                barrier.arrive_and_wait();
+            }
         }
-    });
-    std::thread closer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0; round < rounds; ++round)
+    );
+    std::thread closer(
+        [&]
         {
-            barrier.arrive_and_wait();
-            delay(round, 1);
-            order.before(round, 1);
-            CHECK(f.scheduler.close_descriptor(resources, sockets[1]));
-            CHECK(f.scheduler.close_descriptor(resources, pipe_fds[0]));
-            order.after(round, 1);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                order.before(round, 1);
+                CHECK(f.scheduler.close_descriptor(resources, sockets[1]));
+                CHECK(f.scheduler.close_descriptor(resources, pipe_fds[0]));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0; round < rounds; ++round)
@@ -569,12 +703,20 @@ void unix_gc_versus_send()
     CHECK(sent.load() > 0 && refused.load() > 0 && collections.load() == rounds);
     // The seed pair and its pipe go; the right in flight is collected with them.
     for (const auto fd : {seed.value()[0], seed.value()[1], seed_pipe.value()[0], seed_pipe.value()[1]})
+    {
         CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
     CHECK(f.scheduler.open_description_count() == f.baseline);
     expect_clean_checks();
-    std::printf("unix_gc_vs_send rounds=%zu sent=%zu refused=%zu collections=%zu\n", rounds, sent.load(),
-                refused.load(), collections.load());
+    std::printf(
+        "unix_gc_vs_send rounds=%zu sent=%zu refused=%zu collections=%zu\n",
+        rounds,
+        sent.load(),
+        refused.load(),
+        collections.load()
+    );
 }
+
 // tty commit retry (spec 4.13): two CPUs read one PTY master as prepare
 // (tty lock), copy-out (no lock) and commit (tty lock, revision check) while
 // a third writes the slave. A reader whose preview another reader overtook
@@ -584,7 +726,7 @@ void tty_commit_retry()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     const smp::ScopedHostedCpu boot{0};
     auto prepared = f.scheduler.prepare_pty_pair(pid, 0x0800u);
     CHECK(prepared);
@@ -601,56 +743,101 @@ void tty_commit_retry()
     std::atomic<usize> read{0}, copies{0}, reads{0}, broken{0};
     std::vector<std::thread> readers;
     for (smp::CpuId cpu = 1; cpu <= 2; ++cpu)
-        readers.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            std::array<std::byte, 7> out{};
-            while (read.load(std::memory_order_acquire) < total)
+    {
+        readers.emplace_back(
+            [&, cpu]
             {
-                usize staged = 0;
-                auto got = f.scheduler.read_pty_prepared(master, endpoint, out.size(), false, {},
-                    [&](std::span<const std::byte> bytes) -> Status {
-                        copies.fetch_add(1, std::memory_order_relaxed);
-                        for (usize index = 0; index < bytes.size(); ++index) out[index] = bytes[index];
-                        staged = bytes.size();
-                        return {};
-                    }, [](usize) { return true; });
-                if (!got)
+                const smp::ScopedHostedCpu hosted{cpu};
+                std::array<std::byte, 7> out{};
+                while (read.load(std::memory_order_acquire) < total)
                 {
-                    if (got.status().code() != StatusCode::would_block)
-                        std::fprintf(stderr, "pty read: %u %.*s\n", static_cast<unsigned>(got.status().code()),
-                                     static_cast<int>(got.status().message().size()), got.status().message().data());
-                    CHECK(got.status().code() == StatusCode::would_block);
-                    std::this_thread::yield();
-                    continue;
+                    usize staged = 0;
+                    auto got = f.scheduler.read_pty_prepared(
+                        master,
+                        endpoint,
+                        out.size(),
+                        false,
+                        {},
+                        [&](std::span<const std::byte> bytes) -> Status
+                        {
+                            copies.fetch_add(1, std::memory_order_relaxed);
+                            for (usize index = 0; index < bytes.size(); ++index)
+                            {
+                                out[index] = bytes[index];
+                            }
+                            staged = bytes.size();
+                            return {};
+                        },
+                        [](usize) { return true; }
+                    );
+                    if (!got)
+                    {
+                        if (got.status().code() != StatusCode::would_block)
+                        {
+                            std::fprintf(
+                                stderr,
+                                "pty read: %u %.*s\n",
+                                static_cast<unsigned>(got.status().code()),
+                                static_cast<int>(got.status().message().size()),
+                                got.status().message().data()
+                            );
+                        }
+                        CHECK(got.status().code() == StatusCode::would_block);
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    CHECK(got.value() == staged && staged != 0);
+                    // A contiguous run of the written sequence.
+                    for (usize index = 1; index < staged; ++index)
+                    {
+                        if ((std::to_integer<usize>(out[index]) - 32)
+                            != (std::to_integer<usize>(out[index - 1]) - 32 + 1) % 95)
+                        {
+                            broken.fetch_add(1);
+                        }
+                    }
+                    reads.fetch_add(1, std::memory_order_relaxed);
+                    read.fetch_add(staged, std::memory_order_acq_rel);
                 }
-                CHECK(got.value() == staged && staged != 0);
-                // A contiguous run of the written sequence.
-                for (usize index = 1; index < staged; ++index)
-                    if ((std::to_integer<usize>(out[index]) - 32) != (std::to_integer<usize>(out[index - 1]) - 32 + 1) % 95)
-                        broken.fetch_add(1);
-                reads.fetch_add(1, std::memory_order_relaxed);
-                read.fetch_add(staged, std::memory_order_acq_rel);
             }
-        });
+        );
+    }
     std::array<std::byte, 64> chunk{};
     for (usize written = 0; written < total;)
     {
         const auto count = total - written < chunk.size() ? total - written : chunk.size();
-        for (usize index = 0; index < count; ++index) chunk[index] = value(written + index);
+        for (usize index = 0; index < count; ++index)
+        {
+            chunk[index] = value(written + index);
+        }
         auto result = f.scheduler.write_pty_description(slave, {chunk.data(), count});
-        if (result) written += result.value();
+        if (result)
+        {
+            written += result.value();
+        }
         else
         {
             CHECK(result.status().code() == StatusCode::would_block);
             std::this_thread::yield();
         }
     }
-    for (auto &thread : readers) thread.join();
+    for (auto& thread : readers)
+    {
+        thread.join();
+    }
     CHECK(read.load() == total && broken.load() == 0);
     // A preview another read overtook fails its commit (busy), whatever the
     // host's scheduling did above: stage four bytes, take two, commit.
-    const std::array<std::byte, 8> eight{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}, std::byte{'d'},
-                                         std::byte{'e'}, std::byte{'f'}, std::byte{'g'}, std::byte{'h'}};
+    const std::array<std::byte, 8> eight{
+        std::byte{'a'},
+        std::byte{'b'},
+        std::byte{'c'},
+        std::byte{'d'},
+        std::byte{'e'},
+        std::byte{'f'},
+        std::byte{'g'},
+        std::byte{'h'}
+    };
     CHECK(f.scheduler.write_pty_description(slave, eight));
     std::array<std::byte, 8> staged{};
     std::optional<Scheduler::PreparedPtyRead> preview;
@@ -662,16 +849,33 @@ void tty_commit_retry()
     CHECK(!stale && stale.status().code() == StatusCode::busy);
     preview->cancel();
     // The retrying read then gets the bytes after the overtaking read's.
-    auto retried = f.scheduler.read_pty_prepared(master, endpoint, 6, false, {}, [&](std::span<const std::byte> bytes) {
-        CHECK(bytes.size() == 6 && bytes[0] == std::byte{'c'} && bytes[5] == std::byte{'h'});
-        return Status{};
-    }, [](usize) { return true; });
+    auto retried = f.scheduler.read_pty_prepared(
+        master,
+        endpoint,
+        6,
+        false,
+        {},
+        [&](std::span<const std::byte> bytes)
+        {
+            CHECK(bytes.size() == 6 && bytes[0] == std::byte{'c'} && bytes[5] == std::byte{'h'});
+            return Status{};
+        },
+        [](usize) { return true; }
+    );
     CHECK(retried && retried.value() == 6);
-    for (const auto fd : fds) CHECK(f.scheduler.close_descriptor(resources, fd));
+    for (const auto fd : fds)
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
     expect_clean_checks();
-    std::printf("tty_commit_retry bytes=%zu reads=%zu retried_copies=%zu\n", total, reads.load(),
-                copies.load() - reads.load());
+    std::printf(
+        "tty_commit_retry bytes=%zu reads=%zu retried_copies=%zu\n",
+        total,
+        reads.load(),
+        copies.load() - reads.load()
+    );
 }
+
 // RAM rename vs lookup (spec 4.13): with the namespace gate shared, one CPU
 // moves a directory between two parents while two others resolve both paths
 // and name what they found. The ram_topology lock makes the rename atomic:
@@ -693,50 +897,67 @@ void ram_rename_versus_lookup()
     std::atomic<usize> found{0}, missed{0}, moved{0};
     std::vector<std::thread> lookers;
     for (smp::CpuId cpu = 2; cpu <= 3; ++cpu)
-        lookers.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            const std::array<std::string_view, 2> paths{"/a/d", "/b/d"};
-            for (usize pass = 0; !stop.load(std::memory_order_acquire); ++pass)
+    {
+        lookers.emplace_back(
+            [&, cpu]
             {
-                const auto path = paths[(pass + cpu) % 2];
-                auto resolved = vfs->resolve({}, path);
-                if (!resolved)
+                const smp::ScopedHostedCpu hosted{cpu};
+                const std::array<std::string_view, 2> paths{"/a/d", "/b/d"};
+                for (usize pass = 0; !stop.load(std::memory_order_acquire); ++pass)
                 {
-                    CHECK(resolved.status().code() == StatusCode::not_found);
-                    missed.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+                    const auto path = paths[(pass + cpu) % 2];
+                    auto resolved = vfs->resolve({}, path);
+                    if (!resolved)
+                    {
+                        CHECK(resolved.status().code() == StatusCode::not_found);
+                        missed.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    auto reference = std::move(resolved.value());
+                    auto named = vfs->directory_path(*reference.node(), reference.handle().mount_id);
+                    if (!named)
+                    {
+                        // Moved between the walk and its re-resolution: not torn.
+                        CHECK(named.status().code() == StatusCode::not_found);
+                        moved.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        // Moved on since the lookup is fine; a torn name is not.
+                        CHECK(named.value().view() == "/a/d" || named.value().view() == "/b/d");
+                        found.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    CHECK(reference.release());
                 }
-                auto reference = std::move(resolved.value());
-                auto named = vfs->directory_path(*reference.node(), reference.handle().mount_id);
-                if (!named)
-                {
-                    // Moved between the walk and its re-resolution: not torn.
-                    CHECK(named.status().code() == StatusCode::not_found);
-                    moved.fetch_add(1, std::memory_order_relaxed);
-                }
-                else
-                {
-                    // Moved on since the lookup is fine; a torn name is not.
-                    CHECK(named.value().view() == "/a/d" || named.value().view() == "/b/d");
-                    found.fetch_add(1, std::memory_order_relaxed);
-                }
-                CHECK(reference.release());
             }
-        });
+        );
+    }
     {
         const smp::ScopedHostedCpu cpu{1};
         while (renames.next(found.load() > 0 && missed.load() > 0))
         {
             CHECK(vfs->rename("/a/d", "/b/d"));
             // A nudged extension round lets the lookers run mid-move.
-            if (renames.nudged()) test::nudge();
+            if (renames.nudged())
+            {
+                test::nudge();
+            }
             CHECK(vfs->rename("/b/d", "/a/d"));
         }
         stop.store(true, std::memory_order_release);
     }
-    for (auto &thread : lookers) thread.join();
-    std::printf("ram_rename_vs_lookup renames=%zu min_renames=%zu found=%zu missed=%zu moved=%zu\n",
-                2 * renames.rounds(), 2 * renames.minimum(), found.load(), missed.load(), moved.load());
+    for (auto& thread : lookers)
+    {
+        thread.join();
+    }
+    std::printf(
+        "ram_rename_vs_lookup renames=%zu min_renames=%zu found=%zu missed=%zu moved=%zu\n",
+        2 * renames.rounds(),
+        2 * renames.minimum(),
+        found.load(),
+        missed.load(),
+        moved.load()
+    );
     std::fflush(stdout);
     {
         const smp::ScopedHostedCpu boot{0};
@@ -745,6 +966,7 @@ void ram_rename_versus_lookup()
     CHECK(found.load() > 0 && missed.load() > 0);
     expect_clean_checks();
 }
+
 // Atomic O_APPEND (spec 4.13, Node::append): two CPUs append 8-byte records
 // to one RAM file through the node, as two descriptions' O_APPEND writes do.
 // Each append reads the end and writes under one node lock hold: no record
@@ -752,7 +974,7 @@ void ram_rename_versus_lookup()
 void append_versus_append()
 {
     auto vfs = std::make_unique<fs::VirtualFileSystem>();
-    fs::Node *node{};
+    fs::Node* node{};
     {
         const smp::ScopedHostedCpu boot{0};
         CHECK(vfs->create("/log", fs::NodeType::regular));
@@ -763,29 +985,42 @@ void append_versus_append()
     std::array<std::array<usize, records>, 2> offsets{};
     std::vector<std::thread> writers;
     for (usize side = 0; side < 2; ++side)
-        writers.emplace_back([&, side] {
-            const smp::ScopedHostedCpu hosted{static_cast<smp::CpuId>(side + 1)};
-            std::array<std::byte, 8> record{};
-            for (usize index = 0; index < records; ++index)
+    {
+        writers.emplace_back(
+            [&, side]
             {
-                record.fill(static_cast<std::byte>(side ? 0xb0 + index % 16 : 0x10 + index % 16));
-                auto appended = node->append(record);
-                CHECK(appended && appended.value() % 8 == 0);
-                offsets[side][index] = appended.value();
+                const smp::ScopedHostedCpu hosted{static_cast<smp::CpuId>(side + 1)};
+                std::array<std::byte, 8> record{};
+                for (usize index = 0; index < records; ++index)
+                {
+                    record.fill(static_cast<std::byte>(side ? 0xb0 + index % 16 : 0x10 + index % 16));
+                    auto appended = node->append(record);
+                    CHECK(appended && appended.value() % 8 == 0);
+                    offsets[side][index] = appended.value();
+                }
             }
-        });
-    for (auto &thread : writers) thread.join();
+        );
+    }
+    for (auto& thread : writers)
+    {
+        thread.join();
+    }
     const smp::ScopedHostedCpu boot{0};
     auto metadata = node->query_metadata();
     CHECK(metadata && metadata.value().size == 2 * records * 8);
     for (usize side = 0; side < 2; ++side)
+    {
         for (usize index = 0; index < records; ++index)
         {
             auto bytes = node->read(offsets[side][index], 8);
             CHECK(bytes && bytes.value().size == 8);
             const auto expected = static_cast<std::byte>(side ? 0xb0 + index % 16 : 0x10 + index % 16);
-            for (usize at = 0; at < 8; ++at) CHECK(bytes.value().data[at] == expected);
+            for (usize at = 0; at < 8; ++at)
+            {
+                CHECK(bytes.value().data[at] == expected);
+            }
         }
+    }
     expect_clean_checks();
     std::printf("append_vs_append records=%zu size=%zu\n", 2 * records, metadata.value().size);
 }
@@ -800,7 +1035,7 @@ void tty_last_attempt_keeps_input()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     const smp::ScopedHostedCpu boot{0};
     auto prepared = f.scheduler.prepare_pty_pair(pid, 0x0800u);
     CHECK(prepared && prepared.value().validate());
@@ -813,27 +1048,44 @@ void tty_last_attempt_keeps_input()
     const std::array<std::byte, 4> head{std::byte{'w'}, std::byte{'x'}, std::byte{'y'}, std::byte{'z'}};
     CHECK(f.scheduler.write_pty_description(slave, head));
     usize copies = 0, checks_seen = 0;
-    auto failed = f.scheduler.read_pty_prepared(master, endpoint, 16, false, {},
-        [&](std::span<const std::byte> bytes) -> Status {
+    auto failed = f.scheduler.read_pty_prepared(
+        master,
+        endpoint,
+        16,
+        false,
+        {},
+        [&](std::span<const std::byte> bytes) -> Status
+        {
             CHECK(!bytes.empty() && bytes[0] == std::byte{'w'});
             // Overtake the commit: new input moves the pair's revision.
             const std::byte late{static_cast<std::byte>('a' + copies++)};
             CHECK(f.scheduler.write_pty_description(slave, {&late, 1}));
             return {};
         },
-        [&](usize count) {
+        [&](usize count)
+        {
             CHECK(count == 16);
             ++checks_seen;
             return false;
-        });
+        }
+    );
     CHECK(!failed && failed.status().code() == StatusCode::fault);
     CHECK(copies == Scheduler::pty_read_attempts - 1 && checks_seen == 1);
     std::array<std::byte, 16> out{};
     auto read = f.scheduler.read_pty_description(master, out);
     CHECK(read && read.value() == head.size() + copies);
-    for (usize index = 0; index < head.size(); ++index) CHECK(out[index] == head[index]);
-    for (usize index = 0; index < copies; ++index) CHECK(out[head.size() + index] == static_cast<std::byte>('a' + index));
-    for (const auto fd : fds) CHECK(f.scheduler.close_descriptor(resources, fd));
+    for (usize index = 0; index < head.size(); ++index)
+    {
+        CHECK(out[index] == head[index]);
+    }
+    for (usize index = 0; index < copies; ++index)
+    {
+        CHECK(out[head.size() + index] == static_cast<std::byte>('a' + index));
+    }
+    for (const auto fd : fds)
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
     expect_clean_checks();
     std::printf("tty_last_attempt_keeps_input overtaken=%zu kept=%zu\n", copies, read.value());
 }
@@ -849,29 +1101,32 @@ void poll_watch_versus_wake()
 {
     Fixture f;
     const auto pid = f.process();
-    auto &resources = f.resources(pid);
+    auto& resources = f.resources(pid);
     auto created = f.scheduler.create_pipe(resources);
     CHECK(created);
     const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
-    const auto &owner = f.thread(pid);
+    const auto& owner = f.thread(pid);
     const FreePaths free_paths;
     constexpr usize rounds = 20000;
     Barrier barrier{2};
     std::atomic<usize> lost{0}, self_completed{0}, woken{0};
     Order order;
-    std::thread writer([&] {
-        const smp::ScopedHostedCpu cpu{1};
-        for (usize round = 0; round < rounds; ++round)
+    std::thread writer(
+        [&]
         {
-            barrier.arrive_and_wait();
-            delay(round, 1);
-            order.before(round, 1);
-            const std::byte byte{0x37};
-            CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
-            order.after(round, 1);
-            barrier.arrive_and_wait();
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                order.before(round, 1);
+                const std::byte byte{0x37};
+                CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+            }
         }
-    });
+    );
     {
         const smp::ScopedHostedCpu cpu{0};
         for (usize round = 0; round < rounds; ++round)
@@ -887,16 +1142,22 @@ void poll_watch_versus_wake()
             CHECK(f.scheduler.watch_channel(ticket, ThreadWaitReason::pipe_read, pipe));
             auto ready = f.scheduler.pipe_readiness(pipe);
             CHECK(ready);
-            if (ready.value().buffered &&
-                f.scheduler.complete_wait(ticket, WaitCompletion::ready, WakeSource::thread))
+            if (ready.value().buffered && f.scheduler.complete_wait(ticket, WaitCompletion::ready, WakeSource::thread))
+            {
                 self_completed.fetch_add(1, std::memory_order_relaxed);
+            }
             order.after(round, 0);
             f.scheduler.put_prev(0);
             barrier.arrive_and_wait();
-            const auto &thread = owner;
-            if (thread.wait_registration.pending(ticket)) lost.fetch_add(1);
-            CHECK(!thread.wait_registration.pending(ticket) &&
-                  thread.wait_registration.completion() == WaitCompletion::ready);
+            const auto& thread = owner;
+            if (thread.wait_registration.pending(ticket))
+            {
+                lost.fetch_add(1);
+            }
+            CHECK(
+                !thread.wait_registration.pending(ticket)
+                && thread.wait_registration.completion() == WaitCompletion::ready
+            );
             // The owner resumes: unlinks what is left and takes the byte.
             f.run(pid);
             f.scheduler.settle_wait_links(0);
@@ -909,10 +1170,17 @@ void poll_watch_versus_wake()
     woken = rounds - self_completed.load();
     CHECK(lost.load() == 0 && self_completed.load() > 0 && woken.load() > 0);
     CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), pipe) == 0);
-    for (const auto fd : created.value()) CHECK(f.scheduler.close_descriptor(resources, fd));
+    for (const auto fd : created.value())
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
     expect_clean_checks();
-    std::printf("poll_watch_vs_wake rounds=%zu self=%zu woken=%zu lost=0\n", rounds, self_completed.load(),
-                woken.load());
+    std::printf(
+        "poll_watch_vs_wake rounds=%zu self=%zu woken=%zu lost=0\n",
+        rounds,
+        self_completed.load(),
+        woken.load()
+    );
 }
 
 int main()
@@ -927,6 +1195,9 @@ int main()
     append_versus_append();
     tty_last_attempt_keeps_input();
     poll_watch_versus_wake();
-    std::printf("OK_DESCRIPTOR_RACES scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n", checks.load(),
-                cpus);
+    std::printf(
+        "OK_DESCRIPTOR_RACES scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n",
+        checks.load(),
+        cpus
+    );
 }

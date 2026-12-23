@@ -26,7 +26,7 @@ bool rescue_input_lent()
     return rescue_input_lent_;
 }
 
-Seat &seat()
+Seat& seat()
 {
     return seat_instance;
 }
@@ -34,7 +34,9 @@ Seat &seat()
 void reclaim_rescue_console()
 {
     if (seat_instance.take_reclaim() && ok_platform_display_reclaim != nullptr)
+    {
         ok_platform_display_reclaim();
+    }
 }
 
 } // namespace ok::display

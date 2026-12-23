@@ -29,7 +29,7 @@ enum class Class : u8
 
 class Driver
 {
-  public:
+public:
     virtual ~Driver() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Class driver_class() const = 0;
@@ -67,7 +67,7 @@ enum class IoMode : u8
 
 class DriverManager final
 {
-  public:
+public:
     struct DriverProcessRestart
     {
         FixedString<sched::max_process_name> process_name{};
@@ -75,41 +75,47 @@ class DriverManager final
         sched::ProcessId pid{0};
     };
 
-    Status add(Driver &driver);
+    Status add(Driver& driver);
 
     Status start_all();
-    Status bind_kernel_processes(sched::Scheduler &scheduler, arch::ArchOperations &arch, uptr entry_base,
-                                 uptr stack_base);
-    Status supervise_kernel_processes(StaticVector<DriverProcessRestart, max_drivers> &restarts);
-    [[nodiscard]] Status shutdown_preflight(std::span<Driver *const> expected) const;
+    Status bind_kernel_processes(
+        sched::Scheduler& scheduler,
+        arch::ArchOperations& arch,
+        uptr entry_base,
+        uptr stack_base
+    );
+    Status supervise_kernel_processes(StaticVector<DriverProcessRestart, max_drivers>& restarts);
+    [[nodiscard]] Status shutdown_preflight(std::span<Driver* const> expected) const;
     Status close_shutdown_admission();
     Status stop_shutdown_producers();
-    [[nodiscard]] Driver *find(Class driver_class);
+    [[nodiscard]] Driver* find(Class driver_class);
     [[nodiscard]] Result<sched::ProcessId> kernel_process_id(std::string_view driver_name) const;
+
     [[nodiscard]] usize driver_count() const
     {
         return drivers_.size();
     }
+
     [[nodiscard]] usize kernel_process_count() const
     {
         return driver_processes_.size();
     }
 
-  private:
+private:
     struct DriverProcessRecord
     {
-        Driver *driver{nullptr};
+        Driver* driver{nullptr};
         sched::ProcessId pid{0};
     };
 
-    [[nodiscard]] DriverProcessRecord *find_process_record(Driver &driver);
-    [[nodiscard]] const DriverProcessRecord *find_process_record(const Driver &driver) const;
-    Result<sched::ProcessId> ensure_kernel_process(Driver &driver, usize driver_index);
+    [[nodiscard]] DriverProcessRecord* find_process_record(Driver& driver);
+    [[nodiscard]] const DriverProcessRecord* find_process_record(const Driver& driver) const;
+    Result<sched::ProcessId> ensure_kernel_process(Driver& driver, usize driver_index);
 
-    StaticVector<Driver *, max_drivers> drivers_;
+    StaticVector<Driver*, max_drivers> drivers_;
     StaticVector<DriverProcessRecord, max_drivers> driver_processes_;
-    sched::Scheduler *kernel_process_scheduler_{nullptr};
-    arch::ArchOperations *kernel_process_arch_{nullptr};
+    sched::Scheduler* kernel_process_scheduler_{nullptr};
+    arch::ArchOperations* kernel_process_arch_{nullptr};
     uptr kernel_process_entry_base_{0};
     uptr kernel_process_stack_base_{0};
     bool shutdown_admission_closed_{};
@@ -118,25 +124,28 @@ class DriverManager final
 
 class ConsoleDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "kernel-console";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::console;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status write(std::string_view text);
+
     [[nodiscard]] std::string_view buffer() const
     {
         return {buffer_.data(), buffer_size_};
     }
 
-  private:
+private:
     bool started_{false};
     std::array<char, console_buffer_size> buffer_{};
     usize buffer_size_{0};
@@ -144,28 +153,32 @@ class ConsoleDriver final : public Driver
 
 class TimerDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "kernel-timer";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::timer;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
+
     void tick()
     {
         ++ticks_;
     }
+
     [[nodiscard]] u64 ticks() const
     {
         return ticks_;
     }
 
-  private:
+private:
     bool started_{false};
     u64 ticks_{0};
 };
@@ -188,71 +201,88 @@ struct BlockIoStats
 
 class BlockDevice
 {
-  public:
+public:
     virtual ~BlockDevice() = default;
     [[nodiscard]] virtual BlockGeometry geometry() const = 0;
     virtual Status read_blocks(u64 first_block, std::span<std::byte> out) = 0;
     virtual Status write_blocks(u64 first_block, std::span<const std::byte> in) = 0;
-    virtual Status flush() { return Status::unsupported("block flush unavailable"); }
+
+    virtual Status flush()
+    {
+        return Status::unsupported("block flush unavailable");
+    }
+
     [[nodiscard]] virtual BlockIoStats io_stats() const
     {
         return {};
     }
 };
 
-class NullBlockDriver final : public Driver, public BlockDevice
+class NullBlockDriver final
+    : public Driver
+    , public BlockDevice
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "null-block";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::block;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     [[nodiscard]] BlockGeometry geometry() const override;
     Status read_blocks(u64 first_block, std::span<std::byte> out) override;
     Status write_blocks(u64 first_block, std::span<const std::byte> in) override;
+
     [[nodiscard]] BlockIoStats io_stats() const override
     {
         return stats_;
     }
+
     Status read(uptr, std::span<std::byte> out);
     Status write(uptr, std::span<const std::byte> in);
 
-  private:
+private:
     bool started_{false};
     BlockIoStats stats_{};
 };
 
-class RamBlockDriver final : public Driver, public BlockDevice
+class RamBlockDriver final
+    : public Driver
+    , public BlockDevice
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "ram-block0";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::block;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     [[nodiscard]] BlockGeometry geometry() const override;
     Status read_blocks(u64 first_block, std::span<std::byte> out) override;
     Status write_blocks(u64 first_block, std::span<const std::byte> in) override;
+
     [[nodiscard]] BlockIoStats io_stats() const override
     {
         return stats_;
     }
+
     Status clear();
 
-  private:
+private:
     [[nodiscard]] Status check_transfer(u64 first_block, usize byte_count) const;
 
     bool started_{false};
@@ -278,35 +308,42 @@ struct PciDevice
     std::array<uptr, 6> bars{};
 };
 
-class VirtioBlockDriver final : public Driver, public BlockDevice
+class VirtioBlockDriver final
+    : public Driver
+    , public BlockDevice
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "virtio-blk0";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::block;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
-    Status bind(const PciDevice &device);
+    Status bind(const PciDevice& device);
     [[nodiscard]] BlockGeometry geometry() const override;
     Status read_blocks(u64 first_block, std::span<std::byte> out) override;
     Status write_blocks(u64 first_block, std::span<const std::byte> in) override;
+
     [[nodiscard]] BlockIoStats io_stats() const override
     {
         return stats_;
     }
+
     Status clear();
+
     [[nodiscard]] bool bound() const
     {
         return bound_;
     }
 
-  private:
+private:
     [[nodiscard]] Status check_transfer(u64 first_block, usize byte_count) const;
 
     bool started_{false};
@@ -318,26 +355,29 @@ class VirtioBlockDriver final : public Driver, public BlockDevice
 
 class PciBusDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "pcie-root-bus";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::bus;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status add_emulated_device(PciDevice device);
-    [[nodiscard]] const PciDevice *find_class(u8 class_code, u8 subclass, u8 programming_interface) const;
+    [[nodiscard]] const PciDevice* find_class(u8 class_code, u8 subclass, u8 programming_interface) const;
+
     [[nodiscard]] usize device_count() const
     {
         return devices_.size();
     }
 
-  private:
+private:
     bool started_{false};
     StaticVector<PciDevice, max_pci_devices> devices_{};
 };
@@ -351,34 +391,39 @@ struct KeyEvent
 
 class KeyboardDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "ps2-keyboard";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::input;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status feed_scancode(u8 scancode);
     Result<KeyEvent> read_event();
+
     [[nodiscard]] IoMode mode() const
     {
         return mode_;
     }
+
     void set_mode(IoMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] usize queued() const
     {
         return events_.size();
     }
 
-  private:
+private:
     [[nodiscard]] char translate(u8 scancode) const;
 
     bool started_{false};
@@ -399,30 +444,34 @@ struct MousePacket
 
 class Ps2MouseDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "ps2-mouse";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::input;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status feed_packet(MousePacket packet);
     Result<MousePacket> read_packet();
+
     [[nodiscard]] IoMode mode() const
     {
         return mode_;
     }
+
     void set_mode(IoMode mode)
     {
         mode_ = mode;
     }
 
-  private:
+private:
     bool started_{false};
     IoMode mode_{IoMode::polling};
     StaticQueue<MousePacket, input_queue_capacity> packets_{};
@@ -469,48 +518,53 @@ struct UsbMouseReport
 
 class UsbXhciControllerDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "xhci-usb-controller";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::usb;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status attach_device(UsbDevice device);
-    [[nodiscard]] const UsbDevice *find_device(UsbDeviceClass device_class, u8 subclass, u8 protocol) const;
+    [[nodiscard]] const UsbDevice* find_device(UsbDeviceClass device_class, u8 subclass, u8 protocol) const;
+
     [[nodiscard]] usize device_count() const
     {
         return devices_.size();
     }
 
-  private:
+private:
     bool started_{false};
     StaticVector<UsbDevice, max_usb_devices> devices_{};
 };
 
 class UsbHidKeyboardDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "usb-hid-keyboard";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::input;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status feed_report(UsbKeyboardReport report);
     Result<KeyEvent> read_event();
 
-  private:
+private:
     [[nodiscard]] char translate_usage(u8 usage, bool shift) const;
 
     bool started_{false};
@@ -519,22 +573,24 @@ class UsbHidKeyboardDriver final : public Driver
 
 class UsbHidMouseDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "usb-hid-mouse";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::input;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
     Status feed_report(UsbMouseReport report);
     Result<MousePacket> read_packet();
 
-  private:
+private:
     bool started_{false};
     StaticQueue<MousePacket, input_queue_capacity> packets_{};
 };
@@ -557,15 +613,17 @@ enum class DisplayBackend : u8
 
 class FramebufferDisplayDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "simple-framebuffer";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::display;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
@@ -576,38 +634,44 @@ class FramebufferDisplayDriver final : public Driver
     Status fill_rect(u32 x, u32 y, u32 width, u32 height, u32 rgba);
     Status write_line(std::string_view text);
     [[nodiscard]] Result<u32> pixel_at(u32 x, u32 y) const;
+
     void set_backend(DisplayBackend backend)
     {
         backend_ = backend;
     }
+
     [[nodiscard]] DisplayBackend backend() const
     {
         return backend_;
     }
+
     [[nodiscard]] bool uses_cpu_gui_render_workers() const
     {
         switch (backend_)
         {
-        case DisplayBackend::memory_framebuffer:
-        case DisplayBackend::ramfb:
-        case DisplayBackend::virtio_gpu_pci:
-            return true;
-        case DisplayBackend::vga_text:
-            return false;
+            case DisplayBackend::memory_framebuffer:
+            case DisplayBackend::ramfb:
+            case DisplayBackend::virtio_gpu_pci:
+                return true;
+            case DisplayBackend::vga_text:
+                return false;
         }
         return true;
     }
+
     [[nodiscard]] DisplayMode mode() const
     {
         return mode_;
     }
+
     [[nodiscard]] std::string_view text() const
     {
         return {text_.data(), text_size_};
     }
+
     [[nodiscard]] u64 checksum() const;
 
-  private:
+private:
     void draw_cell(u32 column, u32 row, char value);
 
     bool started_{false};
@@ -621,30 +685,34 @@ class FramebufferDisplayDriver final : public Driver
 
 class VirtioGpuPciDisplayDriver final : public Driver
 {
-  public:
+public:
     [[nodiscard]] std::string_view name() const override
     {
         return "virtio-gpu-pci";
     }
+
     [[nodiscard]] Class driver_class() const override
     {
         return Class::display;
     }
+
     Status probe() override;
     Status start() override;
     Status stop() override;
-    Status bind(const PciDevice &device);
-    Status present(const FramebufferDisplayDriver &framebuffer);
+    Status bind(const PciDevice& device);
+    Status present(const FramebufferDisplayDriver& framebuffer);
+
     [[nodiscard]] bool bound() const
     {
         return bound_;
     }
+
     [[nodiscard]] u64 frames_presented() const
     {
         return frames_presented_;
     }
 
-  private:
+private:
     bool started_{false};
     bool bound_{false};
     PciDevice device_{};

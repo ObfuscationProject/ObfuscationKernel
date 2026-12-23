@@ -5,6 +5,7 @@
 // Pure functions; results match the on-disk dx_entry keys (low bit clear).
 
 #include "ok/core/types.hpp"
+
 #include <array>
 #include <string_view>
 
@@ -47,7 +48,9 @@ namespace hash_detail
     {
         u32 hash = hash1 + (hash0 ^ static_cast<u32>(char_value(c, unsigned_chars) * 7152373));
         if (hash & 0x80000000u)
+        {
             hash -= 0x7fffffff;
+        }
         hash1 = hash0;
         hash0 = hash;
     }
@@ -55,7 +58,7 @@ namespace hash_detail
 }
 
 // Packs up to num*4 name bytes into words, padding with the length pattern.
-constexpr void pack(std::string_view name, usize length, std::array<u32, 8> &out, usize num, bool unsigned_chars)
+constexpr void pack(std::string_view name, usize length, std::array<u32, 8>& out, usize num, bool unsigned_chars)
 {
     u32 pad = static_cast<u32>(length) | (static_cast<u32>(length) << 8);
     pad |= pad << 16;
@@ -74,19 +77,24 @@ constexpr void pack(std::string_view name, usize length, std::array<u32, 8> &out
         }
     }
     if (--remaining >= 0)
+    {
         out[word++] = value;
+    }
     while (--remaining >= 0)
+    {
         out[word++] = pad;
+    }
 }
 
-constexpr void half_md4_transform(std::array<u32, 4> &buffer, const std::array<u32, 8> &in)
+constexpr void half_md4_transform(std::array<u32, 4>& buffer, const std::array<u32, 8>& in)
 {
     constexpr u32 k2 = 013240474631u, k3 = 015666365641u;
     u32 a = buffer[0], b = buffer[1], c = buffer[2], d = buffer[3];
     const auto f = [](u32 x, u32 y, u32 z) { return z ^ (x & (y ^ z)); };
     const auto g = [](u32 x, u32 y, u32 z) { return (x & y) + ((x ^ y) & z); };
     const auto h = [](u32 x, u32 y, u32 z) { return x ^ y ^ z; };
-    const auto round = [](auto fn, u32 &w, u32 x, u32 y, u32 z, u32 input, u32 shift) {
+    const auto round = [](auto fn, u32& w, u32 x, u32 y, u32 z, u32 input, u32 shift)
+    {
         w += fn(x, y, z) + input;
         w = rol(w, shift);
     };
@@ -120,7 +128,7 @@ constexpr void half_md4_transform(std::array<u32, 4> &buffer, const std::array<u
     buffer[3] += d;
 }
 
-constexpr void tea_transform(std::array<u32, 4> &buffer, const std::array<u32, 8> &in)
+constexpr void tea_transform(std::array<u32, 4>& buffer, const std::array<u32, 8>& in)
 {
     u32 sum = 0, b0 = buffer[0], b1 = buffer[1];
     const u32 a = in[0], b = in[1], c = in[2], d = in[3];
@@ -136,50 +144,60 @@ constexpr void tea_transform(std::array<u32, 4> &buffer, const std::array<u32, 8
 } // namespace hash_detail
 
 // `seed` is s_hash_seed; an all-zero seed selects the MD4 initial vector.
-[[nodiscard]] constexpr DxHashValue dx_hash(std::string_view name, DxHash version, const std::array<u32, 4> &seed)
+[[nodiscard]] constexpr DxHashValue dx_hash(std::string_view name, DxHash version, const std::array<u32, 4>& seed)
 {
     std::array<u32, 4> buffer{0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
     if (seed[0] || seed[1] || seed[2] || seed[3])
+    {
         buffer = seed;
+    }
     DxHashValue value{};
     switch (version)
     {
-    case DxHash::legacy:
-    case DxHash::legacy_unsigned:
-        value.major = hash_detail::legacy(name, version == DxHash::legacy_unsigned);
-        break;
-    case DxHash::half_md4:
-    case DxHash::half_md4_unsigned: {
-        std::array<u32, 8> in{};
-        for (usize at = 0;; at += 32)
+        case DxHash::legacy:
+        case DxHash::legacy_unsigned:
+            value.major = hash_detail::legacy(name, version == DxHash::legacy_unsigned);
+            break;
+        case DxHash::half_md4:
+        case DxHash::half_md4_unsigned:
         {
-            hash_detail::pack(name.substr(at), name.size() - at, in, 8, version == DxHash::half_md4_unsigned);
-            hash_detail::half_md4_transform(buffer, in);
-            if (name.size() - at <= 32)
-                break;
+            std::array<u32, 8> in{};
+            for (usize at = 0;; at += 32)
+            {
+                hash_detail::pack(name.substr(at), name.size() - at, in, 8, version == DxHash::half_md4_unsigned);
+                hash_detail::half_md4_transform(buffer, in);
+                if (name.size() - at <= 32)
+                {
+                    break;
+                }
+            }
+            value.major = buffer[1];
+            value.minor = buffer[2];
+            break;
         }
-        value.major = buffer[1];
-        value.minor = buffer[2];
-        break;
-    }
-    case DxHash::tea:
-    case DxHash::tea_unsigned: {
-        std::array<u32, 8> in{};
-        for (usize at = 0;; at += 16)
+        case DxHash::tea:
+        case DxHash::tea_unsigned:
         {
-            hash_detail::pack(name.substr(at), name.size() - at, in, 4, version == DxHash::tea_unsigned);
-            hash_detail::tea_transform(buffer, in);
-            if (name.size() - at <= 16)
-                break;
+            std::array<u32, 8> in{};
+            for (usize at = 0;; at += 16)
+            {
+                hash_detail::pack(name.substr(at), name.size() - at, in, 4, version == DxHash::tea_unsigned);
+                hash_detail::tea_transform(buffer, in);
+                if (name.size() - at <= 16)
+                {
+                    break;
+                }
+            }
+            value.major = buffer[0];
+            value.minor = buffer[1];
+            break;
         }
-        value.major = buffer[0];
-        value.minor = buffer[1];
-        break;
-    }
     }
     value.major &= ~u32{1};
     if (value.major == (0x7fffffffu << 1))
+    {
         value.major = (0x7fffffffu - 1) << 1;
+    }
     return value;
 }
 

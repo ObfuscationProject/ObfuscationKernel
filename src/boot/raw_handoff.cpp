@@ -4,7 +4,7 @@ namespace
 {
 constinit ok::boot::RawBootHandoff primary_handoff;
 constinit ok::boot::Arm32EntryState arm_entry;
-}
+} // namespace
 
 extern "C" void ok_boot_capture(ok::uptr first, ok::uptr second, ok::uptr third, ok::uptr fourth) noexcept
 {
@@ -19,8 +19,12 @@ extern "C" void ok_arm32_boot_capture(ok::u32 cpsr, ok::u32 sctlr, ok::u32 mpidr
 
 namespace ok::boot
 {
-const Arm32EntryState &arm32_entry_state() noexcept { return arm_entry; }
-const RawBootHandoff &raw_boot_handoff() noexcept
+const Arm32EntryState& arm32_entry_state() noexcept
+{
+    return arm_entry;
+}
+
+const RawBootHandoff& raw_boot_handoff() noexcept
 {
     return primary_handoff;
 }

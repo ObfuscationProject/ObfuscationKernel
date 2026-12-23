@@ -28,7 +28,7 @@ namespace ok::sched
 // read as owed until it is settled.
 class OwedWakes final
 {
-  public:
+public:
     static constexpr usize slots_per_cpu = 8;
     static constexpr u32 key_bits = 27;
     static constexpr u32 key_mask = (u32{1} << key_bits) - 1;
@@ -54,16 +54,21 @@ class OwedWakes final
     [[nodiscard]] Mark owe(u8 reason, u64 key) noexcept
     {
         const auto cpu = smp::current_cpu();
-        if (cpu >= smp::max_cpus) return {};
-        auto &own = cpus_[cpu];
+        if (cpu >= smp::max_cpus)
+        {
+            return {};
+        }
+        auto& own = cpus_[cpu];
         const u32 word = encode(reason, key);
         for (usize slot = 0; slot < slots_per_cpu; ++slot)
+        {
             if (own.slots[slot].load(std::memory_order_relaxed) == 0)
             {
                 own.slots[slot].store(word, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 return {static_cast<u8>(cpu), static_cast<u8>(slot)};
             }
+        }
         return owe_overflow();
     }
 
@@ -71,36 +76,57 @@ class OwedWakes final
     [[nodiscard]] Mark owe_overflow() noexcept
     {
         const auto cpu = smp::current_cpu();
-        if (cpu >= smp::max_cpus) return {};
-        auto &own = cpus_[cpu];
+        if (cpu >= smp::max_cpus)
+        {
+            return {};
+        }
+        auto& own = cpus_[cpu];
         own.overflow.store(own.overflow.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return {static_cast<u8>(cpu), overflow_slot};
     }
 
     // Between a reader's reads of a condition and its owed() calls.
-    static void reader_fence() noexcept { std::atomic_thread_fence(std::memory_order_seq_cst); }
+    static void reader_fence() noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
 
     // After wake_waiters for the channel returned.
     void settle(Mark mark) noexcept
     {
-        if (mark.cpu >= smp::max_cpus) return;
-        auto &own = cpus_[mark.cpu];
+        if (mark.cpu >= smp::max_cpus)
+        {
+            return;
+        }
+        auto& own = cpus_[mark.cpu];
         if (mark.slot == overflow_slot)
+        {
             own.overflow.store(own.overflow.load(std::memory_order_relaxed) - 1, std::memory_order_release);
+        }
         else if (mark.slot < slots_per_cpu)
+        {
             own.slots[mark.slot].store(0, std::memory_order_release);
+        }
     }
 
     // Whether some CPU owes a wake on (reason, key).
     [[nodiscard]] bool owed(u8 reason, u64 key) const noexcept
     {
         const u32 word = encode(reason, key);
-        for (const auto &cpu : cpus_)
+        for (const auto& cpu : cpus_)
         {
-            if (cpu.overflow.load(std::memory_order_acquire) != 0) return true;
-            for (const auto &slot : cpu.slots)
-                if (slot.load(std::memory_order_acquire) == word) return true;
+            if (cpu.overflow.load(std::memory_order_acquire) != 0)
+            {
+                return true;
+            }
+            for (const auto& slot : cpu.slots)
+            {
+                if (slot.load(std::memory_order_acquire) == word)
+                {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -109,20 +135,24 @@ class OwedWakes final
     [[nodiscard]] usize outstanding() const noexcept
     {
         usize count = 0;
-        for (const auto &cpu : cpus_)
+        for (const auto& cpu : cpus_)
         {
             count += cpu.overflow.load(std::memory_order_acquire);
-            for (const auto &slot : cpu.slots) count += slot.load(std::memory_order_acquire) != 0;
+            for (const auto& slot : cpu.slots)
+            {
+                count += slot.load(std::memory_order_acquire) != 0;
+            }
         }
         return count;
     }
 
-  private:
+private:
     struct alignas(64) Cpu
     {
         std::array<std::atomic<u32>, slots_per_cpu> slots{};
         std::atomic<u32> overflow{};
     };
+
     std::array<Cpu, smp::max_cpus> cpus_{};
 };
 
@@ -131,27 +161,45 @@ class OwedWakes final
 // holds the wake_waiters calls it covers, so that it outlives them.
 class OwedWakeBatch final
 {
-  public:
+public:
     static constexpr usize capacity = 6;
-    explicit OwedWakeBatch(OwedWakes &table) noexcept : table_(table) {}
+
+    explicit OwedWakeBatch(OwedWakes& table) noexcept
+        : table_(table)
+    {
+    }
+
     ~OwedWakeBatch()
     {
-        for (usize index = 0; index < count_; ++index) table_.settle(marks_[index]);
-        if (overflow_.cpu != OwedWakes::no_slot) table_.settle(overflow_);
+        for (usize index = 0; index < count_; ++index)
+        {
+            table_.settle(marks_[index]);
+        }
+        if (overflow_.cpu != OwedWakes::no_slot)
+        {
+            table_.settle(overflow_);
+        }
     }
-    OwedWakeBatch(const OwedWakeBatch &) = delete;
-    OwedWakeBatch &operator=(const OwedWakeBatch &) = delete;
+
+    OwedWakeBatch(const OwedWakeBatch&) = delete;
+    OwedWakeBatch& operator=(const OwedWakeBatch&) = delete;
 
     void owe(u8 reason, u64 key) noexcept
     {
-        if (count_ < capacity) marks_[count_++] = table_.owe(reason, key);
+        if (count_ < capacity)
+        {
+            marks_[count_++] = table_.owe(reason, key);
+        }
         // More channels than any call wakes today: every channel reads as
         // owed until this batch settles.
-        else if (overflow_.cpu == OwedWakes::no_slot) overflow_ = table_.owe_overflow();
+        else if (overflow_.cpu == OwedWakes::no_slot)
+        {
+            overflow_ = table_.owe_overflow();
+        }
     }
 
-  private:
-    OwedWakes &table_;
+private:
+    OwedWakes& table_;
     std::array<OwedWakes::Mark, capacity> marks_{};
     OwedWakes::Mark overflow_{};
     usize count_{};

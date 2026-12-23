@@ -1,10 +1,11 @@
 #include "ok/interrupt/platform.hpp"
-#include "ok/core/types.hpp"
-#include "ok/core/entry.hpp"
-#include "ok/display/device.hpp"
-#include "ok/driver/qemu_virt/ramfb.hpp"
+
 #include "../../interrupt/console_ring.hpp"
 #include "../../interrupt/isa_irq.hpp"
+#include "ok/core/entry.hpp"
+#include "ok/core/types.hpp"
+#include "ok/display/device.hpp"
+#include "ok/driver/qemu_virt/ramfb.hpp"
 
 namespace
 {
@@ -97,9 +98,9 @@ void serial_write_char(char value)
     outb(com1, static_cast<ok::u8>(value));
 }
 
-volatile ok::u16 *vga_buffer()
+volatile ok::u16* vga_buffer()
 {
-    return reinterpret_cast<volatile ok::u16 *>(0xb8000);
+    return reinterpret_cast<volatile ok::u16*>(0xb8000);
 }
 
 void vga_newline()
@@ -111,7 +112,7 @@ void vga_newline()
         return;
     }
 
-    auto *buffer = vga_buffer();
+    auto* buffer = vga_buffer();
     for (ok::usize row = 1; row < vga_rows; ++row)
     {
         for (ok::usize column = 0; column < vga_columns; ++column)
@@ -147,7 +148,7 @@ void vga_write_char(char value)
         return;
     }
 
-    auto *buffer = vga_buffer();
+    auto* buffer = vga_buffer();
     buffer[vga_row * vga_columns + vga_column] = static_cast<ok::u16>(0x0f00u | static_cast<ok::u8>(value));
     ++vga_column;
     if (vga_column == vga_columns)
@@ -158,7 +159,7 @@ void vga_write_char(char value)
 
 void vga_debug_marker()
 {
-    auto *buffer = vga_buffer();
+    auto* buffer = vga_buffer();
     constexpr ok::usize marker_width = 9;
     constexpr ok::usize marker_height = 3;
     constexpr ok::usize left = vga_columns - marker_width - 2;
@@ -178,20 +179,14 @@ void vga_debug_marker()
 char map_scancode(ok::u8 scancode)
 {
     constexpr char normal[] = {
-        0, 0, '1', '2', '3', '4', '5', '6', '7', '8',
-        '9', '0', '-', '=', '\b', '\t', 'q', 'w', 'e', 'r',
-        't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-        'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';',
-        '\'', '`', 0, '\\', 'z', 'x', 'c', 'v', 'b', 'n',
-        'm', ',', '.', '/', 0, '*', 0, ' ',
+        0,    0,   '1', '2',  '3', '4', '5', '6', '7',  '8', '9', '0', '-', '=', '\b', '\t', 'q', 'w', 'e', 'r',
+        't',  'y', 'u', 'i',  'o', 'p', '[', ']', '\n', 0,   'a', 's', 'd', 'f', 'g',  'h',  'j', 'k', 'l', ';',
+        '\'', '`', 0,   '\\', 'z', 'x', 'c', 'v', 'b',  'n', 'm', ',', '.', '/', 0,    '*',  0,   ' ',
     };
     constexpr char shifted[] = {
-        0, 0, '!', '@', '#', '$', '%', '^', '&', '*',
-        '(', ')', '_', '+', '\b', '\t', 'Q', 'W', 'E', 'R',
-        'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
-        'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':',
-        '"', '~', 0, '|', 'Z', 'X', 'C', 'V', 'B', 'N',
-        'M', '<', '>', '?', 0, '*', 0, ' ',
+        0,   0,   '!', '@', '#', '$', '%', '^', '&',  '*', '(', ')', '_', '+', '\b', '\t', 'Q', 'W', 'E', 'R',
+        'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A', 'S', 'D', 'F', 'G',  'H',  'J', 'K', 'L', ':',
+        '"', '~', 0,   '|', 'Z', 'X', 'C', 'V', 'B',  'N', 'M', '<', '>', '?', 0,    '*',  0,   ' ',
     };
     if (scancode >= sizeof(normal))
     {
@@ -213,14 +208,14 @@ char map_control_scancode(ok::u8 scancode)
     }
     switch (value)
     {
-    case '[':
-        return 0x1b;
-    case '\\':
-        return 0x1c;
-    case ']':
-        return 0x1d;
-    default:
-        return 0;
+        case '[':
+            return 0x1b;
+        case '\\':
+            return 0x1c;
+        case ']':
+            return 0x1d;
+        default:
+            return 0;
     }
 }
 
@@ -268,7 +263,7 @@ bool ps2_wait_output_full()
     return false;
 }
 
-bool ps2_read_byte(ok::u8 &value)
+bool ps2_read_byte(ok::u8& value)
 {
     if (!ps2_wait_output_full())
     {
@@ -310,7 +305,7 @@ void ps2_flush_output()
     }
 }
 
-bool ps2_read_config(ok::u8 &config)
+bool ps2_read_config(ok::u8& config)
 {
     if (!ps2_write_controller(ps2_command_read_config))
     {
@@ -339,7 +334,7 @@ bool ps2_mouse_sample_rate(ok::u8 rate)
     return ps2_write_mouse(ps2_mouse_set_sample_rate) && ps2_write_mouse(rate);
 }
 
-bool ps2_mouse_id(ok::u8 &id)
+bool ps2_mouse_id(ok::u8& id)
 {
     if (!ps2_write_mouse(ps2_mouse_get_id))
     {
@@ -363,8 +358,8 @@ void ps2_mouse_init()
 
     static_cast<void>(ps2_write_mouse(ps2_mouse_set_defaults));
     ok::u8 mouse_id = 0;
-    if (ps2_mouse_sample_rate(200) && ps2_mouse_sample_rate(100) && ps2_mouse_sample_rate(80) &&
-        ps2_mouse_id(mouse_id) && mouse_id == 3)
+    if (ps2_mouse_sample_rate(200) && ps2_mouse_sample_rate(100) && ps2_mouse_sample_rate(80) && ps2_mouse_id(mouse_id)
+        && mouse_id == 3)
     {
         ps2_mouse_packet_size = 4;
     }
@@ -465,7 +460,7 @@ extern "C" void ok_platform_display_clear()
         RamFb::clear();
         return;
     }
-    auto *buffer = vga_buffer();
+    auto* buffer = vga_buffer();
     for (ok::usize i = 0; i < vga_columns * vga_rows; ++i)
     {
         buffer[i] = static_cast<ok::u16>(0x0f00u | ' ');
@@ -484,8 +479,13 @@ extern "C" void ok_platform_display_write_char(char value)
     vga_write_char(value);
 }
 
-extern "C" void ok_platform_display_gui_pixel(ok::u32 logical_width, ok::u32 logical_height, ok::u32 x, ok::u32 y,
-                                              ok::u32 color)
+extern "C" void ok_platform_display_gui_pixel(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    ok::u32 x,
+    ok::u32 y,
+    ok::u32 color
+)
 {
     RamFb::draw_gui_pixel(logical_width, logical_height, x, y, color);
 }
@@ -495,8 +495,12 @@ extern "C" void ok_platform_display_gui_frame_begin(ok::u32, ok::u32)
     RamFb::begin_gui_frame();
 }
 
-extern "C" void ok_platform_display_gui_frame(ok::u32 logical_width, ok::u32 logical_height, const ok::u32 *pixels,
-                                              ok::usize pixel_count)
+extern "C" void ok_platform_display_gui_frame(
+    ok::u32 logical_width,
+    ok::u32 logical_height,
+    const ok::u32* pixels,
+    ok::usize pixel_count
+)
 {
     RamFb::draw_gui_frame(logical_width, logical_height, pixels, pixel_count);
 }
@@ -546,14 +550,14 @@ int read_com1()
     return (inb(com1 + 5) & 1u) != 0 ? static_cast<int>(inb(com1)) : -1;
 }
 
-void com1_interrupt(void *, ok::interrupt::IrqLine)
+void com1_interrupt(void*, ok::interrupt::IrqLine)
 {
     com1_ring.fill(read_com1);
 }
 
 // PS/2 keyboard (line 1) and mouse (line 12) bytes: the loop reads the 8042
 // only after one of them interrupted, until its output buffer is empty.
-void ps2_interrupt(void *, ok::interrupt::IrqLine)
+void ps2_interrupt(void*, ok::interrupt::IrqLine)
 {
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
 }
@@ -563,7 +567,9 @@ ok::Status bind_isa_irq(ok::u8 irq, ok::interrupt::IrqHandler handler)
 {
     const auto line = ok::interrupt::isa_irq_line(irq, ok::interrupt::IrqTrigger::edge);
     if (!line)
+    {
         return line.status();
+    }
     return ok::interrupt::bind_platform_irq(line.value().line, line.value().trigger, handler, nullptr);
 }
 } // namespace
@@ -571,13 +577,14 @@ ok::Status bind_isa_irq(ok::u8 irq, ok::interrupt::IrqHandler handler)
 extern "C" ok::Status ok_platform_bind_irqs()
 {
     if (auto status = bind_isa_irq(4, com1_interrupt); !status.ok())
+    {
         return status;
+    }
     outb(com1 + 1, 0x01); // Received-data-available interrupt; MCR OUT2 already routes it.
     ok::interrupt::drive_events(ok::interrupt::EventSource::console);
     ok::u8 config = 0;
-    if (ps2_read_config(config) &&
-        bind_isa_irq(1, ps2_interrupt) && bind_isa_irq(12, ps2_interrupt) &&
-        ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq)))
+    if (ps2_read_config(config) && bind_isa_irq(1, ps2_interrupt) && bind_isa_irq(12, ps2_interrupt)
+        && ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq)))
     {
         ok::interrupt::drive_events(ok::interrupt::EventSource::input);
         // Bytes that arrived before the 8042 raised its lines.
@@ -611,7 +618,11 @@ extern "C" int ok_platform_input_poll()
         ps2_mouse_init();
         // ps2_mouse_init masks the auxiliary line; ok_platform_bind_irqs had both on.
         if (ok::u8 config = 0; ps2_read_config(config))
-            static_cast<void>(ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq)));
+        {
+            static_cast<void>(
+                ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq))
+            );
+        }
     }
     if (const int pending = pop_pending_input(); pending >= 0)
     {
@@ -621,7 +632,9 @@ extern "C" int ok_platform_input_poll()
     poll_ps2_mouse();
     const auto status = inb(keyboard_status_port);
     if ((status & ps2_status_output_full) == 0)
+    {
         return -1;
+    }
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
     const auto scancode = inb(keyboard_data_port);
     if ((status & ps2_status_aux_output) != 0)

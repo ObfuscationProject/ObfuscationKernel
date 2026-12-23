@@ -27,7 +27,8 @@ struct Redirection
     bool append{false};
 };
 
-template <usize Capacity> Status append_decimal_to(FixedString<Capacity> &out, u64 value)
+template <usize Capacity>
+Status append_decimal_to(FixedString<Capacity>& out, u64 value)
 {
     constexpr u64 powers[] = {
         10'000'000'000'000'000'000ull,
@@ -230,9 +231,11 @@ Redirection find_output_redirection(std::string_view value)
         }
         if (!single_quote && !double_quote && ch == '>')
         {
-            return Redirection{.index = i,
-                               .width = (i + 1 < value.size() && value[i + 1] == '>') ? 2u : 1u,
-                               .append = i + 1 < value.size() && value[i + 1] == '>'};
+            return Redirection{
+                .index = i,
+                .width = (i + 1 < value.size() && value[i + 1] == '>') ? 2u : 1u,
+                .append = i + 1 < value.size() && value[i + 1] == '>'
+            };
         }
     }
     return Redirection{.index = value.size()};
@@ -247,13 +250,13 @@ ShellOperator operator_after(std::string_view value, usize index)
     return value[index] == '&' ? ShellOperator::and_if : ShellOperator::or_if;
 }
 
-std::string_view session_user_for_credentials(const user::UserSpaceManager &users, user::Credentials credentials)
+std::string_view session_user_for_credentials(const user::UserSpaceManager& users, user::Credentials credentials)
 {
     if (credentials.kernel_space)
     {
         return "kernel";
     }
-    if (const auto *account = users.users().find_by_uid(credentials.euid); account != nullptr)
+    if (const auto* account = users.users().find_by_uid(credentials.euid); account != nullptr)
     {
         return account->name.view();
     }
@@ -356,7 +359,8 @@ usize visual_line_offset(std::string_view text, usize columns, usize target_row)
 }
 
 } // namespace
-Status KernelDebugShell::attach(Kernel &kernel)
+
+Status KernelDebugShell::attach(Kernel& kernel)
 {
     kernel_ = &kernel;
     static_cast<void>(session_user_name_.assign("kernel"));
@@ -513,7 +517,7 @@ Status KernelDebugShell::record_gui_window()
     {
         return Status::success();
     }
-    for (auto &window : gui_windows_)
+    for (auto& window : gui_windows_)
     {
         if (window.process_id == process_id_)
         {
@@ -585,7 +589,7 @@ Status KernelDebugShell::save_active_gui_window_state()
     {
         return Status::success();
     }
-    auto &window = gui_windows_[index.value()];
+    auto& window = gui_windows_[index.value()];
     window.surface_id = gui_surface_id_;
     window.foreground_process_id = foreground_process_id_;
     if (auto status = window.session_user_name.assign(session_user_name_.view()); !status.ok())
@@ -620,7 +624,7 @@ Status KernelDebugShell::load_gui_window_state(usize index)
     {
         return Status::invalid_argument("GUI shell window index out of range");
     }
-    const auto &window = gui_windows_[index];
+    const auto& window = gui_windows_[index];
     gui_open_ = true;
     gui_surface_id_ = window.surface_id;
     process_id_ = window.process_id;
@@ -692,9 +696,9 @@ Status KernelDebugShell::select_gui_window(usize index)
     }
 
     const auto window = gui_windows_[index];
-    auto &compositor = kernel_->gui().compositor();
-    if (window.surface_id == 0 || window.process_id == 0 || !compositor.surface_info(window.surface_id) ||
-        kernel_->scheduler().find(window.process_id) == nullptr)
+    auto& compositor = kernel_->gui().compositor();
+    if (window.surface_id == 0 || window.process_id == 0 || !compositor.surface_info(window.surface_id)
+        || kernel_->scheduler().find(window.process_id) == nullptr)
     {
         return Status::not_found("GUI shell window not found");
     }
@@ -714,7 +718,7 @@ Status KernelDebugShell::activate_gui_window(usize index)
     }
 
     const auto window = gui_windows_[index];
-    auto &compositor = kernel_->gui().compositor();
+    auto& compositor = kernel_->gui().compositor();
     auto info = compositor.surface_info(window.surface_id);
     if (!info)
     {
@@ -747,7 +751,7 @@ Status KernelDebugShell::remove_gui_window(usize index)
     const auto window = gui_windows_[index];
     if (kernel_ != nullptr && window.surface_id != 0)
     {
-        auto &compositor = kernel_->gui().compositor();
+        auto& compositor = kernel_->gui().compositor();
         if (compositor.state() == gui::GuiState::running && compositor.surface_info(window.surface_id))
         {
             if (auto status = compositor.destroy_surface(window.surface_id); !status.ok())
@@ -769,7 +773,7 @@ Status KernelDebugShell::remove_gui_window(usize index)
     }
     if (kernel_ != nullptr && window.surface_id != 0)
     {
-        auto &compositor = kernel_->gui().compositor();
+        auto& compositor = kernel_->gui().compositor();
         if (compositor.state() == gui::GuiState::running)
         {
             static_cast<void>(compositor.present());
@@ -817,7 +821,7 @@ Status KernelDebugShell::kill_orphaned_shell_processes()
     for (;;)
     {
         sched::ProcessId orphan{0};
-        for (const auto &process : kernel_->scheduler().processes())
+        for (const auto& process : kernel_->scheduler().processes())
         {
             if (process.name() == "oksh" && !owns_process(process.pid()))
             {
@@ -849,7 +853,7 @@ Status KernelDebugShell::ensure_gui_process()
     }
     if (process_id_ != 0)
     {
-        if (auto *process = kernel_->scheduler().find(process_id_);
+        if (auto* process = kernel_->scheduler().find(process_id_);
             process != nullptr && process->state() != sched::ProcessState::exited)
         {
             return refresh_process_credentials();
@@ -863,8 +867,12 @@ Status KernelDebugShell::ensure_gui_process()
     }
 
     const auto process_offset = kernel_->scheduler().process_count() * 0x1000;
-    auto process = kernel_->create_ui_process("oksh", 0x6000 + process_offset, 0xd000 + process_offset,
-                                              kernel_->posix().user_credentials());
+    auto process = kernel_->create_ui_process(
+        "oksh",
+        0x6000 + process_offset,
+        0xd000 + process_offset,
+        kernel_->posix().user_credentials()
+    );
     if (!process)
     {
         return process.status();
@@ -895,9 +903,9 @@ Status KernelDebugShell::sync_posix_credentials_to_session()
     }
     const auto active = kernel_->posix().user_credentials();
     const auto desired = target.value();
-    if (active.uid == desired.uid && active.gid == desired.gid && active.euid == desired.euid &&
-        active.egid == desired.egid && active.kernel_space == desired.kernel_space &&
-        active.suid == desired.suid && active.sgid == desired.sgid)
+    if (active.uid == desired.uid && active.gid == desired.gid && active.euid == desired.euid
+        && active.egid == desired.egid && active.kernel_space == desired.kernel_space && active.suid == desired.suid
+        && active.sgid == desired.sgid)
     {
         return Status::success();
     }
@@ -910,7 +918,7 @@ bool KernelDebugShell::foreground_process_running()
     {
         return false;
     }
-    auto *process = kernel_->scheduler().find(foreground_process_id_);
+    auto* process = kernel_->scheduler().find(foreground_process_id_);
     if (process == nullptr || process->state() == sched::ProcessState::exited)
     {
         notify_process_exit(foreground_process_id_);
@@ -956,7 +964,7 @@ void KernelDebugShell::notify_process_exit(sched::ProcessId pid)
     {
         return;
     }
-    for (auto &window : gui_windows_)
+    for (auto& window : gui_windows_)
     {
         if (window.foreground_process_id == pid)
         {
@@ -1016,14 +1024,14 @@ Status KernelDebugShell::show_or_focus_gui()
     {
         return Status::not_initialized("shell has no kernel");
     }
-    auto &compositor = kernel_->gui().compositor();
+    auto& compositor = kernel_->gui().compositor();
     if (compositor.state() == gui::GuiState::running)
     {
         for (usize i = 0; i < gui_windows_.size(); ++i)
         {
             const auto window = gui_windows_[i];
-            if (window.surface_id != 0 && compositor.surface_info(window.surface_id) && window.process_id != 0 &&
-                kernel_->scheduler().find(window.process_id) != nullptr)
+            if (window.surface_id != 0 && compositor.surface_info(window.surface_id) && window.process_id != 0
+                && kernel_->scheduler().find(window.process_id) != nullptr)
             {
                 return activate_gui_window(i);
             }
@@ -1077,7 +1085,7 @@ Status KernelDebugShell::close_gui()
     }
     const auto id = gui_surface_id_;
     gui_surface_id_ = 0;
-    auto &compositor = kernel_->gui().compositor();
+    auto& compositor = kernel_->gui().compositor();
     if (compositor.surface_info(id))
     {
         if (auto status = compositor.destroy_surface(id); !status.ok())
@@ -1103,7 +1111,7 @@ Status KernelDebugShell::close_all_gui()
 
     if (kernel_ != nullptr)
     {
-        auto &compositor = kernel_->gui().compositor();
+        auto& compositor = kernel_->gui().compositor();
         for (usize i = gui_windows_.size(); i != 0; --i)
         {
             if (auto status = kill_window_foreground_process(i - 1);
@@ -1116,8 +1124,8 @@ Status KernelDebugShell::close_all_gui()
             {
                 static_cast<void>(kernel_->scheduler().kill_process(window.process_id));
             }
-            if (window.surface_id != 0 && compositor.state() == gui::GuiState::running &&
-                compositor.surface_info(window.surface_id))
+            if (window.surface_id != 0 && compositor.state() == gui::GuiState::running
+                && compositor.surface_info(window.surface_id))
             {
                 if (auto status = compositor.destroy_surface(window.surface_id); !status.ok())
                 {
@@ -1164,7 +1172,7 @@ Status KernelDebugShell::reconcile_gui_windows()
     {
         return Status::success();
     }
-    auto &compositor = kernel_->gui().compositor();
+    auto& compositor = kernel_->gui().compositor();
     for (usize i = 0; i < gui_windows_.size();)
     {
         const auto window = gui_windows_[i];
@@ -1214,8 +1222,8 @@ Status KernelDebugShell::remember_gui_input_line()
         gui_input_history_cursor_ = gui_input_history_count_;
         return Status::success();
     }
-    if (gui_input_history_count_ != 0 &&
-        gui_input_history_[gui_input_history_count_ - 1].view() == gui_input_line_.view())
+    if (gui_input_history_count_ != 0
+        && gui_input_history_[gui_input_history_count_ - 1].view() == gui_input_line_.view())
     {
         gui_input_history_cursor_ = gui_input_history_count_;
         return Status::success();
@@ -1390,7 +1398,9 @@ Result<std::string_view> KernelDebugShell::execute(std::string_view line)
     if (kernel_ != nullptr)
     {
         if (auto status = kernel_->posix().activate(0); !status.ok())
+        {
             return status;
+        }
     }
     auto remaining = trim(strip_comment(line));
     if (remaining.empty())
@@ -1415,8 +1425,8 @@ Result<std::string_view> KernelDebugShell::execute(std::string_view line)
         const auto next_gate = operator_after(remaining, split);
         const auto next_offset = split + operator_width(remaining, split);
 
-        const bool should_run = gate == ShellOperator::always || (gate == ShellOperator::and_if && last_status.ok()) ||
-                                (gate == ShellOperator::or_if && !last_status.ok());
+        const bool should_run = gate == ShellOperator::always || (gate == ShellOperator::and_if && last_status.ok())
+                                || (gate == ShellOperator::or_if && !last_status.ok());
         if (should_run && !command_line.empty())
         {
             last_status = dispatch_command(command_line);
@@ -1450,8 +1460,11 @@ Status KernelDebugShell::dispatch_command(std::string_view command_line)
     return dispatch_command_with_input(command_line, {}, false);
 }
 
-Status KernelDebugShell::dispatch_command_with_input(std::string_view command_line, std::string_view input,
-                                                     bool has_input)
+Status KernelDebugShell::dispatch_command_with_input(
+    std::string_view command_line,
+    std::string_view input,
+    bool has_input
+)
 {
     const auto pipe = find_pipe_operator(command_line);
     if (pipe < command_line.size())
@@ -1824,7 +1837,7 @@ Status KernelDebugShell::dispatch_command_with_input(std::string_view command_li
     }
 }
 
-Status KernelDebugShell::expand_command_line(std::string_view command_line, FixedString<512> &out)
+Status KernelDebugShell::expand_command_line(std::string_view command_line, FixedString<512>& out)
 {
     out.clear();
     bool single_quote = false;
@@ -1893,7 +1906,7 @@ Status KernelDebugShell::expand_command_line(std::string_view command_line, Fixe
     return Status::success();
 }
 
-Status KernelDebugShell::append_variable_value(std::string_view name, FixedString<512> &out)
+Status KernelDebugShell::append_variable_value(std::string_view name, FixedString<512>& out)
 {
     if (name == "?")
     {
@@ -1908,7 +1921,7 @@ Status KernelDebugShell::append_variable_value(std::string_view name, FixedStrin
     {
         return out.append(session_user_name_.view());
     }
-    for (const auto &entry : environment_)
+    for (const auto& entry : environment_)
     {
         if (entry.name.view() == name)
         {
@@ -1931,7 +1944,7 @@ Status KernelDebugShell::set_environment_variable(std::string_view name, std::st
             return Status::invalid_argument("environment variable name is invalid");
         }
     }
-    for (auto &entry : environment_)
+    for (auto& entry : environment_)
     {
         if (entry.name.view() == name)
         {
@@ -1950,8 +1963,12 @@ Status KernelDebugShell::set_environment_variable(std::string_view name, std::st
     return environment_.push_back(entry);
 }
 
-Status KernelDebugShell::command_filter(std::string_view command, std::string_view args, std::string_view input,
-                                        bool has_input)
+Status KernelDebugShell::command_filter(
+    std::string_view command,
+    std::string_view args,
+    std::string_view input,
+    bool has_input
+)
 {
     args = trim(args);
     if (command == "cat")
@@ -2250,16 +2267,16 @@ Status KernelDebugShell::append_node_type(fs::NodeType type)
 {
     switch (type)
     {
-    case fs::NodeType::directory:
-        return append("dir");
-    case fs::NodeType::regular:
-        return append("file");
-    case fs::NodeType::device:
-        return append("dev");
-    case fs::NodeType::symlink:
-        return append("link");
-    case fs::NodeType::socket:
-        return append("socket");
+        case fs::NodeType::directory:
+            return append("dir");
+        case fs::NodeType::regular:
+            return append("file");
+        case fs::NodeType::device:
+            return append("dev");
+        case fs::NodeType::symlink:
+            return append("link");
+        case fs::NodeType::socket:
+            return append("socket");
     }
     return append("unknown");
 }
@@ -2275,8 +2292,8 @@ Status KernelDebugShell::ensure_gui_surface()
         return Status::not_initialized("shell has no kernel");
     }
 
-    auto &gui_module = kernel_->gui();
-    auto &compositor = gui_module.compositor();
+    auto& gui_module = kernel_->gui();
+    auto& compositor = gui_module.compositor();
     if (compositor.crashed())
     {
         gui::GuiSupervisor supervisor{kernel_->kernel_modules(), gui_module};
@@ -2382,7 +2399,7 @@ Status KernelDebugShell::redraw_gui_terminal()
         return status;
     }
 
-    auto &compositor = kernel_->gui().compositor();
+    auto& compositor = kernel_->gui().compositor();
     auto info = compositor.surface_info(gui_surface_id_);
     if (!info)
     {
@@ -2400,22 +2417,30 @@ Status KernelDebugShell::redraw_gui_terminal()
     {
         return status;
     }
-    if (auto status = compositor.fill_rect(gui_surface_id_,
-                                           gui::Rect{.x = 1,
-                                                     .y = 1,
-                                                     .width = bounds.width > 2 ? bounds.width - 2 : 1,
-                                                     .height = gui::gui_glyph_height * 2 + 2},
-                                           shell_gui_title_background);
+    if (auto status = compositor.fill_rect(
+            gui_surface_id_,
+            gui::Rect{
+                .x = 1,
+                .y = 1,
+                .width = bounds.width > 2 ? bounds.width - 2 : 1,
+                .height = gui::gui_glyph_height * 2 + 2
+            },
+            shell_gui_title_background
+        );
         !status.ok())
     {
         return status;
     }
-    if (auto status = compositor.fill_rect(gui_surface_id_,
-                                           gui::Rect{.x = 1,
-                                                     .y = static_cast<i32>(gui::gui_glyph_height * 2 + 3),
-                                                     .width = bounds.width > 2 ? bounds.width - 2 : 1,
-                                                     .height = 1},
-                                           shell_gui_title_border);
+    if (auto status = compositor.fill_rect(
+            gui_surface_id_,
+            gui::Rect{
+                .x = 1,
+                .y = static_cast<i32>(gui::gui_glyph_height * 2 + 3),
+                .width = bounds.width > 2 ? bounds.width - 2 : 1,
+                .height = 1
+            },
+            shell_gui_title_border
+        );
         !status.ok())
     {
         return status;
@@ -2447,8 +2472,14 @@ Status KernelDebugShell::redraw_gui_terminal()
         text_rows > visible_rows + gui_scroll_rows_ ? text_rows - visible_rows - gui_scroll_rows_ : 0;
     const auto visible_start = visual_line_offset(terminal.view(), text_columns, first_row);
     const auto visible = terminal.view().substr(visible_start);
-    if (auto status = compositor.draw_text(gui_surface_id_, 1, shell_gui_content_row, visible, shell_gui_foreground,
-                                           shell_gui_background);
+    if (auto status = compositor.draw_text(
+            gui_surface_id_,
+            1,
+            shell_gui_content_row,
+            visible,
+            shell_gui_foreground,
+            shell_gui_background
+        );
         !status.ok())
     {
         return status;

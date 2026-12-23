@@ -4,6 +4,7 @@
 // actual VFS. Hosted model only; no open path, guest or hardware claim.
 #include "ok/fs/devfs.hpp"
 #include "ok/posix/posix.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -11,8 +12,16 @@
 
 using namespace ok;
 static usize checks{};
-#define CHECK(expression) do { ++checks; if (!static_cast<bool>(expression)) { \
-    std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression); std::abort(); } } while (false)
+#define CHECK(expression)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!static_cast<bool>(expression))                                                                            \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #expression);                                               \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 namespace
 {
@@ -27,6 +36,7 @@ struct Expected
     u32 mode;
     fs::TerminalNodeKind kind;
 };
+
 constexpr std::array<Expected, fs::DeviceFileSystem::device_count> devices{{
     {"null", {1, 3}, 3, 0666, fs::TerminalNodeKind::none},
     {"zero", {1, 5}, 5, 0666, fs::TerminalNodeKind::none},
@@ -36,48 +46,65 @@ constexpr std::array<Expected, fs::DeviceFileSystem::device_count> devices{{
     {"ptmx", {5, 2}, 1282, 0666, fs::TerminalNodeKind::multiplexer},
 }};
 
-bool device_metadata(const fs::Metadata &metadata, fs::FilesystemDevice rdev, u64 inode, u32 mode, u32 uid = 0,
-                     u32 gid = 0)
+bool device_metadata(
+    const fs::Metadata& metadata,
+    fs::FilesystemDevice rdev,
+    u64 inode,
+    u32 mode,
+    u32 uid = 0,
+    u32 gid = 0
+)
 {
-    const auto &a = metadata.attributes;
-    return metadata.type == fs::NodeType::device && metadata.mode == (fs::mode_character_device | mode) &&
-        metadata.uid == uid && metadata.gid == gid && metadata.link_count == 1 && metadata.size == 0 &&
-        a.has(fs::Attribute::special_device) && a.special == rdev && a.has(fs::Attribute::inode) && a.inode == inode &&
-        a.has(fs::Attribute::blocks512) && a.access.source == fs::TimestampSource::kernel_fixed;
+    const auto& a = metadata.attributes;
+    return metadata.type == fs::NodeType::device && metadata.mode == (fs::mode_character_device | mode)
+           && metadata.uid == uid && metadata.gid == gid && metadata.link_count == 1 && metadata.size == 0
+           && a.has(fs::Attribute::special_device) && a.special == rdev && a.has(fs::Attribute::inode)
+           && a.inode == inode && a.has(fs::Attribute::blocks512)
+           && a.access.source == fs::TimestampSource::kernel_fixed;
 }
 
-usize root_nodes(fs::DeviceFileSystem &devfs)
+usize root_nodes(fs::DeviceFileSystem& devfs)
 {
     auto listing = devfs.root().list();
     CHECK(listing && listing.value().count == fs::DeviceFileSystem::root_entry_count);
     for (usize i = 0; i < devices.size(); ++i)
     {
-        const auto &entry = listing.value().entries[i];
-        const auto &expected = devices[i];
+        const auto& entry = listing.value().entries[i];
+        const auto& expected = devices[i];
         CHECK(entry.name.view() == expected.name);
         CHECK(device_metadata(entry.metadata, expected.rdev, expected.inode, expected.mode));
-        auto *node = devfs.root().lookup(expected.name);
+        auto* node = devfs.root().lookup(expected.name);
         CHECK(node && node->terminal_node().kind == expected.kind && node->filesystem_identity() == &devfs);
         CHECK(node->terminal_node().index == 0 && node->terminal_node().generation == 0);
         // Terminal nodes are names only; the memory devices keep their I/O.
         const auto read = node->read(0, 4);
-        if (expected.kind == fs::TerminalNodeKind::none) CHECK(read && read.value().size == (i == 0 ? 0u : 4u));
-        else CHECK(read.status().code() == StatusCode::unsupported);
+        if (expected.kind == fs::TerminalNodeKind::none)
+        {
+            CHECK(read && read.value().size == (i == 0 ? 0u : 4u));
+        }
+        else
+        {
+            CHECK(read.status().code() == StatusCode::unsupported);
+        }
         const std::array<std::byte, 1> byte{};
         const auto written = node->write(0, byte);
-        CHECK(written.code() == (i == 2 ? StatusCode::no_space : expected.kind == fs::TerminalNodeKind::none
-                                     ? StatusCode::ok : StatusCode::unsupported));
+        CHECK(
+            written.code()
+            == (i == 2                                        ? StatusCode::no_space
+                : expected.kind == fs::TerminalNodeKind::none ? StatusCode::ok
+                                                              : StatusCode::unsupported)
+        );
         CHECK(node->truncate(0)); // Linux ignores O_TRUNC on character devices.
         CHECK(node->chmod(0600).code() == StatusCode::permission);
     }
-    const auto &pts = listing.value().entries[devices.size()];
+    const auto& pts = listing.value().entries[devices.size()];
     CHECK(pts.name.view() == "pts" && pts.metadata.type == fs::NodeType::directory);
     CHECK(pts.metadata.mode == (fs::mode_directory | 0755) && pts.metadata.attributes.inode == 2);
     CHECK(!pts.metadata.attributes.has(fs::Attribute::special_device));
     CHECK(devfs.root().lookup("pts") && devfs.root().lookup("pts")->lookup("..") == &devfs.root());
     // Two links plus one per subdirectory (Linux shmem_mkdir), and paths for getcwd.
     CHECK(devfs.root().metadata().link_count == 3 && pts.metadata.link_count == 2);
-    auto *pts_node = devfs.root().lookup("pts");
+    auto* pts_node = devfs.root().lookup("pts");
     CHECK(devfs.root().directory_path(devfs.root()) && devfs.root().directory_path(devfs.root()).value().empty());
     CHECK(pts_node->directory_path(devfs.root()) && pts_node->directory_path(devfs.root()).value().view() == "/pts");
     CHECK(pts_node->directory_path(*pts_node) && pts_node->directory_path(*pts_node).value().empty());
@@ -86,7 +113,7 @@ usize root_nodes(fs::DeviceFileSystem &devfs)
     return listing.value().count;
 }
 
-usize pts_entries(fs::DeviceFileSystem &devfs, std::string_view expected)
+usize pts_entries(fs::DeviceFileSystem& devfs, std::string_view expected)
 {
     auto listing = devfs.root().lookup("pts")->list();
     CHECK(listing);
@@ -107,11 +134,14 @@ bool unattached()
     CHECK(root_nodes(devfs) == 7);
     CHECK(!devfs.terminals() && pts_entries(devfs, "") == 0);
     // Without a namespace every pts name is absent.
-    for (const auto name : {"0", "1", "7"}) CHECK(!devfs.root().lookup("pts")->lookup(name));
+    for (const auto name : {"0", "1", "7"})
+    {
+        CHECK(!devfs.root().lookup("pts")->lookup(name));
+    }
     return true;
 }
 
-bool attached_listing(bool &strict)
+bool attached_listing(bool& strict)
 {
     static fs::DeviceFileSystem devfs, other;
     fs::TerminalNamespace terminals, second;
@@ -125,8 +155,8 @@ bool attached_listing(bool &strict)
     terminals.publish(2, {.generation = 11, .uid = 1000, .gid = 5, .mode = 0620, .present = true, .locked = true});
     terminals.publish(5, {.generation = 4, .uid = 0, .gid = 0, .mode = 0600, .present = true, .locked = false});
     CHECK(pts_entries(devfs, "25") == 2);
-    auto *pts = devfs.root().lookup("pts");
-    auto *two = pts->lookup("2");
+    auto* pts = devfs.root().lookup("pts");
+    auto* two = pts->lookup("2");
     CHECK(two && two->name() == "2");
     CHECK(device_metadata(two->metadata(), {136, 2}, 34818, 0620, 1000, 5));
     const auto queried = two->query_metadata();
@@ -139,7 +169,9 @@ bool attached_listing(bool &strict)
     // Strict decimal: no sign, no leading zero, no suffix, below the capacity.
     usize refused = 0;
     for (const auto name : {"02", "+2", "-1", "", "2a", " 2", "8", "9", "10", "25", "3", "."})
+    {
         refused += pts->lookup(name) == nullptr;
+    }
     strict = refused == 12;
     CHECK(strict);
     // Changes apply only to the generation they name.
@@ -151,14 +183,16 @@ bool attached_listing(bool &strict)
     terminals.remove(5, 3);
     CHECK(pts_entries(devfs, "25") == 2 && terminals.revision() == revision);
     // The master's last close removes the entry: a held reference is stale.
-    auto *five = pts->lookup("5");
+    auto* five = pts->lookup("5");
     terminals.remove(5, 4);
     CHECK(pts_entries(devfs, "2") == 1 && !pts->lookup("5"));
     CHECK(five->query_metadata().status().code() == StatusCode::not_found);
     CHECK(terminals.entry(5).uid == 0 && terminals.entry(5).mode == 0600 && !terminals.entry(5).present);
     CHECK(terminals.entry(fs::pts_capacity).generation == 0); // Out of range is absent.
     for (usize i = 0; i < fs::pts_capacity; ++i)
+    {
         terminals.publish(i, {.generation = i + 1, .present = true, .locked = (i & 1) != 0});
+    }
     CHECK(pts_entries(devfs, "01234567") == fs::pts_capacity);
     return terminals.entry(1).locked && pts->lookup("1");
 }
@@ -228,7 +262,13 @@ int main()
     const bool locked = attached_listing(strict);
     const bool vfs = mounted();
     CHECK(alone && vfs);
-    std::printf("DEVFS_TERMINAL_MODEL_PASS nodes=%zu pts_capacity=%zu locked_listed=%d strict_lookup=%d constinit=1 "
-                "guest=0\n", nodes, fs::pts_capacity, locked, strict);
+    std::printf(
+        "DEVFS_TERMINAL_MODEL_PASS nodes=%zu pts_capacity=%zu locked_listed=%d strict_lookup=%d constinit=1 "
+        "guest=0\n",
+        nodes,
+        fs::pts_capacity,
+        locked,
+        strict
+    );
     std::printf("checks=%zu\n", checks);
 }

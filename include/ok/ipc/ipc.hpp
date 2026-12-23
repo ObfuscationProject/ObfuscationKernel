@@ -34,9 +34,12 @@ concept MessagePayload = TriviallySerializable<T> && (sizeof(T) <= max_inline_pa
 
 class Channel final
 {
-  public:
+public:
     Channel() = default;
-    explicit Channel(ChannelId id, usize capacity = 32) : id_(id), capacity_(capacity)
+
+    explicit Channel(ChannelId id, usize capacity = 32)
+        : id_(id)
+        , capacity_(capacity)
     {
     }
 
@@ -44,14 +47,16 @@ class Channel final
     {
         return id_;
     }
+
     Status send(Message message);
     Result<Message> receive();
+
     [[nodiscard]] usize queued() const
     {
         return queue_.size();
     }
 
-  private:
+private:
     ChannelId id_;
     usize capacity_;
     StaticQueue<Message, max_channel_messages> queue_;
@@ -59,27 +64,29 @@ class Channel final
 
 class IpcRouter final
 {
-  public:
+public:
     void set_mode(DeliveryMode mode)
     {
         mode_ = mode;
     }
+
     [[nodiscard]] DeliveryMode mode() const
     {
         return mode_;
     }
+
     Result<ChannelId> create_channel(usize capacity = 32);
     Status send(ChannelId channel, Message message);
     Result<Message> receive(ChannelId channel);
 
     template <MessagePayload T>
-    Status send_value(ChannelId channel, sched::ProcessId sender, sched::ProcessId receiver, const T &value)
+    Status send_value(ChannelId channel, sched::ProcessId sender, sched::ProcessId receiver, const T& value)
     {
         Message message{};
         message.sender = sender;
         message.receiver = receiver;
         message.size = sizeof(T);
-        const auto *bytes = reinterpret_cast<const std::byte *>(&value);
+        const auto* bytes = reinterpret_cast<const std::byte*>(&value);
         for (usize i = 0; i < sizeof(T); ++i)
         {
             message.payload[i] = bytes[i];
@@ -87,7 +94,7 @@ class IpcRouter final
         return send(channel, message);
     }
 
-  private:
+private:
     DeliveryMode mode_{DeliveryMode::copy};
     StaticVector<Channel, max_channels> channels_;
     ChannelId next_channel_{1};

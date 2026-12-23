@@ -29,9 +29,10 @@ namespace ok::arch
 #if defined(OK_KERNEL_FREESTANDING)
 struct KernelTaskSwitch
 {
-    static void prepare(sched::TaskContext &to, uptr top, void (*start)(void *), void *argument);
-    static void switch_to(sched::TaskContext &from, sched::TaskContext &to);
+    static void prepare(sched::TaskContext& to, uptr top, void (*start)(void*), void* argument);
+    static void switch_to(sched::TaskContext& from, sched::TaskContext& to);
 };
+
 static_assert(sched::TaskSwitch<KernelTaskSwitch>);
 
 // Lets kernel code on this CPU use the floating-point registers the switch

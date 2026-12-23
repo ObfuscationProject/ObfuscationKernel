@@ -15,12 +15,12 @@ namespace ok::arch::smp
 // Fills `map` from the firmware's description of this machine's CPUs. A
 // machine the profile cannot start secondaries on leaves one CPU and sets
 // `up_reason`.
-Status discover(boot::CpuTopologyMap &map);
+Status discover(boot::CpuTopologyMap& map);
 // The method name printed in the OK_SMP line, e.g. "sipi".
-[[nodiscard]] std::string_view start_method_name(const boot::CpuTopologyMap &map) noexcept;
+[[nodiscard]] std::string_view start_method_name(const boot::CpuTopologyMap& map) noexcept;
 // The boot CPU's part of bring-up, after execution::initialize(): enable the
 // local interrupt controller interface used for IPIs.
-Status prepare_boot_cpu(const boot::CpuTopologyMap &map);
+Status prepare_boot_cpu(const boot::CpuTopologyMap& map);
 // This CPU's identity as the firmware tables name it (APIC id, MPIDR affinity,
 // hart id), read from its own registers.
 [[nodiscard]] u64 current_hardware_id() noexcept;

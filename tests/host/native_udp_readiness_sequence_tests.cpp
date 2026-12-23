@@ -1,4 +1,5 @@
 #include "ok/net/native_udp_executor.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -10,14 +11,27 @@ namespace
 using namespace ok;
 using namespace ok::net;
 usize checks{};
-#define CHECK(expr) do { ++checks; if (!(expr)) { \
-    std::fprintf(stderr, "NATIVE_UDP_READINESS_SEQUENCE_MODEL_FAIL line=%d check=%zu: %s\n", __LINE__, checks, #expr); \
-    std::abort(); } } while (false)
+#define CHECK(expr)                                                                                                    \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(expr))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(                                                                                              \
+                stderr,                                                                                                \
+                "NATIVE_UDP_READINESS_SEQUENCE_MODEL_FAIL line=%d check=%zu: %s\n",                                    \
+                __LINE__,                                                                                              \
+                checks,                                                                                                \
+                #expr                                                                                                  \
+            );                                                                                                         \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
-constexpr NativeUdpLink link{{2, 0x11, 0x22, 0x33, 0x44, 0x55},
-                             {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
-                             {192, 0, 2, 2}, {192, 0, 2, 1}};
+constexpr NativeUdpLink
+    link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
 using Frame = std::vector<std::byte>;
+
 Frame arp_request()
 {
     constexpr std::string_view text = "ffffffffffff02aabbccddee0806000108000604000102aabbccddeec0000201"
@@ -25,36 +39,46 @@ Frame arp_request()
     auto digit = [](char value) -> u8 { return value <= '9' ? value - '0' : value - 'a' + 10; };
     Frame result;
     for (usize at = 0; at < text.size(); at += 2)
+    {
         result.push_back(std::byte{static_cast<u8>(digit(text[at]) * 16 + digit(text[at + 1]))});
+    }
     return result;
 }
+
 struct Transport
 {
     std::vector<Frame> incoming;
     usize head{}, reaps{}, receives{}, transmits{};
     NativeUdpTransmitState tx{0, 8};
     Status failure{};
+
     Result<NativeUdpTransmitState> reap(usize budget)
     {
         CHECK(budget == 8);
         ++reaps;
         return failure.ok() ? Result<NativeUdpTransmitState>{tx} : Result<NativeUdpTransmitState>{failure};
     }
+
     Result<usize> receive(std::span<std::byte> frame)
     {
         ++receives;
-        if (head == incoming.size()) return Status::would_block("ordinary model queue is empty");
-        const auto &bytes = incoming[head++];
+        if (head == incoming.size())
+        {
+            return Status::would_block("ordinary model queue is empty");
+        }
+        const auto& bytes = incoming[head++];
         CHECK(bytes.size() <= frame.size());
         std::copy(bytes.begin(), bytes.end(), frame.begin());
         return bytes.size();
     }
+
     Status try_transmit(std::span<const std::byte>)
     {
         ++transmits;
         return Status::success();
     }
 };
+
 static_assert(NativeUdpTransport<Transport>);
 static_assert(!std::is_copy_constructible_v<NativeUdpService>);
 static_assert(!std::is_move_assignable_v<NativeUdpService>);
@@ -270,7 +294,9 @@ void ordinary_service_exhaustion()
     CHECK(engine.active_sockets() == 2 && !engine.open());
     CHECK(engine.bind(other.value(), {}, 54320).code() == StatusCode::io_error);
     CHECK(engine.configure(link).code() == StatusCode::io_error);
-    CHECK(engine.build_datagram(receiver.value(), link.peer_ip, 12345, {}, frame).status().code() == StatusCode::io_error);
+    CHECK(
+        engine.build_datagram(receiver.value(), link.peer_ip, 12345, {}, frame).status().code() == StatusCode::io_error
+    );
     CHECK(engine.ingest({}, reply).status().code() == StatusCode::io_error);
     CHECK(engine.readiness(receiver.value()).value().sequence == 3);
     const auto preserved = engine.peek(receiver.value());
@@ -374,7 +400,7 @@ void control_diagnostics_and_cached_credit()
     CHECK(executor.state().readiness_sequence == 3 && executor.state().transmit_credit == 8);
     CHECK(engine.close(receiver.value()).ok());
 }
-}
+} // namespace
 
 int main()
 {

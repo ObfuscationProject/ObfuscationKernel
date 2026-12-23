@@ -33,19 +33,20 @@ struct WaitHashTicket
     u32 generation{};
     u16 index{0xffff};
 
-    [[nodiscard]] constexpr bool operator==(const WaitHashTicket &) const = default;
+    [[nodiscard]] constexpr bool operator==(const WaitHashTicket&) const = default;
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
 // real lock in the hosted race models. Pool slots are claimed with a word
 // exchange and released with a store, so no lock guards the pool and i386
 // needs no compare-exchange.
-template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final : private NonCopyable
+template <usize Buckets, usize Entries, RunQueueLock Lock>
+class WaitHash final : private NonCopyable
 {
     static_assert(Buckets != 0 && Buckets <= 256, "an entry names its bucket in one byte");
     static_assert(Entries != 0 && Entries < 0xffff, "entry indices are u16 with 0xffff for none");
 
-  public:
+public:
     // A wake detaches at most this many entries per bucket pass (spec A2).
     static constexpr usize wake_batch = 16;
     static constexpr u16 none = 0xffff;
@@ -58,8 +59,16 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
 
     constexpr WaitHash() = default;
 
-    [[nodiscard]] static constexpr usize capacity() { return Entries; }
-    [[nodiscard]] static constexpr usize bucket_count() { return Buckets; }
+    [[nodiscard]] static constexpr usize capacity()
+    {
+        return Entries;
+    }
+
+    [[nodiscard]] static constexpr usize bucket_count()
+    {
+        return Buckets;
+    }
+
     [[nodiscard]] static constexpr usize bucket_of(u8 reason, u64 key)
     {
         u64 mixed = key * 0x9e3779b97f4a7c15ULL ^ (u64{reason} + 1) * 0xc2b2ae3d27d4eb4fULL;
@@ -80,7 +89,7 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
             exhausted_.store(exhausted_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return none;
         }
-        auto &entry = entries_[index];
+        auto& entry = entries_[index];
         const auto bucket = static_cast<u8>(bucket_of(reason, key));
         entry.reason = reason;
         entry.bucket = bucket;
@@ -88,10 +97,16 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
         entry.ticket = ticket;
         entry.owner_next = owner_next;
         entry.next = none;
-        auto &list = buckets_[bucket];
+        auto& list = buckets_[bucket];
         list.lock.lock();
-        if (list.tail == none) list.head = index;
-        else entries_[list.tail].next = index;
+        if (list.tail == none)
+        {
+            list.head = index;
+        }
+        else
+        {
+            entries_[list.tail].next = index;
+        }
         list.tail = index;
         entry.linked = true;
         list.lock.unlock();
@@ -101,13 +116,16 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
     // The owner lets an entry go: detached if a waker did not take it, then
     // freed. Returns whether it was still linked; `owner_next` is the next
     // entry of the owner's chain.
-    bool release(u16 index, u16 &owner_next)
+    bool release(u16 index, u16& owner_next)
     {
         owner_next = none;
-        if (index >= Entries || entries_[index].claimed.load(std::memory_order_relaxed) == 0) return false;
-        auto &entry = entries_[index];
+        if (index >= Entries || entries_[index].claimed.load(std::memory_order_relaxed) == 0)
+        {
+            return false;
+        }
+        auto& entry = entries_[index];
         owner_next = entry.owner_next;
-        auto &list = buckets_[entry.bucket];
+        auto& list = buckets_[entry.bucket];
         list.lock.lock();
         const bool linked = entry.linked;
         if (linked)
@@ -119,12 +137,16 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
                 previous = at;
                 at = entries_[at].next;
             }
-            if (at == index) detach(list, previous, index);
+            if (at == index)
+            {
+                detach(list, previous, index);
+            }
         }
         list.lock.unlock();
         entry.claimed.store(0, std::memory_order_release);
         return linked;
     }
+
     bool release(u16 index)
     {
         u16 next{};
@@ -137,14 +159,14 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
     // The entries stay claimed until their owners release them.
     Taken take(u8 reason, u64 key, std::span<WaitHashTicket, wake_batch> out)
     {
-        auto &list = buckets_[bucket_of(reason, key)];
+        auto& list = buckets_[bucket_of(reason, key)];
         Taken taken{};
         list.lock.lock();
         u16 previous = none;
         u16 at = list.head;
         while (at != none)
         {
-            auto &entry = entries_[at];
+            auto& entry = entries_[at];
             const u16 next = entry.next;
             if (entry.reason != reason || entry.key != key)
             {
@@ -168,26 +190,36 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
     // Entries of the channel linked now (tests and audits; takes the bucket).
     [[nodiscard]] usize linked(u8 reason, u64 key)
     {
-        auto &list = buckets_[bucket_of(reason, key)];
+        auto& list = buckets_[bucket_of(reason, key)];
         usize count = 0;
         list.lock.lock();
         for (u16 at = list.head; at != none; at = entries_[at].next)
+        {
             count += entries_[at].reason == reason && entries_[at].key == key;
+        }
         list.lock.unlock();
         return count;
     }
+
     // Pool slots claimed now: linked entries plus detached ones whose owners
     // have not released them yet.
     [[nodiscard]] usize claimed() const
     {
         usize count = 0;
-        for (const auto &entry : entries_) count += entry.claimed.load(std::memory_order_relaxed) != 0;
+        for (const auto& entry : entries_)
+        {
+            count += entry.claimed.load(std::memory_order_relaxed) != 0;
+        }
         return count;
     }
-    // Inserts refused for want of an entry.
-    [[nodiscard]] u64 exhausted() const { return exhausted_.load(std::memory_order_relaxed); }
 
-  private:
+    // Inserts refused for want of an entry.
+    [[nodiscard]] u64 exhausted() const
+    {
+        return exhausted_.load(std::memory_order_relaxed);
+    }
+
+private:
     // 32 bytes: the pool sits in every scheduler instance.
     struct Entry
     {
@@ -200,7 +232,9 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
         u8 bucket{};
         bool linked{}; // Under the bucket lock.
     };
+
     static_assert(sizeof(Entry) <= 32);
+
     struct Bucket
     {
         Lock lock{};
@@ -214,9 +248,9 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
         for (usize offset = 0; offset < Entries; ++offset)
         {
             const usize index = (start + offset) % Entries;
-            auto &entry = entries_[index];
-            if (entry.claimed.load(std::memory_order_relaxed) == 0 &&
-                entry.claimed.exchange(1, std::memory_order_acquire) == 0)
+            auto& entry = entries_[index];
+            if (entry.claimed.load(std::memory_order_relaxed) == 0
+                && entry.claimed.exchange(1, std::memory_order_acquire) == 0)
             {
                 cursor_.store(static_cast<u32>((index + 1) % Entries), std::memory_order_relaxed);
                 return static_cast<u16>(index);
@@ -224,13 +258,23 @@ template <usize Buckets, usize Entries, RunQueueLock Lock> class WaitHash final 
         }
         return none;
     }
+
     // Caller holds the bucket lock.
-    void detach(Bucket &list, u16 previous, u16 index)
+    void detach(Bucket& list, u16 previous, u16 index)
     {
-        auto &entry = entries_[index];
-        if (previous == none) list.head = entry.next;
-        else entries_[previous].next = entry.next;
-        if (list.tail == index) list.tail = previous;
+        auto& entry = entries_[index];
+        if (previous == none)
+        {
+            list.head = entry.next;
+        }
+        else
+        {
+            entries_[previous].next = entry.next;
+        }
+        if (list.tail == index)
+        {
+            list.tail = previous;
+        }
         entry.next = none;
         entry.linked = false;
     }

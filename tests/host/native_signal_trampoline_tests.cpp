@@ -1,5 +1,6 @@
-#include "ok/user/native_signal_trampoline.hpp"
 #include "../fixtures/signals/trampoline_assembly.hpp"
+#include "ok/user/native_signal_trampoline.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -8,16 +9,27 @@ using namespace ok::user::native;
 using Profile = abi::linux_user::Profile;
 using Entry = SignalTrampolineEntry;
 static unsigned checks;
-#define CHECK(test) do { ++checks; if (!(test)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #test); std::abort(); } } while (0)
+#define CHECK(test)                                                                                                    \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(test))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(stderr, "line %d: %s\n", __LINE__, #test);                                                    \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (0)
 
-template <Profile P> concept Available = requires { typename SignalTrampoline<P>; };
+template <Profile P>
+concept Available = requires { typename SignalTrampoline<P>; };
 static_assert(static_cast<usize>(Profile::count) == 10);
 static_assert(!Available<Profile::i386> && !Available<Profile::x86_64> && !Available<Profile::aarch64>);
 static_assert(!Available<Profile::arm32> && !Available<Profile::ppc> && !Available<Profile::count>);
 static_assert(Available<Profile::rv32> && Available<Profile::rv64> && Available<Profile::mips>);
 static_assert(Available<Profile::mips64> && Available<Profile::loongarch64>);
 
-template <Profile P, usize N> void verify(const std::array<std::byte, N> &assembled, u32 number)
+template <Profile P, usize N>
+void verify(const std::array<std::byte, N>& assembled, u32 number)
 {
     using T = SignalTrampoline<P>;
     CHECK(T::image() == assembled);

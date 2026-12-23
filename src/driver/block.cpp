@@ -35,7 +35,7 @@ Status NullBlockDriver::read_blocks(u64, std::span<std::byte> out)
     }
     ++stats_.read_operations;
     stats_.bytes_read += out.size();
-    for (auto &byte : out)
+    for (auto& byte : out)
     {
         byte = std::byte{0};
     }
@@ -149,7 +149,7 @@ Status RamBlockDriver::clear()
     {
         return Status::not_initialized("RAM block driver not started");
     }
-    for (auto &byte : storage_)
+    for (auto& byte : storage_)
     {
         byte = std::byte{0};
     }
@@ -175,7 +175,7 @@ Status VirtioBlockDriver::stop()
     return Status::success();
 }
 
-Status VirtioBlockDriver::bind(const PciDevice &device)
+Status VirtioBlockDriver::bind(const PciDevice& device)
 {
     if (!started_)
     {
@@ -261,7 +261,7 @@ Status VirtioBlockDriver::clear()
     {
         return Status::not_initialized("virtio block driver not started");
     }
-    for (auto &byte : storage_)
+    for (auto& byte : storage_)
     {
         byte = std::byte{0};
     }

@@ -47,9 +47,9 @@ struct SimpleFsDirectoryListing
 
 class SimpleDiskFileSystem final
 {
-  public:
-    Status format(driver::BlockDevice &device, std::string_view label);
-    Status mount(driver::BlockDevice &device);
+public:
+    Status format(driver::BlockDevice& device, std::string_view label);
+    Status mount(driver::BlockDevice& device);
     [[nodiscard]] Result<SimpleFsInfo> info() const;
     [[nodiscard]] Result<SimpleFsDirectoryListing> list_root();
     Status create(std::string_view path, NodeType type);
@@ -60,12 +60,13 @@ class SimpleDiskFileSystem final
     [[nodiscard]] Result<FileBuffer> read_file(std::string_view path);
     [[nodiscard]] Result<usize> read_file_into(std::string_view path, std::span<std::byte> out);
     [[nodiscard]] Result<Metadata> stat(std::string_view path);
+
     [[nodiscard]] bool mounted() const
     {
         return mounted_;
     }
 
-  private:
+private:
     struct DiskEntry
     {
         bool used{false};
@@ -82,7 +83,7 @@ class SimpleDiskFileSystem final
 
     [[nodiscard]] Status ensure_mounted() const;
     [[nodiscard]] Result<DiskEntry> read_entry(usize index);
-    Status write_entry(usize index, const DiskEntry &entry);
+    Status write_entry(usize index, const DiskEntry& entry);
     [[nodiscard]] Result<usize> find_entry(std::string_view path);
     [[nodiscard]] Result<usize> find_free_entry();
     [[nodiscard]] Result<u32> allocate_extent(u32 required_blocks, usize ignored_entry);
@@ -90,7 +91,7 @@ class SimpleDiskFileSystem final
     Status flush_info();
     Status load_info();
 
-    driver::BlockDevice *device_{nullptr};
+    driver::BlockDevice* device_{nullptr};
     SimpleFsInfo info_{};
     bool mounted_{false};
     // The operation gate (rank fs_provider): every call, its device I/O included.

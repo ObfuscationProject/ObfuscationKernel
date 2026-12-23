@@ -24,9 +24,9 @@ Status MountNamespace::mount(std::string_view mount_path, SuperBlock superblock)
     return mounts_.push_back(mount);
 }
 
-const Mount *MountNamespace::lookup_mount(std::string_view mount_path) const
+const Mount* MountNamespace::lookup_mount(std::string_view mount_path) const
 {
-    for (const auto &mount : mounts_)
+    for (const auto& mount : mounts_)
     {
         if (mount.path.view() == mount_path)
         {
@@ -40,20 +40,20 @@ Result<usize> DeviceNode::read(std::span<std::byte> out)
 {
     switch (kind_)
     {
-    case DeviceKind::null:
-    case DeviceKind::console:
-    case DeviceKind::tty:
-    case DeviceKind::block:
-        return usize{0};
-    case DeviceKind::zero:
-        for (auto &byte : out)
-        {
-            byte = std::byte{0};
-        }
-        return out.size();
-    case DeviceKind::random:
-        return out.empty() ? Result<usize>{usize{0}} :
-            Result<usize>{Status::would_block("random device has no trusted entropy source")};
+        case DeviceKind::null:
+        case DeviceKind::console:
+        case DeviceKind::tty:
+        case DeviceKind::block:
+            return usize{0};
+        case DeviceKind::zero:
+            for (auto& byte : out)
+            {
+                byte = std::byte{0};
+            }
+            return out.size();
+        case DeviceKind::random:
+            return out.empty() ? Result<usize>{usize{0}}
+                               : Result<usize>{Status::would_block("random device has no trusted entropy source")};
     }
     return Status::unsupported("device read is not implemented");
 }
@@ -62,15 +62,15 @@ Result<usize> DeviceNode::write(std::span<const std::byte> in)
 {
     switch (kind_)
     {
-    case DeviceKind::null:
-    case DeviceKind::console:
-    case DeviceKind::tty:
-    case DeviceKind::block:
-        bytes_written_ += in.size();
-        return in.size();
-    case DeviceKind::zero:
-    case DeviceKind::random:
-        return Status::invalid_argument("device is not writable");
+        case DeviceKind::null:
+        case DeviceKind::console:
+        case DeviceKind::tty:
+        case DeviceKind::block:
+            bytes_written_ += in.size();
+            return in.size();
+        case DeviceKind::zero:
+        case DeviceKind::random:
+            return Status::invalid_argument("device is not writable");
     }
     return Status::unsupported("device write is not implemented");
 }
@@ -81,15 +81,15 @@ Result<u32> DeviceNode::poll()
     constexpr u32 writable = 0x04;
     switch (kind_)
     {
-    case DeviceKind::null:
-    case DeviceKind::console:
-    case DeviceKind::tty:
-    case DeviceKind::block:
-        return writable;
-    case DeviceKind::zero:
-        return readable;
-    case DeviceKind::random:
-        return 0u;
+        case DeviceKind::null:
+        case DeviceKind::console:
+        case DeviceKind::tty:
+        case DeviceKind::block:
+            return writable;
+        case DeviceKind::zero:
+            return readable;
+        case DeviceKind::random:
+            return 0u;
     }
     return 0u;
 }
@@ -165,7 +165,7 @@ Result<i64> TtyDevice::ioctl(u64 request, u64 argument)
     return Status::unsupported("TTY ioctl request is not implemented");
 }
 
-Status UnixVfsModel::initialize(VirtualFileSystem &vfs)
+Status UnixVfsModel::initialize(VirtualFileSystem& vfs)
 {
     vfs_ = &vfs;
     SuperBlock root{};
@@ -209,9 +209,10 @@ Status UnixVfsModel::validate_files()
         return status;
     }
     constexpr std::string_view text{"hello"};
-    if (auto status =
-            vfs_->write_file("/tmp/roadmap-file",
-                             std::span<const std::byte>{reinterpret_cast<const std::byte *>(text.data()), text.size()});
+    if (auto status = vfs_->write_file(
+            "/tmp/roadmap-file",
+            std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()), text.size()}
+        );
         !status.ok())
     {
         return status;
@@ -248,13 +249,18 @@ Status UnixVfsModel::validate_symlink()
     static_cast<void>(vfs_->unlink("/tmp/roadmap-link"));
     constexpr std::string_view target{"/tmp/roadmap-file"};
     if (auto status = vfs_->create({}, "/tmp/roadmap-link", NodeType::symlink, 0777, 0, 0, target); !status.ok())
+    {
         return status;
+    }
     auto link = vfs_->resolve({}, "/tmp/roadmap-link", FinalComponent::no_follow);
     if (!link)
+    {
         return link.status();
+    }
     auto read = link.value().node()->read(0, target.size());
     return read && read.value().size == target.size() && vfs_->lookup("/tmp/roadmap-link") == vfs_->lookup(target)
-               ? Status::success() : Status::fault("symlink validation failed");
+               ? Status::success()
+               : Status::fault("symlink validation failed");
 }
 
 Status UnixVfsModel::validate_devices()
@@ -267,7 +273,7 @@ Status UnixVfsModel::validate_devices()
     }
     constexpr std::string_view text{"console"};
     auto console_count =
-        console_.write(std::span<const std::byte>{reinterpret_cast<const std::byte *>(text.data()), text.size()});
+        console_.write(std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()), text.size()});
     if (!console_count || console_count.value() != text.size())
     {
         return Status::fault("console device validation failed");
@@ -279,7 +285,8 @@ Status UnixVfsModel::validate_pipe()
 {
     pipe_.set_non_blocking(true);
     constexpr std::string_view text{"pipe"};
-    auto written = pipe_.write(std::span<const std::byte>{reinterpret_cast<const std::byte *>(text.data()), text.size()});
+    auto written =
+        pipe_.write(std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()), text.size()});
     if (!written || written.value() != text.size())
     {
         return Status::fault("pipe write validation failed");
@@ -291,14 +298,15 @@ Status UnixVfsModel::validate_pipe()
         return Status::fault("pipe read validation failed");
     }
     auto empty = pipe_.read(out);
-    return !empty && empty.status().code() == StatusCode::would_block ? Status::success()
-                                                                      : Status::fault("pipe non-blocking validation failed");
+    return !empty && empty.status().code() == StatusCode::would_block
+               ? Status::success()
+               : Status::fault("pipe non-blocking validation failed");
 }
 
 Status UnixVfsModel::validate_tty()
 {
     constexpr std::string_view text{"tty"};
-    auto written = tty_.write(std::span<const std::byte>{reinterpret_cast<const std::byte *>(text.data()), text.size()});
+    auto written = tty_.write(std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()), text.size()});
     if (!written || written.value() != text.size())
     {
         return Status::fault("TTY write validation failed");

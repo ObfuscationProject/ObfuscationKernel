@@ -26,16 +26,21 @@ namespace ok::sched
 // the scheduler completes that wait, the remaining entries are stale and are
 // dropped, never applied to a later wait of the same thread. notify() lets the
 // condition's owner decide per waiter, e.g. complete it through the scheduler.
-template <usize Capacity> class WaitQueue final : private NonCopyable
+template <usize Capacity>
+class WaitQueue final : private NonCopyable
 {
-  public:
-    Result<WaitTicket> prepare(WaitRegistration &registration, u64 owner, u64 thread)
+public:
+    Result<WaitTicket> prepare(WaitRegistration& registration, u64 owner, u64 thread)
     {
         if (count_ == Capacity)
+        {
             return Status{StatusCode::overflow, "wait queue capacity exhausted"};
+        }
         auto ticket = registration.arm(owner, thread);
         if (!ticket)
+        {
             return ticket.status();
+        }
         if (!attach(registration, ticket.value()))
         {
             registration.cancel();
@@ -44,18 +49,27 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
         return ticket;
     }
 
-    Status enlist(WaitRegistration &registration)
+    Status enlist(WaitRegistration& registration)
     {
         if (!registration.active())
+        {
             return Status{StatusCode::invalid_argument, "only an armed registration can be enlisted"};
-        for (const auto &slot : slots_)
+        }
+        for (const auto& slot : slots_)
+        {
             if (slot.registration == &registration && slot.ticket == registration.ticket())
+            {
                 return Status{StatusCode::already_exists, "registration is already enlisted"};
+            }
+        }
         prune();
         if (count_ == Capacity)
+        {
             return Status{StatusCode::overflow, "wait queue capacity exhausted"};
-        return attach(registration, registration.ticket()) ? Status{}
-            : Status{StatusCode::overflow, "wait queue slots inconsistent"};
+        }
+        return attach(registration, registration.ticket())
+                   ? Status{}
+                   : Status{StatusCode::overflow, "wait queue slots inconsistent"};
     }
 
     bool cancel(WaitTicket ticket)
@@ -79,8 +93,14 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
         {
             const usize i = (oldest_ + scanned) % Capacity;
             if (slots_[i].registration == nullptr)
+            {
                 continue;
-            if (!live(i)) { detach(i); continue; }
+            }
+            if (!live(i))
+            {
+                detach(i);
+                continue;
+            }
             slots_[i].registration->complete(slots_[i].ticket, completion, source);
             detach(i);
             oldest_ = (i + 1) % Capacity;
@@ -94,7 +114,9 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
     {
         usize woken = 0;
         while (wake_one(source, completion))
+        {
             ++woken;
+        }
         return woken;
     }
 
@@ -102,19 +124,31 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
     // true when it completed (or abandoned) the waiter and false to keep it
     // queued. Stale entries are dropped. Returns the number removed.
     template <class Visit>
-        requires requires(Visit &visit, WaitTicket ticket) { { visit(ticket) } -> std::same_as<bool>; }
-    usize notify(Visit &&visit)
+    requires requires(Visit& visit, WaitTicket ticket) {
+        { visit(ticket) } -> std::same_as<bool>;
+    }
+    usize notify(Visit&& visit)
     {
         usize removed = 0;
         for (usize scanned = 0; scanned < Capacity; ++scanned)
         {
             const usize i = (oldest_ + scanned) % Capacity;
             if (slots_[i].registration == nullptr)
+            {
                 continue;
-            if (!live(i)) { detach(i); continue; }
+            }
+            if (!live(i))
+            {
+                detach(i);
+                continue;
+            }
             const auto ticket = slots_[i].ticket;
-            if (!visit(ticket)) continue;
-            detach(i); ++removed;
+            if (!visit(ticket))
+            {
+                continue;
+            }
+            detach(i);
+            ++removed;
         }
         return removed;
     }
@@ -124,7 +158,13 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
     {
         usize dropped = 0;
         for (usize i = 0; i < Capacity; ++i)
-            if (slots_[i].registration != nullptr && !live(i)) { detach(i); ++dropped; }
+        {
+            if (slots_[i].registration != nullptr && !live(i))
+            {
+                detach(i);
+                ++dropped;
+            }
+        }
         return dropped;
     }
 
@@ -132,37 +172,44 @@ template <usize Capacity> class WaitQueue final : private NonCopyable
     {
         return count_;
     }
+
     [[nodiscard]] usize wakes(WakeSource source) const
     {
         return wakes_[static_cast<usize>(source)];
     }
 
-  private:
+private:
     struct Slot
     {
-        WaitRegistration *registration{};
+        WaitRegistration* registration{};
         WaitTicket ticket{};
     };
+
     bool live(usize index) const
     {
         return slots_[index].registration != nullptr && slots_[index].registration->pending(slots_[index].ticket);
     }
-    bool attach(WaitRegistration &registration, WaitTicket ticket)
+
+    bool attach(WaitRegistration& registration, WaitTicket ticket)
     {
-        for (auto &slot : slots_)
+        for (auto& slot : slots_)
+        {
             if (slot.registration == nullptr)
             {
                 slot = {&registration, ticket};
                 ++count_;
                 return true;
             }
+        }
         return false;
     }
+
     void detach(usize index)
     {
         slots_[index] = {};
         --count_;
     }
+
     std::array<Slot, Capacity> slots_{};
     std::array<usize, wake_source_count> wakes_{};
     usize count_{0};

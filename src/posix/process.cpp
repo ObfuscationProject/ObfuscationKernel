@@ -17,17 +17,21 @@ usize align_up(usize value, usize alignment)
 ClockTime PosixService::clock_gettime() const
 {
     const auto ticks = monotonic_ticks_;
-    return ClockTime{.seconds = static_cast<i64>(ticks / 1000000000),
-                     .nanoseconds = static_cast<i64>(ticks % 1000000000)};
+    return ClockTime{
+        .seconds = static_cast<i64>(ticks / 1000000000),
+        .nanoseconds = static_cast<i64>(ticks % 1000000000)
+    };
 }
 
 ClockTime PosixService::clock_getres() const
 {
-    return ClockTime{.seconds = static_cast<i64>(clock_resolution_ / 1000000000),
-                     .nanoseconds = static_cast<i64>(clock_resolution_ % 1000000000)};
+    return ClockTime{
+        .seconds = static_cast<i64>(clock_resolution_ / 1000000000),
+        .nanoseconds = static_cast<i64>(clock_resolution_ % 1000000000)
+    };
 }
 
-Status PosixService::nanosleep(ClockTime requested, ClockTime *remaining)
+Status PosixService::nanosleep(ClockTime requested, ClockTime* remaining)
 {
     if (requested.seconds < 0 || requested.nanoseconds < 0 || requested.nanoseconds >= 1000000000)
     {
@@ -36,7 +40,9 @@ Status PosixService::nanosleep(ClockTime requested, ClockTime *remaining)
     sched::DeadlineWait deadline;
     auto armed = deadline.arm(monotonic_ticks_, requested.seconds, requested.nanoseconds, false);
     if (!armed)
+    {
         return armed.status();
+    }
     if (remaining != nullptr)
     {
         *remaining = {};
@@ -57,12 +63,12 @@ ResourceLimit PosixService::resource_limit(u32 resource) const
 {
     switch (resource)
     {
-    case 3:
-        return ResourceLimit{.current = 8 * 1024 * 1024, .maximum = 8 * 1024 * 1024};
-    case 7:
-        return ResourceLimit{.current = max_open_files, .maximum = max_open_files};
-    default:
-        return ResourceLimit{.current = ~u64{0}, .maximum = ~u64{0}};
+        case 3:
+            return ResourceLimit{.current = 8 * 1024 * 1024, .maximum = 8 * 1024 * 1024};
+        case 7:
+            return ResourceLimit{.current = max_open_files, .maximum = max_open_files};
+        default:
+            return ResourceLimit{.current = ~u64{0}, .maximum = ~u64{0}};
     }
 }
 
@@ -98,7 +104,7 @@ Result<uptr> PosixService::mmap(uptr address, usize length, u32 protection, u32 
     }
     if ((flags & map_ANONYMOUS) == 0)
     {
-        auto *entry = descriptor(fd);
+        auto* entry = descriptor(fd);
         if (entry == nullptr || !entry->used)
         {
             return Status::invalid_argument("mmap file descriptor is invalid");
@@ -106,7 +112,7 @@ Result<uptr> PosixService::mmap(uptr address, usize length, u32 protection, u32 
     }
     const usize mapped_length = align_up(length, page_size);
     uptr mapped_address = address == 0 ? resources().next_mapping_address : address;
-    for (auto &mapping : resources().mappings)
+    for (auto& mapping : resources().mappings)
     {
         if (!mapping.used)
         {
@@ -132,7 +138,7 @@ Result<uptr> PosixService::mmap(uptr address, usize length, u32 protection, u32 
 Status PosixService::mprotect(uptr address, usize length, u32 protection)
 {
     const usize mapped_length = align_up(length, page_size);
-    for (auto &mapping : resources().mappings)
+    for (auto& mapping : resources().mappings)
     {
         if (mapping.used && mapping.address == address && mapping.length >= mapped_length)
         {
@@ -146,7 +152,7 @@ Status PosixService::mprotect(uptr address, usize length, u32 protection)
 Status PosixService::munmap(uptr address, usize length)
 {
     const usize mapped_length = align_up(length, page_size);
-    for (auto &mapping : resources().mappings)
+    for (auto& mapping : resources().mappings)
     {
         if (mapping.used && mapping.address == address && mapping.length >= mapped_length)
         {
@@ -161,28 +167,28 @@ Result<i64> PosixService::arch_prctl(u32 code, uptr address)
 {
     switch (code)
     {
-    case arch_SET_FS:
-        thread_local_state().fs_base = address;
-        return 0;
-    case arch_SET_GS:
-        thread_local_state().gs_base = address;
-        return 0;
-    case arch_GET_FS:
-        if (address == 0)
-        {
-            return Status::invalid_argument("arch_prctl output pointer is null");
-        }
-        *reinterpret_cast<uptr *>(address) = thread_local_state().fs_base;
-        return 0;
-    case arch_GET_GS:
-        if (address == 0)
-        {
-            return Status::invalid_argument("arch_prctl output pointer is null");
-        }
-        *reinterpret_cast<uptr *>(address) = thread_local_state().gs_base;
-        return 0;
-    default:
-        return Status::unsupported("arch_prctl code is not implemented");
+        case arch_SET_FS:
+            thread_local_state().fs_base = address;
+            return 0;
+        case arch_SET_GS:
+            thread_local_state().gs_base = address;
+            return 0;
+        case arch_GET_FS:
+            if (address == 0)
+            {
+                return Status::invalid_argument("arch_prctl output pointer is null");
+            }
+            *reinterpret_cast<uptr*>(address) = thread_local_state().fs_base;
+            return 0;
+        case arch_GET_GS:
+            if (address == 0)
+            {
+                return Status::invalid_argument("arch_prctl output pointer is null");
+            }
+            *reinterpret_cast<uptr*>(address) = thread_local_state().gs_base;
+            return 0;
+        default:
+            return Status::unsupported("arch_prctl code is not implemented");
     }
 }
 
@@ -194,12 +200,12 @@ Result<i64> PosixService::futex(uptr user_address, u32 operation, u32)
     }
     switch (operation & 0x7fu)
     {
-    case futex_WAKE:
-        return 0;
-    case futex_WAIT:
-        return Status::would_block("single-process futex wait would block");
-    default:
-        return Status::unsupported("futex operation is not implemented");
+        case futex_WAKE:
+            return 0;
+        case futex_WAIT:
+            return Status::would_block("single-process futex wait would block");
+        default:
+            return Status::unsupported("futex operation is not implemented");
     }
 }
 
@@ -238,7 +244,7 @@ Status PosixService::exit(i32 code)
 
 u32 PosixService::umask(u32 mask)
 {
-    auto &owned = resources();
+    auto& owned = resources();
     const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
     const auto previous = owned.file_mode_mask;
     owned.file_mode_mask = mask & 0777u;

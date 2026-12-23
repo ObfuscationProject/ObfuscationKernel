@@ -26,14 +26,16 @@ struct alignas(page_size) Table
 {
     u64 entries[512]{};
 };
+
 // Each space owns its fixed tables and one leaf table per 2 MiB of user
 // window it maps, all from table storage.
 struct Space
 {
-    Table *pdpt{};
-    Table *directory{};
+    Table* pdpt{};
+    Table* directory{};
     usize tables{};
 };
+
 constinit SpaceTable<Space> spaces;
 Table kernel_directory{};
 // Device memory every address space reaches: the PCI driver window alone.
@@ -51,6 +53,7 @@ struct [[gnu::packed]] DescriptorPointer
     u16 limit;
     uptr base;
 };
+
 struct [[gnu::packed]] TaskState
 {
     u32 previous{};
@@ -60,6 +63,7 @@ struct [[gnu::packed]] TaskState
     u16 trap{};
     u16 io_bitmap_offset{sizeof(TaskState)};
 };
+
 struct [[gnu::packed]] InterruptGate
 {
     u16 offset_low;
@@ -68,6 +72,7 @@ struct [[gnu::packed]] InterruptGate
     u8 attributes;
     u16 offset_high;
 };
+
 struct SavedTrap
 {
     uptr registers[12];
@@ -79,6 +84,7 @@ struct SavedTrap
     uptr sp;
     uptr ss;
 };
+
 static_assert(sizeof(TaskState) == 104);
 static_assert(sizeof(InterruptGate) == 8);
 static_assert(offsetof(SavedTrap, cs) == 60);
@@ -93,7 +99,7 @@ TaskState tss{};
 alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 
-extern "C" void ok_i386_execution_enter(UserFrame *);
+extern "C" void ok_i386_execution_enter(UserFrame*);
 extern "C" void ok_i386_syscall_entry();
 extern "C" void ok_i386_trap_255();
 extern "C" const uptr ok_i386_execution_vectors[48];
@@ -103,59 +109,78 @@ void outb(u16 port, u8 value)
 {
     asm volatile("outb %0, %1" : : "a"(value), "Nd"(port) : "memory");
 }
+
 u8 inb(u16 port)
 {
     u8 value;
     asm volatile("inb %1, %0" : "=a"(value) : "Nd"(port) : "memory");
     return value;
 }
+
 void io_wait()
 {
     outb(0x80, 0);
 }
+
 u64 read_msr(u32 index)
 {
     u32 low, high;
     asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(index));
     return (u64{high} << 32) | low;
 }
+
 void write_msr(u32 index, u64 value)
 {
     asm volatile("wrmsr" : : "c"(index), "a"(static_cast<u32>(value)), "d"(static_cast<u32>(value >> 32)) : "memory");
 }
+
 uptr read_cr3()
 {
     uptr value;
     asm volatile("mov %%cr3, %0" : "=r"(value));
     return value;
 }
+
 void write_cr3(uptr value)
 {
     asm volatile("mov %0, %%cr3" : : "r"(value) : "memory");
 }
+
 void console(std::string_view text)
 {
     for (char value : text)
+    {
         ok_platform_console_write_char(value);
+    }
 }
+
 void console_hex(uptr value)
 {
     constexpr char digits[] = "0123456789abcdef";
     for (usize i = 0; i < sizeof(value) * 2; ++i)
+    {
         ok_platform_console_write_char(digits[(value >> ((sizeof(value) * 2 - i - 1) * 4)) & 15]);
+    }
 }
+
 void acknowledge_irq(uptr vector)
 {
     if (vector >= 40 && vector < 48)
+    {
         outb(0xa0, 0x20);
+    }
     if (vector >= 32 && vector < 48)
+    {
         outb(0x20, 0x20);
+    }
 }
+
 // PIT channel 0 runs in mode 2, the rate generator Linux programs: IRQ 0
 // rises as the count reloads, so the count latched in the handler is how far
 // past that edge the tick was taken (modulo one period).
 constexpr u16 pit_divisor = 11932; // Approximately 100 actual IRQs/second.
 constexpr u64 pit_frequency = 1193182;
+
 u64 pit_tick_late()
 {
     outb(0x43, 0x00); // Latch channel 0.
@@ -163,102 +188,142 @@ u64 pit_tick_late()
     const u16 count = static_cast<u16>(low | (u16{inb(0x40)} << 8));
     return count != 0 && count <= pit_divisor ? pit_divisor - count : 0;
 }
+
 // Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
 // interrupt service runs once it has started. Before that, only acknowledge.
 // The kernel takes interrupts only in the idle wait.
 void complete_irq(uptr vector, interrupt::TimerWake wake)
 {
     if (vector < 32 || vector >= 48)
+    {
         return;
+    }
     if (vector == 32)
     {
         interrupt::record_timer_latency(wake, pit_tick_late(), pit_frequency);
         ok_interrupt_tick();
     }
     if (vector == 32 || !interrupt::platform_irqs_started())
+    {
         acknowledge_irq(vector);
+    }
     else
+    {
         ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
+    }
 }
+
 void install_gate(usize vector, uptr entry, u8 attributes = 0x8e)
 {
     idt[vector] = {static_cast<u16>(entry), 0x08, 0, attributes, static_cast<u16>(entry >> 16)};
 }
+
 u64 data_descriptor(uptr base)
 {
     return 0x00cff2000000ffffULL | (u64{base & 0xffffff} << 16) | (u64{base >> 24} << 56);
 }
-Space *storage(const AddressSpace &space)
+
+Space* storage(const AddressSpace& space)
 {
     return spaces.find(space);
 }
-u64 lookup(const AddressSpace &space, uptr address)
+
+u64 lookup(const AddressSpace& space, uptr address)
 {
     if (address < user_begin || address >= user_end)
+    {
         return 0;
-    const auto *value = storage(space);
+    }
+    const auto* value = storage(space);
     if (value == nullptr)
+    {
         return 0;
+    }
     const auto directory_entry = value->directory->entries[(address >> 21) & 511];
     if ((directory_entry & (present | user)) != (present | user))
+    {
         return 0;
-    const auto *table = reinterpret_cast<const Table *>(directory_entry & address_mask);
+    }
+    const auto* table = reinterpret_cast<const Table*>(directory_entry & address_mask);
     return table->entries[(address >> 12) & 511];
 }
+
 bool permits(u64 entry, bool write)
 {
     return (entry & (present | user)) == (present | user) && (!write || (entry & writable) != 0);
 }
-bool admissible(const PageMapping &mapping)
+
+bool admissible(const PageMapping& mapping)
 {
-    return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end &&
-           (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= page_size &&
-           mapping.physical_address < user_begin && (mapping.physical_address & (page_size - 1)) == 0 &&
-           (mapping.flags == 0 || (mapping.flags & page_read) != 0) &&
-           (mapping.flags & ~(page_read | page_write | page_execute)) == 0 &&
-           (mapping.flags & (page_write | page_execute)) != (page_write | page_execute);
+    return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end
+           && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= page_size
+           && mapping.physical_address < user_begin && (mapping.physical_address & (page_size - 1)) == 0
+           && (mapping.flags == 0 || (mapping.flags & page_read) != 0)
+           && (mapping.flags & ~(page_read | page_write | page_execute)) == 0
+           && (mapping.flags & (page_write | page_execute)) != (page_write | page_execute);
 }
-u64 leaf_entry(const PageMapping &mapping)
+
+u64 leaf_entry(const PageMapping& mapping)
 {
     u64 entry = mapping.physical_address | present | user;
     if ((mapping.flags & page_write) != 0)
+    {
         entry |= writable;
+    }
     if ((mapping.flags & page_execute) == 0)
+    {
         entry |= no_execute;
+    }
     return entry;
 }
+
 // Table storage is reached through the kernel's identity window, which ends
 // where the user window begins.
-Result<Table *> allocate_table()
+Result<Table*> allocate_table()
 {
     auto page = allocate_table_pages(1);
-    if (!page) return page.status();
+    if (!page)
+    {
+        return page.status();
+    }
     if (page.value() >= user_begin)
     {
         static_cast<void>(release_table_pages(page.value(), 1));
         return Status::unsupported("native table storage lies outside the identity window");
     }
-    return reinterpret_cast<Table *>(page.value());
+    return reinterpret_cast<Table*>(page.value());
 }
-void release_table(Table *&table, Status &result)
+
+void release_table(Table*& table, Status& result)
 {
-    if (!table) return;
-    if (auto status = release_table_pages(reinterpret_cast<uptr>(table), 1); !status && result) result = status;
+    if (!table)
+    {
+        return;
+    }
+    if (auto status = release_table_pages(reinterpret_cast<uptr>(table), 1); !status && result)
+    {
+        result = status;
+    }
     table = nullptr;
 }
+
 // Leaves first, then the fixed tables; the first refused release is reported.
-Status release_tables(Space &value)
+Status release_tables(Space& value)
 {
     Status result{};
     if (value.directory)
-        for (auto &entry : value.directory->entries)
+    {
+        for (auto& entry : value.directory->entries)
+        {
             if (entry & present)
             {
-                auto *leaf = reinterpret_cast<Table *>(entry & address_mask);
+                auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
                 release_table(leaf, result);
                 entry = 0;
                 --value.tables;
             }
+        }
+    }
     release_table(value.directory, result);
     release_table(value.pdpt, result);
     return result;
@@ -269,7 +334,7 @@ Status release_tables(Space &value)
 extern "C"
 {
     uptr ok_i386_execution_resume_esp = 0;
-    UserFrame *ok_i386_execution_active_frame = nullptr;
+    UserFrame* ok_i386_execution_active_frame = nullptr;
     alignas(16) u8 ok_i386_execution_kernel_fp[512]{};
     u16 ok_i386_execution_kernel_fs = 0;
     u16 ok_i386_execution_kernel_gs = 0;
@@ -290,46 +355,69 @@ OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};
     report.executing = executing || ok_i386_execution_active_frame != nullptr || ok_i386_execution_resume_esp != 0;
-    spaces.each([&](const Space &value, uptr root) {
-        ++report.address_spaces;
-        report.table_pages += 2 + value.tables;
-        if (!value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pdpt))
-            report.failure = Status::io_error("native backend has an inconsistent table owner");
-    });
+    spaces.each(
+        [&](const Space& value, uptr root)
+        {
+            ++report.address_spaces;
+            report.table_pages += 2 + value.tables;
+            if (!value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pdpt))
+            {
+                report.failure = Status::io_error("native backend has an inconsistent table owner");
+            }
+        }
+    );
     report.table_pages += spaces.pages();
     if (!initialized && (report.address_spaces || report.executing))
+    {
         report.failure = Status::io_error("uninitialized native backend retains owners");
+    }
     return report;
 }
 
 Status initialize()
 {
     if (initialized)
+    {
         return Status::success();
+    }
     u32 a, b, c, d;
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
     constexpr u32 required = (1u << 6) | (1u << 24) | (1u << 25) | (1u << 26);
     if ((d & required) != required)
+    {
         return Status::unsupported("i386 native execution requires PAE, FXSR and SSE2");
+    }
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0u));
     if (a < 0x80000001u)
+    {
         return Status::unsupported("i386 native execution requires NX pages");
+    }
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001u), "c"(0u));
     if ((d & (1u << 20)) == 0)
+    {
         return Status::unsupported("i386 native execution requires NX pages");
+    }
 
     uptr cr0, cr4;
     asm volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
     if ((cr0 & (1u << 31)) != 0)
+    {
         return Status::unsupported("i386 native initialization expects the paging-disabled bootstrap");
+    }
     uptr saved_flags;
     asm volatile("pushfl; pop %0; cli" : "=r"(saved_flags) : : "memory");
     for (usize i = 0; i < 512; ++i)
+    {
         kernel_directory.entries[i] = (u64{i} << 21) | present | writable | 0x80;
+    }
     kernel_pdpt[0] = reinterpret_cast<uptr>(&kernel_directory) | present;
     for (const auto window : {pci_window, pci_spare_window})
+    {
         for (u64 at = window.base; at < window.base + window.size; at += u64{1} << 21)
+        {
             device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
+        }
+    }
     kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
@@ -353,9 +441,13 @@ Status initialize()
     asm volatile("lgdt %0; mov $0x28, %%ax; ltr %%ax" : : "m"(gdtr) : "eax", "memory");
 
     for (usize i = 0; i < 256; ++i)
+    {
         install_gate(i, reinterpret_cast<uptr>(ok_i386_trap_255));
+    }
     for (usize i = 0; i < 48; ++i)
+    {
         install_gate(i, ok_i386_execution_vectors[i]);
+    }
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);
     const DescriptorPointer idtr{sizeof(idt) - 1, reinterpret_cast<uptr>(idt)};
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
@@ -391,44 +483,62 @@ Status initialize()
 Result<AddressSpace> create_space(MappingView mappings)
 {
     if (!initialized)
+    {
         return Status::not_initialized("native execution backend is not initialized");
+    }
     if (!mappings.valid() || mappings.empty())
+    {
         return Status::invalid_argument("invalid native mapping directory");
-    for (const auto &mapping : mappings)
+    }
+    for (const auto& mapping : mappings)
+    {
         if (!admissible(mapping))
+        {
             return Status::invalid_argument("invalid native user-page mapping or writable executable page");
+        }
+    }
     auto entry = spaces.acquire();
     if (!entry)
+    {
         return entry.status();
-    auto &value = entry.value()->space;
-    auto fail = [&](Status status) {
+    }
+    auto& value = entry.value()->space;
+    auto fail = [&](Status status)
+    {
         static_cast<void>(release_tables(value));
         static_cast<void>(spaces.release(value));
         return status;
     };
-    for (Table **table : {&value.pdpt, &value.directory})
+    for (Table** table : {&value.pdpt, &value.directory})
     {
         auto allocated = allocate_table();
         if (!allocated)
+        {
             return fail(allocated.status());
+        }
         *table = allocated.value();
     }
     value.pdpt->entries[0] = kernel_pdpt[0];
     value.pdpt->entries[pci_window.base >> 30] = kernel_pdpt[pci_window.base >> 30];
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
-    for (const auto &mapping : mappings)
+    for (const auto& mapping : mappings)
     {
-        if (mapping.flags == 0) continue; // PROT_NONE owns backing without a PTE.
-        auto &directory_entry = value.directory->entries[(mapping.virtual_address >> 21) & 511];
+        if (mapping.flags == 0)
+        {
+            continue; // PROT_NONE owns backing without a PTE.
+        }
+        auto& directory_entry = value.directory->entries[(mapping.virtual_address >> 21) & 511];
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
             if (!table)
+            {
                 return fail(table.status());
+            }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
             ++value.tables;
         }
-        reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
+        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
     }
     entry.value()->root = reinterpret_cast<uptr>(value.pdpt);
@@ -436,28 +546,47 @@ Result<AddressSpace> create_space(MappingView mappings)
 }
 
 // One CPU runs this profile, so each record simply goes through remap().
-Status protect(const AddressSpace &space, MappingView mappings)
+Status protect(const AddressSpace& space, MappingView mappings)
 {
-    for (const auto &mapping : mappings)
+    for (const auto& mapping : mappings)
+    {
         if (mapping.flags != 0)
-            if (auto status = remap(space, mapping); !status) return status;
+        {
+            if (auto status = remap(space, mapping); !status)
+            {
+                return status;
+            }
+        }
+    }
     return Status::success();
 }
-Status remap(const AddressSpace &space, const PageMapping &mapping)
+
+Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
-    auto *value = storage(space);
+    auto* value = storage(space);
     if (value == nullptr)
+    {
         return Status::not_found("native address-space handle is stale");
+    }
     if (executing)
+    {
         return Status::busy("cannot remap an address space during native execution");
+    }
     if (!admissible(mapping) || mapping.flags == 0)
+    {
         return Status::invalid_argument("invalid native user-page remap");
+    }
     const auto directory_entry = value->directory->entries[(mapping.virtual_address >> 21) & 511];
     if ((directory_entry & present) == 0)
+    {
         return Status::not_found("native user page has no translation");
-    auto &entry = reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511];
+    }
+    auto& entry =
+        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511];
     if ((entry & present) == 0)
+    {
         return Status::not_found("native user page has no translation");
+    }
     // The next entry reloads CR3, which drops these non-global translations.
     entry = leaf_entry(mapping);
     return Status::success();
@@ -466,54 +595,75 @@ Status remap(const AddressSpace &space, const PageMapping &mapping)
 // Driver-backed pages (execution.hpp). One CPU runs this profile and the
 // next entry reloads CR3, so a written or cleared leaf needs no flush. RAM
 // pages are cached here (device_page_attribute grants 0).
-Status insert_device_page(const AddressSpace &space, const PageMapping &page)
+Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
-    auto *value = storage(space);
+    auto* value = storage(space);
     if (value == nullptr)
+    {
         return Status::not_found("native address-space handle is stale");
+    }
     if (!admissible(page) || page.flags == 0)
+    {
         return Status::invalid_argument("invalid driver-backed user page");
-    auto &directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
+    }
+    auto& directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
     if ((directory_entry & present) == 0)
     {
         auto table = allocate_table();
-        if (!table) return table.status();
+        if (!table)
+        {
+            return table.status();
+        }
         directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
         ++value->tables;
     }
-    auto &entry = reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
+    auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
     if (entry & present)
+    {
         return Status::already_exists("driver-backed user page already has a translation");
+    }
     entry = leaf_entry(page);
     return Status::success();
 }
 
-Result<usize> clear_device_pages(const AddressSpace &space, uptr address, usize pages)
+Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize pages)
 {
-    auto *value = storage(space);
+    auto* value = storage(space);
     if (value == nullptr || address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+    {
         return usize{0};
+    }
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
         const uptr page = address + index * page_size;
         const auto directory_entry = value->directory->entries[(page >> 21) & 511];
-        if ((directory_entry & present) == 0) continue;
-        auto &entry = reinterpret_cast<Table *>(directory_entry & address_mask)->entries[(page >> 12) & 511];
-        if ((entry & present) == 0) continue;
+        if ((directory_entry & present) == 0)
+        {
+            continue;
+        }
+        auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page >> 12) & 511];
+        if ((entry & present) == 0)
+        {
+            continue;
+        }
         entry = 0;
         ++cleared;
     }
     return cleared;
 }
 
-Status destroy_space(AddressSpace &space)
+Status destroy_space(AddressSpace& space)
 {
-    auto *value = storage(space);
+    auto* value = storage(space);
     if (value == nullptr)
+    {
         return Status::not_found("native address-space handle is stale");
+    }
     if (executing)
+    {
         return Status::busy("cannot destroy an address space during native execution");
+    }
     const auto released = release_tables(*value);
     const auto retired = spaces.release(*value);
     space = {};
@@ -538,109 +688,157 @@ UserFrame initial_frame(uptr entry, uptr stack)
     return frame;
 }
 
-Syscall syscall(const UserFrame &frame)
+Syscall syscall(const UserFrame& frame)
 {
-    return {frame.registers[eax_slot],
-            {frame.registers[ebx_slot], frame.registers[ecx_slot], frame.registers[edx_slot], frame.registers[esi_slot],
-             frame.registers[edi_slot], frame.registers[ebp_slot]}};
+    return {
+        frame.registers[eax_slot],
+        {frame.registers[ebx_slot],
+         frame.registers[ecx_slot],
+         frame.registers[edx_slot],
+         frame.registers[esi_slot],
+         frame.registers[edi_slot],
+         frame.registers[ebp_slot]}
+    };
 }
-void set_return_value(UserFrame &frame, i64 value)
+
+void set_return_value(UserFrame& frame, i64 value)
 {
     frame.registers[eax_slot] = static_cast<uptr>(value);
 }
 
-bool user_range(const AddressSpace &space, uptr address, usize size, bool write)
+bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 {
     if (storage(space) == nullptr)
+    {
         return false;
+    }
     if (size == 0)
+    {
         return true;
+    }
     if (address < user_begin || address >= user_end || size > user_end - address)
+    {
         return false;
+    }
     const auto last = address + size - 1;
     for (auto page = address & ~(page_size - 1); page <= last; page += page_size)
+    {
         if (!permits(lookup(space, page), write))
+        {
             return false;
+        }
+    }
     return true;
 }
 
-Status copy_from_user(const AddressSpace &space, void *destination, uptr source, usize size)
+Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     if ((size != 0 && destination == nullptr) || !user_range(space, source, size))
+    {
         return Status::fault("user source range is not mapped readable memory");
-    auto *out = static_cast<u8 *>(destination);
+    }
+    auto* out = static_cast<u8*>(destination);
     while (size != 0)
     {
         const auto offset = source & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
-        const auto *in = reinterpret_cast<const u8 *>((lookup(space, source) & address_mask) + offset);
+        const auto* in = reinterpret_cast<const u8*>((lookup(space, source) & address_mask) + offset);
         for (usize i = 0; i < length; ++i)
+        {
             out[i] = in[i];
+        }
         out += length;
         source += length;
         size -= length;
     }
     return Status::success();
 }
-Status copy_to_user(const AddressSpace &space, uptr destination, const void *source, usize size)
+
+Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size)
 {
     if ((size != 0 && source == nullptr) || !user_range(space, destination, size, true))
+    {
         return Status::fault("user destination range is not mapped writable memory");
-    const auto *in = static_cast<const u8 *>(source);
+    }
+    const auto* in = static_cast<const u8*>(source);
     while (size != 0)
     {
         const auto offset = destination & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
-        auto *out = reinterpret_cast<u8 *>((lookup(space, destination) & address_mask) + offset);
+        auto* out = reinterpret_cast<u8*>((lookup(space, destination) & address_mask) + offset);
         for (usize i = 0; i < length; ++i)
+        {
             out[i] = in[i];
+        }
         in += length;
         destination += length;
         size -= length;
     }
     return Status::success();
 }
-Result<u32 *> user_word(const AddressSpace &space, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
 {
     if (address % sizeof(u32))
+    {
         return Status::invalid_argument("user word is misaligned");
+    }
     if (!user_range(space, address, sizeof(u32), write))
+    {
         return Status::fault("user word is not mapped with the requested access");
-    return reinterpret_cast<u32 *>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
+    }
+    return reinterpret_cast<u32*>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
 }
 
-static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack_top)
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
 {
     if (!initialized || storage(space) == nullptr)
+    {
         return Status::not_initialized("native address space is unavailable");
+    }
     if (executing)
+    {
         return Status::busy("native backend currently supports one executing CPU");
+    }
     const auto code = lookup(space, frame.pc);
     if (!permits(code, false) || (code & no_execute) != 0)
+    {
         return Status::fault("native user entry has invalid permissions");
+    }
     for (usize i = 8; i < 12; ++i)
     {
         const auto selector = frame.registers[i] & 0xffff;
         if (selector > 3 && selector != 0x1b && selector != 0x23 && selector != 0x33 && selector != 0x3b)
+        {
             return Status::fault("invalid native user segment selector");
+        }
     }
     const auto stack_selector = frame.registers[12] & 0xffff;
     if (stack_selector != 0x1b && stack_selector != 0x33 && stack_selector != 0x3b)
+    {
         return Status::fault("invalid native user stack selector");
+    }
     const auto stack_base = stack_selector == 0x33 ? frame.fs_base : stack_selector == 0x3b ? frame.gs_base : 0;
     const auto stack_address = frame.sp + stack_base;
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
     if (stack_address < frame.sp || stack_address <= user_begin || stack_address > user_end)
+    {
         return Status::fault("native user stack lies outside the user window");
-    if ((frame.fs_base != 0 && (frame.fs_base < user_begin || frame.fs_base >= user_end)) ||
-        (frame.gs_base != 0 && (frame.gs_base < user_begin || frame.gs_base >= user_end)))
+    }
+    if ((frame.fs_base != 0 && (frame.fs_base < user_begin || frame.fs_base >= user_end))
+        || (frame.gs_base != 0 && (frame.gs_base < user_begin || frame.gs_base >= user_end)))
+    {
         return Status::fault("user TLS base lies outside the native user window");
+    }
     frame.flags = (frame.flags & 0x250fd5u) | 0x202u;
     uptr saved_mask;
     asm volatile("pushfl; pop %0; cli" : "=r"(saved_mask) : : "memory");
     const auto old_stack_top = tss.esp0;
-    if (stack_top) tss.esp0 = stack_top;
+    if (stack_top)
+    {
+        tss.esp0 = stack_top;
+    }
     const auto old_root = read_cr3();
     const auto old_master = inb(0x21);
     const auto old_slave = inb(0xa1);
@@ -670,44 +868,58 @@ static Result<Trap> enter_impl(AddressSpace &space, UserFrame &frame, uptr stack
     return last_trap;
 }
 
-Result<Trap> enter(AddressSpace &space, UserFrame &frame)
+Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 {
     return enter_impl(space, frame, 0);
 }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &stack)
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) ||
-        stack.top() <= stack.lower() || stack.top() - stack.lower() < 4096)
+    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
+        || stack.top() - stack.lower() < 4096)
+    {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
+    }
     auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer &&
-        (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    if (result && result.value().kernel_stack_pointer
+        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    {
         return Status::fault("privileged capture escaped the owned kernel stack");
+    }
     return result;
 }
 
-extern "C" void ok_i386_execution_trap(const SavedTrap *saved)
+extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
 {
-    auto &frame = *ok_i386_execution_active_frame;
+    auto& frame = *ok_i386_execution_active_frame;
     for (usize i = 0; i < 12; ++i)
+    {
         frame.registers[i] = saved->registers[i];
+    }
     frame.registers[12] = saved->ss;
     frame.pc = saved->pc;
     frame.sp = saved->sp;
     frame.flags = saved->flags;
     uptr fault_address = 0;
     if (saved->vector == 14)
+    {
         asm volatile("mov %%cr2, %0" : "=r"(fault_address));
-    last_trap = {saved->vector == 128  ? TrapKind::syscall
-                 : saved->vector == 32 ? TrapKind::timer
-                 : saved->vector == 14 ? TrapKind::page_fault
-                 : saved->vector > 32 && saved->vector < 48 ? TrapKind::interrupt
-                                       : TrapKind::exception,
-                 static_cast<u32>(saved->vector), saved->error, fault_address, reinterpret_cast<uptr>(saved)};
+    }
+    last_trap = {
+        saved->vector == 128                       ? TrapKind::syscall
+        : saved->vector == 32                      ? TrapKind::timer
+        : saved->vector == 14                      ? TrapKind::page_fault
+        : saved->vector > 32 && saved->vector < 48 ? TrapKind::interrupt
+                                                   : TrapKind::exception,
+        static_cast<u32>(saved->vector),
+        saved->error,
+        fault_address,
+        reinterpret_cast<uptr>(saved)
+    };
     complete_irq(saved->vector, interrupt::TimerWake::user);
 }
 
-extern "C" void ok_i386_execution_kernel_trap(const SavedTrap *saved)
+extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
     if (saved->vector >= 32 && saved->vector < 48)
     {
@@ -723,7 +935,9 @@ extern "C" void ok_i386_execution_kernel_trap(const SavedTrap *saved)
     console("\n");
     outb(0xf4, 0x11);
     for (;;)
+    {
         asm volatile("cli; hlt" : : : "memory");
+    }
 }
 
 } // namespace ok::arch::execution

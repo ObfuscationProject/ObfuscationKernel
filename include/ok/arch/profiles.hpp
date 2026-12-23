@@ -7,7 +7,8 @@
 namespace ok::arch
 {
 
-template <Architecture A> struct ArchTraits;
+template <Architecture A>
+struct ArchTraits;
 
 template <typename T>
 concept ArchitectureProfile = requires {
@@ -23,7 +24,8 @@ concept ArchitectureProfile = requires {
     { T::user_transition_model } -> std::convertible_to<std::string_view>;
 };
 
-template <> struct ArchTraits<Architecture::i386>
+template <>
+struct ArchTraits<Architecture::i386>
 {
     static constexpr Architecture architecture = Architecture::i386;
     static constexpr std::string_view user_transition_model = "iret-tss";
@@ -37,7 +39,8 @@ template <> struct ArchTraits<Architecture::i386>
     static constexpr usize hardware_threads = 2;
 };
 
-template <> struct ArchTraits<Architecture::x86_64>
+template <>
+struct ArchTraits<Architecture::x86_64>
 {
     static constexpr Architecture architecture = Architecture::x86_64;
     static constexpr std::string_view user_transition_model = "iretq-sysret";
@@ -51,7 +54,8 @@ template <> struct ArchTraits<Architecture::x86_64>
     static constexpr usize hardware_threads = 4;
 };
 
-template <> struct ArchTraits<Architecture::aarch64>
+template <>
+struct ArchTraits<Architecture::aarch64>
 {
     static constexpr Architecture architecture = Architecture::aarch64;
     static constexpr std::string_view user_transition_model = "eret-el0";
@@ -65,7 +69,8 @@ template <> struct ArchTraits<Architecture::aarch64>
     static constexpr usize hardware_threads = 4;
 };
 
-template <> struct ArchTraits<Architecture::arm32>
+template <>
+struct ArchTraits<Architecture::arm32>
 {
     static constexpr Architecture architecture = Architecture::arm32;
     static constexpr std::string_view user_transition_model = "exception-return-user";
@@ -79,7 +84,8 @@ template <> struct ArchTraits<Architecture::arm32>
     static constexpr usize hardware_threads = 2;
 };
 
-template <> struct ArchTraits<Architecture::rv64>
+template <>
+struct ArchTraits<Architecture::rv64>
 {
     static constexpr Architecture architecture = Architecture::rv64;
     static constexpr std::string_view user_transition_model = "sret";
@@ -93,7 +99,8 @@ template <> struct ArchTraits<Architecture::rv64>
     static constexpr usize hardware_threads = 4;
 };
 
-template <> struct ArchTraits<Architecture::rv32>
+template <>
+struct ArchTraits<Architecture::rv32>
 {
     static constexpr Architecture architecture = Architecture::rv32;
     static constexpr std::string_view user_transition_model = "sret";
@@ -107,7 +114,8 @@ template <> struct ArchTraits<Architecture::rv32>
     static constexpr usize hardware_threads = 2;
 };
 
-template <> struct ArchTraits<Architecture::loongarch64>
+template <>
+struct ArchTraits<Architecture::loongarch64>
 {
     static constexpr Architecture architecture = Architecture::loongarch64;
     static constexpr std::string_view user_transition_model = "ertn";
@@ -121,7 +129,8 @@ template <> struct ArchTraits<Architecture::loongarch64>
     static constexpr usize hardware_threads = 4;
 };
 
-template <> struct ArchTraits<Architecture::mips>
+template <>
+struct ArchTraits<Architecture::mips>
 {
     static constexpr Architecture architecture = Architecture::mips;
     static constexpr std::string_view user_transition_model = "eret";
@@ -135,7 +144,8 @@ template <> struct ArchTraits<Architecture::mips>
     static constexpr usize hardware_threads = 2;
 };
 
-template <> struct ArchTraits<Architecture::mips64>
+template <>
+struct ArchTraits<Architecture::mips64>
 {
     static constexpr Architecture architecture = Architecture::mips64;
     static constexpr std::string_view user_transition_model = "eret";
@@ -149,7 +159,8 @@ template <> struct ArchTraits<Architecture::mips64>
     static constexpr usize hardware_threads = 4;
 };
 
-template <> struct ArchTraits<Architecture::ppc>
+template <>
+struct ArchTraits<Architecture::ppc>
 {
     static constexpr Architecture architecture = Architecture::ppc;
     static constexpr std::string_view user_transition_model = "rfi";

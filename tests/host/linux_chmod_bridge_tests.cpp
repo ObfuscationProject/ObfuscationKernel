@@ -1,12 +1,22 @@
 // Saved-register model only; no target instructions or guest memory execute.
 #include "ok/abi/linux_chmod_call.hpp"
 #include "ok/abi/linux_native.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 using namespace ok;
 using namespace ok::abi::linux_user;
 static unsigned checks;
-#define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr,"%d: %s\n",__LINE__,#x); std::abort(); } } while(false)
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++checks;                                                                                                      \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            std::fprintf(stderr, "%d: %s\n", __LINE__, #x);                                                            \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
 
 int main()
 {
@@ -22,15 +32,23 @@ int main()
         frame.registers[7] = 0x1100;
         for (auto call : {ChmodCall::chmod, ChmodCall::fchmod, ChmodCall::fchmodat, ChmodCall::fchmodat2})
         {
-            const auto operation = call == ChmodCall::chmod ? Operation::chmod :
-                call == ChmodCall::fchmod ? Operation::fchmod :
-                call == ChmodCall::fchmodat ? Operation::fchmodat : Operation::fchmodat2;
+            const auto operation = call == ChmodCall::chmod      ? Operation::chmod
+                                   : call == ChmodCall::fchmod   ? Operation::fchmod
+                                   : call == ChmodCall::fchmodat ? Operation::fchmodat
+                                                                 : Operation::fchmodat2;
             frame.registers[2] = *Codec<Profile::mips>::syscall_number(operation);
             unsigned copies = 0;
-            auto captured = Bridge::decode_call_copying_stack(frame, Adapter::argument_count(call),
-                [&](uptr, std::span<u8>) -> Status { ++copies; return Status::fault(); });
+            auto captured = Bridge::decode_call_copying_stack(
+                frame,
+                Adapter::argument_count(call),
+                [&](uptr, std::span<u8>) -> Status
+                {
+                    ++copies;
+                    return Status::fault();
+                }
+            );
             CHECK(captured && copies == 0);
-            const auto &arguments = captured.value().arguments;
+            const auto& arguments = captured.value().arguments;
             auto decoded = Adapter::decode(call, std::span{arguments}.first(captured.value().argument_count));
             CHECK(decoded);
             if (call == ChmodCall::fchmodat || call == ChmodCall::fchmodat2)
@@ -41,5 +59,5 @@ int main()
             }
         }
     }
-    std::printf("PASS chmod MIPS O32 register-only bridge checks=%u guest=0\n",checks);
+    std::printf("PASS chmod MIPS O32 register-only bridge checks=%u guest=0\n", checks);
 }

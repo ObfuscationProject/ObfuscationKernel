@@ -16,14 +16,14 @@ using namespace ok;
 namespace hw = ok::arch::execution;
 namespace uaccess = ok::user::uaccess;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 namespace mock
@@ -37,48 +37,72 @@ bool owned{true};
 usize attempts{}, resolutions{}, held_attempts{};
 bool holding{};
 constexpr uptr base = hw::user_begin;
+
 bool reachable(uptr address, usize size, bool write)
 {
-    return !unmapped && address >= base && size <= page.size() && address - base <= page.size() - size &&
-           !(write && withheld);
+    return !unmapped && address >= base && size <= page.size() && address - base <= page.size() - size
+           && !(write && withheld);
 }
 } // namespace mock
 
 namespace ok::arch::execution
 {
-bool user_range(const AddressSpace &, uptr address, usize size, bool write)
+bool user_range(const AddressSpace&, uptr address, usize size, bool write)
 {
     return mock::reachable(address, size, write);
 }
-Status copy_from_user(const AddressSpace &, void *destination, uptr source, usize size)
+
+Status copy_from_user(const AddressSpace&, void* destination, uptr source, usize size)
 {
     ++mock::attempts;
     mock::held_attempts += mock::holding;
-    if (!mock::reachable(source, size, false)) return Status::fault();
+    if (!mock::reachable(source, size, false))
+    {
+        return Status::fault();
+    }
     std::memcpy(destination, mock::page.data() + (source - mock::base), size);
     return {};
 }
-Status copy_to_user(const AddressSpace &, uptr destination, const void *source, usize size)
+
+Status copy_to_user(const AddressSpace&, uptr destination, const void* source, usize size)
 {
     ++mock::attempts;
     mock::held_attempts += mock::holding;
-    if (!mock::reachable(destination, size, true)) return Status::fault();
+    if (!mock::reachable(destination, size, true))
+    {
+        return Status::fault();
+    }
     std::memcpy(mock::page.data() + (destination - mock::base), source, size);
     return {};
 }
-Result<u32 *> user_word(const AddressSpace &, uptr address, bool write)
+
+Result<u32*> user_word(const AddressSpace&, uptr address, bool write)
 {
-    if (address % sizeof(u32)) return Status::invalid_argument();
-    if (!mock::reachable(address, sizeof(u32), write)) return Status::fault();
-    return reinterpret_cast<u32 *>(mock::page.data() + (address - mock::base));
+    if (address % sizeof(u32))
+    {
+        return Status::invalid_argument();
+    }
+    if (!mock::reachable(address, sizeof(u32), write))
+    {
+        return Status::fault();
+    }
+    return reinterpret_cast<u32*>(mock::page.data() + (address - mock::base));
 }
 } // namespace ok::arch::execution
 
 // The runtime's hook, modelled: resolves one withheld step per call.
-ok::Status ok::user::native::resolve_user_access(const arch::execution::AddressSpace &, uptr, usize, bool write,
-                                                 const uaccess::Attempt *attempt)
+ok::Status ok::user::native::resolve_user_access(
+    const arch::execution::AddressSpace&,
+    uptr,
+    usize,
+    bool write,
+    const uaccess::Attempt* attempt
+)
 {
-    if (!mock::owned) return attempt ? (*attempt)() : Status::no_process();
+    if (!mock::owned)
+    {
+        return attempt ? (*attempt)() : Status::no_process();
+    }
     mock::holding = true;
     usize resolved = 0;
     if (write && mock::withheld)
@@ -153,26 +177,46 @@ void check_user_word()
     reset();
     std::memset(mock::page.data(), 0, 16);
     u32 seen = 1;
-    CHECK(uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::write,
-                                  [&](u32 &word) { seen = word; word = 7; }) == uaccess::WordResult::done);
-    CHECK(seen == 0 && reinterpret_cast<u32 *>(mock::page.data())[1] == 7);
-    CHECK(uaccess::with_user_word(space, mock::base + 2, uaccess::WordAccess::read, [](u32 &) {}) ==
-          uaccess::WordResult::misaligned);
+    CHECK(
+        uaccess::with_user_word(
+            space,
+            mock::base + 4,
+            uaccess::WordAccess::write,
+            [&](u32& word)
+            {
+                seen = word;
+                word = 7;
+            }
+        )
+        == uaccess::WordResult::done
+    );
+    CHECK(seen == 0 && reinterpret_cast<u32*>(mock::page.data())[1] == 7);
+    CHECK(
+        uaccess::with_user_word(space, mock::base + 2, uaccess::WordAccess::read, [](u32&) {})
+        == uaccess::WordResult::misaligned
+    );
     // A withheld word is not resolved here: the caller drops its locks first.
     mock::withheld = 1;
-    CHECK(uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::write, [](u32 &) {}) ==
-          uaccess::WordResult::needs_resolve);
+    CHECK(
+        uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::write, [](u32&) {})
+        == uaccess::WordResult::needs_resolve
+    );
     CHECK(mock::resolutions == 0);
-    CHECK(uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::read,
-                                  [&](u32 &word) { seen = word; }) == uaccess::WordResult::done && seen == 7);
+    CHECK(
+        uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::read, [&](u32& word) { seen = word; })
+            == uaccess::WordResult::done
+        && seen == 7
+    );
     // The word access runs inside a kernel window and closes it.
     CHECK(!smp::in_kernel_window());
     // Under a class A lock it is the one allowed user access; a copy is not.
     smp::RankedSpinLock<smp::LockRank::task> lock;
     const auto before = smp::check_total(smp::KernelCheck::class_rule);
     lock.lock();
-    CHECK(uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::read, [](u32 &) {}) ==
-          uaccess::WordResult::done);
+    CHECK(
+        uaccess::with_user_word(space, mock::base + 4, uaccess::WordAccess::read, [](u32&) {})
+        == uaccess::WordResult::done
+    );
     CHECK(smp::check_total(smp::KernelCheck::class_rule) == before);
     u32 out{};
     CHECK(uaccess::copy_from_user(space, &out, mock::base, sizeof(out)));
@@ -185,8 +229,10 @@ int main()
 {
     check_retries();
     check_user_word();
-    std::printf("OK_UACCESS_MODEL scope=model retries=pass final_attempt=pass ownerless=pass user_word=pass "
-                "class_rule=pass debug=%d\n",
-                smp::lock_debug_enabled ? 1 : 0);
+    std::printf(
+        "OK_UACCESS_MODEL scope=model retries=pass final_attempt=pass ownerless=pass user_word=pass "
+        "class_rule=pass debug=%d\n",
+        smp::lock_debug_enabled ? 1 : 0
+    );
     return 0;
 }

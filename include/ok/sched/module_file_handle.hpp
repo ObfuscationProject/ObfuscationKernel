@@ -11,7 +11,12 @@ struct ModuleFileHandle
 {
     u16 slot{0xffffu};
     u32 generation{0};
-    [[nodiscard]] constexpr explicit operator bool() const { return slot != 0xffffu && generation != 0; }
-    constexpr bool operator==(const ModuleFileHandle &) const = default;
+
+    [[nodiscard]] constexpr explicit operator bool() const
+    {
+        return slot != 0xffffu && generation != 0;
+    }
+
+    constexpr bool operator==(const ModuleFileHandle&) const = default;
 };
 } // namespace ok::sched

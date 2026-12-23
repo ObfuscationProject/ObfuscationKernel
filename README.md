@@ -136,6 +136,25 @@ compiler, while real cross builds compile the matching target assembly.
 enabled. The kernel library avoids hosted containers and allocation-heavy APIs;
 fixed-capacity kernel containers live in `include/ok/core/fixed.hpp`.
 
+## Source format
+
+C and C++ sources follow the PACE clang-format style in `.clang-format`, with
+clang-format pinned to one version because releases format differently:
+
+```bash
+pip install clang-format==22.1.8
+python3 scripts/format.py          # rewrite in place
+python3 scripts/format.py --check  # what CI runs
+```
+
+`scripts/format.py` lists the files it leaves alone (generated headers, the SDK
+contract markers and preprocessed assembly). The commit that reformatted the tree
+is in `.git-blame-ignore-revs`:
+
+```bash
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
 ## Documentation
 
 - [Implementation plan (worktrees)](docs/PLAN.md)

@@ -22,25 +22,33 @@ inline constinit smp::ServingGate<smp::LockRank::net_service> service_gate{};
 // Holds the gate for a scope; nested scopes on the holding CPU take nothing.
 class ServiceScope final
 {
-  public:
+public:
     ServiceScope() noexcept
     {
-        if (service_gate.owned_by_current_cpu()) return;
+        if (service_gate.owned_by_current_cpu())
+        {
+            return;
+        }
         entered_ = service_gate.enter().ok();
     }
+
     ~ServiceScope()
     {
-        if (entered_) service_gate.leave();
+        if (entered_)
+        {
+            service_gate.leave();
+        }
     }
-    ServiceScope(const ServiceScope &) = delete;
-    ServiceScope &operator=(const ServiceScope &) = delete;
 
-  private:
+    ServiceScope(const ServiceScope&) = delete;
+    ServiceScope& operator=(const ServiceScope&) = delete;
+
+private:
     bool entered_{};
 };
 
 // Debug kernels count a network service access without the gate.
-inline void check_service_gate([[maybe_unused]] const char *site) noexcept
+inline void check_service_gate([[maybe_unused]] const char* site) noexcept
 {
     smp::check_held(service_gate, site);
 }

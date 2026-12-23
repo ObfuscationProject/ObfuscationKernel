@@ -1,5 +1,7 @@
-#include "ok/arch/execution.hpp"
+#include "../../src/arch/tlb_tags.hpp"
 #include "device_pages_probe.hpp"
+#include "execution_table_pages.hpp"
+#include "ok/arch/execution.hpp"
 #include "ok/arch/smp.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/boot/cpu_topology.hpp"
@@ -10,8 +12,6 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/smp/kernel_work.hpp"
-#include "execution_table_pages.hpp"
-#include "../../src/arch/tlb_tags.hpp"
 
 #include <atomic>
 
@@ -25,6 +25,7 @@ extern "C"
     extern const u8 ok_native_user_nx[], ok_native_user_unmapped[], ok_native_user_invalid[];
     extern const u8 ok_native_user_device[];
 }
+
 namespace
 {
 alignas(4096) u8 code[4096]{};
@@ -40,21 +41,25 @@ void print(std::string_view text)
 {
     for (const auto value : text)
     {
-        while ((*reinterpret_cast<volatile u32 *>(0x09000018) & 0x20) != 0)
+        while ((*reinterpret_cast<volatile u32*>(0x09000018) & 0x20) != 0)
         {
         }
-        *reinterpret_cast<volatile u32 *>(0x09000000) = static_cast<u8>(value);
+        *reinterpret_cast<volatile u32*>(0x09000000) = static_cast<u8>(value);
     }
 }
+
 [[noreturn]] void finish(bool pass)
 {
     const u64 parameters[] = {0x20026, pass ? u64{0} : u64{1}};
     register u64 operation asm("x0") = 0x20;
-    register const u64 *argument asm("x1") = parameters;
+    register const u64* argument asm("x1") = parameters;
     asm volatile("hlt #0xf000" : "+r"(operation) : "r"(argument) : "memory");
     for (;;)
+    {
         asm volatile("msr daifset, #0xf; wfe");
+    }
 }
+
 void require(bool condition, std::string_view message)
 {
     if (!condition)
@@ -65,20 +70,24 @@ void require(bool condition, std::string_view message)
         finish(false);
     }
 }
-native::Trap next_non_timer(native::AddressSpace &space, native::UserFrame &frame)
+
+native::Trap next_non_timer(native::AddressSpace& space, native::UserFrame& frame)
 {
     for (usize attempt = 0; attempt < 128; ++attempt)
     {
         const auto result = native::enter(space, frame);
         require(result.ok(), "enter returned an error");
         if (result.value().kind != native::TrapKind::timer)
+        {
             return result.value();
+        }
     }
     require(false, "no forward progress after timer preemption");
     return {};
 }
+
 // One run of the user program's two syscalls; it stores `value` at data_va.
-void store_through_user(native::AddressSpace &space, u64 value)
+void store_through_user(native::AddressSpace& space, u64 value)
 {
     auto frame = native::initial_frame(code_va, native::user_end);
     auto trap = next_non_timer(space, frame);
@@ -98,13 +107,14 @@ void store_through_user(native::AddressSpace &space, u64 value)
 alignas(4096) u8 churn_data[3][4096]{};
 alignas(4096) u8 churn_stack[4096]{};
 alignas(4096) u8 remap_target[4096]{};
-void check_tag_churn(native::AddressSpace &kept, const u8 *kept_data)
+
+void check_tag_churn(native::AddressSpace& kept, const u8* kept_data)
 {
     constexpr usize spaces = 2 * ok::arch::detail::tlb_tag_slots + 5;
     const auto before = native::tlb_tag_report(1);
     for (usize i = 0; i < spaces; ++i)
     {
-        auto *data = churn_data[i % 3];
+        auto* data = churn_data[i % 3];
         const native::PageMapping mappings[] = {
             {code_va, reinterpret_cast<uptr>(code), native::page_read | native::page_execute},
             {data_va, reinterpret_cast<uptr>(data), native::page_read | native::page_write},
@@ -125,21 +135,29 @@ void check_tag_churn(native::AddressSpace &kept, const u8 *kept_data)
     store_through_user(kept, 0x11);
     require(kept_data[0] == 0x11, "long-lived space before remap");
     const auto before_remap = native::tlb_tag_report(1);
-    require(native::remap(kept, {data_va, reinterpret_cast<uptr>(remap_target), native::page_read | native::page_write})
-                .ok(),
-            "remap long-lived data page");
+    require(
+        native::remap(kept, {data_va, reinterpret_cast<uptr>(remap_target), native::page_read | native::page_write})
+            .ok(),
+        "remap long-lived data page"
+    );
     store_through_user(kept, 0x22);
     require(remap_target[0] == 0x22 && kept_data[0] == 0x11, "next entry after a remap uses the new frame");
     const auto after = native::tlb_tag_report(1);
     // Of the two entries after the remap, the first invalidates the space's
     // ASID (its generation moved) and the second keeps it.
     require(after.invalidations == before_remap.invalidations + 1, "one ASID invalidation for the remap");
-    require(after.supported && after.asid_bits >= 8 && !after.pcid && after.rollovers >= before.rollovers + 2,
-            "ASID tags rolled over");
+    require(
+        after.supported && after.asid_bits >= 8 && !after.pcid && after.rollovers >= before.rollovers + 2,
+        "ASID tags rolled over"
+    );
     if (after.asid_bits == 16)
+    {
         print("OK_NATIVE_TLB scope=hardware asid=16");
+    }
     else
+    {
         print("OK_NATIVE_TLB scope=hardware asid=8");
+    }
     print(" churn=pass rollover=pass remap=pass\n");
 }
 
@@ -149,8 +167,10 @@ u64 counter()
     asm volatile("isb; mrs %0, cntpct_el0" : "=r"(value));
     return value;
 }
+
 // Bounded by the architectural counter, so a CPU that never answers fails.
-template <typename Done> bool wait_for(Done done, u64 milliseconds = 2000)
+template <typename Done>
+bool wait_for(Done done, u64 milliseconds = 2000)
 {
     u64 frequency;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
@@ -158,7 +178,9 @@ template <typename Done> bool wait_for(Done done, u64 milliseconds = 2000)
     while (!done())
     {
         if (counter() - start > limit)
+        {
             return done();
+        }
         ok::arch::ArchOperations::spin_pause();
     }
     return true;
@@ -182,6 +204,7 @@ constinit memory::KernelEntryStackPool entry_pool{};
 constexpr memory::KernelEntryStackOwner secondary_owner{1, 2};
 constinit native::KernelEntryStackView secondary_view{};
 constinit ok::smp::SpinLock secondary_lock{};
+
 enum SecondaryPhase : u32
 {
     secondary_idle,
@@ -190,9 +213,11 @@ enum SecondaryPhase : u32
     secondary_done,
     secondary_failed,
 };
+
 constinit std::atomic<u32> secondary_phase{};
 constinit std::atomic<bool> secondary_stop{}, secondary_identity{};
 native::AddressSpace secondary_space{};
+
 struct SecondaryResult
 {
     u32 cpu_index{~0u};
@@ -202,9 +227,10 @@ struct SecondaryResult
     native::Trap ipi{};
     usize timer_traps{};
 };
+
 SecondaryResult secondary_result{};
 
-Result<native::Trap> secondary_enter(native::UserFrame &frame)
+Result<native::Trap> secondary_enter(native::UserFrame& frame)
 {
     secondary_lock.lock();
     ok::smp::begin_user(secondary_space.root);
@@ -213,42 +239,63 @@ Result<native::Trap> secondary_enter(native::UserFrame &frame)
     ok::smp::end_user();
     return trap;
 }
+
 // The user program's two syscalls from its start; the second follows its store
 // of `value` at data_va. False on any other outcome.
-bool secondary_store(native::UserFrame &frame, u64 value)
+bool secondary_store(native::UserFrame& frame, u64 value)
 {
     native::Trap trap{};
     for (usize attempt = 0; attempt < 128; ++attempt)
     {
         auto next = secondary_enter(frame);
-        if (!next) return false;
-        if ((trap = next.value()).kind != native::TrapKind::timer) break;
+        if (!next)
+        {
+            return false;
+        }
+        if ((trap = next.value()).kind != native::TrapKind::timer)
+        {
+            break;
+        }
     }
     if (trap.kind != native::TrapKind::syscall || native::syscall(frame).number != 0x1234)
+    {
         return false;
+    }
     native::set_return_value(frame, value);
     for (usize attempt = 0; attempt < 128; ++attempt)
     {
         auto next = secondary_enter(frame);
-        if (!next) return false;
-        if ((trap = next.value()).kind != native::TrapKind::timer) break;
+        if (!next)
+        {
+            return false;
+        }
+        if ((trap = next.value()).kind != native::TrapKind::timer)
+        {
+            break;
+        }
     }
     return trap.kind == native::TrapKind::syscall && native::syscall(frame).number == 0x2345;
 }
 
 void secondary_run()
 {
-    auto &result = secondary_result;
+    auto& result = secondary_result;
     result.cpu_index = ok::smp::current_cpu();
     auto frame = native::initial_frame(code_va, native::user_end);
     result.syscalls = secondary_store(frame, 13) && data_c[0] == 13;
-    if (!result.syscalls) return;
+    if (!result.syscalls)
+    {
+        return;
+    }
     // The user loop that follows makes no syscall: only the local timer or an
     // IPI can end an entry.
     for (;;)
     {
         auto next = secondary_enter(frame);
-        if (!next) return;
+        if (!next)
+        {
+            return;
+        }
         if (next.value().kind == native::TrapKind::timer)
         {
             ++result.timer_traps;
@@ -256,13 +303,20 @@ void secondary_run()
             secondary_phase.store(secondary_user_loop, std::memory_order_release);
         }
         else if (next.value().kind == native::TrapKind::interrupt)
+        {
             result.ipi = next.value();
+        }
         else
+        {
             return;
+        }
         secondary_lock.lock();
         const bool stop = secondary_stop.load(std::memory_order_acquire);
         secondary_lock.unlock();
-        if (stop) break;
+        if (stop)
+        {
+            break;
+        }
     }
     frame = native::initial_frame(code_va, native::user_end);
     result.remote_store = secondary_store(frame, 0x31);
@@ -273,29 +327,40 @@ void secondary_run()
 // this probe does not build the kernel's qualified boot memory.
 void check_secondary_cpu()
 {
-    const auto &handoff = ok::boot::raw_boot_handoff();
+    const auto& handoff = ok::boot::raw_boot_handoff();
     const uptr blob = handoff.captured ? handoff.arguments[0] : 0;
     require(blob != 0 && (blob & 7) == 0, "device tree in the boot handoff");
-    const auto *fdt = reinterpret_cast<const u8 *>(blob);
+    const auto* fdt = reinterpret_cast<const u8*>(blob);
     const u32 size = (u32{fdt[4]} << 24) | (u32{fdt[5]} << 16) | (u32{fdt[6]} << 8) | u32{fdt[7]};
     ok::boot::CpuTopologyMap map{};
-    require(size <= ok::boot::max_fdt_bytes &&
-                ok::boot::parse_fdt_cpus({reinterpret_cast<const std::byte *>(blob), size},
-                                         ok::boot::FdtCpuFlavor::arm, map)
-                    .ok(),
-            "CPU discovery");
+    require(
+        size <= ok::boot::max_fdt_bytes
+            && ok::boot::parse_fdt_cpus(
+                   {reinterpret_cast<const std::byte*>(blob), size},
+                   ok::boot::FdtCpuFlavor::arm,
+                   map
+            )
+                   .ok(),
+        "CPU discovery"
+    );
     if (map.count < 2 || map.method == ok::boot::CpuStartMethod::none)
     {
         print("OK_NATIVE_SMP scope=hardware secondary=skipped reason=single-cpu\n");
         return;
     }
-    require(ok::boot::mark_boot_cpu(map, ok::arch::smp::current_hardware_id()) &&
-                (map.method == ok::boot::CpuStartMethod::psci_hvc || map.method == ok::boot::CpuStartMethod::psci_smc),
-            "boot CPU and a PSCI start method in the device tree");
+    require(
+        ok::boot::mark_boot_cpu(map, ok::arch::smp::current_hardware_id())
+            && (map.method == ok::boot::CpuStartMethod::psci_hvc || map.method == ok::boot::CpuStartMethod::psci_smc),
+        "boot CPU and a PSCI start method in the device tree"
+    );
     usize secondary = map.count;
     for (usize i = 0; i < map.count && secondary == map.count; ++i)
+    {
         if (i != map.boot_index && map.cpus[i].enabled)
+        {
             secondary = i;
+        }
+    }
     require(secondary < map.count, "an enabled secondary CPU");
     const auto hardware_id = map.cpus[secondary].hardware_id;
     require(ok::arch::smp::prepare_boot_cpu(map).ok(), "boot CPU GIC interface");
@@ -324,25 +389,31 @@ void check_secondary_cpu()
     require(active.ok(), "secondary entry stack activation");
     secondary_view = active.value();
 
-    auto &record = ok::smp::cpu_record(1);
+    auto& record = ok::smp::cpu_record(1);
     record.hardware_id = hardware_id;
     record.stack_lower = reinterpret_cast<uptr>(secondary_stack);
     record.stack_top = reinterpret_cast<uptr>(secondary_stack + sizeof(secondary_stack));
     ok::smp::detail::ipi_sender = &ok::arch::smp::send_ipi;
     require(ok::arch::smp::start(1, hardware_id, record.stack_lower, record.stack_top).ok(), "PSCI CPU_ON");
-    require(wait_for([&] { return secondary_phase.load(std::memory_order_acquire) >= secondary_started; }, 2000) &&
-                record.reported_id.load(std::memory_order_acquire) == hardware_id &&
-                record.state.load(std::memory_order_acquire) == static_cast<u8>(ok::smp::CpuState::online) &&
-                secondary_identity.load(std::memory_order_relaxed),
-            "secondary ran C++ with its own block and reported its own MPIDR");
+    require(
+        wait_for([&] { return secondary_phase.load(std::memory_order_acquire) >= secondary_started; }, 2000)
+            && record.reported_id.load(std::memory_order_acquire) == hardware_id
+            && record.state.load(std::memory_order_acquire) == static_cast<u8>(ok::smp::CpuState::online)
+            && secondary_identity.load(std::memory_order_relaxed),
+        "secondary ran C++ with its own block and reported its own MPIDR"
+    );
     ok::smp::detail::online.store(3, std::memory_order_release);
-    require(wait_for([&] { return secondary_phase.load(std::memory_order_acquire) >= secondary_user_loop; }, 2000),
-            "secondary entered EL0 and its local timer preempted it");
+    require(
+        wait_for([&] { return secondary_phase.load(std::memory_order_acquire) >= secondary_user_loop; }, 2000),
+        "secondary entered EL0 and its local timer preempted it"
+    );
     const auto boot_tags = native::tlb_tag_report(1);
     const auto secondary_tags = native::tlb_tag_report(2);
-    require(secondary_tags.supported && secondary_tags.asid_bits == boot_tags.asid_bits &&
-                secondary_tags.invalidations != 0,
-            "secondary sized its own ASIDs and entered under one");
+    require(
+        secondary_tags.supported && secondary_tags.asid_bits == boot_tags.asid_bits
+            && secondary_tags.invalidations != 0,
+        "secondary sized its own ASIDs and entered under one"
+    );
 
     // The boot CPU runs its own space meanwhile.
     store_through_user(boot_space, 17);
@@ -353,8 +424,11 @@ void check_secondary_cpu()
     // nothing is waited for: retry until a remap waited.
     const auto received = record.ipis_received.load(std::memory_order_acquire);
     const auto shootdowns = ok::smp::cpu_record(0).shootdowns.load(std::memory_order_relaxed);
-    const native::PageMapping replacement{data_va, reinterpret_cast<uptr>(data_c_replacement),
-                                          native::page_read | native::page_write};
+    const native::PageMapping replacement{
+        data_va,
+        reinterpret_cast<uptr>(data_c_replacement),
+        native::page_read | native::page_write
+    };
     bool remapped = true, waited = false, generation_even = true;
     for (usize attempt = 0; attempt < 100 && !waited; ++attempt)
     {
@@ -362,35 +436,56 @@ void check_secondary_cpu()
         remapped = native::remap(secondary_space, replacement).ok() && remapped;
         waited = ok::smp::cpu_record(0).shootdowns.load(std::memory_order_relaxed) != shootdowns;
         generation_even = (record.user_generation.load(std::memory_order_acquire) & 1) == 0 && generation_even;
-        if (waited) secondary_stop.store(true, std::memory_order_release);
+        if (waited)
+        {
+            secondary_stop.store(true, std::memory_order_release);
+        }
         secondary_lock.unlock();
     }
     require(remapped && waited && generation_even, "remap quiesced the secondary's user window");
-    require(wait_for([&] { return secondary_phase.load(std::memory_order_acquire) == secondary_done; }, 2000),
-            "secondary finished its user entries");
-    const auto &result = secondary_result;
+    require(
+        wait_for([&] { return secondary_phase.load(std::memory_order_acquire) == secondary_done; }, 2000),
+        "secondary finished its user entries"
+    );
+    const auto& result = secondary_result;
     require(result.cpu_index == 1 && ok::smp::current_cpu() == 0, "per-CPU logical ids");
     require(result.syscalls, "secondary EL0 syscalls and return values");
-    require(result.local_timer.kind == native::TrapKind::timer && result.local_timer.vector == 30 &&
-                record.local_ticks.load(std::memory_order_relaxed) >= result.timer_traps,
-            "local physical timer preempts the secondary");
-    require(result.ipi.kind == native::TrapKind::interrupt && result.ipi.vector < 16 &&
-                record.ipis_received.load(std::memory_order_acquire) > received,
-            "IPI preempts the secondary");
-    require(result.remote_store && data_c_replacement[0] == 0x31 && data_c[0] == 13,
-            "the secondary's next entry after the remap stores into the new frame");
+    require(
+        result.local_timer.kind == native::TrapKind::timer && result.local_timer.vector == 30
+            && record.local_ticks.load(std::memory_order_relaxed) >= result.timer_traps,
+        "local physical timer preempts the secondary"
+    );
+    require(
+        result.ipi.kind == native::TrapKind::interrupt && result.ipi.vector < 16
+            && record.ipis_received.load(std::memory_order_acquire) > received,
+        "IPI preempts the secondary"
+    );
+    require(
+        result.remote_store && data_c_replacement[0] == 0x31 && data_c[0] == 13,
+        "the secondary's next entry after the remap stores into the new frame"
+    );
     const auto after = native::tlb_tag_report(2);
-    require(after.invalidations > secondary_tags.invalidations,
-            "the secondary invalidated its ASID for the moved generation");
-    require(entry_pool.deactivate_entry(lease.value(), secondary_owner, 1).ok() &&
-                entry_pool.release(lease.value(), secondary_owner).ok(),
-            "release the secondary's entry stack");
-    require(native::destroy_space(boot_space).ok() && native::destroy_space(secondary_space).ok(),
-            "release per-CPU test spaces");
+    require(
+        after.invalidations > secondary_tags.invalidations,
+        "the secondary invalidated its ASID for the moved generation"
+    );
+    require(
+        entry_pool.deactivate_entry(lease.value(), secondary_owner, 1).ok()
+            && entry_pool.release(lease.value(), secondary_owner).ok(),
+        "release the secondary's entry stack"
+    );
+    require(
+        native::destroy_space(boot_space).ok() && native::destroy_space(secondary_space).ok(),
+        "release per-CPU test spaces"
+    );
     if (after.asid_bits == 16)
+    {
         print("OK_NATIVE_SMP scope=hardware cpus=2 asid=16");
+    }
     else
+    {
         print("OK_NATIVE_SMP scope=hardware cpus=2 asid=8");
+    }
     print(" secondary_user=pass syscall=pass local_timer=pass ipi=pass shootdown=pass remote_remap=pass\n");
 }
 
@@ -399,14 +494,17 @@ void check_secondary_cpu()
 // takes the pending state.
 constexpr interrupt::IrqLine spi_line = 79;
 constinit std::atomic<u32> spi_serviced{};
+
 void raise_spi()
 {
-    *reinterpret_cast<volatile u32 *>(0x08000000 + 0x200 + 4 * (spi_line / 32)) = 1u << (spi_line % 32);
+    *reinterpret_cast<volatile u32*>(0x08000000 + 0x200 + 4 * (spi_line / 32)) = 1u << (spi_line % 32);
 }
-void spi_service(void *, interrupt::IrqLine)
+
+void spi_service(void*, interrupt::IrqLine)
 {
     spi_serviced.fetch_add(1, std::memory_order_relaxed);
 }
+
 [[nodiscard]] usize delivered_on(ok::smp::CpuId cpu)
 {
     return interrupt::platform_irq_cpu_statistics(cpu).delivered;
@@ -421,20 +519,31 @@ enum class WakeIpi
     received,
     not_sent,
 };
+
 template <typename Serve>
-WakeIpi wake_ipi(const ok::smp::CpuRecord &target, uptr received, const ok::smp::CpuRecord &sender, uptr sent,
-                 Serve serve)
+WakeIpi wake_ipi(
+    const ok::smp::CpuRecord& target,
+    uptr received,
+    const ok::smp::CpuRecord& sender,
+    uptr sent,
+    Serve serve
+)
 {
     if (wait_for(
-            [&] {
+            [&]
+            {
                 serve();
                 return target.ipis_received.load(std::memory_order_acquire) != received;
             },
-            50))
+            50
+        ))
+    {
         return WakeIpi::received;
+    }
     require(sender.ipis_sent.load(std::memory_order_acquire) == sent, "a wake IPI was sent but never taken");
     return WakeIpi::not_sent;
 }
+
 constexpr usize wake_attempts = 8;
 
 // CPU 1's device share after its user entries above, by phase: EL0 entries
@@ -456,6 +565,7 @@ enum DevicePhase : u32
     device_free_stop,
     device_free_done,
 };
+
 constinit std::atomic<u32> device_phase{};
 constinit std::atomic<bool> raise_request{}, accepted{};
 constinit std::atomic<u32> device_traps{}, device_other{}, device_syscalls{};
@@ -468,7 +578,9 @@ void secondary_device_user()
     auto frame = native::initial_frame(code_va, native::user_end);
     const auto stack = entry_pool.activate_entry(device_handle, device_owner, 1);
     if (!stack)
+    {
         device_other.fetch_add(1, std::memory_order_relaxed);
+    }
     while (stack && device_phase.load(std::memory_order_acquire) == device_user)
     {
         const auto next = native::enter_owned(secondary_space, frame, stack.value());
@@ -477,16 +589,20 @@ void secondary_device_user()
             device_other.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        const auto &trap = next.value();
+        const auto& trap = next.value();
         if (trap.kind == native::TrapKind::syscall)
         {
             device_syscalls.fetch_add(1, std::memory_order_relaxed);
             native::set_return_value(frame, 0);
         }
         else if (trap.kind == native::TrapKind::interrupt && trap.vector == spi_line)
+        {
             device_traps.fetch_add(1, std::memory_order_relaxed);
+        }
         else if (trap.kind != native::TrapKind::timer && trap.kind != native::TrapKind::interrupt)
+        {
             device_other.fetch_add(1, std::memory_order_relaxed);
+        }
         if (raise_request.exchange(false, std::memory_order_acq_rel))
         {
             // Long enough for the boot CPU to halt in its wait first. The
@@ -496,7 +612,9 @@ void secondary_device_user()
         }
     }
     if (stack && !entry_pool.deactivate_entry(device_handle, device_owner, 1))
+    {
         device_other.fetch_add(1, std::memory_order_relaxed);
+    }
     device_phase.store(device_user_done, std::memory_order_release);
 }
 
@@ -506,18 +624,22 @@ void secondary_devices()
     {
         const auto now = device_phase.load(std::memory_order_acquire);
         if (now == device_user)
+        {
             secondary_device_user();
+        }
         else if (now == device_wait)
         {
             // A driver inside a syscall: it holds the kernel lock across the
             // wait and drains its own line.
             ok::smp::kernel_lock.lock();
             while (!interrupt::platform_irq_pending())
+            {
                 if (!interrupt::wait_for_interrupt())
                 {
                     device_other.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
+            }
             device_drained.store(interrupt::drain_platform_irqs(), std::memory_order_relaxed);
             ok::smp::kernel_lock.unlock();
             device_phase.store(device_woken, std::memory_order_release);
@@ -525,11 +647,14 @@ void secondary_devices()
         else if (now == device_retire)
         {
             raise_spi();
-            accepted.store(wait_for([] {
-                u64 status;
-                asm volatile("mrs %0, isr_el1" : "=r"(status));
-                return (status & 0x80) != 0;
-            }));
+            accepted.store(wait_for(
+                []
+                {
+                    u64 status;
+                    asm volatile("mrs %0, isr_el1" : "=r"(status));
+                    return (status & 0x80) != 0;
+                }
+            ));
             device_moved.store(interrupt::retarget_platform_irqs_away(1), std::memory_order_relaxed);
             device_phase.store(device_retired, std::memory_order_release);
         }
@@ -554,7 +679,9 @@ void secondary_devices()
             device_phase.store(device_free_done, std::memory_order_release);
         }
         else
+        {
             ok::arch::smp::wait_local();
+        }
     }
 }
 
@@ -573,19 +700,25 @@ void check_device_interrupts()
     require(interrupt::start_platform_irqs().ok(), "interrupt service");
     if (!secondary)
     {
-        require(interrupt::bind_platform_irq(spi_line, interrupt::IrqTrigger::edge, spi_service, nullptr).ok() &&
-                    interrupt::platform_irq_target(spi_line) == 0,
-                "bind the SPI on the boot CPU");
+        require(
+            interrupt::bind_platform_irq(spi_line, interrupt::IrqTrigger::edge, spi_service, nullptr).ok()
+                && interrupt::platform_irq_target(spi_line) == 0,
+            "bind the SPI on the boot CPU"
+        );
         raise_spi();
         while (!interrupt::platform_irq_pending())
+        {
             require(interrupt::wait_for_interrupt(), "boot CPU interrupt wait");
-        require(delivered_on(0) == 1 && interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == 1,
-                "the boot CPU's wait runs the SPI's top half");
+        }
+        require(
+            delivered_on(0) == 1 && interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == 1,
+            "the boot CPU's wait runs the SPI's top half"
+        );
         print("OK_NATIVE_GIC scope=hardware cpus=1 boot_wait=pass\n");
         return;
     }
-    auto &record = ok::smp::cpu_record(1);
-    auto &boot = ok::smp::cpu_record(0);
+    auto& record = ok::smp::cpu_record(1);
+    auto& boot = ok::smp::cpu_record(0);
     const native::PageMapping mappings[] = {
         {code_va, reinterpret_cast<uptr>(code), native::page_read | native::page_execute},
         {data_va, reinterpret_cast<uptr>(data_c), native::page_read | native::page_write},
@@ -598,9 +731,11 @@ void check_device_interrupts()
     require(handle.ok(), "reserve CPU 1's device entry stack");
     device_handle = handle.value();
 
-    require(interrupt::bind_platform_irq(spi_line, interrupt::IrqTrigger::edge, spi_service, nullptr).ok() &&
-                interrupt::retarget_platform_irq(spi_line, 1).ok() && interrupt::platform_irq_target(spi_line) == 1,
-            "route the SPI to CPU 1");
+    require(
+        interrupt::bind_platform_irq(spi_line, interrupt::IrqTrigger::edge, spi_service, nullptr).ok()
+            && interrupt::retarget_platform_irq(spi_line, 1).ok() && interrupt::platform_irq_target(spi_line) == 1,
+        "route the SPI to CPU 1"
+    );
     device_phase.store(device_user, std::memory_order_release);
     require(wait_for([] { return device_syscalls.load() >= 2; }), "CPU 1 reaches its EL0 loop");
     u32 serviced = 0;
@@ -610,36 +745,52 @@ void check_device_interrupts()
         const auto sent = record.ipis_sent.load();
         raise_request.store(true, std::memory_order_release);
         while (!interrupt::platform_irq_pending())
+        {
             require(interrupt::wait_for_interrupt(), "boot CPU interrupt wait");
-        require(wait_for([&] { return device_traps.load() == attempt; }) && delivered_on(1) == attempt &&
-                    delivered_on(0) == 0,
-                "CPU 1's EL0 trap runs the top half");
+        }
+        require(
+            wait_for([&] { return device_traps.load() == attempt; }) && delivered_on(1) == attempt
+                && delivered_on(0) == 0,
+            "CPU 1's EL0 trap runs the top half"
+        );
         const auto woken = wake_ipi(boot, boot_ipis, record, sent, [] { interrupt::serve_local_interrupts(); });
-        require(interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced &&
-                    !interrupt::platform_irq_pending(),
-                "the boot CPU drains CPU 1's line");
+        require(
+            interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced
+                && !interrupt::platform_irq_pending(),
+            "the boot CPU drains CPU 1's line"
+        );
         if (woken == WakeIpi::received)
+        {
             break;
+        }
         require(attempt < wake_attempts, "the top half wakes the boot CPU with an IPI");
     }
     device_phase.store(device_user_stop, std::memory_order_release);
-    require(wait_for([] { return device_phase.load(std::memory_order_acquire) == device_user_done; }) &&
-                device_other.load() == 0,
-            "CPU 1 left EL0");
+    require(
+        wait_for([] { return device_phase.load(std::memory_order_acquire) == device_user_done; })
+            && device_other.load() == 0,
+        "CPU 1 left EL0"
+    );
 
     // CPU 1's idle wait claims the SPI and runs the top half.
     const auto secondary_delivered = delivered_on(1);
     raise_spi();
     while (!interrupt::platform_irq_pending())
+    {
         require(interrupt::wait_for_interrupt(), "boot CPU interrupt wait");
-    require(delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == 0 &&
-                interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced,
-            "CPU 1's idle wait runs the top half");
+    }
+    require(
+        delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == 0 && interrupt::drain_platform_irqs() == 1
+            && spi_serviced.load() == ++serviced,
+        "CPU 1's idle wait runs the top half"
+    );
 
     // CPU 1 holds the kernel lock across a device wait; the SPI now goes to
     // the boot CPU, which takes it while it spins for that lock.
-    require(interrupt::retarget_platform_irq(spi_line, 0).ok() && interrupt::platform_irq_target(spi_line) == 0,
-            "route the SPI to the boot CPU");
+    require(
+        interrupt::retarget_platform_irq(spi_line, 0).ok() && interrupt::platform_irq_target(spi_line) == 0,
+        "route the SPI to the boot CPU"
+    );
     for (u32 attempt = 1;; ++attempt)
     {
         const auto waits = interrupt::platform_irq_cpu_statistics(1).waits;
@@ -647,21 +798,27 @@ void check_device_interrupts()
         const auto secondary_ipis = record.ipis_received.load();
         const auto sent = boot.ipis_sent.load();
         device_phase.store(device_wait, std::memory_order_release);
-        require(wait_for([&] { return interrupt::platform_irq_cpu_statistics(1).waits != waits; }),
-                "CPU 1 halts in its device wait");
+        require(
+            wait_for([&] { return interrupt::platform_irq_cpu_statistics(1).waits != waits; }),
+            "CPU 1 halts in its device wait"
+        );
         require(!ok::smp::kernel_lock.try_lock(), "CPU 1 holds the kernel lock while it waits");
         raise_spi();
         interrupt::lock_kernel_serving_interrupts();
         ok::smp::kernel_lock.unlock();
-        require(delivered_on(0) == attempt && wait_for([] { return device_phase.load() == device_woken; }) &&
-                    device_drained.load() == 1 && spi_serviced.load() == ++serviced &&
-                    interrupt::platform_irq_cpu_statistics(1).serviced == secondary_serviced + 1 &&
-                    device_other.load() == 0,
-                "the boot CPU's top half ends CPU 1's locked device wait");
+        require(
+            delivered_on(0) == attempt && wait_for([] { return device_phase.load() == device_woken; })
+                && device_drained.load() == 1 && spi_serviced.load() == ++serviced
+                && interrupt::platform_irq_cpu_statistics(1).serviced == secondary_serviced + 1
+                && device_other.load() == 0,
+            "the boot CPU's top half ends CPU 1's locked device wait"
+        );
         // CPU 1 takes an IPI still pending in its next wait_local().
         const auto woken = wake_ipi(record, secondary_ipis, boot, sent, [] {});
         if (woken == WakeIpi::received)
+        {
             break;
+        }
         require(attempt < wake_attempts, "the boot CPU's top half ends CPU 1's device wait with an IPI");
     }
 
@@ -672,35 +829,53 @@ void check_device_interrupts()
     require(interrupt::retarget_platform_irq(spi_line, 1).ok(), "route the SPI to CPU 1 again");
     const auto delivered_before = delivered_on(0) + delivered_on(1);
     device_phase.store(device_retire, std::memory_order_release);
-    require(wait_for([] { return device_phase.load(std::memory_order_acquire) == device_retired; }) &&
-                accepted.load() && device_moved.load() == 1 && interrupt::platform_irq_target(spi_line) == 0,
-            "CPU 1 retargets its line away");
-    require(wait_for([] {
+    require(
+        wait_for([] { return device_phase.load(std::memory_order_acquire) == device_retired; }) && accepted.load()
+            && device_moved.load() == 1 && interrupt::platform_irq_target(spi_line) == 0,
+        "CPU 1 retargets its line away"
+    );
+    require(
+        wait_for(
+            []
+            {
                 interrupt::serve_local_interrupts();
                 return interrupt::platform_irq_pending();
-            }) && interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced &&
-                delivered_on(0) + delivered_on(1) == delivered_before + 1,
-            "the SPI CPU 1 held runs one top half");
+            }
+        ) && interrupt::drain_platform_irqs() == 1
+            && spi_serviced.load() == ++serviced && delivered_on(0) + delivered_on(1) == delivered_before + 1,
+        "the SPI CPU 1 held runs one top half"
+    );
     const auto boot_delivered = delivered_on(0), secondary_after = delivered_on(1);
     raise_spi();
-    require(wait_for([&] {
+    require(
+        wait_for(
+            [&]
+            {
                 interrupt::serve_local_interrupts();
                 return delivered_on(0) == boot_delivered + 1;
-            }) && interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced &&
-                delivered_on(1) == secondary_after,
-            "the SPI reaches the boot CPU after the retarget");
-    require(entry_pool.release(device_handle, device_owner).ok() && native::destroy_space(secondary_space).ok(),
-            "release CPU 1's device entry stack and space");
-    print("OK_NATIVE_GIC scope=hardware cpus=2 user_top_half=pass wake_ipi=pass idle_top_half=pass "
-          "kernel_lock_wait=pass spin_serve=pass retarget_away=pass\n");
+            }
+        ) && interrupt::drain_platform_irqs() == 1
+            && spi_serviced.load() == ++serviced && delivered_on(1) == secondary_after,
+        "the SPI reaches the boot CPU after the retarget"
+    );
+    require(
+        entry_pool.release(device_handle, device_owner).ok() && native::destroy_space(secondary_space).ok(),
+        "release CPU 1's device entry stack and space"
+    );
+    print(
+        "OK_NATIVE_GIC scope=hardware cpus=2 user_top_half=pass wake_ipi=pass idle_top_half=pass "
+        "kernel_lock_wait=pass spin_serve=pass retarget_away=pass\n"
+    );
 
     // The boot CPU holds the kernel lock across a device wait for the SPI
     // routed to CPU 1, while CPU 1 polls a device in a free syscall with
     // interrupts masked. The poll runs the top half (serve_while_polling),
     // whose IPI ends the boot CPU's wait; the boot CPU drains under the lock.
     ok::smp::spin_service = interrupt::serve_local_interrupts;
-    require(interrupt::retarget_platform_irq(spi_line, 1).ok() && interrupt::platform_irq_target(spi_line) == 1,
-            "route the SPI to CPU 1 for its free poll");
+    require(
+        interrupt::retarget_platform_irq(spi_line, 1).ok() && interrupt::platform_irq_target(spi_line) == 1,
+        "route the SPI to CPU 1 for its free poll"
+    );
     for (u32 attempt = 1;; ++attempt)
     {
         const auto boot_delivered = delivered_on(0), secondary_delivered = delivered_on(1);
@@ -710,29 +885,42 @@ void check_device_interrupts()
         require(wait_for([] { return ok::smp::in_kernel_free(1); }), "CPU 1 polls in a free syscall");
         ok::smp::bkl_lock();
         raise_request.store(true, std::memory_order_release);
-        require(wait_for([] {
+        require(
+            wait_for(
+                []
+                {
                     if (!interrupt::platform_irq_pending())
+                    {
                         static_cast<void>(interrupt::wait_for_interrupt());
+                    }
                     return interrupt::platform_irq_pending();
-                }),
-                "a free poll serves the line a kernel-lock holder waits for");
-        require(delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == boot_delivered &&
-                    interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced,
-                "CPU 1's free poll runs the top half; the lock holder drains");
+                }
+            ),
+            "a free poll serves the line a kernel-lock holder waits for"
+        );
+        require(
+            delivered_on(1) == secondary_delivered + 1 && delivered_on(0) == boot_delivered
+                && interrupt::drain_platform_irqs() == 1 && spi_serviced.load() == ++serviced,
+            "CPU 1's free poll runs the top half; the lock holder drains"
+        );
         const auto woken = wake_ipi(boot, boot_ipis, record, sent, [] { interrupt::serve_local_interrupts(); });
         ok::smp::bkl_unlock();
         device_phase.store(device_free_stop, std::memory_order_release);
-        require(wait_for([] { return device_phase.load(std::memory_order_acquire) == device_free_done; }) &&
-                    !ok::smp::in_kernel_free(1) && device_other.load() == 0,
-                "CPU 1 ends its free poll");
+        require(
+            wait_for([] { return device_phase.load(std::memory_order_acquire) == device_free_done; })
+                && !ok::smp::in_kernel_free(1) && device_other.load() == 0,
+            "CPU 1 ends its free poll"
+        );
         if (woken == WakeIpi::received)
+        {
             break;
+        }
         require(attempt < wake_attempts, "the free poll's top half wakes the lock holder with an IPI");
     }
     print("OK_NATIVE_GIC scope=hardware cpus=2 free_poll_serve=pass\n");
 }
 
-void check_fault(native::AddressSpace &space, const u8 *entry, native::TrapKind kind, uptr address, uptr error_class)
+void check_fault(native::AddressSpace& space, const u8* entry, native::TrapKind kind, uptr address, uptr error_class)
 {
     auto frame = native::initial_frame(code_va + static_cast<uptr>(entry - ok_native_user_begin), native::user_end);
     const auto trap = next_non_timer(space, frame);
@@ -745,23 +933,29 @@ void check_fault(native::AddressSpace &space, const u8 *entry, native::TrapKind 
 // The secondary's C++ entry after PSCI CPU_ON and its per-CPU setup.
 extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
 {
-    auto &record = ok::smp::cpu_record(cpu);
+    auto& record = ok::smp::cpu_record(cpu);
     secondary_identity.store(ok::smp::current_cpu() == cpu, std::memory_order_relaxed);
     record.reported_id.store(static_cast<uptr>(ok::arch::smp::current_hardware_id()), std::memory_order_release);
     record.state.store(static_cast<u8>(ok::smp::CpuState::online), std::memory_order_release);
     secondary_phase.store(secondary_started, std::memory_order_release);
     secondary_run();
     if (secondary_phase.load(std::memory_order_acquire) != secondary_done)
+    {
         secondary_phase.store(secondary_failed, std::memory_order_release);
+    }
     else
+    {
         secondary_devices();
+    }
     for (;;)
+    {
         ok::arch::smp::wait_local();
+    }
 }
 
 // smp.cpp's discover() reads the kernel's qualified boot memory, which this
 // probe does not build; check_secondary_cpu parses the device tree itself.
-const ok::boot::KernelBootMemory &ok::boot::kernel_boot_memory()
+const ok::boot::KernelBootMemory& ok::boot::kernel_boot_memory()
 {
     static const KernelBootMemory none{};
     return none;
@@ -771,36 +965,52 @@ extern "C" void ok_platform_console_write_char(char value)
 {
     print(std::string_view(&value, 1));
 }
-extern "C" void *memset(void *destination, int value, usize count)
+
+extern "C" void* memset(void* destination, int value, usize count)
 {
-    auto *bytes = static_cast<u8 *>(destination);
+    auto* bytes = static_cast<u8*>(destination);
     for (usize i = 0; i < count; ++i)
+    {
         bytes[i] = static_cast<u8>(value);
+    }
     return destination;
 }
-extern "C" void *memcpy(void *destination, const void *source, usize count)
+
+extern "C" void* memcpy(void* destination, const void* source, usize count)
 {
-    auto *out_bytes = static_cast<u8 *>(destination);
-    const auto *in_bytes = static_cast<const u8 *>(source);
+    auto* out_bytes = static_cast<u8*>(destination);
+    const auto* in_bytes = static_cast<const u8*>(source);
     for (usize i = 0; i < count; ++i)
+    {
         out_bytes[i] = in_bytes[i];
+    }
     return destination;
 }
+
 // The device tree parser's string compares.
-extern "C" int memcmp(const void *left, const void *right, usize size)
+extern "C" int memcmp(const void* left, const void* right, usize size)
 {
-    const auto *a = static_cast<const u8 *>(left), *b = static_cast<const u8 *>(right);
+    const auto *a = static_cast<const u8*>(left), *b = static_cast<const u8*>(right);
     for (usize i = 0; i < size; ++i)
+    {
         if (a[i] != b[i])
+        {
             return a[i] < b[i] ? -1 : 1;
+        }
+    }
     return 0;
 }
-extern "C" void *memchr(const void *from, int value, usize size)
+
+extern "C" void* memchr(const void* from, int value, usize size)
 {
-    const auto *in = static_cast<const u8 *>(from);
+    const auto* in = static_cast<const u8*>(from);
     for (usize i = 0; i < size; ++i)
+    {
         if (in[i] == static_cast<u8>(value))
-            return const_cast<u8 *>(in + i);
+        {
+            return const_cast<u8*>(in + i);
+        }
+    }
     return nullptr;
 }
 
@@ -830,8 +1040,10 @@ extern "C" [[noreturn]] void kernel_main()
     require(!native::user_range(space_a, native::user_end - 1, static_cast<usize>(-1)), "reject overflowed buffer");
     require(!native::user_range(space_a, code_va, 1, true), "reject write to code");
     const u8 marker = 0xa5;
-    require(native::copy_to_user(space_a, data_va + 128, &marker, 1).ok() && data_a[128] == marker,
-            "copy user data through safe physical alias");
+    require(
+        native::copy_to_user(space_a, data_va + 128, &marker, 1).ok() && data_a[128] == marker,
+        "copy user data through safe physical alias"
+    );
     print("OK_NATIVE_TEST user_copy=pass\n");
 
     auto frame_a = native::initial_frame(code_va, native::user_end);
@@ -841,19 +1053,27 @@ extern "C" [[noreturn]] void kernel_main()
     auto trap = next_non_timer(space_a, frame_a);
     require(trap.kind == native::TrapKind::syscall, "EL0 SVC trap");
     const auto call = native::syscall(frame_a);
-    require(call.number == 0x1234 && call.arguments[0] == 23 && call.arguments[1] == 42 &&
-                call.arguments[2] == data_va + 128 && (frame_a.flags & 15) == 0,
-            "actual EL0, TLS and syscall registers");
-    require(frame_a.registers[19] == 0x1122334455667788ULL && frame_a.registers[20] == 0x8877665544332211ULL,
-            "callee-saved user registers");
-    require(frame_a.fp_state[0] == 0x5a && frame_a.fp_state[496] == 0xa5 &&
-                (frame_a.registers[31] & 0xffffffff) == 0x400000,
-            "SIMD and FPCR user state saved before kernel C++");
+    require(
+        call.number == 0x1234 && call.arguments[0] == 23 && call.arguments[1] == 42
+            && call.arguments[2] == data_va + 128 && (frame_a.flags & 15) == 0,
+        "actual EL0, TLS and syscall registers"
+    );
+    require(
+        frame_a.registers[19] == 0x1122334455667788ULL && frame_a.registers[20] == 0x8877665544332211ULL,
+        "callee-saved user registers"
+    );
+    require(
+        frame_a.fp_state[0] == 0x5a && frame_a.fp_state[496] == 0xa5
+            && (frame_a.registers[31] & 0xffffffff) == 0x400000,
+        "SIMD and FPCR user state saved before kernel C++"
+    );
     print("OK_NATIVE_TEST el0=pass syscall=pass registers=pass\n");
     native::set_return_value(frame_a, 7);
     trap = next_non_timer(space_a, frame_a);
-    require(trap.kind == native::TrapKind::syscall && native::syscall(frame_a).number == 0x2345,
-            "syscall return resumes user instruction");
+    require(
+        trap.kind == native::TrapKind::syscall && native::syscall(frame_a).number == 0x2345,
+        "syscall return resumes user instruction"
+    );
     require(data_a[0] == 7 && data_a[16] == 0x5a && data_a[32] == 0xa5, "user return register and SIMD state restored");
 
     auto frame_b = native::initial_frame(code_va, native::user_end);
@@ -861,13 +1081,17 @@ extern "C" [[noreturn]] void kernel_main()
     require(trap.kind == native::TrapKind::syscall, "second process syscall");
     native::set_return_value(frame_b, 11);
     trap = next_non_timer(space_b, frame_b);
-    require(trap.kind == native::TrapKind::syscall && data_b[0] == 11 && data_a[0] == 7,
-            "same virtual address has distinct physical process storage");
+    require(
+        trap.kind == native::TrapKind::syscall && data_b[0] == 11 && data_a[0] == 7,
+        "same virtual address has distinct physical process storage"
+    );
     print("OK_NATIVE_TEST address_spaces=pass simd=pass\n");
     check_tag_churn(space_b, data_b);
     auto timer = native::enter(space_a, frame_a);
-    require(timer.ok() && timer.value().kind == native::TrapKind::timer && timer.value().vector == 30,
-            "architectural timer preempts non-cooperative user loop");
+    require(
+        timer.ok() && timer.value().kind == native::TrapKind::timer && timer.value().vector == 30,
+        "architectural timer preempts non-cooperative user loop"
+    );
     print("OK_NATIVE_TEST timer_preemption=pass\n");
 
     check_fault(space_a, ok_native_user_kernel_read, native::TrapKind::page_fault, 0x40080000, 0x24);
@@ -878,20 +1102,28 @@ extern "C" [[noreturn]] void kernel_main()
     print("OK_NATIVE_TEST supervisor_isolation=pass readonly=pass nx=pass faults=pass\n");
     {
         // Driver-backed user pages (GPU plan K2 row 15).
-        const auto failed = test::device_pages::check(space_a, [&](uptr sp) {
-            auto frame = native::initial_frame(code_va + static_cast<uptr>(ok_native_user_device - ok_native_user_begin),
-                                               sp);
-            const auto trap = next_non_timer(space_a, frame);
-            return test::device_pages::Result<native::Trap>{trap, native::syscall(frame).arguments[0]};
-        });
+        const auto failed = test::device_pages::check(
+            space_a,
+            [&](uptr sp)
+            {
+                auto frame = native::initial_frame(
+                    code_va + static_cast<uptr>(ok_native_user_device - ok_native_user_begin),
+                    sp
+                );
+                const auto trap = next_non_timer(space_a, frame);
+                return test::device_pages::Result<native::Trap>{trap, native::syscall(frame).arguments[0]};
+            }
+        );
         require(failed.empty(), failed);
         print("OK_NATIVE_DEVICE_PAGES scope=hardware insert=pass user_load=pass clear=pass fault=pass reinsert=pass\n");
     }
     uptr restored_root;
     asm volatile("mrs %0, ttbr0_el1" : "=r"(restored_root));
     require(restored_root == boot_root, "restore kernel TTBR0 after user fault");
-    require(native::destroy_space(space_a).ok() && native::destroy_space(space_b).ok(),
-            "release native address spaces");
+    require(
+        native::destroy_space(space_a).ok() && native::destroy_space(space_b).ok(),
+        "release native address spaces"
+    );
     require(!native::user_range(space_a, data_va, 1), "stale address-space handle rejected");
     check_secondary_cpu();
     check_device_interrupts();

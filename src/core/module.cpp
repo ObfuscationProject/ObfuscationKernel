@@ -49,7 +49,7 @@ constexpr u32 elf_section_type_rela = 4;
 
 [[nodiscard]] std::string_view bytes_view(std::span<const std::byte> bytes)
 {
-    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
 
 [[nodiscard]] bool starts_with(std::string_view value, std::string_view prefix)
@@ -120,24 +120,24 @@ constexpr u32 elf_section_type_rela = 4;
 {
     switch (machine)
     {
-    case 0x03:
-        return arch::Architecture::i386;
-    case 0x3e:
-        return arch::Architecture::x86_64;
-    case 0xb7:
-        return arch::Architecture::aarch64;
-    case 0x28:
-        return arch::Architecture::arm32;
-    case 0xf3:
-        return elf64 ? arch::Architecture::rv64 : arch::Architecture::rv32;
-    case 0x102:
-        return arch::Architecture::loongarch64;
-    case 0x08:
-        return elf64 ? arch::Architecture::mips64 : arch::Architecture::mips;
-    case 0x14:
-        return arch::Architecture::ppc;
-    default:
-        return fallback;
+        case 0x03:
+            return arch::Architecture::i386;
+        case 0x3e:
+            return arch::Architecture::x86_64;
+        case 0xb7:
+            return arch::Architecture::aarch64;
+        case 0x28:
+            return arch::Architecture::arm32;
+        case 0xf3:
+            return elf64 ? arch::Architecture::rv64 : arch::Architecture::rv32;
+        case 0x102:
+            return arch::Architecture::loongarch64;
+        case 0x08:
+            return elf64 ? arch::Architecture::mips64 : arch::Architecture::mips;
+        case 0x14:
+            return arch::Architecture::ppc;
+        default:
+            return fallback;
     }
 }
 
@@ -150,8 +150,12 @@ struct ElfSection
     u64 entry_size{0};
 };
 
-[[nodiscard]] Result<ElfSection> read_section(std::span<const std::byte> image, usize header_offset, bool elf64,
-                                              bool little_endian)
+[[nodiscard]] Result<ElfSection> read_section(
+    std::span<const std::byte> image,
+    usize header_offset,
+    bool elf64,
+    bool little_endian
+)
 {
     if (header_offset >= image.size())
     {
@@ -195,11 +199,15 @@ struct ElfSection
     {
         ++size;
     }
-    return {reinterpret_cast<const char *>(bytes.data() + offset), size};
+    return {reinterpret_cast<const char*>(bytes.data() + offset), size};
 }
 
-Status push_module_symbol(StaticVector<ModuleSymbol, max_module_symbols> &symbols, std::string_view name,
-                          ModuleSymbolBinding binding, uptr address = 0)
+Status push_module_symbol(
+    StaticVector<ModuleSymbol, max_module_symbols>& symbols,
+    std::string_view name,
+    ModuleSymbolBinding binding,
+    uptr address = 0
+)
 {
     if (name.empty())
     {
@@ -213,7 +221,7 @@ Status push_module_symbol(StaticVector<ModuleSymbol, max_module_symbols> &symbol
     return symbols.push_back(symbol);
 }
 
-Status push_module_parameter(ModuleImageInfo &info, std::string_view name, std::string_view value)
+Status push_module_parameter(ModuleImageInfo& info, std::string_view name, std::string_view value)
 {
     if (name.empty())
     {
@@ -231,7 +239,7 @@ Status push_module_parameter(ModuleImageInfo &info, std::string_view name, std::
     return info.parameters.push_back(parameter);
 }
 
-Status parse_parameter(ModuleImageInfo &info, std::string_view value)
+Status parse_parameter(ModuleImageInfo& info, std::string_view value)
 {
     const auto split = value.find(':');
     if (split == std::string_view::npos)
@@ -241,7 +249,7 @@ Status parse_parameter(ModuleImageInfo &info, std::string_view value)
     return push_module_parameter(info, value.substr(0, split), value.substr(split + 1));
 }
 
-Status parse_modinfo_entry(ModuleImageInfo &info, std::string_view entry)
+Status parse_modinfo_entry(ModuleImageInfo& info, std::string_view entry)
 {
     if (entry.empty())
     {
@@ -292,7 +300,7 @@ Status parse_modinfo_entry(ModuleImageInfo &info, std::string_view entry)
     return Status::success();
 }
 
-Status parse_modinfo_block(ModuleImageInfo &info, std::span<const std::byte> bytes)
+Status parse_modinfo_block(ModuleImageInfo& info, std::span<const std::byte> bytes)
 {
     usize cursor = 0;
     while (cursor < bytes.size())
@@ -307,7 +315,7 @@ Status parse_modinfo_block(ModuleImageInfo &info, std::span<const std::byte> byt
     return Status::success();
 }
 
-Status parse_okmod_line(ModuleImageInfo &info, std::string_view line)
+Status parse_okmod_line(ModuleImageInfo& info, std::string_view line)
 {
     if (line.empty() || line == "OKMOD")
     {
@@ -351,7 +359,7 @@ Status parse_okmod_line(ModuleImageInfo &info, std::string_view line)
     return Status::success();
 }
 
-Status assign_module_process_name(FixedString<sched::max_process_name> &out, std::string_view module_name)
+Status assign_module_process_name(FixedString<sched::max_process_name>& out, std::string_view module_name)
 {
     if (auto status = out.assign(kernel_module_process_prefix); !status.ok())
     {
@@ -383,7 +391,7 @@ Status ModuleSymbolRegistry::export_symbol(std::string_view name, uptr address)
     {
         return Status::invalid_argument("module symbol address is zero");
     }
-    for (const auto &symbol : symbols_)
+    for (const auto& symbol : symbols_)
     {
         if (symbol.name.view() == name)
         {
@@ -395,7 +403,7 @@ Status ModuleSymbolRegistry::export_symbol(std::string_view name, uptr address)
 
 Result<uptr> ModuleSymbolRegistry::resolve(std::string_view name) const
 {
-    for (const auto &symbol : symbols_)
+    for (const auto& symbol : symbols_)
     {
         if (symbol.name.view() == name)
         {
@@ -405,9 +413,9 @@ Result<uptr> ModuleSymbolRegistry::resolve(std::string_view name) const
     return Status::not_found("module symbol is not exported");
 }
 
-Status ModuleSymbolRegistry::resolve_imports(ModuleImageInfo &image) const
+Status ModuleSymbolRegistry::resolve_imports(ModuleImageInfo& image) const
 {
-    for (auto &symbol : image.imports)
+    for (auto& symbol : image.imports)
     {
         auto address = resolve(symbol.name.view());
         if (!address)
@@ -421,23 +429,27 @@ Status ModuleSymbolRegistry::resolve_imports(ModuleImageInfo &image) const
     return Status::success();
 }
 
-Result<ModuleImageInfo> ModuleImageLoader::parse(std::span<const std::byte> image,
-                                                 arch::Architecture fallback_architecture) const
+Result<ModuleImageInfo> ModuleImageLoader::parse(
+    std::span<const std::byte> image,
+    arch::Architecture fallback_architecture
+) const
 {
     if (image.size() >= 5 && starts_with(bytes_view(image), "OKMOD"))
     {
         return parse_okmod(image, fallback_architecture);
     }
-    if (image.size() >= 4 && byte_at(image, 0) == 0x7f && byte_at(image, 1) == static_cast<u8>('E') &&
-        byte_at(image, 2) == static_cast<u8>('L') && byte_at(image, 3) == static_cast<u8>('F'))
+    if (image.size() >= 4 && byte_at(image, 0) == 0x7f && byte_at(image, 1) == static_cast<u8>('E')
+        && byte_at(image, 2) == static_cast<u8>('L') && byte_at(image, 3) == static_cast<u8>('F'))
     {
         return parse_linux_ko(image, fallback_architecture);
     }
     return Status::invalid_argument("module image format is not recognized");
 }
 
-Result<ModuleImageInfo> ModuleImageLoader::parse_okmod(std::span<const std::byte> image,
-                                                       arch::Architecture fallback_architecture) const
+Result<ModuleImageInfo> ModuleImageLoader::parse_okmod(
+    std::span<const std::byte> image,
+    arch::Architecture fallback_architecture
+) const
 {
     const auto text = bytes_view(image);
     if (!starts_with(text, "OKMOD"))
@@ -480,11 +492,13 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_okmod(std::span<const std::byte
     return info;
 }
 
-Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::byte> image,
-                                                          arch::Architecture fallback_architecture) const
+Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(
+    std::span<const std::byte> image,
+    arch::Architecture fallback_architecture
+) const
 {
-    if (image.size() < 52 || byte_at(image, 0) != 0x7f || byte_at(image, 1) != static_cast<u8>('E') ||
-        byte_at(image, 2) != static_cast<u8>('L') || byte_at(image, 3) != static_cast<u8>('F'))
+    if (image.size() < 52 || byte_at(image, 0) != 0x7f || byte_at(image, 1) != static_cast<u8>('E')
+        || byte_at(image, 2) != static_cast<u8>('L') || byte_at(image, 3) != static_cast<u8>('F'))
     {
         return Status::invalid_argument("Linux module image is not ELF");
     }
@@ -503,8 +517,8 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::b
     const auto section_count = elf64 ? read_u16(image, 60, little_endian) : read_u16(image, 48, little_endian);
     const auto section_string_index = elf64 ? read_u16(image, 62, little_endian) : read_u16(image, 50, little_endian);
 
-    if (section_count == 0 || section_entry_size == 0 ||
-        section_header_offset + static_cast<u64>(section_entry_size) * section_count > image.size())
+    if (section_count == 0 || section_entry_size == 0
+        || section_header_offset + static_cast<u64>(section_entry_size) * section_count > image.size())
     {
         return Status::invalid_argument("ELF section table is invalid");
     }
@@ -522,10 +536,12 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::b
     bool has_string_section = false;
     if (section_string_index < section_count)
     {
-        auto section = read_section(image,
-                                    static_cast<usize>(section_header_offset) +
-                                        static_cast<usize>(section_string_index) * section_entry_size,
-                                    elf64, little_endian);
+        auto section = read_section(
+            image,
+            static_cast<usize>(section_header_offset) + static_cast<usize>(section_string_index) * section_entry_size,
+            elf64,
+            little_endian
+        );
         if (!section)
         {
             return section.status();
@@ -543,8 +559,12 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::b
 
     for (usize i = 0; i < section_count; ++i)
     {
-        auto section = read_section(image, static_cast<usize>(section_header_offset) + i * section_entry_size, elf64,
-                                    little_endian);
+        auto section = read_section(
+            image,
+            static_cast<usize>(section_header_offset) + i * section_entry_size,
+            elf64,
+            little_endian
+        );
         if (!section)
         {
             return section.status();
@@ -559,7 +579,9 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::b
         {
             info.has_modinfo = true;
             if (auto status = parse_modinfo_block(
-                    info, image.subspan(static_cast<usize>(current.offset), static_cast<usize>(current.size)));
+                    info,
+                    image.subspan(static_cast<usize>(current.offset), static_cast<usize>(current.size))
+                );
                 !status.ok())
             {
                 return status;
@@ -606,13 +628,13 @@ Result<ModuleImageInfo> ModuleImageLoader::parse_linux_ko(std::span<const std::b
     return info;
 }
 
-Status ServiceRegistry::register_service(std::string_view service_id, void *service)
+Status ServiceRegistry::register_service(std::string_view service_id, void* service)
 {
     if (service_id.empty() || service == nullptr)
     {
         return Status::invalid_argument("invalid service registration");
     }
-    for (const auto &entry : services_)
+    for (const auto& entry : services_)
     {
         if (entry.service_id == service_id)
         {
@@ -622,9 +644,9 @@ Status ServiceRegistry::register_service(std::string_view service_id, void *serv
     return services_.push_back(Entry{.service_id = service_id, .service = service});
 }
 
-void *ServiceRegistry::query_raw(std::string_view service_id) const
+void* ServiceRegistry::query_raw(std::string_view service_id) const
 {
-    for (const auto &entry : services_)
+    for (const auto& entry : services_)
     {
         if (entry.service_id == service_id)
         {
@@ -634,9 +656,12 @@ void *ServiceRegistry::query_raw(std::string_view service_id) const
     return nullptr;
 }
 
-Status ModuleManager::register_module(KernelModule &module)
+Status ModuleManager::register_module(KernelModule& module)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
     const auto manifest = module.manifest();
     if (manifest.name.empty())
     {
@@ -655,10 +680,17 @@ Status ModuleManager::register_module(KernelModule &module)
     return modules_.push_back(&module);
 }
 
-Status ModuleManager::bind_kernel_process(sched::Scheduler &scheduler, arch::ArchOperations &arch, uptr entry,
-                                          uptr stack)
+Status ModuleManager::bind_kernel_process(
+    sched::Scheduler& scheduler,
+    arch::ArchOperations& arch,
+    uptr entry,
+    uptr stack
+)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
     if (entry == 0 || stack == 0)
     {
         return Status::invalid_argument("kernel module process context is invalid");
@@ -675,7 +707,7 @@ Status ModuleManager::bind_kernel_process(sched::Scheduler &scheduler, arch::Arc
 
 Result<sched::ProcessId> ModuleManager::ensure_kernel_process()
 {
-    for (const auto &record : module_processes_)
+    for (const auto& record : module_processes_)
     {
         if (kernel_process_scheduler_ != nullptr && kernel_process_scheduler_->find(record.pid) != nullptr)
         {
@@ -685,14 +717,14 @@ Result<sched::ProcessId> ModuleManager::ensure_kernel_process()
     return Status::not_initialized("kernel module process requires a module manifest");
 }
 
-Result<sched::ProcessId> ModuleManager::ensure_kernel_process(KernelModule &module)
+Result<sched::ProcessId> ModuleManager::ensure_kernel_process(KernelModule& module)
 {
     const auto manifest = module.manifest();
-    ModuleProcessRecord *existing_record = nullptr;
+    ModuleProcessRecord* existing_record = nullptr;
     usize slot = module_processes_.size();
     for (usize i = 0; i < module_processes_.size(); ++i)
     {
-        auto &record = module_processes_[i];
+        auto& record = module_processes_[i];
         if (record.module_name.view() != manifest.name)
         {
             continue;
@@ -736,16 +768,19 @@ Result<sched::ProcessId> ModuleManager::ensure_kernel_process(KernelModule &modu
     }
     const auto context = kernel_process_arch_->make_kernel_context(
         kernel_process_entry_ + static_cast<uptr>(slot) * module_entry_stride,
-        kernel_process_stack_ + static_cast<uptr>(slot) * module_stack_stride);
-    auto process = kernel_process_scheduler_->spawn(sched::ScheduleRequest{
-        .name = process_name.view(),
-        .initial_context = context,
-        .priority = sched::scheduler_default_priority,
-        .cpu_affinity_mask = sched::cpu_affinity_any,
-        .credentials = user::kernel_credentials(),
-        .background = true,
-        .cpu_accounting = sched::ProcessCpuAccounting::passive,
-    });
+        kernel_process_stack_ + static_cast<uptr>(slot) * module_stack_stride
+    );
+    auto process = kernel_process_scheduler_->spawn(
+        sched::ScheduleRequest{
+            .name = process_name.view(),
+            .initial_context = context,
+            .priority = sched::scheduler_default_priority,
+            .cpu_affinity_mask = sched::cpu_affinity_any,
+            .credentials = user::kernel_credentials(),
+            .background = true,
+            .cpu_accounting = sched::ProcessCpuAccounting::passive,
+        }
+    );
     if (!process)
     {
         return process.status();
@@ -779,7 +814,7 @@ Status ModuleManager::ensure_kernel_process_threads(sched::ProcessId pid, Module
     {
         return Status::not_initialized("kernel module process is not bound to a scheduler");
     }
-    auto *process = kernel_process_scheduler_->find(pid);
+    auto* process = kernel_process_scheduler_->find(pid);
     if (process == nullptr)
     {
         return Status::not_found("kernel module process not found");
@@ -790,10 +825,11 @@ Status ModuleManager::ensure_kernel_process_threads(sched::ProcessId pid, Module
     {
         const auto worker = process->record_count();
         const auto context = kernel_process_arch_->make_kernel_context(
-            kernel_process_entry_ + static_cast<uptr>(slot) * module_entry_stride +
-                static_cast<uptr>(worker) * module_thread_entry_stride,
-            kernel_process_stack_ + static_cast<uptr>(slot) * module_stack_stride +
-                static_cast<uptr>(worker) * module_thread_stack_stride);
+            kernel_process_entry_ + static_cast<uptr>(slot) * module_entry_stride
+                + static_cast<uptr>(worker) * module_thread_entry_stride,
+            kernel_process_stack_ + static_cast<uptr>(slot) * module_stack_stride
+                + static_cast<uptr>(worker) * module_thread_stack_stride
+        );
         auto thread = kernel_process_scheduler_->create_thread(pid, context);
         if (!thread)
         {
@@ -808,9 +844,9 @@ Status ModuleManager::ensure_kernel_process_threads(sched::ProcessId pid, Module
     return Status::success();
 }
 
-KernelModule *ModuleManager::find(std::string_view name) const
+KernelModule* ModuleManager::find(std::string_view name) const
 {
-    for (auto *module : modules_)
+    for (auto* module : modules_)
     {
         if (module->manifest().name == name)
         {
@@ -823,7 +859,7 @@ KernelModule *ModuleManager::find(std::string_view name) const
 usize ModuleManager::failed_count() const
 {
     usize count = 0;
-    for (auto *module : modules_)
+    for (auto* module : modules_)
     {
         if (module->state() == ModuleState::failed)
         {
@@ -845,10 +881,10 @@ Result<usize> ModuleManager::index_of(std::string_view name) const
     return Status::not_found("module dependency is missing");
 }
 
-Status ModuleManager::check_dependencies(KernelModule &module) const
+Status ModuleManager::check_dependencies(KernelModule& module) const
 {
     const auto manifest = module.manifest();
-    for (const auto &dependency : manifest.dependencies)
+    for (const auto& dependency : manifest.dependencies)
     {
         if (!dependency.required)
         {
@@ -862,7 +898,7 @@ Status ModuleManager::check_dependencies(KernelModule &module) const
     return Status::success();
 }
 
-Status ModuleManager::validate_manifest(KernelModule &module) const
+Status ModuleManager::validate_manifest(KernelModule& module) const
 {
     const auto manifest = module.manifest();
     if (manifest.abi_version != kernel_module_abi_version)
@@ -875,28 +911,28 @@ Status ModuleManager::validate_manifest(KernelModule &module) const
     }
     const auto worker_budget =
         manifest.resources.max_threads == 0 ? static_cast<usize>(1) : manifest.resources.max_threads;
-    if (manifest.threading == ModuleThreading::per_cpu && manifest.resources.max_threads != 0 &&
-        kernel_process_scheduler_ != nullptr && kernel_process_scheduler_->cpu_count() > worker_budget)
+    if (manifest.threading == ModuleThreading::per_cpu && manifest.resources.max_threads != 0
+        && kernel_process_scheduler_ != nullptr && kernel_process_scheduler_->cpu_count() > worker_budget)
     {
         return Status::overflow("module thread budget is below per-CPU worker count");
     }
-    if (manifest.execution == ModuleExecution::kernel_process &&
-        (manifest.capability_mask & module_capability_bit(ModuleCapability::owns_kernel_process)) == 0)
+    if (manifest.execution == ModuleExecution::kernel_process
+        && (manifest.capability_mask & module_capability_bit(ModuleCapability::owns_kernel_process)) == 0)
     {
         return Status::denied("kernel-process module is missing its process capability");
     }
-    if (!manifest.exported_services.empty() &&
-        (manifest.capability_mask & module_capability_bit(ModuleCapability::exports_services)) == 0)
+    if (!manifest.exported_services.empty()
+        && (manifest.capability_mask & module_capability_bit(ModuleCapability::exports_services)) == 0)
     {
         return Status::denied("service-exporting module is missing its service capability");
     }
-    if (!manifest.required_services.empty() &&
-        (manifest.capability_mask & module_capability_bit(ModuleCapability::requires_services)) == 0)
+    if (!manifest.required_services.empty()
+        && (manifest.capability_mask & module_capability_bit(ModuleCapability::requires_services)) == 0)
     {
         return Status::denied("service-consuming module is missing its service capability");
     }
-    if (manifest.threading == ModuleThreading::per_cpu &&
-        (manifest.capability_mask & module_capability_bit(ModuleCapability::uses_per_cpu_workers)) == 0)
+    if (manifest.threading == ModuleThreading::per_cpu
+        && (manifest.capability_mask & module_capability_bit(ModuleCapability::uses_per_cpu_workers)) == 0)
     {
         return Status::denied("per-CPU module is missing its worker capability");
     }
@@ -921,7 +957,7 @@ Status ModuleManager::visit(usize index)
 
     visit_state_[index] = VisitState::visiting;
     const auto manifest = modules_[index]->manifest();
-    for (const auto &dependency : manifest.dependencies)
+    for (const auto& dependency : manifest.dependencies)
     {
         if (!dependency.required)
         {
@@ -991,7 +1027,7 @@ Status ModuleManager::sort_modules()
     return Status::success();
 }
 
-Status ModuleManager::check_required_services(KernelModule &module) const
+Status ModuleManager::check_required_services(KernelModule& module) const
 {
     const auto manifest = module.manifest();
     for (const auto service_id : manifest.required_services)
@@ -1005,12 +1041,12 @@ Status ModuleManager::check_required_services(KernelModule &module) const
     return Status::success();
 }
 
-Status ModuleManager::publish_services(KernelModule &module)
+Status ModuleManager::publish_services(KernelModule& module)
 {
     const auto manifest = module.manifest();
     for (const auto service_id : manifest.exported_services)
     {
-        auto *provider = module.service(service_id);
+        auto* provider = module.service(service_id);
         if (provider == nullptr)
         {
             module.fail("module service provider is null");
@@ -1029,9 +1065,9 @@ Status ModuleManager::publish_services(KernelModule &module)
     return Status::success();
 }
 
-bool ModuleManager::started_order_contains(const KernelModule &module) const
+bool ModuleManager::started_order_contains(const KernelModule& module) const
 {
-    for (const auto *started : started_order_)
+    for (const auto* started : started_order_)
     {
         if (started == &module)
         {
@@ -1041,7 +1077,7 @@ bool ModuleManager::started_order_contains(const KernelModule &module) const
     return false;
 }
 
-Status ModuleManager::record_started(KernelModule &module)
+Status ModuleManager::record_started(KernelModule& module)
 {
     if (started_order_contains(module))
     {
@@ -1050,7 +1086,7 @@ Status ModuleManager::record_started(KernelModule &module)
     return started_order_.push_back(&module);
 }
 
-Status ModuleManager::transition(KernelModule &module, ModuleState next, Status status)
+Status ModuleManager::transition(KernelModule& module, ModuleState next, Status status)
 {
     if (!status.ok())
     {
@@ -1061,9 +1097,12 @@ Status ModuleManager::transition(KernelModule &module, ModuleState next, Status 
     return Status::success();
 }
 
-Status ModuleManager::start_module(KernelModule &module)
+Status ModuleManager::start_module(KernelModule& module)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
     module.clear_failure();
     const auto manifest = module.manifest();
     if (auto status = validate_manifest(module); !status.ok())
@@ -1120,7 +1159,10 @@ Status ModuleManager::start_module(KernelModule &module)
 
 Status ModuleManager::start_all()
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
     if (auto status = sort_modules(); !status.ok())
     {
         return status;
@@ -1140,8 +1182,11 @@ Status ModuleManager::start_all()
 
 Status ModuleManager::start_registered_module(std::string_view name)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
-    auto *module = find(name);
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
+    auto* module = find(name);
     if (module == nullptr)
     {
         return Status::not_found("module is not registered");
@@ -1151,8 +1196,11 @@ Status ModuleManager::start_registered_module(std::string_view name)
 
 Status ModuleManager::restart_module(std::string_view name)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
-    auto *module = find(name);
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
+    auto* module = find(name);
     if (module == nullptr)
     {
         return Status::not_found("module is not registered");
@@ -1178,9 +1226,12 @@ Status ModuleManager::restart_module(std::string_view name)
     return Status::success();
 }
 
-Status ModuleManager::supervise_kernel_processes(StaticVector<ModuleProcessRestart, max_kernel_modules> &restarts)
+Status ModuleManager::supervise_kernel_processes(StaticVector<ModuleProcessRestart, max_kernel_modules>& restarts)
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
     restarts.clear();
     if (kernel_process_scheduler_ == nullptr || kernel_process_arch_ == nullptr)
     {
@@ -1189,19 +1240,19 @@ Status ModuleManager::supervise_kernel_processes(StaticVector<ModuleProcessResta
 
     for (usize i = 0; i < module_processes_.size(); ++i)
     {
-        auto &record = module_processes_[i];
+        auto& record = module_processes_[i];
         if (record.pid != 0 && kernel_process_scheduler_->find(record.pid) != nullptr)
         {
             continue;
         }
-        auto *module = find(record.module_name.view());
+        auto* module = find(record.module_name.view());
         if (module == nullptr || module->state() != ModuleState::started)
         {
             continue;
         }
         const auto manifest = module->manifest();
-        if (manifest.restart_policy == ModuleRestartPolicy::never ||
-            manifest.restart_policy == ModuleRestartPolicy::manual)
+        if (manifest.restart_policy == ModuleRestartPolicy::never
+            || manifest.restart_policy == ModuleRestartPolicy::manual)
         {
             continue;
         }
@@ -1229,7 +1280,7 @@ Status ModuleManager::stop_all()
 {
     for (usize i = started_order_.size(); i != 0; --i)
     {
-        auto &module = *started_order_[i - 1];
+        auto& module = *started_order_[i - 1];
         if (auto status = transition(module, ModuleState::stopped, module.stop()); !status.ok())
         {
             return status;
@@ -1242,7 +1293,7 @@ Status ModuleManager::shutdown_all()
 {
     for (usize i = started_order_.size(); i != 0; --i)
     {
-        auto &module = *started_order_[i - 1];
+        auto& module = *started_order_[i - 1];
         if (auto status = module.shutdown(); !status.ok())
         {
             module.fail(status.message());
@@ -1256,18 +1307,18 @@ std::string_view module_state_name(ModuleState state)
 {
     switch (state)
     {
-    case ModuleState::created:
-        return "created";
-    case ModuleState::probed:
-        return "probed";
-    case ModuleState::initialized:
-        return "initialized";
-    case ModuleState::started:
-        return "started";
-    case ModuleState::stopped:
-        return "stopped";
-    case ModuleState::failed:
-        return "failed";
+        case ModuleState::created:
+            return "created";
+        case ModuleState::probed:
+            return "probed";
+        case ModuleState::initialized:
+            return "initialized";
+        case ModuleState::started:
+            return "started";
+        case ModuleState::stopped:
+            return "stopped";
+        case ModuleState::failed:
+            return "failed";
     }
     return "unknown";
 }
@@ -1276,28 +1327,40 @@ std::string_view module_execution_name(ModuleExecution execution)
 {
     switch (execution)
     {
-    case ModuleExecution::inline_core:
-        return "inline-core";
-    case ModuleExecution::kernel_process:
-        return "kernel-process";
+        case ModuleExecution::inline_core:
+            return "inline-core";
+        case ModuleExecution::kernel_process:
+            return "kernel-process";
     }
     return "unknown";
 }
 
 Status ModuleManager::shutdown_preflight() const
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission is closed");
-    for (auto *module : modules_)
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission is closed");
+    }
+    for (auto* module : modules_)
     {
         if (!module || module->state() == ModuleState::failed)
+        {
             return Status::io_error("failed module prevents clean producer retirement");
-        if (auto status = module->shutdown_preflight(); !status) return status;
+        }
+        if (auto status = module->shutdown_preflight(); !status)
+        {
+            return status;
+        }
     }
     return {};
 }
+
 Status ModuleManager::close_shutdown_admission()
 {
-    if (shutdown_admission_closed_) return Status::denied("module shutdown admission was already closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("module shutdown admission was already closed");
+    }
     shutdown_admission_closed_ = true;
     return {};
 }

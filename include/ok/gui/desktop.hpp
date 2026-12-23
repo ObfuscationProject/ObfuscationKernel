@@ -72,21 +72,25 @@ struct DesktopWindowRequest
 
 class GuiDesktopService final
 {
-  public:
+public:
     [[nodiscard]] std::string_view service_id() const
     {
         return gui_desktop_service_id;
     }
-    Status bind(GuiCompositor &compositor, DesktopBackend backend = DesktopBackend::kernel_compositor);
+
+    Status bind(GuiCompositor& compositor, DesktopBackend backend = DesktopBackend::kernel_compositor);
     Status unbind();
+
     [[nodiscard]] bool bound() const
     {
         return compositor_ != nullptr;
     }
+
     [[nodiscard]] DesktopBackend backend() const
     {
         return backend_;
     }
+
     Result<SurfaceId> open_window(DesktopWindowRequest request);
     Status close_window(SurfaceId id);
     Status focus_window(SurfaceId id);
@@ -96,42 +100,49 @@ class GuiDesktopService final
     Status configure_scanout(GuiScanout scanout);
     Result<SharedBufferId> allocate_shared_buffer(usize size);
     Status release_shared_buffer(SharedBufferId id);
-    Result<GuiSharedBuffer *> shared_buffer(SharedBufferId id);
-    Result<const GuiSharedBuffer *> shared_buffer(SharedBufferId id) const;
+    Result<GuiSharedBuffer*> shared_buffer(SharedBufferId id);
+    Result<const GuiSharedBuffer*> shared_buffer(SharedBufferId id) const;
     Status set_cursor(GuiCursorState cursor);
     Status write_clipboard(std::string_view text);
+
     [[nodiscard]] std::string_view clipboard_text() const
     {
         return clipboard_.view();
     }
+
     [[nodiscard]] GuiScanout scanout() const
     {
         return scanout_;
     }
+
     [[nodiscard]] GuiCursorState cursor() const
     {
         return cursor_;
     }
+
     [[nodiscard]] SurfaceId active_window() const;
     [[nodiscard]] usize window_count() const;
+
     [[nodiscard]] usize routed_key_count() const
     {
         return routed_key_count_;
     }
+
     [[nodiscard]] usize routed_input_count() const
     {
         return routed_input_count_;
     }
+
     [[nodiscard]] usize shared_buffer_count() const
     {
         return shared_buffer_count_;
     }
 
-  private:
-    [[nodiscard]] Result<GuiCompositor *> compositor();
-    [[nodiscard]] Result<const GuiCompositor *> compositor() const;
+private:
+    [[nodiscard]] Result<GuiCompositor*> compositor();
+    [[nodiscard]] Result<const GuiCompositor*> compositor() const;
 
-    GuiCompositor *compositor_{nullptr};
+    GuiCompositor* compositor_{nullptr};
     DesktopBackend backend_{DesktopBackend::kernel_compositor};
     usize routed_key_count_{0};
     usize routed_input_count_{0};

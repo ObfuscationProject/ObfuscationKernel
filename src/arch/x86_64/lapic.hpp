@@ -40,9 +40,9 @@ inline constexpr u32 software_enable = 0x100;
 inline constexpr u32 timer_periodic = 1u << 17;
 inline constexpr u32 delivery_pending = 1u << 12;
 
-inline volatile u32 &reg(Register offset) noexcept
+inline volatile u32& reg(Register offset) noexcept
 {
-    return *reinterpret_cast<volatile u32 *>(base + offset);
+    return *reinterpret_cast<volatile u32*>(base + offset);
 }
 
 // Not for spurious interrupts, which set no in-service bit.

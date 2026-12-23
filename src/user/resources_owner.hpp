@@ -9,13 +9,22 @@ namespace ok::user
 // mprotect or brk replaces only the caller's own space. Any other process is
 // found by a scan of the process slots, which needs the kernel lock or the
 // task table (spec 3.2 (c); SchedulerState::processes checks it).
-[[nodiscard]] inline const sched::ProcessControlBlock *resources_owner(const sched::SchedulerState &scheduler,
-                                                                      const sched::ProcessResources &resources)
+[[nodiscard]] inline const sched::ProcessControlBlock* resources_owner(
+    const sched::SchedulerState& scheduler,
+    const sched::ProcessResources& resources
+)
 {
-    if (const auto *own = scheduler.own_slot(scheduler.current_pid()); own && &own->process->resources() == &resources)
+    if (const auto* own = scheduler.own_slot(scheduler.current_pid()); own && &own->process->resources() == &resources)
+    {
         return own->process;
-    for (const auto &process : scheduler.processes())
-        if (&process.resources() == &resources) return &process;
+    }
+    for (const auto& process : scheduler.processes())
+    {
+        if (&process.resources() == &resources)
+        {
+            return &process;
+        }
+    }
     return nullptr;
 }
 } // namespace ok::user

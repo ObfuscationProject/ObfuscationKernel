@@ -38,20 +38,14 @@ enum class VirtioInputKind : u8
 inline char map_linux_key_code(u16 code, bool shifted, bool control = false)
 {
     constexpr char normal[] = {
-        0, 0, '1', '2', '3', '4', '5', '6', '7', '8',
-        '9', '0', '-', '=', '\b', '\t', 'q', 'w', 'e', 'r',
-        't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-        'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';',
-        '\'', '`', 0, '\\', 'z', 'x', 'c', 'v', 'b', 'n',
-        'm', ',', '.', '/', 0, '*', 0, ' ',
+        0,    0,   '1', '2',  '3', '4', '5', '6', '7',  '8', '9', '0', '-', '=', '\b', '\t', 'q', 'w', 'e', 'r',
+        't',  'y', 'u', 'i',  'o', 'p', '[', ']', '\n', 0,   'a', 's', 'd', 'f', 'g',  'h',  'j', 'k', 'l', ';',
+        '\'', '`', 0,   '\\', 'z', 'x', 'c', 'v', 'b',  'n', 'm', ',', '.', '/', 0,    '*',  0,   ' ',
     };
     constexpr char shifted_map[] = {
-        0, 0, '!', '@', '#', '$', '%', '^', '&', '*',
-        '(', ')', '_', '+', '\b', '\t', 'Q', 'W', 'E', 'R',
-        'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
-        'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':',
-        '"', '~', 0, '|', 'Z', 'X', 'C', 'V', 'B', 'N',
-        'M', '<', '>', '?', 0, '*', 0, ' ',
+        0,   0,   '!', '@', '#', '$', '%', '^', '&',  '*', '(', ')', '_', '+', '\b', '\t', 'Q', 'W', 'E', 'R',
+        'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A', 'S', 'D', 'F', 'G',  'H',  'J', 'K', 'L', ':',
+        '"', '~', 0,   '|', 'Z', 'X', 'C', 'V', 'B',  'N', 'M', '<', '>', '?', 0,    '*',  0,   ' ',
     };
     if (code >= sizeof(normal))
     {
@@ -66,18 +60,18 @@ inline char map_linux_key_code(u16 code, bool shifted, bool control = false)
         }
         switch (value)
         {
-        case '[':
-            return 0x1b;
-        case '\\':
-            return 0x1c;
-        case ']':
-            return 0x1d;
-        case '^':
-            return 0x1e;
-        case '_':
-            return 0x1f;
-        default:
-            return 0;
+            case '[':
+                return 0x1b;
+            case '\\':
+                return 0x1c;
+            case ']':
+                return 0x1d;
+            case '^':
+                return 0x1e;
+            case '_':
+                return 0x1f;
+            default:
+                return 0;
         }
     }
     return shifted ? shifted_map[code] : normal[code];
@@ -85,8 +79,8 @@ inline char map_linux_key_code(u16 code, bool shifted, bool control = false)
 
 class VirtioInputDevice final
 {
-  public:
-    bool initialize(const uptr *bases, usize base_count, VirtioInputKind kind)
+public:
+    bool initialize(const uptr* bases, usize base_count, VirtioInputKind kind)
     {
         if (initialized_)
         {
@@ -98,8 +92,8 @@ class VirtioInputDevice final
         for (usize i = 0; i < base_count; ++i)
         {
             const auto base = bases[i];
-            if (read32(base + magic_value) != virtio_magic || read32(base + version) == 0 ||
-                read32(base + device_id) != input_device_id)
+            if (read32(base + magic_value) != virtio_magic || read32(base + version) == 0
+                || read32(base + device_id) != input_device_id)
             {
                 continue;
             }
@@ -128,14 +122,17 @@ class VirtioInputDevice final
     {
         return ready_ ? base_ : 0;
     }
+
     // Interrupt bottom half: clears the transport's interrupt status.
     void acknowledge()
     {
         if (ready_)
+        {
             write32(base_ + interrupt_ack, read32(base_ + interrupt_status));
+        }
     }
 
-    bool poll(VirtioInputEvent &event)
+    bool poll(VirtioInputEvent& event)
     {
         if (!ready_)
         {
@@ -154,7 +151,7 @@ class VirtioInputDevice final
         return true;
     }
 
-  private:
+private:
     static constexpr usize queue_size = 16;
     static constexpr uptr magic_value = 0x000;
     static constexpr uptr version = 0x004;
@@ -228,19 +225,19 @@ class VirtioInputDevice final
     static constexpr usize legacy_descriptor_offset = 0;
     static constexpr usize legacy_available_offset = sizeof(Descriptor) * queue_size;
     static constexpr usize legacy_used_offset =
-        ((legacy_available_offset + sizeof(AvailableRing) + legacy_queue_align - 1) / legacy_queue_align) *
-        legacy_queue_align;
+        ((legacy_available_offset + sizeof(AvailableRing) + legacy_queue_align - 1) / legacy_queue_align)
+        * legacy_queue_align;
     static constexpr usize legacy_queue_size =
         ((legacy_used_offset + sizeof(UsedRing) + legacy_queue_align - 1) / legacy_queue_align) * legacy_queue_align;
 
-    static volatile u32 &mmio32(uptr address)
+    static volatile u32& mmio32(uptr address)
     {
-        return *reinterpret_cast<volatile u32 *>(address);
+        return *reinterpret_cast<volatile u32*>(address);
     }
 
-    static volatile u8 &mmio8(uptr address)
+    static volatile u8& mmio8(uptr address)
     {
-        return *reinterpret_cast<volatile u8 *>(address);
+        return *reinterpret_cast<volatile u8*>(address);
     }
 
     static u8 read8(uptr address)
@@ -286,10 +283,10 @@ class VirtioInputDevice final
 
     static bool matches_kind(uptr base, VirtioInputKind kind)
     {
-        const bool has_keyboard_key = event_bit_supported(base, input_event_key, input_key_a) ||
-                                      event_bit_supported(base, input_event_key, input_key_enter);
-        const bool has_relative_motion = event_bit_supported(base, input_event_relative, input_relative_x) ||
-                                         event_bit_supported(base, input_event_relative, input_relative_y);
+        const bool has_keyboard_key = event_bit_supported(base, input_event_key, input_key_a)
+                                      || event_bit_supported(base, input_event_key, input_key_enter);
+        const bool has_relative_motion = event_bit_supported(base, input_event_relative, input_relative_x)
+                                         || event_bit_supported(base, input_event_relative, input_relative_y);
         const bool has_mouse_button = event_bit_supported(base, input_event_key, input_button_left);
         if (kind == VirtioInputKind::keyboard)
         {
@@ -298,7 +295,7 @@ class VirtioInputDevice final
         return has_relative_motion || has_mouse_button;
     }
 
-    static uptr fallback_base(const uptr *input_bases, usize input_count, VirtioInputKind kind)
+    static uptr fallback_base(const uptr* input_bases, usize input_count, VirtioInputKind kind)
     {
         if (input_count == 0)
         {
@@ -370,13 +367,13 @@ class VirtioInputDevice final
     {
         if (legacy_)
         {
-            for (auto &byte : legacy_queue_)
+            for (auto& byte : legacy_queue_)
             {
                 byte = 0;
             }
-            descriptors_ = reinterpret_cast<Descriptor *>(legacy_queue_ + legacy_descriptor_offset);
-            available_ = reinterpret_cast<AvailableRing *>(legacy_queue_ + legacy_available_offset);
-            used_ = reinterpret_cast<UsedRing *>(legacy_queue_ + legacy_used_offset);
+            descriptors_ = reinterpret_cast<Descriptor*>(legacy_queue_ + legacy_descriptor_offset);
+            available_ = reinterpret_cast<AvailableRing*>(legacy_queue_ + legacy_available_offset);
+            used_ = reinterpret_cast<UsedRing*>(legacy_queue_ + legacy_used_offset);
         }
         else
         {
@@ -425,9 +422,9 @@ class VirtioInputDevice final
     alignas(16) AvailableRing available_storage_{};
     alignas(16) UsedRing used_storage_{};
     alignas(4096) u8 legacy_queue_[legacy_queue_size]{};
-    Descriptor *descriptors_{descriptors_storage_};
-    AvailableRing *available_{&available_storage_};
-    UsedRing *used_{&used_storage_};
+    Descriptor* descriptors_{descriptors_storage_};
+    AvailableRing* available_{&available_storage_};
+    UsedRing* used_{&used_storage_};
     alignas(16) VirtioInputEvent events_[queue_size]{};
 };
 

@@ -72,7 +72,7 @@ void NativeInstructions<Architecture::rv64>::restore_interrupts(uptr saved) noex
 u32 NativeInstructions<Architecture::rv64>::cpu_index() noexcept
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__riscv)
-    const uptr *block;
+    const uptr* block;
     asm("mv %0, tp" : "=r"(block));
     return block != nullptr ? static_cast<u32>(*block) : 0;
 #else

@@ -1,13 +1,12 @@
 #include "ok/apps/shell.hpp"
-
 #include "ok/core/kernel.hpp"
 #include "shell_private.hpp"
 
 namespace ok
 {
 
-using shell_detail::first_word;
 using shell_detail::after_first_word;
+using shell_detail::first_word;
 using shell_detail::trim;
 
 Status KernelDebugShell::command_task_manager(std::string_view args)

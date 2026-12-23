@@ -7,21 +7,21 @@
 // check at the dispatch acquire of siblings whose step runs without the
 // kernel lock, and the housekeeping turn's exclusion. Host threads stand in for
 // CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
+#include "../../src/user/runtime/step_lock.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "race_coverage.hpp"
-#include "../../src/user/runtime/step_lock.hpp"
 
 #include <array>
 #include <atomic>
-#include <utility>
-#include <string_view>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(OK_HOSTED_LOCK_MODEL)
@@ -30,18 +30,19 @@
 
 using namespace ok;
 using namespace ok::sched;
+
 namespace
 {
 std::atomic<usize> checks{};
-#define CHECK(condition)                                                                                              \
-    do                                                                                                                \
-    {                                                                                                                 \
-        checks.fetch_add(1, std::memory_order_relaxed);                                                               \
-        if (!static_cast<bool>(condition))                                                                            \
-        {                                                                                                             \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                      \
-            std::abort();                                                                                             \
-        }                                                                                                             \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        checks.fetch_add(1, std::memory_order_relaxed);                                                                \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 constexpr usize cpus = 4;
@@ -50,7 +51,7 @@ using Outcome = SchedulerState::ClaimOutcome;
 struct Fixture
 {
     std::unique_ptr<Scheduler> owned{std::make_unique<Scheduler>()};
-    Scheduler &scheduler{*owned};
+    Scheduler& scheduler{*owned};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(0x1000, 0x8000)};
 
     Fixture()
@@ -59,6 +60,7 @@ struct Fixture
         CHECK(scheduler.set_online_cpus((1u << cpus) - 1));
         scheduler.set_native_userland(true);
     }
+
     ProcessId process()
     {
         auto pid = scheduler.create_user_process("group", context);
@@ -67,27 +69,39 @@ struct Fixture
         CHECK(scheduler.set_runnable(pid.value()));
         return pid.value();
     }
+
     ThreadId add_thread(ProcessId pid)
     {
-        auto tid = scheduler.create_thread_prepared(pid, context, [](ThreadControlBlock &created) {
-            created.native_active = true;
-            return Status::success();
-        });
+        auto tid = scheduler.create_thread_prepared(
+            pid,
+            context,
+            [](ThreadControlBlock& created)
+            {
+                created.native_active = true;
+                return Status::success();
+            }
+        );
         CHECK(tid);
         return tid.value();
     }
-    ThreadControlBlock &thread(ProcessId pid, ThreadId tid = 0)
+
+    ThreadControlBlock& thread(ProcessId pid, ThreadId tid = 0)
     {
-        auto *found = scheduler.find_thread(pid, tid ? tid : pid);
+        auto* found = scheduler.find_thread(pid, tid ? tid : pid);
         CHECK(found);
         return *found;
     }
+
     usize entries(ProcessId pid, ThreadId tid) const
     {
         usize count = 0;
-        for (smp::CpuId cpu = 0; cpu < cpus; ++cpu) count += scheduler.queued_on(cpu, {pid, tid});
+        for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
+        {
+            count += scheduler.queued_on(cpu, {pid, tid});
+        }
         return count;
     }
+
     // Picks on `cpu` until `tid` of `pid` runs there (other entries go back).
     void run(smp::CpuId cpu, ProcessId pid, ThreadId tid)
     {
@@ -95,11 +109,18 @@ struct Fixture
         for (usize attempt = 0; attempt < 64; ++attempt)
         {
             const auto picked = scheduler.pick(cpu);
-            if (picked && picked->ref == (ThreadRef{pid, tid})) return;
-            if (picked) scheduler.put_prev(cpu);
+            if (picked && picked->ref == (ThreadRef{pid, tid}))
+            {
+                return;
+            }
+            if (picked)
+            {
+                scheduler.put_prev(cpu);
+            }
         }
         CHECK(!"thread not picked");
     }
+
     // Parks the thread `cpu` runs in a wait and returns its ticket.
     WaitTicket park(smp::CpuId cpu, ThreadWaitReason reason, u64 key)
     {
@@ -113,7 +134,10 @@ struct Fixture
 
 void expect_clean_checks()
 {
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu) CHECK(smp::lock_violation_count(cpu) == 0);
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        CHECK(smp::lock_violation_count(cpu) == 0);
+    }
     CHECK(smp::check_total(smp::KernelCheck::queue) == 0);
     CHECK(smp::check_total(smp::KernelCheck::pin) == 0);
     CHECK(smp::check_total(smp::KernelCheck::audit_repairs) == 0);
@@ -125,26 +149,49 @@ void expect_clean_checks()
 // interrupt service, the host clock. Counts the waits that released the lock.
 struct ModelHost
 {
-    std::atomic<usize> *released{};
-    bool kernel_lock_held() const { return smp::kernel_lock.owned_by_current_cpu(); }
+    std::atomic<usize>* released{};
+
+    bool kernel_lock_held() const
+    {
+        return smp::kernel_lock.owned_by_current_cpu();
+    }
+
     void release_kernel_lock()
     {
-        if (released) released->fetch_add(1, std::memory_order_relaxed);
+        if (released)
+        {
+            released->fetch_add(1, std::memory_order_relaxed);
+        }
         smp::bkl_unlock();
     }
-    void retake_kernel_lock() { smp::bkl_lock(); }
-    void serve() { std::this_thread::yield(); }
+
+    void retake_kernel_lock()
+    {
+        smp::bkl_lock();
+    }
+
+    void serve()
+    {
+        std::this_thread::yield();
+    }
+
     u64 now_ns() const
     {
-        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch())
-                                    .count());
+        return static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count()
+        );
     }
 };
+
 static_assert(QuiesceHost<ModelHost>);
 
-Scheduler *frozen_scheduler{};
-bool model_frozen(u64 pid) noexcept { return frozen_scheduler && frozen_scheduler->frozen(pid); }
+Scheduler* frozen_scheduler{};
+
+bool model_frozen(u64 pid) noexcept
+{
+    return frozen_scheduler && frozen_scheduler->frozen(pid);
+}
 
 // Exec with siblings in user mode while the claimer holds the kernel lock
 // (spec 4.8; Appendix A 1-C1). CPU 0 runs the step under the kernel lock and
@@ -168,40 +215,54 @@ void exec_quiesces_user_siblings()
     std::atomic<usize> frozen_skips{0}, dispatches{0}, released{0}, waited{0};
     std::vector<std::thread> siblings;
     for (smp::CpuId cpu = 1; cpu < cpus; ++cpu)
-        siblings.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            usize spin = cpu * 97;
-            while (!stop.load(std::memory_order_acquire))
+    {
+        siblings.emplace_back(
+            [&, cpu]
             {
-                smp::bkl_lock();
-                const auto picked = f.scheduler.pick(cpu);
-                // Pick refuses a frozen group under the same lock the claim took.
-                if (picked) CHECK(!f.scheduler.frozen(pid));
-                smp::bkl_unlock();
-                if (!picked)
+                const smp::ScopedHostedCpu hosted{cpu};
+                usize spin = cpu * 97;
+                while (!stop.load(std::memory_order_acquire))
                 {
-                    std::this_thread::yield();
-                    continue;
+                    smp::bkl_lock();
+                    const auto picked = f.scheduler.pick(cpu);
+                    // Pick refuses a frozen group under the same lock the claim took.
+                    if (picked)
+                    {
+                        CHECK(!f.scheduler.frozen(pid));
+                    }
+                    smp::bkl_unlock();
+                    if (!picked)
+                    {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    // User mode: bounded (a timer tick or the claimer's kick ends it).
+                    spin = (spin * 1103515245u + 12345u) % 4096;
+                    for (usize i = 0; i < spin; ++i)
+                    {
+                        std::atomic_signal_fence(std::memory_order_seq_cst);
+                    }
+                    smp::bkl_lock(); // The post-user relock (enter_unlocked).
+                    if (smp::bkl_thread_frozen(pid))
+                    {
+                        frozen_skips.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        dispatches.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    f.scheduler.put_prev(cpu);
+                    smp::bkl_unlock();
                 }
-                // User mode: bounded (a timer tick or the claimer's kick ends it).
-                spin = (spin * 1103515245u + 12345u) % 4096;
-                for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-                smp::bkl_lock(); // The post-user relock (enter_unlocked).
-                if (smp::bkl_thread_frozen(pid))
-                    frozen_skips.fetch_add(1, std::memory_order_relaxed);
-                else
-                    dispatches.fetch_add(1, std::memory_order_relaxed);
-                f.scheduler.put_prev(cpu);
-                smp::bkl_unlock();
             }
-        });
+        );
+    }
     {
         const smp::ScopedHostedCpu hosted{0};
         ModelHost host{&released};
         usize round = 0;
-        const auto covered = [&] {
-            return waited.load() > 0 && released.load() > 0 && frozen_skips.load() > 0 && dispatches.load() > 0;
-        };
+        const auto covered = [&]
+        { return waited.load() > 0 && released.load() > 0 && frozen_skips.load() > 0 && dispatches.load() > 0; };
         while (round < rounds.rounds() || rounds.next(covered()))
         {
             smp::bkl_lock();
@@ -214,40 +275,70 @@ void exec_quiesces_user_siblings()
             }
             ++round;
             const auto claimer = picked->ref.tid;
-            if (!f.scheduler.group_quiesced(pid, claimer)) waited.fetch_add(1, std::memory_order_relaxed);
+            if (!f.scheduler.group_quiesced(pid, claimer))
+            {
+                waited.fetch_add(1, std::memory_order_relaxed);
+            }
             CHECK(quiesce_group(f.scheduler, pid, claimer, GroupTransition::exec, host) == QuiesceResult::quiesced);
             // Holding the kernel lock again: no sibling runs or is queued.
             CHECK(smp::kernel_lock.owned_by_current_cpu() && f.scheduler.frozen(pid));
             CHECK(f.scheduler.group_quiesced(pid, claimer));
             for (const auto tid : tids)
+            {
                 if (tid != claimer)
                 {
                     CHECK(f.thread(pid, tid).on_cpu == no_cpu && f.entries(pid, tid) == 0);
                     CHECK(f.thread(pid, tid).queued_cpu == no_cpu);
                 }
+            }
             // A second exec of the group, or an exit, finds the claim.
-            CHECK(f.scheduler.claim_transition(pid, tids[claimer == tids[1] ? 2 : 1], GroupTransition::exec).outcome ==
-                  Outcome::exec_held);
+            CHECK(
+                f.scheduler.claim_transition(pid, tids[claimer == tids[1] ? 2 : 1], GroupTransition::exec).outcome
+                == Outcome::exec_held
+            );
             // The exec fails: the group thaws and every sibling is queued again.
             f.scheduler.unfreeze(pid, claimer);
             CHECK(!f.scheduler.frozen(pid) && f.scheduler.transition(pid) == GroupTransition::none);
             for (const auto tid : tids)
-                if (tid != claimer) CHECK(f.entries(pid, tid) == 1 && f.thread(pid, tid).on_cpu == no_cpu);
+            {
+                if (tid != claimer)
+                {
+                    CHECK(f.entries(pid, tid) == 1 && f.thread(pid, tid).on_cpu == no_cpu);
+                }
+            }
             f.scheduler.put_prev(0);
             smp::bkl_unlock();
             // The siblings' picks and user stretches overlap the next claim.
-            for (usize i = 0; i < (round % 7) * 600; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+            for (usize i = 0; i < (round % 7) * 600; ++i)
+            {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
             // A nudged extension round leaves the siblings time to pick and
             // enter their user stretches before the next claim.
-            if (rounds.nudged()) test::nudge();
-            else std::this_thread::yield();
+            if (rounds.nudged())
+            {
+                test::nudge();
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
         }
     }
     stop.store(true, std::memory_order_release);
-    for (auto &sibling : siblings) sibling.join();
-    std::printf("exec_quiesce rounds=%zu min_rounds=%zu waited=%zu released=%zu frozen_skips=%zu dispatches=%zu\n",
-                rounds.rounds(), rounds.minimum(), waited.load(), released.load(), frozen_skips.load(),
-                dispatches.load());
+    for (auto& sibling : siblings)
+    {
+        sibling.join();
+    }
+    std::printf(
+        "exec_quiesce rounds=%zu min_rounds=%zu waited=%zu released=%zu frozen_skips=%zu dispatches=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        waited.load(),
+        released.load(),
+        frozen_skips.load(),
+        dispatches.load()
+    );
     std::fflush(stdout);
     for (const auto tid : tids)
     {
@@ -267,8 +358,12 @@ void exec_quiesces_user_siblings()
 // model's plain acquire.
 struct ModelAcquire
 {
-    static void take() { smp::bkl_lock(); }
+    static void take()
+    {
+        smp::bkl_lock();
+    }
 };
+
 using ModelStepLock = user::native::BasicStepLock<ModelAcquire>;
 
 // The frozen check at the dispatch acquire (smp-scaling WP6, spec 4.8). The
@@ -293,59 +388,71 @@ void exec_quiesces_free_siblings()
     std::atomic<usize> user_skips{0}, acquire_skips{0}, locked{0}, free_calls{0}, released{0};
     std::vector<std::thread> siblings;
     for (smp::CpuId cpu = 1; cpu < cpus; ++cpu)
-        siblings.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            usize spin = cpu * 97, turn = 0;
-            while (!stop.load(std::memory_order_acquire))
+    {
+        siblings.emplace_back(
+            [&, cpu]
             {
-                // Selection takes no kernel lock (spec 4.2).
-                const auto picked = f.scheduler.pick(cpu);
-                if (!picked)
+                const smp::ScopedHostedCpu hosted{cpu};
+                usize spin = cpu * 97, turn = 0;
+                while (!stop.load(std::memory_order_acquire))
                 {
-                    std::this_thread::yield();
-                    continue;
-                }
-                CHECK(!claimed.load(std::memory_order_acquire));
-                spin = (spin * 1103515245u + 12345u) % 4096;
-                for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-                // The post-capture frozen check, without the lock.
-                if (smp::bkl_thread_frozen(pid))
-                {
-                    user_skips.fetch_add(1, std::memory_order_relaxed);
-                    f.scheduler.put_prev(cpu);
-                    continue;
-                }
-                if (++turn % 2 == 0)
-                {
-                    // A free syscall: the claimer waits for its put_prev.
-                    free_calls.fetch_add(1, std::memory_order_relaxed);
-                    CHECK(!claimed.load(std::memory_order_acquire));
-                    f.scheduler.put_prev(cpu);
-                    continue;
-                }
-                {
-                    ModelStepLock lock;
-                    if (lock.take_for(pid))
-                        acquire_skips.fetch_add(1, std::memory_order_relaxed);
-                    else
+                    // Selection takes no kernel lock (spec 4.2).
+                    const auto picked = f.scheduler.pick(cpu);
+                    if (!picked)
                     {
-                        // Holding the lock no claim can start: the group stays unfrozen.
-                        CHECK(!f.scheduler.frozen(pid) && !claimed.load(std::memory_order_acquire));
-                        locked.fetch_add(1, std::memory_order_relaxed);
-                        for (usize i = 0; i < 64; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-                        CHECK(!f.scheduler.frozen(pid));
+                        std::this_thread::yield();
+                        continue;
                     }
+                    CHECK(!claimed.load(std::memory_order_acquire));
+                    spin = (spin * 1103515245u + 12345u) % 4096;
+                    for (usize i = 0; i < spin; ++i)
+                    {
+                        std::atomic_signal_fence(std::memory_order_seq_cst);
+                    }
+                    // The post-capture frozen check, without the lock.
+                    if (smp::bkl_thread_frozen(pid))
+                    {
+                        user_skips.fetch_add(1, std::memory_order_relaxed);
+                        f.scheduler.put_prev(cpu);
+                        continue;
+                    }
+                    if (++turn % 2 == 0)
+                    {
+                        // A free syscall: the claimer waits for its put_prev.
+                        free_calls.fetch_add(1, std::memory_order_relaxed);
+                        CHECK(!claimed.load(std::memory_order_acquire));
+                        f.scheduler.put_prev(cpu);
+                        continue;
+                    }
+                    {
+                        ModelStepLock lock;
+                        if (lock.take_for(pid))
+                        {
+                            acquire_skips.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        else
+                        {
+                            // Holding the lock no claim can start: the group stays unfrozen.
+                            CHECK(!f.scheduler.frozen(pid) && !claimed.load(std::memory_order_acquire));
+                            locked.fetch_add(1, std::memory_order_relaxed);
+                            for (usize i = 0; i < 64; ++i)
+                            {
+                                std::atomic_signal_fence(std::memory_order_seq_cst);
+                            }
+                            CHECK(!f.scheduler.frozen(pid));
+                        }
+                    }
+                    f.scheduler.put_prev(cpu);
                 }
-                f.scheduler.put_prev(cpu);
             }
-        });
+        );
+    }
     {
         const smp::ScopedHostedCpu hosted{0};
         ModelHost host{&released};
         usize round = 0;
-        const auto covered = [&] {
-            return released.load() > 0 && acquire_skips.load() > 0 && locked.load() > 0 && free_calls.load() > 0;
-        };
+        const auto covered = [&]
+        { return released.load() > 0 && acquire_skips.load() > 0 && locked.load() > 0 && free_calls.load() > 0; };
         while (round < rounds.rounds() || rounds.next(covered()))
         {
             const auto picked = f.scheduler.pick(0);
@@ -365,29 +472,56 @@ void exec_quiesces_free_siblings()
                 CHECK(smp::kernel_lock.owned_by_current_cpu() && f.scheduler.frozen(pid));
                 claimed.store(true, std::memory_order_release);
                 for (const auto tid : tids)
+                {
                     if (tid != claimer)
+                    {
                         CHECK(f.thread(pid, tid).on_cpu == no_cpu && f.thread(pid, tid).queued_cpu == no_cpu);
+                    }
+                }
                 claimed.store(false, std::memory_order_release);
                 f.scheduler.unfreeze(pid, claimer);
             }
             f.scheduler.put_prev(0);
-            for (usize i = 0; i < (round % 5) * 500; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+            for (usize i = 0; i < (round % 5) * 500; ++i)
+            {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
             // A nudged extension round leaves the siblings time to pick and
             // reach their locked calls before the next claim.
-            if (rounds.nudged()) test::nudge();
-            else std::this_thread::yield();
+            if (rounds.nudged())
+            {
+                test::nudge();
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
         }
     }
     stop.store(true, std::memory_order_release);
-    for (auto &sibling : siblings) sibling.join();
-    std::printf("dispatch_acquire rounds=%zu min_rounds=%zu released=%zu acquire_skips=%zu user_skips=%zu locked=%zu "
-                "free=%zu\n",
-                rounds.rounds(), rounds.minimum(), released.load(), acquire_skips.load(), user_skips.load(),
-                locked.load(), free_calls.load());
+    for (auto& sibling : siblings)
+    {
+        sibling.join();
+    }
+    std::printf(
+        "dispatch_acquire rounds=%zu min_rounds=%zu released=%zu acquire_skips=%zu user_skips=%zu locked=%zu "
+        "free=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        released.load(),
+        acquire_skips.load(),
+        user_skips.load(),
+        locked.load(),
+        free_calls.load()
+    );
     std::fflush(stdout);
     for (const auto tid : tids)
-        CHECK(f.thread(pid, tid).on_cpu == no_cpu && f.entries(pid, tid) == 1 &&
-              f.thread(pid, tid).state == ProcessState::runnable);
+    {
+        CHECK(
+            f.thread(pid, tid).on_cpu == no_cpu && f.entries(pid, tid) == 1
+            && f.thread(pid, tid).state == ProcessState::runnable
+        );
+    }
     CHECK(f.scheduler.audit_queues() == 0);
     smp::bkl_frozen_check = nullptr;
     frozen_scheduler = nullptr;
@@ -412,13 +546,14 @@ void housekeeping_token_exclusion()
         ModelStepLock lock;
         const user::native::HousekeepingTurn turn{lock, true};
         CHECK(turn && smp::housekeeping.owned_by_current_cpu());
-        std::thread secondary{[] {
-            const smp::ScopedHostedCpu other{1};
-            ModelStepLock lock;
-            const user::native::HousekeepingTurn skipped{lock, false};
-            CHECK(!skipped && !lock.held() && !smp::kernel_lock.owned_by_current_cpu());
-            CHECK(!smp::housekeeping.owned_by_current_cpu());
-        }};
+        std::thread secondary{[]
+                              {
+                                  const smp::ScopedHostedCpu other{1};
+                                  ModelStepLock lock;
+                                  const user::native::HousekeepingTurn skipped{lock, false};
+                                  CHECK(!skipped && !lock.held() && !smp::kernel_lock.owned_by_current_cpu());
+                                  CHECK(!smp::housekeeping.owned_by_current_cpu());
+                              }};
         secondary.join();
         CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
     }
@@ -428,18 +563,27 @@ void housekeeping_token_exclusion()
     // get the lock, and the token alone refuses their turns.
     {
         std::atomic<int> phase{0};
-        std::thread sweeper{[&] {
-            const smp::ScopedHostedCpu hosted{1};
-            ModelStepLock lock;
-            const user::native::HousekeepingTurn turn{lock, false};
-            CHECK(turn && smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
-            smp::bkl_unlock(); // The quiescer's W0 release, inside the turn.
-            phase.store(1, std::memory_order_release);
-            while (phase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
-            smp::bkl_lock();
-            CHECK(smp::housekeeping.owned_by_current_cpu());
-        }};
-        while (phase.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+        std::thread sweeper{
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{1};
+                ModelStepLock lock;
+                const user::native::HousekeepingTurn turn{lock, false};
+                CHECK(turn && smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
+                smp::bkl_unlock(); // The quiescer's W0 release, inside the turn.
+                phase.store(1, std::memory_order_release);
+                while (phase.load(std::memory_order_acquire) != 2)
+                {
+                    std::this_thread::yield();
+                }
+                smp::bkl_lock();
+                CHECK(smp::housekeeping.owned_by_current_cpu());
+            }
+        };
+        while (phase.load(std::memory_order_acquire) != 1)
+        {
+            std::this_thread::yield();
+        }
         {
             const smp::ScopedHostedCpu hosted{0};
             ModelStepLock lock;
@@ -447,13 +591,14 @@ void housekeeping_token_exclusion()
             CHECK(!refused && lock.held() && smp::kernel_lock.owned_by_current_cpu());
             CHECK(smp::housekeeping.held() && !smp::housekeeping.owned_by_current_cpu());
         }
-        std::thread other{[] {
-            const smp::ScopedHostedCpu hosted{2};
-            ModelStepLock lock;
-            const user::native::HousekeepingTurn refused{lock, false};
-            CHECK(!refused && lock.held() && smp::kernel_lock.owned_by_current_cpu());
-            CHECK(smp::housekeeping.held() && !smp::housekeeping.owned_by_current_cpu());
-        }};
+        std::thread other{[]
+                          {
+                              const smp::ScopedHostedCpu hosted{2};
+                              ModelStepLock lock;
+                              const user::native::HousekeepingTurn refused{lock, false};
+                              CHECK(!refused && lock.held() && smp::kernel_lock.owned_by_current_cpu());
+                              CHECK(smp::housekeeping.held() && !smp::housekeeping.owned_by_current_cpu());
+                          }};
         other.join();
         phase.store(2, std::memory_order_release);
         sweeper.join();
@@ -469,110 +614,156 @@ void housekeeping_token_exclusion()
     std::array<std::atomic<usize>, cpus> turns{}, skips{};
     std::vector<std::thread> threads;
     for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
-        threads.emplace_back([&, cpu] {
-            const smp::ScopedHostedCpu hosted{cpu};
-            usize spin = cpu * 31;
-            // Each CPU's own budget; the extension ends once every outcome the
-            // final check needs occurred: a turn of CPU 0, a turn of a
-            // secondary and a released turn. A host with fewer CPUs than these
-            // threads can replay one ordering for a whole budget, either way:
-            // - the secondaries run mostly while CPU 0 yields, inside its
-            //   released windows, where the token refuses them;
-            // - CPU 0, which waits for the lock, gets it just as a secondary's
-            //   turn releases it for its window, where the token refuses CPU 0.
-            // So past its minimum each side holds off while the other's
-            // outcome is missing: the secondaries sleep while CPU 0 has no
-            // turn (until it has one or ends), and CPU 0 sleeps while no
-            // secondary has one (until one has, or a bound passes). CPU 0's
-            // turn goes first when both are missing, so neither waits on the
-            // other. A held-off CPU makes no pass. The minimum budget is the
-            // race itself, unchanged. CPU 0's refused passes are short, so it
-            // can spend its whole budget before the secondaries reach their
-            // minimum and hold off: past its budget CPU 0 goes on while it has
-            // no turn, for at most a minute (a CPU 0 that never gets a turn
-            // still fails the check). A secondary whose budget is spent stays,
-            // yielding each pass, while an outcome is missing and CPU 0 still
-            // runs.
-            test::CoverageRounds budget{min_passes, max_passes};
-            const auto covered = [&] {
-                return released_turns.load() > 0 && secondary_turns.load() > 0 && turns[0].load() > 0;
-            };
-            std::optional<std::chrono::steady_clock::time_point> overtime;
-            for (;;)
+    {
+        threads.emplace_back(
+            [&, cpu]
             {
-                if (budget.rounds() >= budget.minimum())
+                const smp::ScopedHostedCpu hosted{cpu};
+                usize spin = cpu * 31;
+                // Each CPU's own budget; the extension ends once every outcome the
+                // final check needs occurred: a turn of CPU 0, a turn of a
+                // secondary and a released turn. A host with fewer CPUs than these
+                // threads can replay one ordering for a whole budget, either way:
+                // - the secondaries run mostly while CPU 0 yields, inside its
+                //   released windows, where the token refuses them;
+                // - CPU 0, which waits for the lock, gets it just as a secondary's
+                //   turn releases it for its window, where the token refuses CPU 0.
+                // So past its minimum each side holds off while the other's
+                // outcome is missing: the secondaries sleep while CPU 0 has no
+                // turn (until it has one or ends), and CPU 0 sleeps while no
+                // secondary has one (until one has, or a bound passes). CPU 0's
+                // turn goes first when both are missing, so neither waits on the
+                // other. A held-off CPU makes no pass. The minimum budget is the
+                // race itself, unchanged. CPU 0's refused passes are short, so it
+                // can spend its whole budget before the secondaries reach their
+                // minimum and hold off: past its budget CPU 0 goes on while it has
+                // no turn, for at most a minute (a CPU 0 that never gets a turn
+                // still fails the check). A secondary whose budget is spent stays,
+                // yielding each pass, while an outcome is missing and CPU 0 still
+                // runs.
+                test::CoverageRounds budget{min_passes, max_passes};
+                const auto covered = [&]
+                { return released_turns.load() > 0 && secondary_turns.load() > 0 && turns[0].load() > 0; };
+                std::optional<std::chrono::steady_clock::time_point> overtime;
+                for (;;)
                 {
-                    if (cpu != 0)
-                        while (turns[0].load() == 0 && !cpu0_done.load(std::memory_order_acquire)) test::nudge();
-                    else
-                        for (usize waited = 0; turns[0].load() > 0 && secondary_turns.load() == 0 && waited < 100000;
-                             ++waited)
-                            test::nudge();
-                }
-                const bool budgeted = budget.next(covered());
-                if (!budgeted && cpu == 0)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (!overtime) overtime = now + std::chrono::minutes(1);
-                    if (turns[0].load() > 0 || now > *overtime) break;
-                }
-                if (!budgeted && cpu != 0 && (covered() || cpu0_done.load(std::memory_order_acquire))) break;
-                ++passes[cpu];
-                if (!budgeted) std::this_thread::yield();
-                spin = (spin * 1103515245u + 12345u) % 256;
-                {
-                    ModelStepLock lock;
-                    const user::native::HousekeepingTurn turn{lock, cpu == 0};
-                    if (turn)
+                    if (budget.rounds() >= budget.minimum())
                     {
-                        CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
-                        CHECK(inside.fetch_add(1, std::memory_order_acq_rel) == 0);
-                        for (usize i = 0; i < 32; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-                        if (spin % 5 == 0)
+                        if (cpu != 0)
                         {
-                            // A sweep that quiesces: the lock goes, the turn stays.
-                            window.store(true, std::memory_order_seq_cst);
-                            smp::bkl_unlock();
-                            for (usize i = 0; i < 64 + spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-                            std::this_thread::yield();
-                            smp::bkl_lock();
-                            window.store(false, std::memory_order_seq_cst);
-                            released_turns.fetch_add(1, std::memory_order_relaxed);
-                            CHECK(smp::housekeeping.owned_by_current_cpu());
-                        }
-                        CHECK(inside.fetch_sub(1, std::memory_order_acq_rel) == 1);
-                        turns[cpu].fetch_add(1, std::memory_order_relaxed);
-                        if (cpu != 0) secondary_turns.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    else
-                    {
-                        // A skipped turn holds no token. Holding the lock, it
-                        // was refused by the token alone: another CPU's turn
-                        // is in its released window (it cannot take the lock
-                        // back while this CPU holds it).
-                        CHECK(!smp::housekeeping.owned_by_current_cpu());
-                        if (lock.held())
-                        {
-                            CHECK(window.load(std::memory_order_seq_cst) && smp::housekeeping.held());
-                            token_refusals.fetch_add(1, std::memory_order_relaxed);
+                            while (turns[0].load() == 0 && !cpu0_done.load(std::memory_order_acquire))
+                            {
+                                test::nudge();
+                            }
                         }
                         else
-                            CHECK(cpu != 0); // CPU 0 waits for the lock.
-                        skips[cpu].fetch_add(1, std::memory_order_relaxed);
+                        {
+                            for (usize waited = 0;
+                                 turns[0].load() > 0 && secondary_turns.load() == 0 && waited < 100000;
+                                 ++waited)
+                            {
+                                test::nudge();
+                            }
+                        }
+                    }
+                    const bool budgeted = budget.next(covered());
+                    if (!budgeted && cpu == 0)
+                    {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!overtime)
+                        {
+                            overtime = now + std::chrono::minutes(1);
+                        }
+                        if (turns[0].load() > 0 || now > *overtime)
+                        {
+                            break;
+                        }
+                    }
+                    if (!budgeted && cpu != 0 && (covered() || cpu0_done.load(std::memory_order_acquire)))
+                    {
+                        break;
+                    }
+                    ++passes[cpu];
+                    if (!budgeted)
+                    {
+                        std::this_thread::yield();
+                    }
+                    spin = (spin * 1103515245u + 12345u) % 256;
+                    {
+                        ModelStepLock lock;
+                        const user::native::HousekeepingTurn turn{lock, cpu == 0};
+                        if (turn)
+                        {
+                            CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::housekeeping.owned_by_current_cpu());
+                            CHECK(inside.fetch_add(1, std::memory_order_acq_rel) == 0);
+                            for (usize i = 0; i < 32; ++i)
+                            {
+                                std::atomic_signal_fence(std::memory_order_seq_cst);
+                            }
+                            if (spin % 5 == 0)
+                            {
+                                // A sweep that quiesces: the lock goes, the turn stays.
+                                window.store(true, std::memory_order_seq_cst);
+                                smp::bkl_unlock();
+                                for (usize i = 0; i < 64 + spin; ++i)
+                                {
+                                    std::atomic_signal_fence(std::memory_order_seq_cst);
+                                }
+                                std::this_thread::yield();
+                                smp::bkl_lock();
+                                window.store(false, std::memory_order_seq_cst);
+                                released_turns.fetch_add(1, std::memory_order_relaxed);
+                                CHECK(smp::housekeeping.owned_by_current_cpu());
+                            }
+                            CHECK(inside.fetch_sub(1, std::memory_order_acq_rel) == 1);
+                            turns[cpu].fetch_add(1, std::memory_order_relaxed);
+                            if (cpu != 0)
+                            {
+                                secondary_turns.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        else
+                        {
+                            // A skipped turn holds no token. Holding the lock, it
+                            // was refused by the token alone: another CPU's turn
+                            // is in its released window (it cannot take the lock
+                            // back while this CPU holds it).
+                            CHECK(!smp::housekeeping.owned_by_current_cpu());
+                            if (lock.held())
+                            {
+                                CHECK(window.load(std::memory_order_seq_cst) && smp::housekeeping.held());
+                                token_refusals.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            else
+                            {
+                                CHECK(cpu != 0); // CPU 0 waits for the lock.
+                            }
+                            skips[cpu].fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    CHECK(!smp::kernel_lock.owned_by_current_cpu());
+                    // A locked dispatch between turns.
+                    if (spin % 3 == 0)
+                    {
+                        ModelStepLock lock;
+                        lock.take();
+                        for (usize i = 0; i < spin; ++i)
+                        {
+                            std::atomic_signal_fence(std::memory_order_seq_cst);
+                        }
                     }
                 }
-                CHECK(!smp::kernel_lock.owned_by_current_cpu());
-                // A locked dispatch between turns.
-                if (spin % 3 == 0)
+                if (cpu == 0)
                 {
-                    ModelStepLock lock;
-                    lock.take();
-                    for (usize i = 0; i < spin; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+                    cpu0_done.store(true, std::memory_order_release);
                 }
             }
-            if (cpu == 0) cpu0_done.store(true, std::memory_order_release);
-        });
-    for (auto &thread : threads) thread.join();
+        );
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
     CHECK(!smp::housekeeping.held() && !smp::kernel_lock.owned_by_current_cpu());
     usize all_turns = 0, all_skips = 0, all_passes = 0;
     for (smp::CpuId cpu = 0; cpu < cpus; ++cpu)
@@ -582,10 +773,18 @@ void housekeeping_token_exclusion()
         all_skips += skips[cpu].load();
         all_passes += passes[cpu];
     }
-    std::printf("housekeeping_turn passes=%zu min_passes=%zu cpu0=%zu/%zu turns=%zu skips=%zu released=%zu "
-                "token_refusals=%zu\n",
-                all_passes, cpus * min_passes, turns[0].load(), skips[0].load(), all_turns, all_skips,
-                released_turns.load(), token_refusals.load());
+    std::printf(
+        "housekeeping_turn passes=%zu min_passes=%zu cpu0=%zu/%zu turns=%zu skips=%zu released=%zu "
+        "token_refusals=%zu\n",
+        all_passes,
+        cpus * min_passes,
+        turns[0].load(),
+        skips[0].load(),
+        all_turns,
+        all_skips,
+        released_turns.load(),
+        token_refusals.load()
+    );
     std::fflush(stdout);
     // CPU 0 is refused only by a turn that released the lock; how often the
     // passes collide depends on how the host interleaves the threads.
@@ -596,28 +795,41 @@ void housekeeping_token_exclusion()
 // A sibling held in user mode by CPU 1 until the test lets it return.
 struct HeldSibling
 {
-    Fixture &f;
+    Fixture& f;
     ProcessId pid;
     ThreadId tid;
     std::atomic<bool> release{false};
     std::atomic<bool> frozen_seen{false};
     std::thread cpu;
-    HeldSibling(Fixture &fixture, ProcessId process, ThreadId thread)
-        : f(fixture), pid(process), tid(thread),
-          cpu([this] {
-              const smp::ScopedHostedCpu hosted{1};
-              while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
-              smp::bkl_lock();
-              frozen_seen.store(smp::bkl_thread_frozen(pid), std::memory_order_relaxed);
-              f.scheduler.put_prev(1);
-              smp::bkl_unlock();
-          })
+
+    HeldSibling(Fixture& fixture, ProcessId process, ThreadId thread)
+        : f(fixture)
+        , pid(process)
+        , tid(thread)
+        , cpu(
+              [this]
+              {
+                  const smp::ScopedHostedCpu hosted{1};
+                  while (!release.load(std::memory_order_acquire))
+                  {
+                      std::this_thread::yield();
+                  }
+                  smp::bkl_lock();
+                  frozen_seen.store(smp::bkl_thread_frozen(pid), std::memory_order_relaxed);
+                  f.scheduler.put_prev(1);
+                  smp::bkl_unlock();
+              }
+          )
     {
     }
+
     ~HeldSibling()
     {
         release.store(true, std::memory_order_release);
-        if (cpu.joinable()) cpu.join();
+        if (cpu.joinable())
+        {
+            cpu.join();
+        }
     }
 };
 
@@ -637,16 +849,22 @@ void exit_beats_exec()
     std::atomic<usize> released{0};
     {
         HeldSibling held{f, pid, sibling};
-        std::thread killer([&] {
-            const smp::ScopedHostedCpu hosted{2};
-            // A cross-process kill: under the kernel lock the claimer released.
-            while (released.load(std::memory_order_acquire) == 0) std::this_thread::yield();
-            smp::bkl_lock();
-            CHECK(f.scheduler.claim_transition(pid, sibling, GroupTransition::exec).outcome == Outcome::exec_held);
-            CHECK(f.scheduler.request_group_exit(pid, {0, 9}) == 0); // The exec claim runs: no probe, no kick.
-            smp::bkl_unlock();
-            held.release.store(true, std::memory_order_release);
-        });
+        std::thread killer(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{2};
+                // A cross-process kill: under the kernel lock the claimer released.
+                while (released.load(std::memory_order_acquire) == 0)
+                {
+                    std::this_thread::yield();
+                }
+                smp::bkl_lock();
+                CHECK(f.scheduler.claim_transition(pid, sibling, GroupTransition::exec).outcome == Outcome::exec_held);
+                CHECK(f.scheduler.request_group_exit(pid, {0, 9}) == 0); // The exec claim runs: no probe, no kick.
+                smp::bkl_unlock();
+                held.release.store(true, std::memory_order_release);
+            }
+        );
         const smp::ScopedHostedCpu hosted{0};
         ModelHost host{&released};
         smp::bkl_lock();
@@ -701,23 +919,33 @@ void kill_all_parked()
             tickets[i] = f.park(static_cast<smp::CpuId>(i), ThreadWaitReason::futex, 0x1000 + i);
         }
         std::atomic<bool> go{false};
-        std::thread waker([&] {
-            const smp::ScopedHostedCpu hosted{1};
-            while (!go.load(std::memory_order_acquire)) {}
-            static_cast<void>(f.scheduler.complete_wait(tickets[round % 3], WaitCompletion::ready));
-        });
-        std::thread killer([&] {
-            const smp::ScopedHostedCpu hosted{2};
-            while (!go.load(std::memory_order_acquire)) {}
-            CHECK(f.scheduler.request_group_exit(pid, {0, 9}) == 0); // Nothing ran: no kick.
-        });
+        std::thread waker(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{1};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                static_cast<void>(f.scheduler.complete_wait(tickets[round % 3], WaitCompletion::ready));
+            }
+        );
+        std::thread killer(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{2};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                CHECK(f.scheduler.request_group_exit(pid, {0, 9}) == 0); // Nothing ran: no kick.
+            }
+        );
         go.store(true, std::memory_order_release);
         waker.join();
         killer.join();
         CHECK(f.scheduler.exit_pending(pid));
         for (usize i = 0; i < 3; ++i)
         {
-            const auto &thread = f.thread(pid, tids[i]);
+            const auto& thread = f.thread(pid, tids[i]);
             CHECK(f.entries(pid, tids[i]) == 1 && thread.on_cpu == no_cpu);
             CHECK(thread.state == ProcessState::runnable || (thread.state == ProcessState::blocked && thread.probe));
         }
@@ -771,22 +999,40 @@ void sigcont_with_probe()
     {
         std::atomic<bool> go{false};
         std::atomic<bool> probed{false}, unqueued{false};
-        std::thread prober([&] {
-            const smp::ScopedHostedCpu hosted{1};
-            while (!go.load(std::memory_order_acquire)) {}
-            probed.store(f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)), std::memory_order_relaxed);
-            // Probed while stopped: no entry until the continue.
-            const auto pinned = f.scheduler.pin(pid);
-            unqueued.store(pinned && pinned.slot()->queued_cpu[0].load(std::memory_order_acquire) == no_cpu,
-                           std::memory_order_relaxed);
-        });
-        std::thread job([&] {
-            const smp::ScopedHostedCpu hosted{2};
-            while (!go.load(std::memory_order_acquire)) {}
-            CHECK(f.scheduler.stop_process(pid, 19));
-            if (round % 2) std::this_thread::yield();
-            CHECK(f.scheduler.continue_process(pid));
-        });
+        std::thread prober(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{1};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                probed.store(
+                    f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)),
+                    std::memory_order_relaxed
+                );
+                // Probed while stopped: no entry until the continue.
+                const auto pinned = f.scheduler.pin(pid);
+                unqueued.store(
+                    pinned && pinned.slot()->queued_cpu[0].load(std::memory_order_acquire) == no_cpu,
+                    std::memory_order_relaxed
+                );
+            }
+        );
+        std::thread job(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{2};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                CHECK(f.scheduler.stop_process(pid, 19));
+                if (round % 2)
+                {
+                    std::this_thread::yield();
+                }
+                CHECK(f.scheduler.continue_process(pid));
+            }
+        );
         go.store(true, std::memory_order_release);
         prober.join();
         job.join();
@@ -828,29 +1074,55 @@ void fork_versus_group_kill()
         std::atomic<bool> go{false};
         std::atomic<ProcessId> child{0};
         Status published{};
-        std::thread forker([&] {
-            const smp::ScopedHostedCpu hosted{0};
-            while (!go.load(std::memory_order_acquire)) {}
-            if (fork_late) test::nudge();
-            auto made = f.scheduler.fork_process(parent, false);
-            CHECK(made);
-            f.thread(made.value()).native_active = true;
-            child.store(made.value(), std::memory_order_release);
-            published = f.scheduler.publish_fork(parent, made.value());
-        });
-        std::thread killer([&] {
-            const smp::ScopedHostedCpu hosted{1};
-            while (!go.load(std::memory_order_acquire)) {}
-            if (round % 3 == 0) std::this_thread::yield();
-            if (kill_late) test::nudge();
-            const TaskTableLock::Guard table{f.scheduler.task_table_lock()};
-            std::array<ProcessId, max_processes> members{};
-            usize count = 0;
-            for (const auto &process : f.scheduler.processes())
-                if (process.process_group_id() == f.scheduler.find(parent)->process_group_id())
-                    members[count++] = process.pid();
-            for (usize i = 0; i < count; ++i) static_cast<void>(f.scheduler.request_group_exit(members[i], {0, 9}));
-        });
+        std::thread forker(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{0};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                if (fork_late)
+                {
+                    test::nudge();
+                }
+                auto made = f.scheduler.fork_process(parent, false);
+                CHECK(made);
+                f.thread(made.value()).native_active = true;
+                child.store(made.value(), std::memory_order_release);
+                published = f.scheduler.publish_fork(parent, made.value());
+            }
+        );
+        std::thread killer(
+            [&]
+            {
+                const smp::ScopedHostedCpu hosted{1};
+                while (!go.load(std::memory_order_acquire))
+                {
+                }
+                if (round % 3 == 0)
+                {
+                    std::this_thread::yield();
+                }
+                if (kill_late)
+                {
+                    test::nudge();
+                }
+                const TaskTableLock::Guard table{f.scheduler.task_table_lock()};
+                std::array<ProcessId, max_processes> members{};
+                usize count = 0;
+                for (const auto& process : f.scheduler.processes())
+                {
+                    if (process.process_group_id() == f.scheduler.find(parent)->process_group_id())
+                    {
+                        members[count++] = process.pid();
+                    }
+                }
+                for (usize i = 0; i < count; ++i)
+                {
+                    static_cast<void>(f.scheduler.request_group_exit(members[i], {0, 9}));
+                }
+            }
+        );
         go.store(true, std::memory_order_release);
         forker.join();
         killer.join();
@@ -868,8 +1140,13 @@ void fork_versus_group_kill()
             ++killed_children;
         }
     }
-    std::printf("fork_vs_group_kill rounds=%zu min_rounds=%zu refused=%zu killed_children=%zu\n", rounds.rounds(),
-                rounds.minimum(), refused, killed_children);
+    std::printf(
+        "fork_vs_group_kill rounds=%zu min_rounds=%zu refused=%zu killed_children=%zu\n",
+        rounds.rounds(),
+        rounds.minimum(),
+        refused,
+        killed_children
+    );
     std::fflush(stdout);
     expect_clean_checks();
     CHECK(refused > 0 && killed_children > 0);
@@ -887,60 +1164,95 @@ void stop_continue_versus_wake()
     std::atomic<bool> stop{false};
     std::atomic<u64> armed{0};
     std::atomic<usize> picks{0}, wakes{0}, stops{0};
-    std::atomic<WaitTicket *> latest{nullptr};
+    std::atomic<WaitTicket*> latest{nullptr};
     std::array<WaitTicket, 2> slots{};
-    std::thread runner([&] {
-        const smp::ScopedHostedCpu hosted{1};
-        usize index = 0;
-        while (!stop.load(std::memory_order_acquire))
+    std::thread runner(
+        [&]
         {
-            const auto picked = f.scheduler.pick(1);
-            if (!picked) continue;
-            picks.fetch_add(1, std::memory_order_relaxed);
-            if (picked->probed)
+            const smp::ScopedHostedCpu hosted{1};
+            usize index = 0;
+            while (!stop.load(std::memory_order_acquire))
             {
+                const auto picked = f.scheduler.pick(1);
+                if (!picked)
+                {
+                    continue;
+                }
+                picks.fetch_add(1, std::memory_order_relaxed);
+                if (picked->probed)
+                {
+                    f.scheduler.put_prev(1);
+                    continue;
+                }
+                auto ticket = f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 3);
+                CHECK(ticket);
+                slots[index] = ticket.value();
+                latest.store(&slots[index], std::memory_order_release);
+                index ^= 1;
                 f.scheduler.put_prev(1);
-                continue;
             }
-            auto ticket = f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 3);
-            CHECK(ticket);
-            slots[index] = ticket.value();
-            latest.store(&slots[index], std::memory_order_release);
-            index ^= 1;
-            f.scheduler.put_prev(1);
         }
-    });
-    std::thread waker([&] {
-        const smp::ScopedHostedCpu hosted{2};
-        while (!stop.load(std::memory_order_acquire))
-            if (auto *ticket = latest.exchange(nullptr, std::memory_order_acq_rel))
-                wakes.fetch_add(f.scheduler.complete_wait(*ticket, WaitCompletion::ready), std::memory_order_relaxed);
-    });
-    std::thread job([&] {
-        const smp::ScopedHostedCpu hosted{3};
-        while (!stop.load(std::memory_order_acquire))
+    );
+    std::thread waker(
+        [&]
         {
-            CHECK(f.scheduler.stop_process(pid, 19));
-            stops.fetch_add(1, std::memory_order_relaxed);
-            for (int spin = 0; spin < 64; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
-            CHECK(f.scheduler.continue_process(pid));
+            const smp::ScopedHostedCpu hosted{2};
+            while (!stop.load(std::memory_order_acquire))
+            {
+                if (auto* ticket = latest.exchange(nullptr, std::memory_order_acq_rel))
+                {
+                    wakes.fetch_add(
+                        f.scheduler.complete_wait(*ticket, WaitCompletion::ready),
+                        std::memory_order_relaxed
+                    );
+                }
+            }
         }
-    });
+    );
+    std::thread job(
+        [&]
+        {
+            const smp::ScopedHostedCpu hosted{3};
+            while (!stop.load(std::memory_order_acquire))
+            {
+                CHECK(f.scheduler.stop_process(pid, 19));
+                stops.fetch_add(1, std::memory_order_relaxed);
+                for (int spin = 0; spin < 64; ++spin)
+                {
+                    std::atomic_signal_fence(std::memory_order_seq_cst);
+                }
+                CHECK(f.scheduler.continue_process(pid));
+            }
+        }
+    );
     // Until every side made progress (race_coverage.hpp).
-    const auto ran = test::run_until_covered(std::chrono::milliseconds(1500), std::chrono::seconds(30), [&] {
-        return picks.load() > 100 && wakes.load() > 100 && stops.load() > 100;
-    });
+    const auto ran = test::run_until_covered(
+        std::chrono::milliseconds(1500),
+        std::chrono::seconds(30),
+        [&] { return picks.load() > 100 && wakes.load() > 100 && stops.load() > 100; }
+    );
     stop.store(true, std::memory_order_release);
     runner.join();
     waker.join();
     job.join();
-    std::printf("stop_continue_vs_wake ms=%zu picks=%zu wakes=%zu stops=%zu\n", ran, picks.load(), wakes.load(),
-                stops.load());
+    std::printf(
+        "stop_continue_vs_wake ms=%zu picks=%zu wakes=%zu stops=%zu\n",
+        ran,
+        picks.load(),
+        wakes.load(),
+        stops.load()
+    );
     std::fflush(stdout);
-    const auto &thread = f.thread(pid);
+    const auto& thread = f.thread(pid);
     CHECK(thread.on_cpu == no_cpu);
-    if (thread.state == ProcessState::runnable) CHECK(f.entries(pid, pid) == 1);
-    else CHECK(thread.state == ProcessState::blocked && thread.wait_registration.active());
+    if (thread.state == ProcessState::runnable)
+    {
+        CHECK(f.entries(pid, pid) == 1);
+    }
+    else
+    {
+        CHECK(thread.state == ProcessState::blocked && thread.wait_registration.active());
+    }
     CHECK(f.scheduler.audit_queues() == 0);
     expect_clean_checks();
     CHECK(picks.load() > 100 && wakes.load() > 100 && stops.load() > 100);
@@ -949,7 +1261,7 @@ void stop_continue_versus_wake()
 
 // With no argument every model runs (the runner); naming models runs only
 // those, for repeating one under a pinned or loaded host.
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     constexpr std::array<std::pair<std::string_view, void (*)()>, 8> models{{
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
@@ -961,22 +1273,34 @@ int main(int argc, char **argv)
         {"fork_versus_group_kill", fork_versus_group_kill},
         {"stop_continue_versus_wake", stop_continue_versus_wake},
     }};
-    for (const auto &[name, model] : models)
+    for (const auto& [name, model] : models)
     {
         bool selected = argc < 2;
-        for (int i = 1; i < argc; ++i) selected = selected || name == argv[i];
-        if (selected) model();
+        for (int i = 1; i < argc; ++i)
+        {
+            selected = selected || name == argv[i];
+        }
+        if (selected)
+        {
+            model();
+        }
     }
     for (int i = 1; i < argc; ++i)
     {
         bool known = false;
-        for (const auto &[name, model] : models) known = known || name == argv[i];
+        for (const auto& [name, model] : models)
+        {
+            known = known || name == argv[i];
+        }
         if (!known)
         {
             std::fprintf(stderr, "unknown model %s\n", argv[i]);
             return 2;
         }
     }
-    std::printf("OK_GROUP_TRANSITION scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n", checks.load(),
-                cpus);
+    std::printf(
+        "OK_GROUP_TRANSITION scope=model checks=%zu model_cpus=%zu guest=0 hardware_smp=0\n",
+        checks.load(),
+        cpus
+    );
 }

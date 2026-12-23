@@ -80,7 +80,7 @@ enum class WindowControl : u8
     return value;
 }
 
-[[nodiscard]] WindowControl window_control_at(const SurfaceInfo &surface, i32 local_x, i32 local_y)
+[[nodiscard]] WindowControl window_control_at(const SurfaceInfo& surface, i32 local_x, i32 local_y)
 {
     if (local_x < 0 || local_y < window_control_top || local_y > window_control_bottom || surface.bounds.width < 34)
     {
@@ -102,14 +102,14 @@ enum class WindowControl : u8
     return WindowControl::none;
 }
 
-[[nodiscard]] bool resize_hit(const SurfaceInfo &surface, i32 local_x, i32 local_y)
+[[nodiscard]] bool resize_hit(const SurfaceInfo& surface, i32 local_x, i32 local_y)
 {
     if (surface.bounds.width < resize_hit_size || surface.bounds.height < resize_hit_size)
     {
         return false;
     }
-    return local_x >= static_cast<i32>(surface.bounds.width - resize_hit_size) &&
-           local_y >= static_cast<i32>(surface.bounds.height - resize_hit_size);
+    return local_x >= static_cast<i32>(surface.bounds.width - resize_hit_size)
+           && local_y >= static_cast<i32>(surface.bounds.height - resize_hit_size);
 }
 
 [[nodiscard]] Rect minimized_bounds_for_index(usize index, Rect desktop)
@@ -133,8 +133,8 @@ enum class WindowControl : u8
 
 [[nodiscard]] bool point_in_gui_rect(i32 x, i32 y, Rect bounds)
 {
-    return x >= bounds.x && y >= bounds.y && x < bounds.x + static_cast<i32>(bounds.width) &&
-           y < bounds.y + static_cast<i32>(bounds.height);
+    return x >= bounds.x && y >= bounds.y && x < bounds.x + static_cast<i32>(bounds.width)
+           && y < bounds.y + static_cast<i32>(bounds.height);
 }
 
 [[nodiscard]] bool shell_icon_pixel(u32 local_x, u32 local_y)
@@ -155,21 +155,21 @@ enum class WindowControl : u8
     const bool tab = local_x >= 3 && local_x <= 8 && local_y >= 4 && local_y <= 6;
     const bool body = local_x >= 3 && local_x <= 15 && local_y >= 7 && local_y <= 14;
     const bool border =
-        (local_y == 7 && local_x >= 3 && local_x <= 15) || (local_y == 14 && local_x >= 3 && local_x <= 15) ||
-        (local_x == 3 && local_y >= 7 && local_y <= 14) || (local_x == 15 && local_y >= 7 && local_y <= 14);
+        (local_y == 7 && local_x >= 3 && local_x <= 15) || (local_y == 14 && local_x >= 3 && local_x <= 15)
+        || (local_x == 3 && local_y >= 7 && local_y <= 14) || (local_x == 15 && local_y >= 7 && local_y <= 14);
     const bool handle = local_x >= 6 && local_x <= 12 && local_y == 10;
     return tab || border || handle || (body && ((local_x + local_y) % 7u == 0));
 }
 
 [[nodiscard]] bool task_monitor_icon_pixel(u32 local_x, u32 local_y)
 {
-    const bool frame = (local_x >= 3 && local_x <= 15 && (local_y == 4 || local_y == 14)) ||
-                       (local_y >= 4 && local_y <= 14 && (local_x == 3 || local_x == 15));
+    const bool frame = (local_x >= 3 && local_x <= 15 && (local_y == 4 || local_y == 14))
+                       || (local_y >= 4 && local_y <= 14 && (local_x == 3 || local_x == 15));
     const bool cpu = local_x >= 6 && local_x <= 8 && local_y >= 9 && local_y <= 13;
     const bool io = local_x >= 10 && local_x <= 12 && local_y >= 7 && local_y <= 13;
-    const bool pulse =
-        (local_y == 8 && local_x >= 5 && local_x <= 6) || (local_y == 10 && local_x >= 7 && local_x <= 8) ||
-        (local_y == 6 && local_x >= 9 && local_x <= 10) || (local_y == 11 && local_x >= 11 && local_x <= 13);
+    const bool pulse = (local_y == 8 && local_x >= 5 && local_x <= 6) || (local_y == 10 && local_x >= 7 && local_x <= 8)
+                       || (local_y == 6 && local_x >= 9 && local_x <= 10)
+                       || (local_y == 11 && local_x >= 11 && local_x <= 13);
     return frame || cpu || io || pulse;
 }
 
@@ -226,47 +226,66 @@ enum class WindowControl : u8
 [[nodiscard]] bool text_pixel(std::string_view text, u32 x, u32 y)
 {
     if (y >= driver::BitmapFontRenderer::glyph_height)
+    {
         return false;
+    }
     const auto character = x / gui_glyph_width;
     const auto glyph_x = x % gui_glyph_width;
     if (character >= text.size() || glyph_x >= driver::BitmapFontRenderer::glyph_width)
+    {
         return false;
-    return ((driver::BitmapFontRenderer::glyph_row(text[character], y) >>
-             (driver::BitmapFontRenderer::glyph_width - 1 - glyph_x)) &
-            1u) != 0;
+    }
+    return ((driver::BitmapFontRenderer::glyph_row(text[character], y)
+             >> (driver::BitmapFontRenderer::glyph_width - 1 - glyph_x))
+            & 1u)
+           != 0;
 }
 
 [[nodiscard]] u32 desktop_pixel_color(u32 width, u32 height, u32 x, u32 y)
 {
     const auto taskbar_top = height > taskbar_height ? height - taskbar_height : 0;
     if (y >= taskbar_top)
+    {
         return y == taskbar_top ? theme::border : theme::surface;
+    }
     if (y < 28)
     {
         if (x >= 16 && y >= 10 && text_pixel("KERNEL WORKSPACE", x - 16, y - 10))
+        {
             return theme::text;
+        }
         if (x >= width - 84 && y >= 10 && text_pixel("DIAGNOSTICS", x - (width - 84), y - 10))
+        {
             return theme::muted;
+        }
         return theme::surface;
     }
     const auto left = width > 320 ? (width - 320) / 2 : 0;
     if (x >= left && x < left + 320 && y >= 76 && y < 176)
     {
         if (y == 76 || y == 175 || x == left || x == left + 319)
+        {
             return theme::border;
+        }
         if (x >= left + 20 && y >= 94 && text_pixel("Kernel diagnostics", x - left - 20, y - 94))
+        {
             return theme::text;
+        }
         if (x >= left + 20 && y >= 116 && text_pixel("Inspect processes, devices and files.", x - left - 20, y - 116))
+        {
             return theme::muted;
+        }
         if (x >= left + 20 && y >= 143 && text_pixel("F12  TERMINAL      F1  FILES", x - left - 20, y - 143))
+        {
             return theme::accent;
+        }
         return theme::surface;
     }
     return theme::canvas;
 }
 } // namespace
 
-Status GuiCompositor::start(driver::FramebufferDisplayDriver &display)
+Status GuiCompositor::start(driver::FramebufferDisplayDriver& display)
 {
     if (state_ == GuiState::running)
     {
@@ -357,7 +376,7 @@ bool GuiCompositor::app_window_exists(TaskbarApp app) const
     {
         return false;
     }
-    for (const auto &surface : surfaces_)
+    for (const auto& surface : surfaces_)
     {
         if (surface.app == app)
         {
@@ -369,7 +388,7 @@ bool GuiCompositor::app_window_exists(TaskbarApp app) const
 
 TaskbarApp GuiCompositor::active_app() const
 {
-    for (const auto &surface : surfaces_)
+    for (const auto& surface : surfaces_)
     {
         if (surface.id == active_surface_id_)
         {
@@ -381,8 +400,8 @@ TaskbarApp GuiCompositor::active_app() const
 
 void GuiCompositor::focus_top_surface()
 {
-    const Surface *top = nullptr;
-    for (const auto &surface : surfaces_)
+    const Surface* top = nullptr;
+    for (const auto& surface : surfaces_)
     {
         if (!surface.visible || surface.window_state == WindowState::minimized)
         {
@@ -482,7 +501,7 @@ Result<SurfaceId> GuiCompositor::create_surface(Rect bounds, std::string_view ti
         return surface.status();
     }
 
-    auto &slot = *surface.value();
+    auto& slot = *surface.value();
     slot.id = next_surface_id_;
     slot.bounds = bounds;
     slot.restore_bounds = bounds;
@@ -496,7 +515,7 @@ Result<SurfaceId> GuiCompositor::create_surface(Rect bounds, std::string_view ti
         static_cast<void>(surfaces_.erase_at(surfaces_.size() - 1));
         return status;
     }
-    for (auto &pixel : slot.pixels)
+    for (auto& pixel : slot.pixels)
     {
         pixel = default_surface_color;
     }
@@ -553,7 +572,7 @@ Status GuiCompositor::set_visible(SurfaceId id, bool visible)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     surface.visible = visible;
     if (!visible && active_surface_id_ == id)
     {
@@ -632,7 +651,7 @@ Status GuiCompositor::move_surface(SurfaceId id, i32 x, i32 y)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     surface.bounds.x = x;
     surface.bounds.y = y;
     if (surface.window_state == WindowState::normal)
@@ -657,7 +676,7 @@ Status GuiCompositor::resize_surface(SurfaceId id, Rect bounds)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     const auto old_bounds = surface.bounds;
     for (u32 y = 0; y < bounds.height; ++y)
     {
@@ -689,7 +708,7 @@ Status GuiCompositor::raise_surface(SurfaceId id)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     surface.z_index = next_z_index_;
     ++next_z_index_;
     if (surface.visible && surface.window_state != WindowState::minimized)
@@ -710,7 +729,7 @@ Status GuiCompositor::minimize_surface(SurfaceId id)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     if (surface.window_state == WindowState::normal)
     {
         surface.restore_bounds = surface.bounds;
@@ -745,7 +764,7 @@ Status GuiCompositor::maximize_surface(SurfaceId id)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     if (surface.window_state == WindowState::normal)
     {
         surface.restore_bounds = surface.bounds;
@@ -772,7 +791,7 @@ Status GuiCompositor::restore_surface(SurfaceId id)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     if (surface.window_state == WindowState::maximized || surface.window_state == WindowState::minimized)
     {
         surface.bounds = surface.restore_bounds;
@@ -876,60 +895,61 @@ Status GuiCompositor::handle_mouse_delta(i32 delta_x, i32 delta_y, bool left_but
             {
                 switch (window_control_at(info.value(), local_x, local_y))
                 {
-                case WindowControl::close:
-                    dragging_surface_id_ = 0;
-                    resizing_surface_id_ = 0;
-                    record_window_event(WindowEventKind::close_request, hit.value());
-                    left_button_down_ = left_button;
-                    return present();
-                case WindowControl::maximize:
-                    dragging_surface_id_ = 0;
-                    resizing_surface_id_ = 0;
-                    if (info.value().window_state == WindowState::maximized)
-                    {
-                        if (auto status = restore_surface(hit.value()); !status.ok())
+                    case WindowControl::close:
+                        dragging_surface_id_ = 0;
+                        resizing_surface_id_ = 0;
+                        record_window_event(WindowEventKind::close_request, hit.value());
+                        left_button_down_ = left_button;
+                        return present();
+                    case WindowControl::maximize:
+                        dragging_surface_id_ = 0;
+                        resizing_surface_id_ = 0;
+                        if (info.value().window_state == WindowState::maximized)
+                        {
+                            if (auto status = restore_surface(hit.value()); !status.ok())
+                            {
+                                return status;
+                            }
+                        }
+                        else
+                        {
+                            if (auto status = maximize_surface(hit.value()); !status.ok())
+                            {
+                                return status;
+                            }
+                        }
+                        left_button_down_ = left_button;
+                        return present();
+                    case WindowControl::minimize:
+                        dragging_surface_id_ = 0;
+                        resizing_surface_id_ = 0;
+                        if (info.value().window_state == WindowState::maximized)
+                        {
+                            if (auto status = restore_surface(hit.value()); !status.ok())
+                            {
+                                return status;
+                            }
+                        }
+                        else if (auto status = minimize_surface(hit.value()); !status.ok())
                         {
                             return status;
                         }
-                    }
-                    else
-                    {
-                        if (auto status = maximize_surface(hit.value()); !status.ok())
-                        {
-                            return status;
-                        }
-                    }
-                    left_button_down_ = left_button;
-                    return present();
-                case WindowControl::minimize:
-                    dragging_surface_id_ = 0;
-                    resizing_surface_id_ = 0;
-                    if (info.value().window_state == WindowState::maximized)
-                    {
-                        if (auto status = restore_surface(hit.value()); !status.ok())
-                        {
-                            return status;
-                        }
-                    }
-                    else if (auto status = minimize_surface(hit.value()); !status.ok())
-                    {
-                        return status;
-                    }
-                    left_button_down_ = left_button;
-                    return present();
-                case WindowControl::none:
-                    break;
+                        left_button_down_ = left_button;
+                        return present();
+                    case WindowControl::none:
+                        break;
                 }
             }
 
-            if (info.value().chrome == SurfaceChrome::decorated && info.value().window_state == WindowState::normal &&
-                resize_hit(info.value(), local_x, local_y))
+            if (info.value().chrome == SurfaceChrome::decorated && info.value().window_state == WindowState::normal
+                && resize_hit(info.value(), local_x, local_y))
             {
                 resizing_surface_id_ = hit.value();
             }
-            else if (info.value().chrome == SurfaceChrome::decorated &&
-                     info.value().window_state == WindowState::normal && local_y >= 0 &&
-                     local_y < static_cast<i32>(title_hit_height))
+            else if (
+                info.value().chrome == SurfaceChrome::decorated && info.value().window_state == WindowState::normal
+                && local_y >= 0 && local_y < static_cast<i32>(title_hit_height)
+            )
             {
                 dragging_surface_id_ = hit.value();
                 drag_offset_x_ = local_x;
@@ -996,7 +1016,7 @@ Status GuiCompositor::fill(SurfaceId id, u32 rgba)
     {
         return index.status();
     }
-    for (auto &pixel : surfaces_[index.value()].pixels)
+    for (auto& pixel : surfaces_[index.value()].pixels)
     {
         pixel = rgba;
     }
@@ -1018,7 +1038,7 @@ Status GuiCompositor::fill_rect(SurfaceId id, Rect rect, u32 rgba)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     const auto right = rect.x + static_cast<i32>(rect.width);
     const auto bottom = rect.y + static_cast<i32>(rect.height);
     const auto clipped_left = max_i32(rect.x, 0);
@@ -1051,7 +1071,7 @@ Status GuiCompositor::put_pixel(SurfaceId id, u32 x, u32 y, u32 rgba)
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     if (x >= surface.bounds.width || y >= surface.bounds.height)
     {
         return Status::invalid_argument("GUI pixel coordinate out of range");
@@ -1060,7 +1080,7 @@ Status GuiCompositor::put_pixel(SurfaceId id, u32 x, u32 y, u32 rgba)
     return Status::success();
 }
 
-void GuiCompositor::draw_cell(Surface &surface, u32 column, u32 row, char value, u32 foreground, u32 background)
+void GuiCompositor::draw_cell(Surface& surface, u32 column, u32 row, char value, u32 foreground, u32 background)
 {
     const auto origin_x = column * gui_glyph_width;
     const auto origin_y = row * gui_glyph_height;
@@ -1079,17 +1099,22 @@ void GuiCompositor::draw_cell(Surface &surface, u32 column, u32 row, char value,
             {
                 continue;
             }
-            const auto bit = x < driver::BitmapFontRenderer::glyph_width &&
-                             y < driver::BitmapFontRenderer::glyph_height &&
-                             ((row_bits >> (driver::BitmapFontRenderer::glyph_width - 1 - x)) & 1u) != 0;
+            const auto bit = x < driver::BitmapFontRenderer::glyph_width && y < driver::BitmapFontRenderer::glyph_height
+                             && ((row_bits >> (driver::BitmapFontRenderer::glyph_width - 1 - x)) & 1u) != 0;
             surface.pixels[static_cast<usize>(target_y) * max_gui_surface_width + target_x] =
                 bit ? foreground : background;
         }
     }
 }
 
-Status GuiCompositor::draw_text(SurfaceId id, u32 column, u32 row, std::string_view text, u32 foreground,
-                                u32 background)
+Status GuiCompositor::draw_text(
+    SurfaceId id,
+    u32 column,
+    u32 row,
+    std::string_view text,
+    u32 foreground,
+    u32 background
+)
 {
     if (auto status = ensure_running(); !status.ok())
     {
@@ -1100,7 +1125,7 @@ Status GuiCompositor::draw_text(SurfaceId id, u32 column, u32 row, std::string_v
     {
         return index.status();
     }
-    auto &surface = surfaces_[index.value()];
+    auto& surface = surfaces_[index.value()];
     const auto first_column = column;
     const auto columns = surface.bounds.width / gui_glyph_width;
     const auto rows = surface.bounds.height / gui_glyph_height;
@@ -1112,7 +1137,7 @@ Status GuiCompositor::draw_text(SurfaceId id, u32 column, u32 row, std::string_v
     {
         if (value == '\f')
         {
-            for (auto &pixel : surface.pixels)
+            for (auto& pixel : surface.pixels)
             {
                 pixel = background;
             }
@@ -1145,7 +1170,7 @@ Status GuiCompositor::draw_text(SurfaceId id, u32 column, u32 row, std::string_v
     return Status::success();
 }
 
-u32 GuiCompositor::taskbar_surface_pixel_color(const Surface &surface, u32 x, u32 y, u32 width, u32 height) const
+u32 GuiCompositor::taskbar_surface_pixel_color(const Surface& surface, u32 x, u32 y, u32 width, u32 height) const
 {
     u32 color = surface.id == active_surface_id_ ? active_taskbar_button_color : taskbar_button_color;
     if (x == 0 || y == 0 || x + 1 == width || y + 1 == height)
@@ -1160,8 +1185,8 @@ u32 GuiCompositor::taskbar_surface_pixel_color(const Surface &surface, u32 x, u3
     const auto text_y = y >= 7 ? y - 7 : height;
     const auto char_index = text_x / gui_glyph_width;
     const auto glyph_x = text_x % gui_glyph_width;
-    if (char_index < surface.title.size() && glyph_x < driver::BitmapFontRenderer::glyph_width &&
-        text_y < driver::BitmapFontRenderer::glyph_height)
+    if (char_index < surface.title.size() && glyph_x < driver::BitmapFontRenderer::glyph_width
+        && text_y < driver::BitmapFontRenderer::glyph_height)
     {
         const auto row_bits = driver::BitmapFontRenderer::glyph_row(surface.title.view()[char_index], text_y);
         if (((row_bits >> (driver::BitmapFontRenderer::glyph_width - 1 - glyph_x)) & 1u) != 0)
@@ -1172,7 +1197,7 @@ u32 GuiCompositor::taskbar_surface_pixel_color(const Surface &surface, u32 x, u3
     return color;
 }
 
-u32 GuiCompositor::surface_pixel_color(const Surface &surface, u32 x, u32 y) const
+u32 GuiCompositor::surface_pixel_color(const Surface& surface, u32 x, u32 y) const
 {
     if (surface.chrome == SurfaceChrome::plain)
     {
@@ -1185,14 +1210,20 @@ u32 GuiCompositor::surface_pixel_color(const Surface &surface, u32 x, u32 y) con
 
     auto color = surface.pixels[static_cast<usize>(y) * max_gui_surface_width + x];
     if (x == 0 || y == 0 || x + 1 == surface.bounds.width || y + 1 == surface.bounds.height)
+    {
         return surface.id == active_surface_id_ ? 0xffb7c8e4u : theme::border;
+    }
     if (surface.bounds.width >= 40 && y < theme::title_height)
     {
         color = surface.id == active_surface_id_ ? theme::surface : theme::subtle;
         if (y == theme::title_height - 1)
+        {
             return theme::border;
+        }
         if (x >= 8 && x + 38 < surface.bounds.width && y >= 5 && text_pixel(surface.title.view(), x - 8, y - 5))
+        {
             return theme::text;
+        }
         const auto right = surface.bounds.width - x;
         if (y >= 3 && y <= 8)
         {
@@ -1201,28 +1232,48 @@ u32 GuiCompositor::surface_pixel_color(const Surface &surface, u32 x, u32 y) con
                 const auto dx = right - 8;
                 const auto dy = y - 3;
                 if (dx == dy || dx + dy == 5)
+                {
                     return theme::muted;
+                }
             }
             if (right >= 17 && right <= 22 && (y == 3 || y == 8 || right == 17 || right == 22))
+            {
                 return theme::muted;
+            }
             if (right >= 26 && right <= 31 && y == 7)
+            {
                 return theme::muted;
+            }
         }
     }
     return color;
 }
 
-Status GuiCompositor::draw_text_at(SurfaceId id, i32 x, i32 y, std::string_view text, u32 foreground, u32 background,
-                                   u32 width, u32 scale)
+Status GuiCompositor::draw_text_at(
+    SurfaceId id,
+    i32 x,
+    i32 y,
+    std::string_view text,
+    u32 foreground,
+    u32 background,
+    u32 width,
+    u32 scale
+)
 {
     if (auto status = ensure_running(); !status.ok())
+    {
         return status;
+    }
     if (scale == 0 || scale > 2)
+    {
         return Status::invalid_argument("text scale must be one or two");
+    }
     auto index = find_surface_index(id);
     if (!index)
+    {
         return index.status();
-    auto &surface = surfaces_[index.value()];
+    }
+    auto& surface = surfaces_[index.value()];
     const auto start_x = x;
     const auto right = static_cast<i64>(x) + width;
     for (char value : text)
@@ -1234,12 +1285,16 @@ Status GuiCompositor::draw_text_at(SurfaceId id, i32 x, i32 y, std::string_view 
             continue;
         }
         if (static_cast<i64>(x) + gui_glyph_width * scale > right)
+        {
             break;
+        }
         for (u32 cy = 0; cy < gui_glyph_height * scale; ++cy)
         {
             const auto py = static_cast<i64>(y) + cy;
             if (py < 0 || py >= surface.bounds.height)
+            {
                 continue;
+            }
             const auto bits = cy / scale < driver::BitmapFontRenderer::glyph_height
                                   ? driver::BitmapFontRenderer::glyph_row(value, cy / scale)
                                   : 0;
@@ -1247,9 +1302,11 @@ Status GuiCompositor::draw_text_at(SurfaceId id, i32 x, i32 y, std::string_view 
             {
                 const auto px = static_cast<i64>(x) + cx;
                 if (px < 0 || px >= surface.bounds.width)
+                {
                     continue;
-                const bool ink = cx / scale < driver::BitmapFontRenderer::glyph_width &&
-                                 ((bits >> (driver::BitmapFontRenderer::glyph_width - 1 - cx / scale)) & 1u);
+                }
+                const bool ink = cx / scale < driver::BitmapFontRenderer::glyph_width
+                                 && ((bits >> (driver::BitmapFontRenderer::glyph_width - 1 - cx / scale)) & 1u);
                 surface.pixels[static_cast<usize>(py) * max_gui_surface_width + static_cast<usize>(px)] =
                     ink ? foreground : background;
             }
@@ -1281,21 +1338,37 @@ Status GuiCompositor::present()
             if (kernel_shell)
             {
                 if (const auto shell_color = taskbar_launcher_pixel_color(
-                        mode.height, x, y, TaskbarApp::debug_shell, shell_open, focused_app == TaskbarApp::debug_shell);
+                        mode.height,
+                        x,
+                        y,
+                        TaskbarApp::debug_shell,
+                        shell_open,
+                        focused_app == TaskbarApp::debug_shell
+                    );
                     shell_color != 0)
                 {
                     color = shell_color;
                 }
-                if (const auto files_color =
-                        taskbar_launcher_pixel_color(mode.height, x, y, TaskbarApp::file_manager, files_open,
-                                                     focused_app == TaskbarApp::file_manager);
+                if (const auto files_color = taskbar_launcher_pixel_color(
+                        mode.height,
+                        x,
+                        y,
+                        TaskbarApp::file_manager,
+                        files_open,
+                        focused_app == TaskbarApp::file_manager
+                    );
                     files_color != 0)
                 {
                     color = files_color;
                 }
-                if (const auto tasks_color =
-                        taskbar_launcher_pixel_color(mode.height, x, y, TaskbarApp::task_monitor, tasks_open,
-                                                     focused_app == TaskbarApp::task_monitor);
+                if (const auto tasks_color = taskbar_launcher_pixel_color(
+                        mode.height,
+                        x,
+                        y,
+                        TaskbarApp::task_monitor,
+                        tasks_open,
+                        focused_app == TaskbarApp::task_monitor
+                    );
                     tasks_color != 0)
                 {
                     color = tasks_color;
@@ -1306,7 +1379,7 @@ Status GuiCompositor::present()
                 const Rect desktop{.x = 0, .y = 0, .width = mode.width, .height = mode.height};
                 for (usize i = 0; i < surfaces_.size(); ++i)
                 {
-                    const auto &surface = surfaces_[i];
+                    const auto& surface = surfaces_[i];
                     if (!surface.visible)
                     {
                         continue;
@@ -1316,15 +1389,20 @@ Status GuiCompositor::present()
                     {
                         continue;
                     }
-                    color = taskbar_surface_pixel_color(surface, x - static_cast<u32>(bounds.x),
-                                                        y - static_cast<u32>(bounds.y), bounds.width, bounds.height);
+                    color = taskbar_surface_pixel_color(
+                        surface,
+                        x - static_cast<u32>(bounds.x),
+                        y - static_cast<u32>(bounds.y),
+                        bounds.width,
+                        bounds.height
+                    );
                     break;
                 }
             }
-            const Surface *top = nullptr;
+            const Surface* top = nullptr;
             u32 surface_x = 0;
             u32 surface_y = 0;
-            for (const auto &surface : surfaces_)
+            for (const auto& surface : surfaces_)
             {
                 if (!surface.visible)
                 {
@@ -1336,8 +1414,8 @@ Status GuiCompositor::present()
                 }
                 const auto local_x = static_cast<i32>(x) - surface.bounds.x;
                 const auto local_y = static_cast<i32>(y) - surface.bounds.y;
-                if (local_x < 0 || local_y < 0 || local_x >= static_cast<i32>(surface.bounds.width) ||
-                    local_y >= static_cast<i32>(surface.bounds.height))
+                if (local_x < 0 || local_y < 0 || local_x >= static_cast<i32>(surface.bounds.width)
+                    || local_y >= static_cast<i32>(surface.bounds.height))
                 {
                     continue;
                 }
@@ -1357,8 +1435,10 @@ Status GuiCompositor::present()
     }
 
     if (auto status = display_->present_gui_frame(
-            mode.width, mode.height,
-            std::span<const u32>(frame_pixels_.data(), static_cast<usize>(mode.width) * mode.height));
+            mode.width,
+            mode.height,
+            std::span<const u32>(frame_pixels_.data(), static_cast<usize>(mode.width) * mode.height)
+        );
         !status.ok())
     {
         return status;
@@ -1371,10 +1451,14 @@ Status GuiCompositor::play_startup_animation()
 {
     auto bounds = desktop_bounds();
     if (!bounds)
+    {
         return bounds.status();
+    }
     auto surface = create_surface(bounds.value(), "Kernel startup");
     if (!surface)
+    {
         return surface.status();
+    }
     const auto id = surface.value();
     static_cast<void>(set_surface_chrome(id, SurfaceChrome::plain));
     for (u32 frame = 0; frame < 12; ++frame)
@@ -1399,6 +1483,7 @@ Status GuiCompositor::play_startup_animation()
     }
     return destroy_surface(id);
 }
+
 Result<SurfaceInfo> GuiCompositor::surface_info(SurfaceId id) const
 {
     auto index = find_surface_index(id);
@@ -1406,7 +1491,7 @@ Result<SurfaceInfo> GuiCompositor::surface_info(SurfaceId id) const
     {
         return index.status();
     }
-    const auto &surface = surfaces_[index.value()];
+    const auto& surface = surfaces_[index.value()];
     return SurfaceInfo{
         .id = surface.id,
         .bounds = surface.bounds,
@@ -1429,7 +1514,7 @@ Result<SurfaceId> GuiCompositor::taskbar_surface_at(i32 x, i32 y) const
     }
     for (usize i = 0; i < surfaces_.size(); ++i)
     {
-        const auto &surface = surfaces_[i];
+        const auto& surface = surfaces_[i];
         if (!surface.visible)
         {
             continue;
@@ -1456,8 +1541,8 @@ Result<SurfaceId> GuiCompositor::surface_at(i32 x, i32 y) const
     {
         return taskbar_surface_at(x, y);
     }
-    const Surface *top = nullptr;
-    for (const auto &surface : surfaces_)
+    const Surface* top = nullptr;
+    for (const auto& surface : surfaces_)
     {
         if (!surface.visible)
         {
@@ -1497,9 +1582,9 @@ ModuleManifest GuiModule::manifest() const
     const auto threading = display_ != nullptr && display_->uses_cpu_gui_render_workers()
                                ? ModuleThreading::per_cpu
                                : ModuleThreading::single_threaded;
-    u64 capabilities = module_capability_bit(ModuleCapability::exports_services) |
-                       module_capability_bit(ModuleCapability::owns_kernel_process) |
-                       module_capability_bit(ModuleCapability::handles_gui);
+    u64 capabilities = module_capability_bit(ModuleCapability::exports_services)
+                       | module_capability_bit(ModuleCapability::owns_kernel_process)
+                       | module_capability_bit(ModuleCapability::handles_gui);
     if (threading == ModuleThreading::per_cpu)
     {
         capabilities |= module_capability_bit(ModuleCapability::uses_per_cpu_workers);
@@ -1517,14 +1602,16 @@ ModuleManifest GuiModule::manifest() const
         .threading = threading,
         .capability_mask = capabilities,
         .restart_policy = ModuleRestartPolicy::on_failure,
-        .resources = ModuleResourceBudget{.max_threads = sched::max_threads_per_process,
-                                          .max_services = exports.size(),
-                                          .max_memory_pages = max_gui_surfaces,
-                                          .max_handles = max_gui_surfaces},
+        .resources = ModuleResourceBudget{
+            .max_threads = sched::max_threads_per_process,
+            .max_services = exports.size(),
+            .max_memory_pages = max_gui_surfaces,
+            .max_handles = max_gui_surfaces
+        },
     };
 }
 
-void *GuiModule::service(std::string_view service_id)
+void* GuiModule::service(std::string_view service_id)
 {
     if (service_id == gui_service_id)
     {
@@ -1537,7 +1624,7 @@ void *GuiModule::service(std::string_view service_id)
     return nullptr;
 }
 
-Status GuiModule::start(ServiceRegistry &)
+Status GuiModule::start(ServiceRegistry&)
 {
     if (display_ == nullptr)
     {
@@ -1578,12 +1665,12 @@ std::string_view gui_state_name(GuiState state)
 {
     switch (state)
     {
-    case GuiState::stopped:
-        return "stopped";
-    case GuiState::running:
-        return "running";
-    case GuiState::crashed:
-        return "crashed";
+        case GuiState::stopped:
+            return "stopped";
+        case GuiState::running:
+            return "running";
+        case GuiState::crashed:
+            return "crashed";
     }
     return "unknown";
 }

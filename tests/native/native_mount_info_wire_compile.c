@@ -1,10 +1,10 @@
 /* Emitted native C layout and constants; compile-only evidence. */
 #include <ok/uapi/syscall.h>
+
 #include <stddef.h>
 _Static_assert(sizeof(struct ok_mount_info) == 288, "fixed mount inventory wire");
 _Static_assert(sizeof(struct ok_mount_info) <= 1024, "bounded mount output");
-__attribute__((used, section(".ok_mount_wire_c")))
-const uint32_t ok_mount_wire_c[] = {
+__attribute__((used, section(".ok_mount_wire_c"))) const uint32_t ok_mount_wire_c[] = {
     OK_UAPI_VERSION_MAJOR,
     OK_UAPI_VERSION_MINOR,
     OK_UAPI_VERSION_PATCH,

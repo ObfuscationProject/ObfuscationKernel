@@ -1,9 +1,8 @@
 #pragma once
 
-#include "ok/smp/smp.hpp"
-
 #include "ok/core/types.hpp"
 #include "ok/fs/attributes.hpp"
+#include "ok/smp/smp.hpp"
 
 #include <array>
 
@@ -31,23 +30,23 @@ struct TerminalNode
     TerminalNodeKind kind{};
     u16 index{};
     u64 generation{};
-    constexpr bool operator==(const TerminalNode &) const = default;
+    constexpr bool operator==(const TerminalNode&) const = default;
 };
 
 [[nodiscard]] constexpr FilesystemDevice terminal_device(TerminalNodeKind kind, u16 index = 0)
 {
     switch (kind)
     {
-    case TerminalNodeKind::controlling:
-        return {tty_major, tty_minor};
-    case TerminalNodeKind::console:
-        return {tty_major, console_minor};
-    case TerminalNodeKind::multiplexer:
-        return {tty_major, ptmx_minor};
-    case TerminalNodeKind::pts_slave:
-        return {pts_major, index};
-    case TerminalNodeKind::none:
-        break;
+        case TerminalNodeKind::controlling:
+            return {tty_major, tty_minor};
+        case TerminalNodeKind::console:
+            return {tty_major, console_minor};
+        case TerminalNodeKind::multiplexer:
+            return {tty_major, ptmx_minor};
+        case TerminalNodeKind::pts_slave:
+            return {pts_major, index};
+        case TerminalNodeKind::none:
+            break;
     }
     return {};
 }
@@ -67,7 +66,7 @@ struct PtsEntryView
     u32 uid{}, gid{};
     u16 mode{pts_default_mode};
     bool present{}, locked{};
-    constexpr bool operator==(const PtsEntryView &) const = default;
+    constexpr bool operator==(const PtsEntryView&) const = default;
 };
 
 // Owned by the scheduler and constant-initialized. The scheduler alone
@@ -78,57 +77,84 @@ struct PtsEntryView
 // lock_ and never seen half published.
 class TerminalNamespace final
 {
-  public:
+public:
     constexpr TerminalNamespace() = default;
-    TerminalNamespace(const TerminalNamespace &) = delete;
-    TerminalNamespace &operator=(const TerminalNamespace &) = delete;
+    TerminalNamespace(const TerminalNamespace&) = delete;
+    TerminalNamespace& operator=(const TerminalNamespace&) = delete;
 
     [[nodiscard]] PtsEntryView entry(usize index) const
     {
-        if (index >= entries_.size()) return PtsEntryView{};
+        if (index >= entries_.size())
+        {
+            return PtsEntryView{};
+        }
         const smp::ScopedSpinLock guard(lock_);
         return entries_[index];
     }
+
     [[nodiscard]] u64 revision() const
     {
         const smp::ScopedSpinLock guard(lock_);
         return revision_;
     }
-    [[nodiscard]] const void *provider() const { return provider_; }
-    Status bind_provider(const void *identity)
+
+    [[nodiscard]] const void* provider() const
     {
-        if (!identity) return Status::invalid_argument("terminal namespace provider has no identity");
-        if (provider_ && provider_ != identity) return Status::busy("terminal namespace has another provider");
+        return provider_;
+    }
+
+    Status bind_provider(const void* identity)
+    {
+        if (!identity)
+        {
+            return Status::invalid_argument("terminal namespace provider has no identity");
+        }
+        if (provider_ && provider_ != identity)
+        {
+            return Status::busy("terminal namespace has another provider");
+        }
         provider_ = identity;
         return {};
     }
-    void publish(usize index, const PtsEntryView &view)
+
+    void publish(usize index, const PtsEntryView& view)
     {
-        if (index >= entries_.size()) return;
+        if (index >= entries_.size())
+        {
+            return;
+        }
         const smp::ScopedSpinLock guard(lock_);
         entries_[index] = view;
         ++revision_;
     }
+
     // Both change the entry only while it still names `generation`.
     void set_locked(usize index, u64 generation, bool locked)
     {
         auto view = entry(index);
-        if (view.generation != generation || !view.present) return;
+        if (view.generation != generation || !view.present)
+        {
+            return;
+        }
         view.locked = locked;
         publish(index, view);
     }
+
     void remove(usize index, u64 generation)
     {
         auto view = entry(index);
-        if (view.generation != generation || !view.present) return;
+        if (view.generation != generation || !view.present)
+        {
+            return;
+        }
         view.present = view.locked = false;
         publish(index, view);
     }
 
-  private:
+private:
     mutable smp::SpinLock lock_{};
     std::array<PtsEntryView, pts_capacity> entries_{};
     u64 revision_{};
-    const void *provider_{};
+    const void* provider_{};
 };
 } // namespace ok::fs

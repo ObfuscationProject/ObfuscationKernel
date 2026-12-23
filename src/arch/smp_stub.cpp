@@ -5,7 +5,7 @@
 namespace ok::arch::smp
 {
 
-Status discover(boot::CpuTopologyMap &map)
+Status discover(boot::CpuTopologyMap& map)
 {
     map = {};
     map.count = 1;
@@ -14,7 +14,7 @@ Status discover(boot::CpuTopologyMap &map)
     return Status::success();
 }
 
-std::string_view start_method_name(const boot::CpuTopologyMap &) noexcept
+std::string_view start_method_name(const boot::CpuTopologyMap&) noexcept
 {
     return "unsupported";
 }
@@ -24,7 +24,7 @@ std::string_view clock_sync_name() noexcept
     return {};
 }
 
-Status prepare_boot_cpu(const boot::CpuTopologyMap &)
+Status prepare_boot_cpu(const boot::CpuTopologyMap&)
 {
     return Status::unsupported("this profile starts no secondary CPUs");
 }

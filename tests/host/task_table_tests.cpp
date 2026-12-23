@@ -19,7 +19,8 @@ using namespace ok::sched;
 namespace
 {
 std::atomic<usize> checks{0};
-void check(bool condition, const char *what)
+
+void check(bool condition, const char* what)
 {
     checks.fetch_add(1, std::memory_order_relaxed);
     if (!condition)
@@ -36,6 +37,7 @@ struct FakePcb
     u64 id{};
     std::array<u64, 4> payload{};
 };
+
 using Slot = BasicProcessSlot<FakePcb>;
 using Pin = BasicProcessPin<Slot>;
 using Range = BasicProcessRange<Slot, FakePcb>;
@@ -45,32 +47,42 @@ using ConstRange = BasicProcessRange<const Slot, const FakePcb>;
 // (claim_process_slot, create_process_with_pid, release_process_slot): claim
 // an embryo under the task table, build the PCB outside every lock, publish.
 TaskTableLock table{};
-bool allocate(Slot &slot, u64 id)
+
+bool allocate(Slot& slot, u64 id)
 {
-    Slot *claimed = nullptr;
+    Slot* claimed = nullptr;
     {
         const TaskTableLock::Guard guard{table};
         usize next = 0;
         claimed = claim_free_slot(&slot, 1, next);
     }
-    if (!claimed) return false;
+    if (!claimed)
+    {
+        return false;
+    }
     claimed->pcb.id = id;
     claimed->pcb.payload.fill(id);
     const TaskTableLock::Guard guard{table};
     publish_slot(*claimed, id);
     return true;
 }
-void set_state(Slot &slot, ProcessLifecycle lifecycle)
+
+void set_state(Slot& slot, ProcessLifecycle lifecycle)
 {
     TaskGuard guard{slot};
     slot.lifecycle.store(static_cast<u32>(lifecycle), std::memory_order_release);
 }
-void reap(Slot &slot)
+
+void reap(Slot& slot)
 {
     const TaskTableLock::Guard guard{table};
     release_slot(slot);
 }
-u64 pin_faults() { return smp::check_total(smp::KernelCheck::pin); }
+
+u64 pin_faults()
+{
+    return smp::check_total(smp::KernelCheck::pin);
+}
 
 void lifecycle_and_pins()
 {
@@ -100,9 +112,13 @@ void lifecycle_and_pins()
     check(slot.state() == ProcessLifecycle::free, "an unpinned reap frees at once");
     check(pin_faults() == 0, "no pin accounting fault so far");
     for (auto state : {ProcessLifecycle::embryo, ProcessLifecycle::reaped, ProcessLifecycle::free})
+    {
         check(!lifecycle_visible(state), "embryo, reaped and free are invisible");
+    }
     for (auto state : {ProcessLifecycle::live, ProcessLifecycle::exiting, ProcessLifecycle::zombie})
+    {
         check(lifecycle_visible(state), "live, exiting and zombie are visible");
+    }
 }
 
 // claim_free_slot is next-fit and skips non-free slots; a free slot that
@@ -141,8 +157,14 @@ void claim_and_faults()
     }
     check(pin_faults() == faults + 2 && slots[1].pins == 2 && slots[1].names(11), "publish counts and keeps a pin");
     slots[1].pins = 0;
-    for (auto &slot : slots) reap(slot);
-    for (auto &slot : slots) check(slot.state() == ProcessLifecycle::free && slot.pid.load() == 0, "all freed");
+    for (auto& slot : slots)
+    {
+        reap(slot);
+    }
+    for (auto& slot : slots)
+    {
+        check(slot.state() == ProcessLifecycle::free && slot.pid.load() == 0, "all freed");
+    }
 }
 
 void ranges()
@@ -157,7 +179,7 @@ void ranges()
         Range range{slots.data(), slots.size()};
         u64 sum = 0;
         usize count = 0;
-        for (auto &pcb : range)
+        for (auto& pcb : range)
         {
             sum += pcb.id;
             ++count;
@@ -174,6 +196,7 @@ void ranges()
         u64 tid{};
         ThreadSlotState slot_state{ThreadSlotState::free};
     };
+
     std::array<Tcb, max_threads_per_process> tcbs{};
     tcbs[0] = {10, ThreadSlotState::exited};
     tcbs[1] = {11, ThreadSlotState::live};
@@ -183,8 +206,14 @@ void ranges()
     ThreadSlotRange<Tcb, LiveThreadSlot> live{tcbs.data(), tcbs.size()};
     ThreadSlotRange<Tcb, RecordedThreadSlot> records{tcbs.data(), tcbs.size()};
     u64 live_sum = 0, record_sum = 0;
-    for (auto &tcb : live) live_sum += tcb.tid;
-    for (auto &tcb : records) record_sum += tcb.tid;
+    for (auto& tcb : live)
+    {
+        live_sum += tcb.tid;
+    }
+    for (auto& tcb : records)
+    {
+        record_sum += tcb.tid;
+    }
     check(live.size() == 2 && live_sum == 25, "live slots skip exited, embryo and free");
     check(records.size() == 4 && record_sum == 50, "records hold live and exited slots");
     static_assert(thread_index(63, 7) == 511 && max_thread_slots == 512);
@@ -202,43 +231,71 @@ void pins_race_reap()
     static std::array<Slot, 4> slots{};
     static std::atomic<bool> stop{false};
     static std::atomic<u64> pins_taken{0}, torn{0}, reallocations{0};
-    for (usize i = 0; i < slots.size(); ++i) check(allocate(slots[i], 1 + i), "race setup");
+    for (usize i = 0; i < slots.size(); ++i)
+    {
+        check(allocate(slots[i], 1 + i), "race setup");
+    }
     const u64 faults = pin_faults();
-    test::race(4, [](unsigned cpu) {
-        if (cpu == 1)
+    test::race(
+        4,
+        [](unsigned cpu)
         {
-            u64 next = 100;
-            for (u32 round = 0; round < 200000; ++round)
+            if (cpu == 1)
             {
-                auto &slot = slots[round % slots.size()];
-                if (slot.state() == ProcessLifecycle::live) reap(slot);
-                if (allocate(slot, next)) { ++next; reallocations.fetch_add(1, std::memory_order_relaxed); }
+                u64 next = 100;
+                for (u32 round = 0; round < 200000; ++round)
+                {
+                    auto& slot = slots[round % slots.size()];
+                    if (slot.state() == ProcessLifecycle::live)
+                    {
+                        reap(slot);
+                    }
+                    if (allocate(slot, next))
+                    {
+                        ++next;
+                        reallocations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                stop.store(true, std::memory_order_release);
+                return;
             }
-            stop.store(true, std::memory_order_release);
-            return;
+            test::Sequence sequence{cpu};
+            while (!stop.load(std::memory_order_acquire))
+            {
+                auto& slot = slots[sequence.next() % slots.size()];
+                const u64 id = slot.pid.load(std::memory_order_acquire);
+                auto pin = Pin::acquire(slot, id);
+                if (!pin)
+                {
+                    continue;
+                }
+                pins_taken.fetch_add(1, std::memory_order_relaxed);
+                for (int read = 0; read < 8; ++read)
+                {
+                    if (pin->id != id || pin->payload[read % 4] != id)
+                    {
+                        torn.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
         }
-        test::Sequence sequence{cpu};
-        while (!stop.load(std::memory_order_acquire))
-        {
-            auto &slot = slots[sequence.next() % slots.size()];
-            const u64 id = slot.pid.load(std::memory_order_acquire);
-            auto pin = Pin::acquire(slot, id);
-            if (!pin) continue;
-            pins_taken.fetch_add(1, std::memory_order_relaxed);
-            for (int read = 0; read < 8; ++read)
-                if (pin->id != id || pin->payload[read % 4] != id) torn.fetch_add(1, std::memory_order_relaxed);
-        }
-    });
+    );
     u32 pins_left = 0;
-    for (auto &slot : slots) pins_left += slot.pins;
+    for (auto& slot : slots)
+    {
+        pins_left += slot.pins;
+    }
     check(torn.load() == 0, "no pinned PCB is reallocated under its holder");
     check(pin_faults() == faults, "no slot was freed or published while pinned");
     check(pins_left == 0, "every pin is dropped");
     check(pins_taken.load() > 0 && reallocations.load() > 0, "the race pinned and reallocated");
     check(test::lock_violations() == 0, "the task lock is taken in order");
-    std::printf("task-table race pins=%llu reallocations=%llu torn=%llu\n",
-                static_cast<unsigned long long>(pins_taken.load()),
-                static_cast<unsigned long long>(reallocations.load()), static_cast<unsigned long long>(torn.load()));
+    std::printf(
+        "task-table race pins=%llu reallocations=%llu torn=%llu\n",
+        static_cast<unsigned long long>(pins_taken.load()),
+        static_cast<unsigned long long>(reallocations.load()),
+        static_cast<unsigned long long>(torn.load())
+    );
 }
 #endif
 } // namespace

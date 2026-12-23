@@ -5,6 +5,7 @@
 #include "ok/smp/lock.hpp"
 #include "ok/user/native_page_pool.hpp"
 #include "ok/user/native_shared_file_handle.hpp"
+
 #include <new>
 #include <utility>
 
@@ -39,25 +40,32 @@ class SharedMemoryFiles final : private NonCopyable
 
     // Runs `work` under the lock on the live file (null if it is gone), once no
     // resize of it is in flight.
-    template <typename Work> auto settled(SharedFileHandle handle, Work work)
+    template <typename Work>
+    auto settled(SharedFileHandle handle, Work work)
     {
         for (;;)
         {
             {
                 const Guard guard(lock_);
-                auto *file = live(handle);
-                if (!file || !file->sizing) return work(file);
+                auto* file = live(handle);
+                if (!file || !file->sizing)
+                {
+                    return work(file);
+                }
             }
             const smp::SpinningScope spinning;
-            smp::detail::gate_wait([&] {
-                const Guard guard(lock_);
-                const auto *file = live(handle);
-                return file && file->sizing;
-            });
+            smp::detail::gate_wait(
+                [&]
+                {
+                    const Guard guard(lock_);
+                    const auto* file = live(handle);
+                    return file && file->sizing;
+                }
+            );
         }
     }
 
-  public:
+public:
     static constexpr usize max_files = usize{1} << 16;
     static constexpr usize page_size = NativePagePool::page_size;
     static constexpr u32 seal_seal = 1, seal_shrink = 2, seal_grow = 4, seal_write = 8;
@@ -65,40 +73,70 @@ class SharedMemoryFiles final : private NonCopyable
 
     class Reservation final
     {
-      public:
-        Reservation(const Reservation &) = delete;
-        Reservation &operator=(const Reservation &) = delete;
-        Reservation &operator=(Reservation &&) = delete;
-        Reservation(Reservation &&other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), handle_(other.handle_) {}
-        ~Reservation() { cancel(); }
-        [[nodiscard]] SharedFileHandle handle() const { return handle_; }
+    public:
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+        Reservation& operator=(Reservation&&) = delete;
+
+        Reservation(Reservation&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr))
+            , handle_(other.handle_)
+        {
+        }
+
+        ~Reservation()
+        {
+            cancel();
+        }
+
+        [[nodiscard]] SharedFileHandle handle() const
+        {
+            return handle_;
+        }
+
         [[nodiscard]] Result<SharedFileHandle> publish()
         {
-            if (!owner_) return Status::bad_descriptor("shared file reservation completed");
+            if (!owner_)
+            {
+                return Status::bad_descriptor("shared file reservation completed");
+            }
             const Guard guard(owner_->lock_);
-            auto *file = owner_->reserved(handle_);
-            if (!file) return Status::bad_descriptor("shared file reservation is stale");
+            auto* file = owner_->reserved(handle_);
+            if (!file)
+            {
+                return Status::bad_descriptor("shared file reservation is stale");
+            }
             file->state = State::live;
             file->description = true;
             owner_ = nullptr;
             return handle_;
         }
+
         void cancel()
         {
-            if (!owner_) return;
+            if (!owner_)
+            {
+                return;
+            }
             const Guard guard(owner_->lock_);
-            if (auto *file = owner_->reserved(handle_))
+            if (auto* file = owner_->reserved(handle_))
             {
                 *file = {};
                 owner_->trim_files();
             }
             owner_ = nullptr;
         }
-      private:
+
+    private:
         friend class SharedMemoryFiles;
-        Reservation(SharedMemoryFiles &owner, SharedFileHandle handle) : owner_(&owner), handle_(handle) {}
-        SharedMemoryFiles *owner_{};
+
+        Reservation(SharedMemoryFiles& owner, SharedFileHandle handle)
+            : owner_(&owner)
+            , handle_(handle)
+        {
+        }
+
+        SharedMemoryFiles* owner_{};
         SharedFileHandle handle_{};
     };
 
@@ -110,37 +148,65 @@ class SharedMemoryFiles final : private NonCopyable
         u32 uid{}, gid{};
         u64 inode{};
     };
+
     struct LedgerInfo
     {
         usize files{}, aliases{}, retiring_files{}, retained_frames{}, reserved_cells{};
         Status first_cleanup_failure{};
     };
 
-    Status bind(NativePagePool &pool)
+    Status bind(NativePagePool& pool)
     {
         const Guard guard(lock_);
-        if (pool_ && pool_ != &pool) return Status::busy("shared file page owner cannot change");
+        if (pool_ && pool_ != &pool)
+        {
+            return Status::busy("shared file page owner cannot change");
+        }
         if (pool.source() == NativePagePool::Source::inactive)
+        {
             return Status::not_initialized("shared file page owner is inactive");
+        }
         pool_ = &pool;
         return {};
     }
-    [[nodiscard]] bool ready() const { return pool_ && pool_->source() != NativePagePool::Source::inactive; }
+
+    [[nodiscard]] bool ready() const
+    {
+        return pool_ && pool_->source() != NativePagePool::Source::inactive;
+    }
+
     [[nodiscard]] Result<Reservation> reserve(std::string_view name, u32 uid = 0, u32 gid = 0)
     {
         const Guard guard(lock_);
-        if (!pool_) return Status::not_initialized("shared file page owner is unavailable");
-        if (name.size() > 249) return Status::name_too_long("shared file name exceeds bound");
+        if (!pool_)
+        {
+            return Status::not_initialized("shared file page owner is unavailable");
+        }
+        if (name.size() > 249)
+        {
+            return Status::name_too_long("shared file name exceeds bound");
+        }
         usize index = 0;
-        while (index < file_capacity_ && files_[index].state != State::free) ++index;
+        while (index < file_capacity_ && files_[index].state != State::free)
+        {
+            ++index;
+        }
         if (index == file_capacity_)
         {
-            if (file_capacity_ >= max_files) return Status::system_file_limit("shared file object table is full");
+            if (file_capacity_ >= max_files)
+            {
+                return Status::system_file_limit("shared file object table is full");
+            }
             if (auto status = grow(files_, file_capacity_, file_pages_, file_capacity_ + 1, max_files); !status)
+            {
                 return status;
+            }
         }
-        if (next_generation_ == ~u64{0}) return Status::overflow("shared file generation sequence exhausted");
-        auto &file = files_[index];
+        if (next_generation_ == ~u64{0})
+        {
+            return Status::overflow("shared file generation sequence exhausted");
+        }
+        auto& file = files_[index];
         if (auto status = file.name.assign(name); !status)
         {
             file = {};
@@ -155,214 +221,350 @@ class SharedMemoryFiles final : private NonCopyable
             return inode.status();
         }
         file.state = State::reserved;
-        file.uid = uid; file.gid = gid; file.inode = inode.value();
+        file.uid = uid;
+        file.gid = gid;
+        file.inode = inode.value();
         file.generation = next_generation_++;
-        const SharedFileHandle handle{static_cast<u64>(reinterpret_cast<uptr>(this)), file.generation,
-            static_cast<u16>(index)};
+        const SharedFileHandle handle{
+            static_cast<u64>(reinterpret_cast<uptr>(this)),
+            file.generation,
+            static_cast<u16>(index)
+        };
         return Reservation{*this, handle};
     }
+
     [[nodiscard]] bool valid(SharedFileHandle handle) const
     {
         const Guard guard(lock_);
         return live(handle) != nullptr;
     }
+
     [[nodiscard]] Result<FileInfo> info(SharedFileHandle handle) const
     {
         const Guard guard(lock_);
-        const auto *file = live(handle);
-        if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
-        return FileInfo{file->size, file->pages, file->aliases, file->seals, file->description,
-            file->uid, file->gid, file->inode};
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file handle is foreign or stale");
+        }
+        return FileInfo{
+            file->size,
+            file->pages,
+            file->aliases,
+            file->seals,
+            file->description,
+            file->uid,
+            file->gid,
+            file->inode
+        };
     }
+
     Status add_seals(SharedFileHandle handle, u32 seals)
     {
-        return settled(handle, [&](File *file) -> Status {
-            if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
-            if (seals & ~supported_seals) return Status::unsupported("shared file seal is not admitted");
-            if (file->seals & seal_seal) return Status::permission("shared file seals are final");
-            // Every pre-WRITE alias was admitted through an O_RDWR description and
-            // can regain write permission, including current READ/NONE mappings.
-            // Alias discharge can precede table retirement once exact-frame pins
-            // are complete; those independent holds must also retire first.
-            // An existing WRITE bit is idempotent with sealed read-only aliases.
-            if ((seals & seal_write) && !(file->seals & seal_write))
+        return settled(
+            handle,
+            [&](File* file) -> Status
             {
-                if (file->aliases)
-                    return Status::busy("shared file write seal requires complete alias retirement");
-                for (usize index = 0; index < file->pages; ++index)
+                if (!file)
                 {
-                    auto pins = pool_->pin_count(file->frames[index]);
-                    if (!pins) return pins.status();
-                    if (pins.value())
-                        return Status::busy("shared file write seal requires exact-frame pin retirement");
+                    return Status::bad_descriptor("shared file handle is foreign or stale");
                 }
+                if (seals & ~supported_seals)
+                {
+                    return Status::unsupported("shared file seal is not admitted");
+                }
+                if (file->seals & seal_seal)
+                {
+                    return Status::permission("shared file seals are final");
+                }
+                // Every pre-WRITE alias was admitted through an O_RDWR description and
+                // can regain write permission, including current READ/NONE mappings.
+                // Alias discharge can precede table retirement once exact-frame pins
+                // are complete; those independent holds must also retire first.
+                // An existing WRITE bit is idempotent with sealed read-only aliases.
+                if ((seals & seal_write) && !(file->seals & seal_write))
+                {
+                    if (file->aliases)
+                    {
+                        return Status::busy("shared file write seal requires complete alias retirement");
+                    }
+                    for (usize index = 0; index < file->pages; ++index)
+                    {
+                        auto pins = pool_->pin_count(file->frames[index]);
+                        if (!pins)
+                        {
+                            return pins.status();
+                        }
+                        if (pins.value())
+                        {
+                            return Status::busy("shared file write seal requires exact-frame pin retirement");
+                        }
+                    }
+                }
+                // All refusal predicates precede this single combined-mask publication.
+                file->seals |= seals;
+                return {};
             }
-            // All refusal predicates precede this single combined-mask publication.
-            file->seals |= seals;
-            return {};
-        });
+        );
     }
+
     [[nodiscard]] Status check_write(SharedFileHandle handle, usize count) const
     {
         const Guard guard(lock_);
         return check_write_locked(handle, count);
     }
-    [[nodiscard]] Status check_mapping_write(const memory::PhysicalFrame &frame) const
+
+    [[nodiscard]] Status check_mapping_write(const memory::PhysicalFrame& frame) const
     {
         const Guard guard(lock_);
         const auto location = locate(frame);
         if (location.file == no_file)
+        {
             return Status::bad_descriptor("shared mapping lost its canonical file owner");
+        }
         if (files_[location.file].seals & seal_write)
+        {
             return Status::denied("shared file mapping cannot gain write permission");
+        }
         return {};
     }
-    Status initialize_size(SharedFileHandle handle, usize size) { return resize(handle, size); }
+
+    Status initialize_size(SharedFileHandle handle, usize size)
+    {
+        return resize(handle, size);
+    }
+
     // ftruncate: grows with zeroed pages, shrinks by releasing pages nobody
     // maps (busy otherwise) and zeroing the cut part of the last page.
     Status resize(SharedFileHandle handle, usize size)
     {
         return change_size(
             handle,
-            [size](const File &file) -> Result<usize> {
+            [size](const File& file) -> Result<usize>
+            {
                 if ((size < file.size && (file.seals & seal_shrink)) || (size > file.size && (file.seals & seal_grow)))
+                {
                     return Status::permission("shared file size is sealed");
+                }
                 return size;
             },
-            [](File &) {});
+            [](File&) {}
+        );
     }
+
     [[nodiscard]] Result<memory::PhysicalFrame> page(SharedFileHandle handle, usize index) const
     {
         const Guard guard(lock_);
-        const auto *file = live(handle);
-        if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
-        if (index >= file->pages) return Status::invalid_argument("shared file mapping is beyond EOF");
-        if (!valid_frame(file->frames[index])) return Status::fault("shared file lost its canonical page");
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file handle is foreign or stale");
+        }
+        if (index >= file->pages)
+        {
+            return Status::invalid_argument("shared file mapping is beyond EOF");
+        }
+        if (!valid_frame(file->frames[index]))
+        {
+            return Status::fault("shared file lost its canonical page");
+        }
         return file->frames[index];
     }
-    [[nodiscard]] bool owns(const memory::PhysicalFrame &frame) const
+
+    [[nodiscard]] bool owns(const memory::PhysicalFrame& frame) const
     {
         const Guard guard(lock_);
         return locate(frame).file != no_file;
     }
+
     // The file and page index whose canonical frame `frame` is (mremap).
     struct FilePage
     {
         SharedFileHandle handle{};
         usize page{}, size{};
     };
-    [[nodiscard]] Result<FilePage> file_page(const memory::PhysicalFrame &frame) const
+
+    [[nodiscard]] Result<FilePage> file_page(const memory::PhysicalFrame& frame) const
     {
         const Guard guard(lock_);
         const auto location = locate(frame);
-        if (location.file == no_file) return Status::not_found("frame is no shared file page");
-        const auto &file = files_[location.file];
-        return FilePage{{static_cast<u64>(reinterpret_cast<uptr>(this)), file.generation,
-                         static_cast<u16>(location.file)}, location.page, file.size};
+        if (location.file == no_file)
+        {
+            return Status::not_found("frame is no shared file page");
+        }
+        const auto& file = files_[location.file];
+        return FilePage{
+            {static_cast<u64>(reinterpret_cast<uptr>(this)), file.generation, static_cast<u16>(location.file)},
+            location.page,
+            file.size
+        };
     }
-    Status retain_alias(const memory::PhysicalFrame &frame)
+
+    Status retain_alias(const memory::PhysicalFrame& frame)
     {
         const Guard guard(lock_);
         const auto location = locate(frame);
-        if (location.file == no_file) return Status::bad_descriptor("shared alias has no canonical file owner");
-        auto &file = files_[location.file];
+        if (location.file == no_file)
+        {
+            return Status::bad_descriptor("shared alias has no canonical file owner");
+        }
+        auto& file = files_[location.file];
         if (file.aliases == ~usize{0} || file.page_aliases[location.page] == 65534)
+        {
             return Status::overflow("shared file alias references are exhausted");
-        if (auto status = pool_->retain_shared(frame); !status) return status;
+        }
+        if (auto status = pool_->retain_shared(frame); !status)
+        {
+            return status;
+        }
         ++file.aliases;
         ++file.page_aliases[location.page];
         return {};
     }
-    Status release_alias(const memory::PhysicalFrame &frame)
+
+    Status release_alias(const memory::PhysicalFrame& frame)
     {
         bool consumed{};
         return release_alias(frame, consumed);
     }
+
     // Retiring canonical base pages can fail after the alias was discharged.
     // Callers retaining a retry ledger must distinguish these two outcomes.
-    Status release_alias(const memory::PhysicalFrame &frame, bool &consumed)
+    Status release_alias(const memory::PhysicalFrame& frame, bool& consumed)
     {
         const Guard guard(lock_);
         consumed = false;
         const auto location = locate(frame);
-        if (location.file == no_file) return Status::bad_descriptor("shared alias has no canonical file owner");
-        auto &file = files_[location.file];
+        if (location.file == no_file)
+        {
+            return Status::bad_descriptor("shared alias has no canonical file owner");
+        }
+        auto& file = files_[location.file];
         if (!file.aliases || !file.page_aliases[location.page])
+        {
             return Status::bad_descriptor("shared file page has no alias reference");
-        if (auto status = pool_->release_reference(frame); !status) return status;
+        }
+        if (auto status = pool_->release_reference(frame); !status)
+        {
+            return status;
+        }
         --file.aliases;
         --file.page_aliases[location.page];
         consumed = true;
-        if (file.aliases || file.description) return {};
+        if (file.aliases || file.description)
+        {
+            return {};
+        }
         const auto retired = retire(file);
         trim_files();
         return retired;
     }
+
     Status release_description(SharedFileHandle handle)
     {
         const Guard guard(lock_);
-        auto *file = live(handle);
-        if (!file || !file->description) return Status::bad_descriptor("shared file provider hold is stale");
+        auto* file = live(handle);
+        if (!file || !file->description)
+        {
+            return Status::bad_descriptor("shared file provider hold is stale");
+        }
         file->description = false;
-        if (file->aliases) return {};
+        if (file->aliases)
+        {
+            return {};
+        }
         const auto retired = retire(*file);
         trim_files();
         return retired;
     }
+
     [[nodiscard]] Result<usize> read(SharedFileHandle handle, usize offset, std::span<std::byte> output) const
     {
         const Guard guard(lock_);
-        const auto *file = live(handle);
-        if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
-        const usize count = offset < file->size ?
-            (output.size() < file->size - offset ? output.size() : file->size - offset) : 0;
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file handle is foreign or stale");
+        }
+        const usize count =
+            offset < file->size ? (output.size() < file->size - offset ? output.size() : file->size - offset) : 0;
         if (count)
+        {
             for (usize index = offset / page_size; index <= (offset + count - 1) / page_size; ++index)
-                if (!valid_frame(file->frames[index])) return Status::fault("shared file read lost its canonical page");
+            {
+                if (!valid_frame(file->frames[index]))
+                {
+                    return Status::fault("shared file read lost its canonical page");
+                }
+            }
+        }
         for (usize index = 0; index < count; ++index)
         {
-            const auto &frame = file->frames[(offset + index) / page_size];
-            output[index] = reinterpret_cast<const std::byte *>(frame.address)[(offset + index) % page_size];
+            const auto& frame = file->frames[(offset + index) / page_size];
+            output[index] = reinterpret_cast<const std::byte*>(frame.address)[(offset + index) % page_size];
         }
         return count;
     }
+
     // A write past the end grows the file, with zeros between (Linux
     // shmem_write_begin); one that a size seal stops at a page keeps the pages
     // before it. All the pages or none: a quota refusal writes nothing.
     [[nodiscard]] Result<usize> write(SharedFileHandle handle, usize offset, std::span<const std::byte> input)
     {
-        auto appended = write_at(handle, input, [offset](const File &) { return offset; }, ~usize{0});
+        auto appended = write_at(handle, input, [offset](const File&) { return offset; }, ~usize{0});
         return appended ? Result<usize>{appended.value().count} : Result<usize>{appended.status()};
     }
+
     // O_APPEND: the end of the file and the write there are one step. An
     // extent past `limit` is refused.
     struct Appended
     {
         usize offset{}, count{};
     };
-    [[nodiscard]] Result<Appended> append(SharedFileHandle handle, std::span<const std::byte> input,
-                                          usize limit = ~usize{0})
+
+    [[nodiscard]] Result<Appended> append(
+        SharedFileHandle handle,
+        std::span<const std::byte> input,
+        usize limit = ~usize{0}
+    )
     {
-        return write_at(handle, input, [](const File &file) { return file.size; }, limit);
+        return write_at(handle, input, [](const File& file) { return file.size; }, limit);
     }
+
     Status retry_retirement()
     {
         const Guard guard(lock_);
         Status result{};
         for (usize index = 0; index < cell_capacity_; ++index)
-            if (auto &cell = cells_[index]; cell.state == LedgerState::retained)
+        {
+            if (auto& cell = cells_[index]; cell.state == LedgerState::retained)
             {
                 const auto status = pool_->release_reference(cell.frame);
-                if (status) cell = {};
-                else if (result) result = status;
+                if (status)
+                {
+                    cell = {};
+                }
+                else if (result)
+                {
+                    result = status;
+                }
             }
+        }
         for (usize index = 0; index < file_capacity_; ++index)
+        {
             if (files_[index].state == State::retiring)
-                if (auto status = retire(files_[index]); !status && result) result = status;
+            {
+                if (auto status = retire(files_[index]); !status && result)
+                {
+                    result = status;
+                }
+            }
+        }
         trim_cells();
         trim_files();
         return result;
     }
+
     [[nodiscard]] LedgerInfo ledger() const
     {
         const Guard guard(lock_);
@@ -370,7 +572,7 @@ class SharedMemoryFiles final : private NonCopyable
         result.first_cleanup_failure = first_cleanup_failure_;
         for (usize index = 0; index < file_capacity_; ++index)
         {
-            const auto &file = files_[index];
+            const auto& file = files_[index];
             result.files += file.state != State::free;
             result.retiring_files += file.state == State::retiring;
             result.aliases += file.aliases;
@@ -382,51 +584,79 @@ class SharedMemoryFiles final : private NonCopyable
         }
         return result;
     }
+
     [[nodiscard]] usize ledger_capacity() const
     {
         const Guard guard(lock_);
         return cell_capacity_;
     }
+
     // A diagnostic view of ledger cell `index`, valid until the ledger changes.
-    [[nodiscard]] const memory::PhysicalFrame *retained_frame(usize index) const
+    [[nodiscard]] const memory::PhysicalFrame* retained_frame(usize index) const
     {
         const Guard guard(lock_);
         return index < cell_capacity_ && cells_[index].state == LedgerState::retained ? &cells_[index].frame : nullptr;
     }
 
-  private:
+private:
     // One size change. `plan` checks the file and gives the new size (possibly
     // the old one); `commit` runs with the size in effect, under the same hold
     // of the lock that published it. Added pages are zero.
-    template <typename Plan, typename Commit> Status change_size(SharedFileHandle handle, Plan plan, Commit commit)
+    template <typename Plan, typename Commit>
+    Status change_size(SharedFileHandle handle, Plan plan, Commit commit)
     {
         usize count{}, base{};
         usize size{};
-        auto reserved = settled(handle, [&](File *file) -> Result<SizeReservation> {
-            if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
-            auto planned = plan(*file);
-            if (!planned) return planned.status();
-            size = planned.value();
-            if (size > ~usize{0} - (page_size - 1)) return Status::overflow("shared file size overflows its pages");
-            const usize pages = (size + page_size - 1) / page_size;
-            if (pages <= file->pages)
+        auto reserved = settled(
+            handle,
+            [&](File* file) -> Result<SizeReservation>
             {
-                if (size != file->size)
-                    if (auto status = shrink(*file, size, pages); !status) return status;
-                commit(*file);
-                return Status::already_exists();
+                if (!file)
+                {
+                    return Status::bad_descriptor("shared file handle is foreign or stale");
+                }
+                auto planned = plan(*file);
+                if (!planned)
+                {
+                    return planned.status();
+                }
+                size = planned.value();
+                if (size > ~usize{0} - (page_size - 1))
+                {
+                    return Status::overflow("shared file size overflows its pages");
+                }
+                const usize pages = (size + page_size - 1) / page_size;
+                if (pages <= file->pages)
+                {
+                    if (size != file->size)
+                    {
+                        if (auto status = shrink(*file, size, pages); !status)
+                        {
+                            return status;
+                        }
+                    }
+                    commit(*file);
+                    return Status::already_exists();
+                }
+                // A file can never hold more pages than the pool lets users own.
+                if (pages > pool_->user_capacity_count())
+                {
+                    return Status::no_memory("shared file size exceeds the user page quota");
+                }
+                base = file->pages;
+                count = pages;
+                auto reservation = reserve_size(count, base);
+                if (reservation)
+                {
+                    file->sizing = true;
+                }
+                return reservation;
             }
-            // A file can never hold more pages than the pool lets users own.
-            if (pages > pool_->user_capacity_count())
-                return Status::no_memory("shared file size exceeds the user page quota");
-            base = file->pages;
-            count = pages;
-            auto reservation = reserve_size(count, base);
-            if (reservation) file->sizing = true;
-            return reservation;
-        });
+        );
         if (!reserved)
+        {
             return reserved.status().code() == StatusCode::already_exists ? Status{} : reserved.status();
+        }
         auto reservation = std::move(reserved.value());
         // Only this caller reaches the staged index until it is published.
         usize acquired{base};
@@ -441,7 +671,11 @@ class SharedMemoryFiles final : private NonCopyable
             }
 #endif
             auto allocated = pool_->allocate_frame();
-            if (!allocated) { failure = allocated.status(); break; }
+            if (!allocated)
+            {
+                failure = allocated.status();
+                break;
+            }
             const auto frame = allocated.value();
             reservation.stage(acquired, frame);
             if (auto status = pool_->mark_shared(frame); !status)
@@ -450,13 +684,22 @@ class SharedMemoryFiles final : private NonCopyable
                 failure = status;
                 break;
             }
-            auto *bytes = reinterpret_cast<std::byte *>(frame.address);
-            for (usize offset = 0; offset < page_size; ++offset) bytes[offset] = std::byte{};
+            auto* bytes = reinterpret_cast<std::byte*>(frame.address);
+            for (usize offset = 0; offset < page_size; ++offset)
+            {
+                bytes[offset] = std::byte{};
+            }
         }
         const Guard guard(lock_);
-        auto *file = live(handle);
-        if (file) file->sizing = false;
-        if (failure && !file) failure = Status::bad_descriptor("shared file retired while sized");
+        auto* file = live(handle);
+        if (file)
+        {
+            file->sizing = false;
+        }
+        if (failure && !file)
+        {
+            failure = Status::bad_descriptor("shared file retired while sized");
+        }
         if (!failure)
         {
             reservation.discard();
@@ -466,63 +709,114 @@ class SharedMemoryFiles final : private NonCopyable
         commit(*file);
         return {};
     }
+
     template <typename Position>
-    [[nodiscard]] Result<Appended> write_at(SharedFileHandle handle, std::span<const std::byte> input,
-                                            Position position, usize limit)
+    [[nodiscard]] Result<Appended> write_at(
+        SharedFileHandle handle,
+        std::span<const std::byte> input,
+        Position position,
+        usize limit
+    )
     {
         Appended done{};
         Status frames{};
         const auto status = change_size(
             handle,
-            [&](const File &file) -> Result<usize> {
+            [&](const File& file) -> Result<usize>
+            {
                 done = {position(file), input.size()};
-                if (!done.count) return file.size;
-                if (auto allowed = check_write_locked(handle, done.count); !allowed) return allowed;
+                if (!done.count)
+                {
+                    return file.size;
+                }
+                if (auto allowed = check_write_locked(handle, done.count); !allowed)
+                {
+                    return allowed;
+                }
                 if (done.offset > limit || done.count > limit - done.offset)
+                {
                     return Status::overflow("shared file write exceeds the offset range");
+                }
                 if ((file.seals & seal_grow) && done.offset + done.count > file.size)
                 {
                     // Linux checks the seal page by page.
                     const usize kept = file.size - file.size % page_size;
-                    if (done.offset >= kept) return Status::permission("shared file write cannot grow sealed size");
+                    if (done.offset >= kept)
+                    {
+                        return Status::permission("shared file write cannot grow sealed size");
+                    }
                     done.count = kept - done.offset;
                 }
                 const usize end = done.offset + done.count;
                 return end > file.size ? end : file.size;
             },
-            [&](File &file) {
-                if (!done.count) return;
+            [&](File& file)
+            {
+                if (!done.count)
+                {
+                    return;
+                }
                 const usize last = (done.offset + done.count - 1) / page_size;
                 for (usize index = done.offset / page_size; index <= last; ++index)
+                {
                     if (!valid_frame(file.frames[index]))
                     {
                         frames = Status::fault("shared file write lost its canonical page");
                         return;
                     }
+                }
                 for (usize index = 0; index < done.count; ++index)
-                    reinterpret_cast<std::byte *>(file.frames[(done.offset + index) / page_size]
-                                                      .address)[(done.offset + index) % page_size] = input[index];
-            });
-        if (!status) return status;
-        if (!frames) return frames;
+                {
+                    reinterpret_cast<std::byte*>(
+                        file.frames[(done.offset + index) / page_size].address
+                    )[(done.offset + index) % page_size] = input[index];
+                }
+            }
+        );
+        if (!status)
+        {
+            return status;
+        }
+        if (!frames)
+        {
+            return frames;
+        }
         return done;
     }
+
     [[nodiscard]] Status check_write_locked(SharedFileHandle handle, usize count) const
     {
-        const auto *file = live(handle);
-        if (!file) return Status::bad_descriptor("shared file handle is foreign or stale");
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file handle is foreign or stale");
+        }
         // Linux zero-length writes are no-ops even with WRITE sealing; preserve
         // the canonical open-description offset as well as every file byte.
         if (count && (file->seals & seal_write))
+        {
             return Status::permission("shared file contents are write sealed");
+        }
         return {};
     }
 #if defined(OK_ENABLE_TEST_POINTS)
     friend struct SharedMemoryFilesFaultProbe;
 #endif
-    enum class State : u8 { free, reserved, live, retiring };
-    enum class LedgerState : u8 { free, reserved, retained };
+    enum class State : u8
+    {
+        free,
+        reserved,
+        live,
+        retiring
+    };
+    enum class LedgerState : u8
+    {
+        free,
+        reserved,
+        retained
+    };
     static constexpr usize no_file = ~usize{0};
+
     struct File
     {
         State state{};
@@ -534,10 +828,11 @@ class SharedMemoryFiles final : private NonCopyable
         u64 inode{}, generation{};
         FixedString<250> name{};
         // Page index run: `pages` canonical frame tokens, then their alias counts.
-        memory::PhysicalFrame *frames{};
-        u16 *page_aliases{};
+        memory::PhysicalFrame* frames{};
+        u16* page_aliases{};
         usize index_pages{};
     };
+
     struct Cell
     {
         LedgerState state{};
@@ -545,55 +840,82 @@ class SharedMemoryFiles final : private NonCopyable
         memory::PhysicalFrame frame{};
         Status failure{};
     };
+
     // Frames staged for one size initialization live in the future page index;
     // its reserved ledger cells take any frame whose rollback release fails.
     class SizeReservation final
     {
-      public:
-        SizeReservation(const SizeReservation &) = delete;
-        SizeReservation &operator=(const SizeReservation &) = delete;
-        SizeReservation &operator=(SizeReservation &&) = delete;
-        SizeReservation(SizeReservation &&other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), frames_(other.frames_), pages_(other.pages_),
-              count_(other.count_), base_(other.base_), staged_(other.staged_), identity_(other.identity_) {}
+    public:
+        SizeReservation(const SizeReservation&) = delete;
+        SizeReservation& operator=(const SizeReservation&) = delete;
+        SizeReservation& operator=(SizeReservation&&) = delete;
+
+        SizeReservation(SizeReservation&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr))
+            , frames_(other.frames_)
+            , pages_(other.pages_)
+            , count_(other.count_)
+            , base_(other.base_)
+            , staged_(other.staged_)
+            , identity_(other.identity_)
+        {
+        }
+
         ~SizeReservation()
         {
-            if (!owner_) return;
+            if (!owner_)
+            {
+                return;
+            }
             const Guard guard(owner_->lock_);
             discard();
         }
+
         // The caller holds the owner's lock.
         void discard()
         {
-            if (!owner_) return;
+            if (!owner_)
+            {
+                return;
+            }
             for (usize index = base_; index < staged_; ++index)
+            {
                 if (frames_[index].owner)
+                {
                     if (auto released = owner_->release_staged(frames_[index]); !released)
+                    {
                         owner_->retain_staged(identity_, frames_[index], released);
+                    }
+                }
+            }
             owner_->finish_size_reservation(identity_);
             static_cast<void>(owner_->retire_run(reinterpret_cast<uptr>(frames_), pages_));
             owner_->trim_cells();
             owner_ = nullptr;
         }
+
         void stage(usize index, memory::PhysicalFrame frame)
         {
             frames_[index] = frame;
             staged_ = index + 1;
         }
+
         // The caller holds the owner's lock. Pages below base_ are the file's
         // existing pages: their tokens and alias counts move to the new index.
-        void publish(File &file, usize size)
+        void publish(File& file, usize size)
         {
-            auto *aliases = reinterpret_cast<u16 *>(frames_ + count_);
+            auto* aliases = reinterpret_cast<u16*>(frames_ + count_);
             for (usize index = 0; index < base_ && index < file.pages; ++index)
             {
                 frames_[index] = file.frames[index];
                 aliases[index] = file.page_aliases[index];
             }
             if (file.index_pages)
+            {
                 static_cast<void>(owner_->retire_run(reinterpret_cast<uptr>(file.frames), file.index_pages));
+            }
             file.frames = frames_;
-            file.page_aliases = reinterpret_cast<u16 *>(frames_ + count_);
+            file.page_aliases = reinterpret_cast<u16*>(frames_ + count_);
             file.index_pages = pages_;
             file.pages = count_;
             file.size = size;
@@ -601,27 +923,56 @@ class SharedMemoryFiles final : private NonCopyable
             owner_->trim_cells();
             owner_ = nullptr;
         }
-      private:
+
+    private:
         friend class SharedMemoryFiles;
-        SizeReservation(SharedMemoryFiles &owner, memory::PhysicalFrame *frames, usize pages, usize count, usize base,
-                        u64 identity)
-            : owner_(&owner), frames_(frames), pages_(pages), count_(count), base_(base), staged_(base),
-              identity_(identity) {}
-        SharedMemoryFiles *owner_{};
-        memory::PhysicalFrame *frames_{};
+
+        SizeReservation(
+            SharedMemoryFiles& owner,
+            memory::PhysicalFrame* frames,
+            usize pages,
+            usize count,
+            usize base,
+            u64 identity
+        )
+            : owner_(&owner)
+            , frames_(frames)
+            , pages_(pages)
+            , count_(count)
+            , base_(base)
+            , staged_(base)
+            , identity_(identity)
+        {
+        }
+
+        SharedMemoryFiles* owner_{};
+        memory::PhysicalFrame* frames_{};
         usize pages_{}, count_{}, base_{}, staged_{};
         u64 identity_{};
     };
+
     [[nodiscard]] Result<SizeReservation> reserve_size(usize count, usize base = 0)
     {
         usize free{};
         const usize added = count - base;
-        for (usize index = 0; index < cell_capacity_; ++index) free += cells_[index].state == LedgerState::free;
+        for (usize index = 0; index < cell_capacity_; ++index)
+        {
+            free += cells_[index].state == LedgerState::free;
+        }
         if (free < added)
-            if (auto status = grow(cells_, cell_capacity_, cell_pages_, cell_capacity_ - free + added, ~usize{0}); !status)
-                return status.code() == StatusCode::no_memory ? Status::no_memory("shared file retirement ledger is full")
-                                                              : status;
-        if (size_reservations_ == ~u64{0}) return Status::overflow("shared file size reservation sequence exhausted");
+        {
+            if (auto status = grow(cells_, cell_capacity_, cell_pages_, cell_capacity_ - free + added, ~usize{0});
+                !status)
+            {
+                return status.code() == StatusCode::no_memory
+                           ? Status::no_memory("shared file retirement ledger is full")
+                           : status;
+            }
+        }
+        if (size_reservations_ == ~u64{0})
+        {
+            return Status::overflow("shared file size reservation sequence exhausted");
+        }
         const usize pages = (count * (sizeof(memory::PhysicalFrame) + sizeof(u16)) + page_size - 1) / page_size;
         auto index = pool_->allocate_object_run(pages);
         if (!index)
@@ -632,187 +983,309 @@ class SharedMemoryFiles final : private NonCopyable
         const auto identity = ++size_reservations_;
         usize held{};
         for (usize cell = 0; cell < cell_capacity_ && held < added; ++cell)
+        {
             if (cells_[cell].state == LedgerState::free)
             {
                 cells_[cell].state = LedgerState::reserved;
                 cells_[cell].reservation = identity;
                 ++held;
             }
-        auto *frames = reinterpret_cast<memory::PhysicalFrame *>(index.value());
-        for (usize entry = 0; entry < count; ++entry) frames[entry] = {};
-        for (usize entry = 0; entry < count; ++entry) reinterpret_cast<u16 *>(frames + count)[entry] = 0;
+        }
+        auto* frames = reinterpret_cast<memory::PhysicalFrame*>(index.value());
+        for (usize entry = 0; entry < count; ++entry)
+        {
+            frames[entry] = {};
+        }
+        for (usize entry = 0; entry < count; ++entry)
+        {
+            reinterpret_cast<u16*>(frames + count)[entry] = 0;
+        }
         return SizeReservation{*this, frames, pages, count, base, identity};
     }
-    void retain_staged(u64 identity, const memory::PhysicalFrame &frame, Status failure)
+
+    void retain_staged(u64 identity, const memory::PhysicalFrame& frame, Status failure)
     {
         for (usize index = 0; index < cell_capacity_; ++index)
-            if (auto &cell = cells_[index]; cell.state == LedgerState::reserved && cell.reservation == identity)
+        {
+            if (auto& cell = cells_[index]; cell.state == LedgerState::reserved && cell.reservation == identity)
             {
                 cell.state = LedgerState::retained;
                 cell.frame = frame;
                 cell.failure = failure;
                 break;
             }
-        if (first_cleanup_failure_) first_cleanup_failure_ = failure;
+        }
+        if (first_cleanup_failure_)
+        {
+            first_cleanup_failure_ = failure;
+        }
     }
+
     void finish_size_reservation(u64 identity)
     {
         for (usize index = 0; index < cell_capacity_; ++index)
-            if (cells_[index].state == LedgerState::reserved && cells_[index].reservation == identity) cells_[index] = {};
+        {
+            if (cells_[index].state == LedgerState::reserved && cells_[index].reservation == identity)
+            {
+                cells_[index] = {};
+            }
+        }
     }
+
     // Doubles a table of `T` into a fresh run, keeping every entry.
-    template <typename T> Status grow(T *&items, usize &capacity, usize &pages, usize minimum, usize limit)
+    template <typename T>
+    Status grow(T*& items, usize& capacity, usize& pages, usize minimum, usize limit)
     {
         usize wanted = capacity * 2 > minimum ? capacity * 2 : minimum;
-        if (wanted > limit) wanted = limit;
+        if (wanted > limit)
+        {
+            wanted = limit;
+        }
         const usize grown_pages = (wanted * sizeof(T) + page_size - 1) / page_size;
         auto run = pool_->allocate_object_run(grown_pages);
-        if (!run) return run.status();
-        auto *grown = reinterpret_cast<T *>(run.value());
+        if (!run)
+        {
+            return run.status();
+        }
+        auto* grown = reinterpret_cast<T*>(run.value());
         usize grown_capacity = grown_pages * page_size / sizeof(T);
-        if (grown_capacity > limit) grown_capacity = limit;
+        if (grown_capacity > limit)
+        {
+            grown_capacity = limit;
+        }
         for (usize index = 0; index < grown_capacity; ++index)
+        {
             new (&grown[index]) T{index < capacity ? items[index] : T{}};
+        }
         const auto previous = reinterpret_cast<uptr>(items);
         const auto previous_pages = std::exchange(pages, grown_pages);
         items = grown;
         capacity = grown_capacity;
         return previous_pages ? retire_run(previous, previous_pages) : Status{};
     }
+
     // An empty table goes back to the pool; generations outlive it.
     void trim_files()
     {
         for (usize index = 0; index < file_capacity_; ++index)
-            if (files_[index].state != State::free) return;
-        if (file_pages_) static_cast<void>(retire_run(reinterpret_cast<uptr>(files_), file_pages_));
+        {
+            if (files_[index].state != State::free)
+            {
+                return;
+            }
+        }
+        if (file_pages_)
+        {
+            static_cast<void>(retire_run(reinterpret_cast<uptr>(files_), file_pages_));
+        }
         files_ = nullptr;
         file_capacity_ = file_pages_ = 0;
     }
+
     void trim_cells()
     {
         for (usize index = 0; index < cell_capacity_; ++index)
-            if (cells_[index].state != LedgerState::free) return;
-        if (cell_pages_) static_cast<void>(retire_run(reinterpret_cast<uptr>(cells_), cell_pages_));
+        {
+            if (cells_[index].state != LedgerState::free)
+            {
+                return;
+            }
+        }
+        if (cell_pages_)
+        {
+            static_cast<void>(retire_run(reinterpret_cast<uptr>(cells_), cell_pages_));
+        }
         cells_ = nullptr;
         cell_capacity_ = cell_pages_ = 0;
     }
+
     Status retire_run(uptr address, usize pages)
     {
         if (auto status = pool_->release_object_run(address, pages); !status)
         {
             static_cast<void>(pool_->quarantine_object_run(address, pages));
-            if (first_cleanup_failure_) first_cleanup_failure_ = status;
+            if (first_cleanup_failure_)
+            {
+                first_cleanup_failure_ = status;
+            }
             return status;
         }
         return {};
     }
-    struct Location { usize file{no_file}, page{}; };
+
+    struct Location
+    {
+        usize file{no_file}, page{};
+    };
+
     [[nodiscard]] bool matches(SharedFileHandle handle) const
     {
-        return handle.owner == static_cast<u64>(reinterpret_cast<uptr>(this)) && handle.generation &&
-            handle.slot < file_capacity_ && files_[handle.slot].generation == handle.generation;
+        return handle.owner == static_cast<u64>(reinterpret_cast<uptr>(this)) && handle.generation
+               && handle.slot < file_capacity_ && files_[handle.slot].generation == handle.generation;
     }
-    [[nodiscard]] File *reserved(SharedFileHandle handle)
+
+    [[nodiscard]] File* reserved(SharedFileHandle handle)
     {
         return matches(handle) && files_[handle.slot].state == State::reserved ? &files_[handle.slot] : nullptr;
     }
-    [[nodiscard]] File *live(SharedFileHandle handle)
+
+    [[nodiscard]] File* live(SharedFileHandle handle)
     {
         return matches(handle) && files_[handle.slot].state == State::live ? &files_[handle.slot] : nullptr;
     }
-    [[nodiscard]] const File *live(SharedFileHandle handle) const
+
+    [[nodiscard]] const File* live(SharedFileHandle handle) const
     {
         return matches(handle) && files_[handle.slot].state == State::live ? &files_[handle.slot] : nullptr;
     }
-    [[nodiscard]] static bool same_frame(const memory::PhysicalFrame &left, const memory::PhysicalFrame &right)
+
+    [[nodiscard]] static bool same_frame(const memory::PhysicalFrame& left, const memory::PhysicalFrame& right)
     {
-        return left.owner == right.owner && left.index == right.index && left.address == right.address &&
-            left.generation && left.generation == right.generation;
+        return left.owner == right.owner && left.index == right.index && left.address == right.address
+               && left.generation && left.generation == right.generation;
     }
-    [[nodiscard]] bool valid_frame(const memory::PhysicalFrame &frame) const
+
+    [[nodiscard]] bool valid_frame(const memory::PhysicalFrame& frame) const
     {
         const auto actual = pool_->handle(frame.address);
         return actual && same_frame(frame, *actual) && pool_->reference_count(frame.address);
     }
-    [[nodiscard]] Location locate(const memory::PhysicalFrame &frame) const
+
+    [[nodiscard]] Location locate(const memory::PhysicalFrame& frame) const
     {
-        if (!pool_ || !valid_frame(frame)) return {};
+        if (!pool_ || !valid_frame(frame))
+        {
+            return {};
+        }
         for (usize index = 0; index < file_capacity_; ++index)
+        {
             if (files_[index].state == State::live)
+            {
                 for (usize page = 0; page < files_[index].pages; ++page)
-                    if (same_frame(frame, files_[index].frames[page])) return {index, page};
+                {
+                    if (same_frame(frame, files_[index].frames[page]))
+                    {
+                        return {index, page};
+                    }
+                }
+            }
+        }
         return {};
     }
+
     // The caller holds the lock. Pages from `pages` on go back to the pool
     // only if nobody maps or pins them; the cut part of the last kept page is
     // zeroed (Linux truncate_pagecache_range).
-    Status shrink(File &file, usize size, usize pages)
+    Status shrink(File& file, usize size, usize pages)
     {
         for (usize index = pages; index < file.pages; ++index)
         {
-            if (file.page_aliases[index]) return Status::busy("shared file shrink would drop a mapped page");
+            if (file.page_aliases[index])
+            {
+                return Status::busy("shared file shrink would drop a mapped page");
+            }
             auto pins = pool_->pin_count(file.frames[index]);
-            if (!pins) return pins.status();
-            if (pins.value()) return Status::busy("shared file shrink would drop a pinned page");
+            if (!pins)
+            {
+                return pins.status();
+            }
+            if (pins.value())
+            {
+                return Status::busy("shared file shrink would drop a pinned page");
+            }
         }
         for (usize index = pages; index < file.pages; ++index)
         {
             if (auto released = pool_->release_reference(file.frames[index]); !released && first_cleanup_failure_)
+            {
                 first_cleanup_failure_ = released;
+            }
             file.frames[index] = {};
             file.page_aliases[index] = 0;
         }
         if (pages && size % page_size && size < file.size)
         {
-            auto *bytes = reinterpret_cast<std::byte *>(file.frames[pages - 1].address);
+            auto* bytes = reinterpret_cast<std::byte*>(file.frames[pages - 1].address);
             const usize end = file.size < pages * page_size ? file.size - (pages - 1) * page_size : page_size;
-            for (usize offset = size % page_size; offset < end; ++offset) bytes[offset] = std::byte{};
+            for (usize offset = size % page_size; offset < end; ++offset)
+            {
+                bytes[offset] = std::byte{};
+            }
         }
         file.pages = pages;
         file.size = size;
         return {};
     }
+
     // Leaves the entry for the caller to trim; trimming may move no entry but
     // releases an empty table.
-    Status retire(File &file)
+    Status retire(File& file)
     {
-        if (file.description || file.aliases) return Status::busy("shared file still has an owner");
+        if (file.description || file.aliases)
+        {
+            return Status::busy("shared file still has an owner");
+        }
         file.state = State::retiring;
         Status result{};
-        for (usize index = 0; index < file.pages; ++index) if (file.frames[index].owner)
+        for (usize index = 0; index < file.pages; ++index)
         {
-#if defined(OK_ENABLE_TEST_POINTS)
-            const auto released = refuse_final_release_
-                ? Status::fault("injected shared file final release refusal")
-                : pool_->release_reference(file.frames[index]);
-#else
-            const auto released = pool_->release_reference(file.frames[index]);
-#endif
-            if (released) file.frames[index] = {};
-            else
+            if (file.frames[index].owner)
             {
-                if (result) result = released;
-                if (first_cleanup_failure_) first_cleanup_failure_ = released;
+#if defined(OK_ENABLE_TEST_POINTS)
+                const auto released = refuse_final_release_
+                                          ? Status::fault("injected shared file final release refusal")
+                                          : pool_->release_reference(file.frames[index]);
+#else
+                const auto released = pool_->release_reference(file.frames[index]);
+#endif
+                if (released)
+                {
+                    file.frames[index] = {};
+                }
+                else
+                {
+                    if (result)
+                    {
+                        result = released;
+                    }
+                    if (first_cleanup_failure_)
+                    {
+                        first_cleanup_failure_ = released;
+                    }
+                }
             }
         }
-        if (!result) return result;
+        if (!result)
+        {
+            return result;
+        }
         if (file.index_pages)
-            if (auto status = retire_run(reinterpret_cast<uptr>(file.frames), file.index_pages); !status) result = status;
+        {
+            if (auto status = retire_run(reinterpret_cast<uptr>(file.frames), file.index_pages); !status)
+            {
+                result = status;
+            }
+        }
         file = {};
         return result;
     }
-    Status release_staged(const memory::PhysicalFrame &frame)
+
+    Status release_staged(const memory::PhysicalFrame& frame)
     {
 #if defined(OK_ENABLE_TEST_POINTS)
-        if (refuse_staged_release_) return Status::fault("injected shared file staged release refusal");
+        if (refuse_staged_release_)
+        {
+            return Status::fault("injected shared file staged release refusal");
+        }
 #endif
         return pool_->release_reference(frame);
     }
+
     mutable Lock lock_{};
-    NativePagePool *pool_{};
-    File *files_{};
+    NativePagePool* pool_{};
+    File* files_{};
     usize file_capacity_{}, file_pages_{};
-    Cell *cells_{};
+    Cell* cells_{};
     usize cell_capacity_{}, cell_pages_{};
     u64 next_generation_{1};
     u64 size_reservations_{};

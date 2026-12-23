@@ -12,6 +12,7 @@
 #include "ok/fs/devfs.hpp"
 #include "ok/fs/sysfs.hpp"
 #include "ok/user/linux_bootstrap.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,87 +22,219 @@ using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
 namespace lu = ok::abi::linux_user;
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
-namespace mock {
+#define CHECK(x)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(x))                                                                                                      \
+        {                                                                                                              \
+            std::fprintf(stderr, "%d: %s\n", __LINE__, #x);                                                            \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (false)
+
+namespace mock
+{
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
-}
-namespace ok::arch {
-Status initialize_clock() { return Status::success(); }
-Result<u64> monotonic_nanoseconds() { return mock::now; }
-u64 clock_resolution_ns() { return 1; }
-}
-namespace ok::arch::execution {
-bool supported() noexcept { return false; }
-OwnershipReport ownership_report() noexcept { return {}; }
-Status release_idle_tables() noexcept { return {}; }
-Status initialize() { return Status::unsupported(); }
-Result<AddressSpace> create_space(MappingView) { return Status::unsupported(); }
-Status destroy_space(AddressSpace &space) { space = {}; return Status::success(); }
-Result<Trap> enter_owned(AddressSpace &space, UserFrame &frame, const KernelEntryStackView &view)
+} // namespace mock
+
+namespace ok::arch
 {
-    if (!view.valid()) return Status::invalid_argument("hosted entry requires a live lease");
-    auto result = enter(space, frame);
-    if (result) result.value().kernel_stack_pointer = view.lower();
-    return result;
-}
-Result<Trap> enter(AddressSpace &, UserFrame &) { return Status::unsupported(); }
-UserFrame initial_frame(uptr pc, uptr sp) { UserFrame f{}; f.pc=pc; f.sp=sp; return f; }
-Syscall syscall(const UserFrame &) { return {}; }
-void set_return_value(UserFrame &frame, i64 value) { frame.registers[0] = static_cast<uptr>(value); }
-bool user_range(const AddressSpace &, uptr address, usize size, bool) {
-    return size == 0 || (address >= user_begin && address - user_begin <= mock::memory.size() &&
-        size <= mock::memory.size() - (address - user_begin));
-}
-Status copy_from_user(const AddressSpace &space, void *out, uptr address, usize size) {
-    if (!user_range(space, address, size, false)) return Status::fault();
-    if (size) std::memcpy(out, mock::memory.data() + address - user_begin, size);
-    return Status::success();
-}
-Status copy_to_user(const AddressSpace &space, uptr address, const void *in, usize size) {
-    if (!user_range(space, address, size, true)) return Status::fault();
-    if (size) std::memcpy(mock::memory.data() + address - user_begin, in, size);
-    return Status::success();
-}
-Result<u32 *> user_word(const AddressSpace &s, uptr address, bool write)
+Status initialize_clock()
 {
-    if (address % sizeof(u32)) return Status::invalid_argument();
-    if (!user_range(s, address, sizeof(u32), write)) return Status::fault();
-    return reinterpret_cast<u32 *>(mock::memory.data() + (address - user_begin));
-}
+    return Status::success();
 }
 
-namespace {
-Kernel *kernel_ptr{};
+Result<u64> monotonic_nanoseconds()
+{
+    return mock::now;
+}
+
+u64 clock_resolution_ns()
+{
+    return 1;
+}
+} // namespace ok::arch
+
+namespace ok::arch::execution
+{
+bool supported() noexcept
+{
+    return false;
+}
+
+OwnershipReport ownership_report() noexcept
+{
+    return {};
+}
+
+Status release_idle_tables() noexcept
+{
+    return {};
+}
+
+Status initialize()
+{
+    return Status::unsupported();
+}
+
+Result<AddressSpace> create_space(MappingView)
+{
+    return Status::unsupported();
+}
+
+Status destroy_space(AddressSpace& space)
+{
+    space = {};
+    return Status::success();
+}
+
+Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
+{
+    if (!view.valid())
+    {
+        return Status::invalid_argument("hosted entry requires a live lease");
+    }
+    auto result = enter(space, frame);
+    if (result)
+    {
+        result.value().kernel_stack_pointer = view.lower();
+    }
+    return result;
+}
+
+Result<Trap> enter(AddressSpace&, UserFrame&)
+{
+    return Status::unsupported();
+}
+
+UserFrame initial_frame(uptr pc, uptr sp)
+{
+    UserFrame f{};
+    f.pc = pc;
+    f.sp = sp;
+    return f;
+}
+
+Syscall syscall(const UserFrame&)
+{
+    return {};
+}
+
+void set_return_value(UserFrame& frame, i64 value)
+{
+    frame.registers[0] = static_cast<uptr>(value);
+}
+
+bool user_range(const AddressSpace&, uptr address, usize size, bool)
+{
+    return size == 0
+           || (address >= user_begin && address - user_begin <= mock::memory.size()
+               && size <= mock::memory.size() - (address - user_begin));
+}
+
+Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize size)
+{
+    if (!user_range(space, address, size, false))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
+    return Status::success();
+}
+
+Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
+{
+    if (!user_range(space, address, size, true))
+    {
+        return Status::fault();
+    }
+    if (size)
+    {
+        std::memcpy(mock::memory.data() + address - user_begin, in, size);
+    }
+    return Status::success();
+}
+
+Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
+{
+    if (address % sizeof(u32))
+    {
+        return Status::invalid_argument();
+    }
+    if (!user_range(s, address, sizeof(u32), write))
+    {
+        return Status::fault();
+    }
+    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
+}
+} // namespace ok::arch::execution
+
+namespace
+{
+Kernel* kernel_ptr{};
 sched::ProcessId pid{};
 bool done = true;
 using O = lu::Operation;
 using Codec = lu::Codec<lu::Profile::x86_64>;
-u64 number(O operation) { return *Codec::syscall_number(operation); }
+
+u64 number(O operation)
+{
+    return *Codec::syscall_number(operation);
+}
+
 // x86_64 frame slots: rax 14, rdi 9, rsi 10, rdx 11, r10 5, r8 7, r9 6.
 hw::UserFrame frame_of(u64 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
 {
     hw::UserFrame frame{};
     frame.registers[14] = call;
-    frame.registers[9] = a0; frame.registers[10] = a1; frame.registers[11] = a2; frame.registers[5] = a3;
+    frame.registers[9] = a0;
+    frame.registers[10] = a1;
+    frame.registers[11] = a2;
+    frame.registers[5] = a3;
     return frame;
 }
+
 i64 linux_call(O operation, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0)
 {
     auto frame = frame_of(number(operation), a0, a1, a2, a3);
-    auto shared = [](hw::Syscall call, bool &complete) { return native::dispatch(*kernel_ptr, pid, call, complete); };
+    auto shared = [](hw::Syscall call, bool& complete) { return native::dispatch(*kernel_ptr, pid, call, complete); };
     done = true;
     return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
 }
+
 i64 native_call(syscall::Number call, uptr a0 = 0, uptr a1 = 0, uptr a2 = 0)
 {
     done = true;
     return native::dispatch(*kernel_ptr, pid, hw::Syscall{static_cast<uptr>(call), {a0, a1, a2, 0, 0, 0}}, done);
 }
-uptr ua(usize offset) { return hw::user_begin + offset; }
-template <typename T> void put(usize offset, const T &value) { std::memcpy(mock::memory.data() + offset, &value, sizeof(value)); }
-template <typename T> T get(usize offset) { T value{}; std::memcpy(&value, mock::memory.data() + offset, sizeof(value)); return value; }
-void put_string(usize offset, const char *text) { std::memcpy(mock::memory.data() + offset, text, std::strlen(text) + 1); }
+
+uptr ua(usize offset)
+{
+    return hw::user_begin + offset;
+}
+
+template <typename T>
+void put(usize offset, const T& value)
+{
+    std::memcpy(mock::memory.data() + offset, &value, sizeof(value));
+}
+
+template <typename T>
+T get(usize offset)
+{
+    T value{};
+    std::memcpy(&value, mock::memory.data() + offset, sizeof(value));
+    return value;
+}
+
+void put_string(usize offset, const char* text)
+{
+    std::memcpy(mock::memory.data() + offset, text, std::strlen(text) + 1);
+}
 
 constexpr u32 echo = 0xc0084d01, make_anon = 0x4d02, get_anon = 0x4d03, scalar = 0xc0044d04;
 constexpr u32 anon_token = 0x5eed1234;
@@ -109,27 +242,45 @@ constexpr u32 anon_token = 0x5eed1234;
 struct Anonymous final : ModuleFileOperations
 {
     usize releases{};
-    void release(ModuleFile &) override { ++releases; }
-    i64 ioctl(ModuleFile &file, const ModuleCall &, u32 command, uptr) override
+
+    void release(ModuleFile&) override
     {
-        return command == 0x4d10 ? static_cast<i64>(*static_cast<const u32 *>(file.private_data) & 0xff) : -25;
+        ++releases;
     }
-    u32 poll(ModuleFile &, const ModuleCall *) override { return module_poll_in; }
+
+    i64 ioctl(ModuleFile& file, const ModuleCall&, u32 command, uptr) override
+    {
+        return command == 0x4d10 ? static_cast<i64>(*static_cast<const u32*>(file.private_data) & 0xff) : -25;
+    }
+
+    u32 poll(ModuleFile&, const ModuleCall*) override
+    {
+        return module_poll_in;
+    }
 } anonymous;
+
 u32 token_storage = anon_token;
 
 struct Device final : ModuleFileOperations
 {
     usize opens{}, releases{}, refused{};
     u32 seen_pid{}, seen_flags{};
-    ModuleFile *last{};
-    std::array<ModuleFile *, 8> opened{};
+    ModuleFile* last{};
+    std::array<ModuleFile*, 8> opened{};
     std::array<u8, 64> queue{};
     usize queued{};
-    Status open(ModuleFile &file, const ModuleCall &call) override
+
+    Status open(ModuleFile& file, const ModuleCall& call) override
     {
-        if (file.minor == 7) { ++refused; return Status::denied("the test refuses minor 7"); }
-        if (opens < opened.size()) opened[opens] = &file;
+        if (file.minor == 7)
+        {
+            ++refused;
+            return Status::denied("the test refuses minor 7");
+        }
+        if (opens < opened.size())
+        {
+            opened[opens] = &file;
+        }
         ++opens;
         file.private_data = this;
         last = &file;
@@ -137,17 +288,22 @@ struct Device final : ModuleFileOperations
         seen_flags = call.flags;
         return Status::success();
     }
-    void release(ModuleFile &file) override
+
+    void release(ModuleFile& file) override
     {
         CHECK(file.private_data == this);
         ++releases;
     }
-    i64 ioctl(ModuleFile &, const ModuleCall &call, u32 command, uptr argument) override
+
+    i64 ioctl(ModuleFile&, const ModuleCall& call, u32 command, uptr argument) override
     {
         if (command == echo)
         {
             u32 pair[2]{};
-            if (!native_module_copy_from_user(call, pair, argument, sizeof(pair))) return -14;
+            if (!native_module_copy_from_user(call, pair, argument, sizeof(pair)))
+            {
+                return -14;
+            }
             pair[1] = pair[0] * 3 + 1;
             return native_module_copy_to_user(call, argument, pair, sizeof(pair)) ? 0 : -14;
         }
@@ -155,14 +311,19 @@ struct Device final : ModuleFileOperations
         {
             u32 value{};
             if (auto status = native_module_get_user(call, argument, &value, sizeof(value)); !status)
+            {
                 return status.code() == StatusCode::fault ? -14 : -22;
+            }
             ++value;
             return native_module_put_user(call, argument, &value, sizeof(value)) ? 0 : -14;
         }
         if (command == make_anon)
         {
             auto file = fs::kernel_module_files.create_anonymous(0, anonymous, &token_storage, OK_O_RDWR, "[test]");
-            if (!file) return -24;
+            if (!file)
+            {
+                return -24;
+            }
             auto fd = native_module_file_install(call, file.value(), (argument & 1) ? OK_O_CLOEXEC : 0);
             CHECK(native_module_file_put(file.value())); // The module keeps no reference.
             return fd ? fd.value() : -24;
@@ -170,31 +331,49 @@ struct Device final : ModuleFileOperations
         if (command == get_anon)
         {
             auto file = native_module_file_get(call, static_cast<i32>(argument), &anonymous);
-            if (!file) return file.status().code() == StatusCode::invalid_argument ? -22 : -9;
-            const auto value = *static_cast<const u32 *>(file.value()->private_data);
+            if (!file)
+            {
+                return file.status().code() == StatusCode::invalid_argument ? -22 : -9;
+            }
+            const auto value = *static_cast<const u32*>(file.value()->private_data);
             CHECK(native_module_file_put(file.value()));
             return value == anon_token ? 1 : 0;
         }
         return -25;
     }
-    i64 read(ModuleFile &, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+
+    i64 read(ModuleFile&, const ModuleCall& call, uptr buffer, usize size, u64&) override
     {
-        if (!queued) return -11;
+        if (!queued)
+        {
+            return -11;
+        }
         const usize count = size < queued ? size : queued;
-        if (!native_module_copy_to_user(call, buffer, queue.data(), count)) return -14;
+        if (!native_module_copy_to_user(call, buffer, queue.data(), count))
+        {
+            return -14;
+        }
         std::memmove(queue.data(), queue.data() + count, queued - count);
         queued -= count;
         return static_cast<i64>(count);
     }
-    i64 write(ModuleFile &file, const ModuleCall &call, uptr buffer, usize size, u64 &) override
+
+    i64 write(ModuleFile& file, const ModuleCall& call, uptr buffer, usize size, u64&) override
     {
         const usize count = size < queue.size() - queued ? size : queue.size() - queued;
-        if (!native_module_copy_from_user(call, queue.data() + queued, buffer, count)) return -14;
+        if (!native_module_copy_from_user(call, queue.data() + queued, buffer, count))
+        {
+            return -14;
+        }
         queued += count;
         native_module_file_wake(&file);
         return static_cast<i64>(count);
     }
-    u32 poll(ModuleFile &, const ModuleCall *) override { return (queued ? module_poll_in : 0) | module_poll_out; }
+
+    u32 poll(ModuleFile&, const ModuleCall*) override
+    {
+        return (queued ? module_poll_in : 0) | module_poll_out;
+    }
 } device;
 
 constexpr i64 at_fdcwd = -100;
@@ -208,16 +387,19 @@ int main()
     CHECK(kernel.boot({}));
     static fs::DeviceFileSystem devfs;
     CHECK(kernel.vfs().mount("/dev", devfs.root()));
-    auto created = kernel.scheduler().create_user_process("module-files", kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+    auto created = kernel.scheduler().create_user_process(
+        "module-files",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
     CHECK(created);
     pid = created.value();
     CHECK(kernel.posix().activate(pid));
-    auto *process = kernel.scheduler().find(pid);
+    auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
     process->resources().personality = sched::UserPersonality::linux;
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
-    auto &table = fs::kernel_module_files;
+    auto& table = fs::kernel_module_files;
 
     // Row 12: regions and nodes.
     CHECK(table.register_region(0, 240, 0, 4, "display", device, nullptr).status().code() == StatusCode::denied);
@@ -237,8 +419,10 @@ int main()
     CHECK(table.add_node(0, region.value(), 300, "big", 0666).code() == StatusCode::invalid_argument);
     CHECK(table.add_node(1, region.value(), 1, "foreign", 0666).code() == StatusCode::invalid_argument);
     auto render = kernel.vfs().stat("/dev/dri/renderD128");
-    CHECK(render && render.value().type == fs::NodeType::device &&
-          render.value().attributes.special == (fs::FilesystemDevice{226, 128}) && (render.value().mode & 0777) == 0666);
+    CHECK(
+        render && render.value().type == fs::NodeType::device
+        && render.value().attributes.special == (fs::FilesystemDevice{226, 128}) && (render.value().mode & 0777) == 0666
+    );
     auto listing = kernel.vfs().list("/dev/dri");
     CHECK(listing && listing.value().count == 3);
     auto root = kernel.vfs().list("/dev");
@@ -283,30 +467,48 @@ int main()
     CHECK(linux_call(O::read, fd, ua(256), 16) == 5 && done && std::memcmp(mock::memory.data() + 256, "hello", 5) == 0);
     // A write through the other descriptor wakes the file it names.
     put_string(512, "hey");
-    { const auto r = linux_call(O::write, other, ua(512), 3); if (r != 3) std::fprintf(stderr, "write %lld queued=%zu state=%d\n", static_cast<long long>(r), device.queued, static_cast<int>(process->state())); CHECK(r == 3); }
+    {
+        const auto r = linux_call(O::write, other, ua(512), 3);
+        if (r != 3)
+        {
+            std::fprintf(
+                stderr,
+                "write %lld queued=%zu state=%d\n",
+                static_cast<long long>(r),
+                device.queued,
+                static_cast<int>(process->state())
+            );
+        }
+        CHECK(r == 3);
+    }
     CHECK(device.queued == 3);
     CHECK(linux_call(O::read, other, ua(256), 16) == 3 && done);
     std::puts("PASS hosted module read and write: non-blocking EAGAIN, blocking park, module wake, re-dispatched read");
 
     // poll and epoll readiness from the module's poll.
-    put<i32>(1024, static_cast<i32>(fd)); put<i16>(1028, 1); put<i16>(1030, 0);
+    put<i32>(1024, static_cast<i32>(fd));
+    put<i16>(1028, 1);
+    put<i16>(1030, 0);
     CHECK(linux_call(O::poll, ua(1024), 1, 0) == 0);
     using D = lu::DesktopCodec<lu::Profile::x86_64>;
-    auto desktop = [](u32 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0) {
+    auto desktop = [](u32 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
+    {
         hw::UserFrame frame = frame_of(call, a0, a1, a2, a3);
-        auto shared = [](hw::Syscall c, bool &complete) { return native::dispatch(*kernel_ptr, pid, c, complete); };
+        auto shared = [](hw::Syscall c, bool& complete) { return native::dispatch(*kernel_ptr, pid, c, complete); };
         done = true;
         return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
     };
     const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
     CHECK(epfd >= 3);
-    put<u32>(1100, D::epollin); put<u64>(1104, 0xabcdef);
+    put<u32>(1100, D::epollin);
+    put<u64>(1104, 0xabcdef);
     CHECK(desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(1100)) == 0);
     CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 0);
     CHECK(linux_call(O::write, other, ua(512), 3) == 3);
     CHECK(linux_call(O::poll, ua(1024), 1, 0) == 1 && get<i16>(1030) == 1);
-    CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 1 && get<u32>(1200) == D::epollin &&
-          get<u64>(1204) == 0xabcdef);
+    CHECK(
+        desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 1 && get<u32>(1200) == D::epollin && get<u64>(1204) == 0xabcdef
+    );
     CHECK(linux_call(O::read, fd, ua(256), 16) == 3);
     CHECK(desktop(D::epoll_wait, epfd, ua(1200), 4, 0) == 0);
     std::puts("PASS hosted module poll and epoll: the module's mask, the file's wake channel");
@@ -316,9 +518,9 @@ int main()
     CHECK(anon >= 3 && process->fd_table().entry(static_cast<i32>(anon))->close_on_exec);
     CHECK(linux_call(O::ioctl, anon, 0x4d10, 0) == (anon_token & 0xff));
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(anon)) == 1);
-    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);    // Another kind of module file.
-    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9);   // Not a module file.
-    CHECK(linux_call(O::ioctl, fd, get_anon, 30) == -9);                         // Closed.
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);  // Another kind of module file.
+    CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9); // Not a module file.
+    CHECK(linux_call(O::ioctl, fd, get_anon, 30) == -9);                     // Closed.
     put<i32>(1024, static_cast<i32>(anon));
     CHECK(linux_call(O::poll, ua(1024), 1, 0) == 1);
     // dup shares the description: release comes with the last close.
@@ -342,19 +544,22 @@ int main()
     CHECK(receive.value().commit().value() == 1);
     CHECK(arrived >= 3 && linux_call(O::ioctl, arrived, 0x4d10, 0) == (anon_token & 0xff));
     CHECK(kernel.posix().close(arrived) && anonymous.releases == 2);
-    std::puts("PASS hosted module anonymous files: install, close-on-exec, fget with kind check, dup, poll, SCM_RIGHTS");
+    std::puts(
+        "PASS hosted module anonymous files: install, close-on-exec, fget with kind check, dup, poll, SCM_RIGHTS"
+    );
 
     // The route (module-files.md, "Locking"): ioctl, read and write on a
     // module file run free, with the description pinned, even beside a
     // sibling thread; the same ioctl on an epoll descriptor of a threaded
     // caller goes to the kernel lock.
     {
-        auto &leader = process->leader();
+        auto& leader = process->leader();
         const auto saved = leader.native_frame;
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(fd), echo, ua(128));
         const auto alone = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(alone.free && !alone.bail_out && alone.family == smp::KernelFamily::fd && alone.pinned);
-        CHECK(kernel.scheduler().create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 8192})));
+        CHECK(kernel.scheduler()
+                  .create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 8192})));
         CHECK(process->live_count() == 2);
         const auto threaded = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(threaded.free && !threaded.bail_out && threaded.pinned && threaded.pinned->referenced());
@@ -375,12 +580,21 @@ int main()
     CHECK(native_call(syscall::Number::write, static_cast<uptr>(other), ua(512), 2) == 2);
     CHECK(native_call(syscall::Number::read, static_cast<uptr>(fd), ua(256), 8) == 2);
     const auto native_anon = native_call(syscall::Number::ioctl, static_cast<uptr>(fd), make_anon, 0);
-    CHECK(native_anon >= 3 && native_call(syscall::Number::ioctl, static_cast<uptr>(native_anon), 0x4d10, 0) ==
-                                  (anon_token & 0xff));
+    CHECK(
+        native_anon >= 3
+        && native_call(syscall::Number::ioctl, static_cast<uptr>(native_anon), 0x4d10, 0) == (anon_token & 0xff)
+    );
     {
         bool complete = true;
-        const auto mapped = native::dispatch(kernel, pid, hw::Syscall{static_cast<uptr>(syscall::Number::mmap),
-            {0, 4096, 3, OK_MAP_SHARED, static_cast<uptr>(fd), 0}}, complete);
+        const auto mapped = native::dispatch(
+            kernel,
+            pid,
+            hw::Syscall{
+                static_cast<uptr>(syscall::Number::mmap),
+                {0, 4096, 3, OK_MAP_SHARED, static_cast<uptr>(fd), 0}
+            },
+            complete
+        );
         CHECK(mapped == -19); // Row 15 is not built.
     }
     process->resources().personality = sched::UserPersonality::linux;
@@ -392,32 +606,39 @@ int main()
         static_cast<void>(kernel.vfs().create("/sys", fs::NodeType::directory));
         CHECK(kernel.vfs().mount("/sys", sysfs.root()));
         CHECK(kernel.vfs().list("/sys").value().count == 1); // No device described yet: devices only.
-        const ModuleSysfsDevice gpu{ModuleBus::pci, "0000:00:02.0", "virtio-pci", 0x1af4, 0x1050, 0x1af4, 0x1100, 1,
-                                    0x030000};
+        const ModuleSysfsDevice
+            gpu{ModuleBus::pci, "0000:00:02.0", "virtio-pci", 0x1af4, 0x1050, 0x1af4, 0x1100, 1, 0x030000};
         CHECK(table.set_sysfs(0, region.value(), gpu));
         CHECK(kernel.vfs().list("/sys").value().count == 4);
-        auto text = [&](std::string_view path) {
+        auto text = [&](std::string_view path)
+        {
             auto bytes = kernel.vfs().read_file(path);
             CHECK(bytes);
-            return std::string(reinterpret_cast<const char *>(bytes.value().data.data()), bytes.value().size);
+            return std::string(reinterpret_cast<const char*>(bytes.value().data.data()), bytes.value().size);
         };
-        auto link = [&](const char *path) {
+        auto link = [&](const char* path)
+        {
             std::array<std::byte, 256> out{};
             auto size = kernel.posix().readlinkat(posix::at_FDCWD, path, out);
             CHECK(size);
-            return std::string(reinterpret_cast<const char *>(out.data()), size.value());
+            return std::string(reinterpret_cast<const char*>(out.data()), size.value());
         };
         // drmNodeIsDRM, the subsystem, the PCI bus and device information.
         auto drm = kernel.vfs().stat("/sys/dev/char/226:128/device/drm");
         CHECK(drm && drm.value().type == fs::NodeType::directory);
         CHECK(link("/sys/dev/char/226:128") == "../../devices/pci0000:00/0000:00:02.0/drm/renderD128");
         CHECK(link("/sys/dev/char/226:128/device/subsystem") == "../../../bus/pci");
-        CHECK(kernel.vfs().stat("/sys/bus/pci") && kernel.vfs().stat("/sys/bus/pci").value().type == fs::NodeType::directory);
+        CHECK(
+            kernel.vfs().stat("/sys/bus/pci")
+            && kernel.vfs().stat("/sys/bus/pci").value().type == fs::NodeType::directory
+        );
         const auto uevent = text("/sys/dev/char/226:128/device/uevent");
-        CHECK(uevent.find("PCI_SLOT_NAME=0000:00:02.0\n") != std::string::npos &&
-              uevent.find("PCI_ID=1AF4:1050\n") != std::string::npos &&
-              uevent.find("PCI_SUBSYS_ID=1AF4:1100\n") != std::string::npos &&
-              uevent.find("PCI_CLASS=30000\n") != std::string::npos && uevent.find("DRIVER=virtio-pci\n") == 0);
+        CHECK(
+            uevent.find("PCI_SLOT_NAME=0000:00:02.0\n") != std::string::npos
+            && uevent.find("PCI_ID=1AF4:1050\n") != std::string::npos
+            && uevent.find("PCI_SUBSYS_ID=1AF4:1100\n") != std::string::npos
+            && uevent.find("PCI_CLASS=30000\n") != std::string::npos && uevent.find("DRIVER=virtio-pci\n") == 0
+        );
         CHECK(text("/sys/dev/char/226:128/device/vendor") == "0x1af4\n");
         CHECK(text("/sys/dev/char/226:128/device/device") == "0x1050\n");
         CHECK(text("/sys/dev/char/226:128/device/subsystem_vendor") == "0x1af4\n");
@@ -425,8 +646,10 @@ int main()
         CHECK(text("/sys/dev/char/226:128/device/revision") == "0x01\n");
         CHECK(text("/sys/dev/char/226:128/device/class") == "0x030000\n");
         CHECK(text("/sys/dev/char/226:0/dev") == "226:0\n");
-        CHECK(text("/sys/class/drm/renderD128/uevent") ==
-              "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n");
+        CHECK(
+            text("/sys/class/drm/renderD128/uevent")
+            == "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n"
+        );
         CHECK(link("/sys/class/drm/card0/subsystem") == "../../../../../class/drm");
         CHECK(kernel.vfs().stat("/sys/class/drm/card0/device/vendor"));
         const auto classes = kernel.vfs().list("/sys/class/drm");
@@ -456,5 +679,7 @@ int main()
     CHECK(!kernel.vfs().stat("/dev/dri/renderD128"));
     CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count);
     CHECK(!kernel.vfs().stat("/sys/dev/char/226:128") && kernel.vfs().list("/sys").value().count == 1);
-    std::puts("PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn");
+    std::puts(
+        "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
+    );
 }

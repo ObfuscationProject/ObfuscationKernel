@@ -1,19 +1,18 @@
+#include "../model/vm_model.hpp"
+#include "../points/directory_checks.hpp"
+#include "../points/file_attribute_checks.hpp"
+#include "../roadmap/roadmap_tests.hpp"
+#include "ok/block/sessions.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/test_point.hpp"
-#include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/ext4/journal.hpp"
-#include "ok/fs/ext4/txn.hpp"
-#include "ok/block/sessions.hpp"
+#include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/ext4/mount.hpp"
-#include "../points/file_attribute_checks.hpp"
-#include "../points/directory_checks.hpp"
-#include <new>
-
-#include "../model/vm_model.hpp"
-#include "../roadmap/roadmap_tests.hpp"
+#include "ok/fs/ext4/txn.hpp"
 
 #include <array>
+#include <new>
 #include <span>
 
 namespace ok
@@ -23,7 +22,7 @@ namespace
 
 std::span<const std::byte> as_bytes(std::string_view text)
 {
-    return {reinterpret_cast<const std::byte *>(text.data()), text.size()};
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
 bool contains_text(std::string_view haystack, std::string_view needle)
@@ -71,23 +70,23 @@ uptr test_mapping_address(arch::Architecture architecture)
 {
     switch (architecture)
     {
-    case arch::Architecture::i386:
-    case arch::Architecture::arm32:
-    case arch::Architecture::rv32:
-    case arch::Architecture::mips:
-    case arch::Architecture::ppc:
-        return static_cast<uptr>(0xc000'0000u);
-    case arch::Architecture::x86_64:
-    case arch::Architecture::aarch64:
-    case arch::Architecture::rv64:
-    case arch::Architecture::loongarch64:
-    case arch::Architecture::mips64:
-        return static_cast<uptr>(0xffff'8000'0000'0000ull);
+        case arch::Architecture::i386:
+        case arch::Architecture::arm32:
+        case arch::Architecture::rv32:
+        case arch::Architecture::mips:
+        case arch::Architecture::ppc:
+            return static_cast<uptr>(0xc000'0000u);
+        case arch::Architecture::x86_64:
+        case arch::Architecture::aarch64:
+        case arch::Architecture::rv64:
+        case arch::Architecture::loongarch64:
+        case arch::Architecture::mips64:
+            return static_cast<uptr>(0xffff'8000'0000'0000ull);
     }
     return static_cast<uptr>(0xc000'0000u);
 }
 
-Status click_gui(Kernel &kernel, i32 x, i32 y)
+Status click_gui(Kernel& kernel, i32 x, i32 y)
 {
     if (auto status = kernel.handle_gui_mouse_position(x, y, false); !status.ok())
     {
@@ -100,14 +99,14 @@ Status click_gui(Kernel &kernel, i32 x, i32 y)
     return kernel.handle_gui_mouse_position(x, y, false);
 }
 
-Status test_post_debug_suite_gui_input(Kernel &kernel)
+Status test_post_debug_suite_gui_input(Kernel& kernel)
 {
     if (auto status = kernel.close_debug_gui(); !status.ok())
     {
         return status;
     }
 
-    auto &compositor = kernel.gui().compositor();
+    auto& compositor = kernel.gui().compositor();
     const auto shell_x = static_cast<i32>(6 + gui::taskbar_icon_size / 2);
     const auto shell_y =
         static_cast<i32>(driver::framebuffer_height - gui::taskbar_height + 3 + gui::taskbar_icon_size / 2);
@@ -117,8 +116,8 @@ Status test_post_debug_suite_gui_input(Kernel &kernel)
     }
     const auto shell_surface = kernel.debug_shell().gui_surface_id();
     auto shell_info = compositor.surface_info(shell_surface);
-    if (shell_surface == 0 || !shell_info || !shell_info.value().focused ||
-        shell_info.value().app != gui::TaskbarApp::debug_shell)
+    if (shell_surface == 0 || !shell_info || !shell_info.value().focused
+        || shell_info.value().app != gui::TaskbarApp::debug_shell)
     {
         return Status::fault("post-debug mouse input did not launch a focused GUI shell");
     }
@@ -129,8 +128,8 @@ Status test_post_debug_suite_gui_input(Kernel &kernel)
     }
     const auto file_surface = kernel.file_manager().surface_id();
     auto file_info = compositor.surface_info(file_surface);
-    if (file_surface == 0 || !file_info || !file_info.value().focused ||
-        file_info.value().app != gui::TaskbarApp::file_manager)
+    if (file_surface == 0 || !file_info || !file_info.value().focused
+        || file_info.value().app != gui::TaskbarApp::file_manager)
     {
         return Status::fault("post-debug keyboard shortcut did not launch a focused file manager");
     }
@@ -184,10 +183,12 @@ Status Kernel::run_debug_test_suite()
     {
         return channel.status();
     }
+
     struct Payload
     {
         u32 value;
     };
+
     if (auto status = ipc_.send_value(channel.value(), scheduler_.current_pid(), scheduler_.current_pid(), Payload{42});
         !status.ok())
     {
@@ -255,25 +256,29 @@ Status Kernel::run_debug_test_suite()
     {
         return Status::fault("getpid syscall debug test failed");
     }
-    if (!syscalls_.has_handler(syscall::Number::openat) || !syscalls_.has_handler(syscall::Number::newfstatat) ||
-        !syscalls_.has_handler(syscall::Number::mmap) || !syscalls_.has_handler(syscall::Number::arch_prctl))
+    if (!syscalls_.has_handler(syscall::Number::openat) || !syscalls_.has_handler(syscall::Number::newfstatat)
+        || !syscalls_.has_handler(syscall::Number::mmap) || !syscalls_.has_handler(syscall::Number::arch_prctl))
     {
         return Status::fault("glibc baseline syscall handlers are missing");
     }
     test_report_.syscalls = true;
 
-    auto context = arch_->make_user_context(arch::UserEntry{
-        .instruction_pointer = 0x400000,
-        .stack_pointer = 0x800000,
-        .argument = 7,
-    });
-    if (auto status = user_space_.enter_process(scheduler_.current_pid(),
-                                                arch::UserEntry{
-                                                    .instruction_pointer = 0x400000,
-                                                    .stack_pointer = 0x800000,
-                                                    .argument = 7,
-                                                },
-                                                context);
+    auto context = arch_->make_user_context(
+        arch::UserEntry{
+            .instruction_pointer = 0x400000,
+            .stack_pointer = 0x800000,
+            .argument = 7,
+        }
+    );
+    if (auto status = user_space_.enter_process(
+            scheduler_.current_pid(),
+            arch::UserEntry{
+                .instruction_pointer = 0x400000,
+                .stack_pointer = 0x800000,
+                .argument = 7,
+            },
+            context
+        );
         !status.ok())
     {
         return status;
@@ -294,12 +299,13 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("virtio GPU display debug test failed");
     }
     test_report_.gpu = true;
-    if (gui_module_.compositor().state() != gui::GuiState::running ||
-        gui_module_.compositor().last_present_checksum() == 0 ||
-        kernel_modules_.services().query<gui::GuiCompositor>(gui::gui_service_id) != &gui_module_.compositor() ||
-        kernel_modules_.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id) !=
-            &gui_module_.desktop() ||
-        kernel_modules_.kernel_process_pid() == 0 || scheduler_.find(kernel_modules_.kernel_process_pid()) == nullptr)
+    if (gui_module_.compositor().state() != gui::GuiState::running
+        || gui_module_.compositor().last_present_checksum() == 0
+        || kernel_modules_.services().query<gui::GuiCompositor>(gui::gui_service_id) != &gui_module_.compositor()
+        || kernel_modules_.services().query<gui::GuiDesktopService>(gui::gui_desktop_service_id)
+               != &gui_module_.desktop()
+        || kernel_modules_.kernel_process_pid() == 0
+        || scheduler_.find(kernel_modules_.kernel_process_pid()) == nullptr)
     {
         return Status::fault("kernel GUI debug test failed");
     }
@@ -326,15 +332,15 @@ Status Kernel::run_debug_test_suite()
     }
     test_report_.input = true;
 
-    if (pci_bus_driver_.device_count() == 0 || pci_bus_driver_.find_class(0x0c, 0x03, 0x30) == nullptr ||
-        pci_bus_driver_.find_class(0x01, 0x00, 0x00) == nullptr)
+    if (pci_bus_driver_.device_count() == 0 || pci_bus_driver_.find_class(0x0c, 0x03, 0x30) == nullptr
+        || pci_bus_driver_.find_class(0x01, 0x00, 0x00) == nullptr)
     {
         return Status::fault("PCIe debug test failed");
     }
     test_report_.bus = true;
 
-    if (usb_xhci_driver_.find_device(driver::UsbDeviceClass::hid, 1, 1) == nullptr ||
-        usb_xhci_driver_.find_device(driver::UsbDeviceClass::hid, 1, 2) == nullptr)
+    if (usb_xhci_driver_.find_device(driver::UsbDeviceClass::hid, 1, 1) == nullptr
+        || usb_xhci_driver_.find_device(driver::UsbDeviceClass::hid, 1, 2) == nullptr)
     {
         return Status::fault("USB enumeration debug test failed");
     }
@@ -349,23 +355,26 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("USB HID keyboard debug test failed");
     }
     if (auto status = usb_mouse_driver_.feed_report(
-            driver::UsbMouseReport{.buttons = 1, .delta_x = 5, .delta_y = -4, .wheel = 0});
+            driver::UsbMouseReport{.buttons = 1, .delta_x = 5, .delta_y = -4, .wheel = 0}
+        );
         !status.ok())
     {
         return status;
     }
     auto usb_mouse = usb_mouse_driver_.read_packet();
-    if (!usb_mouse || usb_mouse.value().delta_x != 5 || usb_mouse.value().delta_y != -4 ||
-        !usb_mouse.value().left_button)
+    if (!usb_mouse || usb_mouse.value().delta_x != 5 || usb_mouse.value().delta_y != -4
+        || !usb_mouse.value().left_button)
     {
         return Status::fault("USB HID mouse debug test failed");
     }
     test_report_.usb = true;
 
     constexpr std::string_view udp_payload{"netdbg"};
-    if (auto status = network_.send_udp(net::UdpEndpoint{.address = network_.local_address(), .port = 30000},
-                                        net::UdpEndpoint{.address = network_.local_address(), .port = 30001},
-                                        as_bytes(udp_payload));
+    if (auto status = network_.send_udp(
+            net::UdpEndpoint{.address = network_.local_address(), .port = 30000},
+            net::UdpEndpoint{.address = network_.local_address(), .port = 30001},
+            as_bytes(udp_payload)
+        );
         !status.ok())
     {
         return status;
@@ -390,11 +399,15 @@ Status Kernel::run_debug_test_suite()
     auto masked_fd = posix_.open("/tmp/mask-model", posix::o_CREAT | posix::o_EXCL | posix::o_RDWR, 0666);
     const auto stored_mask = posix_.umask(original_mask);
     if (!masked_fd || stored_mask != 0077)
+    {
         return Status::fault("common creation mask setup failed");
+    }
     auto masked_stat = posix_.fstat(masked_fd.value());
-    if (!masked_stat || (masked_stat.value().mode & 0777) != 0600 ||
-        !posix_.close(masked_fd.value()) || !posix_.unlink("/tmp/mask-model"))
+    if (!masked_stat || (masked_stat.value().mode & 0777) != 0600 || !posix_.close(masked_fd.value())
+        || !posix_.unlink("/tmp/mask-model"))
+    {
         return Status::fault("common creation mask mode or lifetime failed");
+    }
     auto fd = posix_.open("/tmp/posix.txt", posix::o_CREAT | posix::o_RDWR | posix::o_TRUNC);
     if (!fd)
     {
@@ -498,8 +511,8 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("debug shell ls test failed");
     }
     auto shell_ls_flags = debug_shell_.execute("ls -a -lh /tmp");
-    if (!shell_ls_flags || !contains_text(shell_ls_flags.value(), "./") ||
-        !contains_text(shell_ls_flags.value(), "../") || !contains_text(shell_ls_flags.value(), "root root"))
+    if (!shell_ls_flags || !contains_text(shell_ls_flags.value(), "./") || !contains_text(shell_ls_flags.value(), "../")
+        || !contains_text(shell_ls_flags.value(), "root root"))
     {
         return Status::fault("debug shell ls flags test failed");
     }
@@ -514,8 +527,8 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("debug shell su test failed");
     }
     auto shell_users = debug_shell_.execute("users");
-    if (!shell_users || contains_text(shell_users.value(), "kernel") || !contains_text(shell_users.value(), "root") ||
-        !contains_text(shell_users.value(), "user"))
+    if (!shell_users || contains_text(shell_users.value(), "kernel") || !contains_text(shell_users.value(), "root")
+        || !contains_text(shell_users.value(), "user"))
     {
         return Status::fault("debug shell users test failed");
     }
@@ -600,20 +613,21 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("debug shell input redirection test failed");
     }
     auto shell_cp_mv = debug_shell_.execute(
-        "cp /tmp/shell-pipe /tmp/shell-copy; mv /tmp/shell-copy /tmp/shell-moved; cat /tmp/shell-moved");
+        "cp /tmp/shell-pipe /tmp/shell-copy; mv /tmp/shell-copy /tmp/shell-moved; cat /tmp/shell-moved"
+    );
     if (!shell_cp_mv || shell_cp_mv.value() != "first\nsecond\n")
     {
         return Status::fault("debug shell cp/mv test failed");
     }
     auto shell_fm_tui = debug_shell_.execute("fm tui /tmp");
-    if (!shell_fm_tui || !contains_text(shell_fm_tui.value(), "FILE MANAGER") ||
-        !contains_text(shell_fm_tui.value(), "shell-pipe"))
+    if (!shell_fm_tui || !contains_text(shell_fm_tui.value(), "FILE MANAGER")
+        || !contains_text(shell_fm_tui.value(), "shell-pipe"))
     {
         return Status::fault("file manager TUI test failed");
     }
     auto shell_top_tui = debug_shell_.execute("top tui");
-    if (!shell_top_tui || !contains_text(shell_top_tui.value(), "top -") ||
-        !contains_text(shell_top_tui.value(), "%Cpu"))
+    if (!shell_top_tui || !contains_text(shell_top_tui.value(), "top -")
+        || !contains_text(shell_top_tui.value(), "%Cpu"))
     {
         return Status::fault("top TUI test failed");
     }
@@ -633,8 +647,9 @@ Status Kernel::run_debug_test_suite()
         return Status::fault("debug shell ext4 status test failed");
     }
     auto shell_system_tui = debug_shell_.execute("system tui");
-    if (!shell_system_tui || !contains_text(shell_system_tui.value(), "kernel-console") ||
-        !contains_text(shell_system_tui.value(), "mode=tui") || !contains_text(shell_system_tui.value(), "login=root"))
+    if (!shell_system_tui || !contains_text(shell_system_tui.value(), "kernel-console")
+        || !contains_text(shell_system_tui.value(), "mode=tui")
+        || !contains_text(shell_system_tui.value(), "login=root"))
     {
         return Status::fault("debug shell system TUI test failed");
     }
@@ -665,11 +680,11 @@ Status Kernel::run_debug_test_suite()
     }
     test_report_.shell = true;
 
-    if (memory_.translation_mode() != config_.modes.memory || interrupts_.mode() != config_.modes.interrupts ||
-        topology_.mode() != config_.modes.smp || scheduler_.mode() != config_.modes.scheduler ||
-        ipc_.mode() != config_.modes.ipc || syscalls_.mode() != config_.modes.syscalls ||
-        vfs_.mode() != config_.modes.filesystem || user_space_.mode() != config_.modes.user ||
-        keyboard_driver_.mode() != config_.modes.drivers || mouse_driver_.mode() != config_.modes.drivers)
+    if (memory_.translation_mode() != config_.modes.memory || interrupts_.mode() != config_.modes.interrupts
+        || topology_.mode() != config_.modes.smp || scheduler_.mode() != config_.modes.scheduler
+        || ipc_.mode() != config_.modes.ipc || syscalls_.mode() != config_.modes.syscalls
+        || vfs_.mode() != config_.modes.filesystem || user_space_.mode() != config_.modes.user
+        || keyboard_driver_.mode() != config_.modes.drivers || mouse_driver_.mode() != config_.modes.drivers)
     {
         return Status::fault("module mode propagation failed");
     }
@@ -731,7 +746,7 @@ Status Kernel::run_debug_test_suite()
     {
         return Status::fault("debug GUI cleanup left a shell process behind");
     }
-    for (const auto &process : scheduler_.processes())
+    for (const auto& process : scheduler_.processes())
     {
         if (process.name() == "oksh")
         {
@@ -766,8 +781,8 @@ Status Kernel::run_ext4_test()
         return status;
     }
     auto info = volume.info();
-    if (!info || info.value().block_size != 1024 || info.value().inode_size != 256 ||
-        info.value().volume_name.view() != name || !info.value().has_extents)
+    if (!info || info.value().block_size != 1024 || info.value().inode_size != 256
+        || info.value().volume_name.view() != name || !info.value().has_extents)
     {
         return Status::fault("EXT4 debug test failed");
     }
@@ -778,7 +793,7 @@ Status Kernel::run_ext4_test()
         return status;
     }
 
-    auto &block_device = disk();
+    auto& block_device = disk();
     if (auto status = block_device.write_blocks(0, std::span<const std::byte>(image.data(), image.size()));
         !status.ok())
     {
@@ -793,122 +808,184 @@ Status Kernel::run_ext4_test()
     {
         return status;
     }
+
     // Boot-reached admission model; real-device recovery is a separate test.
     class RecoveryModelDevice final : public driver::BlockDevice
     {
-      public:
-        driver::BlockGeometry geometry() const override { return {4, 512, false}; }
+    public:
+        driver::BlockGeometry geometry() const override
+        {
+            return {4, 512, false};
+        }
+
         Status read_blocks(u64, std::span<std::byte> out) override
         {
             ++reads;
-            for (auto &byte : out)
+            for (auto& byte : out)
+            {
                 byte = std::byte{0};
+            }
             return Status::success();
         }
+
         Status write_blocks(u64, std::span<const std::byte>) override
         {
             ++mutations;
             return Status::fault("recovery admission wrote its model device");
         }
+
         Status flush() override
         {
             ++mutations;
             return Status::fault("recovery admission flushed its model device");
         }
+
         usize reads{}, mutations{};
     } recovery_device;
+
     fs::Ext4RecoveryBinding binding;
-    if (binding.inspect(recovery_device, {0, 4}).code() != StatusCode::unsupported || binding.info() ||
-        recovery_device.reads != 1 || recovery_device.mutations ||
-        binding.inspect(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    if (binding.inspect(recovery_device, {0, 4}).code() != StatusCode::unsupported || binding.info()
+        || recovery_device.reads != 1 || recovery_device.mutations
+        || binding.inspect(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    {
         return Status::fault("ext4 recovery binding rejection model failed");
+    }
     fs::Ext4ReplayPreview<> preview;
-    if (preview.open(recovery_device, {0, 4}).code() != StatusCode::unsupported || preview.ready() ||
-        preview.report().phase != fs::Ext4PreviewPhase::failed || recovery_device.reads != 2 ||
-        recovery_device.mutations || preview.open(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    if (preview.open(recovery_device, {0, 4}).code() != StatusCode::unsupported || preview.ready()
+        || preview.report().phase != fs::Ext4PreviewPhase::failed || recovery_device.reads != 2
+        || recovery_device.mutations || preview.open(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    {
         return Status::fault("ext4 replay preview rejection model failed");
-    alignas(fs::Ext4RecoveryCompletion<>) static std::array<std::byte, sizeof(fs::Ext4RecoveryCompletion<>)> completion_storage{};
-    auto &completion = *::new (completion_storage.data()) fs::Ext4RecoveryCompletion<>;
-    if (completion.run(recovery_device, {0, 4}).code() != StatusCode::denied || completion.report().complete() ||
-        completion.report().failed_phase != fs::Ext4CompletionPhase::validating || recovery_device.reads != 2 ||
-        recovery_device.mutations || completion.run(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    }
+    alignas(fs::Ext4RecoveryCompletion<>) static std::array<std::byte, sizeof(fs::Ext4RecoveryCompletion<>)>
+        completion_storage{};
+    auto& completion = *::new (completion_storage.data()) fs::Ext4RecoveryCompletion<>;
+    if (completion.run(recovery_device, {0, 4}).code() != StatusCode::denied || completion.report().complete()
+        || completion.report().failed_phase != fs::Ext4CompletionPhase::validating || recovery_device.reads != 2
+        || recovery_device.mutations || completion.run(recovery_device, {0, 4}).code() != StatusCode::already_exists)
+    {
         return Status::fault("ext4 recovery completion rejection model failed");
-    alignas(fs::Ext4MetadataTransaction) static std::array<std::byte, sizeof(fs::Ext4MetadataTransaction)> transaction_storage{};
-    auto &transaction = *::new (transaction_storage.data()) fs::Ext4MetadataTransaction;
-    if (transaction.commit(recovery_device, {0, 4}, {}).code() != StatusCode::denied || transaction.report().published() ||
-        transaction.report().failed_phase != fs::Ext4TransactionPhase::validating || recovery_device.reads != 2 ||
-        recovery_device.mutations || transaction.commit(recovery_device, {0, 4}, {}).code() != StatusCode::already_exists)
+    }
+    alignas(fs::Ext4MetadataTransaction) static std::array<std::byte, sizeof(fs::Ext4MetadataTransaction)>
+        transaction_storage{};
+    auto& transaction = *::new (transaction_storage.data()) fs::Ext4MetadataTransaction;
+    if (transaction.commit(recovery_device, {0, 4}, {}).code() != StatusCode::denied || transaction.report().published()
+        || transaction.report().failed_phase != fs::Ext4TransactionPhase::validating || recovery_device.reads != 2
+        || recovery_device.mutations
+        || transaction.commit(recovery_device, {0, 4}, {}).code() != StatusCode::already_exists)
+    {
         return Status::fault("ext4 metadata transaction rejection model failed");
+    }
     block::BlockSessions<1> sessions;
     block::BlockSessions<1>::Session session, alias;
     const auto registration = sessions.register_device(recovery_device, 1);
-    if (!registration || !sessions.acquire(registration.value(), {0, 4}, block::SessionAccess::readonly, session) ||
-        sessions.acquire(registration.value(), {0, 4}, block::SessionAccess::readonly, alias).code() != StatusCode::busy ||
-        session.flush().code() != StatusCode::denied || !session.close() ||
-        !sessions.detach(registration.value()) || recovery_device.reads != 2 || recovery_device.mutations)
+    if (!registration || !sessions.acquire(registration.value(), {0, 4}, block::SessionAccess::readonly, session)
+        || sessions.acquire(registration.value(), {0, 4}, block::SessionAccess::readonly, alias).code()
+               != StatusCode::busy
+        || session.flush().code() != StatusCode::denied || !session.close() || !sessions.detach(registration.value())
+        || recovery_device.reads != 2 || recovery_device.mutations)
+    {
         return Status::fault("exclusive block session ownership model failed");
+    }
     using MetadataBuffers = fs::MetadataBuffers<1, 1024, 1>;
     alignas(MetadataBuffers) static std::array<std::byte, sizeof(MetadataBuffers)> metadata_storage{};
-    auto &metadata = *::new (metadata_storage.data()) MetadataBuffers;
+    auto& metadata = *::new (metadata_storage.data()) MetadataBuffers;
     const auto metadata_registration = sessions.register_device(recovery_device, 1);
-    if (!metadata_registration || !metadata.open(sessions, metadata_registration.value(), {0, 4}, block::SessionAccess::readonly))
+    if (!metadata_registration
+        || !metadata.open(sessions, metadata_registration.value(), {0, 4}, block::SessionAccess::readonly))
+    {
         return Status::fault("metadata buffer session model failed");
+    }
     {
         MetadataBuffers::Pin first, duplicate;
-        if (!metadata.pin(0, first) || !metadata.pin(0, duplicate) ||
-            first.report().value().read_pins != 2 || recovery_device.reads != 3 || recovery_device.mutations ||
-            metadata.close().code() != StatusCode::busy || !first.release() || !duplicate.release())
+        if (!metadata.pin(0, first) || !metadata.pin(0, duplicate) || first.report().value().read_pins != 2
+            || recovery_device.reads != 3 || recovery_device.mutations || metadata.close().code() != StatusCode::busy
+            || !first.release() || !duplicate.release())
+        {
             return Status::fault("canonical metadata buffer pin model failed");
+        }
     }
     if (!metadata.close() || !sessions.detach(metadata_registration.value()))
+    {
         return Status::fault("canonical metadata buffer retirement model failed");
+    }
     metadata.~MetadataBuffers();
     using OwnedTransaction = fs::Ext4OwnedTransaction<1>;
     alignas(OwnedTransaction) static std::array<std::byte, sizeof(OwnedTransaction)> owned_storage{};
-    auto &owned = *::new (owned_storage.data()) OwnedTransaction;
+    auto& owned = *::new (owned_storage.data()) OwnedTransaction;
     const auto owned_registration = sessions.register_device(recovery_device, 1);
-    if (!owned_registration || owned.open(sessions, owned_registration.value(), {0, 4}).code() != StatusCode::denied ||
-        owned.report().phase != fs::Ext4OwnedPhase::closed || !sessions.detach(owned_registration.value()) ||
-        recovery_device.reads != 3 || recovery_device.mutations)
+    if (!owned_registration || owned.open(sessions, owned_registration.value(), {0, 4}).code() != StatusCode::denied
+        || owned.report().phase != fs::Ext4OwnedPhase::closed || !sessions.detach(owned_registration.value())
+        || recovery_device.reads != 3 || recovery_device.mutations)
+    {
         return Status::fault("owned ext4 readonly admission model failed");
-    const fs::Ext4CreateUpdate unsupported_create{2, 1700000111, 123456789, "empty",
-        {fs::NodeType::regular, 0600, 1000, 1001}};
-    if (owned.prepare_create(unsupported_create).code() != StatusCode::unsupported ||
-        owned.report().phase != fs::Ext4OwnedPhase::closed || recovery_device.mutations)
+    }
+    const fs::Ext4CreateUpdate
+        unsupported_create{2, 1700000111, 123456789, "empty", {fs::NodeType::regular, 0600, 1000, 1001}};
+    if (owned.prepare_create(unsupported_create).code() != StatusCode::unsupported
+        || owned.report().phase != fs::Ext4OwnedPhase::closed || recovery_device.mutations)
+    {
         return Status::fault("owned create participant capacity rejection model failed");
+    }
     static fs::Ext4NextDataBlock next_image{};
     const fs::Ext4NextDataUpdate next_update{14, 1024, 1043, 1700000111, 123456789};
-    if (owned.prepare_next_data(next_update, 1031, next_image).code() != StatusCode::unsupported ||
-        owned.report().phase != fs::Ext4OwnedPhase::closed || recovery_device.mutations)
+    if (owned.prepare_next_data(next_update, 1031, next_image).code() != StatusCode::unsupported
+        || owned.report().phase != fs::Ext4OwnedPhase::closed || recovery_device.mutations)
+    {
         return Status::fault("owned next data participant capacity rejection model failed");
+    }
     owned.~OwnedTransaction();
     static std::array<fs::Ext4CreateBlock, 6> create_sources{};
     static fs::Ext4CreatePlan create_plan{};
-    const fs::Ext4CreateSource create_source{13, 0, 10, 11, 20,
-        create_sources[0], create_sources[1], create_sources[2],
-        create_sources[3], create_sources[4], create_sources[5]};
+    const fs::Ext4CreateSource create_source{
+        13,
+        0,
+        10,
+        11,
+        20,
+        create_sources[0],
+        create_sources[1],
+        create_sources[2],
+        create_sources[3],
+        create_sources[4],
+        create_sources[5]
+    };
     static fs::Ext4RecoveryInfo empty_binding{};
     auto invalid_create = unsupported_create;
     invalid_create.nanoseconds = 1000000000;
-    if (fs::Ext4CreatePlanner::plan(empty_binding, invalid_create, create_source, create_plan).code() !=
-            StatusCode::invalid_argument || create_plan.count ||
-        fs::Ext4CreatePlanner::plan(empty_binding, unsupported_create, create_source, create_plan).code() !=
-            StatusCode::unsupported || create_plan.count || recovery_device.mutations)
+    if (fs::Ext4CreatePlanner::plan(empty_binding, invalid_create, create_source, create_plan).code()
+            != StatusCode::invalid_argument
+        || create_plan.count
+        || fs::Ext4CreatePlanner::plan(empty_binding, unsupported_create, create_source, create_plan).code()
+               != StatusCode::unsupported
+        || create_plan.count || recovery_device.mutations)
+    {
         return Status::fault("empty create planner no-write rejection model failed");
+    }
     // Boot-reached planner/capacity rejection models; these do not execute
     // a data allocation or qualify transport and persistence ordering.
     static fs::Ext4NextDataPlan next_plan{};
-    const fs::Ext4NextDataSource next_source{0, 10, 11,
-        create_sources[0], create_sources[1], create_sources[2], create_sources[3]};
+    const fs::Ext4NextDataSource
+        next_source{0, 10, 11, create_sources[0], create_sources[1], create_sources[2], create_sources[3]};
     auto invalid_next = next_update;
     invalid_next.old_size = 0;
-    if (fs::Ext4NextDataPlanner::plan(empty_binding, invalid_next, next_source, next_plan).code() !=
-            StatusCode::invalid_argument || next_plan.count ||
-        fs::Ext4NextDataPlanner::plan(empty_binding, next_update, next_source, next_plan).code() !=
-            StatusCode::unsupported || next_plan.count || recovery_device.mutations)
+    if (fs::Ext4NextDataPlanner::plan(empty_binding, invalid_next, next_source, next_plan).code()
+            != StatusCode::invalid_argument
+        || next_plan.count
+        || fs::Ext4NextDataPlanner::plan(empty_binding, next_update, next_source, next_plan).code()
+               != StatusCode::unsupported
+        || next_plan.count || recovery_device.mutations)
+    {
         return Status::fault("next data planner no-write rejection model failed");
-    if (auto status = tests::check_file_attributes(); !status) return status;
-    if (auto status = tests::check_directory_codec<abi::linux_user::configured_native_profile()>(); !status) return status;
+    }
+    if (auto status = tests::check_file_attributes(); !status)
+    {
+        return status;
+    }
+    if (auto status = tests::check_directory_codec<abi::linux_user::configured_native_profile()>(); !status)
+    {
+        return status;
+    }
     return simplefs_.format(block_device, "okroot");
 }
 

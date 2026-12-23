@@ -73,24 +73,33 @@ void shared_clock()
     constexpr u64 spread = 300;
     std::vector<std::thread> threads;
     for (unsigned cpu = 0; cpu < cpus; ++cpu)
-        threads.emplace_back([&, cpu] {
-            u64 last = 0;
-            for (unsigned i = 0; i < 200000; ++i)
+    {
+        threads.emplace_back(
+            [&, cpu]
             {
-                const u64 before = published.load(std::memory_order_acquire);
-                const u64 counter = source.fetch_add(1 + cpu, std::memory_order_relaxed) + cpu * spread / cpus;
-                const auto value = shared.sample(counter);
-                if (!value || value.value() < before || value.value() < last)
-                    backwards.store(true);
-                last = value.value();
-                u64 seen = published.load(std::memory_order_relaxed);
-                while (seen < last && !published.compare_exchange_weak(seen, last, std::memory_order_acq_rel))
+                u64 last = 0;
+                for (unsigned i = 0; i < 200000; ++i)
                 {
+                    const u64 before = published.load(std::memory_order_acquire);
+                    const u64 counter = source.fetch_add(1 + cpu, std::memory_order_relaxed) + cpu * spread / cpus;
+                    const auto value = shared.sample(counter);
+                    if (!value || value.value() < before || value.value() < last)
+                    {
+                        backwards.store(true);
+                    }
+                    last = value.value();
+                    u64 seen = published.load(std::memory_order_relaxed);
+                    while (seen < last && !published.compare_exchange_weak(seen, last, std::memory_order_acq_rel))
+                    {
+                    }
                 }
             }
-        });
-    for (auto &thread : threads)
+        );
+    }
+    for (auto& thread : threads)
+    {
         thread.join();
+    }
     assert(!backwards.load());
 }
 

@@ -11,14 +11,14 @@
 using namespace ok;
 using namespace ok::fs::jbd2;
 
-extern "C" u32 ext2fs_crc32c_le(u32, const void *, usize);
+extern "C" u32 ext2fs_crc32c_le(u32, const void*, usize);
 
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (!static_cast<bool>(condition))                                                                              \
+        if (!static_cast<bool>(condition))                                                                             \
         {                                                                                                              \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                         \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
@@ -55,20 +55,22 @@ void payload_checksum(std::span<u8> descriptor, usize tag_offset, u32 sequence, 
     put(descriptor, tag_offset + 12, ext2fs_crc32c_le(crc, payload.data(), payload.size()));
 }
 
-u64 sector(const RecoveryLayout &mapping, u64 block)
+u64 sector(const RecoveryLayout& mapping, u64 block)
 {
     return mapping.first_sector + block * (mapping.block_size / 512);
 }
 
 // An independent byte-copy oracle; absent sectors contain a fixed sentinel.
-void store(Disk &disk, u64 first, std::span<const std::byte> bytes)
+void store(Disk& disk, u64 first, std::span<const std::byte> bytes)
 {
     for (usize index = 0; index < bytes.size(); ++index)
     {
         const u64 address = first + index / 512;
         auto [found, inserted] = disk.try_emplace(address);
         if (inserted)
+        {
             found->second.fill(std::byte{0x5a});
+        }
         found->second[index % 512] = bytes[index];
     }
 }
@@ -82,7 +84,7 @@ struct Event
 
 class Device final : public driver::BlockDevice
 {
-  public:
+public:
     driver::BlockGeometry reported{layout.first_sector + layout.filesystem_blocks * 2 + 7, 512, true};
     Disk live{};
     Disk durable{};
@@ -102,20 +104,26 @@ class Device final : public driver::BlockDevice
     bool failed_write_is_durable{};
     bool flush_unsupported{};
 
-    explicit Device(const std::array<Block, 10> &fixture = golden, RecoveryLayout mapping = layout)
+    explicit Device(const std::array<Block, 10>& fixture = golden, RecoveryLayout mapping = layout)
     {
         reported.block_count = mapping.first_sector + mapping.filesystem_blocks * (mapping.block_size / 512) + 7;
         store(live, sector(mapping, mapping.journal_first_block), std::as_bytes(std::span(fixture[0])));
         for (usize index = 1; index < fixture.size(); ++index)
         {
             const u64 journal_block = 1008 + (14 + index - 1) % 16;
-            store(live, sector(mapping, mapping.journal_first_block + journal_block),
-                  std::as_bytes(std::span(fixture[index])));
+            store(
+                live,
+                sector(mapping, mapping.journal_first_block + journal_block),
+                std::as_bytes(std::span(fixture[index]))
+            );
         }
         durable = live;
     }
 
-    [[nodiscard]] driver::BlockGeometry geometry() const override { return reported; }
+    [[nodiscard]] driver::BlockGeometry geometry() const override
+    {
+        return reported;
+    }
 
     Status read_blocks(u64 first, std::span<std::byte> bytes) override
     {
@@ -125,7 +133,10 @@ class Device final : public driver::BlockDevice
         if (reads == fail_read)
         {
             // Failed reads may leave caller scratch partially changed.
-            if (!bytes.empty()) bytes[0] = std::byte{0xa5};
+            if (!bytes.empty())
+            {
+                bytes[0] = std::byte{0xa5};
+            }
             return Status::io_error("injected recovery read failure");
         }
         for (usize index = 0; index < bytes.size(); ++index)
@@ -134,9 +145,13 @@ class Device final : public driver::BlockDevice
             bytes[index] = found == live.end() ? std::byte{0x5a} : found->second[index % 512];
         }
         if (reads == corrupt_read)
+        {
             bytes[600] ^= std::byte{1};
+        }
         if (reads == change_geometry_after_read)
+        {
             --reported.block_count;
+        }
         return Status::success();
     }
 
@@ -150,12 +165,16 @@ class Device final : public driver::BlockDevice
             const auto partial = bytes.first(std::min(failed_write_bytes, bytes.size()));
             store(live, first, partial);
             if (failed_write_is_durable)
+            {
                 store(durable, first, partial);
+            }
             return Status::io_error("injected partial recovery write failure");
         }
         store(live, first, bytes);
         if (writes == change_geometry_after_write)
+        {
             reported.writable = false;
+        }
         return Status::success();
     }
 
@@ -164,21 +183,27 @@ class Device final : public driver::BlockDevice
         ++flushes;
         events.push_back({'f', 0, {}});
         if (flush_unsupported)
+        {
             return Status::unsupported("injected unavailable flush");
+        }
         if (flushes == fail_flush)
         {
             usize persisted = 0;
-            for (const auto &[address, bytes] : live)
+            for (const auto& [address, bytes] : live)
             {
                 if (persisted++ == failed_flush_sectors)
+                {
                     break;
+                }
                 durable[address] = bytes;
             }
             return Status::io_error("injected partial recovery flush failure");
         }
         durable = live;
         if (flushes == change_geometry_after_flush)
+        {
             --reported.block_count;
+        }
         return Status::success();
     }
 
@@ -191,22 +216,25 @@ class Device final : public driver::BlockDevice
         events.clear();
     }
 
-  private:
+private:
     bool transfer_valid(u64 first, usize bytes) const
     {
-        return bytes != 0 && bytes % reported.block_size == 0 && first < reported.block_count &&
-               bytes / reported.block_size <= reported.block_count - first;
+        return bytes != 0 && bytes % reported.block_size == 0 && first < reported.block_count
+               && bytes / reported.block_size <= reported.block_count - first;
     }
 };
 
-RecoveryIo bind(Device &device, RecoveryLayout mapping = layout)
+RecoveryIo bind(Device& device, RecoveryLayout mapping = layout)
 {
     auto io = RecoveryIo::open(device, mapping);
     CHECK(io);
     return io.value();
 }
 
-TargetDomain domain() { return {layout.filesystem_blocks, ranges}; }
+TargetDomain domain()
+{
+    return {layout.filesystem_blocks, ranges};
+}
 
 Block restored(Block source)
 {
@@ -214,7 +242,7 @@ Block restored(Block source)
     return source;
 }
 
-Disk golden_oracle(const Device &device)
+Disk golden_oracle(const Device& device)
 {
     Disk expected = device.live;
     const auto escaped = restored(golden[3]);
@@ -223,23 +251,30 @@ Disk golden_oracle(const Device &device)
     return expected;
 }
 
-void journal_unchanged(const Device &device, const Disk &before, RecoveryLayout mapping = layout)
+void journal_unchanged(const Device& device, const Disk& before, RecoveryLayout mapping = layout)
 {
     const u64 first = sector(mapping, mapping.journal_first_block);
     const u64 end = sector(mapping, mapping.journal_first_block + mapping.journal_blocks);
-    for (const auto &[address, bytes] : before)
+    for (const auto& [address, bytes] : before)
+    {
         if (address >= first && address < end)
         {
             CHECK(device.live.at(address) == bytes);
             CHECK(device.durable.at(address) == bytes);
         }
+    }
 }
 
-std::vector<Event> write_events(const Device &device)
+std::vector<Event> write_events(const Device& device)
 {
     std::vector<Event> result;
-    for (const auto &event : device.events)
-        if (event.operation == 'w') result.push_back(event);
+    for (const auto& event : device.events)
+    {
+        if (event.operation == 'w')
+        {
+            result.push_back(event);
+        }
+    }
     return result;
 }
 
@@ -253,7 +288,7 @@ void success_and_repetition()
     auto io = bind(device);
     ReplayExecutor executor;
     CHECK(executor.run(io, uuid, domain()));
-    const auto &report = executor.report();
+    const auto& report = executor.report();
     CHECK(report.phase == ReplayPhase::complete && report.replay_durable());
     CHECK(report.preflight_flush_succeeded && report.final_flush_succeeded);
     CHECK(report.planned_actions == 2 && report.revoked_actions == 1 && report.committed_transactions == 2);
@@ -290,15 +325,22 @@ void read_failures()
         device.fail_read = call;
         ReplayExecutor executor;
         CHECK(!executor.run(io, uuid, domain()));
-        const auto &report = executor.report();
+        const auto& report = executor.report();
         CHECK(report.phase == ReplayPhase::failed && report.status.code() == StatusCode::io_error);
         CHECK(!report.replay_durable() && !report.final_flush_succeeded);
         CHECK(device.reads == call && device.flushes == 1);
         CHECK(report.write_attempts == (call == 14 ? 1U : 0U));
         CHECK(report.completed_writes == report.write_attempts);
-        CHECK(report.failed_phase == (call <= 10 ? ReplayPhase::planning :
-                                      call <= 12 ? ReplayPhase::preflight : ReplayPhase::replaying));
-        if (call < 14) CHECK(device.live == initial);
+        CHECK(
+            report.failed_phase
+            == (call <= 10   ? ReplayPhase::planning
+                : call <= 12 ? ReplayPhase::preflight
+                             : ReplayPhase::replaying)
+        );
+        if (call < 14)
+        {
+            CHECK(device.live == initial);
+        }
         CHECK(device.durable == initial);
         journal_unchanged(device, initial);
         const auto operations = device.events.size();
@@ -326,6 +368,7 @@ void read_failures()
 void write_and_flush_failures()
 {
     for (usize call = 1; call <= 2; ++call)
+    {
         for (const usize partial : {usize{0}, usize{1}, usize{511}, usize{512}, usize{1024}})
         {
             Device device;
@@ -337,7 +380,7 @@ void write_and_flush_failures()
             device.failed_write_is_durable = true;
             ReplayExecutor executor;
             CHECK(!executor.run(io, uuid, domain()));
-            const auto &report = executor.report();
+            const auto& report = executor.report();
             CHECK(report.failed_phase == ReplayPhase::replaying && report.write_attempts == call);
             CHECK(report.completed_writes == call - 1 && report.destination_may_have_changed());
             CHECK(!report.replay_durable() && device.writes == call && device.flushes == 1);
@@ -347,6 +390,7 @@ void write_and_flush_failures()
             CHECK(retry.run(io, uuid, domain()));
             CHECK(device.live == expected && device.durable == expected);
         }
+    }
     for (const auto call : {1U, 2U})
     {
         Device device;
@@ -357,7 +401,7 @@ void write_and_flush_failures()
         device.failed_flush_sectors = 1;
         ReplayExecutor executor;
         CHECK(!executor.run(io, uuid, domain()));
-        const auto &report = executor.report();
+        const auto& report = executor.report();
         CHECK(report.failed_phase == (call == 1 ? ReplayPhase::validating : ReplayPhase::flushing));
         CHECK(report.flush_attempts == call && report.completed_flushes == call - 1);
         CHECK(report.write_attempts == (call == 1 ? 0U : 2U));
@@ -391,8 +435,8 @@ void bounds_and_ownership()
     CHECK(!io.write_block(layout.journal_first_block + layout.journal_blocks - 1, block));
     CHECK(!io.write_block(~u64{0}, block));
     CHECK(device.events.empty());
-    for (const auto range : std::array<BlockRange, 6>{{{128, 1}, {127, 2}, {1151, 2}, {1200, 1},
-                                                       {~u64{0} - 1, 4}, {32, 0}}})
+    for (const auto range :
+         std::array<BlockRange, 6>{{{128, 1}, {127, 2}, {1151, 2}, {1200, 1}, {~u64{0} - 1, 4}, {32, 0}}})
     {
         const std::array<BlockRange, 1> denied{range};
         ReplayExecutor executor;
@@ -415,11 +459,17 @@ void bounds_and_ownership()
     ReplayExecutor wrong_identity;
     CHECK(!wrong_identity.run(io, wrong_uuid, domain()) && device.writes == 0);
 
-    for (const auto invalid : std::array<RecoveryLayout, 6>{{
-             {~u64{0}, 1200, 128, 1024, 1024}, {7, ~u64{0}, 128, 1024, 1024},
-             {7, 1200, 1199, 1024, 1024}, {7, 1200, 128, 1023, 1024},
-             {7, 1200, 128, 1024, 512}, {7, 0, 128, 1024, 1024}}})
+    for (const auto invalid : std::array<RecoveryLayout, 6>{
+             {{~u64{0}, 1200, 128, 1024, 1024},
+              {7, ~u64{0}, 128, 1024, 1024},
+              {7, 1200, 1199, 1024, 1024},
+              {7, 1200, 128, 1023, 1024},
+              {7, 1200, 128, 1024, 512},
+              {7, 0, 128, 1024, 1024}}
+         })
+    {
         CHECK(!RecoveryIo::open(device, invalid));
+    }
     for (const auto size : {0U, 513U, 2048U})
     {
         device.reported.block_size = size;
@@ -488,8 +538,13 @@ void replay_order_and_tail()
     for (usize index = 0; index < writes.size(); ++index)
     {
         CHECK(writes[index].sector == sector(layout, 41));
-        CHECK(std::equal(writes[index].bytes.begin(), writes[index].bytes.end(),
-                         std::as_bytes(std::span(ordered[index])).begin()));
+        CHECK(
+            std::equal(
+                writes[index].bytes.begin(),
+                writes[index].bytes.end(),
+                std::as_bytes(std::span(ordered[index])).begin()
+            )
+        );
     }
 
     fixture = golden;
@@ -573,12 +628,18 @@ void high_targets_and_transfer_sizes()
         // exercises full transfers and escape restoration beyond a 1 KiB prefix.
         std::array<std::array<u8, 4096>, 10> grown{};
         for (usize index = 0; index < grown.size(); ++index)
+        {
             std::copy(golden[index].begin(), golden[index].end(), grown[index].begin());
+        }
         put(grown[0], 12, block_size);
         seal(std::span(grown[0]).first(1024), 252, true);
         for (const auto index : {2U, 3U, 7U})
+        {
             for (usize offset = 1024; offset < block_size; ++offset)
+            {
                 grown[index][offset] = static_cast<u8>(offset * 31 + index);
+            }
+        }
         payload_checksum(grown[1], 12, 0xffffffffU, std::span(grown[2]).first(block_size));
         payload_checksum(grown[1], 44, 0xffffffffU, std::span(grown[3]).first(block_size));
         payload_checksum(grown[6], 12, 0, std::span(grown[7]).first(block_size));
@@ -588,15 +649,20 @@ void high_targets_and_transfer_sizes()
             seal(std::span(grown[index]).first(block_size), block_size - 4);
         }
         for (const auto index : {4U, 8U, 9U})
+        {
             seal(std::span(grown[index]).first(block_size), 16);
+        }
         auto mapping = layout;
         mapping.block_size = block_size;
         Device full(golden, mapping);
         for (usize index = 0; index < grown.size(); ++index)
         {
             const u64 journal_block = index == 0 ? 0 : 1008 + (14 + index - 1) % 16;
-            store(full.live, sector(mapping, mapping.journal_first_block + journal_block),
-                  std::as_bytes(std::span(grown[index]).first(block_size)));
+            store(
+                full.live,
+                sector(mapping, mapping.journal_first_block + journal_block),
+                std::as_bytes(std::span(grown[index]).first(block_size))
+            );
         }
         full.durable = full.live;
         const auto full_initial = full.live;
@@ -611,7 +677,10 @@ void high_targets_and_transfer_sizes()
         CHECK(full_run.report().planned_actions == 2 && full_run.report().revoked_actions == 1);
         CHECK(full_run.report().replay_durable() && full.writes == 2 && full.flushes == 2);
         CHECK(full.live == full_expected && full.durable == full_expected);
-        for (const auto &write : write_events(full)) CHECK(write.bytes.size() == block_size);
+        for (const auto& write : write_events(full))
+        {
+            CHECK(write.bytes.size() == block_size);
+        }
         journal_unchanged(full, full_initial, mapping);
 
         fixture = golden;
@@ -645,11 +714,15 @@ void descriptor_uuid_policy()
         seal(internal_fixture[index], 1020);
     }
     const auto strict = Codec::open(golden[0], layout.journal_blocks, uuid);
-    const auto internal = Codec::open(golden[0], layout.journal_blocks, uuid,
-                                      DescriptorUuidPolicy::linux_internal_zero);
+    const auto internal =
+        Codec::open(golden[0], layout.journal_blocks, uuid, DescriptorUuidPolicy::linux_internal_zero);
     CHECK(strict && internal);
     usize visits = 0;
-    auto visit = [&](const Tag &) { ++visits; return Status::success(); };
+    auto visit = [&](const Tag&)
+    {
+        ++visits;
+        return Status::success();
+    };
     CHECK(strict.value().descriptor(golden[1], 0xffffffffU, visit) && visits == 2);
     visits = 0;
     CHECK(!internal.value().descriptor(golden[1], 0xffffffffU, visit) && visits == 0);
@@ -657,8 +730,7 @@ void descriptor_uuid_policy()
     CHECK(internal.value().descriptor(internal_fixture[1], 0xffffffffU, visit) && visits == 2);
     auto wrong_uuid = uuid;
     wrong_uuid[0] ^= 1;
-    CHECK(!Codec::open(golden[0], layout.journal_blocks, wrong_uuid,
-                       DescriptorUuidPolicy::linux_internal_zero));
+    CHECK(!Codec::open(golden[0], layout.journal_blocks, wrong_uuid, DescriptorUuidPolicy::linux_internal_zero));
     CHECK(!Codec::open(golden[0], layout.journal_blocks, uuid, static_cast<DescriptorUuidPolicy>(255)));
     auto wrong_seed = internal_fixture[1];
     const std::array<u8, 16> zero_uuid{};
@@ -695,7 +767,10 @@ void descriptor_uuid_policy()
         {
             auto bad = internal_fixture;
             bad[index] = golden[index];
-            if (foreign) bad[index][28] ^= 1;
+            if (foreign)
+            {
+                bad[index][28] ^= 1;
+            }
             seal(bad[index], 1020);
             Device device(bad);
             const Disk before = device.live;
@@ -714,10 +789,10 @@ void descriptor_uuid_policy()
     }
 }
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
     CHECK(argc == 2);
-    auto *input = std::fopen(argv[1], "rb");
+    auto* input = std::fopen(argv[1], "rb");
     CHECK(input != nullptr);
     CHECK(std::fread(golden.data(), sizeof(Block), golden.size(), input) == golden.size());
     CHECK(std::fgetc(input) == EOF);

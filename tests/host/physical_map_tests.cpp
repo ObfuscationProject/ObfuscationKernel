@@ -1,21 +1,21 @@
 #include "ok/memory/physical_map.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <cstddef>
 
 using namespace ok;
 using namespace ok::memory;
 
-#define CHECK(condition)                                                                                   \
-    do                                                                                                     \
-    {                                                                                                      \
-        if (!static_cast<bool>(condition))                                                                 \
-        {                                                                                                  \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                            \
-            std::abort();                                                                                  \
-        }                                                                                                  \
+#define CHECK(condition)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!static_cast<bool>(condition))                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);                                       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 static void check_map_normalisation()
@@ -55,8 +55,10 @@ static void check_charged_allocation()
     FrameAllocator frames;
     ChargeAccount early;
     CHECK(frames.allocate(early).status().code() == StatusCode::not_initialized);
-    CHECK(frames.initialize(map.usable(), 4096, std::span<std::byte>{storage.data(), need.value() - 1}).code() ==
-          StatusCode::no_memory);
+    CHECK(
+        frames.initialize(map.usable(), 4096, std::span<std::byte>{storage.data(), need.value() - 1}).code()
+        == StatusCode::no_memory
+    );
     CHECK(!frames.initialized());
     CHECK(frames.initialize(map.usable(), 4096, storage).ok());
     CHECK(frames.total_frames() == 128 && frames.free_frames() == 128 && frames.ranges().size() == 2);
@@ -80,7 +82,7 @@ static void check_charged_allocation()
     auto d = frames.allocate(quota);
     CHECK(d && d.value().index == 1 && d.value().generation != b.value().generation);
 
-    auto *descriptor = frames.descriptor(d.value());
+    auto* descriptor = frames.descriptor(d.value());
     CHECK(descriptor && descriptor->generation == d.value().generation && descriptor->references == 0);
     descriptor->references = 7;
     CHECK(frames.index_of(d.value().address).value() == d.value().index);
@@ -93,7 +95,9 @@ static void check_charged_allocation()
     ChargeAccount unlimited;
     usize taken = 0;
     while (frames.allocate(unlimited))
+    {
         ++taken;
+    }
     CHECK(taken == 125 && frames.free_frames() == 0);
     CHECK(frames.allocate(unlimited).status().code() == StatusCode::no_memory);
     CHECK(unlimited.used() == 125);
@@ -107,8 +111,10 @@ static void check_contiguous()
 {
     alignas(8) std::array<std::byte, 1024> storage{};
     FrameAllocator frames;
-    const std::array regions{MemoryRegion{0x1000, 4 * 4096, RegionType::usable},
-                             MemoryRegion{0x10000, 8 * 4096, RegionType::usable}};
+    const std::array regions{
+        MemoryRegion{0x1000, 4 * 4096, RegionType::usable},
+        MemoryRegion{0x10000, 8 * 4096, RegionType::usable}
+    };
     CHECK(frames.initialize(regions, 4096, storage));
     ChargeAccount account;
     auto single = frames.allocate(account);
@@ -131,12 +137,16 @@ static void check_contiguous()
     CHECK(frames.release_contiguous(run.value(), 6, account).code() == StatusCode::invalid_argument);
     CHECK(frames.release_contiguous(run.value(), 2, account) && account.used() == 6 && !frames.live(run.value()));
     CHECK(frames.release_contiguous(run.value(), 2, account).code() == StatusCode::invalid_argument);
-    CHECK(frames.release_contiguous(frames.handle_at(run.value().index + 3).value(), 3, account) && account.used() == 3);
+    CHECK(
+        frames.release_contiguous(frames.handle_at(run.value().index + 3).value(), 3, account) && account.used() == 3
+    );
     // An aligned run skips free frames below the boundary and refuses bad alignments.
     CHECK(frames.allocate_contiguous(2, account, 3 * 4096).status().code() == StatusCode::invalid_argument);
     auto aligned = frames.allocate_contiguous(4, account, 4 * 4096);
     CHECK(aligned && aligned.value().address == 0x10000 && account.used() == 7);
-    CHECK(frames.allocate_contiguous(2, account, 0x10000).status().code() == StatusCode::no_memory && account.used() == 7);
+    CHECK(
+        frames.allocate_contiguous(2, account, 0x10000).status().code() == StatusCode::no_memory && account.used() == 7
+    );
     CHECK(frames.release_contiguous(aligned.value(), 4, account) && account.used() == 3);
 }
 

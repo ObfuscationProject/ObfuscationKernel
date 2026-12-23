@@ -47,7 +47,7 @@ struct FdtMemoryMap
 // records; failure leaves output unchanged. No pointers into blob are retained.
 // The caller must additionally reserve the blob, kernel, stacks, boot archive
 // and page tables, and qualify addresses against the architecture/platform.
-Status parse_fdt_memory(std::span<const std::byte> blob, FdtMemoryMap &output);
+Status parse_fdt_memory(std::span<const std::byte> blob, FdtMemoryMap& output);
 
 struct CpuTopologyMap;
 
@@ -66,7 +66,7 @@ enum class FdtCpuFlavor : u8
 // Failure leaves output unchanged. Nothing is started and no pointer is retained.
 // Without a cpu_on property a PSCI 0.2+ node gets the SMC64 CPU_ON id
 // 0xC4000003; an AArch32 caller must use 0x84000003 instead.
-Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuTopologyMap &output);
+Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuTopologyMap& output);
 
 // Platform power controls described by a complete FDT v17 blob
 // (src/arch/terminal_power.cpp consumes them):
@@ -109,6 +109,6 @@ struct FdtPowerMap
     u64 guts{};
 };
 
-Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap &output);
+Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap& output);
 
 } // namespace ok::boot

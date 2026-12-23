@@ -37,7 +37,7 @@ struct PhysicalFrame
 {
     uptr address{0};
     usize index{0};
-    const FrameAllocator *owner{nullptr};
+    const FrameAllocator* owner{nullptr};
     u64 generation{0};
 };
 
@@ -52,6 +52,7 @@ struct PageDescriptor
     u8 kind{0};
     u8 flags{0};
 };
+
 static_assert(sizeof(PageDescriptor) == 16);
 
 // PageDescriptor::kind values of the owners that share one allocator. An owner
@@ -85,7 +86,7 @@ enum class PageKind : u8
 // Interrupt top halves never allocate (rank frame is below irq_router).
 class FrameAllocator final : private NonCopyable
 {
-  public:
+public:
     struct FrameRange
     {
         uptr base{0};
@@ -96,31 +97,34 @@ class FrameAllocator final : private NonCopyable
     // Storage for `frames` descriptors in `ranges` ranges, with alignment slack.
     [[nodiscard]] static constexpr usize metadata_bytes_for(usize frames, usize ranges)
     {
-        return (frames + 63) / 64 * sizeof(u64) + frames * sizeof(PageDescriptor) + ranges * sizeof(FrameRange) +
-               metadata_alignment - 1;
+        return (frames + 63) / 64 * sizeof(u64) + frames * sizeof(PageDescriptor) + ranges * sizeof(FrameRange)
+               + metadata_alignment - 1;
     }
+
     static constexpr usize metadata_alignment = 8;
     // Exact storage requirement of a region set; fails like initialize() would.
     [[nodiscard]] static Result<usize> metadata_bytes(std::span<const MemoryRegion> regions, usize page_size);
 
     Status initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata);
     Result<PhysicalFrame> allocate();
-    Result<PhysicalFrame> allocate(ChargeAccount &account);
+    Result<PhysicalFrame> allocate(ChargeAccount& account);
     // Physically contiguous frames inside one range. Returns the lowest; the
     // others are the next indices (handle_at). Release them together. A
     // nonzero power-of-two `alignment` also aligns the first frame's address.
-    Result<PhysicalFrame> allocate_contiguous(usize count, ChargeAccount &account, usize alignment = 0);
-    Status release_contiguous(PhysicalFrame first, usize count, ChargeAccount &account);
+    Result<PhysicalFrame> allocate_contiguous(usize count, ChargeAccount& account, usize alignment = 0);
+    Status release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account);
     Status release(PhysicalFrame frame);
-    Status release(PhysicalFrame frame, ChargeAccount &account);
+    Status release(PhysicalFrame frame, ChargeAccount& account);
 
     // Descriptor of a live exact handle; null for a foreign, stale or free handle.
-    [[nodiscard]] PageDescriptor *descriptor(const PhysicalFrame &frame);
-    [[nodiscard]] const PageDescriptor *descriptor(const PhysicalFrame &frame) const;
-    [[nodiscard]] bool live(const PhysicalFrame &frame) const
+    [[nodiscard]] PageDescriptor* descriptor(const PhysicalFrame& frame);
+    [[nodiscard]] const PageDescriptor* descriptor(const PhysicalFrame& frame) const;
+
+    [[nodiscard]] bool live(const PhysicalFrame& frame) const
     {
         return descriptor(frame) != nullptr;
     }
+
     // The current handle of an allocated frame.
     [[nodiscard]] Result<PhysicalFrame> handle_at(usize index) const;
     [[nodiscard]] Result<usize> index_of(uptr address) const;
@@ -129,35 +133,40 @@ class FrameAllocator final : private NonCopyable
     {
         return frame_count_ != 0;
     }
+
     [[nodiscard]] usize page_size() const
     {
         return page_size_;
     }
+
     [[nodiscard]] usize total_frames() const
     {
         return frame_count_;
     }
+
     [[nodiscard]] usize free_frames() const
     {
         return frame_count_ - used_count_.load(std::memory_order_relaxed);
     }
+
     [[nodiscard]] usize used_frames() const
     {
         return used_count_.load(std::memory_order_relaxed);
     }
+
     [[nodiscard]] std::span<const FrameRange> ranges() const
     {
         return ranges_;
     }
 
-  private:
+private:
     using Lock = smp::FineLock<smp::LockRank::frame>;
     using Guard = Lock::Guard;
 
     [[nodiscard]] bool used(usize index) const;
     void mark(usize index, bool value);
     [[nodiscard]] uptr address_for(usize index) const;
-    [[nodiscard]] bool exact(const PhysicalFrame &frame) const;
+    [[nodiscard]] bool exact(const PhysicalFrame& frame) const;
     PhysicalFrame take(usize index);
     // The caller holds lock_.
     Result<PhysicalFrame> allocate_locked();
@@ -177,9 +186,12 @@ class FrameAllocator final : private NonCopyable
 };
 
 // Caller-owned metadata storage for a region set with a known bound.
-template <usize Frames, usize Ranges = 1> struct FrameMetadataStorage
+template <usize Frames, usize Ranges = 1>
+struct FrameMetadataStorage
 {
-    alignas(FrameAllocator::metadata_alignment) std::array<std::byte, FrameAllocator::metadata_bytes_for(Frames, Ranges)> bytes{};
+    alignas(
+        FrameAllocator::metadata_alignment
+    ) std::array<std::byte, FrameAllocator::metadata_bytes_for(Frames, Ranges)> bytes{};
 };
 
 } // namespace ok::memory

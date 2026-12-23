@@ -1,4 +1,5 @@
 #include "ok/arch/clock.hpp"
+
 #include "clock_counter.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -42,7 +43,9 @@ Status clock_failure{Status::not_initialized("platform clock is not initialized"
 void fail_clock(Status reason) noexcept
 {
     if (clock_invalidating.test_and_set(std::memory_order_acq_rel))
+    {
         return;
+    }
     clock_failure = reason;
     clock_invalidated.store(true, std::memory_order_release);
 }
@@ -51,16 +54,19 @@ void fail_clock(Status reason) noexcept
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static void out8(u16 port, u8 value)
     {
         asm volatile("outb %0, %1" : : "a"(value), "Nd"(port) : "memory");
     }
+
     static u8 in8(u16 port)
     {
         u8 value;
         asm volatile("inb %1, %0" : "=a"(value) : "Nd"(port) : "memory");
         return value;
     }
+
     static u64 read()
     {
 #if defined(OK_ARCH_TARGET_X86_64)
@@ -76,6 +82,7 @@ struct PlatformClock
         return (u64{high} << 32) | low;
 #endif
     }
+
     // One latched read of PIT channel 2 between two TSC samples: the count
     // was latched at some point inside the bracket.
     struct PitRead
@@ -83,6 +90,7 @@ struct PlatformClock
         u64 before{}, after{};
         u16 count{};
     };
+
     static PitRead pit_read()
     {
         PitRead sample{};
@@ -94,25 +102,33 @@ struct PlatformClock
         sample.count = static_cast<u16>(low | (u16{high} << 8));
         return sample;
     }
+
     // The tightest bracket of a few consecutive reads, so a vCPU or SMI
     // stall during one read does not move the estimate.
     static PitRead tight_read()
     {
         auto best = pit_read();
         for (unsigned i = 1; i < 8; ++i)
+        {
             if (const auto next = pit_read(); next.after - next.before < best.after - best.before)
+            {
                 best = next;
+            }
+        }
         return best;
     }
+
     static Result<u64> frequency()
     {
         u32 a = 1, b, c, d;
         asm volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d) : : "memory");
         if ((d & (1u << 4)) == 0)
+        {
             return Status::unsupported("PC monotonic clock requires TSC");
+        }
         constexpr u64 pit_frequency = 1193182;
-        constexpr u32 window = 238636;     // About 200 ms at the PIT input rate.
-        constexpr u64 wrap_ticks = 65536;  // Mode 0 keeps counting down through zero.
+        constexpr u32 window = 238636;    // About 200 ms at the PIT input rate.
+        constexpr u64 wrap_ticks = 65536; // Mode 0 keeps counting down through zero.
         const auto saved = in8(0x61);
         // Gate on, speaker off; the count free-runs from 0xffff.
         out8(0x61, static_cast<u8>((saved & ~u8{2}) | 1));
@@ -154,11 +170,15 @@ struct PlatformClock
             const u64 start_mid = start.before + (start.after - start.before) / 2;
             const u64 end_mid = end.before + (end.after - end.before) / 2;
             if (end_mid <= start_mid || !elapsed || end_mid - start_mid > (~u64{0}) / pit_frequency)
+            {
                 continue;
+            }
             const u64 cycles = end_mid - start_mid;
             // A gap of 3/4 of a wrap or more may have hidden one.
             if (widest_gap * 4 * window >= cycles * 3 * wrap_ticks)
+            {
                 continue;
+            }
             out8(0x61, saved);
             return cycles * pit_frequency / elapsed;
         }
@@ -170,12 +190,14 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static u64 read()
     {
         u64 counter;
         asm volatile("isb; mrs %0, cntvct_el0" : "=r"(counter) : : "memory");
         return counter;
     }
+
     static Result<u64> frequency()
     {
         u64 value;
@@ -187,12 +209,14 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static u64 read()
     {
         u32 low, high;
         asm volatile("isb; mrrc p15, 0, %0, %1, c14" : "=r"(low), "=r"(high) : : "memory");
         return (u64{high} << 32) | low; // CNTPCT, not the optional PMU counter.
     }
+
     static Result<u64> frequency()
     {
         u32 value;
@@ -204,10 +228,11 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static u64 read()
     {
         // QEMU virt CLINT/ACLINT mtime. RV32 needs a stable split-word read.
-        auto *counter = reinterpret_cast<volatile u32 *>(uptr{0x0200bff8});
+        auto* counter = reinterpret_cast<volatile u32*>(uptr{0x0200bff8});
         u32 high, low, checked;
         do
         {
@@ -217,6 +242,7 @@ struct PlatformClock
         } while (high != checked);
         return (u64{high} << 32) | low;
     }
+
     static Result<u64> frequency()
     {
         // QEMU virt's /cpus/timebase-frequency, also used by native preemption.
@@ -227,12 +253,14 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static u64 read()
     {
         u64 counter, cpu;
         asm volatile("rdtime.d %0, %1" : "=r"(counter), "=r"(cpu) : : "memory");
         return counter;
     }
+
     static Result<u64> frequency()
     {
         u64 base, ratio, index = 4;
@@ -243,7 +271,9 @@ struct PlatformClock
         const auto numerator = ratio & 0xffff;
         base &= 0xffffffff;
         if (!base || !numerator || !denominator)
+        {
             return Status::unsupported("LoongArch constant-clock frequency is unavailable");
+        }
         return base * numerator / denominator;
     }
 };
@@ -251,36 +281,48 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 32;
+
     static u64 read()
     {
         u32 counter;
         asm volatile("mfc0 %0, $9" : "=r"(counter));
         return counter;
     }
+
     static u8 rtc(u8 index)
     {
         // Malta GT64120 PCI I/O aperture, uncached KSEG1, byte-wide ISA RTC.
         constexpr uptr io = static_cast<uptr>(static_cast<__INTPTR_TYPE__>(-1207959552LL)); // 0xb8000000
-        *reinterpret_cast<volatile u8 *>(io + 0x70) = index;
+        *reinterpret_cast<volatile u8*>(io + 0x70) = index;
         asm volatile("sync" : : : "memory");
-        return *reinterpret_cast<volatile u8 *>(io + 0x71);
+        return *reinterpret_cast<volatile u8*>(io + 0x71);
     }
+
     static bool wait_update(bool active)
     {
         for (u32 attempt = 0; attempt < 100000000; ++attempt)
+        {
             if (((rtc(0x0a) & 0x80) != 0) == active)
+            {
                 return true;
+            }
+        }
         return false;
     }
+
     static Result<u64> frequency()
     {
         // Two rising UIP edges delimit one RTC second independently of Count
         // frequency. Do not alter the RTC or assume Count is CPU clock / 2.
         if ((rtc(0x0b) & 0x80) != 0 || !wait_update(false) || !wait_update(true))
+        {
             return Status::io_error("Malta RTC reference is unavailable");
+        }
         const auto first = static_cast<u32>(read());
         if (!wait_update(false) || !wait_update(true))
+        {
             return Status::io_error("Malta RTC reference did not advance");
+        }
         const auto second = static_cast<u32>(read());
         return u64{static_cast<u32>(second - first)};
     }
@@ -289,16 +331,20 @@ struct PlatformClock
 struct PlatformClock
 {
     static constexpr unsigned width = 64;
+
     static u64 read()
     {
         u32 high, low, checked;
         do
         {
             asm volatile("mfspr %0, 269; mfspr %1, 268; mfspr %2, 269"
-                         : "=r"(high), "=r"(low), "=r"(checked) : : "memory");
+                         : "=r"(high), "=r"(low), "=r"(checked)
+                         :
+                         : "memory");
         } while (high != checked);
         return (u64{high} << 32) | low;
     }
+
     static Result<u64> frequency()
     {
         // QEMU ppce500 /cpus/PowerPC,8544@0/timebase-frequency. This is a
@@ -316,32 +362,49 @@ Status initialize_clock()
 {
     const smp::RankedSpinLock<smp::LockRank::monotonic_clock>::Guard guard(clock_lock);
     if (invalidated())
+    {
         return clock_failure;
+    }
     if (clock_state.initialized())
+    {
         return Status::success();
+    }
     if (clock_attempted)
+    {
         return clock_failure;
+    }
     clock_attempted = true;
     auto frequency = PlatformClock::frequency();
     if (!frequency)
+    {
         return clock_failure = frequency.status();
+    }
     return clock_failure = clock_state.initialize(frequency.value(), PlatformClock::read(), PlatformClock::width);
 }
 
 Result<u64> monotonic_nanoseconds()
 {
     if (invalidated())
+    {
         return clock_failure;
+    }
     if (!clock_state.initialized())
+    {
         return clock_failure;
-    auto sample = [] {
+    }
+    auto sample = []
+    {
         auto result = clock_state.sample(PlatformClock::read());
         if (!result)
+        {
             fail_clock(result.status());
+        }
         return result;
     };
     if constexpr (lock_free_samples)
+    {
         return sample();
+    }
     const smp::RankedSpinLock<smp::LockRank::monotonic_clock>::Guard guard(clock_lock);
     return sample();
 }
@@ -350,7 +413,9 @@ Result<time::MonotonicPoint> monotonic_sample()
 {
     auto value = monotonic_nanoseconds();
     if (!value)
+    {
         return value.status();
+    }
     // There is exactly one successful counter epoch per boot; no restart API.
     return time::MonotonicPoint{value.value(), 1};
 }

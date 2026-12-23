@@ -1,22 +1,25 @@
 #pragma once
 #include "ok/arch/execution.hpp"
+#include "ok/core/fixed.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
-#include "ok/sched/raw_pty_transport.hpp"
+#include "ok/memory/memory.hpp"
+#include "ok/net/tcp_stream_handle.hpp"
 #include "ok/sched/desktop_objects.hpp"
 #include "ok/sched/module_file_handle.hpp"
-#include "ok/net/tcp_stream_handle.hpp"
-#include "ok/core/fixed.hpp"
-#include "ok/memory/memory.hpp"
+#include "ok/sched/raw_pty_transport.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/user/native_mapping_pages.hpp"
 #include "ok/user/native_shared_file_handle.hpp"
-#include "ok/smp/gate.hpp"
+
 #include <array>
 #include <atomic>
+
 namespace ok::fs
 {
 class Node;
-}
+} // namespace ok::fs
+
 namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
@@ -57,19 +60,27 @@ inline constexpr usize max_unix_endpoints = 128;
 // The cap of listen()'s backlog. A queued connection holds two of the 128
 // stream buffers, so one listener that never accepts takes a quarter of them.
 inline constexpr usize max_unix_backlog = 16;
+
 struct UnixEndpointHandle
 {
     u16 slot{invalid_description};
     u64 generation{};
-    [[nodiscard]] explicit operator bool() const { return slot < max_unix_endpoints && generation; }
-    bool operator==(const UnixEndpointHandle &) const = default;
+
+    [[nodiscard]] explicit operator bool() const
+    {
+        return slot < max_unix_endpoints && generation;
+    }
+
+    bool operator==(const UnixEndpointHandle&) const = default;
 };
+
 struct UnixPeerCredentials
 {
     u64 pid{};
     u32 uid{}, gid{};
-    bool operator==(const UnixPeerCredentials &) const = default;
+    bool operator==(const UnixPeerCredentials&) const = default;
 };
+
 struct UnixSocketReadiness
 {
     bool listening{}, readable{}, writable{}, hangup{}, error{};
@@ -108,13 +119,13 @@ struct OpenFileDescription
     // A kernel control attribute this description opened; writes to a
     // cpu_online one go to the CPU hotplug service (docs/modules/sysfs.md).
     fs::ControlNode control{};
-    UnixEndpointHandle unix_endpoint{}; // One pathname endpoint owner per canonical OFD.
-    u32 native_udp_handle{0}; // Zero is not a UDP socket; final OFD release retires the handle.
+    UnixEndpointHandle unix_endpoint{};       // One pathname endpoint owner per canonical OFD.
+    u32 native_udp_handle{0};                 // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
-    DesktopHandle desktop{}; // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
+    DesktopHandle desktop{};        // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
-    fs::Node *node{nullptr};
+    fs::Node* node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};
 };
@@ -133,51 +144,57 @@ struct ResourceDrainReport
 
 class FileDescriptorTable final
 {
-  public:
+public:
     using FdLike = i32;
     // Legacy metadata helpers cannot release or copy scheduler-owned descriptions.
     Status open_slot(FdLike fd);
     Status close_slot(FdLike fd);
-    Status clone_from(const FileDescriptorTable &source);
+    Status clone_from(const FileDescriptorTable& source);
     [[nodiscard]] bool contains(FdLike fd) const;
     [[nodiscard]] usize open_count() const;
-    [[nodiscard]] FileDescriptor *entry(FdLike fd)
+
+    [[nodiscard]] FileDescriptor* entry(FdLike fd)
     {
         return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
     }
-    [[nodiscard]] const FileDescriptor *entry(FdLike fd) const
+
+    [[nodiscard]] const FileDescriptor* entry(FdLike fd) const
     {
         return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
     }
-    [[nodiscard]] auto &entries()
-    {
-        return entries_;
-    }
-    [[nodiscard]] const auto &entries() const
+
+    [[nodiscard]] auto& entries()
     {
         return entries_;
     }
 
-  private:
+    [[nodiscard]] const auto& entries() const
+    {
+        return entries_;
+    }
+
+private:
     std::array<FileDescriptor, max_process_fds> entries_{};
 };
 
 class MemoryMap final
 {
-  public:
+public:
     Status add_area(memory::VmArea area);
-    Status clone_from(const MemoryMap &source);
+    Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
     [[nodiscard]] bool contains(uptr address, usize length) const;
     [[nodiscard]] bool allows_user_access(uptr address, usize length, usize permissions) const;
     [[nodiscard]] Status require_user_access(uptr address, usize length, usize permissions) const;
+
     [[nodiscard]] usize area_count() const
     {
         return areas_.size();
     }
-    [[nodiscard]] const memory::VmArea *area(usize index) const;
 
-  private:
+    [[nodiscard]] const memory::VmArea* area(usize index) const;
+
+private:
     StaticVector<memory::VmArea, max_memory_areas> areas_;
 };
 
@@ -214,23 +231,29 @@ struct MemoryLimits
     MemoryLimit data{};
 
     // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2, RLIMIT_AS 9.
-    [[nodiscard]] MemoryLimit *find(uptr resource)
+    [[nodiscard]] MemoryLimit* find(uptr resource)
     {
         return resource == 9 ? &address_space : resource == 2 ? &data : nullptr;
     }
+
     [[nodiscard]] Status admit(usize pages, usize page_size) const
     {
         return pages > address_space.current / page_size ? Status::no_memory("process address-space quota exceeded")
                                                          : Status::success();
     }
+
     // Errno-style result. Lowering below current usage is allowed (growth then
     // fails); only a privileged caller may raise a maximum.
-    static i64 update(MemoryLimit &limit, MemoryLimit requested, bool privileged)
+    static i64 update(MemoryLimit& limit, MemoryLimit requested, bool privileged)
     {
         if (requested.current > requested.maximum)
+        {
             return -22;
+        }
         if (requested.maximum > limit.maximum && !privileged)
+        {
             return -1;
+        }
         limit = requested;
         return 0;
     }
@@ -254,49 +277,74 @@ struct MemoryLimits
 // gate is held: a copy takes the sequence and `dead`, and a fresh gate.
 class AddressSpaceGate final
 {
-  public:
+public:
     constexpr AddressSpaceGate() noexcept = default;
-    AddressSpaceGate(const AddressSpaceGate &other) noexcept
-        : space_sequence(other.space_sequence.load(std::memory_order_relaxed)),
-          translation_sequence(other.translation_sequence.load(std::memory_order_relaxed)), dead(other.dead)
+
+    AddressSpaceGate(const AddressSpaceGate& other) noexcept
+        : space_sequence(other.space_sequence.load(std::memory_order_relaxed))
+        , translation_sequence(other.translation_sequence.load(std::memory_order_relaxed))
+        , dead(other.dead)
     {
     }
-    AddressSpaceGate &operator=(const AddressSpaceGate &other) noexcept
+
+    AddressSpaceGate& operator=(const AddressSpaceGate& other) noexcept
     {
         if (this != &other)
         {
             space_sequence.store(other.space_sequence.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            translation_sequence.store(other.translation_sequence.load(std::memory_order_relaxed),
-                                       std::memory_order_relaxed);
+            translation_sequence.store(
+                other.translation_sequence.load(std::memory_order_relaxed),
+                std::memory_order_relaxed
+            );
             dead = other.dead;
         }
         return *this;
     }
 
-    [[nodiscard]] Status enter() noexcept { return gate_.enter(); }
-    void leave() noexcept { gate_.leave(); }
-    [[nodiscard]] bool owned_by_current_cpu() const noexcept { return gate_.owned_by_current_cpu(); }
-    [[nodiscard]] bool held() const noexcept { return gate_.held(); }
+    [[nodiscard]] Status enter() noexcept
+    {
+        return gate_.enter();
+    }
+
+    void leave() noexcept
+    {
+        gate_.leave();
+    }
+
+    [[nodiscard]] bool owned_by_current_cpu() const noexcept
+    {
+        return gate_.owned_by_current_cpu();
+    }
+
+    [[nodiscard]] bool held() const noexcept
+    {
+        return gate_.held();
+    }
 
     // Holds the gate for a scope unless this CPU holds it already (a nested
     // user-access resolution inside a held stretch).
     class Hold final
     {
-      public:
-        explicit Hold(AddressSpaceGate &gate) noexcept
-            : gate_(gate), entered_(!gate.owned_by_current_cpu() && gate.enter().ok())
+    public:
+        explicit Hold(AddressSpaceGate& gate) noexcept
+            : gate_(gate)
+            , entered_(!gate.owned_by_current_cpu() && gate.enter().ok())
         {
         }
+
         ~Hold()
         {
             if (entered_)
+            {
                 gate_.leave();
+            }
         }
-        Hold(const Hold &) = delete;
-        Hold &operator=(const Hold &) = delete;
 
-      private:
-        AddressSpaceGate &gate_;
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+
+    private:
+        AddressSpaceGate& gate_;
         bool entered_;
     };
 
@@ -304,15 +352,14 @@ class AddressSpaceGate final
     // only the holder writes, with a load and a store.
     void translations_changed() noexcept
     {
-        translation_sequence.store(translation_sequence.load(std::memory_order_relaxed) + 1,
-                                   std::memory_order_release);
+        translation_sequence.store(translation_sequence.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
 
     std::atomic<u32> space_sequence{};
     std::atomic<u32> translation_sequence{};
     bool dead{};
 
-  private:
+private:
     smp::ServingGate<smp::LockRank::mm> gate_{};
 };
 
@@ -325,21 +372,36 @@ class AddressSpaceGate final
 // (fork, the record's initialization) gives the copy a fresh, free lock.
 class FilesLock final
 {
-  public:
+public:
     using Lock = smp::RankedSpinLock<smp::LockRank::files>;
     constexpr FilesLock() noexcept = default;
-    FilesLock(const FilesLock &) noexcept {}
-    FilesLock &operator=(const FilesLock &) noexcept { return *this; }
-    [[nodiscard]] Lock &lock() noexcept { return lock_; }
-    [[nodiscard]] bool owned_by_current_cpu() const noexcept { return lock_.owned_by_current_cpu(); }
 
-  private:
+    FilesLock(const FilesLock&) noexcept
+    {
+    }
+
+    FilesLock& operator=(const FilesLock&) noexcept
+    {
+        return *this;
+    }
+
+    [[nodiscard]] Lock& lock() noexcept
+    {
+        return lock_;
+    }
+
+    [[nodiscard]] bool owned_by_current_cpu() const noexcept
+    {
+        return lock_.owned_by_current_cpu();
+    }
+
+private:
     Lock lock_{};
 };
 
 struct ProcessResources
 {
-    usize unix_receive_operations{}; // Prepared UNIX receives/accepts prevent resource retirement.
+    usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
     arch::execution::AddressSpace native_space{};
@@ -348,7 +410,7 @@ struct ProcessResources
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
     FixedString<96> cwd{"/"};
-    fs::Node *cwd_node{nullptr};
+    fs::Node* cwd_node{nullptr};
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
@@ -361,10 +423,10 @@ struct ProcessResources
 };
 
 // The mm holder publishes a new handle (seqcount writer).
-inline void publish_native_space(ProcessResources &resources, const arch::execution::AddressSpace &space) noexcept
+inline void publish_native_space(ProcessResources& resources, const arch::execution::AddressSpace& space) noexcept
 {
     smp::check_held(resources.mm, "publish_native_space");
-    auto &sequence = resources.mm.space_sequence;
+    auto& sequence = resources.mm.space_sequence;
     const auto start = sequence.load(std::memory_order_relaxed);
     sequence.store(start + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
@@ -375,19 +437,22 @@ inline void publish_native_space(ProcessResources &resources, const arch::execut
 }
 
 // A consistent copy of the handle without the gate (seqcount reader).
-[[nodiscard]] inline arch::execution::AddressSpace read_native_space(const ProcessResources &resources) noexcept
+[[nodiscard]] inline arch::execution::AddressSpace read_native_space(const ProcessResources& resources) noexcept
 {
-    auto &space = const_cast<arch::execution::AddressSpace &>(resources.native_space);
+    auto& space = const_cast<arch::execution::AddressSpace&>(resources.native_space);
     for (;;)
     {
         const auto before = resources.mm.space_sequence.load(std::memory_order_acquire);
         const arch::execution::AddressSpace copy{
             std::atomic_ref<uptr>{space.root}.load(std::memory_order_relaxed),
             std::atomic_ref<u32>{space.slot}.load(std::memory_order_relaxed),
-            std::atomic_ref<u32>{space.generation}.load(std::memory_order_relaxed)};
+            std::atomic_ref<u32>{space.generation}.load(std::memory_order_relaxed)
+        };
         std::atomic_thread_fence(std::memory_order_acquire);
         if ((before & 1) == 0 && resources.mm.space_sequence.load(std::memory_order_relaxed) == before)
+        {
             return copy;
+        }
         arch::ArchOperations::spin_pause();
     }
 }
@@ -403,12 +468,14 @@ static_assert(system_unix_endpoints == system_process_pipes && system_open_descr
 inline constexpr usize pipe_capacity = 4096;
 inline constexpr usize max_unix_rights = 8;
 inline constexpr usize max_unix_records = 8;
+
 struct UnixRightsRecord
 {
     bool used{};
     usize start{}, end{}, count{};
     std::array<u16, max_unix_rights> descriptions{};
 };
+
 // A pipe or AF_UNIX stream buffer. Ring, counts, revision and rights records
 // are changed under the scheduler's per-pipe `pipe` lock (rank pipe).
 // `readers`/`writers` count the referenced open descriptions that read from

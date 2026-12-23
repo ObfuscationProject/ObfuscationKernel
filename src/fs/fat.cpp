@@ -59,7 +59,9 @@ Status copy_sector(std::span<std::byte> out, std::span<const std::byte> in)
 Status FatVolume::mount(std::span<const std::byte> image)
 {
     if (mounted_)
+    {
         return Status::busy("FAT volume already mounted");
+    }
     if (image.size() < fat_boot_sector_size)
     {
         return Status::invalid_argument("short FAT image");
@@ -70,17 +72,21 @@ Status FatVolume::mount(std::span<const std::byte> image)
     }
 
     if (info_.total_sectors > image.size() / fat_boot_sector_size)
+    {
         return Status::invalid_argument("FAT volume exceeds image");
+    }
     image_ = image;
     device_ = nullptr;
     mounted_ = true;
     return Status::success();
 }
 
-Status FatVolume::mount(driver::BlockDevice &device)
+Status FatVolume::mount(driver::BlockDevice& device)
 {
     if (mounted_)
+    {
         return Status::busy("FAT volume already mounted");
+    }
     const auto geometry = device.geometry();
     if (geometry.block_size != driver::block_sector_size)
     {
@@ -102,7 +108,9 @@ Status FatVolume::mount(driver::BlockDevice &device)
     }
 
     if (info_.total_sectors > geometry.block_count)
+    {
         return Status::invalid_argument("FAT volume exceeds block device");
+    }
     image_ = {};
     device_ = &device;
     mounted_ = true;
@@ -139,9 +147,9 @@ Status FatVolume::parse_fat32(std::span<const std::byte> sector)
     const auto sectors_per_fat32 = read_le32(sector, 0x24);
     const auto root_cluster = read_le32(sector, 0x2c);
 
-    if (bytes_per_sector != fat_boot_sector_size || !valid_power_of_two(sectors_per_cluster) || reserved == 0 ||
-        (fats != 1 && fats != 2) || root_entries != 0 || sectors_per_fat16 != 0 || sectors_per_fat32 == 0 ||
-        root_cluster < 2)
+    if (bytes_per_sector != fat_boot_sector_size || !valid_power_of_two(sectors_per_cluster) || reserved == 0
+        || (fats != 1 && fats != 2) || root_entries != 0 || sectors_per_fat16 != 0 || sectors_per_fat32 == 0
+        || root_cluster < 2)
     {
         return Status::invalid_argument("bad FAT32 fields");
     }
@@ -153,9 +161,12 @@ Status FatVolume::parse_fat32(std::span<const std::byte> sector)
 
     const u64 heap = reserved + static_cast<u64>(fats) * sectors_per_fat32;
     const u64 clusters = (total_sectors - heap) / sectors_per_cluster;
-    if (!clusters || clusters > 0x0fffffedu || static_cast<u64>(root_cluster) >= clusters + 2 ||
-        clusters + 2 > static_cast<u64>(sectors_per_fat32) * bytes_per_sector / 4 || total16 || read_le16(sector, 0x2a))
+    if (!clusters || clusters > 0x0fffffedu || static_cast<u64>(root_cluster) >= clusters + 2
+        || clusters + 2 > static_cast<u64>(sectors_per_fat32) * bytes_per_sector / 4 || total16
+        || read_le16(sector, 0x2a))
+    {
         return Status::invalid_argument("invalid FAT32 cluster geometry");
+    }
     info_ = FatMountInfo{};
     info_.variant = FatVariant::fat32;
     info_.bytes_per_sector = bytes_per_sector;
@@ -169,7 +180,7 @@ Status FatVolume::parse_fat32(std::span<const std::byte> sector)
     info_.cluster_count = static_cast<u32>((total_sectors - info_.cluster_heap_offset) / sectors_per_cluster);
     info_.root_cluster = root_cluster;
 
-    const auto *label = reinterpret_cast<const char *>(sector.data() + 0x47);
+    const auto* label = reinterpret_cast<const char*>(sector.data() + 0x47);
     usize label_size = 0;
     while (label_size < 11 && label[label_size] != '\0' && label[label_size] != ' ')
     {
@@ -191,18 +202,18 @@ Status FatVolume::parse_exfat(std::span<const std::byte> sector)
     const auto sectors_per_cluster_shift = std::to_integer<u8>(sector[0x6d]);
     const auto fats = std::to_integer<u8>(sector[0x6e]);
 
-    if (bytes_per_sector_shift != 9 || sectors_per_cluster_shift > 16 || (fats != 1 && fats != 2) || fat_offset == 0 ||
-        fat_length == 0 || cluster_heap_offset == 0 || cluster_count == 0 || root_cluster < 2 || total_sectors == 0)
+    if (bytes_per_sector_shift != 9 || sectors_per_cluster_shift > 16 || (fats != 1 && fats != 2) || fat_offset == 0
+        || fat_length == 0 || cluster_heap_offset == 0 || cluster_count == 0 || root_cluster < 2 || total_sectors == 0)
     {
         return Status::invalid_argument("bad exFAT fields");
     }
 
     const auto bytes_per_sector = 1u << bytes_per_sector_shift;
     const auto sectors_per_cluster = 1u << sectors_per_cluster_shift;
-    if (cluster_count > 0xfffffff5u || static_cast<u64>(root_cluster) >= static_cast<u64>(cluster_count) + 2 ||
-        fat_offset < 24 || fat_offset + static_cast<u64>(fat_length) * fats > cluster_heap_offset ||
-        static_cast<u64>(cluster_count) + 2 > static_cast<u64>(fat_length) * bytes_per_sector / 4 ||
-        cluster_heap_offset + static_cast<u64>(cluster_count) * sectors_per_cluster > total_sectors)
+    if (cluster_count > 0xfffffff5u || static_cast<u64>(root_cluster) >= static_cast<u64>(cluster_count) + 2
+        || fat_offset < 24 || fat_offset + static_cast<u64>(fat_length) * fats > cluster_heap_offset
+        || static_cast<u64>(cluster_count) + 2 > static_cast<u64>(fat_length) * bytes_per_sector / 4
+        || cluster_heap_offset + static_cast<u64>(cluster_count) * sectors_per_cluster > total_sectors)
     {
         return Status::invalid_argument("bad exFAT cluster heap");
     }
@@ -243,7 +254,9 @@ Status FatVolume::read_sector(u64 sector, std::span<std::byte> out) const
         return Status::invalid_argument("bad FAT read size");
     }
     if (sector >= info_.total_sectors)
+    {
         return Status::invalid_argument("FAT sector outside volume");
+    }
     if (device_ != nullptr)
     {
         return device_->read_blocks(sector, out);

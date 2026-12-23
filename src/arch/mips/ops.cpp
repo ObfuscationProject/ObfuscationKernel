@@ -53,7 +53,9 @@ void NativeInstructions<Architecture::mips>::restore_interrupts(uptr saved) noex
 {
 #if defined(OK_KERNEL_FREESTANDING) && defined(__mips__)
     if ((saved & 1) != 0) // Status.IE
+    {
         asm volatile("ei\n\tehb" ::: "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

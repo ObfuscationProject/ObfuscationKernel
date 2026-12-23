@@ -1,6 +1,6 @@
 #pragma once
-#include "ok/user/native_poll.hpp"
 #include "ok/sched/resources.hpp"
+#include "ok/user/native_poll.hpp"
 
 namespace ok::user::native
 {
@@ -14,6 +14,7 @@ struct SelectSets
     usize count{};
     u8 word_bytes{};
 };
+
 struct SelectRequest
 {
     SelectSets sets{};
@@ -21,5 +22,6 @@ struct SelectRequest
     // descriptors, Linux provider policy and set-output representation.
     PollRequest readiness{};
 };
-i64 begin_select(Kernel &kernel, sched::ProcessId pid, const SelectRequest &request, bool &complete);
+
+i64 begin_select(Kernel& kernel, sched::ProcessId pid, const SelectRequest& request, bool& complete);
 } // namespace ok::user::native

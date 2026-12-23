@@ -63,7 +63,9 @@ void NativeInstructions<Architecture::loongarch64>::restore_interrupts(uptr save
 #if defined(OK_KERNEL_FREESTANDING) && defined(__loongarch__)
     uptr crmd = saved & 4; // CRMD.IE
     if (crmd != 0)
+    {
         asm volatile("csrxchg %0, %1, 0x0" : "+r"(crmd) : "q"(uptr{4}) : "memory");
+    }
 #else
     static_cast<void>(saved);
 #endif

@@ -6,7 +6,7 @@
 namespace ok
 {
 class Kernel;
-}
+} // namespace ok
 
 namespace ok::user::native
 {
@@ -18,7 +18,6 @@ namespace ok::user::native
 // step's resume chain hands the woken writer its stored result when it
 // dispatches the call again, so the re-dispatch never reaches this route and
 // never reads the user buffer again.
-i64 cpu_control_write(Kernel &kernel, sched::ProcessId pid, u16 cpu, uptr buffer, usize count, bool &complete);
-i64 cpu_control_writev(Kernel &kernel, sched::ProcessId pid, u16 cpu, uptr vectors, usize vector_count,
-                       bool &complete);
+i64 cpu_control_write(Kernel& kernel, sched::ProcessId pid, u16 cpu, uptr buffer, usize count, bool& complete);
+i64 cpu_control_writev(Kernel& kernel, sched::ProcessId pid, u16 cpu, uptr vectors, usize vector_count, bool& complete);
 } // namespace ok::user::native

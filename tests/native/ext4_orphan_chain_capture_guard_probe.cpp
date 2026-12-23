@@ -1,4 +1,5 @@
 #include <ok/fs/ext4/recovery.hpp>
+
 #include <type_traits>
 
 using CaptureRegistry = ok::block::BlockSessions<1>;
@@ -10,20 +11,38 @@ static_assert(!std::is_copy_constructible_v<CaptureGuard> && !std::is_move_const
 
 // The caller owns large capture/scratch objects; a Guard never survives its
 // synchronous call or authorizes writer dispatch. This probe performs no I/O.
-extern "C" ok::Status ext4_orphan_chain_capture_guard_probe(GuardedCapture &capture,
-    CaptureSession &session, ok::fs::Ext4OrphanChainCaptureStorage &storage,
-    ok::fs::Ext4OrphanDirectoryQualifiedReclaimScratch &scratch,
-    ok::fs::Ext4OrphanDirectoryQualifiedReclaimPlan &plan)
+extern "C" ok::Status ext4_orphan_chain_capture_guard_probe(
+    GuardedCapture& capture,
+    CaptureSession& session,
+    ok::fs::Ext4OrphanChainCaptureStorage& storage,
+    ok::fs::Ext4OrphanDirectoryQualifiedReclaimScratch& scratch,
+    ok::fs::Ext4OrphanDirectoryQualifiedReclaimPlan& plan
+)
 {
     {
         CaptureGuard guard;
-        if (auto status = guard.reserve_opening(session); !status) return status;
-        if (auto status = capture.capture(session, storage, scratch, guard); !status) return status;
-        if (auto status = guard.close(session); !status) return status;
+        if (auto status = guard.reserve_opening(session); !status)
+        {
+            return status;
+        }
+        if (auto status = capture.capture(session, storage, scratch, guard); !status)
+        {
+            return status;
+        }
+        if (auto status = guard.close(session); !status)
+        {
+            return status;
+        }
     }
     CaptureGuard guard;
-    if (auto status = guard.reserve_opening(session); !status) return status;
-    const auto &report = capture.report();
-    if (auto status = capture.plan_head(report.head, report.generation, plan, guard); !status) return status;
+    if (auto status = guard.reserve_opening(session); !status)
+    {
+        return status;
+    }
+    const auto& report = capture.report();
+    if (auto status = capture.plan_head(report.head, report.generation, plan, guard); !status)
+    {
+        return status;
+    }
     return guard.close(session);
 }
