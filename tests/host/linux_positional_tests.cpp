@@ -408,8 +408,8 @@ void positional(Kernel& kernel, sched::ProcessId parent, usize number_slot, std:
     fault.fail_write = false;
     fault.fail_read = false;
     CHECK(write(fd, 0, 0, 999) == 0 && fault.writes == 1);
-    CHECK(read(fd, hw::user_begin, 8192, 0) == 4096 && fault.last_count == 4096 && position() == 2);
-    CHECK(write(fd, hw::user_begin, 8192, 0) == 4096 && fault.last_count == 4096 && position() == 2);
+    CHECK(read(fd, hw::user_begin, 8192, 0) == 8192 && fault.last_offset == 4096 && position() == 2);
+    CHECK(write(fd, hw::user_begin, 8192, 0) == 8192 && fault.last_offset == 4096 && position() == 2);
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
         CHECK(read(fd, output, 1, 0x123456789abcdef0ULL) == 1 && fault.last_offset == 0x123456789abcdef0ULL);

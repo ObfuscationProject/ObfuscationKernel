@@ -360,12 +360,14 @@ public:
     Result<Fd> duplicate(Fd fd, Fd minimum = 0, u32 flags = 0);
     Result<Fd> duplicate_to(Fd fd, Fd target, u32 flags = 0);
     Result<usize> read(Fd fd, std::span<std::byte> out);
-    // A read(2) of a node-backed file staged in several calls holds the
-    // description's position lock (null for any other descriptor) across all
-    // of them and reads with read_held, which neither takes nor drops it, so
-    // it returns one contiguous range of the file.
-    [[nodiscard]] sched::DescriptionPositionLock* node_position_lock(Fd fd);
+    // A read(2) or write(2) of a file staged in several calls holds the
+    // description's position lock across all of them and moves its bytes with
+    // read_held or write_held, which neither take nor drop it, so it covers
+    // one contiguous range of the file. Null for a descriptor that is not a
+    // node-backed or shared memory file open in this direction.
+    [[nodiscard]] sched::DescriptionPositionLock* file_position_lock(Fd fd, bool writing);
     Result<usize> read_held(Fd fd, std::span<std::byte> out);
+    Result<usize> write_held(Fd fd, std::span<const std::byte> in);
     Result<usize> write(Fd fd, std::span<const std::byte> in);
     Status fsync(Fd fd);
     Status sync_persistent(Fd fd);
@@ -522,9 +524,13 @@ private:
     // The cwd as a retained start (none for a process without one).
     [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
-    [[nodiscard]] static bool node_backed(const FileDescriptor& entry);
-    // Reads at the description's offset and moves it; the caller holds its position lock.
+    [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
+    // Move bytes at the description's offset, or at end of file with O_APPEND,
+    // and the offset with them; the caller holds its position lock.
     Result<usize> read_node(FileDescriptor& entry, std::span<std::byte> out);
+    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in);
+    Result<usize> read_shared(FileDescriptor& entry, std::span<std::byte> out);
+    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in);
 
     struct CpuCaller
     {

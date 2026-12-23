@@ -940,18 +940,8 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     }
     if (entry->native_shared_file)
     {
-        auto* service = scheduler_->shared_memory_files();
-        if (!service)
-        {
-            return Status::not_initialized("shared file owner is unavailable");
-        }
         sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-        auto result = service->read(entry->native_shared_file, entry->offset, out);
-        if (result)
-        {
-            entry->offset += result.value();
-        }
-        return result;
+        return read_shared(*entry, out);
     }
     if (entry->pty_endpoint)
     {
@@ -974,27 +964,86 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     return read_node(*entry, out);
 }
 
-bool PosixService::node_backed(const FileDescriptor& entry)
+bool PosixService::file_backed(const FileDescriptor& entry, bool writing)
 {
-    return entry.used && entry.readable && entry.node && !entry.native_shared_file && !entry.pty_endpoint
-           && entry.pipe == sched::invalid_description && !entry.input_console;
+    if (!entry.used || !(writing ? entry.writable : entry.readable) || entry.pty_endpoint
+        || entry.pipe != sched::invalid_description || entry.input_console || (writing && entry.console))
+    {
+        return false;
+    }
+    return entry.native_shared_file || entry.node;
 }
 
-sched::DescriptionPositionLock* PosixService::node_position_lock(Fd fd)
+sched::DescriptionPositionLock* PosixService::file_position_lock(Fd fd, bool writing)
 {
     auto* entry = descriptor(fd);
-    return entry && node_backed(*entry) ? scheduler_->position_lock(entry) : nullptr;
+    return entry && file_backed(*entry, writing) ? scheduler_->position_lock(entry) : nullptr;
 }
 
 Result<usize> PosixService::read_held(Fd fd, std::span<std::byte> out)
 {
     auto* entry = descriptor(fd);
-    auto* lock = entry && node_backed(*entry) ? scheduler_->position_lock(entry) : nullptr;
+    auto* lock = entry && file_backed(*entry, false) ? scheduler_->position_lock(entry) : nullptr;
     if (!lock || !lock->owned_by_current_cpu())
     {
         return Status::denied("held read without this description's position lock");
     }
-    return read_node(*entry, out);
+    return entry->native_shared_file ? read_shared(*entry, out) : read_node(*entry, out);
+}
+
+Result<usize> PosixService::write_held(Fd fd, std::span<const std::byte> in)
+{
+    auto* entry = descriptor(fd);
+    auto* lock = entry && file_backed(*entry, true) ? scheduler_->position_lock(entry) : nullptr;
+    if (!lock || !lock->owned_by_current_cpu())
+    {
+        return Status::denied("held write without this description's position lock");
+    }
+    return entry->native_shared_file ? write_shared(*entry, in) : write_node(*entry, in);
+}
+
+Result<usize> PosixService::read_shared(FileDescriptor& entry, std::span<std::byte> out)
+{
+    auto* service = scheduler_->shared_memory_files();
+    if (!service)
+    {
+        return Status::not_initialized("shared file owner is unavailable");
+    }
+    auto result = service->read(entry.native_shared_file, entry.offset, out);
+    if (result)
+    {
+        entry.offset += result.value();
+    }
+    return result;
+}
+
+Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const std::byte> in)
+{
+    auto* service = scheduler_->shared_memory_files();
+    if (!service)
+    {
+        return Status::not_initialized("shared file owner is unavailable");
+    }
+    if (in.empty())
+    {
+        return usize{0};
+    }
+    if (entry.flags & o_APPEND)
+    {
+        auto appended = service->append(entry.native_shared_file, in);
+        if (!appended)
+        {
+            return appended.status();
+        }
+        entry.offset = appended.value().offset + appended.value().count;
+        return appended.value().count;
+    }
+    auto result = service->write(entry.native_shared_file, entry.offset, in);
+    if (result)
+    {
+        entry.offset += result.value();
+    }
+    return result;
 }
 
 Result<usize> PosixService::read_node(FileDescriptor& entry, std::span<std::byte> out)
@@ -1040,32 +1089,8 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
     }
     if (entry->native_shared_file)
     {
-        auto* service = scheduler_->shared_memory_files();
-        if (!service)
-        {
-            return Status::not_initialized("shared file owner is unavailable");
-        }
-        if (in.empty())
-        {
-            return usize{0};
-        }
         sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-        if (entry->flags & o_APPEND)
-        {
-            auto appended = service->append(entry->native_shared_file, in);
-            if (!appended)
-            {
-                return appended.status();
-            }
-            entry->offset = appended.value().offset + appended.value().count;
-            return appended.value().count;
-        }
-        auto result = service->write(entry->native_shared_file, entry->offset, in);
-        if (result)
-        {
-            entry->offset += result.value();
-        }
-        return result;
+        return write_shared(*entry, in);
     }
     if (entry->pty_endpoint)
     {
@@ -1096,28 +1121,33 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
     // The offset, or end of file with O_APPEND, stays this write's until the
     // offset moves past the written bytes.
     sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-    if ((entry->flags & o_APPEND) != 0)
+    return write_node(*entry, in);
+}
+
+Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in)
+{
+    if ((entry.flags & o_APPEND) != 0)
     {
         // Atomic O_APPEND (spec 4.13): the provider reads the end of file and
         // writes there in one step, against every other description's write.
-        auto appended = entry->node->append(in);
+        auto appended = entry.node->append(in);
         if (!appended)
         {
             return appended.status();
         }
-        entry->offset = appended.value() + in.size();
+        entry.offset = appended.value() + in.size();
         return in.size();
     }
-    usize offset = entry->offset;
+    const usize offset = entry.offset;
     if (in.size() > ~usize{0} - offset)
     {
         return Status::overflow("write offset overflow");
     }
-    if (auto status = entry->node->write(offset, in); !status.ok())
+    if (auto status = entry.node->write(offset, in); !status.ok())
     {
         return status;
     }
-    entry->offset = offset + in.size();
+    entry.offset = offset + in.size();
     return in.size();
 }
 

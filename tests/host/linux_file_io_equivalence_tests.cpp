@@ -64,6 +64,8 @@ alignas(16) std::array<std::byte, 96 * 1024> memory{};
 ok::usize first_argument_slot{};
 // Runs once after the next copy to user memory: between two chunks of a read.
 std::function<void()> after_copy_out;
+// Runs once after the next copy from user memory: before a chunk of a write.
+std::function<void()> after_copy_in;
 } // namespace mock
 
 namespace ok::arch
@@ -167,6 +169,10 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
     if (size)
     {
         std::memcpy(out, mock::memory.data() + address - user_begin, size);
+    }
+    if (auto hook = std::exchange(mock::after_copy_in, nullptr))
+    {
+        hook();
     }
     return Status::success();
 }
@@ -513,9 +519,9 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(results[0] == results[1] && offset_of(kernel, pid, a.value()) == offset_of(kernel, pid, b.value()));
         return results[0];
     };
-    // Expectations the kernel-lock path had before the extraction.
+    // Results Linux gives.
     CHECK(both(O::write, {0, input, 5}) == 5);
-    CHECK(both(O::write, {0, input + 5, 8192}) == 4096);
+    CHECK(both(O::write, {0, input + 5, 4096}) == 4096);
     CHECK(seek(0, 0) == 0);
     CHECK(both(O::read, {0, output, 3}) == 3 && mock::memory[output - hw::user_begin] == std::byte{'a'});
     CHECK(both(O::read, {0, output, 9000}) == 4098);
@@ -529,7 +535,7 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(both(O::pread64, {0, output, 6, 2}, 3) == 6 && mock::memory[output - hw::user_begin] == std::byte{'c'});
     CHECK(both(O::pread64, {0, output, 6, 9000}, 3) == 0);
     CHECK(both(O::pwrite64, {0, input + 1, 3, 8190}, 3) == 3 && na.size == 8193);
-    CHECK(both(O::pread64, {0, output, 9000, 0}, 3) == 4096);
+    CHECK(both(O::pread64, {0, output, 9000, 0}, 3) == 8193);
     CHECK(both(O::fsync, {0}) == 0 && na.syncs == 1);
     CHECK(both(O::fdatasync, {0}) == 0 && na.syncs == 2);
     CHECK(both(O::write, {0, input, 0}) == 0 && both(O::read, {0, output, 0}) == 0);
@@ -555,6 +561,81 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(seek(0, 0) == 0);
     CHECK(both(O::write, {0, input, 7}) == 7 && na.size == 8200);
     CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0) && kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
+    // A write longer than the staging buffer stores every byte and moves the
+    // position past them, at any offset; a positioned one leaves it alone.
+    CHECK(seek(3, 0) == 3);
+    na.size = nb.size = 0;
+    CHECK(both(O::write, {0, input, 20000}) == 20000 && na.size == 20003 && seek(0, 1) == 20003);
+    CHECK(!std::memcmp(na.bytes.data() + 3, mock::memory.data() + (input - hw::user_begin), 20000));
+    CHECK(both(O::pwrite64, {0, input + 7, 9001, 5001}, 3) == 9001 && seek(0, 1) == 20003 && na.size == 20003);
+    CHECK(!std::memcmp(na.bytes.data() + 5001, mock::memory.data() + (input + 7 - hw::user_begin), 9001));
+    CHECK(na.bytes[14002] == mock::memory[input - hw::user_begin + 13999]);
+    CHECK(both(O::pread64, {0, output, 12289, 5001}, 3) == 12289);
+    // With O_APPEND all of it goes to the end.
+    CHECK(
+        kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND)
+        && kernel.posix().fcntl(b.value(), posix::f_SETFL, posix::o_APPEND)
+    );
+    CHECK(seek(0, 0) == 0);
+    CHECK(both(O::write, {0, input + 1, 5000}) == 5000 && na.size == 25003 && seek(0, 1) == 25003);
+    CHECK(!std::memcmp(na.bytes.data() + 20003, mock::memory.data() + (input + 1 - hw::user_begin), 5000));
+    CHECK(both(O::pwrite64, {0, input, 4097, 0}, 3) == 4097 && na.size == 29100 && seek(0, 1) == 25003);
+    CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0) && kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
+    // A provider or address that fails after some bytes were stored reports
+    // those bytes; the next call reports the failure.
+    constexpr usize whole = MemoryNode{}.bytes.size();
+    CHECK(seek(static_cast<i64>(whole - 4196), 0) == static_cast<i64>(whole - 4196));
+    CHECK(both(O::write, {0, input, 9000}) == 4096 && seek(0, 1) == static_cast<i64>(whole - 100));
+    CHECK(both(O::write, {0, input, 9000}) == -28 && seek(0, 1) == static_cast<i64>(whole - 100));
+    CHECK(both(O::pwrite64, {0, input, 9000, whole - 4096}, 3) == 4096);
+    CHECK(both(O::pwrite64, {0, input, 9000, whole}, 3) == -28);
+    constexpr uptr memory_end = hw::user_begin + mock::memory.size();
+    CHECK(seek(0, 0) == 0);
+    CHECK(both(O::write, {0, memory_end - 5000, 9000}) == 4096 && seek(0, 1) == 4096);
+    CHECK(both(O::write, {0, memory_end - 5, 9000}) == -14 && seek(0, 1) == 4096);
+    CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
+    CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
+    // Vectored calls take the kernel lock only: chunks cross the ranges, and
+    // empty ranges anywhere are skipped.
+    {
+        const auto vectors = [&](std::initializer_list<std::pair<uptr, usize>> ranges)
+        {
+            usize at = record - hw::user_begin;
+            for (const auto& [base, length] : ranges)
+            {
+                for (const u64 word : {static_cast<u64>(base), static_cast<u64>(length)})
+                {
+                    // Vectors reach the native boundary in the host's word
+                    // (the profile of this build), whatever P is.
+                    std::memcpy(mock::memory.data() + at, &word, sizeof(uptr));
+                    at += sizeof(uptr);
+                }
+            }
+        };
+        const auto native_call = [&](syscall::Number number, usize count)
+        {
+            bool complete = true;
+            hw::Syscall call{};
+            call.number = static_cast<u64>(number);
+            call.arguments = {static_cast<uptr>(fa), record, count};
+            const auto result = native::dispatch(kernel, pid, call, complete);
+            CHECK(complete);
+            return result;
+        };
+        na.size = 0;
+        CHECK(kernel.posix().seek(a.value(), 0, posix::SeekWhence::set));
+        vectors({{input, 0}, {input, 4095}, {input + 4095, 2}, {input, 0}, {input + 4097, 6000}, {input, 0}});
+        CHECK(native_call(syscall::Number::writev, 6) == 10097 && na.size == 10097);
+        CHECK(offset_of(kernel, pid, a.value()) == 10097);
+        CHECK(!std::memcmp(na.bytes.data(), mock::memory.data() + (input - hw::user_begin), 10097));
+        CHECK(kernel.posix().seek(a.value(), 1, posix::SeekWhence::set));
+        std::fill_n(mock::memory.begin() + (output - hw::user_begin), 20000, std::byte{0});
+        vectors({{output + 9000, 5000}, {output, 1}, {output + 1, 8000}});
+        CHECK(native_call(syscall::Number::readv, 3) == 10096 && offset_of(kernel, pid, a.value()) == 10097);
+        CHECK(!std::memcmp(mock::memory.data() + (output + 9000 - hw::user_begin), na.bytes.data() + 1, 5000));
+        CHECK(!std::memcmp(mock::memory.data() + (output - hw::user_begin), na.bytes.data() + 5001, 5096));
+        CHECK(mock::memory[output - hw::user_begin + 5096] == std::byte{0});
+    }
     // A provider that does not serialize itself keeps its calls under the
     // kernel lock.
     na.concurrent = false;
@@ -632,6 +713,62 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
             CHECK(!std::memcmp(second_out.data(), na.bytes.data() + 2 * chunk, chunk));
             CHECK(shared->offset == 3 * chunk && !lock->owned_by_current_cpu());
             CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == staged_violations);
+        }
+
+        // A write in several chunks holds the position the same way: another
+        // CPU's write of the same description lands after all of it.
+        for (const bool free_path : {false, true})
+        {
+            constexpr usize chunk = sched::pipe_capacity;
+            na.size = 0;
+            shared->offset = 0;
+            std::atomic<bool> entered{false}, done{false};
+            Result<usize> second = usize{0};
+            const std::array<std::byte, 64> mark = []
+            {
+                std::array<std::byte, 64> m{};
+                m.fill(std::byte{'#'});
+                return m;
+            }();
+            std::thread writer;
+            // The first copy fills the first chunk; the second runs between two chunks.
+            mock::after_copy_in = [&]
+            {
+                mock::after_copy_in = [&]
+                {
+                    writer = std::thread(
+                        [&]
+                        {
+                            const smp::ScopedHostedCpu cpu(1);
+                            smp::set_cpu_mode(1, smp::mode_kernel_free);
+                            kernel.posix().bind_cpu_caller(1, process, t);
+                            entered.store(true);
+                            second = kernel.posix().write(a.value(), mark);
+                            kernel.posix().unbind_cpu_caller(1);
+                            smp::clear_cpu_mode(1, smp::mode_kernel_free);
+                            done.store(true);
+                        }
+                    );
+                    while (!entered.load())
+                    {
+                        std::this_thread::yield();
+                    }
+                    for (int spin = 0; spin < 200000 && !done.load(); ++spin)
+                    {
+                        std::this_thread::yield();
+                    }
+                };
+            };
+            const auto violations = smp::lock_violation_count(0) + smp::lock_violation_count(1);
+            const auto call = model.frame(O::write, {fa, input, 3 * chunk});
+            const i64 first = free_path ? model.free(call) : model.locked(call);
+            CHECK(!mock::after_copy_in && writer.joinable());
+            writer.join();
+            CHECK(first == static_cast<i64>(3 * chunk) && second && second.value() == mark.size());
+            CHECK(!std::memcmp(na.bytes.data(), mock::memory.data() + (input - hw::user_begin), 3 * chunk));
+            CHECK(!std::memcmp(na.bytes.data() + 3 * chunk, mark.data(), mark.size()));
+            CHECK(na.size == 3 * chunk + mark.size() && !lock->owned_by_current_cpu());
+            CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
         }
     }
     // Teardown: the RAM nodes return before their descriptions close.

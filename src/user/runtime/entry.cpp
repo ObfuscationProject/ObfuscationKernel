@@ -1106,70 +1106,20 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 complete
             );
         }
-        std::array<std::byte, sched::pipe_capacity> data{};
-        const usize limit = data.size();
-        if (total > limit)
-        {
-            total = limit;
-        }
-        usize position = 0;
-        if (writing)
-        {
-            for (usize i = 0; i < a[2] && position < total; ++i)
-            {
-                auto length = vectors[i].length < total - position ? vectors[i].length : total - position;
-                if (!uaccess::copy_from_user(space, data.data() + position, vectors[i].base, length))
-                {
-                    return -14;
-                }
-                position += length;
-            }
-        }
-        // A shared-file read takes the position, reads at it and advances it
-        // as one step; a write takes the lock inside PosixService::write.
-        sched::DescriptionPositionGuard shared_position(
-            !writing && description->native_shared_file ? kernel.scheduler().position_lock(description) : nullptr
+        linux_file_io::ProcessAccess access{kernel.posix(), kernel.scheduler(), process->resources()};
+        bool would_block{};
+        const auto result = linux_file_io::vectored_rw(
+            access,
+            writing,
+            static_cast<posix::Fd>(a[0]),
+            std::span<const Vector>{vectors.data(), a[2]},
+            would_block
         );
-        Result<usize> result = usize{0};
-        if (writing)
+        if (would_block && blocked_caller())
         {
-            result = kernel.posix().write(static_cast<i32>(a[0]), {data.data(), total});
+            complete = false;
         }
-        else if (description->native_shared_file)
-        {
-            result = kernel.posix().pread(static_cast<i32>(a[0]), {data.data(), total}, description->offset);
-        }
-        else
-        {
-            result = kernel.posix().read(static_cast<i32>(a[0]), {data.data(), total});
-        }
-        if (!result)
-        {
-            if (result.status().code() == StatusCode::would_block && blocked_caller())
-            {
-                complete = false;
-            }
-            return error(result.status());
-        }
-        if (!writing)
-        {
-            position = 0;
-            for (usize i = 0; i < a[2] && position < result.value(); ++i)
-            {
-                auto length =
-                    vectors[i].length < result.value() - position ? vectors[i].length : result.value() - position;
-                if (!uaccess::copy_to_user(space, vectors[i].base, data.data() + position, length))
-                {
-                    return -14;
-                }
-                position += length;
-            }
-            if (description->native_shared_file)
-            {
-                description->offset += result.value();
-            }
-        }
-        return static_cast<i64>(result.value());
+        return result;
     }
     if (number == N::rename || number == N::link || number == N::renameat || number == N::linkat)
     {
@@ -1369,13 +1319,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         case N::write:
         case N::pwrite64:
         {
-            if (description && description->writable && description->native_shared_file)
-            {
-                if (auto status = shared_files.check_write(description->native_shared_file, a[2]); !status)
-                {
-                    return error(status);
-                }
-            }
             input_arg = 1;
             const usize limit = number == N::write && description && description->pipe != sched::invalid_description
                                     ? buffer.size()
@@ -1499,28 +1442,45 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         default:
             return -38;
     }
-    // Node-backed reads and writes and every fsync run the bodies the free
-    // path shares (ok/user/linux_file_io.hpp); the builtin table handlers
-    // of these numbers call the same PosixService operations.
-    if (((number == N::read || number == N::write) && description && description->node
-         && !description->native_shared_file && !description->console && !description->input_console
-         && !description->pty_endpoint && description->pipe == sched::invalid_description)
+    // Reads and writes of node-backed and shared memory files and every fsync
+    // run the bodies the free path shares (ok/user/linux_file_io.hpp); the
+    // builtin table handlers of these numbers call the same PosixService
+    // operations.
+    const bool positioned = number == N::pread64 || number == N::pwrite64;
+    if (((number == N::read || number == N::write || positioned) && description
+         && (description->node || description->native_shared_file) && !description->console
+         && !description->input_console && !description->pty_endpoint
+         && description->pipe == sched::invalid_description)
         || number == N::fsync || number == N::fdatasync)
     {
+        const bool writing = number == N::write || number == N::pwrite64;
+        if (writing && description->writable && description->native_shared_file)
+        {
+            if (auto status = shared_files.check_write(description->native_shared_file, a[2]); !status)
+            {
+                return error(status);
+            }
+        }
         linux_file_io::ProcessAccess access{kernel.posix(), kernel.scheduler(), process->resources()};
         if (number == N::fsync || number == N::fdatasync)
         {
             return linux_file_io::file_sync(access, static_cast<posix::Fd>(a[0]));
         }
+        if (positioned)
+        {
+            return linux_file_io::positioned_rw<posix::PositionedWritePolicy::native>(
+                access,
+                writing,
+                static_cast<posix::Fd>(a[0]),
+                a[1],
+                a[2],
+                a[3],
+                static_cast<u64>(__INTPTR_MAX__)
+            );
+        }
         bool would_block{};
-        const auto result = linux_file_io::regular_rw(
-            access,
-            number == N::write,
-            static_cast<posix::Fd>(a[0]),
-            a[1],
-            a[2],
-            would_block
-        );
+        const auto result =
+            linux_file_io::regular_rw(access, writing, static_cast<posix::Fd>(a[0]), a[1], a[2], would_block);
         if (would_block && blocked_caller())
         {
             complete = false;
@@ -1553,36 +1513,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             return -14;
         }
         request.args[output_arg] = reinterpret_cast<uptr>(buffer.data());
-    }
-    if (description && description->native_shared_file && (number == N::read || number == N::pread64))
-    {
-        // read(2) moves the description's position as one step with the read.
-        const sched::DescriptionPositionGuard position(
-            number == N::read ? kernel.scheduler().position_lock(description) : nullptr
-        );
-        auto read = kernel.posix().pread(
-            static_cast<i32>(a[0]),
-            {buffer.data(), output_size},
-            number == N::read ? description->offset : static_cast<usize>(a[3])
-        );
-        if (!read)
-        {
-            return error(read.status());
-        }
-        if (!uaccess::copy_to_user(space, a[1], buffer.data(), read.value()))
-        {
-            return -14;
-        }
-        if (number == N::read)
-        {
-            auto* open = kernel.scheduler().open_description(fd->description);
-            if (!open || open->native_shared_file != description->native_shared_file)
-            {
-                return error(Status::fault("shared file read publication lost its canonical description"));
-            }
-            open->offset += read.value();
-        }
-        return static_cast<i64>(read.value());
     }
     // A free call takes only a builtin direct handler; any other number runs
     // again under the kernel lock (nothing above changed state for it).

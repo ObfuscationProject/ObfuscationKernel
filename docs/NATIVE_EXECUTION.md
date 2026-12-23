@@ -94,7 +94,10 @@ The native boundary supports fork, execve, wait4, pipe, exit/exit_group; scalar
 and vectored file I/O, positioned reads/writes, fsync/fdatasync, truncate/ftruncate, descriptor duplication/closing and the implemented fcntl operations;
 path lookup/creation/removal, metadata and directory enumeration; cwd, identity,
 umask, uname, sysinfo, getrlimit, clock reads, getrandom and sched_yield.
-Transfers are capped at 4096 bytes per call and may return short counts. Vectored
+File reads and writes, plain, positioned and vectored, cover the whole request in
+4096-byte steps; they return a short count only at end of file, or when a step
+fails after others succeeded. Pipes, terminals and sockets may return short
+counts at any time. Vectored
 I/O accepts up to 16 checked native-word iovecs; offsets and pointer fields follow
 the target word size, while fixed-width UAPI integers retain their declared width.
 The code's whitelist is authoritative. The syscall numbers are this project's
