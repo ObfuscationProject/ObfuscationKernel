@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 99`;
+- `abi_version`, currently `kernel_module_abi_version == 100`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 99 with public UAPI 0.20.0 and SDK manifest
+The current contract is module ABI 100 with public UAPI 0.20.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -114,6 +114,19 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
 ## ABI history
+
+ABI100 (`fix/linux-write-and-net`) gives a process limits for its stack and open
+files besides memory, and a main stack that grows (`process-resources.md`):
+`ProcessResources` holds `limits` in place of `memory_limits`, and the stack's
+bounds. `PosixService` writes and reads a file request whole
+(`file_position_lock`, `write_held`). Each execution backend gained
+`update_space`, which changes a live address space in place
+(`NATIVE_EXECUTION.md`). `native_module_user_range` now brings pages in, so a
+module must hold no spin lock across it (`module-files.md`). Public UAPI stays
+0.20.0.
+
+The markers, validators and contract tests move to 100 and refuse 84 to 99 and
+101. The OS requires 100 and 0.20.0.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.
