@@ -3176,6 +3176,12 @@ bool step(Kernel& kernel)
         return true;
     }
     kernel.scheduler().leave_idle(cpu);
+    // A step admitted before COMMIT can steal the requeued init leader.
+    if (native_shutdown_pending())
+    {
+        kernel.scheduler().put_prev(cpu);
+        return false;
+    }
     const Candidate chosen = picked->ref;
     // The CPU-slot pin keeps the picked process and thread (spec 3.2 (b)).
     auto* process = kernel.scheduler().cpu_slot(cpu).process;

@@ -362,10 +362,24 @@ void pending(Kernel& kernel)
 {
     CHECK(prepare(kernel) == 1);
     auto& thread = kernel.scheduler().find(1)->leader();
+    CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(3));
+    CHECK(kernel.scheduler().activate_thread(1, thread.tid));
     thread.syscall_pending = true;
     thread.native_frame.registers[14] = OK_SYS_POWER_COMMIT;
     thread.native_frame.registers[9] = 1;
-    CHECK(!native::step(kernel));
+    // CPU 1 samples time after admission. CPU 0 commits and requeues init before the pick.
+    mock::clock_hook = []
+    {
+        CHECK(smp::current_cpu() == 1 && native::runtime_step_active[1]);
+        const smp::ScopedHostedCpu boot{0};
+        CHECK(!native::step(*native::runtime_kernel) && native_shutdown_pending());
+    };
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(!native::step(kernel));
+        CHECK(smp::evidence_cpus[1].steals.load() == 1);
+        CHECK(!kernel.scheduler().cpu_slot(1).occupied() && !mock::entries);
+    }
     CHECK(!thread.syscall_pending && thread.native_frame.registers[0] == 0);
     CHECK(native_shutdown_pending() && !native::any_step_active());
     queue_irq();

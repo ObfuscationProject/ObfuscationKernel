@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread> // calls ::syscall unqualified: has to come before the directive below
 #include <tuple>
+#include <utility>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -45,6 +46,9 @@ Status shutdown_backend_failure{};
 #endif
 StatusCode clock_failure = StatusCode::io_error;
 usize clock_reads{};
+#ifdef OK_NATIVE_POWER_MODEL
+void (*clock_hook)(){};
+#endif
 bool realtime_fail = true;
 StatusCode realtime_failure = StatusCode::not_initialized;
 time::EpochTime epoch{1709210096, 123456789};
@@ -126,6 +130,12 @@ Status initialize_clock()
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
+#ifdef OK_NATIVE_POWER_MODEL
+    if (auto hook = std::exchange(mock::clock_hook, nullptr))
+    {
+        hook();
+    }
+#endif
     return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(mock::now);
 }
 
