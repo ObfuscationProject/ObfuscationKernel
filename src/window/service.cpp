@@ -2501,7 +2501,7 @@ Status Service::set_clipboard(
     return Status::success();
 }
 
-Result<Buffer*> Service::read_clipboard(const Connection& connection, ok_window_clipboard& request)
+Result<Buffer*> Service::read_clipboard(Connection& connection, ok_window_clipboard& request)
 {
     if (auto status = usable(connection); !status)
     {
@@ -2522,6 +2522,8 @@ Result<Buffer*> Service::read_clipboard(const Connection& connection, ok_window_
     {
         request.type[at] = desktop.clipboard_type[at];
     }
+    connection.clipboard_item = desktop.clipboard_item;
+    connection.clipboard_unread = false;
     if (desktop.clipboard)
     {
         ++desktop.clipboard->references;
@@ -2538,7 +2540,6 @@ void Service::offer_clipboard()
     auto& connection = *focused_->connection;
     if (connection.clipboard_item != connection.desktop->clipboard_item)
     {
-        connection.clipboard_item = connection.desktop->clipboard_item;
         connection.clipboard_unread = true;
         notify(connection);
     }
@@ -2676,6 +2677,7 @@ void Service::settle()
         if (auto* const old = focused_)
         {
             focused_ = nullptr;
+            old->connection->clipboard_unread = false;
             send(*old, event);
             for (auto* at = old->above; at && at->parent; at = at->above)
             {
@@ -2752,7 +2754,11 @@ void Service::forget(const Window& window)
         grab_ = {};
     }
     hover_ = hover_ == &window ? nullptr : hover_;
-    focused_ = focused_ == &window ? nullptr : focused_;
+    if (focused_ == &window)
+    {
+        focused_ = nullptr;
+        connection.clipboard_unread = false;
+    }
     title_window_ = title_window_ == &window ? nullptr : title_window_;
     auto& desktop = *window.connection->desktop;
     desktop.focus = desktop.focus == &window ? nullptr : desktop.focus;

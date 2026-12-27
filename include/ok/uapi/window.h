@@ -189,7 +189,8 @@ struct ok_window_present
 /* Queue overflow cancels grabs and press serials. No key or button is
  * down again until a fresh press. Window names the focus, or 0. */
 #define OK_WINDOW_EVENT_SYNC_LOST 11U
-#define OK_WINDOW_EVENT_CLIPBOARD 12U /* window 0; there is another item, for the program with the focus */
+/* Window 0; to the program with the focus: an item it has neither SET nor GOT yet. */
+#define OK_WINDOW_EVENT_CLIPBOARD 12U
 
 /* Draw the next picture. A scene with this window's picture was shown
  * or its turn passed. FRAME does not prove the picture was visible.

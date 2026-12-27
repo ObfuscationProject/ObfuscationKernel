@@ -2403,6 +2403,41 @@ void random_requests(u32 seed)
         desk.release(left_button);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 100, 100));
+        static_cast<void>(desk.shown(desk.other, 400, 100));
+        desk.press(30);
+        const auto serial = desk.only(desk.other, OK_WINDOW_EVENT_KEY).at(0).serial;
+        auto request = item(1, serial);
+        auto pages = std::make_unique<Buffer>();
+        Retired retired{};
+        CHECK(state.reserve_clipboard(desk.other, request, *pages));
+        CHECK(state.set_clipboard(desk.other, request, pages.release(), retired));
+        ++desk.records;
+        desk.release(30);
+        desk.click(110 + random() % 50, 110);
+        desk.click(410, 110);
+        CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
+        // Reading the notification is not reading the item: the focus may go in between.
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            desk.click(110, 110);
+            CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).size() == 1);
+            desk.click(410, 110);
+            auto late = sized<ok_window_clipboard>();
+            CHECK(code(state.read_clipboard(desk.program, late).status()) == StatusCode::permission);
+        }
+        desk.click(110, 110);
+        auto got = sized<ok_window_clipboard>();
+        desk.unmap(*state.read_clipboard(desk.program, got).value());
+        desk.click(410, 110);
+        desk.click(110, 110);
+        CHECK(got.item == request.item && desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
+        CHECK(desk.end(desk.manager, desk.desktop_number));
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

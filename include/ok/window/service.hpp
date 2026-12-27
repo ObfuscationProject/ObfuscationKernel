@@ -267,7 +267,7 @@ struct Connection
     bool ended_unread{};
     bool wake{};          // Something became readable since the node last looked.
     u32 last_serial{};    // The newest press it was sent.
-    u32 clipboard_item{}; // The newest item it set or was told of.
+    u32 clipboard_item{}; // The newest item it set or read.
     bool clipboard_unread{};
     bool scene_unread{};     // The compositor's.
     SceneWindows snapshot{}; // The node's spare storage.
@@ -359,7 +359,7 @@ public:
     );
     // Describes the item in `request` and refers to its pages until unmap_buffer;
     // null when it is empty.
-    Result<Buffer*> read_clipboard(const Connection& connection, ok_window_clipboard& request);
+    Result<Buffer*> read_clipboard(Connection& connection, ok_window_clipboard& request);
 
     // The compositor's screen, and the input of the seat while it is connected.
     [[nodiscard]] Status check_compositor(const Connection& connection) const;
