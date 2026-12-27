@@ -33,41 +33,14 @@ inline namespace runtime_detail
 {
 namespace
 {
-struct ModuleTarget
+sched::PinnedDescription module_target(Kernel& kernel, uptr fd)
 {
-    std::optional<sched::PinnedDescription> pin{};
-
-    [[nodiscard]] bool named() const
+    if (fd >= sched::max_process_fds)
     {
-        return pin && pin->get();
+        return {};
     }
-
-    const sched::OpenFileDescription* description{};
-    sched::ModuleFileHandle handle{};
-};
-
-ModuleTarget module_target(Kernel& kernel, sched::ProcessControlBlock& process, uptr fd)
-{
-    ModuleTarget target{};
-    if (static_cast<__INTPTR_TYPE__>(fd) < 0 || fd >= sched::max_process_fds)
-    {
-        return target;
-    }
-    // Peek first: only a module file takes the pin's reference.
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* peek = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!peek || !peek->module_file)
-    {
-        return target;
-    }
-    // A sibling thread may close the slot meanwhile: the pin holds it.
-    target.pin.emplace(kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true));
-    target.description = target.pin->get();
-    if (target.description && target.description->used)
-    {
-        target.handle = target.description->module_file;
-    }
-    return target;
+    // A sibling may already have replaced the routed descriptor.
+    return kernel.posix().pin(static_cast<i32>(fd));
 }
 
 ModuleCall module_call(Kernel& kernel, sched::ProcessControlBlock& process, const sched::OpenFileDescription& open)
@@ -205,6 +178,17 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
 
 constinit ModuleMappings module_mappings{};
 
+void* RuntimeMappingBackend::allocate_page()
+{
+    auto run = page_pool.allocate_object_run(1, hw::page_size, false);
+    return run ? reinterpret_cast<void*>(run.value()) : nullptr;
+}
+
+void RuntimeMappingBackend::release_page(void* page)
+{
+    static_cast<void>(page_pool.release_object_run(reinterpret_cast<uptr>(page), 1));
+}
+
 uptr RuntimeMappingBackend::clear(const void* owner, uptr address, usize pages)
 {
     const auto& resources = *static_cast<const sched::ProcessResources*>(owner);
@@ -271,6 +255,20 @@ enum class PageFault : u8
     not_permitted,
 };
 
+// Finish outside both mm holds, including on a refusal or retry.
+struct FaultPin
+{
+    const user::ModuleFaultTicket& ticket;
+
+    ~FaultPin()
+    {
+        if (auto status = module_mappings.finish(ticket); !status)
+        {
+            runtime_failure = status;
+        }
+    }
+};
+
 // One page of a module file mapping: prepare under mm, the module's fault
 // with no lock, commit under mm; a commit that finds the area changed or
 // zapped asks again. `present` when the page already had a translation.
@@ -293,14 +291,14 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
             }
             present = hw::user_range(resources.native_space, ticket->address, 1, false);
         }
+        // A fault's waits stay uninterruptible, even under a read's record.
+        const ModuleCallScope masked{nullptr, nullptr};
+        const FaultPin pin{*ticket};
         if (present || !ticket->flags)
         {
-            static_cast<void>(fs::kernel_module_files.put(ticket->file));
             return present ? PageFault::present : PageFault::not_permitted;
         }
         ModuleFault answer{};
-        // A fault's waits stay uninterruptible, even under a read's record.
-        const ModuleCallScope masked{nullptr, nullptr};
         const i64 status = ticket->file->operations->fault(*ticket->file, ticket->object, ticket->page, answer);
         auto committed = user::ModuleCommit::failed;
         if (status >= 0 && module_page_frame(answer.frame))
@@ -322,7 +320,6 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
                 }
             }
         }
-        static_cast<void>(fs::kernel_module_files.put(ticket->file));
         if (committed == user::ModuleCommit::installed)
         {
             return PageFault::installed;
@@ -397,23 +394,18 @@ bool module_file_ioctl(
     i64& result
 )
 {
-    auto target = module_target(kernel, process, a[0]);
-    if (!target.named())
+    auto target = module_target(kernel, a[0]);
+    if (!target || !target->module_file)
     {
         return false;
     }
-    if (!target.handle)
-    {
-        result = -OK_EBADF;
-        return true;
-    }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target->module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, *target.get());
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
         result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
@@ -425,7 +417,7 @@ bool module_file_ioctl(
             kernel,
             process,
             static_cast<i32>(a[0]),
-            fs::module_file_wait_key(target.handle),
+            fs::module_file_wait_key(target->module_file),
             complete
         );
     }
@@ -472,27 +464,27 @@ bool module_file_vector_io(
     std::optional<u64> offset
 )
 {
-    auto target = module_target(kernel, process, fd);
-    if (!target.named())
+    auto target = module_target(kernel, fd);
+    if (!target || !target->module_file)
     {
         return false;
     }
-    if (!target.handle || (writing ? !target.description->writable : !target.description->readable))
+    if (writing ? !target->writable : !target->readable)
     {
         result = -OK_EBADF;
         return true;
     }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target->module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, *target.get());
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(target.handle);
-    const bool park = !writing && !(target.description->flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(target->module_file);
+    const bool park = !writing && !(target->flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)
@@ -587,15 +579,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     {
         return false;
     }
-    const auto target = module_target(kernel, process, a[4]);
-    if (!target.named())
+    const auto target = module_target(kernel, a[4]);
+    if (!target || !target->module_file)
     {
         return false;
-    }
-    if (!target.handle)
-    {
-        result = -OK_EBADF;
-        return true;
     }
     // Private (copy-on-write) mappings of module objects are refused.
     if (!(a[3] & posix::map_SHARED) || (a[3] & ~uptr(posix::map_SHARED | posix::map_FIXED)) || !a[1]
@@ -605,7 +592,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         return true;
     }
     const uptr protection = a[2];
-    if (!target.description->readable || ((protection & posix::prot_WRITE) && !target.description->writable))
+    if (!target->readable || ((protection & posix::prot_WRITE) && !target->writable))
     {
         result = -OK_EACCES;
         return true;
@@ -628,14 +615,14 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     {
         flags |= hw::page_execute;
     }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target->module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
     const usize size = (a[1] + hw::page_size - 1) & ~uptr{hw::page_size - 1};
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, *target.get());
     const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(a[3])};
     ModuleMapping mapping{};
     result = file.value()->operations->mmap(*file.value(), call, request, mapping);
@@ -654,7 +641,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         file.value(),
         mapping.object,
         mapping.first_page,
-        flags
+        flags,
+        mapping.read_only,
+        call.euid,
+        mapping.greeter
     );
     if (!placed)
     {
@@ -674,8 +664,8 @@ u64 module_file_wait_key(const sched::OpenFileDescription& description)
 
 bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->module_file)
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->module_file)
     {
         return false;
     }

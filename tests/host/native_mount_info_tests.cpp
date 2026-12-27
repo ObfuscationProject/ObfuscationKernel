@@ -292,7 +292,7 @@ void injected_controls()
 
 int main()
 {
-    static_assert(OK_UAPI_VERSION_MINOR == 21 && sizeof(ok_mount_info) == 288);
+    static_assert(OK_UAPI_VERSION_MINOR == 23 && sizeof(ok_mount_info) == 288);
     static_assert(OK_SYS_MOUNT_INFO == static_cast<u64>(N::mount_info));
     static Kernel kernel;
     CHECK(kernel.boot({}));

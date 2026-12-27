@@ -1423,23 +1423,21 @@ i64 dispatch(
         // the same for both personalities; the native route answers.
         // A native module's file (docs/modules/module-files.md) takes the raw
         // request and argument word the same way; the module interprets them.
-        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        const auto descriptor = static_cast<i32>(static_cast<u32>(a[0]));
+        if (const auto open = kernel.posix().pin(descriptor);
+            open && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
         {
-            if (const auto* open = kernel.scheduler().open_description(slot->description);
-                open
-                && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
-            {
-                hw::Syscall call{
-                    static_cast<uptr>(syscall::Number::ioctl),
-                    {static_cast<uptr>(static_cast<u32>(a[0])),
-                     static_cast<uptr>(static_cast<u32>(a[1])),
-                     static_cast<uptr>(a[2] & Codec::word_mask),
-                     0,
-                     0,
-                     0}
-                };
-                return native(call, complete);
-            }
+            const posix::PosixService::FileBinding binding(kernel.posix(), descriptor, &open);
+            hw::Syscall call{
+                static_cast<uptr>(syscall::Number::ioctl),
+                {static_cast<uptr>(static_cast<u32>(a[0])),
+                 static_cast<uptr>(static_cast<u32>(a[1])),
+                 static_cast<uptr>(a[2] & Codec::word_mask),
+                 0,
+                 0,
+                 0}
+            };
+            return native(call, complete);
         }
         using Pipe = lu::PipeCodec<Profile>;
         const auto request_number = static_cast<u32>(a[1]);

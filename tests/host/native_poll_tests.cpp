@@ -269,7 +269,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;
     read_input();
-    CHECK(result == -OK_EACCES && display::seat().revoked() == process.pid());
+    CHECK(result == -OK_EACCES && !display::seat().holder() && !native::display_service_due());
     // The read that found the chord wakes the nodes itself, before the next pass.
     CHECK(sequence() == ++wakes);
     {

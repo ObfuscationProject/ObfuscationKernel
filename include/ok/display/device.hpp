@@ -98,7 +98,7 @@ public:
     // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
     [[nodiscard]] virtual u32 capabilities() const = 0;
     // Moves the events the hardware has delivered since the last call into
-    // `events` (never more than its size) and returns how many it wrote.
+    // `events` (never more than its size). Zero confirms an empty backlog.
     virtual usize poll(std::span<InputRecord> events) = 0;
 
     // A lease starts or ends. A device that shares hardware with the kernel
@@ -123,7 +123,17 @@ public:
     }
 
 protected:
+    // On confirmed loss, discard staged reports, call this in poll and return zero.
+    void report_loss()
+    {
+        lost_ = true;
+    }
+
     ~InputDevice() = default;
+
+private:
+    friend class Seat;
+    bool lost_{};
 };
 
 // The platform's rescue keyboard controller (the PC's i8042) is lent to a

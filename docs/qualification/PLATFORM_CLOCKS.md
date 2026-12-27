@@ -19,7 +19,7 @@ QEMU platform profiles with the following source contracts:
 | arm32 | CNTPCT | CNTFRQ on QEMU virt/cortex-a15; no optional PMU counter or software fallback. |
 | rv64, rv32 | Stable high/low/high CLINT `mtime` read at `0x0200bff8` | QEMU virt board contract: 10,000,000 Hz, matching `/cpus/timebase-frequency`. This is not inferred from `rdcycle`. |
 | loongarch64 | `rdtime.d` constant counter | CPUCFG4 base frequency multiplied by CPUCFG5 numerator and divided by denominator; missing values fail initialization. |
-| mips, mips64 | 32-bit CP0 Count, extended on sampling | Measured between two rising Malta RTC UIP edges. The RTC uses the GT64120 PCI I/O aperture at physical `0x18000000`, accessed through uncached KSEG1. No assumed CPU-frequency divisor. |
+| mips, mips64 | 32-bit CP0 Count, extended on sampling | Measured between two rising Malta RTC UIP edges, divided by the seconds the RTC's own seconds register says lie between them; the tightest of up to 16 intervals is used when the vCPU loses time. The RTC uses the GT64120 PCI I/O aperture at physical `0x18000000`, accessed through uncached KSEG1. No assumed CPU-frequency divisor. |
 | ppc | Stable TBU/TBL/TBU timebase read | QEMU ppce500 board contract: 400,000,000 Hz, matching the CPU node's `timebase-frequency`. Uses the complete 64-bit timebase. |
 
 RISC-V and PPC frequencies were independently checked in device trees emitted
@@ -49,8 +49,11 @@ VMs or IRQ-disabled kernel execution. A future always-on wider source or an
 independent overflow interrupt is required to remove that limitation. The
 64-bit backends have no corresponding short-wrap limitation.
 
-Malta calibration may take almost two seconds. Reference polling is bounded
-and missing RTC transitions return an error. PC calibration likewise rejects
+Malta calibration takes one to two seconds, and longer while the vCPU is being
+taken away. A UIP pulse lasts 0.24 ms, so a busy host makes the poll miss one;
+before the seconds register was read as well, that made two or three seconds
+pass for one and the whole system's time run at a half or a third of its rate.
+Reference polling is bounded and missing RTC transitions return an error. PC calibration likewise rejects
 a PIT that does not count, and repeats an attempt whose reads may have missed
 a wrap. Neither failure falls back to the old nominal timer-period counter.
 

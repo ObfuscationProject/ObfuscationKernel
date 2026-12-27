@@ -1137,6 +1137,8 @@ inline constexpr usize stack_gap = 256 * hw::page_size;
 // move); clear and insert reach its live space.
 struct RuntimeMappingBackend
 {
+    void* allocate_page();
+    void release_page(void* page);
     uptr clear(const void* owner, uptr address, usize pages);
     Status insert(const void* owner, const hw::PageMapping& page);
     void quiesce(uptr root);
@@ -1202,7 +1204,10 @@ Result<uptr> native_mmap_module(
     ModuleFile* file,
     void* object,
     u64 first_page,
-    u8 flags
+    u8 flags,
+    bool read_only = false,
+    u32 uid = 0,
+    bool greeter = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
@@ -1403,8 +1408,8 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held:
-// display_service_due() then keeps the step's pass going.
+// readable nodes on their device_read channel. True while a lease is held or retiring:
+// display_service_due() then counts as work with a deadline (the idle tick).
 bool display_service(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for

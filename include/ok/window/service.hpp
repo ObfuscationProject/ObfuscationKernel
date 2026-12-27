@@ -5,14 +5,23 @@
 // the events each connection has still to read.
 //
 // This class is pure state, as the display's seat is: it allocates nothing,
-// copies nothing from user space, wakes nobody and knows no process. The node
+// copies nothing from user space and wakes nobody. The node
 // (src/window/node.cpp) brings the memory of every record, checks who calls,
 // and gives back what a request retired once the service's lock is dropped.
 // Every call runs under that lock.
 //
-// An event is a fact about a window that its program has not read yet, kept in
-// the window itself. So no event is lost however slow the reader is, a newer
-// CONFIGURE replaces an unread one, and there is no queue to bound.
+// Most events are facts about a window that its program has not read yet, kept
+// in the window itself. A newer one replaces an unread one.
+// Keys, buttons and the focus are a history, so they wait in the connection's
+// bounded queue, in their order.
+//
+// The compositor takes a scene and reports completion. A replaced picture
+// goes back to its program when the scene lets go of it. A lock waits for
+// a new frame or a confirmed blank.
+//
+// Input comes from the seat's devices while a compositor is connected. It goes to
+// the shown desktop only: keys to the window with the focus, the pointer to the
+// window under it, and a release always to where its press went.
 
 #include "ok/core/types.hpp"
 #include "ok/uapi/window.h"
@@ -24,14 +33,28 @@
 namespace ok::window
 {
 inline constexpr usize buffer_page_size = 4096;
-// A buffer's number names its mmap offset: 2^28 bytes apart, the largest
-// buffer (8192 * 8192 * 4). 16-bit numbers keep the offset inside the 44 bits
-// a 32-bit program's mmap2 can express.
-inline constexpr u32 buffer_offset_shift = 28;
+inline constexpr usize table_entries = buffer_page_size / sizeof(uptr);
+
+constexpr usize buffer_tables(usize pages)
+{
+    return (pages + table_entries - 1) / table_entries;
+}
+
+// Opaque page offsets fit even a 32-bit byte offset.
+inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
 // Connections one user other than root may hold open, in all roles.
-inline constexpr u32 user_connection_capacity = 128;
-static_assert(u64{OK_WINDOW_MAX_EDGE} * OK_WINDOW_MAX_EDGE * 4 <= u64{1} << buffer_offset_shift);
+inline constexpr u32 user_connection_capacity = 224;
+inline constexpr u32 desktop_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
+inline constexpr u32 process_connection_capacity = 64;
+inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
+// Keys and buttons held down at the same time; a further press is ignored.
+inline constexpr usize pressed_capacity = 32;
+// Two presses on a title bar within this time are a double click.
+inline constexpr u32 double_click_milliseconds = 400;
+// How long a locked desktop's last picture may stay before the screen goes black.
+inline constexpr u64 cover_nanoseconds = 1'000'000'000;
+static_assert((u64{last_buffer_number} << buffer_offset_shift) <= ~u32{0});
 
 struct Connection;
 struct Desktop;
@@ -51,27 +74,46 @@ enum class BufferState : u8
 {
     program, // The program may draw into it, present it or destroy it.
     content, // The window's picture; the service's until it is released.
+    screen,  // Replaced, but the compositor's scene still shows it.
+    pending, // The create reply is still being copied.
+};
+
+// Shared by opens from one process. A picture mapping can outlive every open.
+struct Account
+{
+    Account* next{};
+    u32 pid{};
+    u32 connections{};
+    u32 windows{};
+    usize pages{};
 };
 
 struct Buffer
 {
-    Buffer* next{}; // Only in a Retired list.
+    Account* account{};
+    Buffer* next{}; // Held picture bucket or Retired list.
     u32 number{};
     u32 width{};
     u32 height{};
     u32 format{};
     u32 pitch{};
-    usize pages{};
+    usize pages{};   // Only data pages are mapped.
     void* storage{}; // The node's: the pages themselves.
     BufferState state{BufferState::program};
+    bool held{}; // Part of the compositor's scene.
     bool release_unread{};
-    u32 references{}; // The window's one and one per mapping.
+    u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
+    u32 references{}; // Window, pending reply and mappings.
     u32 desktop{};    // The number of the desktop it is charged to.
 };
 
 struct Window
 {
     Window* next{}; // Its connection's windows, newest first; or a Retired list.
+    Window* popup_next{};
+    Window** popup_link{};
+    Window* scene_next{};
+    Window** scene_link{};
     Window* below{};
     Window* above{};
     Connection* connection{};
@@ -87,35 +129,133 @@ struct Window
     u32 maximum_height{};
     Text title{};
     Text application{};
+    u32 title_serial{};
+    u32 cursor{}; // OK_WINDOW_CURSOR_*
 
     std::array<Buffer*, OK_WINDOW_MAX_BUFFERS> buffers{};
     Buffer* content{}; // Null until the first PRESENT and once dismissed.
+    // What changed in the picture since the compositor last looked.
+    std::array<ok_window_rectangle, OK_WINDOW_MAX_DAMAGE> damage{};
+    u32 damage_count{};
+    bool frame_wanted{};   // Presented, and in no scene yet.
+    bool frame_composed{}; // In a scene that is not on the screen yet.
     bool dismissed{};
+    u32 born{}; // The newest press when it was created.
+    // Its place and size before it was maximized.
+    i32 normal_x{};
+    i32 normal_y{};
+    u32 normal_width{};
+    u32 normal_height{};
+    // The edges that stay where they are while the size of its picture changes,
+    // because the user drags the opposite ones: OK_WINDOW_EDGE_LEFT or TOP.
+    u32 moving_edges{};
 
     // What the program has not read.
     bool configure_unread{};
     bool close_unread{};
     bool dismissed_unread{};
+    bool frame_unread{};
+    u32 dismissed_serial{};
+    bool pointer_unread{};
+    bool pointer_inside{};
+    u8 pointer_modifiers{};
+    u8 wheel_modifiers{};
+    i32 pointer_x{};
+    i32 pointer_y{};
+    u32 pointer_time{};
+    i32 wheel_x{};
+    i32 wheel_y{};
+    u32 wheel_time{};
+    u32 frame_time{};
+    i32 wheel_up{}; // Steps, both 0: read.
+    i32 wheel_right{};
     u32 serial{}; // Of the newest CONFIGURE, with its size:
     u32 width{};
     u32 height{};
+};
+
+// Each bit represents one stable window slot. Compare 32 rectangles in parallel.
+struct WindowIndex
+{
+    using Edge = std::array<u32, 13>;
+
+    struct Block
+    {
+        u32 visible{};
+        u32 focusable{};
+        Edge left{}, right{}, top{}, bottom{};
+        std::array<u32, 8> rank{};
+    };
+
+    std::array<Block, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32> blocks{};
+    std::array<Window*, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots{};
+
+    void insert(Window& window, u32 rank);
+    void erase(Window& window);
+    u32 rank(const Window& window) const;
+    Window* highest(i32 x, i32 y, bool focus) const;
 };
 
 struct Desktop
 {
     u32 number{}; // 0: a free slot.
     u32 uid{};
+    u32 input_serial{};
+    bool caps_lock{};
+    bool num_lock{};
     bool greeter{};
+    bool locked{};
+    bool cover_wanted{};  // The current lease still owes a frame or blank.
+    bool locked_unread{}; // What the manager has not read, with:
+    bool blanked{};
+    u32 retiring{}; // Only the outstanding blanks this lock must wait for.
     u32 connections{};
     u32 windows{};
+    WindowIndex* index{};
+    Window* popups{};
     Window* bottom{}; // Stacking order, linked through above and below.
     Window* top{};
-    usize pages{}; // Buffer pages charged to it.
+    Window* focus{}; // A toplevel; has the keys while the desktop is shown.
+    usize pages{};   // Buffer pages charged to it.
+    // The clipboard's item; null when it is empty.
+    Buffer* clipboard{};
+    u32 clipboard_length{};
+    u32 clipboard_item{};
+    std::array<char, OK_WINDOW_TYPE_CAPACITY> clipboard_type{};
+};
+
+// A KEY, BUTTON or FOCUS that waits to be read.
+struct QueuedEvent
+{
+    u32 window{};
+    u32 serial{};
+    u32 milliseconds{};
+    i32 x{};
+    i32 y{};
+    u16 code{};
+    u8 type{};
+    bool on{}; // Pressed, or focused.
+    u8 modifiers{};
+};
+
+// One snapshot in page-sized pieces. The node lends it to one call at a time.
+struct SceneWindows
+{
+    static constexpr usize per_page = buffer_page_size / sizeof(ok_window_scene_window);
+    static constexpr usize page_count = (OK_WINDOW_MAX_DESKTOP_WINDOWS + per_page - 1) / per_page;
+    using Page = std::array<ok_window_scene_window, per_page>;
+    std::array<Page*, page_count> pages{};
+
+    ok_window_scene_window& operator[](usize index) const
+    {
+        return (*pages[index / per_page])[index % per_page];
+    }
 };
 
 struct Connection
 {
     Connection* next{};
+    Account* account{};
     void* file{}; // The node's: whom to wake.
     u32 owner{};  // The uid that opened it.
     u32 role{};
@@ -125,14 +265,31 @@ struct Connection
     u32 last_buffer{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
-    bool wake{}; // Something became readable since the node last looked.
+    bool wake{};          // Something became readable since the node last looked.
+    u32 last_serial{};    // The newest press it was sent.
+    u32 clipboard_item{}; // The newest item it set or was told of.
+    bool clipboard_unread{};
+    bool scene_unread{};     // The compositor's.
+    SceneWindows snapshot{}; // The node's spare storage.
+
+    std::array<QueuedEvent, OK_WINDOW_MAX_QUEUED> queue{};
+    u32 queue_head{};
+    u32 queue_count{};
+    bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
+    u8 recovery_modifiers{};
+    // Modifier snapshots recorded since the most recent loss of sync.
+    using Updated = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
+    Updated pointer_updated{}, wheel_updated{};
 };
 
 // Records a request took out of the service, for the node to free.
 struct Retired
 {
+    WindowIndex* index{};
+    Account* accounts{};
     Window* windows{};
     Buffer* buffers{};
+    usize pages{}; // Still charged until the node frees the buffers.
 };
 
 // Buffer pages: all together, one desktop alone, and the part of the total
@@ -152,44 +309,127 @@ public:
         limits_ = limits;
     }
 
-    // `uid`: the caller's effective user, here and in connect.
-    Status open(Connection& connection, u32 uid, void* file);
+    // `uid`: the caller's effective user, here and in connect. `seat`: whether the
+    // caller holds the seat lease.
+    // The node lends a fresh account. Only the first open retains it.
+    Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
     void close(Connection& connection, Retired& retired);
-    Status connect(Connection& connection, u32 uid, const ok_window_connect& request);
+    Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
-    Status create_desktop(const Connection& manager, ok_window_desktop& request);
+    Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
+    Status lock_desktop(const Connection& manager, uptr number, u64 nanoseconds);
+    Status unlock_desktop(const Connection& manager, uptr number);
 
     // `record`: value-initialized; the service's from success until it is retired.
     Status create_window(Connection& connection, ok_window_create& request, Window& record);
     Status destroy_window(Connection& connection, uptr number, Retired& retired);
     Status set_window(Connection& connection, const ok_window_set& request);
 
-    // A buffer comes in two steps, so that its pages are found and cleared
-    // without the lock: reserve charges it and describes it in `record`;
-    // attach gives it to its window, or fails and leaves the caller to cancel.
+    // Reserve charges the pages before allocation. A failed attach needs cancel.
+    // After attach, finish_buffer publishes or drops the pending buffer.
     Status reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status attach_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
-    void cancel_buffer(const Buffer& record);
+    Status finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired);
+    void cancel_buffer(Buffer& record, Retired& retired);
+    void refund_pages(Retired& retired);
     Status destroy_buffer(Connection& connection, uptr number, Retired& retired);
     Status present(Connection& connection, const ok_window_present& request);
 
-    // A mapping keeps the pages and their charge, not the buffer.
-    Result<Buffer*> map_buffer(Connection& connection, u64 offset, u64 length);
+    // A program's own buffer, or a picture of the compositor's scene, which it may
+    // not write. A mapping keeps the pages and their charge, not the buffer.
+    Result<Buffer*> map_buffer(Connection& connection, u64 offset, u64 length, bool write);
     static void duplicate_mapping(Buffer& buffer);
     void unmap_buffer(Buffer& buffer, Retired& retired);
 
-    // What the user asks of any window; step 2 brings the requests.
+    Status act(Connection& connection, const ok_window_action& request);
+
+    // In two steps as a buffer: reserve charges the item's pages, which the caller
+    // then fills; set makes it the item, or fails and leaves the caller to cancel.
+    // An empty item has no record.
+    Status reserve_clipboard(const Connection& connection, const ok_window_clipboard& request, Buffer& record);
+    Status prepare_clipboard(const Connection& connection, ok_window_clipboard& request, const Buffer* record) const;
+    Status set_clipboard(
+        Connection& connection,
+        ok_window_clipboard& request,
+        Buffer* record,
+        Retired& retired,
+        u32 expected = 0
+    );
+    // Describes the item in `request` and refers to its pages until unmap_buffer;
+    // null when it is empty.
+    Result<Buffer*> read_clipboard(const Connection& connection, ok_window_clipboard& request);
+
+    // The compositor's screen, and the input of the seat while it is connected.
+    [[nodiscard]] Status check_compositor(const Connection& connection) const;
+    Status set_screen(const Connection& compositor, const ok_window_screen& request);
+    // The compositor lost the seat: its connection ends.
+    void seat_lost(u32 pending = 0, bool blanked = false);
+    void retirement_blanked(u32 displays);
+    void input_lost(u32 device, u32 milliseconds);
+    bool begin_present(u32 display);
+    void presented(u32 display);
+
+    // The shown desktop in stacking order. Check capacity before releasing
+    // the previous scene's pictures.
+    Status take_scene(
+        const Connection& compositor,
+        ok_window_scene& request,
+        const SceneWindows& windows,
+        u64& generation
+    );
+    void finish_scene(const Connection& compositor, u32 serial, u64 generation, bool copied);
+    Status frame_done(const Connection& compositor, const ok_window_frame& request);
+    Status read_title(const Connection& compositor, ok_window_title& request);
+    // The seat confirms the same decision only after every flush succeeds.
+    u64 cover(u64 nanoseconds);
+    void confirm_cover(u64 generation, bool performed);
+
+    [[nodiscard]] bool covered() const
+    {
+        return cover_ != Cover::open;
+    }
+
+    [[nodiscard]] bool takes_input() const
+    {
+        return compositor_ != nullptr;
+    }
+
+    // A key or a pointer button (evdev codes).
+    void key(u32 code, bool pressed, u32 milliseconds, u32 device = 0);
+    void move_pointer(i32 right, i32 down, u32 milliseconds);
+    // From an absolute device: 0 .. 65535 across the screen.
+    void place_pointer(u32 x, u32 y, u32 milliseconds);
+    void wheel(i32 up, i32 right, u32 milliseconds);
+
+    // What the user asks of any window.
     Status resize(u32 window, u32 width, u32 height);
     Status ask_close(u32 window);
     Status dismiss(u32 popup);
 
     // Whole events, as many as fit; would_block when none is due.
     Result<usize> read(Connection& connection, std::span<ok_window_event> out);
-    [[nodiscard]] static bool readable(const Connection& connection);
-    // The next connection with news, once per change.
-    Connection* take_wake();
+    [[nodiscard]] bool readable(const Connection& connection) const;
+
+    // A single pass under the lock. Later changes belong to their producers.
+    template <typename Collect>
+    void take_wakes(Collect&& collect)
+    {
+        if (!wake_)
+        {
+            return;
+        }
+        wake_ = false;
+        for (auto* connection = connections_; connection; connection = connection->next)
+        {
+            if (connection->wake)
+            {
+                connection->wake = false;
+                collect(*connection);
+            }
+        }
+    }
 
     [[nodiscard]] const Desktop* desktop(uptr number) const;
 
@@ -198,29 +438,194 @@ public:
         return shown_;
     }
 
+    [[nodiscard]] i32 pointer_x() const
+    {
+        return pointer_x_;
+    }
+
+    [[nodiscard]] i32 pointer_y() const
+    {
+        return pointer_y_;
+    }
+
+    [[nodiscard]] const Window* focused() const
+    {
+        return focused_;
+    }
+
     [[nodiscard]] usize pages() const
     {
         return pages_;
     }
 
 private:
+    // What the pointer is on: a window's content or a part of its frame.
+    enum class Part : u8
+    {
+        none,
+        content,
+        title,
+        minimize,
+        maximize,
+        close,
+        edge,
+    };
+
+    struct Hit
+    {
+        Window* window{};
+        Part part{Part::none};
+        u32 edges{};
+    };
+
+    // From the first button's press to the last one's release the pointer
+    // belongs to what it was pressed on.
+    struct Grab
+    {
+        Window* window{};
+        Part part{Part::none}; // title: moving; edge: resizing.
+        u32 edges{};
+        i32 x{}; // The pointer when it began,
+        i32 y{};
+        i32 window_x{}; // and the window.
+        i32 window_y{};
+        u32 width{};
+        u32 height{};
+        u32 device{}; // The bit of the device whose press began it.
+    };
+
+    struct Pressed
+    {
+        u32 code{}; // 0: free; no device sends it.
+        u32 devices{};
+        u32 window{};
+        u32 desktop{};
+        u32 serial{};
+        bool frame{};
+    };
+
+    struct Area
+    {
+        i32 x{};
+        i32 y{};
+        u32 width{};
+        u32 height{};
+    };
+
+    [[nodiscard]] static bool visible(const Window& window);
+    [[nodiscard]] static Area content_area(const Window& window);
+    void index_window(Window& window);
+    void index_group(Window& window);
+    [[nodiscard]] Hit hit() const;
+    void press(u32 code, u32 milliseconds, u32 devices);
+    void press_button(Pressed& pressed, bool first, u32 milliseconds);
+    void release(Pressed& pressed, u32 milliseconds);
+    void release_frame();
+    void pointer_moved(u32 milliseconds);
+    void drag();
+    void begin_drag(Window& window, Part part, u32 edges);
+    void tell_pointer(Window& window, bool inside, u32 milliseconds);
+    void drop_input();
+    [[nodiscard]] u8 modifiers(const Desktop& desktop) const;
+    [[nodiscard]] bool button_down() const;
+    void queue(Connection& connection, const QueuedEvent& event);
+    void send(Window& window, const QueuedEvent& event);
+    void show(Desktop* desktop);
+    void activate(Window& toplevel);
+    void appear(Window& toplevel);
+    void set_state(Window& toplevel, u32 state);
+    void fill_screen(Window& toplevel);
+    void keep_reachable(Window& toplevel) const;
+    void dismiss_others(Desktop& desktop, const Window* kept);
+    void dismiss_popup(Window& popup);
+    void dismiss_one(Window& popup);
+    // After any change: who has the focus and what the pointer is over.
+    void settle();
+    void rehover();
+    void forget(const Window& window);
     Desktop* find_desktop(uptr number);
     Window* find_window(u32 number);
     void remove_window(Window& window, Retired& retired);
     void remove_all(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
-    void uncharge(const Buffer& buffer);
+    void release_account(Account& account, Retired& retired);
+    Status charge(Desktop& desktop, usize pages, Buffer& record);
+    [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;
+    // Tells the program with the focus about an item it does not know.
+    void offer_clipboard();
     void configure(Window& window, u32 width, u32 height);
     void notify(Connection& connection);
+    // The scene is not what the compositor last read.
+    void scene_changed();
+    void picture_changed(Window& window, const ok_window_present& request, bool size);
+    [[nodiscard]] u32 cursor() const;
+    // The service does not need the buffer any more; its program gets it back at
+    // once, or when the compositor lets go of it.
+    void give_back(Window& window, Buffer& buffer);
+    // The compositor's scene ends.
+    void let_go(bool superseded, u32 milliseconds = 0);
+    Window* composing_{};
+    std::array<Buffer*, OK_WINDOW_MAX_DESKTOP_WINDOWS> held_{};
+    void release_picture(Buffer& buffer);
+    void compositor_gone();
+    [[nodiscard]] bool lock_waits() const;
+    void complete_lock(bool blanked);
+    void publish_lock(Desktop& desktop);
+    [[nodiscard]] u32 next_picture();
 
     std::array<Desktop, OK_WINDOW_MAX_DESKTOPS> desktops_{};
+    Account* accounts_{};
     Connection* connections_{};
-    const Connection* manager_{};
+    Connection* manager_{};
+    Connection* compositor_{};
     u32 shown_{};
     u32 last_desktop_{};
     u32 last_window_{};
     bool wake_{};
     usize pages_{};
     PageLimits limits_{};
+
+    enum class ScenePhase : u8
+    {
+        done,
+        copying,
+        delivered,
+    };
+
+    struct Scene
+    {
+        u32 serial{};
+        ScenePhase phase{};
+        u32 black{}; // Displays still showing a substitute for this scene.
+        bool lock_eligible{};
+    };
+
+    Scene scene_{};
+    u64 cover_nanoseconds_{}; // Deadline of the first outstanding LOCK.
+    enum class Cover : u8
+    {
+        open,
+        blanking,
+        covered,
+    };
+    Cover cover_{};
+    u32 retiring_{}; // Unconfirmed blanks from former leases.
+    u64 cover_generation_{1};
+    u32 exposed_{};   // Displays that may still show a desktop.
+    u32 uncovered_{}; // Those still awaiting a full post-lock present.
+    u32 presenting_scene_{};
+    u32 last_picture_{};
+    std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
+
+    ok_window_screen screen_{};
+    i32 pointer_x_{};
+    i32 pointer_y_{};
+    u32 now_{}; // Milliseconds of the newest input.
+    std::array<Pressed, pressed_capacity> pressed_{};
+    Grab grab_{};
+    Window* hover_{};              // Whose content the pointer is in, as it was told.
+    Window* focused_{};            // Which window was told that it has the focus.
+    const Window* title_window_{}; // The last press on a title bar.
+    u32 title_time_{};
 };
 } // namespace ok::window

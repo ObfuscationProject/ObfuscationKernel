@@ -1,4 +1,6 @@
 // Native page pool, address-space retirement, mmap/mprotect/munmap/brk and fork copies.
+#include "ok/fs/display_node.hpp"
+#include "ok/uapi/window.h"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -1580,7 +1582,10 @@ namespace
 {
 // Puts the staged frames at [address, address + size) in place of the `removed`
 // records from `first` on, which are all the records of that range. The caller
-// holds mm. A refusal changes nothing and gives the frames back.
+// holds mm. A refusal gives the frames back and changes nothing, except that
+// `over_modules` (MAP_FIXED) may already have removed the range's module file
+// mappings: their translations must go before the page tables are updated, and
+// that update can still run out of memory.
 Status install_range(
     sched::ProcessResources& resources,
     StagedRange& staged,
@@ -1588,7 +1593,8 @@ Status install_range(
     uptr address,
     usize size,
     usize first,
-    usize removed
+    usize removed,
+    bool over_modules = false
 )
 {
     const auto& pages = resources.native_pages;
@@ -1608,6 +1614,10 @@ Status install_range(
     if (status)
     {
         status = candidate.append(pages, first + removed, pages.size());
+    }
+    if (status && over_modules)
+    {
+        status = remove_module_range(resources, address, address + size);
     }
     if (status)
     {
@@ -2266,15 +2276,6 @@ Result<uptr> native_mmap(
     {
         return Status::no_memory("native process page capacity exceeded");
     }
-    // MAP_FIXED replaces module file mappings in the range as well.
-    if (fixed)
-    {
-        const sched::AddressSpaceGate::Hold hold(resources.mm);
-        if (auto status = remove_module_range(resources, hint, hint + size); !status)
-        {
-            return status;
-        }
-    }
 
     // Where the range goes and what it replaces, from the records as they are
     // now (the caller holds mm). Run read-only before staging, so a refusal
@@ -2384,12 +2385,55 @@ Result<uptr> native_mmap(
     }
     const uptr address = planned.value().address;
     const usize first = planned.value().first, removed_count = planned.value().removed;
-    if (auto status = install_range(resources, staged, retirement, address, size, first, removed_count); !status)
+    // MAP_FIXED replaces module file mappings in the range as well.
+    if (auto status = install_range(resources, staged, retirement, address, size, first, removed_count, fixed); !status)
     {
         return status;
     }
     return address;
 }
+
+namespace
+{
+// Gives the records [first, last), which are those of [address, address +
+// size), the access `flags`. The caller holds mm. A refusal changes nothing.
+Status protect_native_pages(
+    sched::ProcessResources& resources,
+    uptr address,
+    usize size,
+    usize first,
+    usize last,
+    u8 flags
+)
+{
+    auto copied = Pages::clone(resources.native_pages, page_pool);
+    if (!copied)
+    {
+        return copied.status();
+    }
+    Pages candidate = std::move(copied.value());
+    for (usize index = first; index < last; ++index)
+    {
+        smp::rcu_checkpoint();
+        auto& page = candidate[index];
+        if (page.shm & shm_revoked)
+        {
+            page.shm = (page.shm & ~shm_access) | flags;
+            continue;
+        }
+        settle_access(page, flags, exclusive_frame(page_pool, page.physical_address));
+    }
+    auto status = replace_native_pages(resources, candidate, address, address + size);
+    if (status)
+    {
+        if (auto retired = candidate.clear(); !retired)
+        {
+            runtime_failure = retired;
+        }
+    }
+    return status;
+}
+} // namespace
 
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection)
 {
@@ -2419,17 +2463,16 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     }
     // Module file mappings in the range take the access whole (a range that
     // cuts one is refused) and lose their translations.
-    const usize module_pages = module_mappings.pages_in(&resources, address, address + rounded.value());
-    if (module_pages)
+    const auto module_range =
+        module_mappings.admit_protection(&resources, address, address + rounded.value(), flags.value());
+    if (!module_range)
     {
-        if (!module_mappings.whole_areas(&resources, address, address + rounded.value()))
-        {
-            return Status::invalid_argument("mprotect would split a module file mapping");
-        }
-        if (protection == posix::prot_WRITE)
-        {
-            return Status::unsupported("module file mappings take none, read, read/write or read/execute");
-        }
+        return module_range.status();
+    }
+    const usize module_pages = module_range.value();
+    if (module_pages && protection == posix::prot_WRITE)
+    {
+        return Status::unsupported("module file mappings take none, read, read/write or read/execute");
     }
     // Complete authority/protection admission before staging any changed page
     // list or hardware table. A refusal preserves the entire original range.
@@ -2467,80 +2510,39 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     {
         return Status::no_memory("native protection range contains unmapped pages");
     }
+    // The native pages first: that can still run out of memory. Nothing of the
+    // module part can fail once admitted, for its areas change only under mm.
+    if (first != last)
+    {
+        if (auto status = protect_native_pages(resources, address, rounded.value(), first, last, flags.value());
+            !status)
+        {
+            return status;
+        }
+    }
     if (module_pages)
     {
         ModuleMappings::Pending pending;
         auto protected_areas =
             module_mappings.protect(&resources, address, address + rounded.value(), flags.value(), pending);
-        if (auto status = pending.run(module_mappings.backend()); !status)
+        if (auto status = pending.run(module_mappings); !status)
         {
             runtime_failure = status;
         }
-        if (!protected_areas)
-        {
-            return protected_areas.status();
-        }
-        if (module_pages == admitted)
-        {
-            return Status::success();
-        }
+        return protected_areas ? Status::success() : protected_areas.status();
     }
-    auto copied = Pages::clone(resources.native_pages, page_pool);
-    if (!copied)
-    {
-        return copied.status();
-    }
-    Pages candidate = std::move(copied.value());
-    for (usize index = first; index < last; ++index)
-    {
-        smp::rcu_checkpoint();
-        auto& page = candidate[index];
-        if (page.shm & shm_revoked)
-        {
-            page.shm = (page.shm & ~shm_access) | flags.value();
-            continue;
-        }
-        settle_access(page, flags.value(), exclusive_frame(page_pool, page.physical_address));
-    }
-    auto status = replace_native_pages(resources, candidate, address, address + rounded.value());
-    if (status)
-    {
-        if (auto retired = candidate.clear(); !retired)
-        {
-            runtime_failure = retired;
-        }
-    }
-    return status;
+    return Status::success();
 }
 
-Status native_munmap(sched::ProcessResources& resources, uptr address, usize length)
+namespace
 {
-    const sched::AddressSpaceGate::Hold hold(resources.mm);
-    if (resources.mm.dead)
-    {
-        return Status::no_process("native address space was torn down");
-    }
-    auto rounded = native_page_length(length);
-    if (!rounded)
-    {
-        return rounded.status();
-    }
-    if (!valid_native_range(address, rounded.value()))
-    {
-        return Status::invalid_argument("native unmap range is invalid");
-    }
-    if (private_signal_reserved_range(resources, address, rounded.value()))
-    {
-        return Status::denied("private signal return page is reserved");
-    }
-    // Module file mappings in the range: trimmed, split or closed.
-    if (auto status = remove_module_range(resources, address, address + rounded.value()); !status)
-    {
-        return status;
-    }
+// Removes the native pages of [address, address + size). The caller holds mm.
+// A refusal changes nothing.
+Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usize size)
+{
     const auto& pages = resources.native_pages;
     const usize first = record_at(pages, address);
-    const usize last = record_at(pages, address + rounded.value());
+    const usize last = record_at(pages, address + size);
     for (usize index = first; index < last; ++index)
     {
         smp::rcu_checkpoint();
@@ -2573,12 +2575,12 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     {
         return status;
     }
-    if (auto status = replace_native_pages(resources, candidate, address, address + rounded.value()); !status)
+    if (auto status = replace_native_pages(resources, candidate, address, address + size); !status)
     {
         return status;
     }
     // No CPU reaches the removed frames any more.
-    if (auto status = retirement.release_range(candidate, address, rounded.value()); !status)
+    if (auto status = retirement.release_range(candidate, address, size); !status)
     {
         runtime_failure = status;
     }
@@ -2589,10 +2591,48 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     return Status::success();
 }
 
+// Removes all of [address, address + size). The caller holds mm. The native
+// pages go first, for that can run out of memory. A module area can only refuse
+// to be split, and a range that splits one lies inside it: there are no native
+// pages then. So a refusal changes nothing.
+Status unmap_range(sched::ProcessResources& resources, uptr address, usize size)
+{
+    if (auto status = unmap_native_pages(resources, address, size); !status)
+    {
+        return status;
+    }
+    // Trimmed, split or closed.
+    return remove_module_range(resources, address, address + size);
+}
+} // namespace
+
+Status native_munmap(sched::ProcessResources& resources, uptr address, usize length)
+{
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    if (resources.mm.dead)
+    {
+        return Status::no_process("native address space was torn down");
+    }
+    auto rounded = native_page_length(length);
+    if (!rounded)
+    {
+        return rounded.status();
+    }
+    if (!valid_native_range(address, rounded.value()))
+    {
+        return Status::invalid_argument("native unmap range is invalid");
+    }
+    if (private_signal_reserved_range(resources, address, rounded.value()))
+    {
+        return Status::denied("private signal return page is reserved");
+    }
+    return unmap_range(resources, address, rounded.value());
+}
+
 // A module file mapping (module-files.md row 15): an area, never records, so
-// no frame is staged and the memory account charges nothing. MAP_FIXED first
-// unmaps the range (records and areas); a sibling that maps it again before
-// the area is added makes the call fail rather than overlap.
+// no frame is staged and the memory account charges nothing. MAP_FIXED takes a
+// slot for the new area before it unmaps the range: a fault may keep the old
+// area's slot after its removal.
 Result<uptr> native_mmap_module(
     sched::ProcessResources& resources,
     uptr hint,
@@ -2601,7 +2641,10 @@ Result<uptr> native_mmap_module(
     ModuleFile* file,
     void* object,
     u64 first_page,
-    u8 flags
+    u8 flags,
+    bool read_only,
+    u32 uid,
+    bool greeter
 )
 {
     if (!size || (size & (hw::page_size - 1)))
@@ -2618,15 +2661,31 @@ Result<uptr> native_mmap_module(
         {
             return Status::denied("private signal return page is reserved");
         }
-        if (auto status = native_munmap(resources, hint, size); !status)
-        {
-            return status;
-        }
     }
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
         return Status::no_process("native address space was torn down");
+    }
+    // Only compositor views of the kernel window node are permanently read-only.
+    static_assert(module_mapping_compositor_reserve >= OK_WINDOW_MAX_DESKTOP_WINDOWS);
+    const bool window = file->major == fs::window_major && file->minor == fs::window_minor;
+    const bool compositor = window && read_only;
+    greeter = window && !read_only && greeter;
+    if (fixed)
+    {
+        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor, greeter);
+        if (!slot)
+        {
+            return slot.status();
+        }
+        if (auto status = unmap_range(resources, hint, size); !status)
+        {
+            module_mappings.cancel(slot.value());
+            return status;
+        }
+        module_mappings.fill(slot.value(), hint, size / hw::page_size, file, object, first_page, flags, read_only);
+        return hint;
     }
     auto available = [&](uptr candidate)
     {
@@ -2638,14 +2697,7 @@ Result<uptr> native_mmap_module(
                && !mapped_until(resources.native_pages, candidate, size);
     };
     uptr address = hint & ~(hw::page_size - 1);
-    if (fixed)
-    {
-        if (!available(address))
-        {
-            return Status::busy("the fixed range was mapped again meanwhile");
-        }
-    }
-    else if (hint == 0 || !available(address) || meets_stack(resources, address, size))
+    if (hint == 0 || !available(address) || meets_stack(resources, address, size))
     {
         address = first_fit(resources, size);
         if (!address || !available(address))
@@ -2653,7 +2705,19 @@ Result<uptr> native_mmap_module(
             return Status::no_memory("native virtual address window exhausted");
         }
     }
-    auto added = module_mappings.add(&resources, address, size / hw::page_size, file, object, first_page, flags);
+    auto added = module_mappings.add(
+        &resources,
+        address,
+        size / hw::page_size,
+        file,
+        object,
+        first_page,
+        flags,
+        read_only,
+        uid,
+        compositor,
+        greeter
+    );
     if (!added)
     {
         return added.status();
@@ -3189,17 +3253,19 @@ i64 fork_process(
     // Module file mappings (module-files.md row 15): the child gets a copy of
     // each (map_open), under the parent's mm; its space has no translation
     // of them yet. A failure leaves the copies made to the child's teardown.
-    const auto modules = [&]
+    const auto areas_copied = [&]
     {
         auto& parent = process->resources();
         const sched::AddressSpaceGate::Hold hold(parent.mm);
-        return module_mappings.drain([&](ModuleMappings::Pending& pending, usize& cursor)
-                                     { return module_mappings.copy(&parent, &child->resources(), pending, cursor); });
+        return module_mappings.drain(
+            [&](ModuleMappings::Pending& pending, usize& cursor)
+            { return module_mappings.copy(&parent, &child->resources(), pending, cursor, child->credentials().euid); }
+        );
     }();
-    if (!modules)
+    if (!areas_copied)
     {
         rollback();
-        return error(modules);
+        return error(areas_copied);
     }
     if (vfork_stack)
     {
