@@ -727,6 +727,50 @@ void already_orphaned(Kernel& kernel, u64 init)
     drain(init);
 }
 
+// kill(0, SIGTSTP): an orphaned group ignores it, a held one stops whole,
+// and the send asks once which of the two it is.
+void group_stop(Kernel& kernel, u64 init)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto shell = fork(kernel, init);
+    CHECK(scheduler.set_process_group(shell, 0, 0));
+    std::array<u64, 6> chain{};
+    for (usize i = 0; i < chain.size(); ++i)
+    {
+        chain[i] = fork(kernel, i ? chain[i - 1] : shell);
+    }
+    expect(scheduler.process_group_orphaned(shell));
+    expect(linux_kill(kernel, chain[2], 0, 20) == 0);
+    for (auto pid : chain)
+    {
+        expect(!job(kernel, pid).stopped);
+    }
+    {
+        const native::SignalHold signals;
+        native::GroupStopScope outer;
+        expect(outer.orphaned(kernel, shell));
+        grouped(kernel, shell, chain[0]);
+        expect(!scheduler.process_group_orphaned(chain[0]) && outer.orphaned(kernel, shell));
+        native::GroupStopScope inner;
+        expect(!inner.orphaned(kernel, chain[0]));
+    }
+    for (usize i = 1; i < chain.size(); ++i)
+    {
+        CHECK(scheduler.set_process_group(chain[i - 1], static_cast<i32>(chain[i]), static_cast<i32>(chain[0])));
+    }
+    expect(linux_kill(kernel, chain[2], 0, 20) == 0);
+    for (auto pid : chain)
+    {
+        expect(job(kernel, pid).stopped);
+    }
+    expect(!job(kernel, shell).stopped);
+    for (usize i = chain.size(); i--;)
+    {
+        release(kernel, chain[i]);
+    }
+    release(kernel, shell);
+}
+
 void many_orphan_groups(Kernel& kernel)
 {
     auto& scheduler = kernel.scheduler();
@@ -1481,6 +1525,7 @@ int main()
     own_group_orphan(kernel, true);
     own_group_orphan(kernel, false);
     already_orphaned(kernel, init);
+    group_stop(kernel, init);
     many_orphan_groups(kernel);
     unpublished_indexes(kernel);
     task_locked_readers(kernel);

@@ -46,8 +46,10 @@ inline constexpr usize locks_per_uid = 32;
 inline constexpr usize max_timerfd_objects = 64; // One per window: a client repeats keys with it.
 inline constexpr usize max_signalfd_objects = 16;
 inline constexpr u64 eventfd_counter_max = 0xfffffffffffffffeULL;
-// Linux EP_MAX_NESTS: an epoll instance may watch instances four deep.
+// Linux EP_MAX_NESTS: a chain of instances has at most four links. poll() of
+// its first instance evaluates one level more than epoll_wait() there.
 inline constexpr usize max_epoll_nesting = 4;
+inline constexpr usize max_epoll_depth = max_epoll_nesting + 1;
 
 // Bit 63 distinguishes a recorded edge from an unreported registration.
 inline constexpr u64 epoll_edge_valid = u64{1} << 63;
@@ -252,6 +254,57 @@ public:
                        && epolls_[handle.slot].generation == handle.generation
                    ? &epolls_[handle.slot]
                    : nullptr;
+    }
+
+    // Whether the instance in slot `parent` may watch the one in `child`
+    // (Linux ep_loop_check): no loop, and the longest chain through the new
+    // link within max_epoll_nesting, whichever end was built first.
+    // `slot_of` maps a description to its instance, or to max_epoll_objects.
+    template <class SlotOf>
+    [[nodiscard]] bool nesting_allowed(usize parent, usize child, SlotOf&& slot_of) const
+    {
+        static_assert(max_epoll_objects <= 16);
+        if (parent >= max_epoll_objects || child >= max_epoll_objects)
+        {
+            return false;
+        }
+        std::array<u16, max_epoll_objects> below{}, above{};
+        for (usize slot = 0; slot < epolls_.size(); ++slot)
+        {
+            for (usize i = 0; epolls_[slot].used && i < epolls_[slot].count; ++i)
+            {
+                if (const usize watched = slot_of(epolls_[slot].entries[i].description); watched < max_epoll_objects)
+                {
+                    below[slot] = static_cast<u16>(below[slot] | (1u << watched));
+                    above[watched] = static_cast<u16>(above[watched] | (1u << slot));
+                }
+            }
+        }
+        // The links from `start` to the far end, or past the limit when the
+        // chain is too long or meets the other instance.
+        const auto links = [](const auto& edges, usize start, usize other)
+        {
+            u16 level = static_cast<u16>(1u << start);
+            for (usize count = 0; count <= max_epoll_nesting; ++count)
+            {
+                if (level & (1u << other))
+                {
+                    break;
+                }
+                u16 next = 0;
+                for (usize slot = 0; slot < max_epoll_objects; ++slot)
+                {
+                    next = static_cast<u16>(next | ((level >> slot) & 1 ? edges[slot] : 0));
+                }
+                if (!next)
+                {
+                    return count;
+                }
+                level = next;
+            }
+            return max_epoll_nesting;
+        };
+        return links(above, parent, child) + 1 + links(below, child, parent) <= max_epoll_nesting;
     }
 
     [[nodiscard]] EventfdObject* eventfd(DesktopHandle handle)

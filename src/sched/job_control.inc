@@ -103,7 +103,8 @@ bool SchedulerState::process_group_orphaned(ProcessId group, ProcessId ignored) 
                 process.session_id(),
                 !process.departed()
             };
-        }
+        },
+        [this](u64 pid) { return find(pid); }
     );
 }
 u16 SchedulerState::stopped_processes() const

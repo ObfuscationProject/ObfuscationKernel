@@ -329,8 +329,16 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     const auto input = kernel.posix().open("/dev/input/event0", OK_O_RDONLY);
     CHECK(seat && input);
     const auto key = native::display_node_wait_key({fs::DisplayNodeKind::input, 0});
-    const auto sequence = [&] { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::device_read, key); };
-    auto wakes = sequence();
+    // How often the channel's serial had moved when this looked.
+    const auto serial = [&] { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::device_read, key); };
+    auto sequence = [&, last = serial(), moves = usize{}]() mutable
+    {
+        const auto now = serial();
+        moves += now != last;
+        last = now;
+        return moves;
+    };
+    usize wakes = 0;
     bool complete = true;
     i64 result{};
     const auto control = [&](uptr request)

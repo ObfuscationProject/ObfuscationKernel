@@ -26,14 +26,16 @@ struct JobMember
 // Linux will_become_orphaned_pgrp: the group is orphaned unless a live member
 // other than `ignored` has a parent outside the group but inside the member's
 // session. A parent that is `init` never holds a group. `project` maps an
-// element of `processes` to a JobMember.
-template <typename Processes, typename Project>
+// element of `processes` to a JobMember, `find` a process ID to a pointer to
+// its element, or null.
+template <typename Processes, typename Project, typename Parent>
 [[nodiscard]] constexpr bool job_group_orphaned(
     const Processes& processes,
     u64 group,
     u64 ignored,
     u64 init,
-    Project&& project
+    Project&& project,
+    Parent&& find
 )
 {
     for (const auto& candidate : processes)
@@ -43,18 +45,13 @@ template <typename Processes, typename Project>
         {
             continue;
         }
-        for (const auto& other : processes)
+        if (const auto* found = find(member.parent))
         {
-            const JobMember parent = project(other);
-            if (parent.pid != member.parent)
-            {
-                continue;
-            }
+            const JobMember parent = project(*found);
             if (parent.group != group && parent.session == member.session)
             {
                 return false;
             }
-            break;
         }
     }
     return true;

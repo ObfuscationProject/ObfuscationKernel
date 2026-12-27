@@ -70,10 +70,11 @@ signalfd re-check every 10 ms (as poll's other channel-less sources do).
 
 ## Edge-triggered and nested epoll
 
-`wake_waiters` bumps a counter per channel (256 hashed buckets) before it
-takes the channel's waiters. An `EPOLLET` registration stores, at each
-report, the sum of its target's channel counters sampled before the check;
-it reports again only when it is ready and the sum moved, that is when a
+`wake_waiters` stores the next serial of one counter in the channel's hashed
+bucket (256) before it takes the channel's waiters. An `EPOLLET` registration
+stores, at each report, the latest serial of its target's channels sampled
+before the check; it reports again only when it is ready and a later serial
+appeared, that is when a
 producer committed new data or room since (Linux queues an edge-triggered
 item from the target's wakeup callback). A collision or a wake without new
 data reports early, which edge-triggered readers tolerate by reading to
@@ -87,14 +88,17 @@ readable while one would report; its waits link the channels of everything
 it watches. Each instance has a readiness generation. A registration edit
 or a timer expiration advances it and each enabled ancestor once under
 `ofd_table`, including expirations accounted by a read or gettime. A nested
-edge combines the channel counters with that generation after evaluating
-the children. Removing a channel cannot cancel a generation change.
+edge pairs the latest wake of the channels with that generation after
+evaluating the children. All channels take their wake serials from one
+counter, so a channel that leaves the set neither makes an edge nor hides a
+later one.
 An entry that a report consumed (`EPOLLET`, `EPOLLONESHOT`) or that a close
 removed is counted apart: it makes a sleeping owner's snapshot stale but is
 no edge for the sets around the instance. The poll audit takes a nested
 edge that moved only the generation for an expiry, not for a lost wake.
 `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
-instance itself, or that would nest more than four deep, is `ELOOP`.
+instance itself is `ELOOP`, as is one that makes a chain of more than four
+links, counted over the instances above and below it.
 
 ## epoll_wait
 

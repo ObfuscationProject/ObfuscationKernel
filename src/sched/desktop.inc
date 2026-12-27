@@ -62,7 +62,14 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             {
                 return Status::no_space("epoll instance registration table is full");
             }
-            if (watched->desktop.kind == DesktopKind::epoll && epoll_reaches_locked(target, epoll, 0))
+            const auto slot_of = [this](u16 id) -> usize
+            {
+                const auto* listed = open_description(id);
+                return listed && listed->references && desktop_objects_.epoll(listed->desktop) ? listed->desktop.slot
+                                                                                                : max_epoll_objects;
+            };
+            if (watched->desktop.kind == DesktopKind::epoll
+                && !desktop_objects_.nesting_allowed(open->desktop.slot, slot_of(target), slot_of))
             {
                 return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
             }
@@ -199,44 +206,6 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             }
         }
     }
-}
-
-// Under ofd_table: whether `from` is the epoll description `epoll` or one of
-// the instances it watches, transitively, reaches it; past the nesting limit
-// counts as reaching (Linux ep_loop_check and EP_MAX_NESTS).
-bool SchedulerState::epoll_reaches_locked(u16 from, u16 epoll, usize depth) const
-{
-    if (from == epoll)
-    {
-        return true;
-    }
-    if (depth >= max_epoll_nesting)
-    {
-        return true;
-    }
-    const auto* open = open_description(from);
-    auto* object =
-        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
-    if (!object)
-    {
-        return false;
-    }
-    for (usize index = 0; index < object->count; ++index)
-    {
-        const auto* watched = open_description(object->entries[index].description);
-        if (watched && watched->references && watched->desktop.kind == DesktopKind::epoll
-            && epoll_reaches_locked(object->entries[index].description, epoll, depth + 1))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool SchedulerState::epoll_reaches(u16 target, u16 epoll) const
-{
-    const OfdGuard table(ofd_table_);
-    return epoll_reaches_locked(target, epoll, 0);
 }
 
 Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 description, u64 now, u64 next, u64 interval)

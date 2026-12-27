@@ -492,7 +492,7 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         {
             scan.add(Reason::device_read, sched::timerfd_wait_key(handle));
         }
-        else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
+        else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_depth)
         {
             scan.add(Reason::device_read, sched::epoll_wait_key(handle));
             sched::EpollSnapshot entries{};
@@ -613,10 +613,16 @@ Result<u64> edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     {
         return sched::epoll_edge_valid;
     }
-    u32 stamp = 0;
-    for (usize i = 0; i < scan.channels.size(); ++i)
+    // The latest wake of the watched channels.
+    const auto sequence = [&](usize i)
+    { return kernel.scheduler().wake_sequence(scan.channels[i].reason, scan.channels[i].key); };
+    u32 stamp = sequence(0);
+    for (usize i = 1; i < scan.channels.size(); ++i)
     {
-        stamp += kernel.scheduler().wake_sequence(scan.channels[i].reason, scan.channels[i].key);
+        if (const u32 wake = sequence(i); kernel.scheduler().wake_follows(wake, stamp))
+        {
+            stamp = wake;
+        }
     }
     return stamp;
 }
@@ -826,8 +832,8 @@ Result<bool> desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16&
             return nested.status();
         }
         events = nested.value();
-        // The nested check may have accounted a lazy expiry. Keep channel
-        // counters separate so a removed channel cannot cancel a revision.
+        // The nested check may have accounted a lazy expiry: the revision
+        // stands beside the latest wake.
         if (wait.epoll && !(wait.reports.epoll_stamp_now[index] & sched::epoll_edge_valid))
         {
             const u64 edges = kernel.scheduler().epoll_edges(id);
@@ -1159,13 +1165,21 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             {
                 continue;
             }
-            if (last == (sched::epoll_edge_valid | now))
+            const auto* target = kernel.scheduler().referenced_description(wait.descriptions[i]);
+            const bool expiries = target && target->desktop.kind == sched::DesktopKind::timerfd;
+            const bool woken =
+                !expiries && kernel.scheduler().wake_follows(static_cast<u32>(now), static_cast<u32>(last));
+            // A timerfd's stamp is its expiration total, any other one a
+            // wake serial with a nested instance's revision above it.
+            const bool advanced =
+                expiries ? last != (sched::epoll_edge_valid | now) : ((last ^ now) & ~sched::epoll_edge_valid) >> 32;
+            if (!woken && !advanced)
             {
                 wait.fds[i].revents = 0;
                 --count;
                 timers -= (timer_reports >> i) & 1;
             }
-            else if (static_cast<u32>(last) == static_cast<u32>(now) && !((timer_reports >> i) & 1))
+            else if (!woken && !((timer_reports >> i) & 1))
             {
                 // No channel of the set moved: an expiry in it is the edge,
                 // whatever else in the set is still ready.
@@ -1186,10 +1200,11 @@ namespace
 // An epoll instance polled as a descriptor (or watched by another instance)
 // is readable while one of its registrations would report: its
 // registrations are evaluated as an epoll_wait of their own, one level
-// deeper (Linux ep_eventpoll_poll). Past max_epoll_nesting it is not ready.
+// deeper (Linux ep_eventpoll_poll). EPOLL_CTL_ADD keeps every chain within
+// max_epoll_depth.
 Result<u16> nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer)
 {
-    if (outer.nesting >= sched::max_epoll_nesting)
+    if (outer.nesting >= sched::max_epoll_depth)
     {
         return 0;
     }
@@ -2458,11 +2473,11 @@ std::optional<i64> resume_owned_wait(
     {
         return std::nullopt;
     }
-    if (const auto object = poll_object(process.pid(), thread.tid); object.pool)
+    if (const auto object = thread_wait_object(poll_waits, thread); object.pool)
     {
         return resume_poll(kernel, process, thread, object, complete);
     }
-    if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
+    if (const auto object = thread_wait_object(futex_waits, thread); object.pool)
     {
         return resume_futex(kernel, process, thread, object);
     }
@@ -2477,10 +2492,10 @@ std::optional<i64> resume_owned_wait(
     return std::nullopt;
 }
 
-bool free_owned_wait(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+bool free_owned_wait(const sched::ThreadControlBlock& thread)
 {
     return !thread.wait_registration.active()
-           && (futex_object(process.pid(), thread.tid).pool || thread.native_deadline.armed()
+           && (thread_wait_object(futex_waits, thread).pool || thread.native_deadline.armed()
                || free_hotplug_result(thread));
 }
 
@@ -2501,7 +2516,7 @@ std::optional<i64> resume_free_wait(
     {
         return std::nullopt;
     }
-    if (const auto object = futex_object(process.pid(), thread.tid); object.pool)
+    if (const auto object = thread_wait_object(futex_waits, thread); object.pool)
     {
         return resume_futex(kernel, process, thread, object);
     }

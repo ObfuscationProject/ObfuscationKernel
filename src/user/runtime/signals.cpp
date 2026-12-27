@@ -2269,7 +2269,7 @@ bool private_child_signal_owned(
     {
         return false;
     }
-    const auto object = child_wait_object(process.pid(), thread.tid);
+    const auto object = thread_wait_object(child_waits, thread);
     if (!object.pool)
     {
         return false;
@@ -2495,7 +2495,7 @@ bool private_futex_signal_owned(
     {
         return false;
     }
-    const auto object = futex_object(process.pid(), thread.tid);
+    const auto object = thread_wait_object(futex_waits, thread);
     if (!object.pool)
     {
         return false;
@@ -2747,7 +2747,7 @@ bool private_poll_signal_owned(
     {
         return false;
     }
-    out.object = poll_object(process.pid(), thread.tid);
+    out.object = thread_wait_object(poll_waits, thread);
     if (!out.object.pool)
     {
         return false;
@@ -3528,7 +3528,7 @@ bool private_signal_admit_blocked(
                       .has_value();
     }
     // Only the captured Linux receive family may admit its pending frame.
-    if (linux_udp_receive_object(recipient.pid(), target.tid).pool)
+    if (linux_udp_receive_object(target).pool)
     {
         return private_linux_udp_signal_owned(kernel, recipient, target);
     }
@@ -3582,7 +3582,7 @@ std::optional<bool> private_free_wait_admitted(
 {
     // One wait object at a time: for a futex or sleep waiter every other
     // clause of private_signal_admit_blocked is false.
-    if (wait.reason == sched::ThreadWaitReason::futex && futex_object(process.pid(), thread.tid).pool)
+    if (wait.reason == sched::ThreadWaitReason::futex && thread_wait_object(futex_waits, thread).pool)
     {
         PrivateFutexSignal futex;
         return private_futex_signal_owned(kernel, process, thread, futex);
@@ -3646,7 +3646,7 @@ bool private_wait_signal_ready(
         return wait.wait_class != sched::WaitClass::none
                && private_signal_interrupting(kernel, process, thread, signal, action);
     }
-    if (linux_udp_receive_object(process.pid(), thread.tid).pool)
+    if (linux_udp_receive_object(thread).pool)
     {
         return private_linux_udp_signal_ready(kernel, process, thread);
     }
@@ -3827,6 +3827,7 @@ i64 private_process_kill(Kernel& kernel, const sched::ProcessControlBlock& sende
     {
         return private_process_kill_one(kernel, captured, raw_pid, raw_signal);
     }
+    GroupStopScope stops;
     return user::send_process_group_signal<SignalActionCodec<private_signal_profile>::max_signal>(
         kernel.scheduler(),
         captured,
@@ -3847,6 +3848,7 @@ i64 native_process_kill(Kernel& kernel, const sched::ProcessControlBlock& sender
     {
         return native_process_kill_one(kernel, captured, raw_pid, raw_signal);
     }
+    GroupStopScope stops;
     return user::send_process_group_signal<OK_NATIVE_SIGNAL_MAX>(
         kernel.scheduler(),
         captured,
@@ -4565,12 +4567,12 @@ bool private_linux_udp_signal_owned(
     {
         return false;
     }
-    const auto object = linux_udp_receive_object(process.pid(), thread.tid);
+    const auto* member = thread_wait_entry(linux_udp_receive_waits, thread);
+    const auto object = member ? member->object : memory::ObjectHandle{};
     if (object.pool != &linux_udp_receive_objects)
     {
         return false;
     }
-    const auto* member = linux_udp_receive_member(object);
     const auto resolved = member ? linux_udp_receive_objects.resolve(object)
                                  : Result<LinuxUdpReceiveWait*>{Status::denied("Linux UDP signal lost membership")};
     if (!resolved)

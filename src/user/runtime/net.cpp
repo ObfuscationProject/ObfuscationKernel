@@ -862,6 +862,12 @@ bool tcp_immediate_frame(
     return {};
 }
 
+memory::ObjectHandle linux_udp_receive_object(const sched::ThreadControlBlock& thread)
+{
+    const net::ServiceScope net_service;
+    return linux_receivers ? thread_wait_object(linux_udp_receive_waits, thread) : memory::ObjectHandle{};
+}
+
 LinuxUdpReceiveStore::Member* linux_udp_receive_member(memory::ObjectHandle object)
 {
     for (auto& entry : linux_udp_receive_waits)
