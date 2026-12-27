@@ -58,13 +58,17 @@ struct InputArm
 
 Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger, InputArm arm);
 Status unbind_input_irq(InputIrq& binding);
-void post_input_records(const InputIrq& binding, usize added, usize auxiliary);
+
+struct InputCount
+{
+    usize added{}, auxiliary{};
+};
 
 // The callback reports only new records staged for this device's poll().
 class InputIrq final
 {
 public:
-    using Handler = void (*)(InputIrq&);
+    using Handler = InputCount (*)(InputIrq&);
 
     constexpr InputIrq(display::InputDevice& device, Handler handler)
         : device_(device)
@@ -80,11 +84,6 @@ public:
         return device_;
     }
 
-    void post_records(usize added, usize auxiliary = 0) const
-    {
-        post_input_records(*this, added, auxiliary);
-    }
-
 private:
     friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger, InputArm);
 #if defined(__x86_64__) || defined(__i386__)
@@ -93,7 +92,7 @@ private:
     friend class Ps2Irqs;
     Status install(IrqLine line, IrqTrigger trigger);
     friend Status unbind_input_irq(InputIrq&);
-    friend void post_input_records(const InputIrq&, usize, usize);
+    void post(InputCount count) const;
 
     constexpr InputIrq(display::InputDevice& keyboard, display::InputDevice& mouse, Handler handler)
         : device_(keyboard)

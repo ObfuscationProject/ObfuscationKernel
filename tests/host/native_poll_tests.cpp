@@ -267,25 +267,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
                 ok_interrupt_top_half(6);
                 CHECK(interrupt::drain_platform_irqs() == 1);
             }
-            self.post_records(device.incoming ? 1 : 0);
+            return interrupt::InputCount{device.incoming ? 1u : 0u};
         }
     );
-    static interrupt::InputIrq unrelated(
-        foreign,
-        +[](interrupt::InputIrq& self)
-        {
-            const auto before = interrupt::events_posted();
-            binding.post_records(1);
-            self.post_records(1);
-            CHECK(interrupt::events_posted() == before);
-        }
-    );
-    const auto peer = +[](interrupt::InputIrq&)
-    {
-        const auto before = interrupt::events_posted();
-        binding.post_records(1);
-        CHECK(interrupt::events_posted() == before);
-    };
+    static_assert(!std::is_constructible_v<interrupt::InputIrq, Keyboard&, void (*)(interrupt::InputIrq&)>);
+    static interrupt::InputIrq unrelated(foreign, +[](interrupt::InputIrq&) { return interrupt::InputCount{1}; });
+    const auto peer = +[](interrupt::InputIrq&) { return interrupt::InputCount{1}; };
     static interrupt::InputIrq shared(foreign, peer);
     const auto nic = +[](void*, interrupt::IrqLine) { interrupt::post_event(interrupt::EventSource::network); };
     static interrupt::InputArm::Lock queue_lock;
@@ -326,7 +313,6 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
-    binding.post_records(1); // Outside a handler.
     CHECK(!interrupt::events_posted());
     deliver(6);
     CHECK(!kicks && !interrupt::events_posted());
@@ -364,7 +350,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     static interrupt::Ps2Irqs ps2(
         foreign,
         keyboard,
-        +[](interrupt::InputIrq& self) { self.post_records(keys, mouse); }
+        +[](interrupt::InputIrq&) { return interrupt::InputCount{keys, mouse}; }
     );
     CHECK(interrupt::bind_platform_irq(12, interrupt::IrqTrigger::level, nic, nullptr));
     CHECK(!interrupt::bind_ps2_irqs(ps2) && !interrupt::platform_irq_bound(1));
@@ -388,10 +374,10 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     interrupt::drive_events(interrupt::EventSource::input);
     interrupt::InputIrq second(
         other,
-        +[](interrupt::InputIrq& self)
+        +[](interrupt::InputIrq&)
         {
             other.key_ready = true;
-            self.post_records(1);
+            return interrupt::InputCount{1};
         }
     );
     CHECK(interrupt::bind_input_irq(second, 8, interrupt::IrqTrigger::level, arm));

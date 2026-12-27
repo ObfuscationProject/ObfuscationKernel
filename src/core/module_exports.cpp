@@ -235,7 +235,6 @@ namespace
     OK_MODULE_EXPORT(interrupt::post_event);
     OK_MODULE_EXPORT(interrupt::bind_input_irq);
     OK_MODULE_EXPORT(interrupt::unbind_input_irq);
-    OK_MODULE_EXPORT(interrupt::post_input_records);
 #if defined(__x86_64__) || defined(__i386__)
     OK_MODULE_EXPORT(interrupt::bind_ps2_irqs);
     OK_MODULE_EXPORT(interrupt::unbind_ps2_irqs);

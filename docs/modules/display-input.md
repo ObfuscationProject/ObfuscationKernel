@@ -97,8 +97,8 @@ under the kernel lock. Supply an InputArm with the handler's queue lock,
 notification enable and harvest functions. After installation the kernel
 takes that lock, enables notifications, fences and harvests once more.
 Repost all consumed descriptors, including lease-start discards.
-Keep it alive through removal. The callback calls
-`binding.post_records(added)` after publishing records for `poll()`.
+Keep it alive through removal. The callback returns
+`InputCount{added}` after publishing records for `poll()`.
 Only the currently executing callback on this CPU can post through its
 own binding. Another handler on that line and a nested drain cannot borrow
 it. The driver still answers for the count actually staged. Zero never
@@ -107,7 +107,7 @@ posts. On the PC, while the
 uses `Ps2Irqs(keyboard, mouse, handler)`. `bind_ps2_irqs` resolves ISA
 1 and 12 through the rescue routing and rolls back a partial attachment.
 Serialize both handlers and polling at the controller. From either handler
-call `binding.post_records(keys, pointer)` with successful insertions only.
+return `InputCount{keys, pointer}` with successful insertions only.
 For Virtio count staged records separately from recycled buffers, which
 include drops when full. Drivers without an IRQ continue to use periodic service.
 

@@ -581,7 +581,7 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
 void InputIrq::invoke(void* context, IrqLine)
 {
     auto& binding = *static_cast<InputIrq*>(context);
-    binding.handler_(binding);
+    binding.post(binding.handler_(binding));
 }
 
 Status InputIrq::install(IrqLine line, IrqTrigger trigger)
@@ -672,8 +672,10 @@ Status unbind_ps2_irqs(Ps2Irqs& pair)
 }
 #endif
 
-void post_input_records(const InputIrq& binding, usize added, usize auxiliary)
+void InputIrq::post(InputCount count) const
 {
+    const auto [added, auxiliary] = count;
+    const auto& binding = *this;
     if ((!added && !auxiliary) || !router.invoking(InputIrq::invoke, &binding))
     {
         return;
