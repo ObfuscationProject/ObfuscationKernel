@@ -60,10 +60,41 @@ early boot diagnostic context. There is no virtual service on this selected path
 | --- | --- |
 | arm32, aarch64 | Plain ARM PL031 at0x09010000. Check PrimeCell identity, ignoring the documented PID2 revision nibble; check the enabled counter before/after a32-bit DR read. Report unsigned epoch seconds at one-second source resolution. |
 | rv32, rv64 | Goldfish RTC at0x00101000. Read LOW then its latched HIGH using32-bit little-endian MMIO and device fences; split the unsigned64 nanosecond epoch. |
-| loongarch64 | LS7A at0x100d0100. Require TOY and oscillator enable bits, take bounded repeated complete calendar/year snapshots, validate Gregorian fields. The retained QEMU initial controls were observed disabled, and this code returns unavailable without enabling them. Native receipts identify the actual control-read result. |
+| loongarch64 | LS7A TOY at `0x100d0100` on virt. Enable the calendar if necessary and check two complete year and calendar samples. |
 | i386, x86_64 | MC146818 at ports 0x70/0x71 (`read_mc146818`), after boot discovery found the PC's clock: the ACPI FADT names the century's CMOS byte (CENTURY) and may say there is no CMOS clock, which is a refusal. Without a century register or without ACPI, the window below. |
 | mips, mips64 | The same reader at Malta's ISA ports. The board has no firmware description and so no century register: a two-digit year is one of 1970..2069. |
-| ppc | Explicitly unavailable. The ppce500 device tree describes a DS1338-compatible clock (`pericom,pt7c4338`, `rtc@68`) behind the MPC I2C controller (`fsl-i2c`, CCSR + 0x3000), for which the kernel has no driver. Its year is two digits with one century bit. No I2C transaction is attempted. |
+| ppc | DS1338 at address `0x68` on the ppce500 MPC I2C controller. The board supplies a two-digit year in 2000..2099. |
+
+### The LS7A and DS1338
+
+The board contracts follow QEMU 10.2.0's `hw/loongarch/virt.c`,
+`hw/rtc/ls7a_rtc.c`, `hw/ppc/e500.c`, `hw/i2c/mpc_i2c.c` and `hw/rtc/ds1338.c`.
+Both readers return UTC at one-second resolution through the same one-shot
+anchor as the other boards.
+
+- Direct `-kernel` boot leaves the LS7A calendar disabled. The kernel sets
+  only TOYEN and EO (bits 11 and 8) in RTCCTRL at offset `0x40`, preserving
+  other bits, and checks the readback. Ordered little-endian 32-bit reads
+  pair the year since 1900 at `0x30` with the calendar at `0x2c`, ignoring
+  the low fractional nibble. The controls must still be enabled after a
+  matching pair. An all-ones control, 64 mismatched pairs, an impossible
+  date or a year outside 1970..9999 leaves the source unavailable.
+- The ppce500 tree calls the device `pericom,pt7c4338`. QEMU instantiates
+  a DS1338 behind `fsl-i2c` at CCSR + `0x3000` (effective `0xe0003000`).
+  The kernel polls byte registers without interrupts, selects register zero,
+  issues a repeated START and reads through the control byte. A busy bus,
+  missing acknowledgement, arbitration loss or transfer timeout aborts
+  acquisition. Two consecutive eight-byte snapshots must agree within
+  eight attempts. The reader rejects a halted clock or oscillator stop flag,
+  invalid BCD, invalid 12- or 24-hour time and impossible Gregorian dates.
+  QEMU encodes the year relative to 2000 with no century bit. Its Sunday-first
+  weekday provides a consistency check, but cannot establish a lost era.
+  Launch with a UTC base within the board's range.
+
+A missing or rejected source leaves the physical anchor unavailable. In the
+paired OS, `modules/boot/storage.cpp` (`realtime_for_root`) first tries the
+kernel clock. Only without a sample can it select the validated volume's
+last-write time as a provisional software clock.
 
 ### The MC146818
 
@@ -100,7 +131,7 @@ before 2000, 2024-02-29, 2040-03-01, 2069-12-31, 2070-01-02 and 2100-02-28, and
 `epoch_seconds` was the base plus the seconds since QEMU started; on Malta the
 last two read as 1970 and 2000, as the window says. No physical PC was tested.
 
-Readers never write RTC calendar, control, trim or alarm registers. They have no
+Readers never write RTC calendar, trim or alarm registers. They have no
 compiler-date, fixed-year, uptime or invalid-value fallback. The unsigned PL031
 and Goldfish domains must not have wrapped; the first sample cannot infer a lost
 era. These are selected board contracts, not runtime device discovery.
@@ -111,10 +142,9 @@ execution. A one-time anchor does not follow subsequent host wall-clock changes
 or suspended wall time. Clock resolution and unknown accuracy remain distinct.
 PL031 revision matching follows Linux6.13.4 `drivers/rtc/rtc-pl031.c` amba ID
 0x00041031/mask0x000fffff; Goldfish LOW/HIGH latching follows
-`include/clocksource/timer-goldfish.h`; LS7A fields and controls follow
-`drivers/rtc/rtc-loongson.c`. Exact local references and installed QEMU model
-evidence are pinned in the isolated candidate handoff. No QEMU source has been
-vendored or claimed to have been inspected.
+`include/clocksource/timer-goldfish.h`. The original LS7A field reference
+was `drivers/rtc/rtc-loongson.c`. The isolated candidate handoff pins the
+original local references and installed QEMU model evidence.
 
 ## Validation and remaining gates
 
@@ -126,10 +156,21 @@ torn snapshots, acquisition timeout, generation loss, rollback and overflow.
 `ASAN_OPTIONS=detect_leaks=0`; report this explicitly, without claiming leak
 validation. The original counter tests are retained separately.
 
+The hosted register models cover LS7A enable and readback, MPC I2C
+transfers and failures, calendar rollover, leap days and the signed 32-bit
+seconds boundary. LS7A also crosses the unsigned 32-bit boundary in 2106.
+Guest checks are separate. Boot each board with e.g.
+`-rtc base=2024-02-29T12:34:56,clock=vm` and again with a 2040 base.
+Check `OK_REALTIME` for `state=2`, `source=3` (LS7A) or `source=5` (DS1338),
+`source_resolution_ns=1000000000`, `available=1` and `epoch_seconds` near
+the base plus guest elapsed time. Check that the OS uses no provisional
+clock, that realtime advances, and that ppc legacy time reports overflow
+in 2040 while the 64-bit record still carries the date.
+
 A small epoch model point is reachable through the standalone debug-kernel
 test suite. It is still model coverage even when booted in QEMU.
 
-The separate OS `tools/test_realtime.py` snapshots one exact architecture/mode
+The original OS `tools/test_realtime.py` snapshots one exact architecture/mode
 SDK17, validates every member, links SDK libraries and boot object, and executes
 the platform diagnostic. It never builds kernel source. Positive source cases
 exercise1970 epoch zero,2024 leap day and2040 time64 dates, actual RTC and anchor
@@ -138,6 +179,11 @@ initialization before monotonic time and prove that the failed anchor never
 retries. Unavailable profiles are reported as refusals, not positive RTC support.
 The receipts pin QEMU, SDK, probe source, binary and output hashes. This is native
 privileged platform execution, not userspace clock syscalls.
+
+The paired OS probe and `tools/realtime_evidence.py` still expect unavailable
+clocks on ppc and loongarch64. Their profile lists need updating before
+using them to qualify these readers. The ppc fixtures must stay within
+2000..2099 and account for its 32-bit legacy time.
 
 The public candidate migrates the internal ID-0 alias and legacy compatibility
 calls, retaining target-endian/time32 overflow and nonmutating copyout behavior.

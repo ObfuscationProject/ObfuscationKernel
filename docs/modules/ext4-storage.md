@@ -57,6 +57,10 @@ block limit. This path updates the extent length and inode sector count
 without constructing the tree workspace. Mapping reads tree scratch only
 after a successful block read on descent.
 
+The separate bounded writer selected by `--journal_root=mounted-metadata`
+accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
+Outside that range it refuses timestamped data writes and mode or owner changes.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:

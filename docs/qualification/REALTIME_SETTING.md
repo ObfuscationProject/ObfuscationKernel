@@ -36,7 +36,8 @@ An unavailable physical RTC can therefore coexist with an explicitly available
 software-set wall clock. realtime_info reports the retained physical diagnostic;
 realtime_clock_info and realtime_sample report the active source. Repeating
 boot initialization preserves the original boot outcome without changing the
-active selection. No physical RTC calendar/control register is written.
+active selection. Software time setting never writes the physical RTC.
+The separate boot reader may enable the LS7A calendar.
 
 Monotonic rollback/generation failure or epoch arithmetic exhaustion invalidates
 the active clock. There is no fallback to a stale physical anchor after software

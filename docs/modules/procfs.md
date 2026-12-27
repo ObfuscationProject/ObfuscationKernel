@@ -28,6 +28,14 @@ Fields the kernel has no value for are zero (page faults, priorities, the
 controlling terminal). `VmSize` and `VmRSS` are equal, since native mappings
 are eager; a page shared after a fork counts in both processes.
 
+`/proc/stat` reports `btime` in whole Unix seconds. The kernel samples
+realtime and uptime together and subtracts uptime before rounding down.
+`btime` stays constant between clock settings and can change once per setting.
+It is zero if boot predates the Unix epoch or realtime is unavailable.
+`/proc/uptime` still reports monotonic time without a realtime clock.
+Field 22 of `PID/stat` records uptime at process creation in 1/100 s ticks
+and is independent of wall-clock settings.
+
 ## Who may read what
 
 Every file is 0444 and belongs to the process's effective user, so every user
@@ -78,6 +86,8 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
 ## Tests
 
 - `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
+- `scripts/test_linux_clock_set.py` checks the kernel procfs source with a
+  fractional boot anchor, epoch zero, a clock setting and unavailable realtime.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
 - ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on

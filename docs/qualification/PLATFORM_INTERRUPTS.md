@@ -551,9 +551,9 @@ independent skeptic, found these, fixed before the merge:
   hardware claim. x86's PIT reading is modulo one 10 ms period.
 - The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32 in these
   runs; i386, x86_64, mips and mips64 read their MC146818 since module ABI 97
-  ([Qualified realtime](QUALIFIED_REALTIME.md)). ppc's DS1338 has no driver, and
-  loongarch64's LS7A read is refused because nothing enables its TOY oscillator
-  under `-kernel`.
+  ([Qualified realtime](QUALIFIED_REALTIME.md)). The ppc DS1338 reader and
+  loongarch64 LS7A calendar enable also postdate these runs. Neither reader
+  depends on RTC interrupt delivery.
 - `ITIMER_VIRTUAL`, `ITIMER_PROF` and CPU-time clocks are refused: there is
   no CPU-time accounting. Other limits of the timer calls are in
   [Linux interval timers](../abi/linux-timers.md).
