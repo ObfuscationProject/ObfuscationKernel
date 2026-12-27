@@ -113,6 +113,19 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
+## Playback pending integration
+
+The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
+`ok.audio.playback.v1` driver interface, an interrupt event source and
+the independently versioned `ok/uapi/audio.h`. The exporter checks the
+device class, interface name, request values and C records. Each SDK
+includes the headers, their hashes and `native_audio_profile` in its
+manifest. Presence of the profile says nothing about attached hardware.
+
+The worktree retains ABI 103 until the coordinated merge. The
+[integration checklist](../qualification/AUDIO_PLAYBACK.md) lists the
+matching declarations and consumer checks.
+
 ## Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`

@@ -105,6 +105,10 @@ SESSIONS_DEFINITIONS = (("OK_NATIVE_SESSIONS_VERSION", "4"), ("OK_SYS_SETPGID", 
 UAPI_HEADER = UAPI_HEADER.replace("#endif", "".join("#define " + n + " " + v + "\n" for n,v in SESSIONS_DEFINITIONS) + "#endif")
 
 def write_pathname_and_directory_headers(headers):
+    for name in export_sdk.NATIVE_AUDIO_HEADERS:
+        path = headers / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((ROOT / 'include' / name).read_bytes())
     for name in CREDENTIALS_HEADERS:
         path = headers / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -683,6 +687,29 @@ class NativeSignalProfile(unittest.TestCase):
                     export_sdk.native_signal_profile('release', [RUNTIME],
                         [flag] if target == 'asflags' else [], 'x86_64', [flag] if target == 'cxxflags' else [])
 
+    def test_audio_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            headers = Path(directory)
+            write_pathname_and_directory_headers(headers)
+            validate = export_sdk.validate_native_audio_profile
+            validate(headers)
+            for name, old, new in (
+                    ('ok/uapi/audio.h', '48000U', '44100U'),
+                    ('ok/uapi/audio.h', 'uint64_t epoch;', 'uint32_t epoch;'),
+                    ('ok/uapi/audio.h', '0x6f41000aU', '0x6f410001U'),
+                    ('ok/audio/device.hpp', 'ok.audio.playback.v1', 'ok.audio.playback.v2'),
+                    ('ok/core/module_abi.hpp', '    audio,', '    other,')):
+                path = headers / name
+                original = path.read_text()
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new))
+                with self.subTest(old=old), self.assertRaises(ValueError):
+                    validate(headers)
+                path.write_text(original)
+            (headers / 'ok/audio/node.hpp').unlink()
+            with self.assertRaises(ValueError):
+                validate(headers)
+
     def test_emitted_manifest_capability_and_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -725,6 +752,10 @@ class NativeSignalProfile(unittest.TestCase):
                     patch.object(export_sdk, 'kernel_module_exports', return_value=['memcpy']):
                 export_sdk.export(args)
             manifest = json.loads((args.output / 'manifest.json').read_text())
+            self.assertEqual(manifest['native_audio_profile'], 'ok.audio.playback.v1')
+            for name in export_sdk.NATIVE_AUDIO_HEADERS:
+                digest = hashlib.sha256((ROOT / 'include' / name).read_bytes()).hexdigest()
+                self.assertEqual(manifest['files']['include/' + name], digest)
             self.assertEqual(manifest['native_tcp_profile'], export_sdk.NATIVE_TCP_PROFILE)
             self.assertEqual(manifest['linux_tcp_profile'], export_sdk.LINUX_TCP_PROFILE)
             self.assertEqual(manifest['native_tcp_accept_profile'], export_sdk.NATIVE_TCP_ACCEPT_PROFILE)
