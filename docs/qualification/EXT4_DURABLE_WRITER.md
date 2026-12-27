@@ -119,8 +119,11 @@ inside a shrink that is not yet on disk.
 
 With `page_memory`, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
-from disk when it enters the cache; a write allocates the blocks it covers in
-the batch and copies its bytes into the page, marking it dirty. Dirty pages
+from disk when it enters the cache. A failed fill evicts the file's clean
+pages, including the incomplete frame. After an I/O failure, reads return
+EIO even with the default timestamp policy and a responsive device.
+A write allocates its blocks in the batch and copies its bytes into the
+page, marking it dirty. Dirty pages
 go home at every commit. Newly allocated blocks go home before the log
 in ordered mode. After the commit barrier and home metadata writes, a
 second pass writes all dirty pages, including those blocks again.

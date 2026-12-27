@@ -1688,9 +1688,9 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
 
 Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
 {
-    if (maintained() && failed_)
+    if (failed_ && (durable() || maintained()))
     {
-        return Status::io_error("maintained ext4 is quarantined");
+        return Status::io_error("ext4 is quarantined");
     }
     if (!ino || ino > inodes_)
     {

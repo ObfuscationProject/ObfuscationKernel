@@ -465,6 +465,10 @@ void automatic(const std::vector<std::byte>& image)
         usize waits{};
         CHECK(captured_write(*file.node, 0, "x", waits).code() == StatusCode::io_error);
         CHECK(cold.trace.size() == 2 && !waits && !cold.submitted && !file->sync());
+        cold.fault = 0;
+        const auto retry = file->read(0, 4096);
+        CHECK(!retry && retry.status().code() == StatusCode::io_error);
+        CHECK(cold.trace.size() == 2 && !volume.durable_report().cached_pages);
     }
     std::printf(
         "PASS automatic commit, %zu submitted operations, %zu fault positions\n",

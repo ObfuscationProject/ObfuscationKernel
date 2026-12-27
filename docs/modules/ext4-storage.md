@@ -160,6 +160,10 @@ recovery and the shutdown seal run to completion.
    error quarantines the mount and surfaces as EIO. The transport must
    preserve every barrier.
 
+On a durable mount, quarantine also rejects inode reads under either
+timestamp policy. A failed cache fill drops the file's clean pages so
+the incomplete frame cannot be returned as data.
+
 One transaction image stays frozen across turns. Before touching that
 image, an arriving captured call joins the active generation. It can help
 advance the checkpoint, then retries its own operation. An arriving fsync

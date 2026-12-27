@@ -97,6 +97,12 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     {
         return frame.status();
     }
+    const auto failed_fill = [&](Status status)
+    {
+        // The new frame is indexed but still clean. Preserve dirty siblings.
+        auto evicted = node.cache_.evict_clean();
+        return evicted ? status : io_status(evicted.status());
+    };
     if (fill)
     {
         const u32 per = page_bytes / block_size_;
@@ -112,7 +118,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             auto physical = map(inode, static_cast<u32>(logical), ino);
             if (!physical)
             {
-                return physical.status();
+                return failed_fill(physical.status());
             }
             if (!physical.value())
             {
@@ -120,7 +126,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             }
             if (auto status = read_block(physical.value(), block); !status.ok())
             {
-                return status;
+                return failed_fill(status);
             }
             for (usize i = 0; i < block_size_; ++i)
             {
@@ -130,7 +136,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     }
     if (auto status = node.cache_.mark_uptodate(index); !status)
     {
-        return status;
+        return failed_fill(status);
     }
     return frame;
 }

@@ -1974,7 +1974,15 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             CHECK(target->sync());
             full.fail_journal = true;
             CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2}}, done) == -5 && done);
-            CHECK(full.failed_read && open->offset == 0 && target->metadata().size == 2 * page - 1);
+            CHECK(
+                full.failed_read && open->offset == 0
+                && target->query_metadata().status().code() == StatusCode::io_error
+            );
+            Disk cold(full.image);
+            auto reopened = std::make_unique<fs::Ext4FileSystem>();
+            CHECK(reopened->mount(cold));
+            auto* saved = reopened->root()->lookup("target");
+            CHECK(saved && saved->metadata().size == 2 * page - 1);
             CHECK(kernel.posix().activate(0));
             release(kernel, pid);
             continue;
