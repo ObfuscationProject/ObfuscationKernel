@@ -258,8 +258,56 @@ void configuration_and_dad()
     CHECK(nic.tick(13000) && !nic.control());
 }
 
+void dad_link_change()
+{
+    for (bool sent : {false, true})
+    {
+        net::EthernetInterface nic;
+        CHECK(nic.configure(config()) && nic.tick(0));
+        if (sent)
+        {
+            take(nic);
+        }
+        CHECK(nic.set_up(false) && nic.tick(2000) && !nic.control() && !nic.local(self6));
+        CHECK(nic.set_up(true) && nic.tick(3000) && !nic.local(self6));
+        CHECK(nd(icmp6(take(nic))).target == self6);
+        CHECK(nic.tick(3999) && !nic.local(self6));
+        CHECK(nic.tick(4000) && nic.local(self6));
+    }
+}
+
 void duplicate_address()
 {
+    net::EthernetInterface blocked;
+    CHECK(blocked.configure(config()) && blocked.tick(0));
+    CHECK(blocked.tick(3000) && !blocked.local(self6) && blocked.control_pending() == 1);
+    CHECK(!blocked.next_deadline());
+    take(blocked);
+    CHECK(blocked.next_deadline() == 4000 && blocked.tick(3999) && !blocked.local(self6));
+    CHECK(blocked.tick(4000) && blocked.local(self6));
+
+    net::EthernetInterface full;
+    CHECK(full.configure(config()));
+    for (usize i = 0; i < full.control_capacity; ++i)
+    {
+        CHECK(
+            full.receive(arp(1, wire::broadcast_mac, router_mac, router4, {}, self4), 0).family
+            == net::Delivery::control
+        );
+    }
+    CHECK(full.tick(0) && full.control_pending() == full.control_capacity);
+    CHECK(!full.next_deadline());
+    take(full);
+    CHECK(full.next_deadline() == 0);
+    CHECK(full.tick(1000) && !full.local(self6));
+    for (usize i = 1; i < full.control_capacity; ++i)
+    {
+        take(full);
+    }
+    CHECK(full.tick(2000) && !full.local(self6));
+    CHECK(nd(icmp6(take(full))).target == self6);
+    CHECK(full.tick(3000) && full.local(self6));
+
     net::EthernetInterface nic;
     CHECK(nic.configure(config()) && nic.tick(0));
     take(nic);
@@ -276,6 +324,11 @@ void duplicate_address()
     nic.each_ipv6([&](const net::Ipv6AddressSnapshot& a)
                   { duplicated = a.address == self6 && a.state == net::Ipv6AddressState::duplicated; });
     CHECK(duplicated && nic.tick(2000) && !nic.local(self6) && !nic.source(router6));
+    auto datagram =
+        ip6(self_mac,
+            router_mac,
+            [&](std::span<std::byte> o) { return wire::build_udp<V6>(o, router6, self6, 4000, 5000, 9, 64, payload); });
+    CHECK(nic.receive(datagram, 2001).family == net::Delivery::none);
     // A simultaneous probe for the same tentative address is also a conflict.
     net::EthernetInterface other;
     CHECK(other.configure(config()) && other.tick(0));
@@ -287,6 +340,21 @@ void duplicate_address()
             { return wire::build_neighbor_solicitation(o, {}, wire::solicited_node(self6), self6, {}); });
     other.receive(ns, 10);
     CHECK(other.stats().dad_conflicts == 1 && other.tick(2000) && !other.local(self6));
+}
+
+void down_discards_packets()
+{
+    net::EthernetInterface nic;
+    bring_up(nic);
+    CHECK(nic.ping<V4>(host4, 1, 1, payload));
+    CHECK(nic.ping<V6>(router6, 1, 1, payload));
+    CHECK(nic.arp().pending() == 1 && nic.neighbours().pending() == 1);
+    CHECK(nic.set_up(false));
+    CHECK(!nic.arp().pending() && !nic.neighbours().pending());
+    CHECK(nic.arp().stats().pending_dropped == 1 && nic.neighbours().stats().pending_dropped == 1);
+    CHECK(nic.tick(60000) && nic.set_up(true));
+    nic.receive(arp(1, wire::broadcast_mac, host_mac, host4, {}, self4), 60001);
+    CHECK(!nic.flush([](wire::Bytes) { return true; }));
 }
 
 void arp_and_routed_output()
@@ -374,6 +442,7 @@ void ipv4_delivery_and_errors()
     const auto datagram = udp4(self_mac, self4, 7);
     auto received = nic.receive(datagram, 0);
     CHECK(received.family == net::Delivery::ipv4 && received.protocol == wire::protocol_udp && !received.multicast);
+    CHECK(received.v4.source == remote4 && wire::udp<V4>(received.v4));
     auto ip = wire::ipv4(received.packet);
     CHECK(ip && wire::udp<V4>(ip.value()));
     // Not for us: another host's address, another MAC.
@@ -437,6 +506,39 @@ void ipv4_delivery_and_errors()
         nic.receive(icmp4(self4, self4, wire::icmpv4::echo_request, 1, 1), 330).family == net::Delivery::none
         && !nic.control()
     );
+}
+
+void expiry_before_ingress()
+{
+    for (int first : {0, 1, 2})
+    {
+        net::EthernetInterface nic;
+        bring_up(nic);
+        auto ra = router_advertisement(2, 2, 2);
+        CHECK(nic.receive(ra, 2000).family == net::Delivery::control);
+        CHECK(nic.tick(2000));
+        take(nic);
+        CHECK(nic.tick(3000) && nic.local(global6));
+        if (first == 0)
+        {
+            auto datagram =
+                ip6(self_mac,
+                    router_mac,
+                    [&](std::span<std::byte> o)
+                    { return wire::build_udp<V6>(o, remote6, global6, 5353, 9, 0, 60, payload); });
+            CHECK(nic.receive(datagram, 4000).family == net::Delivery::none);
+        }
+        if (first == 2)
+        {
+            CHECK(nic.set_up(false) && nic.next_deadline() == 4000);
+            CHECK(nic.tick(4000) && nic.routes6().size() == 1 && nic.set_up(true));
+            CHECK(!nic.local(global6));
+        }
+        CHECK(nic.receive(ra, 4000).family == net::Delivery::control);
+        CHECK(!nic.local(global6) && nic.tick(4000));
+        CHECK(nd(icmp6(take(nic))).target == global6);
+        CHECK(nic.tick(5000) && nic.local(global6));
+    }
 }
 
 void ipv6_router_and_slaac()
@@ -504,6 +606,7 @@ void ipv6_router_and_slaac()
             [&](std::span<std::byte> o) { return wire::build_udp<V6>(o, remote6, global6, 5353, 9, 0, 60, payload); });
     auto received = nic.receive(datagram, 3300);
     CHECK(received.family == net::Delivery::ipv6 && received.protocol == wire::protocol_udp);
+    CHECK(received.v6.source == remote6 && wire::udp<V6>(received.v6));
     nic.unreachable(received);
     auto error = icmp6(take(nic));
     CHECK(error.message.type == wire::icmpv6::unreachable && error.message.code == wire::icmpv6::port_unreachable);
@@ -597,9 +700,12 @@ void filtering()
 int main()
 {
     configuration_and_dad();
+    dad_link_change();
     duplicate_address();
+    down_discards_packets();
     arp_and_routed_output();
     ipv4_delivery_and_errors();
+    expiry_before_ingress();
     ipv6_router_and_slaac();
     filtering();
     std::printf("PASS net interface scope=model checks=%zu\n", checks);

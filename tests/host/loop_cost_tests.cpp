@@ -1,0 +1,840 @@
+// Real step, scheduler and Linux dispatch with synthetic entries and a stepped clock.
+#include <functional>
+#include <memory>
+
+namespace
+{
+enum class Point : unsigned
+{
+    checking,
+    admitted,
+    resume,
+    owner,
+    lease,
+    abi,
+    translations,
+    capture,
+    restart,
+    vfs,
+    epoch,
+    frame,
+    backend,
+    account,
+    space,
+    rcu,
+    enter,
+    hardware,
+    count
+};
+void return_point(Point);
+} // namespace
+
+#define OK_RETURN_POINT(point) ::return_point(::Point::point)
+#define OK_NATIVE_SIGNAL_RUNTIME 1
+#define OK_SYSCALL_ORIGIN_MODEL 1
+#define OK_FRAME_SYSCALL_MODEL 1
+#include "../../src/core/shutdown_commit.hpp"
+#include "../../src/smp/cpu_time.hpp"
+#include "native_child_exit_runtime_fixture.hpp"
+#include "ok/core/module_services.hpp"
+#include "ok/fs/procfs.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
+#undef OK_RETURN_POINT
+
+namespace
+{
+Kernel kernel;
+constexpr u64 quantum = 250'000;
+u64 cost = quantum;
+usize calls{};
+u64 number{228}; // x86_64 clock_gettime
+void (*post)(){};
+
+void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
+{
+    return_point(Point::hardware);
+    CHECK(!smp::kernel_lock.owned_by_current_cpu());
+    CHECK(native::runtime_step_active[0] && native::entry_stacks.active_on(0));
+    CHECK(kernel.scheduler().cpu_slot(0).occupied());
+    mock::now += cost;
+    if (mock::entry_trap.kind == hw::TrapKind::syscall)
+    {
+        CHECK(++calls <= 128);
+        f.pc = site + 2;
+        f.registers[14] = number;
+        f.registers[9] = number == 35 || number == 99 ? info_address : 1;
+        f.registers[10] = number == 35 ? 0 : info_address;
+    }
+    if (post)
+    {
+        post();
+    }
+}
+
+void pass(bool direct = true)
+{
+    smp::bkl_lock();
+    if (direct)
+    {
+        static_cast<void>(native::step_from_kernel_loop(kernel));
+    }
+    else
+    {
+        // Same loop handoff with the original one-trap policy.
+        smp::bkl_unlock();
+        static_cast<void>(native::step(kernel));
+        interrupt::lock_kernel_serving_interrupts();
+        smp::bkl_mark_work();
+    }
+    CHECK(smp::kernel_lock.owned_by_current_cpu());
+    smp::bkl_unlock();
+    CHECK(native::runtime_status() && !native::any_step_active() && !native::entry_stacks.active_on(0));
+    CHECK(!kernel.scheduler().cpu_slot(0).occupied());
+}
+
+void measure(const char* name, usize count, bool direct)
+{
+    auto& s = kernel.scheduler();
+    const auto locks = smp::bkl_cpus[0].acquired.load();
+    const auto dispatches = s.cpu_slot(0).times.read().dispatches;
+    const auto entries = mock::entries;
+    const auto clocks = mock::clock_reads;
+    const auto outputs = mock::outputs;
+    usize passes = 0;
+    do
+    {
+        pass(direct);
+        CHECK(++passes <= 32);
+    } while (mock::entries - entries < count);
+    CHECK(mock::entries - entries == count);
+    std::printf(
+        "%s %s entries=%zu passes=%zu picks=%llu bkl=%zu clocks=%zu outputs=%zu\n",
+        direct ? "bounded" : "single",
+        name,
+        count,
+        passes,
+        static_cast<unsigned long long>(s.cpu_slot(0).times.read().dispatches - dispatches),
+        static_cast<usize>(smp::bkl_cpus[0].acquired.load() - locks),
+        mock::clock_reads - clocks,
+        mock::outputs - outputs
+    );
+    std::fflush(stdout);
+    CHECK(passes == (direct || !count ? 1 : count));
+    CHECK(s.cpu_slot(0).times.read().dispatches - dispatches == (count ? passes : 0u));
+}
+
+void costs(bool direct)
+{
+    auto& s = kernel.scheduler();
+    measure("idle", 0, direct);
+    CHECK(s.cpu_idle(0));
+    CHECK(native::idle());
+    smp::return_work[0].post();
+    CHECK(!native::idle());
+    auto pid = create(kernel);
+    auto& t = s.find(pid)->leader();
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto outputs = mock::outputs;
+    const auto queued = t.queue_sequence;
+    measure("clock", 8, direct);
+    CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
+    CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
+    u64 result[2]{};
+    std::memcpy(result, mock::memory.data() + info_address - hw::user_begin, sizeof(result));
+    CHECK(result[0] * 1'000'000'000 + result[1] == mock::now);
+    CHECK(mock::outputs == outputs + 8 && !t.syscall_pending && t.native_frame.registers[14] == 0);
+    CHECK(s.process_cpu_ns(*s.find(pid)) == 8 * quantum);
+    mock::entry_trap = {hw::TrapKind::timer};
+    measure("tick", 1, direct);
+    number = 35; // nanosleep
+    const u64 request[2]{1, 0};
+    std::memcpy(mock::memory.data() + info_address - hw::user_begin, request, sizeof(request));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    measure("block", 1, direct);
+    CHECK(t.syscall_pending && t.wait_registration.active() && t.state == sched::ProcessState::blocked);
+    release(kernel, pid);
+    number = 228;
+}
+
+void bounds()
+{
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    const auto expect_entries = [](usize count)
+    {
+        calls = 0;
+        const auto before = mock::entries;
+        pass();
+        CHECK(mock::entries == before + count);
+    };
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto waiter = create(kernel);
+    activate(kernel, waiter, waiter);
+    const auto ticket = s.register_current_wait(sched::ThreadWaitReason::child, 0);
+    CHECK(ticket);
+    smp::return_work[0].begin();
+    CHECK(s.arm_wait_deadline(ticket.value(), mock::now + 2 * quantum, sched::DeadlineAction::timeout));
+    CHECK(smp::return_work[0].pending());
+    s.settle_park(0, sched::WaitClass::none, false);
+    s.put_prev(0);
+    expect_entries(2);
+    release(kernel, waiter);
+    s.set_process_deadline(p.process_slot(), mock::now + 3 * quantum);
+    expect_entries(3);
+    s.set_process_deadline(p.process_slot(), ~u64{0});
+    sched::set_task_owner_generation(0, 1);
+    KernelTimer timer{[](KernelTimer*) { CHECK(false); }};
+    CHECK(!native_module_timer_arm({0, 1}, timer, mock::now + 4 * quantum));
+    CHECK(sched::kernel_timer_deadline() == mock::now + 4 * quantum);
+    expect_entries(4);
+    CHECK(native_module_timer_cancel(timer));
+    sched::set_task_owner_generation(0, 0);
+    post = []
+    {
+        if (calls == 2)
+        {
+            interrupt::post_event(interrupt::EventSource::console);
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    expect_entries(1); // Already posted at admission.
+    CHECK(interrupt::take_event(interrupt::EventSource::console));
+    static sched::RcuHead head;
+    static bool ran;
+    post = []
+    {
+        if (calls == 2)
+        {
+            smp::rcu_resume();
+            smp::call_rcu(head, [](sched::RcuHead*) { ran = true; });
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    CHECK(sched::kernel_tasks_pending() && !ran);
+    expect_entries(1);
+    for (int i = 0; !ran && i < 4; ++i)
+    {
+        static_cast<void>(sched::run_kernel_tasks());
+    }
+    CHECK(ran);
+    bool drained = false;
+    const auto handler = +[](void* data, interrupt::IrqLine) { *static_cast<bool*>(data) = true; };
+    smp::bkl_lock();
+    CHECK(interrupt::start_platform_irqs());
+    CHECK(interrupt::bind_platform_irq(8, interrupt::IrqTrigger::edge, handler, &drained));
+    smp::bkl_unlock();
+    post = []
+    {
+        if (calls == 2)
+        {
+            ok_interrupt_top_half(8);
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    CHECK(interrupt::platform_irq_pending() && !drained);
+    expect_entries(1);
+    CHECK(interrupt::drain_platform_irqs() == 1 && drained);
+    CHECK(interrupt::unbind_platform_irq(8, handler, &drained));
+    post = []
+    {
+        if (calls == 2)
+        {
+            auto& scheduler = kernel.scheduler();
+            auto* t = scheduler.current_thread();
+            CHECK(scheduler.set_thread_affinity(*scheduler.cpu_slot(0).process, *t, 1));
+        }
+    };
+    expect_entries(2);
+    post = []
+    {
+        if (calls == 2)
+        {
+            kernel.scheduler().set_process_deadline(kernel.scheduler().cpu_slot(0).process->process_slot(), mock::now);
+        }
+    };
+    expect_entries(2);
+    s.set_process_deadline(p.process_slot(), ~u64{0});
+    post = [] { mock::entry_trap = {hw::TrapKind::timer}; };
+    expect_entries(2);
+    mock::entry_trap = {hw::TrapKind::interrupt};
+    post = nullptr;
+    expect_entries(1);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    cost = 0;
+    expect_entries(32);
+    cost = quantum;
+    static const auto other = create(kernel);
+    CHECK(s.block_process(other));
+    post = []
+    {
+        if (calls == 2)
+        {
+            smp::rcu_resume();
+            CHECK(kernel.scheduler().set_runnable(other));
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    const auto initial = p.leader().dispatch_count;
+    expect_entries(1);
+    expect_entries(1);
+    CHECK(p.leader().dispatch_count == initial + 1 && s.find(other)->leader().dispatch_count == 1);
+    release(kernel, other);
+    release(kernel, pid);
+}
+
+void interrupt_return()
+{
+    auto& s = kernel.scheduler();
+    for (int kind = 0; kind < 4; ++kind)
+    {
+        const auto pid = create(kernel);
+        auto& process = *s.find(pid);
+        action(kernel, pid, handler);
+        calls = 0;
+        static int event;
+        event = kind;
+        post = []
+        {
+            if (calls != 2)
+            {
+                return;
+            }
+            auto& scheduler = kernel.scheduler();
+            auto& owner = *scheduler.cpu_slot(0).process;
+            auto id = owner.pid();
+            switch (event)
+            {
+                case 0:
+                    CHECK(
+                        native::private_generate_signal(kernel, owner, {{sigchld, -6, 1, 0}, id, true})
+                        == native::JobSignalOutcome::accepted
+                    );
+                    break;
+                case 1:
+                    CHECK(scheduler.stop_process(id, 19));
+                    break;
+                case 2:
+                    CHECK(scheduler.request_group_exit(id, {0, 9}) == 1);
+                    break;
+                case 3:
+                    CHECK(
+                        scheduler
+                            .claim_transition(
+                                id,
+                                sched::SchedulerState::kernel_claimer(1),
+                                sched::GroupTransition::exec
+                            )
+                            .kick
+                        == 1
+                    );
+            }
+        };
+        pass();
+        CHECK(calls == 2);
+        post = nullptr;
+        if (kind == 0)
+        {
+            CHECK(native::private_signal_maybe_pending(kernel, process, process.leader()));
+            mock::entry_trap = {hw::TrapKind::timer};
+            pass();
+            CHECK(mock::last_frame.pc == handler);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+        }
+        if (kind == 1)
+        {
+            CHECK(s.run_queue(0).empty() && s.continue_process(pid));
+        }
+        if (kind == 2)
+        {
+            CHECK(s.exit_pending(pid));
+        }
+        if (kind == 3)
+        {
+            CHECK(process.leader().syscall_deferred && process.leader().syscall_pending);
+            CHECK(s.group_quiesced(pid, sched::SchedulerState::kernel_claimer(1)));
+            s.unfreeze(pid, sched::SchedulerState::kernel_claimer(1));
+        }
+        release(kernel, pid);
+    }
+}
+
+void acquire_display()
+{
+    auto& owner = *kernel.scheduler().cpu_slot(0).process;
+    const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+    std::memcpy(mock::memory.data() + info_address - hw::user_begin, &lease, sizeof(lease));
+    smp::bkl_lock();
+    CHECK(native::seat_control(kernel, owner, OK_SEAT_IOC_ACQUIRE, info_address) == 0);
+    smp::bkl_unlock();
+}
+
+void display_turn()
+{
+    const auto pid = create(kernel);
+    calls = 0;
+    post = []
+    {
+        if (calls == 2)
+        {
+            smp::rcu_resume();
+            acquire_display();
+        }
+    };
+    pass();
+    CHECK(calls == 2 && display::seat().holds(pid));
+    post = nullptr;
+    pass();
+    CHECK(calls == 3 && native::display_service_due());
+    CHECK(kernel.scheduler().block_process(pid));
+    pass();
+    CHECK(kernel.scheduler().cpu_idle(0) && !smp::return_work[0].pending());
+    CHECK(!native::idle());
+    smp::bkl_lock();
+    CHECK(display::seat().release(pid));
+    smp::bkl_unlock();
+    CHECK(kernel.scheduler().set_runnable(pid));
+    pass();
+    CHECK(calls == 11 && !native::display_service_due());
+    release(kernel, pid);
+}
+
+// A post before the load vetoes the return. A later post must survive
+// every remaining handoff and veto the following return.
+unsigned target{}, seen{}, cases{};
+std::function<void()> publish;
+
+void return_point(Point point)
+{
+    if (!publish || calls != 1)
+    {
+        return;
+    }
+    CHECK(static_cast<unsigned>(point) == seen);
+    CHECK(smp::return_work[0].pending() == (seen > target));
+    if (seen++ == target)
+    {
+        publish();
+        CHECK(smp::return_work[0].pending());
+    }
+}
+
+void late(std::function<void()> producer)
+{
+    calls = seen = 0;
+    publish = producer;
+    pass();
+    publish = {};
+    const bool admitted = target != static_cast<unsigned>(Point::checking);
+    CHECK(calls == (admitted ? 2u : 1u));
+    CHECK(seen == (admitted ? static_cast<unsigned>(Point::count) : 1u));
+    ++cases;
+}
+
+// A switch into a model task can yield immediately, without a host stack.
+struct TaskModel
+{
+    static constexpr bool concurrent = false;
+    static inline void (*on_switch)(){};
+
+    static void prepare(sched::TaskContext&, uptr, void (*)(void*), void*)
+    {
+    }
+
+    static void switch_to(sched::TaskContext&, sched::TaskContext&)
+    {
+        if (auto* fn = std::exchange(on_switch, nullptr))
+        {
+            fn();
+        }
+    }
+
+    static u64 now_ns()
+    {
+        return mock::now;
+    }
+
+    static smp::CpuId cpu()
+    {
+        return 0;
+    }
+
+    static void kick()
+    {
+    }
+
+    static void kick(smp::CpuId)
+    {
+    }
+
+    static void relax()
+    {
+    }
+
+    static void synchronize_code()
+    {
+    }
+
+    static bool interrupted()
+    {
+        return false;
+    }
+};
+
+void task_posts()
+{
+    smp::RcuState<TaskModel> state;
+    smp::BasicRcu<TaskModel> rcu{state};
+    using Tasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, TaskModel, TaskModel>;
+    Tasks tasks{rcu};
+    sched::KernelTimer timer{};
+    late([&] { CHECK(!tasks.arm_timer(timer, mock::now + quantum, 1)); });
+    CHECK(tasks.cancel_timer(timer));
+    sched::KernelTask task{};
+    alignas(16) std::array<u8, 4096> stack{};
+    CHECK(tasks.create(
+        task,
+        reinterpret_cast<uptr>(stack.data()),
+        stack.size(),
+        [](void*) { return 0; },
+        nullptr,
+        "late",
+        1,
+        nullptr
+    ));
+    late([&] { CHECK(tasks.wake(task)); });
+    static Tasks* active;
+    active = &tasks;
+    TaskModel::on_switch = [] { active->yield(); };
+    late([&] { CHECK(tasks.run_pending(1)); });
+    CHECK(task.state == sched::KernelTaskState::ready);
+    active = nullptr;
+    late([&] { CHECK(rcu.request_period()); });
+}
+
+void queue_posts()
+{
+    // A separate table lets the poster own a running slot or wait ticket.
+    auto table = std::make_unique<sched::Scheduler>();
+    auto& s = *table;
+    CHECK(s.configure_cpus(2) && s.set_online_cpus(3));
+    s.set_native_userland(true);
+    const auto make = [&]
+    {
+        const auto pid =
+            s.create_user_process("poster", kernel.arch().make_user_context({site, hw::user_begin + 8192}));
+        CHECK(pid);
+        s.find(pid.value())->leader().native_active = true;
+        return pid.value();
+    };
+    const auto a = make(), b = make();
+    late([&] { CHECK(s.set_runnable(a)); });
+    late([&] { CHECK(s.set_runnable(b)); });
+    CHECK(s.find(b)->leader().queued_cpu == 1);
+    CHECK(s.stop_process(b, 19));
+    late([&] { CHECK(s.continue_process(b)); });
+    {
+        const smp::ScopedHostedCpu other{1};
+        CHECK(s.pick(1));
+    }
+    late(
+        [&]
+        {
+            const smp::ScopedHostedCpu other{1};
+            s.put_prev(1);
+        }
+    );
+    CHECK(s.pick(0));
+    auto& process = *s.find(a);
+    late([&] { CHECK(s.set_cpu_affinity(a, 1)); });
+    late([&] { CHECK(s.set_thread_affinity(process, process.leader(), 1)); });
+    late([&] { s.set_process_deadline(process.process_slot(), mock::now); });
+    sched::WaitTicket ticket;
+    late(
+        [&]
+        {
+            const auto armed = s.register_current_wait(sched::ThreadWaitReason::pipe_read, 5);
+            CHECK(armed);
+            ticket = armed.value();
+        }
+    );
+    s.put_prev(0);
+    late([&] { CHECK(s.complete_wait(ticket, sched::WaitCompletion::ready)); });
+    CHECK(s.pick(0));
+    late([&] { CHECK(s.stop_process(a, 19)); });
+    CHECK(s.continue_process(a));
+    const auto claimer = sched::SchedulerState::kernel_claimer(1);
+    late([&] { CHECK(s.claim_transition(a, claimer, sched::GroupTransition::exec).kick == 1); });
+    s.unfreeze(a, claimer);
+    late([&] { CHECK(s.request_group_exit(a, {0, 9}) == 1); });
+    s.put_prev(0);
+}
+
+// A separate coordinator can commit without shutting down the fixture.
+struct ShutdownModel
+{
+    Status preflight(SystemPowerAction)
+    {
+        return {};
+    }
+
+    Status check_commit(ShutdownOwner)
+    {
+        return {};
+    }
+
+    Status check_outer_boundary();
+    Status close_admission();
+    Status stop_producers();
+    Status retire_native();
+    Status drain_resources();
+    Status seal_storage();
+};
+
+void service_posts()
+{
+    for (usize i = 0; i < interrupt::event_source_count; ++i)
+    {
+        const auto source = static_cast<interrupt::EventSource>(i);
+        late([&] { interrupt::post_event(source); });
+        CHECK(interrupt::take_event(source));
+    }
+    late([] { ok_interrupt_tick(); });
+    late([] { const net::ServiceScope update{net::ServiceScope::Access::update}; });
+    late(
+        []
+        {
+            const smp::ScopedHostedCpu other{1};
+            const net::ServiceScope update{net::ServiceScope::Access::update};
+        }
+    );
+    const auto handler = +[](void*, interrupt::IrqLine) {};
+    CHECK(interrupt::bind_platform_irq(8, interrupt::IrqTrigger::edge, handler, nullptr));
+    late([] { ok_interrupt_top_half(8); });
+    CHECK(interrupt::drain_platform_irqs() == 1);
+    CHECK(interrupt::unbind_platform_irq(8, handler, nullptr));
+
+    using Router = interrupt::IrqRouter<interrupt::ModelIrqChip>;
+    interrupt::ModelIrqChip chip;
+    Router router(chip);
+    CHECK(chip.initialize());
+    for (bool nested : {false, true})
+    {
+        struct Refire
+        {
+            Router& router;
+            bool nested;
+        } state{router, nested};
+
+        const auto edge = +[](void* data, interrupt::IrqLine line)
+        {
+            auto& refire = *static_cast<Refire*>(data);
+            CHECK(refire.router.top_half(line));
+            if (refire.nested)
+            {
+                CHECK(!refire.router.drain() && smp::return_work[0].pending());
+            }
+        };
+        CHECK(router.bind(6, interrupt::IrqTrigger::edge, edge, &state));
+        CHECK(router.top_half(6));
+        late([&] { CHECK(router.drain() == 2 && router.pending()); });
+        CHECK(router.unbind(6, edge, &state));
+        static_cast<void>(router.drain());
+    }
+    const auto started = smp::detail::started.exchange(3);
+    late([] { CHECK(smp::hotplug::submit(0, {.cpu = 1, .want = true, .pid = 2, .tid = 2, .count = 1}).armed); });
+    smp::hotplug::abandon(0, 2, 2);
+    smp::detail::started.store(started);
+    ShutdownModel services;
+    ShutdownCoordinator coordinator{services};
+    const ShutdownCaller caller{{&services, 1, 1, 1}, 1, 1, true, {}};
+    CHECK(coordinator.bind_original_init(caller.owner));
+    const auto prepared = coordinator.prepare(caller, SystemPowerAction::halt);
+    CHECK(prepared);
+    late([&] { CHECK(ok::detail::commit_and_notify(coordinator, caller, prepared.value(), [] {})); });
+    CHECK(coordinator.must_hold());
+    late([] { native::wait_other_steps(kernel); });
+    CHECK(native::steps_closed.exchange(false));
+}
+
+void late_posts()
+{
+    auto& s = kernel.scheduler();
+    for (target = 0; target < static_cast<unsigned>(Point::count); ++target)
+    {
+        auto pid = create(kernel);
+        queue_posts();
+        task_posts();
+        service_posts();
+        late(acquire_display);
+        smp::bkl_lock();
+        CHECK(display::seat().release(pid));
+        smp::bkl_unlock();
+        for (const auto signal :
+             {tty::TerminalSignal::interrupt,
+              tty::TerminalSignal::winch,
+              tty::TerminalSignal::hup,
+              tty::TerminalSignal::cont})
+        {
+            sched::Terminal terminal{};
+            late(
+                [&]
+                {
+                    const sched::TtyLock::Guard guard(s.tty_lock());
+                    CHECK(terminal.owe(pid, signal, true));
+                }
+            );
+        }
+        late(
+            [&]
+            {
+                auto& p = *s.find(pid);
+                CHECK(native::file_io::prepare_stop(s, p, 19));
+                native::file_io::stops[p.process_slot()].store(0);
+            }
+        );
+        release(kernel, pid);
+        for (bool directed : {false, true})
+        {
+            pid = create(kernel);
+            action(kernel, pid, handler);
+            late(
+                [&]
+                {
+                    CHECK(
+                        native::private_generate_signal(
+                            kernel,
+                            *s.find(pid),
+                            {{sigchld, directed ? -6 : 0, 1, 0}, pid, directed}
+                        )
+                        == native::JobSignalOutcome::accepted
+                    );
+                }
+            );
+            release(kernel, pid);
+        }
+        pid = create(kernel);
+        late(
+            [&]
+            {
+                auto& p = *s.find(pid);
+                p.leader().syscall_pending = true;
+                native::queue_pipe_sigpipe(kernel, p, pid);
+                p.leader().syscall_pending = false;
+            }
+        );
+        release(kernel, pid);
+
+        const auto parked = create(kernel);
+        action(kernel, parked, handler);
+        activate(kernel, parked, parked);
+        const auto ticket = s.register_current_wait(sched::ThreadWaitReason::vfs_operation, 0);
+        CHECK(ticket);
+        s.find(parked)->leader().syscall_pending = true;
+        s.settle_park(0, sched::WaitClass::none, false);
+        s.put_prev(0);
+        pid = create(kernel);
+        late(
+            [&]
+            { CHECK(native::send_kernel_process_signal(kernel, parked, OK_SIGCHLD) == native::KernelSignalSend::owed); }
+        );
+        release(kernel, pid);
+        release(kernel, parked);
+    }
+    std::printf("return window points=%u cases=%u\n", target, cases);
+}
+
+void uptime()
+{
+    const auto pid = create(kernel);
+    calls = 0;
+    mock::now = 10'000'000'000 - quantum;
+    post = [] { number = 99; }; // sysinfo after clock_gettime
+    pass();
+    post = nullptr;
+    number = 228;
+    u64 seconds{};
+    std::memcpy(&seconds, mock::memory.data() + info_address - hw::user_begin, sizeof(seconds));
+    CHECK(calls == 2 && seconds == 10);
+    activate(kernel, pid, pid);
+    mock::now = 11'000'000'000;
+    bool complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_SYSINFO, {info_address}}, complete) == 0 && complete);
+    posix::SystemInfo info{};
+    std::memcpy(&info, mock::memory.data() + info_address - hw::user_begin, sizeof(info));
+    CHECK(info.uptime == 11);
+    release(kernel, pid);
+}
+
+void proc_snapshot()
+{
+    const auto source = kernel_proc_source(kernel);
+    mock::now = 5'000'000'000;
+    smp::cpu_time[0].begin_idle_wait();
+    const auto before = source.system(source.context).times[0];
+    mock::now += 1'000'000;
+    // The uptime read precedes the per-CPU sample.
+    mock::realtime_fail = false;
+    mock::after_sample_ns = 2'000'000;
+    const auto after = source.system(source.context).times[0];
+    mock::realtime_fail = true;
+    smp::cpu_time[0].end_idle_wait();
+    CHECK(after.system == before.system && after.idle == before.idle + 3'000'000);
+}
+
+void signals()
+{
+    auto& s = kernel.scheduler();
+    auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    action(kernel, pid, handler);
+    for (bool directed : {true, false})
+    {
+        smp::return_work[0].begin();
+        CHECK(
+            native::private_generate_signal(kernel, p, {{sigchld, directed ? -6 : 0, 1, 0}, pid, directed})
+            == native::JobSignalOutcome::accepted
+        );
+        CHECK(smp::return_work[0].pending());
+    }
+    smp::return_work[0].begin();
+    CHECK(native::file_io::prepare_stop(s, p, 19));
+    CHECK(smp::return_work[0].pending());
+    native::file_io::stops[p.process_slot()].store(0);
+    release(kernel, pid);
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const bool direct = argc == 1;
+    CHECK(direct || (argc == 2 && std::strcmp(argv[1], "single") == 0));
+    [[maybe_unused]] u64 (*const forks)(Kernel&, u64, u64) = &fork;
+    CHECK(kernel.boot({}));
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    mock::spaces_enabled = true;
+    smp::bkl_frozen_check = native::group_frozen;
+    native::shared_capture.set_entry(native::enter_unlocked);
+    mock::owned_hook = trap;
+    mock::memory[site - hw::user_begin] = std::byte{0x0f};
+    mock::memory[site + 1 - hw::user_begin] = std::byte{0x05};
+    kernel.scheduler().set_accounting_clock([]() noexcept { return arch::monotonic_nanoseconds().value(); });
+    const auto violations = smp::lock_violation_count(0);
+    signals();
+    costs(direct);
+    if (direct)
+    {
+        bounds();
+        interrupt_return();
+        proc_snapshot();
+        display_turn();
+        uptime();
+        late_posts();
+    }
+    CHECK(smp::lock_violation_count(0) == violations);
+    std::puts("OK_LOOP_COST scope=model guest=0");
+}

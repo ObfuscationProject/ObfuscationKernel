@@ -41,8 +41,12 @@ void uart_write_char(char value)
     {
         uart_write_char('\r');
     }
-    while ((mmio8(uart_lsr) & uart_lsr_tx_empty) == 0)
+    if (!ok::interrupt::console_tx_ready(
+            [&] { return (mmio8(uart_lsr) & uart_lsr_tx_empty) != 0; },
+            ok::native_shutdown_pending
+        ))
     {
+        return;
     }
     mmio8(uart_rbr_thr) = static_cast<ok::u8>(value);
 }
@@ -215,9 +219,14 @@ extern "C" void ok_platform_console_write_char(char value)
 
 // The seat lease ended: the rescue console's framebuffer becomes the
 // firmware scanout again (an OS ramfb module may have replaced it).
-extern "C" void ok_platform_display_reclaim()
+extern "C" ok::Status ok_platform_display_reclaim()
 {
-    RamFb::reclaim();
+    return RamFb::reclaim();
+}
+
+extern "C" ok::Status ok_platform_display_settle(bool finish)
+{
+    return RamFb::settle(finish);
 }
 
 extern "C" void ok_platform_display_clear()
@@ -368,4 +377,9 @@ extern "C" ok::Status ok_platform_bind_irqs()
 extern "C" int ok_platform_console_poll()
 {
     return uart_ring.take(read_uart, quiet_uart);
+}
+
+extern "C" ok::Status ok_platform_shutdown_input(bool stop)
+{
+    return ok::driver::qemu_virt::shutdown_inputs(virtio_keyboard, virtio_mouse, stop);
 }

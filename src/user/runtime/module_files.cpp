@@ -427,6 +427,7 @@ bool module_file_ioctl(
 bool module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& a,
     bool writing,
     bool& complete,
@@ -438,6 +439,7 @@ bool module_file_io(
     return module_file_vector_io(
         kernel,
         process,
+        open,
         a[0],
         {&vector, 1},
         writing,
@@ -450,12 +452,12 @@ bool module_file_io(
 // read, write, pread64, pwrite64, readv and writev (module-files.md). Each
 // segment is one call of the module's read or write, as Linux's
 // do_loop_readv_writev; the position starts at the pread/pwrite offset (0
-// for the stream calls) and advances by what the module transferred. Only
-// the first segment of a blocking read parks the caller; a later -EAGAIN or
-// short transfer ends the call with what was transferred.
+// for the stream calls) and advances by what the module transferred. A
+// blocking read can park until the first byte moves, even after empty vectors.
 bool module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     uptr fd,
     std::span<const PipeVector> vectors,
     bool writing,
@@ -464,27 +466,22 @@ bool module_file_vector_io(
     std::optional<u64> offset
 )
 {
-    auto target = module_target(kernel, fd);
-    if (!target || !target->module_file)
-    {
-        return false;
-    }
-    if (writing ? !target->writable : !target->readable)
+    if (!open.module_file || (writing ? !open.writable : !open.readable))
     {
         result = -OK_EBADF;
         return true;
     }
-    auto file = fs::kernel_module_files.acquire(target->module_file);
+    auto file = fs::kernel_module_files.acquire(open.module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
-    const auto call = module_call(kernel, process, *target.get());
+    const auto call = module_call(kernel, process, open);
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(target->module_file);
-    const bool park = !writing && !(target->flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(open.module_file);
+    const bool park = !writing && !(open.flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)
@@ -503,7 +500,7 @@ bool module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (index == 0 && park && moved == eagain)
+        if (total == 0 && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).

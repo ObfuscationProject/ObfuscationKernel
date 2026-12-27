@@ -25,7 +25,8 @@ namespace
 {
 void report_interrupt_lines()
 {
-    if (!interrupt::platform_irqs_started())
+    // Final reporting reads counters after device admission closed.
+    if (!interrupt::platform_irqs_started() && !shutdown_admission_closed)
     {
         return;
     }
@@ -114,7 +115,7 @@ void report_interrupt_lines()
     constexpr std::string_view wakes[2]{"idle", "user"};
     for (usize wake = 0; wake < 2; ++wake)
     {
-        const auto& latency = interrupt::timer_latency(static_cast<interrupt::TimerWake>(wake));
+        const auto latency = interrupt::timer_latency(static_cast<interrupt::TimerWake>(wake));
         emit(" ");
         emit(wakes[wake]);
         emit("=");

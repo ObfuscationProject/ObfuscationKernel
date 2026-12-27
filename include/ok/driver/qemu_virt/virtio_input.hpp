@@ -2,6 +2,8 @@
 
 #include "ok/core/types.hpp"
 
+#include <atomic>
+
 namespace ok::driver::qemu_virt
 {
 
@@ -77,6 +79,31 @@ inline char map_linux_key_code(u16 code, bool shifted, bool control = false)
     return shifted ? shifted_map[code] : normal[code];
 }
 
+template <class Write, class Read>
+Status reset_input_transport(Write write, Read read)
+{
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    write();
+    for (usize attempt = 0; attempt < 65536; ++attempt)
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!read())
+        {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return {};
+        }
+    }
+    return Status::io_error("rescue input reset was not acknowledged");
+}
+
+template <class Device>
+Status shutdown_inputs(Device& keyboard, Device& mouse, bool stop)
+{
+    const auto keys = keyboard.shutdown(stop);
+    const auto pointer = mouse.shutdown(stop);
+    return keys ? pointer : keys;
+}
+
 class VirtioInputDevice final
 {
 public:
@@ -130,6 +157,29 @@ public:
         {
             write32(base_ + interrupt_ack, read32(base_ + interrupt_status));
         }
+    }
+
+    Status shutdown(bool stop)
+    {
+        if (!ready_)
+        {
+            return {};
+        }
+        if (!base_)
+        {
+            return Status::unsupported("rescue input has no reset register");
+        }
+        if (!stop)
+        {
+            return {};
+        }
+        auto result =
+            reset_input_transport([&] { write32(base_ + status, 0); }, [&] { return read32(base_ + status); });
+        if (result)
+        {
+            ready_ = false;
+        }
+        return result;
     }
 
     bool poll(VirtioInputEvent& event)

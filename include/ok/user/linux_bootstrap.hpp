@@ -1056,10 +1056,7 @@ i64 dispatch(
             {
                 if (request.direct_fd || (path.empty() && request.fd != posix::at_FDCWD))
                 {
-                    const auto* slot = process->fd_table().entry(request.fd);
-                    const auto* description =
-                        slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-                    if (!description || !description->used)
+                    if (!kernel.scheduler().pin_descriptor(process->resources(), request.fd, true))
                     {
                         return Status::bad_descriptor("Linux fstat descriptor is not live");
                     }
@@ -1424,10 +1421,11 @@ i64 dispatch(
         // A native module's file (docs/modules/module-files.md) takes the raw
         // request and argument word the same way; the module interprets them.
         const auto descriptor = static_cast<i32>(static_cast<u32>(a[0]));
-        if (const auto open = kernel.posix().pin(descriptor);
+        const auto pin = kernel.posix().pin(descriptor);
+        if (const auto* open = pin.get();
             open && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
         {
-            const posix::PosixService::FileBinding binding(kernel.posix(), descriptor, &open);
+            const posix::PosixService::FileBinding binding(kernel.posix(), descriptor, &pin);
             hw::Syscall call{
                 static_cast<uptr>(syscall::Number::ioctl),
                 {static_cast<uptr>(static_cast<u32>(a[0])),
@@ -1443,7 +1441,6 @@ i64 dispatch(
         const auto request_number = static_cast<u32>(a[1]);
         if (request_number == Pipe::fionbio || request_number == Pipe::fionread)
         {
-            auto pin = kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true);
             if (!pin)
             {
                 return -9;
@@ -1480,16 +1477,13 @@ i64 dispatch(
         // descriptor they fall through to the terminal path (ENOTTY).
         if (const auto request = lu::interface_ioctl(a[1]))
         {
-            const auto* slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            const auto* description = pin.get();
             // The interface is network service state: the request runs under
             // the network service gate (rank 13, class B: it copies user
             // memory), which a free ioctl does not hold otherwise (its family
             // is fd), as the link poller and the socket services do.
-            const net::ServiceScope net_service;
-            if (description && description->references
-                && (description->native_udp_handle || description->native_tcp_handle))
+            const net::ServiceScope net_service{net::ServiceScope::Access::update};
+            if (description && (description->native_udp_handle || description->native_tcp_handle))
             {
                 return native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
@@ -2396,8 +2390,8 @@ i64 dispatch(
         {
             return -22;
         }
-        const auto* slot = process->resources().files.entry(fd);
-        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        const auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
+        const auto* description = pinned.get();
         if (!description)
         {
             return -9;
@@ -2955,8 +2949,7 @@ i64 dispatch(
     }
     if (is(Operation::close))
     {
-        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        if (!slot || !slot->used || !kernel.scheduler().open_description(slot->description))
+        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true))
         {
             return -9;
         }
@@ -3069,8 +3062,20 @@ i64 dispatch(
             {
                 return 0;
             }
-            const auto usage = kernel.scheduler().cpu_usage(*process, clock == 3 ? 1 : 0);
-            const auto ns = resolution ? arch::clock_resolution_ns() : usage.user + usage.system;
+            u64 ns{};
+            if (resolution)
+            {
+                ns = arch::clock_resolution_ns();
+            }
+            else if (clock == 2)
+            {
+                ns = kernel.scheduler().process_cpu_ns(*process);
+            }
+            else
+            {
+                const auto usage = kernel.scheduler().cpu_usage(*process, 1);
+                ns = usage.user + usage.system;
+            }
             const auto format = is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
                                     ? lu::TimeFormat::kernel_timespec
                                     : lu::TimeFormat::legacy_timespec;

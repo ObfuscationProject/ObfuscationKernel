@@ -24,7 +24,7 @@ namespace
 using N = syscall::Number;
 constexpr uptr read_at = hw::user_begin + 0x2800;
 constexpr u64 sa_restart = 0x10000000;
-constexpr u64 linux_read = 0, linux_ioctl = 16;
+constexpr u64 linux_read = 0, linux_ioctl = 16, linux_readv = 19;
 constexpr u32 wait_completion = 0x4d20, lock_mutex = 0x4d21, wait_queue = 0x4d22, wait_uninterruptible = 0x4d23;
 usize linux_calls{};
 
@@ -538,14 +538,29 @@ void restart_after_link(Kernel& kernel, bool wake)
 // EINTR (completed through the family); with it, end to end through step():
 // the restart publication, then the handler frame, then the restarted read
 // gets the data. The module's queue is untouched by the interruption.
-void parked_read(Kernel& kernel, bool restart)
+void parked_read(Kernel& kernel, bool restart, bool vectored)
 {
     const auto pid = create(kernel);
     const auto fd = open_node(kernel, pid);
     caught(kernel, pid, 10, restart);
     auto& process = *kernel.scheduler().find(pid);
     auto& thread = thread_of(kernel, pid, pid);
-    enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+    const auto read = [&]
+    {
+        if (vectored)
+        {
+            // The last vector sees EAGAIN after the five bytes have moved.
+            constexpr uptr at = read_at + 64;
+            const native::PipeVector vectors[]{{0, 0}, {read_at, 5}, {read_at + 5, 1}};
+            std::memcpy(user(at), vectors, sizeof(vectors));
+            enter(kernel, pid, pid, linux_readv, static_cast<u64>(fd), at, 3);
+        }
+        else
+        {
+            enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+        }
+    };
+    read();
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
     expect(native::private_signal_admit_blocked(kernel, process, thread));
     expect(!native::private_terminal_signal_ready(kernel, process, thread));
@@ -564,7 +579,7 @@ void parked_read(Kernel& kernel, bool restart)
         resume(kernel, pid, pid);
         expect(!thread.syscall_pending && thread.native_frame.pc == handler);
         // The handler returned (sigreturn): the restarted read waits again, then the data.
-        enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+        read();
         expect(thread.syscall_pending && bound(kernel, pid));
         device.fill("again");
         resume(kernel, pid, pid);
@@ -808,8 +823,11 @@ int main()
     resume_parked_connect(kernel, true);
     restart_after_link(kernel, false);
     restart_after_link(kernel, true);
-    parked_read(kernel, false);
-    parked_read(kernel, true);
+    for (bool vectored : {false, true})
+    {
+        parked_read(kernel, false, vectored);
+        parked_read(kernel, true, vectored);
+    }
     wake_and_signal(kernel);
     completion_wait(kernel, false);
     completion_wait(kernel, true);

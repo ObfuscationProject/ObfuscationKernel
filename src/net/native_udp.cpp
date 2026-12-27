@@ -207,7 +207,7 @@ const NativeUdpService::Socket* NativeUdpService::find(u32 handle) const
     return const_cast<NativeUdpService*>(this)->find(handle);
 }
 
-Result<u32> NativeUdpService::open(Family family)
+Result<u32> NativeUdpService::open(Family family, u32 uid)
 {
     if (auto state = status(); !state)
     {
@@ -231,6 +231,22 @@ Result<u32> NativeUdpService::open(Family family)
         }
         const u32 generation = socket.generation + 1;
         socket = {};
+        // An unused socket guarantees room for one more distinct UID.
+        for (usize n = 0; n < owners_.size(); ++n)
+        {
+            if (!owners_[n].sockets)
+            {
+                socket.owner = n;
+            }
+            else if (owners_[n].uid == uid)
+            {
+                socket.owner = n;
+                break;
+            }
+        }
+        auto& owner = owners_[socket.owner];
+        owner.uid = uid;
+        ++owner.sockets;
         socket.used = true;
         socket.family = family;
         socket.bound_address = socket.address = socket.peer_address = unspecified(family);
@@ -258,9 +274,14 @@ Status NativeUdpService::close(u32 handle)
         return Status::bad_descriptor("stale UDP socket handle");
     }
     const u32 generation = socket->generation;
+    while (socket->count)
+    {
+        dequeue(*socket);
+    }
+    --owners_[socket->owner].sockets;
     *socket = {};
     socket->generation = generation;
-    socket->changed = true;
+    mark_changed(*socket);
     return Status::success();
 }
 
@@ -273,7 +294,7 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
 {
     if (local_writable(socket.address) != local_writable(address))
     {
-        socket.changed = true;
+        mark_changed(socket);
         if (!readiness_sequence_.advance())
         {
             return status();
@@ -791,46 +812,13 @@ Result<NativeUdpFrame> NativeUdpService::deliver(wire::Bytes packet)
     {
         return Status::not_initialized("UDP interface is not configured");
     }
-    IpAddress source{}, destination{};
-    Result<wire::Udp> udp{Status::invalid_argument()};
-    wire::Bytes transport{};
     if (wire::ip_version(packet) == 6)
     {
         const auto ip = wire::ipv6(packet);
-        if (!ip || !ip.value().hop_limit)
-        {
-            return drop();
-        }
-        source = ip.value().source;
-        destination = ip.value().destination;
-        transport = ip.value().payload;
-        udp = wire::udp<wire::Ipv6Family>(ip.value());
+        return ip ? deliver_ip<wire::Ipv6Family>(ip.value()) : drop();
     }
-    else
-    {
-        const auto ip = wire::ipv4(packet);
-        if (!ip || !ip.value().ttl)
-        {
-            return drop();
-        }
-        source = ip.value().source;
-        destination = ip.value().destination;
-        transport = ip.value().payload;
-        udp = wire::udp(ip.value());
-    }
-    // The receive queue keeps the static profile's requirements: a checksum
-    // and no trailing bytes after the datagram.
-    if (!udp || !udp.value().checksum_present || udp.value().payload.size() > datagram_capacity
-        || wire::be16(transport, 4) != transport.size())
-    {
-        return drop();
-    }
-    auto queued = queue(source, destination, udp.value());
-    if (queued && queued.value().kind == NativeUdpFrameKind::unbound && dropped_frames_ != ~u64{0})
-    {
-        ++dropped_frames_;
-    }
-    return queued;
+    const auto ip = wire::ipv4(packet);
+    return ip ? deliver_ip<wire::Ipv4Family>(ip.value()) : drop();
 }
 
 Result<NativeUdpFrame> NativeUdpService::queue(
@@ -863,7 +851,9 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         return NativeUdpFrame{NativeUdpFrameKind::unbound};
     }
     auto& socket = sockets_[best];
-    if (socket.count == queue_capacity)
+    const bool shared = socket.count >= queue_capacity;
+    auto& owner = owners_[socket.owner];
+    if (socket.count == burst_capacity || (shared && (extra_ == shared_slots || owner.extra == user_slots)))
     {
         return drop();
     }
@@ -871,7 +861,14 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     {
         return status();
     }
-    auto& queued = socket.queue[(socket.head + socket.count) % queue_capacity];
+    if (shared)
+    {
+        ++owner.extra;
+        ++extra_;
+    }
+    const auto index = returned_ ? free_[--returned_] : static_cast<u8>(next_++);
+    socket.queue[(socket.head + socket.count) % burst_capacity] = index;
+    auto& queued = messages_[index];
     queued.source = source;
     queued.source_port = udp.source_port;
     queued.size = udp.payload.size();
@@ -880,7 +877,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         queued.bytes[i] = udp.payload[i];
     }
     ++socket.count;
-    socket.changed = true;
+    mark_changed(socket);
     return NativeUdpFrame{NativeUdpFrameKind::udp_queued, 0, (socket.generation << 8) | static_cast<u32>(best + 1)};
 }
 
@@ -911,7 +908,8 @@ Result<bool> NativeUdpService::icmp_error(
         {
             return status();
         }
-        socket.refused = socket.changed = true;
+        socket.refused = true;
+        mark_changed(socket);
         return true;
     }
     return false;
@@ -1000,7 +998,7 @@ Result<NativeUdpDatagram> NativeUdpService::peek(u32 handle) const
     {
         return status().ok() ? Status::would_block("UDP receive queue is empty") : status();
     }
-    const auto& message = socket->queue[socket->head];
+    const auto& message = messages_[socket->queue[socket->head]];
     return NativeUdpDatagram{message.source, message.source_port, {message.bytes.data(), message.size}};
 }
 
@@ -1017,10 +1015,20 @@ Status NativeUdpService::consume(u32 handle)
     }
     // Exhaustion retires admission, but consuming retained data must succeed.
     static_cast<void>(readiness_sequence_.advance());
-    socket->queue[socket->head].size = 0;
-    socket->head = (socket->head + 1) % queue_capacity;
-    --socket->count;
+    dequeue(*socket);
     return Status::success();
+}
+
+void NativeUdpService::dequeue(Socket& socket)
+{
+    if (socket.count > queue_capacity)
+    {
+        --owners_[socket.owner].extra;
+        --extra_;
+    }
+    free_[returned_++] = socket.queue[socket.head];
+    socket.head = (socket.head + 1) % burst_capacity;
+    --socket.count;
 }
 
 usize NativeUdpService::active_sockets() const

@@ -13,6 +13,7 @@
 #include "ok/core/types.hpp"
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/smp/smp.hpp"
 
 #include <array>
@@ -263,6 +264,7 @@ public:
             .result = 0
         };
         pending_.store(pending_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        return_work[0].post();
         return {true, 0};
     }
 

@@ -296,6 +296,7 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
     }
     plan.tcp_bytes = bytes;
     probe.arm(plan);
+    CHECK(probe.next_deadline() == 0);
     Gateway gateway;
     gateway.loss_seed = loss_seed;
     Iss iss;
@@ -315,6 +316,10 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
             }
         }
         probe.step(nic, service, now, iss, [&](std::string_view text) { out.serial.append(text); });
+        if (!now)
+        {
+            CHECK(probe.next_deadline() == net::LinkProbe::retry_ms);
+        }
         while (auto control = nic.control())
         {
             gateway.receive(*control, now);
@@ -344,6 +349,7 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
         }
         gateway.serve(now);
     }
+    CHECK(probe.next_deadline() == ~u64{0});
     out.result = probe.result();
     out.lost = gateway.lost;
     return out;

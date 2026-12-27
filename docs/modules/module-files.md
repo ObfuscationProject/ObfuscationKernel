@@ -149,7 +149,7 @@ After the ordinary permission check:
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
 | `mmap` | `module_file_mmap` (row 15) before the display path, under the kernel lock like every file mapping | through the shared native `mmap` |
 | `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | forwarded to the native calls with the decoded 64-bit offset |
-| `readv`, `writev` | one module `read`/`write` per segment, the position advancing by what moved (Linux's `do_loop_readv_writev`); only the first segment of a blocking read parks, a later `-EAGAIN` or short transfer ends the call | same |
+| `readv`, `writev` | One module call per segment, skipping empty segments in a multi-vector request. The position advances by the bytes transferred. A blocking read can park on the first nonempty segment. After any progress, `-EAGAIN` or a short transfer returns the byte count. | same |
 | `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | `lseek` and `_llseek` the same in the adapter (`_llseek` stores 0) |
 | `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
@@ -165,16 +165,19 @@ sees it.
 
 ### Locking: off the big kernel lock
 
-GPU ioctls sleep for milliseconds, so module files never run under the big
-kernel lock on the paths a process uses (`locking.md`):
+GPU ioctls can sleep for milliseconds. With unlocked dispatch enabled,
+fresh module transfers and ioctls run without the big kernel lock
+(`locking.md`).
 
-- **The route.** `ioctl`, `read` and `write` on a module file are free calls
-  even when the caller has sibling threads. The route pins the description
-  (`pin_descriptor` with a reference when a sibling could close the slot),
-  then binds it to the calling CPU with `PosixService::FileBinding`.
-  Linux ioctl forwarding and the native handlers borrow this pin even if a
-  sibling closes or replaces the descriptor. A parked poll retains its own
-  references and links the file channels before rechecking readiness.
+- **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
+  `readv` and `writev` calls run free even beside sibling threads. The route
+  pins the description with a reference when a sibling could close the slot.
+  Scalar and vectored transfers use that description throughout.
+  Linux ioctl forwarding and the native handlers borrow the same pin via
+  `PosixService::FileBinding` even after a sibling replaces the descriptor. The device
+  node's `concurrent_io()` does not apply to the module's callbacks, which
+  can wait for work on CPU 0. `poll` and `epoll_wait` keep their family's
+  rule (free for a caller without siblings).
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes
@@ -563,7 +566,8 @@ Hosted models (scope=model):
   `linux_desktop_tests.cpp` does: a test module object registers 226:0 and
   226:128 nodes; both personalities open them, ioctl with a user pointer (the
   module copies in and out, a bad pointer is `EFAULT`), read (blocking read
-  parks and the module's wake completes it), poll and epoll readiness, an
+  parks and the module's wake completes it), blocking and nonblocking
+  `readv` with a leading empty vector, poll and epoll readiness, an
   anonymous file installed by an ioctl, `fget` back through a second ioctl,
   `dup`, `SCM_RIGHTS` to a socket pair, close and process exit releasing
   every file exactly once. It replaces a routed descriptor before dispatch
@@ -592,8 +596,8 @@ Hosted models (scope=model):
   release after a refused callback or a touch with no access.
 - `tests/host/module_file_signal_tests.cpp` (same runner, the runtime built
   with the signal runtime and syscall origins, "Signals"): a Linux process's
-  parked read interrupted by a caught signal (EINTR; the SA_RESTART restart
-  end to end through `step()`, then the restarted read gets the data); the
+  parked `read` and `readv` interrupted by a caught signal (EINTR or
+  SA_RESTART through `step()`, then the restarted read gets the data), the
   module's wake racing the signal (EINTR, the bytes stay queued and the next
   read returns them); ioctls waiting in place on a completion (-ERESTARTSYS:
   restart or EINTR, the restarted ioctl takes the completion), an

@@ -5,14 +5,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
-#include "ok/arch/realtime.hpp"
 #include "ok/fs/procfs.hpp"
-
-// procfs falls back to the monotonic clock of the model.
-ok::Result<ok::time::RealtimeSample> ok::arch::realtime_sample()
-{
-    return Status::unsupported("no realtime clock in this model");
-}
 
 namespace
 {
@@ -752,10 +745,59 @@ void proc_readers(Kernel& kernel)
     const auto source = kernel_proc_source(kernel);
     fs::ProcProcess snapshot;
     const auto before = smp::lock_stat_total(smp::LockStat::mm, false);
-    expect(source.process(source.context, pid, snapshot));
-    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    kernel.scheduler().find(pid)->set_command("/bin/reader", std::string_view("reader\0arg\0", 11));
     expect(smp::lock_stat_total(smp::LockStat::mm, false) > before);
+    const auto published = smp::lock_stat_total(smp::LockStat::mm, false);
+    expect(source.process(source.context, pid, snapshot));
+    expect(
+        snapshot.name.view() == "reader" && snapshot.command_line_size == 11
+        && !std::memcmp(snapshot.command_line.data(), "reader\0arg\0", 11)
+    );
+    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    expect(smp::lock_stat_total(smp::LockStat::mm, false) > published);
     under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
+    // An offline CPU no longer has a cpuN line, but its switches still count.
+    auto& scheduler = kernel.scheduler();
+    const auto cpus = scheduler.cpu_count();
+    const auto online = scheduler.online_cpus();
+    CHECK(scheduler.configure_cpus(2) && scheduler.set_online_cpus(3));
+    const auto switches = source.system(source.context).switches;
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(scheduler.mark_on_cpu(pid, pid, 1));
+        CHECK(scheduler.clear_on_cpu(pid, pid, 1));
+    }
+    CHECK(scheduler.offline_cpu(1));
+    const auto offline = source.system(source.context);
+    expect(!(offline.online_cpus & 2) && offline.switches == switches + 1);
+    CHECK(scheduler.configure_cpus(cpus) && scheduler.set_online_cpus(online));
+    // Publish between the reader reaching the table and acquiring it.
+    activate(kernel, pid, pid);
+    const auto child = scheduler.fork_process(pid, false);
+    CHECK(child);
+    fs::ProcSystem system;
+    std::thread reader;
+    {
+        const sched::TaskTableLock::Guard guard{scheduler.task_table_lock()};
+        const auto contended = [] { return smp::lock_stat_total(smp::LockStat::task_table, true); };
+        const auto initial = contended();
+        reader = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                system = source.system(source.context);
+            }
+        );
+        while (contended() == initial)
+        {
+            std::this_thread::yield();
+        }
+        CHECK(scheduler.publish_fork(pid, child.value()));
+    }
+    reader.join();
+    expect(system.last_pid == child.value() && system.created_processes == scheduler.created_processes());
+    release(kernel, child.value());
+    CHECK(kernel.posix().activate(0));
     CHECK(kernel.scheduler().stop_process(pid, 19));
     expect(source.process(source.context, pid, snapshot) && snapshot.state == 'T');
     release(kernel, pid);
@@ -841,7 +883,7 @@ void task_locked_readers(Kernel& kernel)
             );
         }
     );
-    CHECK(!queue.waiting() && s.wait_pending(poll.value()));
+    CHECK(queue.tickets == decltype(queue.tickets){} && s.wait_pending(poll.value()));
     CHECK(queue.enlist(s, poll.value()));
     under_task(
         kernel,
@@ -1182,7 +1224,14 @@ void same_step_fatal(Kernel& kernel)
 }
 
 // A group stop wins the signal gate before the trapped fork gets the kernel lock.
-void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags = 0, uptr stack = 0)
+void stopped_fork(
+    Kernel& kernel,
+    lu::Operation operation,
+    u32 signal,
+    u32 flags = 0,
+    uptr stack = 0,
+    bool queued = false
+)
 {
     const auto shell = create(kernel), pid = fork(kernel, shell);
     grouped(kernel, shell, pid);
@@ -1193,6 +1242,9 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
     registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(operation);
     registers[9] = flags;
     registers[10] = stack;
+    caller.native_frame.pc = site + 2;
+    mock::memory[site - hw::user_begin] = std::byte{0x0f};
+    mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
     static u64 group;
     static u32 stop;
     group = pid;
@@ -1205,7 +1257,7 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
         }
     };
     const auto spaces = mock::space_generation;
-    mock::entry_trap = hw::Trap{hw::TrapKind::syscall};
+    mock::entry_trap = hw::Trap{hw::TrapKind::syscall, 256};
     for (unsigned i = 0; i < 12 && !job(kernel, pid).stopped; ++i)
     {
         CHECK(native::step(kernel));
@@ -1221,10 +1273,45 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
         CHECK(native::step(kernel));
     }
     expect(caller.dispatch_count == picks && caller.syscall_pending && process.children().empty());
+    if (queued)
+    {
+        handle(kernel, pid, 10);
+        expect(linux_kill(kernel, shell, pid, 10) == 0);
+        expect(linux_kill(kernel, shell, pid, 18) == 0);
+        expect(linux_kill(kernel, shell, negative(pid), 19) == 0);
+        expect(!job(kernel, pid).stopped && shared(pid).pending_mask().contains(19));
+        CHECK(kernel.posix().activate(0));
+        for (unsigned i = 0; i < 12 && !job(kernel, pid).stopped; ++i)
+        {
+            CHECK(native::step(kernel));
+            expect(process.children().empty() && mock::space_generation == spaces);
+        }
+        expect(job(kernel, pid).stopped && !caller.syscall_pending && caller.native_frame.pc == handler);
+        expect(!shared(pid).pending_mask().contains(10) && !shared(pid).pending_mask().contains(19));
+    }
     expect(native::send_kernel_group_signal(kernel, pid, OK_SIGCONT).matched == 1);
+    if (queued)
+    {
+        caller.native_frame.sp += 8;
+        registers[14] = 15;
+        bool complete = true;
+        i64 result = -1;
+        expect(native::private_signal_call(kernel, process, caller, complete, result) && !complete && !result);
+        expect(
+            caller.native_frame.pc == site
+            && registers[14] == *lu::Codec<lu::Profile::x86_64>::syscall_number(operation)
+        );
+        expect(registers[9] == flags && registers[10] == stack);
+        caller.native_frame.pc += 2;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+    }
     for (unsigned i = 0; i < 12; ++i)
     {
         CHECK(native::step(kernel));
+        if (!process.children().empty())
+        {
+            mock::entry_trap = {hw::TrapKind::timer};
+        }
     }
     expect(!caller.syscall_pending && process.children().size() == 1 && mock::space_generation == spaces + 1);
     const auto child = process.children()[0];
@@ -1345,6 +1432,7 @@ int main()
     stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, sigchld);
     stopped_fork(kernel, lu::Operation::vfork, OK_SIGSTOP);
     stopped_fork(kernel, lu::Operation::clone, OK_SIGTSTP, 0x4100 | sigchld, hw::user_begin + 4096);
+    stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, 0x4100 | sigchld, hw::user_begin + 4096, true);
     fork_with_pending_fatal(kernel);
     shutdown_stopped(kernel);
     expect(native::runtime_status().ok() && kernel.scheduler().stopped_processes() == 0);

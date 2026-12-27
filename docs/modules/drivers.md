@@ -28,6 +28,18 @@ Built-in drivers:
 - `KeyboardDriver`: decodes PS/2 set-1 scancodes into key events and ASCII
   characters in polling or interrupt mode.
 - `Ps2MouseDriver`: queues PS/2 mouse packets for pointer/button input.
+- `ok/arch/pci_config.hpp`: the only way to the PCI configuration registers of
+  bus 0, for the kernel and for native modules (`pci_config_read`,
+  `pci_config_write`, `pci_config_update`). The PC, Malta and e500 boards have
+  one address and data register pair for all CPUs, so the kernel serializes
+  every access (lock rank `pci_config`). `scripts/test_pci_config.py` refuses
+  another user of the pair in the kernel's sources. On big-endian Malta
+  the GT-64120 takes a little-endian selector. It converts downstream data
+  itself, so the kernel swaps data only for the bridge at bus 0, slot 0,
+  on both reads and writes. The LoongArch rescue keyboard and mouse use
+  the same service for discovery, BAR setup, command, capabilities and INTx
+  pin reads. Only the service maps ECAM. The driver accesses the Virtio
+  registers in the assigned BARs directly.
 - `PciBusDriver`: records PCIe configuration-space style device identities and
   exposes enumeration to the kernel. The initial model publishes an emulated
   xHCI controller so bus/device probing is testable before real MMIO access is
@@ -42,6 +54,32 @@ Driver I/O mode is represented by `IoMode` with polling, interrupt, and DMA
 variants. The current x86 boot image uses polling for the early keyboard path;
 the mode field is already part of `KernelConfig` so interrupt-backed drivers can
 be enabled without changing the generic kernel entry.
+
+## PCI attachment
+
+The kernel serializes each bus 0 configuration operation, including a masked
+read-modify-write. The caller owns exclusion across a whole attachment.
+Use aligned dword offsets below 256 and CPU-order values. At offset 4,
+`pci_config_update` clears the status half of the value before applying
+the masks. Keep status bits zero in command writes to preserve latched events.
+
+`pci_driver_slot` supplies a candidate one-MiB bus window, or zero if none
+exists. The PC profiles also offer a spare. The address grants no ownership
+and proves no BAR size. Distribution drivers must check foreign decoders
+without writing them. For a nonzero firmware BAR, its alignment bounds its
+possible extent even when it starts in its own slot. Only a known placement
+whose size was checked can rely on the slot limit.
+
+The LoongArch rescue input probe saves the command and BAR0, BAR1, BAR4
+and BAR5. It disables decoding and bus mastering for BAR writes. On
+capability, device kind or queue setup failure it restores these BARs
+and then the command. All these failures precede queue publication.
+It skips slots it already claimed.
+
+Distribution drivers own rollback across discovery and attachment. The
+kernel PCI service has no saved configuration to restore if a later
+initialization step fails. Restoring a command that enables DMA requires
+a quiescent device. If a halt cannot be confirmed, keep bus mastering disabled.
 
 ## Driver ABI
 

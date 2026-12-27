@@ -181,6 +181,8 @@ public:
     LargeNode* child{};
     usize size = 0x8000'0000u;
     usize truncations{}, references{}, sync_calls{};
+    sched::SchedulerState* observer{};
+    u16 held{sched::invalid_description};
     Status next_sync{};
 
     Status sync() override
@@ -215,6 +217,19 @@ public:
 
     Status truncate(usize length) override
     {
+        // Hold the pending canonical entry across publication.
+        if (observer)
+        {
+            for (u16 i = 3; i < sched::max_open_descriptions; ++i)
+            {
+                if (auto* entry = observer->open_description(i); entry && entry->node == this)
+                {
+                    CHECK(observer->retain_description(i));
+                    held = i;
+                    break;
+                }
+            }
+        }
         ++truncations;
         size = length;
         return Status::success();
@@ -681,6 +696,13 @@ int main()
     static LargeNode directory(true), large;
     directory.child = &large;
     CHECK(kernel.vfs().mount("/large", directory));
+    large.observer = &kernel.scheduler();
+    auto pinned = kernel.posix().open("/large/file", posix::o_WRONLY | posix::o_TRUNC);
+    large.observer = nullptr;
+    CHECK(pinned && large.held != sched::invalid_description);
+    CHECK(kernel.scheduler().open_description(large.held)->references == 2);
+    CHECK(kernel.posix().close(pinned.value()) && large.references == 1);
+    CHECK(kernel.scheduler().release_description(large.held) && !large.references);
     test_sync<lu::Profile::i386>(kernel, pid, large, 7, 4, 118, 148);
     test_sync<lu::Profile::x86_64>(kernel, pid, large, 14, 9, 74, 75);
     test_sync<lu::Profile::aarch64>(kernel, pid, large, 8, 0, 82, 83);

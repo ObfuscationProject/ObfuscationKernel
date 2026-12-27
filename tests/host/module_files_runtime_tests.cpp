@@ -587,14 +587,14 @@ struct TestKeyboard final : display::InputDevice
         return 1U << OK_INPUT_TYPE_KEY;
     }
 
-    usize poll(std::span<display::InputRecord> events) override
+    usize poll(std::span<display::InputSample> events) override
     {
         if (!pending)
         {
             return 0;
         }
         pending = false;
-        events[0] = {OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED};
+        events[0] = {{OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED}, display::InputOrigin::poll};
         return 1;
     }
 };
@@ -695,15 +695,16 @@ void display_exit(Kernel& kernel)
     native::release_process(kernel, owner);
     CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
     CHECK(kernel.scheduler().exit_process(owner, 0));
-    CHECK(kernel.scheduler().enter_idle(0) == sched::SchedulerState::IdleCheck::halt && native::idle());
-    CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
+    smp::return_work[0].begin();
+    CHECK(kernel.scheduler().enter_idle(0) == sched::SchedulerState::IdleCheck::halt && !native::idle());
+    CHECK(native::display_service_due() && native::display_service(kernel));
     CHECK(!screen.deactivations && seat.active(0));
     screen.fail = false;
-    CHECK(native::display_service(kernel, mock::now) && screen.deactivations == 1 && seat.active(0));
+    CHECK(native::display_service(kernel) && screen.deactivations == 1 && seat.active(0));
     const auto flushed = screen.flushes;
-    CHECK(native::display_service(kernel, mock::now) && native::runtime_failure);
+    CHECK(native::display_service(kernel) && native::runtime_failure);
     screen.busy = false;
-    CHECK(!native::display_service(kernel, mock::now) && !seat.retirement_pending());
+    CHECK(native::display_service(kernel) && !native::display_service_due() && !seat.retirement_pending());
     CHECK(!seat.active(0) && screen.deactivations == 3 && screen.flushes == flushed);
     CHECK(native::idle());
     kernel.scheduler().leave_idle(0);
@@ -1156,6 +1157,17 @@ int main()
     CHECK(process->state() != sched::ProcessState::blocked);
     process->leader().state = sched::ProcessState::running; // The scheduler would run it again.
     CHECK(linux_call(O::read, fd, ua(256), 16) == 5 && done && std::memcmp(mock::memory.data() + 256, "hello", 5) == 0);
+    const native::PipeVector vectors[]{{0, 0}, {ua(256), 1}};
+    put(320, vectors);
+    CHECK(linux_call(O::readv, other, ua(320), 2) == -OK_EAGAIN && done);
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == -OK_EAGAIN && !done);
+    CHECK(process->state() == sched::ProcessState::blocked);
+    device.queue[0] = 'v';
+    device.queued = 1;
+    native_module_file_wake(device.opened[0]);
+    CHECK(process->state() != sched::ProcessState::blocked);
+    process->leader().state = sched::ProcessState::running;
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == 1 && done && get<char>(256) == 'v');
     // A write through the other descriptor wakes the file it names.
     put_string(512, "hey");
     {
@@ -1250,6 +1262,19 @@ int main()
         leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
         const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(reading.free && reading.pinned && reading.pinned->referenced());
+        // A sibling closes the descriptor after routing. The module still gets the write.
+        const auto copy = kernel.posix().duplicate(static_cast<i32>(fd));
+        CHECK(copy);
+        put<posix::IoVector>(1536, {ua(512), 3});
+        leader.native_frame = frame_of(number(O::writev), copy.value(), ua(1536), 1);
+        auto writing = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(writing.free && !writing.bail_out && writing.pinned && writing.pinned->referenced());
+        CHECK(kernel.posix().close(copy.value()));
+        {
+            const posix::PosixService::FileBinding binding(kernel.posix(), writing.fd, &*writing.pinned);
+            CHECK(native::free_call(kernel, *process, leader, writing, done) == 3 && done);
+        }
+        CHECK(linux_call(O::read, fd, ua(256), 3) == 3);
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
         const auto other_kind = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(!other_kind.free && other_kind.bail_out);

@@ -31,27 +31,23 @@ public:
         {
             return Status::busy("UNIX original OFD is already retained");
         }
-        if (fd > static_cast<u64>(__INT32_MAX__) || owner_.find(process.pid()) != &process)
+        auto* current = owner_.find(process.pid());
+        if (fd > static_cast<u64>(__INT32_MAX__) || current != &process)
         {
             return Status::bad_descriptor("UNIX original descriptor is not canonical");
         }
-        const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-        if (!slot || !slot->used)
+        auto pin = owner_.pin_descriptor(current->resources(), static_cast<i32>(fd), true, {}, &installation_);
+        if (!pin)
         {
             return Status::bad_descriptor("UNIX original descriptor is absent");
         }
-        if (!owner_.is_unix_socket(slot->description))
+        if (!owner_.is_unix_socket(pin.id()))
         {
             return Status::invalid_argument("original descriptor is not a UNIX socket");
         }
-        if (auto held = owner_.retain_description(slot->description); !held)
-        {
-            return held;
-        }
-        id_ = slot->description;
+        id_ = pin.take_reference();
         pid_ = process.pid();
         fd_ = static_cast<i32>(fd);
-        installation_ = slot->installation;
         return {};
     }
 
@@ -63,9 +59,7 @@ public:
         {
             return false;
         }
-        const auto* slot = process->fd_table().entry(fd_);
-        return slot && slot->used && slot->description == id_ && slot->installation == installation_
-               && owner_.is_unix_socket(id_);
+        return process->resources().installed(fd_, id_, installation_) && owner_.is_unix_socket(id_);
     }
 
     u16 description() const

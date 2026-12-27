@@ -54,10 +54,10 @@ void shared_line()
     assert(!unbind_platform_irq(5, Device::handle, &sound));
     assert(platform_irq_handlers_within(reinterpret_cast<uptr>(&sound), sizeof(sound)) == 1);
     assert(platform_irq_handlers_within(reinterpret_cast<uptr>(Device::handle), 1) == 2);
+    smp::arm_bkl_checks();
     sound.nested = true;
     ok_interrupt_top_half(5);
     assert(drain_platform_irqs() == 1 && sound.calls == 1 && other.calls == 1);
-    smp::arm_bkl_checks();
     {
         const smp::ServingGate<smp::LockRank::audio>::Guard guard(audio::service_gate);
         assert(guard.status() && unbind_device_irq(sound.irq) && !sound.irq.bound());

@@ -42,6 +42,8 @@ def main():
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
   flags=['-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
+  # The power model enables layout-changing page pool probes in its runtime unit.
+  if args.power:flags+=['-DOK_ENABLE_TEST_POINTS']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-native-shutdown-runtime")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
@@ -51,7 +53,7 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','native-shutdown-runtime-'+arch],arch+'-build')
    binary=source/'bin'/('native-shutdown-runtime-'+arch)
-   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','console','control','reservations','halt','revoked','reboot','reboot-preflight','udp-closed','udp-open','udp-inflight','tcp-owner','link-retired','module-unknown','module-defunct','module-attached','module-unattached','module-reset') if args.power else ('clean','shared','borrow','table-failure','orphan')):
+   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','console','control','reservations','halt','revoked','reboot','reboot-preflight','display-refused','display-stuck','display-late','display-seal','udp-closed','udp-open','udp-neighbours','udp-gate','udp-inflight','udp-stuck','udp-fault','udp-submit-fault','udp-late','udp-giveup','udp-secondary','module-unknown','module-defunct','module-attached','module-unattached','module-reset','module-stop','module-failure','tcp-owner','link-retired') if args.power else ('clean','shared','borrow','table-failure','orphan')):
     output=run([binary,mode],arch+'-'+mode+'-run')
     expected=('NATIVE_POWER_DISPATCH_PASS' if args.power else 'NATIVE_SHUTDOWN_RUNTIME_PASS')+' mode='+mode+' hosted=1 backend_mock=1 guest=0 isolation=0'
     if expected not in output:raise ValueError('missing exact shutdown runtime marker')

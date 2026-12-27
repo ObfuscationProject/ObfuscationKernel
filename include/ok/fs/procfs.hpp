@@ -44,7 +44,13 @@ struct ProcSystem
     u64 switches{}, created_processes{}, last_pid{};
     u32 processes{}, running{}, blocked{};
     u32 online_cpus{}; // mask
-    std::array<u64, smp::max_cpus> cpu_busy_ns{};
+
+    struct Times
+    {
+        u64 user{}, system{}, idle{};
+    };
+
+    std::array<Times, smp::max_cpus> times{};
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted

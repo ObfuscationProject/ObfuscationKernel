@@ -185,25 +185,6 @@ issued, further allocations return `overflow` without reusing an identity.
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.
 
-## Shutdown inventory
-
-Register one `native_module_register_shutdown` callback in each module's
-init, before starting devices. The loader checks every occupied slot,
-including drivers without a published device or an attached consumer.
-A defunct, transitional or unregistered owner prevents clean shutdown.
-For example, a failed probe with an unacknowledged reset leaves coherent
-pages charged to the defunct slot even if it published no device.
-
-The callback receives `ModuleShutdownPhase::capability` during preparation
-and `preflight` at the committed outer boundary. Both inspect state only.
-The loader refuses recursive checks and module or publication changes
-during inspection. Successful final inspection seals the inventory. The
-producer phase stops attached playback first, then kernel producers and
-then the native callbacks in reverse slot order. A callback handles every
-device owned by its module, tolerates an already stopped service and
-returns failure if quiescence cannot be confirmed. Any failure prevents
-the storage seal and clean action. Shutdown does not unload modules.
-
 ## Kernel exports
 
 `src/core/module_exports.cpp` is the whole import surface:
@@ -386,3 +367,21 @@ needed:
   wait queues, kernel processes) once modules use them.
 - Linux `.ko` images are still refused; adapting them is OS-owned work on top
   of this loader.
+
+## Shutdown inventory
+
+Every live native module registers one `native_module_register_shutdown`
+callback during init to qualify for shutdown. It covers all devices and tasks,
+even an enabled queue without a consumer. Missing callbacks, defunct owners
+and failed checks refuse shutdown. Under the BKL and network gate the loader
+asks for immutable capability during PREPARE and checks mutable state only
+in final preflight after requests drain. Recursive checks and changes to
+the inventory or device publications are refused during inspection.
+It freezes the inventory on successful final inspection. `Kernel`
+owns both checks and the stop walk. After IRQ retirement it stops attached
+playback, platform input and the extension before calling the loader once
+in descending slot order. An attached driver must tolerate the earlier
+service reset. An unacknowledged reset prevents a clean storage seal.
+No ordering between dependent drivers is guaranteed. Retain references and
+storage, avoid exit or unload, and return reset failures. An owner delegated
+to the distribution checks that delegation and leaves storage usable for seal.

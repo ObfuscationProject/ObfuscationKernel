@@ -230,28 +230,25 @@ void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, 
 void unclaim_quarantine(QuarantinedSpace& saved);
 void set_quarantine_state(QuarantinedSpace& saved, bool table_retired, bool pin_complete);
 [[nodiscard]] bool space_quarantined(const hw::AddressSpace& space);
-// The runtime's failure and started state, written by any CPU (the step and
-// the free syscalls run without the kernel lock since WP6). The wrappers
-// keep the Status and bool interfaces. A failure is stored under
-// runtime_status_lock (rank runtime_status, a leaf) and read without it: a
-// failure is a word that only ever leaves `ok`, and every CPU stops at its
-// next check; `started` is an atomic flag. The one
-// exception is net_sink(): a plain Status reference for the UDP and TCP
-// operation bodies (their original-description guards record release
-// failures into it), whose writes bypass runtime_status_lock; those bodies
-// run under the network service gate (WP7a), one at a time. It is named, not
-// an implicit conversion, so no other write can bypass the lock unnoticed.
+// Status includes a string view. Copy all its words under the leaf lock. Every
+// step on every CPU asks only whether the runtime failed: a flag answers that,
+// so that healthy CPUs do not queue for one lock.
 extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 
 class RuntimeFailure final
 {
 public:
     constexpr RuntimeFailure() = default;
-    RuntimeFailure(const RuntimeFailure&) = default;
+
+    RuntimeFailure(const RuntimeFailure& other)
+        : value_(other.snapshot())
+        , failed_(!value_)
+    {
+    }
 
     RuntimeFailure& operator=(const RuntimeFailure& other)
     {
-        store(other.value_);
+        store(other.snapshot());
         return *this;
     }
 
@@ -273,53 +270,63 @@ public:
     void store_locked(const Status& value)
     {
         value_ = value;
+        failed_.store(!value, std::memory_order_release);
     }
 
-    // Writes through this reference skip runtime_status_lock (see above):
-    // only the network service gate's holder takes it (its socket operation
-    // bodies record their first failure through it, WP7a); a concurrent
-    // store() of another failure may interleave with it, and either way the
-    // runtime has failed.
-    [[nodiscard]] Status& net_sink()
+    [[nodiscard]] Status snapshot() const
     {
-        net::check_service_gate("runtime_failure net_sink");
+        if (ok())
+        {
+            return {};
+        }
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
         return value_;
     }
 
-    operator const Status&() const
+    operator Status() const
     {
-        return value_;
+        return snapshot();
+    }
+
+    void publish_failure(Status status)
+    {
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
+        if (value_ && !status)
+        {
+            store_locked(status);
+        }
     }
 
     // `return runtime_failure;` from a Result-returning function.
     template <typename T>
     operator Result<T>() const
     {
-        return Result<T>{value_};
+        return Result<T>{snapshot()};
     }
 
     [[nodiscard]] bool ok() const
     {
-        return value_.ok();
+        return !failed_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] StatusCode code() const
     {
-        return value_.code();
+        return snapshot().code();
     }
 
     [[nodiscard]] std::string_view message() const
     {
-        return value_.message();
+        return snapshot().message();
     }
 
     [[nodiscard]] explicit operator bool() const
     {
-        return value_.ok();
+        return ok();
     }
 
 private:
     Status value_{};
+    std::atomic<bool> failed_{};
 };
 
 class RuntimeFlag final
@@ -357,6 +364,21 @@ extern RuntimeFlag started;
 void fail_runtime(const Status& status);
 extern Kernel* runtime_kernel;
 extern RuntimeFailure runtime_failure;
+
+// Outlive the description guard so its final release is published too.
+struct NetworkFailure
+{
+    Status status{};
+
+    ~NetworkFailure()
+    {
+        if (!status)
+        {
+            runtime_failure.publish_failure(status);
+        }
+    }
+};
+
 extern ShutdownOwner original_shutdown_owner;
 extern std::atomic<bool> shutdown_admission_closed;
 extern bool shutdown_retirement_started, shutdown_retirement_completed;
@@ -368,6 +390,7 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 // finds it set returns at once.
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
+bool run_step(Kernel& kernel, bool direct);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -406,7 +429,7 @@ bool quiesce_for_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest& 
 // The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
 // kernel lock released and serving interrupts, until no other CPU runs a
 // step and every other CPU's slot is empty.
-void wait_other_steps(Kernel& kernel);
+Status wait_other_steps(Kernel& kernel);
 // The status a recorded kill or fatal decision owes: the signal state names
 // its signal (SIGKILL wins) and is consumed.
 sched::ExitRequest owed_exit(sched::ProcessId pid, sched::ExitRequest request);
@@ -593,7 +616,8 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
-    u16 epoll_description{};
+    u16 epoll_description{sched::invalid_description};
+    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
 
@@ -602,7 +626,7 @@ struct PollWait
     {
         std::array<u64, sched::max_process_fds> epoll_data{};
         std::array<u32, sched::max_process_fds> epoll_events{};
-        // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+        // EPOLLET: bit 63 marks a valid stamp of the last report (epoll_edge) or
         // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
         std::array<u64, sched::max_process_fds> epoll_edge{};
         std::array<u64, sched::max_process_fds> epoll_stamp_now{};
@@ -623,6 +647,17 @@ struct PollWait
     u8 nesting{};
     SelectSets sets{};
     std::array<u64, 3> ready_sets{};
+    // Earliest timerfd expiry in the last readiness pass, including nested epoll.
+    u64 timer_deadline{};
+
+    void watch_timer(u64 next)
+    {
+        if (next && (!timer_deadline || next < timer_deadline))
+        {
+            timer_deadline = next;
+        }
+    }
+
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel
@@ -1081,6 +1116,7 @@ Status begin_tcp_wait(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     i32 fd,
+    const TcpOriginalDescription& original,
     net::tcp::Handle endpoint,
     u64 timeout,
     const TcpTransfer* transfer = nullptr
@@ -1408,9 +1444,10 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held or retiring:
-// display_service_due() then counts as work with a deadline (the idle tick).
-bool display_service(Kernel& kernel, u64 now);
+// readable nodes on their device_read channel. Returns the sample for heap
+// expiry. While a lease is held or retiring, display_service_due() keeps the pass going.
+Result<u64> display_service(Kernel& kernel);
+void display_poll_timeout(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for
 // any other node.
@@ -1421,7 +1458,7 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, 
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1458,8 +1495,8 @@ bool display_mmap(
 // An exiting process's seat lease ends and its dumb buffers are destroyed.
 Status retire_display_owner(sched::ProcessId pid);
 // module_files.cpp: descriptors naming a native module's file
-// (docs/modules/module-files.md). Each returns false when the descriptor
-// names no module file; the module runs with no kernel lock held. A call
+// (docs/modules/module-files.md). Transfers borrow the caller's pinned
+// description. ioctl and mmap return false for a non-module file. A call
 // whose module returned -ERESTARTSYS parks for its restart or EINTR
 // (`complete` false; module-files.md "Signals").
 bool module_file_ioctl(
@@ -1473,6 +1510,7 @@ bool module_file_ioctl(
 bool module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& arguments,
     bool writing,
     bool& complete,
@@ -1483,6 +1521,7 @@ bool module_file_io(
 bool module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     uptr fd,
     std::span<const PipeVector> vectors,
     bool writing,
@@ -1605,9 +1644,9 @@ extern Kernel* network_kernel;
 NetworkReport network_report();
 void report_network_waits(bool failures_only = false);
 
-// A UDP socket's poll channel (udp_receive, its slot): the receive-change
-// pass wakes it for each socket whose readiness moved, and every socket when
-// the executor's did (transmit credit, link failure).
+// Output watches also link this channel for shared device credit.
+inline constexpr u64 udp_credit_channel = ~u64{0};
+
 [[nodiscard]] constexpr u64 udp_poll_channel(u32 endpoint)
 {
     return endpoint & 0xffu;
@@ -1647,10 +1686,8 @@ std::optional<i64> resume_futex(
 // The poll audit's probed waiter (spec 4.10): readiness no wake reported
 // completes its wait and counts poll_audit_ready.
 void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen);
-// Under the network service gate: whether the UDP executor's readiness moved
-// (transmit credit, link failure) since notify_udp_receives last woke every
-// socket's channel, a wake every UDP poll is still owed (spec 4.10).
-[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel);
+// The poll audit checks credit only for output watches.
+[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel, bool credit = false);
 // Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();
@@ -1808,7 +1845,8 @@ PipeSignalResume private_resume_pipe_signal(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool writing
+    bool writing,
+    bool probed
 );
 
 bool private_pipe_signal_ready(
@@ -1916,6 +1954,62 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
+bool private_timer_review_pending();
+void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
+void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
+
+// Keep the original ticket for validation even when the reported overrun changed.
+template <typename Queue>
+bool consume_signal(
+    sched::ProcessId pid,
+    Queue& queue,
+    const typename Queue::Delivery& ticket,
+    bool shared,
+    const sched::PendingSignalInfo* prepared = nullptr
+)
+{
+    auto info = prepared ? *prepared : ticket.info;
+    if (!prepared)
+    {
+        private_timer_preview(pid, info);
+    }
+    if (!queue.consume(ticket))
+    {
+        return false;
+    }
+    private_timer_dequeued(pid, info, shared);
+    return true;
+}
+
+// Cancelling the POSIX timer leaves only a coalesced ITIMER_REAL to settle.
+template <typename Queue>
+void cancel_timer_records(sched::ProcessId pid, Queue& queue, bool shared, u32 signal = 0, i32 timer = -1)
+{
+    typename Queue::Delivery ticket;
+    while (queue.peek_timer(ticket, signal, timer))
+    {
+        const sched::PendingSignalInfo occurrence{ticket.info.signal};
+        if (!consume_signal(pid, queue, ticket, shared, &occurrence))
+        {
+            fail_runtime(Status::fault("timer cancellation lost its queue ticket"));
+            return;
+        }
+    }
+}
+
+enum class SignalDiscard : u8
+{
+    ignored,
+    job_control
+};
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+);
+
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);
@@ -1945,6 +2039,7 @@ bool private_child_reap(Kernel& kernel);
 // running Linux process whose interrupting signal is gone.
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 void private_jobctl_settle(Kernel& kernel);
 void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_terminal_park_settle(Kernel& kernel);
@@ -2092,6 +2187,12 @@ void private_condemn_pending(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
+);
+bool private_fork_stop(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
 );
 // tkill/tgkill admission of a blocked target: job-control signals and stopped
 // targets reach the generation core without interrupting the wait.
@@ -2264,7 +2365,7 @@ public:
     Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
     {
         // One instance for every CPU: the network service gate serializes it.
-        const net::ServiceScope net_service;
+        const net::ServiceScope net_service{net::ServiceScope::Access::update};
         if (busy_)
         {
             return Status::busy("TCP immediate runtime is not reentrant");
@@ -2310,7 +2411,8 @@ public:
             }
             return AcceptCall::route(snapshot);
         }();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
         const auto operation = [&]() -> Status
         {
             if (!access.live())
@@ -2385,7 +2487,7 @@ public:
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
-                        if (const u32 udp = udp_socket(kernel, *current, original_fd))
+                        if (const u32 udp = original.udp_socket())
                         {
                             auto request = decode(saved_frame, access);
                             if (!request)
@@ -2453,6 +2555,7 @@ public:
                     process,
                     thread,
                     original_fd,
+                    original,
                     *stream.value().endpoint,
                     stream.value().options.send_timeout_us
                 );
@@ -3136,18 +3239,6 @@ private:
         return copy_socket_option(access, request, length.value(), selected.value());
     }
 
-    // The UDP endpoint of a descriptor, or 0.
-    static u32 udp_socket(Kernel& kernel, const sched::ProcessControlBlock& process, i32 fd)
-    {
-        const auto* slot = process.fd_table().entry(fd);
-        if (!slot || !slot->used)
-        {
-            return 0;
-        }
-        const auto* description = kernel.scheduler().open_description(slot->description);
-        return description && description->references ? description->native_udp_handle : 0;
-    }
-
     static Result<usize> get_timeout(
         Access& access,
         const Request& request,
@@ -3278,7 +3369,7 @@ private:
                         case SocketOption::send_buffer:
                             return static_cast<u32>(Udp::datagram_capacity);
                         case SocketOption::receive_buffer:
-                            return static_cast<u32>(Udp::queue_capacity * Udp::datagram_capacity);
+                            return static_cast<u32>(Udp::burst_capacity * Udp::datagram_capacity);
                         case SocketOption::protocol:
                             return OK_IPPROTO_UDP;
                         case SocketOption::domain:
@@ -3687,6 +3778,14 @@ private:
                     return Status::io_error("TCP endpoint retired");
                 }
                 const auto& t = protocol.value().transport;
+                if (io.peek_displaced(t.receive_consumed))
+                {
+                    break; // The copied prefix belongs to the old head.
+                }
+                if (io.peek && !io.done)
+                {
+                    io.peek_head = t.receive_consumed;
+                }
                 const usize skipped = io.peek ? io.done : 0;
                 if (t.error_pending && (io.send || t.receive_buffered <= skipped))
                 {
@@ -3708,7 +3807,6 @@ private:
                     return Status::would_block("TCP handshake pending");
                 }
                 const auto remaining = vector.length - io.offset;
-                const auto size = remaining < payload_.size() ? remaining : payload_.size();
                 const auto address = vector.base + io.offset;
                 if (address < vector.base)
                 {
@@ -3727,12 +3825,20 @@ private:
                     {
                         return Status::would_block("TCP send buffer full");
                     }
-                    auto bytes = std::span{payload_}.first(size < room ? size : room);
-                    if (auto status = access.read(address, bytes); !status)
-                    {
-                        return status;
-                    }
-                    const auto queued = service.write(handle, bytes);
+                    const auto queued = service.endpoints().transfer<true>(
+                        endpoint,
+                        remaining,
+                        0,
+                        false,
+                        [&](std::span<std::byte> first, std::span<std::byte> tail) -> Status
+                        {
+                            if (auto status = access.read(address, first); !status)
+                            {
+                                return status;
+                            }
+                            return tail.empty() ? Status{} : access.read(address + first.size(), tail);
+                        }
+                    );
                     if (!queued)
                     {
                         return queued.status();
@@ -3744,32 +3850,45 @@ private:
                     if (t.receive_buffered <= skipped)
                     {
                         if (t.eof || t.state == State::closed || t.state == State::time_wait
-                            || (io.done && !io.wait_all)
-                            || skipped == net::NativeTcpStreamService::Table::receive_bytes)
+                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
                         {
                             break;
                         }
                         return Status::would_block("TCP receive needs more bytes");
                     }
-                    auto bytes = std::span{payload_}.first(size);
-                    auto preview = service.peek(handle, bytes, skipped);
-                    if (!preview)
-                    {
-                        return preview.status();
-                    }
-                    moved = preview.value();
-                    if (auto status = access.write(address, bytes.first(moved)); !status)
-                    {
-                        return status;
-                    }
-                    if (!io.peek)
-                    {
-                        auto consumed = service.read(handle, bytes.first(moved));
-                        if (!consumed || consumed.value() != moved)
+                    const auto copied = service.endpoints().transfer<false>(
+                        endpoint,
+                        remaining,
+                        skipped,
+                        io.peek,
+                        [&](net::wire::Bytes first, net::wire::Bytes tail) -> Status
                         {
-                            return Status::fault("TCP receive changed during copy");
+                            if (auto status = access.write(address, first); !status)
+                            {
+                                return status;
+                            }
+                            if (!tail.empty())
+                            {
+                                if (auto status = access.write(address + first.size(), tail); !status)
+                                {
+                                    return status;
+                                }
+                            }
+                            // A fault publishing the source length must not consume data.
+                            if (io.done)
+                            {
+                                return {};
+                            }
+                            const auto status = receive_output(access, request, semantic);
+                            // Negative socklen is a late semantic error, not a copy fault.
+                            return semantic ? Status{} : status;
                         }
+                    );
+                    if (!copied)
+                    {
+                        return copied.status();
                     }
+                    moved = copied.value();
                 }
                 if (!moved)
                 {
@@ -3797,7 +3916,11 @@ private:
         {
             return Status::denied("TCP transfer lost its captured image");
         }
-        if (!io.send && (result || io.done))
+        if (!io.send && semantic && io.done)
+        {
+            return lu::Return{0, semantic};
+        }
+        if (!io.send && result && !io.done)
         {
             if (auto status = receive_output(access, request, semantic); !status)
             {
@@ -3877,6 +4000,7 @@ private:
                     process,
                     thread,
                     static_cast<i32>(request.arguments[0]),
+                    original,
                     *stream.value().endpoint,
                     timeout,
                     &io
@@ -3911,7 +4035,8 @@ public:
             return -5;
         }
         auto& access = admitted.value();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
         const auto fd = wait.fds[0].fd;
         const auto selected = original.acquire(process, fd);
         if (!selected || selected.value() != TcpDescriptionKind::retained_tcp || !access.bind_original(original, fd))
@@ -4544,7 +4669,6 @@ private:
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
     TcpTransfer transfer_{};
-    std::array<std::byte, 4096> payload_{};
     bool busy_{};
 };
 
@@ -4617,6 +4741,7 @@ i64 native_udp_call(
     const std::array<uptr, 6>& a,
     bool& complete
 );
+bool jobctl_stop_decided(const sched::ProcessControlBlock& process);
 i64 fork_process(
     Kernel& kernel,
     sched::ProcessId pid,

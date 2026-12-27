@@ -5,6 +5,7 @@
 // Slave reads, and slave writes under TOSTOP, pass the job-control gate at
 // entry and again when a continue ended their wait.
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -199,7 +200,7 @@ bool pty_owner_current(
 
 void prune_pty_waits(Kernel& kernel)
 {
-    for (const auto& entry : pty_waits)
+    for (const auto& entry : wait_scan(pty_wait_objects, pty_waits))
     {
         if (!entry.pid)
         {
@@ -321,8 +322,8 @@ Result<usize> attempt_pty_io(
     bool timer_expired = false
 )
 {
-    const auto* description = kernel.scheduler().open_description(wait.description);
-    if (!description || !description->references || description->pty_endpoint != wait.endpoint
+    const auto* description = kernel.scheduler().referenced_description(wait.description);
+    if (!description || description->pty_endpoint != wait.endpoint
         || !(wait.writing ? description->writable : description->readable))
     {
         return Status::bad_descriptor("PTY retained provider changed");
@@ -632,7 +633,7 @@ i64 resume_pty_io(Kernel& kernel, sched::ProcessControlBlock& process, memory::O
     const auto before = wait;
     auto transferred =
         wait.writing ? attempt_pty_write(kernel, process, wait) : attempt_pty_io(kernel, process, wait, timer_expired);
-    const auto* description = kernel.scheduler().open_description(wait.description);
+    const auto* description = kernel.scheduler().referenced_description(wait.description);
     const bool blocking = description && !(description->flags & posix::o_NONBLOCK);
     if (blocking
         && ((transferred && wait.writing && wait.committed < wait.count)
@@ -672,9 +673,9 @@ i64 begin_pty_io(
     const PipeVectors& vectors
 )
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
+    const auto* description = kernel.scheduler().referenced_description(description_id);
     auto* thread = kernel.scheduler().find_thread(process.pid(), tid);
-    if (!description || !description->references || !description->pty_endpoint || !thread
+    if (!description || !description->pty_endpoint || !thread
         || !(writing ? description->writable : description->readable))
     {
         return -9;

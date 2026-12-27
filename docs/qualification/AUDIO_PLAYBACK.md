@@ -32,12 +32,9 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
 
 ## Coordinated merge
 
-Raise the native module ABI once for the combined exported header changes.
-The starting value here is 103. Keep audio version 1 distinct from the
-global UAPI and manifest schema. At a baseline of 103 the next combined
-value is 104. Do not mix a pre-merge driver with a new kernel. The final
-position grew, although the v1 status record kept its size. Update the
-following together.
+The combined SDK advances the released ABI 102 once to 103 with global
+UAPI 0.23.0. Playback v1 and manifest schema 1 stay independent. Do not
+mix a pre-merge driver with a new kernel. Verify these as one cohort.
 
 1. Change `kernel_module_abi_version` in `include/ok/core/module.hpp` and
    the matching `*_module_abi` values in these headers under `include/ok/`.
@@ -56,8 +53,7 @@ following together.
    playback, module ABI, PCI configuration, IRQ router and platform headers.
    Compare the rebuilt module's imports with the SDK export table, including
    typed IRQ bind and unbind, PCI read, write and update, and shutdown
-   registration. Keep the legacy IRQ imports for existing consumers here
-   until their coordinated replacement.
+   registration. Replace raw IRQ imports in all paired consumers.
 
 Keep all four event sources when integrating the scheduler. Preserve
 per-CPU accounting and the pending-bit exchange before the driven check.
@@ -65,8 +61,7 @@ Keep the scheduler's return-work publication before the remote wake and
 the audio busy-gate retry in CPU 0's work decision. Keep one owner for
 `return_work.begin()` before inspecting work. Retain the incoming minimum
 of scheduler, module-timer and network deadlines and the bounded maintenance
-wake for polled playback. This branch still uses its periodic maintenance
-tick. Preserve normal charging and the same-CPU 2 ms refill preference.
+wake for polled playback. Preserve normal charging and the same-CPU 2 ms refill preference.
 Keep retirement on last owner close and committed exec.
 
 Carry the native inventory into the merged producer sequence exactly once.

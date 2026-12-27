@@ -113,7 +113,7 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
-## Playback pending integration
+## Playback in ABI103
 
 The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
 `ok.audio.playback.v1` driver interface, an interrupt event source and
@@ -123,15 +123,15 @@ and C records. Each SDK
 includes the headers, their hashes and `native_audio_profile` in its
 manifest. Presence of the profile says nothing about attached hardware.
 
-The worktree retains ABI 103 until the coordinated merge. The
+The
 [integration checklist](../qualification/AUDIO_PLAYBACK.md) lists the
 matching declarations and consumer checks.
 
 ## Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
-  and a private flag. This changes the base layout. The poll signature,
-  driver vtable and `ok.input.device.v1` name stay the same.
+  and a private flag. The v2 input interface
+  (`ok.input.device.v2`) returns `InputSample` with each record’s origin.
 - `ok/display/seat.hpp` changes the seat layout and the kernel's
   `InputTaker` callbacks for device loss, retirement masks and actual blanking.
   `finish_input()` collects wakes after a handover. `Seat::retire` reports
@@ -145,7 +145,7 @@ matching declarations and consumer checks.
 
 ## ABI history
 
-ABI103 combines the window service with the changes to waits, shared memory,
+ABI103 combines playback, typed IRQ and shutdown interfaces, the window service and the changes to waits, shared memory,
 file calls, the name cache, program start and RCU. The layouts of
 `PageMapping`, `ThreadControlBlock`, `ProcessControlBlock`, `OpenFileDescription`,
 `SchedulerState` and `Kernel` change. UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
@@ -195,8 +195,12 @@ module must hold no spin lock across it (`module-files.md`). Public UAPI stays
 Later in the same generation (`fix/stale-wait-prune`): `SchedulerState` gains
 the non-virtual `observe_wait`, without a layout change of its own.
 
-The markers, validators and contract tests move to 100 and refuse 84 to 99 and
-101. The OS requires 100 and 0.20.0.
+Since then the branches for waits, shared memory, split file calls and RCU
+changed exported layouts, among them `PageMapping`, `ThreadControlBlock`,
+`ProcessControlBlock`, `OpenFileDescription`, `SchedulerState` and `Kernel`. A
+module built against the released ABI100 SDK does not fit this kernel. Rebuild it against the combined ABI103 SDK.
+
+The ABI 100 release paired with an OS requiring 100 and 0.20.0.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.
@@ -508,7 +512,7 @@ storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
   `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
-  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  and `ok.input.device.v2` as internal-linkage constants, so a module keeps
   no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
   `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
   `PresentResult`, `seat()`, `attach_module_scanout`,

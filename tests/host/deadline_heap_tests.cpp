@@ -4,11 +4,16 @@
 // per wait, removal on completion, the timeout, retry and probe actions,
 // process keys, batched expiry and expiry racing completion on host threads.
 // Host threads stand in for CPUs; no guest runs (scope=model).
+#include "../../src/user/runtime/deadline_service.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/bringup.hpp"
+#include "ok/smp/return_work.hpp"
 #include "race_coverage.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -214,6 +219,102 @@ struct Fixture
     }
 };
 
+void remote_deadline()
+{
+    Fixture f;
+    const auto ticket = f.park(f.process());
+    static usize kicks = 0;
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 0);
+        ++kicks;
+    };
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(0, 100);
+    }
+    smp::return_work[0].begin();
+    idle_window.begin();
+    CHECK(idle_window.valid() && f.scheduler.earliest_deadline() == 100 && !kicks);
+    CHECK(smp::return_work[0].try_idle());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 200);
+        CHECK(!kicks && !smp::return_work[0].pending());
+        CHECK(f.scheduler.arm_wait_deadline(ticket, 50));
+        CHECK(smp::return_work[0].pending());
+        f.scheduler.set_process_deadline(1, 40);
+    }
+    CHECK(kicks == 1 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    CHECK(f.scheduler.earliest_deadline() == 40 && idle_window.valid());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 30);
+    }
+    CHECK(kicks == 2 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    f.scheduler.set_process_deadline(1, 20);
+    CHECK(!idle_window.valid() && kicks == 2);
+    idle_window.end();
+
+    // Race publication against the snapshot. A stale admitted target
+    // requires a kick even if the arm finishes after the last check.
+    constexpr usize rounds = 2000;
+    std::barrier phase{2};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                phase.arrive_and_wait();
+                f.scheduler.set_process_deadline(1, 10);
+                phase.arrive_and_wait();
+            }
+        }
+    );
+    for (usize i = 0; i < rounds; ++i)
+    {
+        f.scheduler.set_process_deadline(1, 20);
+        const auto previous = kicks;
+        phase.arrive_and_wait();
+        idle_window.begin();
+        const auto seen = f.scheduler.earliest_deadline();
+        const bool admitted = idle_window.valid();
+        phase.arrive_and_wait();
+        CHECK(seen == 10 || !admitted || kicks == previous + 1);
+        idle_window.end();
+    }
+    writer.join();
+    smp::detail::ipi_sender = nullptr;
+    smp::cpu_record(0).ipi_pending.store(0);
+}
+
+void housekeeping_crosses_deadline()
+{
+    Fixture f;
+    const smp::ScopedHostedCpu cpu{0};
+    const auto pid = f.process();
+    const auto ticket = f.park(pid);
+    CHECK(f.scheduler.arm_wait_deadline(ticket, 100));
+    u64 clock = 99;
+    const auto sample = [&]() -> Result<u64> { return clock; };
+    const auto before = sample().value();
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    ++clock;
+    CHECK(!user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    CHECK(f.expire(before) == 0 && f.scheduler.wakes(WakeSource::timer) == 0);
+    std::array<u16, max_processes> due{};
+    usize count = 1;
+    const auto now = user::native::expire_at_sample(f.scheduler, sample, due, count);
+    CHECK(now && now.value() == 100 && count == 0 && f.scheduler.wakes(WakeSource::timer) == 1);
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    std::puts("crossed deadline: same-pass timer completions 0 -> 1, extra waits 1 -> 0");
+}
+
 // One deadline per wait (the earlier of two arms); completion removes it;
 // expiry completes the wait as timed out and queues the parked thread; a
 // stale or completed wait is not armed.
@@ -274,7 +375,9 @@ void scheduler_actions()
     CHECK(thread.probe && thread.queued_cpu != no_cpu);
     // The probed pick admits it blocked; its owner then settles the wait.
     const auto picked = f.scheduler.pick(0);
-    CHECK(picked && picked->probed && !f.thread(pid).probe);
+    CHECK(picked && picked->probed && f.thread(pid).probe);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(f.scheduler.complete_wait(wait, WaitCompletion::timeout));
     CHECK(f.scheduler.resume_current(0));
     f.scheduler.put_prev(0);
@@ -472,6 +575,8 @@ int main()
 {
     heap_against_model();
     heap_capacity();
+    remote_deadline();
+    housekeeping_crosses_deadline();
     scheduler_wait_deadlines();
     scheduler_actions();
     scheduler_process_keys();

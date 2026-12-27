@@ -1,6 +1,7 @@
 // Actual configured x86_64 runtime entry, dispatch, captured access, OFD and publication.
 // Backend trap, mappings and link service boundary are hosted models only.
 #define OK_SYSCALL_ORIGIN_MODEL 1
+#include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
 
 #include <source_location>
@@ -29,7 +30,7 @@ i64 error(E e)
     return -static_cast<i64>(*C::errno_number(e));
 }
 
-class Link final : public KernelExtension
+class Link final : public HostedExtension
 {
 public:
     usize queries{}, submissions{};

@@ -57,16 +57,20 @@ another process's memory.
 PIDs are not reused, so a node is bound to a PID. The provider keeps 80
 process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
-and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
-directory listings run without it. The provider's gate (rank `fs_provider`)
-protects the PID a node names.
+and its `fstat` is ENOENT; it never shows another process. Scalar and
+vectored reads pin the description and check the node even when a sibling
+is retiring. They run under the kernel lock (`concurrent_io()` is false).
+Path walks, `stat` and directory listings run without it. The provider's
+gate (rank `fs_provider`) protects the PID a node names.
 
-A process description pins the slot before taking `mm` for the page count.
-It then rechecks visibility under the task table, which protects lineage.
+A process description pins the slot before taking `mm` for the page count,
+command name and argument bytes. Exec publishes the command under the same
+gate as the new image. The reader rechecks visibility under the task
+table, which protects lineage.
 The process's task lock protects the thread count, scheduling state and
-CPU accounting. The system running count also takes each process's task
-lock in turn. Separate reads may see different values.
+CPU accounting. The system counts sample process creation under the
+task table and take each process's task lock in turn for the running count.
+Separate reads may see different values.
 
 Native and Linux `getdents64` list the fixed names first, then PIDs in
 ascending order. Each provider page holds up to 32 entries. After a PID,
@@ -97,19 +101,37 @@ scanning up to the highest PID ever issued.
 
 ## CPU time
 
-The scheduler charges time, not ticks: a thread's stretch on a CPU starts
-when the CPU slot is occupied and is added to its process and to the CPU when
-it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
-clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
-around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
+The scheduler charges an occupied slot to its process from
+`SchedulerState::occupy_locked` to `vacate_cpu_slot`. The runtime installs
+the monotonic clock with `set_accounting_clock`. The occupant, slot times
+and dispatch count share a sequence over 32-bit words (`CpuTimes`).
+Both endpoints take their timestamps inside the write sequence. A reader
+samples the running stretch inside that sequence and retries on change.
+A slice without a start timestamp contributes no time.
 
-- All of it is reported as user time (`utime`, the first `cpu` column); procfs
-  keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
-- Idle time is uptime minus busy time, so time a CPU was offline counts idle.
-- An ended process's time stays in its CPU's total. `cutime` and `cstime`
-  are 0.
+- `ctxt` includes dispatches on every configured CPU, even while offline.
+- `PID/stat` still reports the combined slot time in `utime`. The process
+  counters exclude the intervals between slots. `cutime` and `cstime` are zero.
+- `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
+  the entry attempt through trap return or refusal. Only a trapped
+  interval also contributes user time to the process and thread in
+  [Linux CPU accounting](process-resources.md#cpu-accounting).
+  Idle spans only the CPU 0 scheduler halt or
+  the secondary loop's local wait, including an ongoing wait. The interrupt
+  entry or the first code after a masked wait closes idle before timer,
+  device or IPI service, including mapping synchronization. The wait
+  return covers spurious wakes. The scheduler idle flag merely advertises
+  availability. Polling, device waits inside syscalls, bottom halves,
+  module work and all remaining online time count
+  as system. The scheduler's fair clock still measures slot time alone.
+- CPU 0 starts at boot. Secondaries accumulate online intervals across
+  restarts. Each CPU has one mode (offline, system, user or idle), one
+  timestamp and three totals. The owner opens a single sequence before
+  sampling time and charges the old mode. A reader samples its own clock
+  inside that sequence and retries on change, including across carries
+  between 32-bit words. No CPU total depends on the earlier uptime sample.
+  The aggregate adds the online CPUs before rounding and `/proc/uptime`
+  sums the same idle intervals. Ending a process preserves CPU history.
 
 ## Tests
 

@@ -183,6 +183,11 @@ public:
         return index < max_inputs && inputs_[index].device;
     }
 
+    [[nodiscard]] const InputDevice* input_device(u32 index) const
+    {
+        return has_input(index) ? inputs_[index].device : nullptr;
+    }
+
     [[nodiscard]] usize scanout_count() const
     {
         usize count = 0;
@@ -474,7 +479,7 @@ public:
         }
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            if (deadline_of(display, slot.pending[index].sequence) <= now_ns)
+            if (slot.pending[index].deadline_ns <= now_ns)
             {
                 return true;
             }
@@ -491,6 +496,16 @@ public:
         return inputs_[index].count && !(taker_ && taker_->takes());
     }
 
+    [[nodiscard]] bool input_from_interrupt(u32 index) const
+    {
+        if (!has_input(index))
+        {
+            return false;
+        }
+        const auto& slot = inputs_[index];
+        return slot.count && slot.origins[slot.head] == InputOrigin::interrupt;
+    }
+
     // The earliest instant a blocked display read becomes ready, or 0.
     [[nodiscard]] u64 next_display_deadline(u32 display) const
     {
@@ -502,7 +517,7 @@ public:
         const auto& slot = scanouts_[display];
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            const auto deadline = deadline_of(display, slot.pending[index].sequence);
+            const auto deadline = slot.pending[index].deadline_ns;
             if (!earliest || deadline < earliest)
             {
                 earliest = deadline;
@@ -702,20 +717,34 @@ public:
     }
 
     // --- Vblank ------------------------------------------------------------
+    // Whole nanoseconds in one period. Boundaries keep the fraction too.
     [[nodiscard]] u64 period_ns(u32 display) const
     {
-        const u64 refresh = has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
-        return 1'000'000'000'000ull / (refresh ? refresh : default_refresh_mhz);
+        return vblank_scale / refresh_mhz(display);
     }
 
     [[nodiscard]] u64 sequence_at(u32 display, u64 now_ns) const
     {
-        return now_ns / period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 tail = now_ns % vblank_scale;
+        // Split the remaining 10^12 ns at a millisecond so even a u32 rate fits.
+        constexpr u64 ms = 1'000'000;
+        const u64 fraction = (tail / ms * rate + tail % ms * rate / ms) / ms;
+        return now_ns / vblank_scale * rate + fraction;
     }
 
-    [[nodiscard]] u64 deadline_of(u32 display, u64 sequence) const
+    [[nodiscard]] Result<u64> deadline_of(u32 display, u64 sequence) const
     {
-        return sequence * period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 whole = sequence / rate;
+        const u64 tail = sequence % rate;
+        // Round up once, at the boundary. Both remainders are below the u32 rate.
+        const u64 fraction = tail * (vblank_scale / rate) + (tail * (vblank_scale % rate) + rate - 1) / rate;
+        if (whole > (~u64{0} - fraction) / vblank_scale)
+        {
+            return Status::overflow("vblank deadline exceeds the monotonic clock");
+        }
+        return whole * vblank_scale + fraction;
     }
 
     // --- Present -----------------------------------------------------------
@@ -742,6 +771,12 @@ public:
         {
             return owned.status();
         }
+        const u64 sequence = sequence_at(display, now_ns) + 1;
+        const auto deadline = deadline_of(display, sequence);
+        if (!deadline)
+        {
+            return deadline.status();
+        }
         const auto& buffer = *owned.value();
         auto& slot = scanouts_[display];
         if (slot.retiring())
@@ -754,6 +789,11 @@ public:
         }
         if (slot.state == ScanoutState::idle)
         {
+            // A late reclaim could replace the new scanout.
+            if (auto status = settle_rescue_console(false); !status)
+            {
+                return status;
+            }
             // Push black into retained host resources before attaching them.
             if (auto status = blank(slot); !status)
             {
@@ -810,13 +850,11 @@ public:
             taker_->presented(display);
         }
         ++slot.presents;
-        PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
-        result.deadline_ns = deadline_of(display, result.sequence);
         if (flags & OK_DISPLAY_PRESENT_EVENT)
         {
-            slot.pending[slot.pending_count++] = {result.sequence, handle};
+            slot.pending[slot.pending_count++] = {sequence, deadline.value(), handle};
         }
-        return result;
+        return PresentResult{sequence, deadline.value()};
     }
 
     [[nodiscard]] u64 presents(u32 display) const
@@ -856,7 +894,7 @@ public:
         for (usize index = 0; index < slot.pending_count; ++index)
         {
             const auto flip = slot.pending[index];
-            const auto deadline = deadline_of(display, flip.sequence);
+            const auto deadline = flip.deadline_ns;
             if (deadline <= now_ns && slot.event_count < slot.events.size())
             {
                 push_event(
@@ -1060,9 +1098,17 @@ public:
     }
 
 private:
+    static constexpr u64 vblank_scale = 1'000'000'000'000;
+
+    [[nodiscard]] u32 refresh_mhz(u32 display) const
+    {
+        return has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
+    }
+
     struct Flip
     {
         u64 sequence{0};
+        u64 deadline_ns{0};
         u32 handle{0};
     };
 
@@ -1118,6 +1164,7 @@ private:
         InputDevice* device{nullptr};
         FixedString<OK_INPUT_DEVICE_NAME_CAPACITY> name{};
         std::array<ok_input_event, input_queue_capacity> queue{};
+        std::array<InputOrigin, input_queue_capacity> origins{};
         usize head{0};
         usize count{0};
         u32 dropped{0};
@@ -1169,7 +1216,7 @@ private:
             return false;
         }
         bool chord = false;
-        std::array<InputRecord, input_drain_batch> records{};
+        std::array<InputSample, input_drain_batch> records{};
         for (usize round = 0; round < rounds; ++round)
         {
             const auto polled = slot.device->poll(records);
@@ -1197,7 +1244,7 @@ private:
             const auto count = polled < records.size() ? polled : records.size();
             for (usize index = 0; index < count; ++index)
             {
-                const auto& record = records[index];
+                const auto& record = records[index].record;
                 if (record.type == OK_INPUT_TYPE_KEY)
                 {
                     const u8 bit = record.code == chord_left_ctrl || record.code == chord_right_ctrl ? 1
@@ -1218,11 +1265,13 @@ private:
                     --slot.count;
                     ++slot.dropped;
                 }
-                auto& event = slot.queue[(slot.head + slot.count) % slot.queue.size()];
+                const auto tail = (slot.head + slot.count) % slot.queue.size();
+                slot.origins[tail] = records[index].origin;
+                auto& event = slot.queue[tail];
                 event.timestamp_ns = now_ns;
-                event.type = records[index].type;
-                event.code = records[index].code;
-                event.value = records[index].value;
+                event.type = record.type;
+                event.code = record.code;
+                event.value = record.value;
                 ++slot.count;
             }
             if (count < records.size())
@@ -1416,7 +1465,8 @@ Result<u32> attach_module_scanout(std::string_view device);
 Result<u32> attach_module_input(std::string_view device);
 
 // After a lease ended: let the kernel rescue console show its own image again
-// on the displays the lease holder used (ok_platform_display_reclaim).
+// on the displays the lease holder used (ok_platform_display_reclaim). What
+// did not finish stays recorded for settle_rescue_console (device.hpp).
 void reclaim_rescue_console();
 
 } // namespace ok::display

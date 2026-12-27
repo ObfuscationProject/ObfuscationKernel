@@ -281,44 +281,54 @@ public:
         return true;
     }
 
-    constexpr void discard_timer(u32 signal, i32 timer) noexcept
+    // Cancellation can target a timer behind another same-number record.
+    [[nodiscard]] constexpr bool peek_timer(Delivery& out, u32 signal = 0, i32 timer = -1) const noexcept
     {
-        const auto* entry = find_timer(signal, timer);
-        if (!entry)
+        if (signal || timer != -1)
         {
-            return;
+            if (const auto* entry = find_timer(signal, timer))
+            {
+                out = {owner_, entry->sequence, entry->info, this};
+                return true;
+            }
+            return false;
         }
-        if (signal < 32)
+        // Exec cancels every POSIX timer.
+        const auto code = PendingSignalInfo::timer_code(MaximumSignal);
+        for (const auto& entry : normal_)
         {
-            normal_mask_.set(signal, false);
-            normal_[signal - 1] = {};
-            return;
+            if (entry.info.code == code)
+            {
+                out = {owner_, entry.sequence, entry.info, this};
+                return true;
+            }
         }
-        erase_realtime(static_cast<usize>(entry - realtime_.data()));
+        for (usize i = 0; i < realtime_count_; ++i)
+        {
+            const auto& entry = realtime_[i];
+            if (entry.info.code == code)
+            {
+                out = {owner_, entry.sequence, entry.info, this};
+                return true;
+            }
+        }
+        return false;
     }
 
-    // Every timer record, when the timers that own them are deleted together.
+    constexpr void discard_timer(u32 signal, i32 timer) noexcept
+    {
+        Delivery ticket;
+        if (signal && peek_timer(ticket, signal, timer))
+        {
+            static_cast<void>(consume(ticket));
+        }
+    }
+
     constexpr void discard_timers() noexcept
     {
-        const auto code = PendingSignalInfo::timer_code(MaximumSignal);
-        for (u32 signal = 1; signal < 32; ++signal)
+        Delivery ticket;
+        while (peek_timer(ticket) && consume(ticket))
         {
-            if (normal_mask_.contains(signal) && normal_[signal - 1].info.code == code)
-            {
-                normal_mask_.set(signal, false);
-                normal_[signal - 1] = {};
-            }
-        }
-        for (usize i = 0; i < realtime_count_;)
-        {
-            if (realtime_[i].info.code == code)
-            {
-                erase_realtime(i);
-            }
-            else
-            {
-                ++i;
-            }
         }
     }
 

@@ -46,6 +46,29 @@ public:
         return result_;
     }
 
+    [[nodiscard]] u64 next_deadline() const
+    {
+        if (!armed_ || result_.finished)
+        {
+            return ~u64{0};
+        }
+        if (!started_)
+        {
+            return 0;
+        }
+        const auto after = [](u64 from, u64 delay) { return from > ~u64{0} - delay ? ~u64{0} : from + delay; };
+        u64 next = after(start_, plan_.deadline_ms);
+        if (sent4_ && !result_.ping4 && after(*sent4_, retry_ms) < next)
+        {
+            next = after(*sent4_, retry_ms);
+        }
+        if (sent6_ && !result_.ping6 && after(*sent6_, retry_ms) < next)
+        {
+            next = after(*sent6_, retry_ms);
+        }
+        return next;
+    }
+
     void arm(const ProbePlan& plan)
     {
         plan_ = plan;
@@ -329,13 +352,14 @@ private:
         const typename Family::Address& peer,
         u16 sequence,
         u64 now,
-        u64& sent,
+        std::optional<u64>& sent,
         Line<Emit>& line
     )
     {
+        auto& first = sequence == 1 ? first4_ : first6_;
         const auto reply = nic.last_echo_reply();
         if (reply && reply->identifier == identifier && reply->sequence == sequence && reply->version == Family::version
-            && sent)
+            && first)
         {
             (Family::version == 4 ? result_.ping4 : result_.ping6) = true;
             line.text("OK_NET_PING scope=hardware family=");
@@ -352,11 +376,11 @@ private:
             line.text(" sequence=");
             line.number(sequence);
             line.text(" rtt_ms=");
-            line.number(reply->at >= sent_at(sequence) ? reply->at - sent_at(sequence) : 0);
+            line.number(reply->at >= *first ? reply->at - *first : 0);
             line.end();
             return;
         }
-        if (sent && now - sent < retry_ms)
+        if (sent && now - *sent < retry_ms)
         {
             return;
         }
@@ -371,19 +395,11 @@ private:
             std::byte{'N'},
             std::byte{'G'}
         };
-        if (nic.ping<Family>(peer, identifier, sequence, payload))
+        sent = now;
+        if (nic.ping<Family>(peer, identifier, sequence, payload) && !first)
         {
-            sent = now ? now : 1;
-            if (!sent_at(sequence))
-            {
-                sent_at(sequence) = now;
-            }
+            first = now;
         }
-    }
-
-    u64& sent_at(u16 sequence)
-    {
-        return sequence == 1 ? first4_ : first6_;
     }
 
     template <class Emit, tcp::IssSource Iss>
@@ -530,7 +546,8 @@ private:
     ProbeResult result_{};
     bool armed_{}, started_{}, failed_{}, connect_attempted_{};
     std::string_view failure_{};
-    u64 start_{}, sent4_{}, sent6_{}, first4_{}, first6_{}, tcp_started_{};
+    std::optional<u64> sent4_{}, sent6_{}, first4_{}, first6_{};
+    u64 start_{}, tcp_started_{};
     std::optional<wire::Ipv6> router_{};
     std::optional<tcp::Handle> connection_{};
     u16 written_{}, echoed_{};

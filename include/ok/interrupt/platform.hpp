@@ -5,23 +5,29 @@
 #include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
+namespace ok::display
+{
+class InputDevice;
+} // namespace ok::display
+
 namespace ok::interrupt
 {
 
 // Platform interrupt service over the profile's PlatformIrqChip. Top halves
 // arrive from the architecture trap paths of the CPU a line is routed to,
-// with interrupts disabled. Bottom halves can run with or without the kernel
-// lock on any draining CPU. Drivers can also drain during a syscall.
-// The boot CPU's loop consumes the event
-// sources and idles in idle_until_interrupt() when nothing is runnable. Every
-// call is made with interrupts disabled.
+// with interrupts disabled. Any draining CPU can run bottom halves. CPU 0's
+// loop holds the kernel lock during boot and forced BKL dispatch and drops
+// it for the normal native runtime drain. The router serializes one line's
+// handlers. Drivers must synchronize with other lines, submissions and reset.
+// The boot CPU consumes the event sources and idles in idle_until_interrupt()
+// when nothing is runnable. Every call is made with interrupts disabled.
 //
 // Routing: on a controller that can target CPUs (GICv2 on aarch64, the PLIC
 // on rv64, the I/O APIC on x86_64) a line bound while N CPUs are online goes
 // to the (line mod N)-th online CPU in logical order; others deliver to CPU 0
 // (the 8259 pairs, including x86_64's fallback when the MADT describes no I/O
-// APIC, and the uniprocessor profiles). A top half that has to wake a device
-// waiter on another CPU with an IPI moves its line to that CPU, unless
+// APIC, and the uniprocessor profiles). A top half that wakes exactly one
+// remote device waiter moves its line to that CPU, unless
 // retarget_platform_irq() pinned the line.
 struct IrqStatistics
 {
@@ -38,10 +44,98 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_started();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
+#if !defined(OK_NATIVE_MODULE_BUILD)
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
-// One CPU at a time runs each line. Drivers synchronize their own rings.
-// Bottom halves may take only ranks from device up.
+#endif
+class Ps2Irqs;
+class InputIrq;
+
+struct InputArm
+{
+    using Lock = smp::RankedSpinLock<smp::LockRank::device>;
+    Lock& lock;
+    void (&enable)(InputIrq&);
+    void (&harvest)(InputIrq&);
+};
+
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger, InputArm arm);
+Status unbind_input_irq(InputIrq& binding);
+
+struct InputCount
+{
+    usize added{}, auxiliary{};
+};
+
+// The callback reports only new records staged for this device's poll().
+class InputIrq final
+{
+public:
+    using Handler = InputCount (*)(InputIrq&);
+
+    constexpr InputIrq(display::InputDevice& device, Handler handler)
+        : device_(device)
+        , handler_(handler)
+    {
+    }
+
+    InputIrq(const InputIrq&) = delete;
+    InputIrq& operator=(const InputIrq&) = delete;
+
+    display::InputDevice& device() const
+    {
+        return device_;
+    }
+
+private:
+    friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger, InputArm);
+#if defined(__x86_64__) || defined(__i386__)
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
+#endif
+    friend class Ps2Irqs;
+    Status install(IrqLine line, IrqTrigger trigger);
+    friend Status unbind_input_irq(InputIrq&);
+    void post(InputCount count) const;
+
+    constexpr InputIrq(display::InputDevice& keyboard, display::InputDevice& mouse, Handler handler)
+        : device_(keyboard)
+        , handler_(handler)
+        , auxiliary_(&mouse)
+    {
+    }
+
+    static void invoke(void*, IrqLine);
+    display::InputDevice& device_;
+    const Handler handler_;
+    display::InputDevice* const auxiliary_{};
+    IrqLine line_{};
+    bool bound_{};
+};
+
+#if defined(__x86_64__) || defined(__i386__)
+// Either i8042 line can drain both ports.
+class Ps2Irqs final
+{
+public:
+    constexpr Ps2Irqs(display::InputDevice& keyboard, display::InputDevice& mouse, InputIrq::Handler handler)
+        : keyboard_(keyboard, mouse, handler)
+        , mouse_(keyboard, mouse, handler)
+    {
+    }
+
+private:
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
+    InputIrq keyboard_, mouse_;
+};
+
+Status bind_ps2_irqs(Ps2Irqs&);
+Status unbind_ps2_irqs(Ps2Irqs&);
+#endif
+
+// Runs pending bottom halves with the caller's kernel lock state unchanged.
+// Handlers run outside the router lock and take only ranks from device up.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim
 // the line itself (Malta): claims the controller's pending line and runs its
@@ -53,22 +147,20 @@ void service_slice_interrupts();
 // Halts this CPU, interrupts masked, until it took a device line, a tick (its
 // local timer on a secondary CPU) or an IPI; a top half another CPU runs ends
 // the wait with an IPI. Returns at once when a line is already pending, and
-// false without waiting when the profile cannot idle on interrupts or this
+// false without waiting before startup, if the profile cannot idle or this
 // is a secondary CPU of a profile whose device lines reach CPU 0 only
-// (x86_64 on the 8259 pair) or inside a kernel section, whose driver polls.
-// Inside a section it first serves this CPU's pending interrupts
-// (serve_local_interrupts; the poll loop then calls smp::serve_while_polling).
-// A caller holding the kernel lock keeps holding it.
+// (x86_64 on the 8259 pair). Hold no spin lock across a device wait.
+// A caller holding the kernel lock keeps it.
 bool wait_for_interrupt();
 // wait_for_interrupt() for a driver waiting on its own bound `line`: a top
 // half of another line on another CPU sends this CPU no IPI. Both return at
 // once while another CPU runs a bottom half, whose completion ends no halt.
 bool wait_for_line(IrqLine line);
-// The boot CPU's kernel loop idle (kernel lock released): as
-// wait_for_interrupt(), but a top half on another CPU does not end it. That
-// CPU drains its line itself, and the bottom halves' event posts reach CPU 0
-// as IPIs.
-bool idle_until_interrupt();
+// CPU 0 idles without the kernel lock. A remote top half that makes a line
+// pending vetoes the halt or kicks CPU 0 after admission. The caller publishes
+// idle_window before sampling the absolute monotonic deadline. The maximum
+// timestamp selects ordinary maintenance.
+bool idle_until_interrupt(u64 deadline);
 [[nodiscard]] IrqStatistics platform_irq_statistics();
 // One CPU's share: `delivered` top halves it ran, `serviced` lines it drained,
 // `waits` it entered, `ticks` (CPU 0 only).
@@ -118,9 +210,9 @@ inline constexpr usize event_source_count = 4;
 struct EventStatistics
 {
     bool driven{false};
-    usize posted{0};
-    usize served{0}; // Passes that served a post.
-    usize polled{0}; // Passes that polled the source before it was driven.
+    u64 posted{0};
+    u64 served{0}; // Passes that served a post.
+    u64 polled{0}; // Passes that polled the source before it was driven.
 };
 
 // The CPU whose kernel loop serves the event sources.
@@ -151,22 +243,21 @@ enum class TimerWake : u8
     user,
 };
 void record_timer_latency(TimerWake wake, u64 late, u64 frequency);
-[[nodiscard]] const time::LatencyHistogram& timer_latency(TimerWake wake);
+[[nodiscard]] time::LatencyHistogram timer_latency(TimerWake wake);
 
 // Driver waits for a device (a block or entropy request, a blocking transmit)
 // by how they waited: on the device's bound line, reading the device once and
 // then only after its own interrupt (a completion the first read already saw
 // counts here too), or by polling, before the service started, without a line,
-// with polling selected or inside a kernel section (where wait_for_interrupt()
-// refuses, so a wait on a bound line is counted as polled).
+// with polling selected or when wait_for_interrupt() cannot halt this CPU.
 enum class DeviceWait : u8
 {
     block,
     entropy,
     transmit,
-    audio, // Event source only, never waits on the request gate.
+    audio,
 };
-inline constexpr usize device_wait_count = static_cast<usize>(DeviceWait::audio);
+inline constexpr usize device_wait_count = 3;
 
 class DeviceBinding;
 Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger);
@@ -198,16 +289,18 @@ private:
     friend class DeviceIrq;
     friend Status bind_device_irq(DeviceBinding&, IrqLine, IrqTrigger);
     friend Status unbind_device_irq(DeviceBinding&);
-    [[nodiscard]] bool serialized() const;
 
     constexpr DeviceBinding(DeviceWait kind, void* device, IrqHandler handler)
         : kind_(kind)
-        , action_{handler, device}
+        , device_(device)
+        , handler_(handler)
     {
     }
 
+    bool serialized() const;
     const DeviceWait kind_;
-    IrqAction action_;
+    void* const device_;
+    const IrqHandler handler_;
     RequestGate gate_{};
     IrqLine line_{};
     bool bound_{};
@@ -241,7 +334,44 @@ struct DeviceWaitStatistics
     usize polled{0};
 };
 
-void count_device_wait(DeviceWait device, bool interrupt);
+// One request, under its binding's gate. A refused wait switches this
+// completion to polling even though the binding remains installed.
+class DeviceCompletion final
+{
+public:
+    explicit DeviceCompletion(const DeviceBinding& binding)
+        : binding_(binding)
+        , driven_(binding.bound())
+    {
+    }
+
+    DeviceCompletion(const DeviceCompletion&) = delete;
+    DeviceCompletion& operator=(const DeviceCompletion&) = delete;
+
+    [[nodiscard]] bool interrupt_mode() const
+    {
+        return driven_ && !counted_;
+    }
+
+    [[nodiscard]] bool wait()
+    {
+        if (!interrupt_mode() || !wait_for_line(binding_.line()))
+        {
+            driven_ = false;
+            return false;
+        }
+        static_cast<void>(drain_platform_irqs());
+        return true;
+    }
+
+private:
+    friend void count_device_wait(DeviceCompletion&);
+    const DeviceBinding& binding_;
+    bool driven_;
+    bool counted_{};
+};
+
+void count_device_wait(DeviceCompletion& completion);
 [[nodiscard]] DeviceWaitStatistics device_wait_statistics(DeviceWait device);
 
 // Board routing for device drivers: the platform line a device interrupts on.
@@ -251,6 +381,10 @@ struct PlatformLine
     IrqTrigger trigger{IrqTrigger::level};
 };
 
+#if defined(__x86_64__) || defined(__i386__)
+// Shared PS/2 lines follow the same firmware overrides as the rescue handlers.
+[[nodiscard]] Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger);
+#endif
 // QEMU virt's virtio-mmio transport `slot` (arm32, aarch64, rv64, rv32).
 [[nodiscard]] Result<PlatformLine> virtio_mmio_line(usize slot);
 // PCI bus 0 device `device`, interrupt pin `pin` (1 = INTA .. 4 = INTD).

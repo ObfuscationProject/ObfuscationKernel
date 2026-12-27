@@ -42,9 +42,3 @@ private:
     const ShutdownTicket ticket_;
 };
 } // namespace ok
-
-// Optional OS-owned callbacks. Kernel references these as weak hooks. Preflight
-// is read-only and grants no producer barrier or clean-storage certificate.
-// Seal consumes the original OS owners once; its failure is terminal.
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction);
-extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier&);

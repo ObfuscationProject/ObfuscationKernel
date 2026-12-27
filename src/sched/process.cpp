@@ -298,6 +298,7 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
 
 void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
 {
+    const AddressSpaceGate::Hold hold(resources_.mm);
     if (const auto slash = path.rfind('/'); slash != std::string_view::npos)
     {
         path.remove_prefix(slash + 1);

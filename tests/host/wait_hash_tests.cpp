@@ -435,7 +435,9 @@ void scheduler_poll_audit()
     CHECK(f.thread(pid).probe && f.thread(pid).queued_cpu != no_cpu && f.thread(other).queued_cpu == no_cpu);
     CHECK(f.scheduler.probe_poll_waiters() == 0); // Already probed and queued.
     const auto picked = f.scheduler.pick(0);
-    CHECK(picked && picked->ref.pid == pid && picked->probed && !f.thread(pid).probe);
+    CHECK(picked && picked->ref.pid == pid && picked->probed && f.thread(pid).probe);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(f.thread(pid).wait_registration.pending(poll.value()) && !f.scheduler.resume_current(0));
     // Its entry stays linked while the wait is pending.
     f.scheduler.settle_wait_links(0);

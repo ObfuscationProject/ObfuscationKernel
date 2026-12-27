@@ -1,3 +1,4 @@
+#include "hosted_extension.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/user/runtime.hpp"
@@ -16,7 +17,7 @@ using namespace ok;
         }                                                                                                              \
     } while (false)
 
-class ServiceExtension final : public KernelExtension
+class ServiceExtension final : public HostedExtension
 {
 public:
     unsigned calls{};
