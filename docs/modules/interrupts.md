@@ -187,7 +187,8 @@ device's events (`event_wake_source()`); the scheduler counts ready and timed
 out waits by source. `OK_IRQ_EVENTS` reports each event source as
 `driven:posted:served:polled` and the wake counts. The driven flag is
 published with release ordering and read with acquire ordering. Reports
-sum per-CPU atomic counters. A live report can span concurrent posts.
+sum 64-bit per-CPU event totals. On 32-bit profiles a sequence counter
+protects the carry between the two owner-written atomic words. A live report can span concurrent posts.
 After producers stop, every driven post counts, even when several posts
 shared one wake. See `docs/qualification/PLATFORM_INTERRUPTS.md`.
 

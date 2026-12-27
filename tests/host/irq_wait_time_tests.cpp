@@ -1,5 +1,6 @@
 #include "arch/x86_common/entry_pic.hpp"
 #include "interrupt/console_ring.hpp"
+#include "interrupt/event_counter.hpp"
 #include "interrupt/shutdown.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
@@ -1344,6 +1345,30 @@ static void check_concurrent_events()
 {
     using namespace interrupt;
     constexpr auto input = EventSource::input, network = EventSource::network;
+    static_assert(
+        std::same_as<decltype(EventStatistics::posted), u64> && std::same_as<decltype(EventStatistics::served), u64>
+        && std::same_as<decltype(EventStatistics::polled), u64>
+    );
+    constexpr u64 carry = u64{1} << 32;
+    SplitEventCounter split{carry - 1000};
+    std::thread writer(
+        [&]
+        {
+            for (usize i = 0; i < 2000; ++i)
+            {
+                split.increment();
+            }
+        }
+    );
+    u64 previous = carry - 1000;
+    for (usize i = 0; i < 2000; ++i)
+    {
+        const auto value = split.read();
+        CHECK(previous <= value && value <= carry + 1000);
+        previous = value;
+    }
+    writer.join();
+    CHECK(split.read() == carry + 1000);
     constexpr usize rounds = 20000;
     const auto before = event_statistics(network);
     CHECK(before.driven && !event_driven(input));

@@ -1,3 +1,4 @@
+#include "event_counter.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -128,7 +129,7 @@ struct alignas(64) CpuInterrupts
 
     struct EventCounts
     {
-        std::atomic<usize> posted{}, served{}, polled{};
+        EventCounter posted{}, served{}, polled{};
     };
 
     std::array<EventCounts, event_source_count> events{};
@@ -1096,7 +1097,7 @@ void post_event(EventSource source)
     const auto index = static_cast<usize>(source);
     if (event_driven(source))
     {
-        bump(local_interrupts().events[index].posted);
+        local_interrupts().events[index].posted.increment();
     }
     if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
     {
@@ -1111,14 +1112,14 @@ bool take_event(EventSource source)
     const bool pending = posted[index].exchange(false, std::memory_order_acq_rel);
     if (!event_driven(source))
     {
-        bump(local_interrupts().events[index].polled);
+        local_interrupts().events[index].polled.increment();
         return true;
     }
     if (!pending)
     {
         return false;
     }
-    bump(local_interrupts().events[index].served);
+    local_interrupts().events[index].served.increment();
     return true;
 }
 
@@ -1159,9 +1160,9 @@ EventStatistics event_statistics(EventSource source)
     for (const auto& cpu : cpu_interrupts)
     {
         const auto& counts = cpu.events[static_cast<usize>(source)];
-        result.posted += counts.posted.load(std::memory_order_relaxed);
-        result.served += counts.served.load(std::memory_order_relaxed);
-        result.polled += counts.polled.load(std::memory_order_relaxed);
+        result.posted += counts.posted.read();
+        result.served += counts.served.read();
+        result.polled += counts.polled.read();
     }
     result.driven = event_driven(source);
     return result;

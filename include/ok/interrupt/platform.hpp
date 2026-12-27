@@ -191,9 +191,9 @@ inline constexpr usize event_source_count = 3;
 struct EventStatistics
 {
     bool driven{false};
-    usize posted{0};
-    usize served{0}; // Passes that served a post.
-    usize polled{0}; // Passes that polled the source before it was driven.
+    u64 posted{0};
+    u64 served{0}; // Passes that served a post.
+    u64 polled{0}; // Passes that polled the source before it was driven.
 };
 
 // The CPU whose kernel loop serves the event sources.
