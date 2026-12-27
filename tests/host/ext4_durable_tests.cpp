@@ -1542,6 +1542,7 @@ std::vector<std::function<void(fs::Ext4FileSystem&)>> mixed_steps(u32 b)
     steps.push_back(
         [](fs::Ext4FileSystem& f)
         {
+            CHECK(!f.durable_report().commits);
             CHECK_OK(find(*f.root(), "stream")->write(7, bytes("overwrite")));
             CHECK(f.durable_report().commits == 1);
         }
@@ -2800,8 +2801,15 @@ int main(int argc, char** argv)
         CHECK(big->metadata().size == written);
         CHECK(!root->create_symlink("name-too-big", std::string(block_size - 1, 'x'), 0, 0));
         CHECK(!root->create_child("before", {fs::NodeType::regular, 0644, 0, 0}));
-        // The fifth extent needs both the last data block and a new tree block.
+        CHECK_OK(filesystem.sync());
         CHECK_OK(reserve->truncate(0));
+        // Only the pending free can supply this directory, then the long link.
+        make(*root, "last-dir", fs::NodeType::directory);
+        CHECK_OK(filesystem.sync());
+        CHECK_OK(root->remove("last-dir", true));
+        CHECK_OK(root->create_symlink("last-link", std::string(90, 'x'), 0, 0));
+        CHECK_OK(root->remove("last-link", false));
+        // The fifth extent needs both the last data block and a new tree block.
         CHECK_OK(filesystem.sync());
         const auto stats = root->filesystem_statistics();
         CHECK(stats && stats.value().free_blocks == 1);

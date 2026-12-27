@@ -661,9 +661,11 @@ int main(int argc, char** argv)
         auto* other = root->create_child_retained("other", {}).value();
         const auto end = fill(*other, 0);
         CHECK(other->sync() && other->truncate(end - size));
-        // A staged free is still owned on disk. The commit releases it.
-        CHECK(root->create("dir", fs::NodeType::directory).code() == StatusCode::no_space);
-        CHECK(other->sync());
+        // The directory needs the block still owned on disk.
+        const auto commits = volume.durable_report().commits;
+        CHECK(root->create("dir", fs::NodeType::directory));
+        CHECK(volume.durable_report().commits == commits + 1);
+        CHECK(root->remove("dir", true) && other->sync());
         // The fifth extent needs a tree block too. Undo returns the data block.
         CHECK(temp->write(8 * size, {&byte, 1}).code() == StatusCode::no_space);
         CHECK(root->create("dir", fs::NodeType::directory));

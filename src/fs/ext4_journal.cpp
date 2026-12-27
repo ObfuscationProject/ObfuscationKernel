@@ -985,14 +985,14 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
         return status;
     }
     const u32 free = le32(super.data() + 1024 % block_size_ + 12);
-    if (free >= batch_freed_ + count)
+    if (free >= batch_freed_ && free - batch_freed_ >= count)
     {
         return Status::success();
     }
     return data_flush();
 }
 
-Status Ext4FileSystem::journal_reserve(usize blocks)
+Status Ext4FileSystem::journal_reserve(usize blocks, u32 allocations)
 {
     if (!durable())
     {
@@ -1014,7 +1014,7 @@ Status Ext4FileSystem::journal_reserve(usize blocks)
     if (fits(transaction_count_ + blocks)
         && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
     {
-        return {};
+        return allocations ? reserve_blocks(allocations) : Status{};
     }
     return journal_commit();
 }

@@ -16,6 +16,7 @@ constexpr usize write(usize blocks, bool convert_inline = false)
 
 // A leaf and three index frames, plus a new leaf and two new nodes.
 // Conversion from inline needs at most three new directory blocks too.
+constexpr u32 insert_allocations = 3 * 4; // Up to three new mappings with their tree blocks.
 constexpr usize insert = 2 + hint + 4 + 3 * (mapping + 1);
 constexpr usize create = insert + 3 + 3; // Child inode and optional directory or symlink block.
 constexpr usize link = insert + 1;

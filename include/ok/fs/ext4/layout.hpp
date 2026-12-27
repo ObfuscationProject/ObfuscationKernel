@@ -688,7 +688,7 @@ private:
     Status cache_reclaim();
     Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
-    Status journal_reserve(usize blocks);
+    Status journal_reserve(usize blocks, u32 allocations = 0);
     // Blocks freed by the batch are reusable only after it commits: commits
     // first when only they could satisfy `count` more allocations.
     Status reserve_blocks(u32 count);

@@ -390,6 +390,13 @@ allocator returns ENOSPC without reading another group descriptor.
 This covers partial pages and extent tree growth. Inode allocation
 and writes to existing blocks still proceed.
 
+Namespace changes check pending frees before their first mutation. Space
+for up to three directory mappings includes tree growth, with additional
+blocks for a child or inline conversions. If committed ownership could
+prevent those allocations, the preceding batch checkpoints first. A
+partial cached write counts only the blocks it touches and their possible
+tree growth, so a small append need not force a full-page allocation.
+
 - All explicit block frees go through `free_number`. `extent_truncate`
   frees data and tree blocks on shrink and orphan reclamation.
   `release_inode` also handles long symlinks and calls `attribute_release`

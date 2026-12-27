@@ -3059,7 +3059,7 @@ Status Ext4FileSystem::resize(Ext4Node& owner, Inode& node, usize size, SyncTick
     }
     const auto old = file_size(node.data());
     const auto growth = is_inline(node) ? 4 + credits::hint : 1;
-    if (auto status = journal_reserve(size < old ? credits::truncate : growth); !status)
+    if (auto status = journal_reserve(size < old ? credits::truncate : growth, is_inline(node) ? 1 : 0); !status)
     {
         return status;
     }
@@ -3612,7 +3612,9 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
         return Status::success();
     }
     const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
-    if (auto status = fs_->journal_reserve(credits::write(first_blocks, fs_->is_inline(node))); !status)
+    if (auto status =
+            fs_->journal_reserve(credits::write(first_blocks, fs_->is_inline(node)), fs_->is_inline(node) ? 1 : 0);
+        !status)
     {
         return status;
     }
@@ -4296,7 +4298,7 @@ Result<Node*> Ext4Node::create_active(std::string_view name, const InitialNodeAt
         return status;
     }
 
-    if (auto status = fs_->journal_reserve(credits::create); !status)
+    if (auto status = fs_->journal_reserve(credits::create, credits::insert_allocations + 1); !status)
     {
         return status;
     }
@@ -4603,7 +4605,7 @@ Status Ext4Node::create_symlink_active(std::string_view name, std::string_view t
     {
         return status;
     }
-    if (auto status = fs_->journal_reserve(credits::create); !status)
+    if (auto status = fs_->journal_reserve(credits::create, credits::insert_allocations + 1); !status)
     {
         return status;
     }
@@ -5043,7 +5045,7 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     {
         return status;
     }
-    if (auto status = fs_->journal_reserve(credits::link); !status)
+    if (auto status = fs_->journal_reserve(credits::link, credits::insert_allocations); !status)
     {
         return status;
     }
@@ -5267,7 +5269,7 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
     {
         to.value() = from.value();
     }
-    if (auto status = fs_->journal_reserve(credits::rename); !status)
+    if (auto status = fs_->journal_reserve(credits::rename, credits::insert_allocations + 2); !status)
     {
         return status;
     }
@@ -5454,7 +5456,7 @@ Status Ext4Node::remove_active(std::string_view name, bool directory)
     {
         return status;
     }
-    if (auto status = fs_->journal_reserve(credits::remove); !status)
+    if (auto status = fs_->journal_reserve(credits::remove, 1); !status)
     {
         return status;
     }
