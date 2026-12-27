@@ -1670,6 +1670,12 @@ public:
         return record && record->live && !record->bound && record->kind == Kind::tcp_immediate;
     }
 
+    [[nodiscard]] bool has_linux_udp_immediate(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record && record->live && !record->bound && record->kind == Kind::linux_udp_immediate;
+    }
+
     [[nodiscard]] Result<LinuxUdpImmediateCapture> linux_udp_immediate_capture(
         const sched::ProcessControlBlock& process,
         const sched::ThreadControlBlock& thread

@@ -104,6 +104,8 @@ Layers:
 - A fresh TCP trap in a single-threaded process follows the free I/O
   route. Trap capture classifies direct and legacy socket calls under the
   files and description table locks. It copies only the provider identity.
+  TCP and Linux UDP dispatch follow the captured call through descriptor
+  replacement. A replacement requiring a missing capture returns EBADF.
   TCP checks stream liveness under the network gate after pinning the
   operation's descriptor.
   The signal gate precedes the network gate for wait setup and SIGPIPE.

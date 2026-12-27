@@ -2349,12 +2349,17 @@ bool owns_call_state(const sched::ProcessControlBlock& process, const sched::Thr
            || vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
 }
 
-// Whether the thread owns a socket call's state (a UDP receive owner, a TCP
-// immediate call): its resume is network service work.
+// A replacement descriptor cannot change which immediate capture we own.
+bool captured_socket(const sched::ThreadControlBlock& thread)
+{
+    return syscall_origins.has_tcp_immediate(thread) || syscall_origins.has_linux_udp_immediate(thread);
+}
+
+// Socket waits and immediate captures resume under the network gate.
 bool owns_net_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
     return native_udp_receive_object(process.pid(), thread.tid).pool
-           || linux_udp_receive_object(process.pid(), thread.tid).pool || syscall_origins.has_tcp_immediate(thread);
+           || linux_udp_receive_object(process.pid(), thread.tid).pool || captured_socket(thread);
 }
 
 // The family of a socket call, which the generated Linux operation table
@@ -2399,6 +2404,10 @@ std::optional<smp::KernelFamily> native_socket_family(
     using F = smp::KernelFamily;
     using N = syscall::Number;
     const auto call = hw::syscall(thread.native_frame);
+    if (syscall_origins.has_tcp_immediate(thread))
+    {
+        return F::net;
+    }
     if (native_unix_path_call(call, kernel.scheduler(), process) != lu::UnixPathCall::none)
     {
         return F::unix_socket;
@@ -2470,12 +2479,6 @@ void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool 
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
 {
-    // Only fresh traps reach here. The unclaimed capture belongs to this
-    // call, including vectored I/O and legacy socketcall selectors.
-    if (syscall_origins.has_tcp_immediate(thread))
-    {
-        route.family = smp::KernelFamily::net;
-    }
     route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
     route.bail_out = !route.free;
 }
@@ -2490,6 +2493,19 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
     SyscallRoute route;
     const u64 number = Bridge::snapshot(thread.native_frame).integer[Codec::profile.number_register];
     const auto operation = dispatch_policy::unlocked_operation<Profile>(number);
+    if (captured_socket(thread))
+    {
+        route.family = smp::KernelFamily::net;
+        if (operation == O::read || operation == O::write)
+        {
+            route.named = operation == O::read ? S::read : S::write;
+        }
+        if (!dispatch_policy::bkl_dispatch_forced)
+        {
+            route_io(process, thread, route);
+        }
+        return route;
+    }
     if (!operation || dispatch_policy::bkl_required<Profile>(*operation))
     {
         route.family = dispatch_policy::linux_number_family<Profile>(number);
@@ -2783,7 +2799,11 @@ void refine_held_route(
     {
         return;
     }
-    if (route.family == smp::KernelFamily::file_io)
+    if (captured_socket(thread))
+    {
+        route.family = smp::KernelFamily::net;
+    }
+    else if (route.family == smp::KernelFamily::file_io)
     {
         SyscallRoute named;
         route_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(first)), named);
@@ -2895,6 +2915,24 @@ i64 free_file_call(
     }
 }
 
+// The provider publishes once while the capture is live. Both paths
+// already hold the signal gate when TCP can arm a wait or raise SIGPIPE.
+void dispatch_captured_socket(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+{
+    if (syscall_origins.has_tcp_immediate(thread))
+    {
+        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        {
+            runtime_failure = status;
+            started = false;
+        }
+    }
+    else if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
+    {
+        static_cast<void>(linux_udp_receive_invariant(status));
+    }
+}
+
 // A free syscall's body: the descriptor calls above, every other unlocked
 // row through the personality's ordinary dispatcher in its free mode.
 i64 free_call(
@@ -2942,17 +2980,15 @@ i64 free_call(
         }
         return cpu_control_write(kernel, pid, pinned->control.index, buffer, count, complete);
     }
-    if (route.family == smp::KernelFamily::net && syscall_origins.has_tcp_immediate(thread))
+    if (route.family == smp::KernelFamily::net && captured_socket(thread))
     {
-        // A TCP wait can arm a poll or raise SIGPIPE. Take the signal gate
-        // before dispatch takes the network gate.
-        const SignalHold signals;
-        complete = false;
-        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        std::optional<SignalHold> signals;
+        if (syscall_origins.has_tcp_immediate(thread))
         {
-            runtime_failure = status;
-            started = false;
+            signals.emplace();
         }
+        complete = false;
+        dispatch_captured_socket(kernel, process, thread);
         return 0;
     }
     std::optional<net::ServiceScope> net_service;
@@ -2960,14 +2996,10 @@ i64 free_call(
     {
         net_service.emplace();
     }
-    if (route.family == smp::KernelFamily::net && linux && linux_udp_frame(thread.native_frame))
+    if (route.family == smp::KernelFamily::net
+        && (tcp_immediate_frame(kernel, process, thread) || (linux && linux_udp_frame(thread.native_frame))))
     {
-        complete = false;
-        if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
-        {
-            static_cast<void>(linux_udp_receive_invariant(status));
-        }
-        return 0;
+        return -9;
     }
     const auto native = [&](hw::Syscall call, bool& done) { return dispatch(kernel, pid, call, done, true); };
 #if defined(OK_STEP_SIGNALS)
@@ -3766,6 +3798,12 @@ bool step(Kernel& kernel)
                 {
                     result = *stored;
                 }
+                else if (captured_socket(*running))
+                {
+                    complete = false;
+                    result = 0;
+                    dispatch_captured_socket(kernel, *process, *running);
+                }
                 // A replacement may even route the saved connect to another socket family.
                 else if (unix_connect_replaced(*process, *running))
                 {
@@ -3805,44 +3843,12 @@ bool step(Kernel& kernel)
                         bind_descriptor_wait(kernel, *process, *running);
                     }
                 }
-                else if (syscall_origins.has_tcp_immediate(*running) || tcp_immediate_frame(kernel, *process, *running))
-                {
-                    if (linux_udp_delay_slot)
-                    {
-                        result = -95;
-                    }
-                    else
-                    {
-                        complete = false;
-                        result = 0;
-                        if (const auto status = tcp_immediate_runtime.dispatch(kernel, *process, *running); !status)
-                        {
-                            runtime_failure = status;
-                            started = false;
-                        }
-                    }
-                }
                 else if (
-                    process->resources().personality == Personality::linux && linux_udp_frame(running->native_frame)
+                    tcp_immediate_frame(kernel, *process, *running) || (linux && linux_udp_frame(running->native_frame))
                 )
                 {
-                    if (linux_udp_delay_slot)
-                    {
-                        // BD has a recognized backend continuation but no immediate IO
-                        // capture. Complete only this unsupported call, with no UDP effects.
-                        result = -95; // Generic EOPNOTSUPP; bootstrap maps target errno.
-                    }
-                    else
-                    {
-                        // Publish once while live. Generic completion must not run
-                        // after access reset or final original-OFD release.
-                        complete = false;
-                        result = 0;
-                        if (const auto status = dispatch_linux_udp(kernel, *process, *running); !status)
-                        {
-                            static_cast<void>(linux_udp_receive_invariant(status));
-                        }
-                    }
+                    // A replacement cannot supply a missing trap capture.
+                    result = linux_udp_delay_slot ? -95 : -9;
                 }
                 else
                 {

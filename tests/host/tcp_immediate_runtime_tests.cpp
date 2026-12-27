@@ -1357,6 +1357,49 @@ void udp_configuration(Kernel& kernel)
     retire(kernel, group);
 }
 
+// Freeze after actual trap capture, replace the slot, then run locked dispatch.
+void replaced_pipe(Kernel& kernel)
+{
+    const auto group = create(kernel, true);
+    auto& process = *kernel.scheduler().find(group.pid);
+    auto& thread = process.leader();
+    auto pipe = kernel.posix().pipe(0);
+    auto stream = kernel.native_tcp_operations().open(group.pid);
+    CHECK(pipe && stream);
+    const auto fd = pipe.value()[0];
+    auto& frame = thread.native_frame;
+    frame = {};
+    frame.pc = hw::user_begin + 256;
+    frame.sp = hw::user_begin + 4096;
+    frame.registers[14] = 0; // Linux x86_64 read
+    frame.registers[9] = fd;
+    frame.registers[10] = payload_pointer;
+    frame.registers[11] = 1;
+    const auto view = native::entry_stacks.activate_entry(thread.entry_stack, {group.pid, group.pid}, 0);
+    CHECK(view);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    CHECK(
+        native::shared_capture.enter(
+            native::syscall_origins,
+            native::vfs_continuations,
+            process,
+            thread,
+            view.value(),
+            kernel.scheduler()
+        )
+    );
+    CHECK(native::entry_stacks.deactivate_entry(thread.entry_stack, {group.pid, group.pid}, 0));
+    CHECK(!native::syscall_origins.has_tcp_immediate(thread));
+    CHECK(kernel.posix().duplicate_to(stream.value(), fd));
+    CHECK(native::tcp_immediate_frame(kernel, process, thread));
+    thread.syscall_pending = thread.syscall_deferred = true;
+    mock::entry_trap = {hw::TrapKind::timer};
+    expect(native::step(kernel));
+    expect(native::started && native::runtime_status().ok() && !thread.syscall_pending);
+    expect(static_cast<i64>(frame.registers[14]) == -9);
+    retire(kernel, group);
+}
+
 void original_guard_closes(Kernel& kernel)
 {
     const auto group = create(kernel, false);
@@ -2216,6 +2259,7 @@ int main()
     extension.offline = false;
     late_interface(kernel);
     kernel.posix().set_entropy_source(&entropy);
+    replaced_pipe(kernel);
     original_guard_closes(kernel);
     CHECK(kernel.activate_network());
     local_sockets(kernel, false);
