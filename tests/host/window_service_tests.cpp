@@ -2384,6 +2384,25 @@ void random_requests(u32 seed)
         CHECK(desk.at(top).x == 20);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 50, 100, 740, 100));
+        desk.go(750, 125);
+        if (seed % 2)
+        {
+            desk.press(left_button);
+        }
+        desk.drain();
+        const auto width = 600 + random() % 80;
+        CHECK(state.set_screen(desk.compositor, Desk::screen(width, 600)));
+        const auto moved = desk.only(desk.program, OK_WINDOW_EVENT_POINTER);
+        CHECK(moved.size() == 1 && moved[0].values[0] == static_cast<i32>(width) - 51);
+        CHECK(moved[0].values[2] && state.set_screen(desk.compositor, Desk::screen(width, 600)));
+        CHECK(desk.only(desk.program, OK_WINDOW_EVENT_POINTER).empty());
+        desk.release(left_button);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

@@ -108,7 +108,9 @@ the device that began it is lost, whatever other devices hold.
   serial. Each code tracks the devices holding it. Only the first press and
   final release reach the window, including for pointer buttons. Pointer and
   wheel events each keep the time, coordinates and modifiers of their last
-  update. Wheel steps accumulate until read.
+  update. Screen and window geometry changes also report any change in
+  relative coordinates or inside state, including during a content grab.
+  Wheel steps accumulate until read.
 - **Focus.** A press on a window raises it with its popups and gives it the
   focus; `FOCUS` is told before the press. When the window goes, the next one on
   top has it. A new window takes the focus with its first picture, unless the user

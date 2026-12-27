@@ -547,7 +547,6 @@ private:
     void dismiss_one(Window& popup, u32 serial = 0);
     // After any change: who has the focus and what the pointer is over.
     void settle();
-    void rehover();
     void forget(const Window& window);
     Desktop* find_desktop(uptr number);
     Window* find_window(u32 number);

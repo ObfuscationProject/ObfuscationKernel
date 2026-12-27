@@ -2091,24 +2091,11 @@ void Service::pointer_moved(u32 milliseconds)
 {
     now_ = milliseconds;
     scene_changed();
-    if (grab_.part == Part::content)
-    {
-        const auto area = content_area(*grab_.window);
-        const i64 x = i64{pointer_x_} - area.x;
-        const i64 y = i64{pointer_y_} - area.y;
-        tell_pointer(*grab_.window, x >= 0 && y >= 0 && x < area.width && y < area.height, milliseconds);
-        return;
-    }
     if (grab_.part == Part::title || grab_.part == Part::edge)
     {
         drag();
-        return;
     }
-    rehover();
-    if (hover_)
-    {
-        tell_pointer(*hover_, true, milliseconds);
-    }
+    settle();
 }
 
 void Service::wheel(i32 up, i32 right, u32 milliseconds)
@@ -2706,16 +2693,12 @@ void Service::settle()
             offer_clipboard();
         }
     }
-    rehover();
-}
-
-void Service::rehover()
-{
-    if (!compositor_ || grab_.window || button_down())
+    const bool grabbed = grab_.part == Part::content;
+    if (!compositor_ || (!grabbed && (grab_.window || button_down())))
     {
         return;
     }
-    const auto target = hit();
+    const auto target = grabbed ? Hit{grab_.window, Part::content} : hit();
     auto* const hover = target.part == Part::content ? target.window : nullptr;
     if (hover != hover_)
     {
@@ -2727,6 +2710,17 @@ void Service::rehover()
         if (hover)
         {
             tell_pointer(*hover, true, now_);
+        }
+    }
+    else if (hover)
+    {
+        const auto area = content_area(*hover);
+        const auto x = pointer_x_ - area.x;
+        const auto y = pointer_y_ - area.y;
+        const bool inside = x >= 0 && y >= 0 && static_cast<u32>(x) < area.width && static_cast<u32>(y) < area.height;
+        if (hover->pointer_x != x || hover->pointer_y != y || hover->pointer_inside != inside)
+        {
+            tell_pointer(*hover, inside, now_);
         }
     }
 }
