@@ -1082,7 +1082,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_arm_execution_trap(u64 vector, uptr capture_sp)
 {
-    ok::smp::rcu_state.resume();
+    ok::smp::rcu_resume();
     u64 syndrome, fault_address;
     asm volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(syndrome), "=r"(fault_address));
     auto& cpu = this_cpu();

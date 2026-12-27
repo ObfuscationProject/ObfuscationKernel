@@ -4,6 +4,7 @@
 #include "ok/smp/gate.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/smp/rcu.hpp"
+#include "rcu_trap.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -12,9 +13,45 @@
 using namespace ok;
 using namespace ok::smp;
 
-void RcuPlatform::kick()
+struct RcuPlatform
 {
+    static constexpr bool concurrent = concurrent_locks;
+
+    static CpuId cpu()
+    {
+        return concurrent ? current_cpu() : 0;
+    }
+
+    static void kick()
+    {
+    }
+#if defined(OK_LOCK_DEBUG)
+    static u64 now_ns();
+    static void report_stall(const RcuStall& stall);
+#endif
+};
+
+static RcuState<RcuPlatform> rcu_state;
+static BasicRcu<RcuPlatform> rcu{rcu_state};
+
+struct ModelGuard : decltype(rcu)::ReadGuard
+{
+    explicit ModelGuard(const char* site = __builtin_FUNCTION())
+        : ReadGuard(rcu, site)
+    {
+    }
+};
+
+void ok::smp::detail::rcu_checkpoint(const char* site)
+{
+    rcu_state.checkpoint(site);
 }
+
+bool ok::smp::detail::rcu_check(RcuCheck check, const char* site)
+{
+    return rcu_state.outside(check, site);
+}
+
 #if defined(OK_LOCK_DEBUG)
 static u64 now;
 static RcuStall last_stall;
@@ -44,8 +81,8 @@ void discipline()
 {
     auto& self = rcu_state.local();
     {
-        RcuReadGuard outer("outer");
-        RcuReadGuard inner("inner");
+        ModelGuard outer("outer");
+        ModelGuard inner("inner");
         assert(!check_class_wait("first wait"));
         ServingGate<LockRank::signal> gate;
         assert(gate.try_enter());
@@ -56,20 +93,18 @@ void discipline()
         assert(!shared.enter_shared());
         assert(!shared.enter_exclusive());
         RankedSpinLock<LockRank::ofd_position> position;
-        position.lock();
+        assert(position.try_lock());
         position.unlock();
-        bkl_lock();
+        assert(bkl_try_lock());
         bkl_unlock();
-        quiesce_root(0);
-        assert(count(RcuCheck::block) == 7);
-        interrupt::lock_kernel_serving_interrupts();
-        bkl_unlock();
+        expect_trap([&] { position.lock(); });
+        expect_trap([] { bkl_lock(); });
+        expect_trap([] { quiesce_root(0); });
+        expect_trap([] { interrupt::lock_kernel_serving_interrupts(); });
         assert(!interrupt::wait_for_interrupt());
-        serve_while_polling();
-        assert(count(RcuCheck::block) == 10);
-        begin_user(1);
-        end_user();
-        assert(count(RcuCheck::transition) == 1);
+        expect_trap([] { serve_while_polling(); });
+        expect_trap([] { begin_user(1); });
+        assert(count(RcuCheck::block) == 5);
         assert(std::string_view(self.first_site.load()) == "first wait");
         assert(std::string_view(self.first_reader.load()) == "outer");
     }
@@ -80,14 +115,14 @@ void discipline()
     self.nesting.store(0);
     assert(count(RcuCheck::depth) == 2);
     {
-        RcuReadGuard interrupted;
+        ModelGuard interrupted;
         TopHalfScope irq;
         assert(!rcu.read_lock());
         rcu.read_unlock();
         assert(rcu_state.reading());
     }
     assert(count(RcuCheck::context) == 2);
-    auto* guard = new RcuReadGuard();
+    auto* guard = new ModelGuard();
     {
         ScopedHostedCpu other(1);
         int value{};
@@ -116,7 +151,7 @@ void deferred()
     static bool ran;
     auto* head = new RcuHead{};
     {
-        RcuReadGuard guard;
+        ModelGuard guard;
         rcu.call_rcu(
             *head,
             [](RcuHead* record)
@@ -289,9 +324,9 @@ void publication()
             do
             {
                 {
-                    RcuReadGuard outer;
+                    ModelGuard outer;
                     auto* version = outer.load(root);
-                    RcuReadGuard inner;
+                    ModelGuard inner;
                     const auto number = version->number;
                     assert(number <= rounds && version->live.load());
                     rcu_checkpoint();
@@ -360,7 +395,7 @@ int main()
     std::atomic<int*> root{};
     rcu_publish(root, &value);
     {
-        RcuReadGuard guard;
+        ModelGuard guard;
         assert(*guard.load(root) == 42);
     }
 #if defined(OK_LOCK_DEBUG)

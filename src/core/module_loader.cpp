@@ -666,6 +666,15 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record& entry
 // consumer are withdrawn; anything still reaching its memory makes it defunct.
 Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
 {
+    sched::set_rcu_owner_generation(slot, 0);
+    if (!sched::kernel_tasks_clean(slot))
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=callbacks module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module callbacks still own live objects");
+    }
     for (auto& device : devices_)
     {
         if (device.generation != 0 && device.owner == slot)
@@ -799,6 +808,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         return status;
     }
     NativeModuleContext context{static_cast<u32>(slot), entry.generation};
+    sched::set_rcu_owner_generation(slot, entry.generation);
     auto status = entry.init(context);
     if (!status)
     {
@@ -858,6 +868,7 @@ Status NativeModuleLoader::unload(std::string_view name)
     }
     if (entry->devices != 0)
     {
+        sched::set_rcu_owner_generation(slot, 0);
         entry->state = NativeModuleState::defunct;
         return Status::busy("native module exit left published devices");
     }

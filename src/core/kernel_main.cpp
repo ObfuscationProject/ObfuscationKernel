@@ -237,10 +237,10 @@ namespace ok::detail
             waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
             if (!waited)
             {
-                if (ok::smp::rcu_state.enter(ok::smp::RcuMode::idle))
+                if (ok::smp::rcu_enter(ok::smp::RcuMode::idle))
                 {
                     desktop_idle();
-                    ok::smp::rcu_state.resume();
+                    ok::smp::rcu_resume();
                 }
             }
             ok::interrupt::lock_kernel_serving_interrupts();

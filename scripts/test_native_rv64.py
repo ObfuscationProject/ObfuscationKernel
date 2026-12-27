@@ -18,7 +18,7 @@ def main() -> int:
     output.mkdir(parents=True, exist_ok=True)
     common = ["-mcmodel=medany", "-msmall-data-limit=0"]
     cxx = ["-std=c++23", "-O2", "-ffreestanding", "-fno-builtin", "-fno-exceptions", "-fno-stack-protector", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I", str(root / "include"),
-           "-DOK_ARCH_TARGET_RV64", "-DOK_KERNEL_FREESTANDING", "-DOK_NATIVE_PROBE_HOOKS"]
+           "-DOK_ISOLATED_EXECUTION_PROBE", "-DOK_ARCH_TARGET_RV64", "-DOK_KERNEL_FREESTANDING", "-DOK_NATIVE_PROBE_HOOKS"]
     objects = []
     sources = [("boot", "src/arch/rv64/boot.S"), ("handoff", "src/boot/raw_handoff.cpp"), ("execution", "src/arch/rv64/execution.cpp"), ("ops", "src/arch/rv64/ops.cpp"), ("smp", "src/arch/rv64/smp.cpp"), ("fdt", "src/boot/fdt.cpp"), ("irq", "src/interrupt/platform_irq.cpp"), ("clock", "src/arch/clock.cpp"), ("code", "src/arch/code_publication.cpp"), ("bridge", "src/arch/rv64/execution.S"), ("user", "tests/native/rv64_execution_user.S"), ("test", "tests/native/rv64_execution_test.cpp")]
     for name, source in sources:

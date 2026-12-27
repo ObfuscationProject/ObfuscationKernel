@@ -64,29 +64,24 @@ inline Status check_native_module_tasks(Kernel& kernel)
 #if defined(OK_LOCK_DEBUG)
     // The fixture deliberately sleeps in a reader. Check only the expected
     // failures before removing them from the normal qualification counters.
-    auto& local = smp::rcu_state.local();
     {
         smp::RcuReadGuard guard;
         native_module_task_yield();
     }
     native_module_rcu_read_unlock();
+    const auto local = smp::rcu_diagnostics(smp::current_cpu());
     for (auto check : {smp::RcuCheck::block, smp::RcuCheck::transition, smp::RcuCheck::depth})
     {
-        if (local.counts[static_cast<usize>(check)].load() != 1)
+        if (local.counts[static_cast<usize>(check)] != 1)
         {
             return Status::fault("RCU reader checks missed a violation");
         }
     }
-    if (!local.first_site.load() || !local.first_reader.load())
+    if (!local.first_site || !local.first_reader)
     {
         return Status::fault("RCU reader check lost the first site");
     }
-    for (auto check : {smp::RcuCheck::block, smp::RcuCheck::transition, smp::RcuCheck::depth})
-    {
-        local.counts[static_cast<usize>(check)].store(0);
-    }
-    local.first_site.store(nullptr);
-    local.first_reader.store(nullptr);
+    smp::reset_local_rcu_diagnostics();
 #endif
     const auto after = sched::kernel_task_statistics();
     const u64 periods = sched::kernel_grace_periods() - periods_before;

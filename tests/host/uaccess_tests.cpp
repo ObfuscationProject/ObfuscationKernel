@@ -220,7 +220,7 @@ void check_user_word()
     );
     CHECK(smp::check_total(smp::KernelCheck::class_rule) == before);
     u32 out{};
-    CHECK(uaccess::copy_from_user(space, &out, mock::base, sizeof(out)));
+    CHECK(uaccess::copy_from_user(space, &out, mock::base, sizeof(out)).ok() == !smp::lock_debug_enabled);
     lock.unlock();
     CHECK(smp::check_total(smp::KernelCheck::class_rule) == before + (smp::lock_debug_enabled ? 1 : 0));
 }
@@ -230,15 +230,22 @@ int main()
 {
     check_retries();
     check_user_word();
-#if defined(OK_LOCK_DEBUG)
     {
         smp::RcuReadGuard outer;
         smp::RcuReadGuard inner;
         u32 word{};
-        CHECK(uaccess::copy_from_user({}, &word, mock::base, sizeof(word)));
-        CHECK(smp::rcu_state.local().counts[static_cast<usize>(smp::RcuCheck::block)].load() == 1);
-    }
+        const auto before = mock::attempts;
+        const auto resolves = mock::resolutions;
+        mock::withheld = 1;
+        CHECK(!uaccess::copy_from_user({}, &word, mock::base, sizeof(word)));
+        CHECK(!uaccess::copy_to_user({}, mock::base, &word, sizeof(word)));
+        CHECK(!uaccess::user_range({}, mock::base, sizeof(word), true));
+        CHECK(!uaccess::user_word({}, mock::base, true));
+        CHECK(mock::attempts == before && mock::resolutions == resolves && mock::withheld == 1);
+#if defined(OK_LOCK_DEBUG)
+        CHECK(smp::rcu_diagnostics(0).counts[static_cast<usize>(smp::RcuCheck::block)] == 4);
 #endif
+    }
     std::printf(
         "OK_UACCESS_MODEL scope=model retries=pass final_attempt=pass ownerless=pass user_word=pass "
         "class_rule=pass debug=%d\n",

@@ -12,6 +12,7 @@
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/smp/rcu.hpp"
 #include "race_coverage.hpp"
+#include "rcu_trap.hpp"
 
 #include <array>
 #include <atomic>
@@ -210,13 +211,14 @@ void reader_discipline()
     host.scheduler = &f.scheduler;
     smp::RcuReadGuard outer, inner;
     CHECK(f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 1).status().code() == StatusCode::denied);
-    wait_group_quiesced(f.scheduler, pid, pid, host);
-    f.scheduler.settle_park(0, WaitClass::none, false);
-    f.scheduler.put_prev(0);
-    const auto& local = smp::rcu_state.local();
-    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::block)] == 2);
-    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::transition)] == 2);
-    CHECK(std::string_view(local.first_site.load()) == "register_current_wait");
+    expect_trap([&] { wait_group_quiesced(f.scheduler, pid, pid, host); });
+    expect_trap([&] { f.scheduler.settle_park(0, WaitClass::none, false); });
+    expect_trap([&] { f.scheduler.put_prev(0); });
+    CHECK(!f.scheduler.pick(0));
+    const auto local = smp::rcu_diagnostics(0);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::block)] == 1);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::transition)] == 1);
+    CHECK(std::string_view(local.first_site) == "register_current_wait");
 }
 #endif
 

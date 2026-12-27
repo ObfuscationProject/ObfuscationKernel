@@ -450,7 +450,7 @@ public:
     public:
         explicit Hold(AddressSpaceGate& gate) noexcept
             : gate_(gate)
-            , entered_(!gate.owned_by_current_cpu() && gate.enter().ok())
+            , entered_(gate.gate_.enter_scope())
         {
         }
 

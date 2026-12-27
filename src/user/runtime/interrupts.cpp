@@ -505,9 +505,9 @@ void report_kernel_checks()
     for (usize check = 0; check < smp::rcu_check_names.size(); ++check)
     {
         u64 total = 0;
-        for (const auto& cpu : smp::rcu_state.cpus)
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
-            total += cpu.counts[check].load(std::memory_order_relaxed);
+            total += smp::rcu_diagnostics(cpu).counts[check];
         }
         field(smp::rcu_check_names[check], total);
     }
@@ -556,16 +556,15 @@ void report_kernel_checks()
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
 #if defined(OK_LOCK_DEBUG)
-        if (cpu < smp::rcu_state.cpus.size())
         {
-            const auto& record = smp::rcu_state.cpus[cpu];
-            if (const char* site = record.first_site.load(std::memory_order_acquire))
+            const auto record = smp::rcu_diagnostics(cpu);
+            if (const char* site = record.first_site)
             {
                 emit("OK_SMP_RCU_SITE scope=hardware cpu=");
                 emit_number(cpu);
                 emit(" site=");
                 emit(site);
-                if (const auto* reader = record.first_reader.load(std::memory_order_relaxed))
+                if (const auto* reader = record.first_reader)
                 {
                     emit(" reader=");
                     emit(reader);

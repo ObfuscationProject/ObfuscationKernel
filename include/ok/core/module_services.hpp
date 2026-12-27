@@ -144,8 +144,8 @@ Status native_module_dma_free_coherent(const DmaCoherentBuffer& buffer);
 // ---- Rows 8 to 11: blocking contexts ----------------------------------------
 //
 // Waits block a kernel task, drive CPU 0's tasks and timers outside a task
-// on CPU 0, and spin elsewhere; timer and RCU callbacks may not wait
-// (denied). A timeout passing reports would_block, an interruptible wait
+// on CPU 0, and spin elsewhere. Readers, callbacks and secondary CPUs
+// holding the BKL are denied. A timeout reports would_block, an interruptible wait
 // ended by a stop request interrupted (docs/modules/module-services.md).
 
 // Row 8: kernel tasks. A created task runs after native_module_task_wake;
@@ -234,7 +234,8 @@ Status native_module_mutex_lock(KernelMutex& mutex, WaitMode mode = WaitMode::un
 bool native_module_mutex_trylock(KernelMutex& mutex);
 Status native_module_mutex_unlock(KernelMutex& mutex);
 
-// Row 11: RCU. Read-side sections may not block or wait.
+// Row 11: RCU. A read lock must succeed or trap. Stop all producers
+// and complete a barrier before returning success from exit.
 void native_module_rcu_read_lock();
 void native_module_rcu_read_unlock();
 Status native_module_synchronize_rcu();

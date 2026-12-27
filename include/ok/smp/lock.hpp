@@ -96,9 +96,9 @@ inline constexpr LockRank bottom_half_floor = LockRank::device;
 // spin lock; profiles that start secondary CPUs need it as well. A UP
 // profile's FineLock is an UpLock.
 #if defined(OK_ARCH_SMP_START) || defined(OK_HOSTED_LOCK_MODEL)
-inline constexpr bool concurrent_locks = true;
+constexpr bool concurrent_locks = true;
 #else
-inline constexpr bool concurrent_locks = false;
+constexpr bool concurrent_locks = false;
 #endif
 
 enum class LockViolationKind : u8
@@ -735,7 +735,7 @@ inline void lock_debug_released(const void* lock, LockRank rank, CpuId cpu) noex
 // I1 and I2: no class B acquisition, device wait, user copy, quiesce or wait
 // for another CPU while this CPU holds a class A lock. Counted as
 // class_asserts where OK_LOCK_DEBUG records holds; false on a violation.
-inline bool check_class_wait(const char* site) noexcept
+[[nodiscard]] inline bool check_class_wait(const char* site) noexcept
 {
     const bool outside = rcu_check(RcuCheck::block, site);
 #if defined(OK_LOCK_DEBUG)
@@ -746,6 +746,14 @@ inline bool check_class_wait(const char* site) noexcept
     }
 #endif
     return outside;
+}
+
+inline void require_class_wait(const char* site) noexcept
+{
+    if (!check_class_wait(site))
+    {
+        __builtin_trap();
+    }
 }
 
 // For a gate that is not a RankedSpinLock (an owner word kept under an
@@ -882,8 +890,7 @@ private:
     {
         if constexpr (lock_class(Rank) == LockClass::serving)
         {
-            rcu_check(
-                RcuCheck::block,
+            require_class_wait(
                 Rank == LockRank::ofd_position ? "description position lock"
                 : Rank == LockRank::big_kernel ? "big kernel lock"
                                                : "serving lock"
@@ -1041,6 +1048,10 @@ private:
 
     void acquire([[maybe_unused]] LockRank recorded) noexcept
     {
+        if constexpr (lock_class(Rank) == LockClass::serving)
+        {
+            require_class_wait("serving lock");
+        }
 #if defined(OK_LOCK_DEBUG)
         const auto cpu = current_cpu();
         if (!detail::lock_debug_may_wait(this, recorded, cpu, owner_ == owner_value(cpu)))

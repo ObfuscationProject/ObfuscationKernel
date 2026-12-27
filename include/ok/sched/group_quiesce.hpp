@@ -46,7 +46,7 @@ void wait_group_quiesced(SchedulerState& scheduler, ProcessId pid, ThreadId clai
     {
         return;
     }
-    static_cast<void>(smp::check_class_wait("quiesce_group under a spin lock"));
+    smp::require_class_wait("quiesce_group under a spin lock");
     if (const auto self = smp::current_cpu(); self < smp::max_cpus)
     {
         smp::detail::owner_add(smp::evidence_cpus[self].group_waits);

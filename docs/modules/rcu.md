@@ -1,9 +1,16 @@
 # Read-copy-update
 
-Kernel code and native modules share one domain, `ok::smp::rcu` in
-`ok/smp/rcu.hpp`. It protects the lifetime of objects reached through
-replaceable pointers. No kernel lookup table has been converted. A hosted
-model can give `BasicRcu` its own platform and `RcuState`.
+Kernel code and native modules share one domain. Only
+`src/core/module_tasks.cpp` in the kernel library defines the production
+platform, records, coordinator and task service. It selects CPU identity,
+capacity, pass operations and lock type together. The boot image, SDK glue
+and native modules may lack `OK_ARCH_SMP_START`. They call out-of-line
+hooks, including for guard checks, checkpoints and the boot idle path.
+Only standalone models and isolated execution probes can omit the service.
+
+RCU protects the lifetime of objects reached through replaceable pointers.
+No kernel lookup table has been converted. A hosted model can give
+`BasicRcu` its own platform and `RcuState`.
 
 ## Readers
 
@@ -30,6 +37,8 @@ non-waiting try operation may fail and fall back after the guard ends.
   into a continuation. Interrupt handlers and timer and RCU callbacks must
   stay outside readers.
 
+A failed guard entry or void module read lock traps, including on depth
+exhaustion. Returning would leave the caller without a matching hold.
 Only the owning CPU changes its depth. Entry and exit use local loads and
 stores with compiler fences. They take no lock and perform no shared atomic
 read-modify-write. A quiescent report inside any reader does nothing.
@@ -46,7 +55,7 @@ until a full grace period and any independent references have ended.
 Choose one retirement path after dropping locks that conflict with it.
 
 - For deferred disposal, embed a zero-initialized `smp::RcuHead` and call
-  `smp::rcu.call_rcu(old->head, dispose)`. Do not reuse a queued head. CPU 0
+  `smp::call_rcu(old->head, dispose)`. Do not reuse a queued head. CPU 0
   invokes `dispose(head)` in atomic context with the coordinator lock
   released. It may free its containing object or queue the head again.
   Hand blocking cleanup to a kernel task. The submitting owner supplies
@@ -58,10 +67,18 @@ Choose one retirement path after dropping locks that conflict with it.
   then check `smp::rcu_barrier()`. It waits for the FIFO prefix captured on
   entry, including a callback executing on CPU 0. A later enqueue may still
   be pending. The module loader counts the executing owner through return.
+  After failed init or successful exit it closes the slot generation under
+  the enqueue lock. Pending, ready or executing callbacks prevent even
+  the first destructor from running. A late submission or an old generation
+  cannot enqueue after closure.
 
-Both waits require a context that may block or drive kernel tasks. Release
-locks needed by other participants or callbacks first. The task service
-supplies cooperative waits and wakeups. Native modules use the existing
+Both waits check admission before requesting a period or capturing a prefix.
+Readers, atomic callbacks and secondary CPUs holding the BKL are refused.
+Lock-debug builds also refuse a class A holder. CPU 0 can drive callbacks
+itself. A secondary holding the BKL could keep CPU 0 from its next dispatch.
+Retry outside the locked operation after releasing locks needed by other
+participants or callbacks. The task service supplies cooperative waits and
+wakeups. Native modules use the existing
 [context-checked exports](module-services.md#rcu) and the same head layout.
 
 ## How a period ends
@@ -72,29 +89,89 @@ the following full period. The 64-bit period and FIFO counts stay under the
 lock. Exhaustion stops the kernel before a stale target can become valid.
 There is no 64-bit atomic requirement.
 
-On SMP a CPU publishes its pass counter and kernel, user or idle mode in
-one 32-bit word. The coordinator samples each participant by setting a bit
-with a sequentially consistent read-modify-write. Each local pass advances
-the counter and clears the sample bit with a sequentially consistent
-exchange. This makes a post-sample pass distinguishable even at counter
-wrap. The coordinator acquires the changed word before giving credit.
+### Ordering on aarch64 and rv64
 
-- A sampled user or idle CPU can stay out for many periods. Its return
-  exchange acquires publication through the sample before new reads. If it
-  returned first, the sample sees the CPU active and requires another pass.
-- Entry after a sample is itself a pass. Trap and wake paths on the SMP
-  profiles resume before serving interrupts. The common wrapper also
-  closes failed user entries. Translation windows, TLB invalidation and
-  page pins keep their independent rules.
-- CPU 0 participates permanently. A secondary joins under the coordinator
-  lock after identity validation, before serving work. Its new incarnation
-  sees previous publications and owes no pass for an older snapshot.
-  Scheduler removal and stop timeouts leave the obligation intact. Only
-  the departing CPU, outside readers and after its final interrupt service,
-  can discharge it and leave. Restart preserves FIFO and barrier history.
-- The seven UP profiles select one record, an UP lock and ordinary local
-  pass loads and stores at compile time. Callbacks still wait for a safe
-  boundary and a later dispatch. No compare-exchange is needed on i386.
+The argument uses C++ atomic ordering on both profiles. It assumes a
+non-preemptible owner with interrupts masked, kernel CPU identity on every
+hook, a single serialized writer for each replacement, and no borrow
+surviving a reader. The owner alone changes its depth, counter and mode.
+The coordinator may set the sample bit on any participating CPU.
+
+1. **Removal precedes the covering sample.** `rcu_publish` stores the new
+   pointer with `memory_order_release`. Removing all paths to the old
+   object is sequenced before `request_period` or `call_rcu`. Under
+   `rcu_lock_`, `request_locked` chooses `rcu_completed_ + 1` when idle
+   and `+ 2` during a period. An existing snapshot cannot cover a later
+   removal. The ranked lock uses `locked_.clear(release)` and successful
+   `locked_.test_and_set(acquire)`. Handoffs carry removal to the covering
+   `start_period_locked`, even on another CPU.
+2. **The sample publishes and observes.** For each participant the
+   coordinator executes `passes.fetch_or(RcuCpu::sampled, seq_cst)` and
+   saves the returned value ORed with bit 2. Bits 0 and 1 encode mode.
+   `RcuState::pass` calculates the next upper 29 bits from
+   `passes.load(relaxed)` and executes `passes.exchange(next, seq_cst)`
+   with the new mode and bit 2 clear. Both RMWs acquire the immediately
+   preceding modification and release to the next one in that word's
+   modification order. A sample between the preliminary load and exchange
+   still precedes the exchange. Repeated samples, including ones that leave
+   the same bits set, carry the ordering forward.
+3. **An active sample needs a later pass.** Reader entry and exit use
+   relaxed `nesting` loads and stores and `atomic_signal_fence(seq_cst)`
+   just after increment and just before decrement. These are compiler
+   boundaries. The guard loads the pointer with `memory_order_acquire`.
+   A checkpoint's relaxed sample-bit test can miss a request and delay
+   progress. Neither that test nor the relaxed mode test grants credit.
+   `report` checks zero depth and kernel mode before the owner's exchange.
+   A reader spanning the sample therefore finishes its accesses before
+   any qualifying release. In `period_passed_locked` the coordinator uses
+   `passes.load(acquire)` and requires inequality with the saved word.
+   Coherence excludes a value older than its own sample. Every later
+   owner exchange clears bit 2, even at counter wrap, and no other period
+   can resample while this obligation remains. Acquiring the changed word
+   orders reader accesses preceding that pass before reclamation.
+4. **A new reader after credit cannot see the removed pointer.** The
+   exchange after the sample acquires the removal through that sample.
+   The replacement store happens before later pointer loads, so atomic
+   coherence excludes the old publication. An exchange ordered before an
+   active sample cannot supply its later pass.
+5. **User and idle credit is two-sided.** Entry checks zero depth and
+   exchanges to user or idle. If it follows an active sample it supplies
+   the required pass. If the sample sees that extended mode, it acquires
+   the entry and can credit the CPU immediately. The next resume exchanges
+   to kernel mode and acquires the sample before a protected lookup. If
+   resume came first, the sample sees kernel mode and needs a later pass,
+   unless a further extended entry already ended that interval.
+6. **Completion and membership use the same lock.** After all obligations
+   clear, the coordinator increments `rcu_completed_` and moves eligible
+   heads to the ready FIFO. Lock handoff orders those observations before
+   a successful waiter or dispatcher. The dispatcher increments
+   `rcu_callbacks_run_` under the lock only after invocation returns.
+   A join acquires prior publications under this lock. Departure checks
+   zero depth, exchanges a final pass and removes the participant and
+   its outstanding bit under the lock. An online-mask change alone grants
+   no credit.
+
+### Entry and membership
+
+On aarch64 the EL0 vectors read the kernel-only `TPIDR_EL1`. On rv64 the
+native vector checks MPP before using the saved kernel stack and restores
+kernel `tp` before reinstalling `mtvec` or enabling interrupts. Both resume
+before IRQ dispatch, including masked idle wake. On x86_64 user entries
+swap GS before per-CPU access. Only maskable kernel IRQs resume RCU.
+Fatal kernel exceptions can interrupt either GS transition and use raw
+diagnostics without consulting GS. The common user wrapper also closes a
+failed entry. Translation windows, TLB invalidations and page pins retain
+their own rules.
+
+CPU 0 participates permanently. A secondary validates identity and joins
+before acknowledging startup. A cancelled join must retire locally if it
+succeeded. A failed departure traps with the record halted. Scheduler
+removal and stop timeouts cannot retire another CPU. Restart preserves
+period and FIFO history.
+
+The seven UP profiles select one record, an UP lock and relaxed local
+pass loads and stores. Callbacks still require a safe boundary and a later
+dispatch. No compare-exchange is needed on i386.
 
 Loop and cooperative task boundaries report passes. Long kernel loops
 call `smp::rcu_checkpoint()` between independent batches, including mapping,
@@ -116,8 +193,11 @@ permission to reclaim.
 
 `scripts/test_rcu.py` and `scripts/test_kernel_tasks.py` exercise hosted
 models with simulated CPUs, including real ranked locks in the concurrent
-builds. Guest qualification covers trap entry, idle wake, CPU parking and
-restart, the module fixture and the SMP grace period.
+builds. The RCU runner also inspects freestanding object imports, links
+separate boot, SDK and module callers against the hosted kernel service,
+checks assembly ordering and calls the x86 classifier with synthetic
+frames. Actual trap entry, idle wake, CPU parking and restart, the module
+fixture and the SMP grace period require guest qualification.
 
 ## What can keep its current ownership
 

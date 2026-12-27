@@ -27,7 +27,8 @@ def main():
             subprocess.run([
                 *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-fno-exceptions", *flags, *defines, "-DOK_ARCH_TARGET_X86_64", f"-I{root / 'include'}",
-                str(root / "tests/host/uaccess_tests.cpp"), "-o", str(output)], check=True)
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                str(root / "src/core/module_tasks.cpp"), str(root / "tests/host/uaccess_tests.cpp"), "-o", str(output)], check=True)
             result = subprocess.run([str(output)], check=True, stdout=subprocess.PIPE, text=True)
             print(result.stdout, end="")
             if "OK_UACCESS_MODEL scope=model" not in result.stdout:

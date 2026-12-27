@@ -9,6 +9,12 @@ each package of `feat/smp-scaling` moved its state under these locks.
 [RCU readers](rcu.md) borrow immutable objects on one CPU. No serving
 acquisition, user copy, wait or switch may occur inside a reader. The
 rank-49 coordinator lock is absent from reader entry, exit and checkpoints.
+Blocking gates and faultable user accesses refuse a reader before touching
+protected state. The mm, signal and network scopes borrow an existing hold
+only on its owning CPU. Otherwise they must acquire or trap. Infallible
+blocking lock, quiescence and switch paths trap on reader misuse. Try
+operations remain available. Lock-debug builds also refuse class A holders
+at wait admission, including RCU synchronization and barriers.
 
 ## Classes
 

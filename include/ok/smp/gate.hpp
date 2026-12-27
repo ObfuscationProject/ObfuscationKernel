@@ -54,16 +54,15 @@ public:
 
     [[nodiscard]] Status enter() noexcept
     {
-        if (!rcu_check(RcuCheck::block, "gate enter"))
+        if (!check_class_wait("gate enter"))
         {
-            return Status::denied("cannot enter a serving gate in an RCU reader");
+            return Status::denied("cannot wait for a gate in this context");
         }
         const auto cpu = current_cpu();
         if (owner_.load(std::memory_order_relaxed) == detail::gate_owner(cpu))
         {
             return Status::busy("gate re-entered on its owning CPU");
         }
-        static_cast<void>(check_class_wait("gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take(cpu))
         {
@@ -76,6 +75,21 @@ public:
         }
         lock_debug_hold(this, Rank);
         return {};
+    }
+
+    // A nested scope borrows the outer hold. A refused acquisition cannot
+    // return to a caller that has no way to propagate failure.
+    [[nodiscard]] bool enter_scope() noexcept
+    {
+        if (owned_by_current_cpu())
+        {
+            return false;
+        }
+        if (!enter())
+        {
+            __builtin_trap();
+        }
+        return true;
     }
 
     // Never waits; false when the gate is held, here or elsewhere.
@@ -189,16 +203,15 @@ public:
 
     [[nodiscard]] Status enter_shared() noexcept
     {
-        if (!rcu_check(RcuCheck::block, "gate enter_shared"))
+        if (!check_class_wait("gate enter_shared"))
         {
-            return Status::denied("cannot enter a serving gate in an RCU reader");
+            return Status::denied("cannot wait for a gate in this context");
         }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {
             return Status::busy("shared gate re-entered on a holding CPU");
         }
-        static_cast<void>(check_class_wait("shared gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take_shared(cpu))
         {
@@ -237,16 +250,15 @@ public:
 
     [[nodiscard]] Status enter_exclusive() noexcept
     {
-        if (!rcu_check(RcuCheck::block, "gate enter_exclusive"))
+        if (!check_class_wait("gate enter_exclusive"))
         {
-            return Status::denied("cannot enter a serving gate in an RCU reader");
+            return Status::denied("cannot wait for a gate in this context");
         }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {
             return Status::busy("shared gate re-entered on a holding CPU");
         }
-        static_cast<void>(check_class_wait("shared gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take_exclusive(cpu, true))
         {

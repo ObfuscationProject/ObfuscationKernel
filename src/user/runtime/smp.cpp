@@ -60,7 +60,10 @@ struct RuntimeQuiesceHost
         }
         if (signal_held_)
         {
-            static_cast<void>(signal_gate.enter());
+            if (!signal_gate.enter())
+            {
+                __builtin_trap();
+            }
         }
     }
 
@@ -135,7 +138,7 @@ Result<hw::Trap> enter_unlocked(
     u64
 )
 {
-    if (!smp::rcu_state.outside(smp::RcuCheck::transition, __func__))
+    if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
     {
         return Status::denied("user entry inside an RCU reader");
     }
@@ -152,11 +155,11 @@ Result<hw::Trap> enter_unlocked(
         smp::bkl_unlock();
     }
     // Trap handlers can resume earlier. Always close failed entries here.
-    const bool entered = smp::rcu_state.enter(smp::RcuMode::user);
+    const bool entered = smp::rcu_enter(smp::RcuMode::user);
     auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
     if (entered)
     {
-        smp::rcu_state.resume();
+        smp::rcu_resume();
     }
     smp::end_user();
     runtime_kernel->scheduler().account_user_mode(false);
@@ -271,7 +274,7 @@ void wait_other_steps(Kernel& kernel)
     {
         return;
     }
-    static_cast<void>(smp::check_class_wait("shutdown CPU-slot wait under a spin lock"));
+    smp::require_class_wait("shutdown CPU-slot wait under a spin lock");
     RuntimeQuiesceHost host;
     const bool held = host.kernel_lock_held();
     if (held)

@@ -787,7 +787,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
         fence = selection.invalidate ? selection.tag : 0;
     }
     ok_rv64_enter_native(&frame, satp, &trap, stack_top, fence);
-    ok::smp::rcu_state.resume();
+    ok::smp::rcu_resume();
     cpu.executing.store(false, std::memory_order_release);
     arch::synchronize_published_code();
     complete_irq(trap, cpu);

@@ -10,6 +10,7 @@
 // execution check.
 
 #include "ok/sched/kernel_tasks.hpp"
+#include "ok/smp/kernel_lock.hpp"
 
 #include <array>
 #include <atomic>
@@ -758,8 +759,8 @@ void rcu()
         CHECK(domain.depart());
     }
     // A request during an active period needs another full pass.
-    domain.read_lock();
-    domain.read_lock();
+    CHECK(domain.read_lock());
+    CHECK(domain.read_lock());
     const auto first = domain.request_period();
     tasks.poll_grace_period();
     domain.call_rcu(
@@ -820,11 +821,49 @@ void rcu()
     waiter.join();
     CHECK(returned.load());
 #endif
+    {
+        const smp::ScopedHostedCpu other(1);
+        smp::BklGuard locked;
+        CHECK(tasks.rcu_barrier().code() == StatusCode::denied);
+        CHECK(!tasks.may_wait());
+        CHECK(tasks.sleep(0).code() == StatusCode::denied);
+        CHECK(tasks.synchronize_rcu().code() == StatusCode::denied);
+    }
+    CHECK(!domain.work_pending());
+#if defined(OK_LOCK_DEBUG)
+    {
+        smp::RankedSpinLock<smp::LockRank::files> spin;
+        const decltype(spin)::Guard locked(spin);
+        CHECK(tasks.synchronize_rcu().code() == StatusCode::denied);
+        CHECK(tasks.rcu_barrier().code() == StatusCode::denied);
+        CHECK(!tasks.may_wait());
+    }
+    CHECK(!domain.work_pending());
+#endif
+
     // A read-side section refuses to block.
-    domain.read_lock();
+    CHECK(domain.read_lock());
     CHECK(tasks.sleep(1 * ms).code() == StatusCode::denied);
     domain.read_unlock();
     CHECK(tasks.statistics().read_side_blocks == 1);
+    const auto live = tasks.statistics().live;
+    auto& unstarted = spawn(
+        [](void*)
+        {
+            std::abort();
+            return 0;
+        },
+        nullptr
+    );
+    {
+        decltype(domain)::ReadGuard reader(domain);
+        CHECK(tasks.rollback_created(unstarted));
+    }
+    CHECK(!tasks.known(&unstarted) && tasks.statistics().live == live);
+    auto* owned = static_cast<Owned*>(unstarted.storage);
+    delete reinterpret_cast<ucontext_t*>(unstarted.context.sp);
+    std::free(owned->stack);
+    delete owned;
 #if defined(OK_LOCK_DEBUG)
     auto errors = [](smp::RcuCheck check) { return model_state.local().counts[static_cast<usize>(check)].load(); };
     {
@@ -989,7 +1028,7 @@ void concurrent()
             test::Sequence random{cpu * 7919u};
             while (!stop_readers.load())
             {
-                domain.read_lock();
+                CHECK(domain.read_lock());
                 auto* object = published.load();
                 for (int i = 0; i < 8; ++i)
                 {

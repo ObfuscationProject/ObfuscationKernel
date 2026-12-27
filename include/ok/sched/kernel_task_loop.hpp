@@ -14,7 +14,9 @@ namespace ok::sched
 bool run_kernel_tasks();
 // Ready tasks, due timers or outstanding RCU work: the loop should not idle.
 [[nodiscard]] bool kernel_tasks_pending();
-// No armed timer and no pending RCU callback of the module in `slot`.
+// Open the slot before init. Zero closes submissions before destruction.
+void set_rcu_owner_generation(usize slot, u32 generation);
+// No armed or running timer and no outstanding RCU callback for this slot.
 [[nodiscard]] bool kernel_tasks_clean(usize slot);
 [[nodiscard]] KernelTaskStatistics kernel_task_statistics();
 [[nodiscard]] u64 kernel_grace_periods();

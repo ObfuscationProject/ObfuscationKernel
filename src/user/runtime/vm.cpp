@@ -474,7 +474,10 @@ Result<usize> resolve_withheld(
 
 bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations)
 {
-    smp::rcu_check(smp::RcuCheck::block, __func__);
+    if (!smp::check_class_wait(__func__))
+    {
+        return false;
+    }
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
@@ -2628,7 +2631,10 @@ ok::Status ok::user::native::resolve_user_access(
     const uaccess::Attempt* attempt
 )
 {
-    smp::rcu_check(smp::RcuCheck::block, __func__);
+    if (!smp::check_class_wait(__func__))
+    {
+        return Status::denied("cannot resolve user access in this context");
+    }
     auto* owner = space_owner(space);
     if (!owner)
     {

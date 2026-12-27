@@ -1534,7 +1534,7 @@ class SignalHold final
 {
 public:
     SignalHold() noexcept
-        : entered_(!signal_gate.owned_by_current_cpu() && signal_gate.enter().ok())
+        : entered_(signal_gate.enter_scope())
     {
     }
 

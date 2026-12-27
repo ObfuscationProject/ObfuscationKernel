@@ -19,7 +19,7 @@ namespace ok::smp
 {
 using sched::RcuHead;
 
-template <RcuPolicy Platform>
+template <RcuPolicy Platform, usize Owners = 0>
 class BasicRcu final
 {
 public:
@@ -30,7 +30,7 @@ public:
 
     RcuState<Platform>& state;
 
-    bool read_lock(const char* site = __builtin_FUNCTION())
+    [[nodiscard]] bool read_lock(const char* site = __builtin_FUNCTION())
     {
         auto& cpu = state.local();
         const u32 depth = cpu.nesting.load(std::memory_order_relaxed);
@@ -39,11 +39,11 @@ public:
             state.violation(RcuCheck::depth, site);
             return false;
         }
-#if defined(OK_LOCK_DEBUG)
         if (!reader_context(cpu, site))
         {
             return false;
         }
+#if defined(OK_LOCK_DEBUG)
         if (depth == 0)
         {
             cpu.reader.store(site, std::memory_order_relaxed);
@@ -59,12 +59,10 @@ public:
     {
         std::atomic_signal_fence(std::memory_order_seq_cst);
         auto& cpu = state.local();
-#if defined(OK_LOCK_DEBUG)
         if (!reader_context(cpu, site))
         {
             return;
         }
-#endif
         const u32 depth = cpu.nesting.load(std::memory_order_relaxed);
         if (depth == 0)
         {
@@ -168,11 +166,31 @@ public:
         return true;
     }
 
+    // Admission and enqueue share the coordinator. Never consult a loader
+    // record that could already belong to a newer module.
+    void set_owner_generation(usize slot, u32 generation)
+    {
+        RcuGuard guard(rcu_lock_);
+        if (slot >= Owners || (generation && owner_generations_[slot]))
+        {
+            __builtin_trap();
+        }
+        owner_generations_[slot] = generation;
+    }
+
     // Queues `head` to run function(head) after the next full grace period.
-    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff)
+    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff, u32 generation = 0)
     {
         {
             RcuGuard guard(rcu_lock_);
+            if constexpr (Owners != 0)
+            {
+                if (owner != 0xff && (owner >= Owners || !generation || owner_generations_[owner] != generation))
+                {
+                    state.violation(RcuCheck::retire, "closed RCU owner");
+                    return;
+                }
+            }
             if (!function || head.target != 0)
             {
                 state.violation(RcuCheck::retire, "call_rcu");
@@ -372,13 +390,9 @@ public:
                 executing_owner_ = head->owner;
             }
             // The callback can requeue or free its head.
-#if defined(OK_LOCK_DEBUG)
             state.local().callback = true;
-#endif
             invoke(head->function, head);
-#if defined(OK_LOCK_DEBUG)
             state.local().callback = false;
-#endif
             {
                 RcuGuard guard(rcu_lock_);
                 executing_ = false;
@@ -390,9 +404,10 @@ public:
     }
 
 private:
-    using RcuGuard = typename FineLock<LockRank::module_rcu>::Guard;
+    using Coordinator =
+        std::conditional_t<Platform::concurrent, RankedSpinLock<LockRank::module_rcu>, UpLock<LockRank::module_rcu>>;
+    using RcuGuard = typename Coordinator::Guard;
 
-#if defined(OK_LOCK_DEBUG)
     bool reader_context(const RcuCpu& cpu, const char* site)
     {
         if (cpu.callback || !state.active() || (Platform::cpu() != 0 && !cpu.joined)
@@ -403,7 +418,6 @@ private:
         }
         return true;
     }
-#endif
 
     // The grace period that starts after now: its number.
     u64 request_locked()
@@ -470,7 +484,8 @@ private:
         return waiting_ == 0;
     }
 
-    mutable FineLock<LockRank::module_rcu> rcu_lock_{};
+    mutable Coordinator rcu_lock_{};
+    std::array<u32, Owners> owner_generations_{};
     bool executing_{false};
     u8 executing_owner_{0xff};
     std::array<u32, RcuState<Platform>::capacity> rcu_snapshot_{};
@@ -490,15 +505,40 @@ private:
     RcuHead* rcu_ready_tail_{nullptr};
 };
 
-OK_KERNEL_STATE BasicRcu<RcuPlatform> rcu OK_KERNEL_STATE_INIT({rcu_state});
+[[nodiscard]] bool rcu_join();
+[[nodiscard]] bool rcu_depart();
+[[nodiscard]] bool rcu_participating(CpuId cpu);
+void rcu_report(const char* site = __builtin_FUNCTION());
+void call_rcu(RcuHead& head, void (*function)(RcuHead*));
 
-class RcuReadGuard final : public BasicRcu<RcuPlatform>::ReadGuard
+[[nodiscard]] CpuId rcu_guard_enter(const char* site);
+[[nodiscard]] bool rcu_guard_valid(CpuId cpu);
+void rcu_guard_leave(CpuId cpu);
+
+class RcuReadGuard final
 {
 public:
     explicit RcuReadGuard(const char* site = __builtin_FUNCTION())
-        : ReadGuard(rcu, site)
+        : cpu_(rcu_guard_enter(site))
     {
     }
+
+    ~RcuReadGuard()
+    {
+        rcu_guard_leave(cpu_);
+    }
+
+    RcuReadGuard(const RcuReadGuard&) = delete;
+    RcuReadGuard& operator=(const RcuReadGuard&) = delete;
+
+    template <typename T>
+    [[nodiscard]] T* load(const std::atomic<T*>& pointer) const
+    {
+        return rcu_guard_valid(cpu_) ? pointer.load(std::memory_order_acquire) : nullptr;
+    }
+
+private:
+    CpuId cpu_;
 };
 
 template <typename T>

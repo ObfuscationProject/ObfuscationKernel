@@ -426,7 +426,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         if (&task == current_task())
         {
@@ -463,23 +463,37 @@ public:
     // Forgets an exited task; its storage may be freed afterwards.
     Status release(KernelTask& task)
     {
+        return unregister(task, KernelTaskState::exited);
+    }
+
+    // Construction failed before any worker was made runnable.
+    Status rollback_created(KernelTask& task)
+    {
+        return unregister(task, KernelTaskState::created);
+    }
+
+private:
+    Status unregister(KernelTask& task, KernelTaskState expected)
+    {
         TaskGuard guard(tasks_lock_);
-        if (task.state != KernelTaskState::exited)
+        if (task.state != expected)
         {
-            return Status::busy("kernel task has not exited");
+            return Status::busy("kernel task cannot be released in this state");
         }
         for (auto& entry : registry_)
         {
             if (entry == &task)
             {
                 entry = nullptr;
+                task.state = KernelTaskState::free;
+                --statistics_.live;
+                return Status::success();
             }
         }
-        task.state = KernelTaskState::free;
-        --statistics_.live;
-        return Status::success();
+        return Status::invalid_argument("kernel task is not registered");
     }
 
+public:
     // The task running on this CPU, or null outside every task.
     [[nodiscard]] KernelTask* current_task() const
     {
@@ -499,9 +513,17 @@ public:
         {
             return false;
         }
-        if (Platform::cpu() != task_cpu)
+        const auto cpu = Platform::cpu();
+#if defined(OK_LOCK_DEBUG)
+        if (smp::detail::lock_debug_holds_spin(cpu))
         {
-            return true;
+            return false;
+        }
+#endif
+        // A secondary cannot drive the task CPU past its next BKL acquisition.
+        if (cpu != task_cpu)
+        {
+            return !(smp::cpu_mode(cpu) & smp::cpu_mode_bkl_held);
         }
         return current_ != nullptr || atomic_depth_ == 0;
     }
@@ -598,7 +620,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         if (condition == nullptr)
         {
@@ -745,7 +767,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         if (try_lock(mutex))
         {
@@ -835,7 +857,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         const bool cancelled = cancel_timer(timer);
         while (running_timer_.load(std::memory_order_acquire) == &timer)
@@ -850,7 +872,7 @@ public:
         return cancelled;
     }
 
-    // Owner `owner`'s armed timers (the loader's liveness check).
+    // Count a callback until it returns, even after unlinking the timer.
     [[nodiscard]] usize armed_timers(u8 owner) const
     {
         usize count = 0;
@@ -859,7 +881,8 @@ public:
         {
             count += timer->owner == owner;
         }
-        return count;
+        const auto* running = running_timer_.load(std::memory_order_relaxed);
+        return count + (running && running->owner == owner);
     }
 
     // Sleeps `ns` nanoseconds at least.
@@ -867,7 +890,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         TaskWaitQueue none{};
         auto status = wait(none, [](void*) { return false; }, nullptr, WaitMode::uninterruptible, ns);
@@ -989,6 +1012,11 @@ public:
     // Waits until everything queued on `queue` before the call has run.
     Status flush(ModuleWorkQueue& queue)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
+
         struct Flush
         {
             ModuleWorkQueue* queue;
@@ -1031,6 +1059,10 @@ public:
     // been pending or running.
     Result<bool> flush_work(WorkItem& item)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         auto* queue = item.queue;
         if (queue == nullptr)
         {
@@ -1069,6 +1101,10 @@ public:
     // Removes a pending item (true) or waits for a running one (false).
     Result<bool> cancel_work_sync(WorkItem& item)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         auto* queue = item.queue;
         if (queue == nullptr)
         {
@@ -1206,6 +1242,10 @@ public:
 
     Result<bool> cancel_delayed_sync(DelayedWork& work)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         const bool was = cancel_delayed(work);
         if (auto status = cancel_timer_sync(work.timer); !status)
         {
@@ -1234,7 +1274,7 @@ public:
     {
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         const u64 target = rcu_.request_period();
 
@@ -1269,7 +1309,7 @@ public:
         }
         if (!wait_allowed(__func__))
         {
-            return Status::denied("cannot wait inside an RCU read-side section");
+            return Status::denied("cannot wait in this context");
         }
         const u64 target = rcu_.barrier_target();
 
@@ -1305,12 +1345,12 @@ public:
 private:
     bool wait_allowed(const char* site)
     {
-        if (rcu_.state.outside(smp::RcuCheck::block, site))
+        if (!rcu_.state.outside(smp::RcuCheck::block, site))
         {
-            return true;
+            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
+            return false;
         }
-        read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return smp::check_class_wait(site) && may_wait();
     }
 
     using TaskGuard = typename smp::FineLock<smp::LockRank::module_tasks>::Guard;
@@ -1489,7 +1529,10 @@ private:
 
     void switch_out(KernelTask& task)
     {
-        rcu_.state.outside(smp::RcuCheck::transition, "switch out kernel task");
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "switch out kernel task"))
+        {
+            __builtin_trap();
+        }
         ++task.switches;
         Switch::switch_to(task.context, runner_);
     }
@@ -1616,13 +1659,9 @@ private:
                 running_timer_.store(timer, std::memory_order_release);
             }
             ++atomic_depth_;
-#if defined(OK_LOCK_DEBUG)
             rcu_.state.local().callback = true;
-#endif
             timer->callback(timer);
-#if defined(OK_LOCK_DEBUG)
             rcu_.state.local().callback = false;
-#endif
             --atomic_depth_;
             {
                 TimerGuard guard(timers_lock_);

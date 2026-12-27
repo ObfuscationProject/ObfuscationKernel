@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ok/core/kernel_state.hpp"
 #include "ok/smp/cpu.hpp"
 
 #include <concepts>
@@ -51,8 +50,8 @@ struct alignas(64) RcuCpu
     std::array<std::atomic<uptr>, rcu_check_names.size()> counts{};
     std::atomic<const char*> first_site{};
     std::atomic<const char*> first_reader{};
-    bool callback{};
 #endif
+    bool callback{};
 };
 
 template <typename P>
@@ -186,45 +185,74 @@ struct RcuStall
     const char* checkpoint{};
 };
 
-struct RcuPlatform
+namespace detail
 {
-#if defined(OK_ARCH_SMP_START) || defined(OK_HOSTED_LOCK_MODEL)
-    static constexpr bool concurrent = true;
+// Standalone models and isolated probes can link without the task service.
+#if defined(OK_ISOLATED_EXECUTION_PROBE) || (!defined(OK_KERNEL_FREESTANDING) && !defined(OK_NATIVE_MODULE_BUILD))
+#define OK_RCU_HOOK __attribute__((weak))
 #else
-    static constexpr bool concurrent = false;
+#define OK_RCU_HOOK
 #endif
-    static CpuId cpu()
-    {
-        if constexpr (concurrent)
-        {
-            return current_cpu();
-        }
-        return 0;
-    }
+void rcu_checkpoint(const char* site = __builtin_FUNCTION()) OK_RCU_HOOK;
+[[nodiscard]] bool rcu_check(RcuCheck check, const char* site) OK_RCU_HOOK;
+[[nodiscard]] bool rcu_enter(RcuMode mode, const char* site = __builtin_FUNCTION()) OK_RCU_HOOK;
+void rcu_resume(const char* site = __builtin_FUNCTION()) OK_RCU_HOOK;
+#undef OK_RCU_HOOK
+} // namespace detail
 
-    static void kick();
-#if defined(OK_LOCK_DEBUG)
-    static u64 now_ns();
-    static void report_stall(const RcuStall& stall);
+#if defined(OK_ISOLATED_EXECUTION_PROBE) || (!defined(OK_KERNEL_FREESTANDING) && !defined(OK_NATIVE_MODULE_BUILD))
+inline void rcu_checkpoint(const char* site = __builtin_FUNCTION())
+{
+    if (detail::rcu_checkpoint)
+    {
+        detail::rcu_checkpoint(site);
+    }
+}
+
+[[nodiscard]] inline bool rcu_check(RcuCheck check, const char* site)
+{
+    return !detail::rcu_check || detail::rcu_check(check, site);
+}
+
+[[nodiscard]] inline bool rcu_enter(RcuMode mode, const char* site = __builtin_FUNCTION())
+{
+    return !detail::rcu_enter || detail::rcu_enter(mode, site);
+}
+
+inline void rcu_resume(const char* site = __builtin_FUNCTION())
+{
+    if (detail::rcu_resume)
+    {
+        detail::rcu_resume(site);
+    }
+}
+
+#else
+using detail::rcu_check;
+using detail::rcu_checkpoint;
+using detail::rcu_enter;
+using detail::rcu_resume;
 #endif
+
+inline void require_outside_reader(RcuCheck check, const char* site)
+{
+    if (!rcu_check(check, site))
+    {
+        __builtin_trap();
+    }
+}
+
+struct RcuDiagnostics
+{
+    std::array<uptr, rcu_check_names.size()> counts{};
+    const char* first_site{};
+    const char* first_reader{};
 };
 
-OK_KERNEL_STATE RcuState<RcuPlatform> rcu_state OK_KERNEL_STATE_INIT({});
-
-inline void rcu_checkpoint([[maybe_unused]] const char* site = __builtin_FUNCTION())
-{
-#if !defined(OK_NATIVE_MODULE_BUILD)
-    rcu_state.checkpoint(site);
+#if defined(OK_LOCK_DEBUG)
+[[nodiscard]] RcuDiagnostics rcu_diagnostics(CpuId cpu);
+#if defined(OK_ENABLE_TEST_POINTS)
+void reset_local_rcu_diagnostics();
 #endif
-}
-
-inline bool rcu_check([[maybe_unused]] RcuCheck check, [[maybe_unused]] const char* site)
-{
-#if defined(OK_LOCK_DEBUG) && !defined(OK_NATIVE_MODULE_BUILD)
-    return rcu_state.outside(check, site);
-#else
-    return true;
 #endif
-}
-
 } // namespace ok::smp

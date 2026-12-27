@@ -325,7 +325,10 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
 
 ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations)
 {
-    smp::rcu_check(smp::RcuCheck::block, __func__);
+    if (!smp::check_class_wait(__func__))
+    {
+        return ModuleFaultResult::bus_error;
+    }
     switch (module_page_fault(resources, address))
     {
         case PageFault::none:

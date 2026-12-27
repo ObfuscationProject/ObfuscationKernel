@@ -245,7 +245,7 @@ inline void local_tick() noexcept
 // that space.
 inline void begin_user(uptr root) noexcept
 {
-    rcu_check(RcuCheck::transition, "begin_user");
+    require_outside_reader(RcuCheck::transition, "begin_user");
     auto& record = cpu_record(current_cpu());
     record.user_root.store(root, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -347,7 +347,7 @@ public:
 // windows before, so it is not waited for either. Returns the CPUs waited for.
 inline u32 quiesce_root(uptr root) noexcept
 {
-    static_cast<void>(check_class_wait("quiesce_root under a spin lock"));
+    require_class_wait("quiesce_root under a spin lock");
     if (lock_debug_holds_above(current_cpu(), LockRank::mm))
     {
         detail::kernel_assert(&KernelCpu::depth_asserts, "quiesce_root above mm");

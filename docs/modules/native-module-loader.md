@@ -110,10 +110,10 @@ file in frames and releases them afterwards):
 The required modules are checked in step 2, from the file bytes.
 
 Any failure before `init` releases the frames and leaves no table entry. A
-failed `init` unwinds the module (devices it published are withdrawn,
-destructors run, dependencies dropped, frames released); the returned status
-keeps its code, and a message that pointed into the released module is
-replaced.
+failed `init` closes RCU submissions and checks callback ownership before
+unwinding. A clean unwind withdraws published devices, runs destructors,
+drops dependencies and releases frames. The returned status keeps its code
+and a message that pointed into the released module is replaced.
 
 The relocation engine (`src/core/module_elf.hpp`) is header-only and free of
 kernel state. The profile is a template argument (`Rules<A>`, `Profile<A>`):
@@ -161,17 +161,19 @@ type check. `unload(name)` is refused (`busy`) while:
 - a bound interrupt handler or handler context lies in its memory
   (`IrqRouter::handlers_within`).
 
-Otherwise it calls `exit` (absent: `denied`, the module stays loaded). An
-`exit` that fails leaves the module live. Something may still reach the
-module's memory, and so the module becomes `defunct` (its memory is never
-released and its name is never reused) when either of these is left after
-`exit` and its destructors:
+An absent `exit` returns `denied`. The module can drain callbacks during
+`exit`. If that call fails the module stays live and can still submit.
+Successful exit and failed initialization close the slot's RCU generation
+under the coordinator lock. An earlier submission is visible to cleanup.
+A later submission cannot reach the FIFO, even after slot reuse with a
+different generation.
 
-- a published device;
-- kernel memory charged to it (`module-services.md`).
-
-A clean exit is followed by the destructor tables, the release of its
-dependency references and its frames.
+An armed or running timer or a queued, ready or executing RCU callback
+makes the module `defunct` before destructors run. Its objects, code and
+frames remain live. Exit must also withdraw devices. Cleanup checks timers
+and callbacks again after destructors, along with memory, mappings and file
+ownership, before releasing dependency references and frames. A defunct
+entry retains its name and storage.
 
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.

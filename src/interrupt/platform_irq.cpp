@@ -280,7 +280,7 @@ void halt_until_interrupt()
     // The timer is CPU 0's tick and a secondary CPU's local tick.
     arm_idle_tick();
     asm volatile("dsb sy\nwfi" : : : "memory");
-    smp::rcu_state.resume();
+    smp::rcu_resume();
     const u32 acknowledge = PlatformIrqChip::claim();
     const u32 id = acknowledge & 0x3ff;
     if (id == PlatformIrqChip::spurious_id)
@@ -325,7 +325,7 @@ void halt_until_interrupt()
     const u64 deadline = Clint::time() + 100000;
     Clint::set_compare(deadline);
     asm volatile("csrw mie, %0\nwfi\ncsrw mie, zero" : : "r"(mie_mtie | mie_meie | mie_msie) : "memory");
-    smp::rcu_state.resume();
+    smp::rcu_resume();
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
     Clint::set_compare(~u64{0});
@@ -654,7 +654,7 @@ void lock_kernel_serving_interrupts()
         smp::bkl_lock();
         return;
     }
-    smp::rcu_check(smp::RcuCheck::block, "lock_kernel_serving_interrupts");
+    smp::require_class_wait("lock_kernel_serving_interrupts");
     if (smp::bkl_try_lock())
     {
         return;
@@ -727,13 +727,13 @@ bool wait_here(u32 waits)
     // spurious claim) halts again rather than returning with nothing to do.
     while (!self.woken.load(std::memory_order_relaxed))
     {
-        if (!smp::rcu_state.enter(smp::RcuMode::idle))
+        if (!smp::rcu_enter(smp::RcuMode::idle))
         {
             self.waiting_line.store(0, std::memory_order_relaxed);
             return false;
         }
         halt_until_interrupt();
-        smp::rcu_state.resume();
+        smp::rcu_resume();
     }
     self.waiting_line.store(0, std::memory_order_relaxed);
     return true;
@@ -742,7 +742,10 @@ bool wait_here(u32 waits)
 bool wait_device(u32 waits)
 {
     // A device wait never holds a spin lock (I2).
-    static_cast<void>(smp::check_class_wait("device wait under a spin lock"));
+    if (!smp::check_class_wait("device wait under a spin lock"))
+    {
+        return false;
+    }
     // A free syscall waits like a kernel-lock holder and drains its bottom
     // halves itself (WP7a).
     // Where device lines reach CPU 0 only, a secondary CPU waiting for a

@@ -279,6 +279,10 @@ public:
         {
             return Status{StatusCode::not_found, "irq line not bound"};
         }
+        if (!smp::check_class_wait("irq unbind waits for a running handler"))
+        {
+            return Status::denied("cannot unbind an IRQ in this context");
+        }
         auto result = Status::not_found("irq handler not bound to this line");
         auto& entry = lines_[line];
         {
@@ -624,7 +628,6 @@ private:
         {
             return;
         }
-        static_cast<void>(smp::check_class_wait("irq unbind waits for a running handler"));
         const smp::SpinningScope spinning;
         while (busy())
         {

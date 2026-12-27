@@ -117,6 +117,9 @@ alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 alignas(16) u8 secondary_interrupt_stacks[smp::max_cpus - 1][16 * 1024]{};
 alignas(16) u8 emergency_stacks[smp::max_cpus][8 * 1024]{};
+// NMIs and machine checks can arrive before SYSCALL switches stacks.
+alignas(16) u8 nmi_stacks[smp::max_cpus][8 * 1024]{};
+alignas(16) u8 machine_check_stacks[smp::max_cpus][8 * 1024]{};
 
 extern "C" void ok_x86_execution_enter(UserFrame*);
 extern "C" void ok_x86_syscall_entry();
@@ -290,6 +293,8 @@ void fill_descriptors(CpuLocal& cpu, uptr rsp0, uptr ist)
     cpu.gdt[6] = tss_address >> 32;
     cpu.tss.rsp[0] = rsp0;
     cpu.tss.ist[0] = ist;
+    cpu.tss.ist[1] = reinterpret_cast<uptr>(nmi_stacks[cpu.logical] + sizeof(nmi_stacks[0]));
+    cpu.tss.ist[2] = reinterpret_cast<uptr>(machine_check_stacks[cpu.logical] + sizeof(machine_check_stacks[0]));
     cpu.stack_top = rsp0;
 }
 
@@ -559,7 +564,7 @@ Status initialize()
     }
     for (usize i = 0; i < ioapic::vector_base + ioapic::max_lines; ++i)
     {
-        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : 0);
+        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0);
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_x86_trap_239));
     install_gate(lapic::ipi_vector, reinterpret_cast<uptr>(ok_x86_trap_240));
@@ -1247,7 +1252,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 {
-    ok::smp::rcu_state.resume();
+    ok::smp::rcu_resume();
     auto& cpu = this_cpu();
     auto& frame = *cpu.active_frame;
     for (usize i = 0; i < 15; ++i)
@@ -1287,15 +1292,20 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 // timer ends its interrupt wait, as an IPI does (receive_ipi()).
 extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
 {
-    ok::smp::rcu_state.resume();
-    if (platform_vector(saved->vector))
+    // Only maskable IRQs exclude both SWAPGS windows. Fault reporting
+    // uses the saved frame and raw serial I/O without consulting GS.
+    const auto vector = saved->vector;
+    if (platform_vector(vector))
     {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
+        ok::smp::rcu_resume();
+        complete_irq(vector, interrupt::TimerWake::idle);
         return;
     }
-    if (complete_local(saved->vector))
+    if (vector == lapic::timer_vector || vector == lapic::ipi_vector || vector == lapic::spurious_vector)
     {
-        if (saved->vector == lapic::timer_vector)
+        ok::smp::rcu_resume();
+        complete_local(vector);
+        if (vector == lapic::timer_vector)
         {
             ok_interrupt_wake();
         }

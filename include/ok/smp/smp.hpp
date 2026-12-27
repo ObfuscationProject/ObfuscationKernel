@@ -21,6 +21,7 @@ enum class CpuState : u8
     halted,
     // Hotplug: leaving at its next pass outside user code; then offline.
     stopping,
+    joining, // Validating identity and joining RCU.
 };
 
 enum class TopologyMode : u8

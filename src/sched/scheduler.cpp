@@ -1180,7 +1180,10 @@ bool SchedulerState::steal_eligible(ThreadHandle handle, smp::CpuId victim, smp:
 
 std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
 {
-    smp::rcu_check(smp::RcuCheck::transition, __func__);
+    if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
+    {
+        return std::nullopt;
+    }
     if (shutdown_admission_closed_ || cpu >= smp::max_cpus || !cpu_online(cpu) || cpu_slots_[cpu].occupied())
     {
         return std::nullopt;
@@ -1405,7 +1408,7 @@ bool SchedulerState::probe_parked(ProcessControlBlock& process, ThreadControlBlo
 
 void SchedulerState::settle_park(smp::CpuId cpu, WaitClass wait_class, bool probe)
 {
-    smp::rcu_check(smp::RcuCheck::transition, __func__);
+    smp::require_outside_reader(smp::RcuCheck::transition, __func__);
     if (cpu >= smp::max_cpus)
     {
         return;
@@ -1662,7 +1665,7 @@ void SchedulerState::forget_queued_locked(ProcessSlot& slot, ThreadControlBlock&
 
 void SchedulerState::vacate_cpu_slot(usize cpu)
 {
-    smp::rcu_check(smp::RcuCheck::transition, __func__);
+    smp::require_outside_reader(smp::RcuCheck::transition, __func__);
     auto& current = cpu_slots_[cpu];
     auto* process = current.process;
     auto* thread = current.thread;
