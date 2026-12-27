@@ -55,6 +55,29 @@ variants. The current x86 boot image uses polling for the early keyboard path;
 the mode field is already part of `KernelConfig` so interrupt-backed drivers can
 be enabled without changing the generic kernel entry.
 
+## PCI attachment
+
+The kernel serializes each bus 0 configuration operation, including a masked
+read-modify-write. The caller owns exclusion across a whole attachment.
+Use aligned dword offsets below 256 and CPU-order values. At offset 4,
+`pci_config_update` clears the status half of the value before applying
+the masks. Keep status bits zero in command writes to preserve latched events.
+
+`pci_driver_slot` supplies a candidate one-MiB bus window, or zero if none
+exists. The PC profiles also offer a spare. The address grants no ownership
+and proves no BAR size. Distribution drivers must check foreign decoders
+without writing them. For a nonzero firmware BAR, its alignment bounds its
+possible extent even when it starts in its own slot. Only a known placement
+whose size was checked can rely on the slot limit.
+
+Before moving any BAR, save the command and every BAR dword the probe
+may change, including high halves. Disable I/O, memory decoding and bus
+mastering for BAR writes. On a failed attachment before DMA ownership,
+discard tentative mappings and restore those BARs with decoding disabled,
+then restore the command last. The LoongArch rescue input probe uses its
+board's separate fixed mappings and rolls back on capability, device kind
+or queue setup failure. It never reconfigures a slot it already claimed.
+
 ## Driver ABI
 
 `include/ok/driver/abi.hpp` defines the current native driver ABI used by

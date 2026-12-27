@@ -1517,7 +1517,7 @@ static void check_rescue_reset()
 {
     using namespace driver::qemu_virt;
     VirtioInputDevice absent;
-    VirtioPciInputDevice<0, 0> missing;
+    VirtioPciInputDevice<0> missing;
     CHECK(absent.shutdown(false) && absent.shutdown(true) && missing.shutdown(true));
 
     struct Input

@@ -32,18 +32,27 @@ public:
             {
                 continue;
             }
-            configure_bars(slot);
-            if (!load_caps(slot) || !matches_kind(kind))
+            const auto original = configure_bars(slot);
+            const bool matched = load_caps(slot) && matches_kind(kind);
+            if (matched && setup_queue())
             {
-                continue;
-            }
-            slot_ = slot;
-            ready_ = setup_queue();
-            if (ready_)
-            {
+                slot_ = slot;
+                ready_ = true;
                 claimed_slots_ |= u32{1} << slot;
+                return true;
             }
-            return ready_;
+            // All setup failures precede queue publication.
+            if (matched)
+            {
+                mmio8(common_cfg_ + common_device_status) = 0;
+            }
+            write_bars(slot, original);
+            common_cfg_ = notify_cfg_ = isr_cfg_ = device_cfg_ = 0;
+            notify_multiplier_ = 0;
+            if (matched)
+            {
+                return false;
+            }
         }
         return false;
     }
@@ -133,6 +142,8 @@ private:
     static constexpr u16 pci_bar1 = 0x14;
     static constexpr u16 pci_bar4 = 0x20;
     static constexpr u16 pci_bar5 = 0x24;
+    static constexpr u16 pci_command_io = 1u;
+    static constexpr u16 pci_command_intx_disable = 1u << 10;
     static constexpr u16 pci_command_memory = 1u << 1;
     static constexpr u16 pci_command_bus_master = 1u << 2;
     static constexpr u32 pci_status_capability_list = 1u << 20;
@@ -240,15 +251,41 @@ private:
         return 0;
     }
 
-    static void configure_bars(u8 slot)
+    struct BarConfiguration
+    {
+        u32 command, bar0, bar1, bar4, bar5;
+    };
+
+    static void write_bars(u8 slot, const BarConfiguration& bars)
     {
         const arch::PciFunction function{slot, 0};
-        arch::pci_config_write(function, pci_bar0, 0);
-        arch::pci_config_write(function, pci_bar1, static_cast<u32>(assigned_bar_base(slot, 1)));
-        arch::pci_config_write(function, pci_bar4, static_cast<u32>(assigned_bar_base(slot, 4)));
-        arch::pci_config_write(function, pci_bar5, 0);
-        // Zeroes in the status half leave latched events alone.
-        arch::pci_config_write(function, pci_command, pci_command_memory | pci_command_bus_master);
+        constexpr u32 decode = pci_command_io | pci_command_memory | pci_command_bus_master;
+        arch::pci_config_write(function, pci_command, bars.command & ~decode);
+        arch::pci_config_write(function, pci_bar0, bars.bar0);
+        arch::pci_config_write(function, pci_bar1, bars.bar1);
+        arch::pci_config_write(function, pci_bar4, bars.bar4);
+        arch::pci_config_write(function, pci_bar5, bars.bar5);
+        arch::pci_config_write(function, pci_command, bars.command);
+    }
+
+    static BarConfiguration configure_bars(u8 slot)
+    {
+        const arch::PciFunction function{slot, 0};
+        // Never echo write-one-to-clear status bits.
+        const BarConfiguration original{
+            arch::pci_config_read(function, pci_command) & 0xffffu,
+            arch::pci_config_read(function, pci_bar0),
+            arch::pci_config_read(function, pci_bar1),
+            arch::pci_config_read(function, pci_bar4),
+            arch::pci_config_read(function, pci_bar5)
+        };
+        const u32 command = (original.command & ~(pci_command_io | pci_command_intx_disable)) | pci_command_memory
+                            | pci_command_bus_master;
+        write_bars(
+            slot,
+            {command, 0, static_cast<u32>(assigned_bar_base(slot, 1)), static_cast<u32>(assigned_bar_base(slot, 4)), 0}
+        );
+        return original;
     }
 
     static u32 cap_read32(u8 slot, u8 cap, u8 offset)
