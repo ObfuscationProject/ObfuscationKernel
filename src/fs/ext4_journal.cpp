@@ -15,6 +15,7 @@
 
 #include "ext4/checksum.hpp"
 #include "ext4/latch.hpp"
+#include "ext4/metadata_cache.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "split_sync.hpp"
@@ -769,6 +770,7 @@ Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
 
 void Ext4FileSystem::journal_abort()
 {
+    static_cast<void>(nodes_[0].cache_.clear());
     transaction_count_ = 0;
     undo_count_ = undo_base_ = 0;
     undo_overflow_ = false;
@@ -869,6 +871,7 @@ void Ext4FileSystem::undo_abort()
 
 Status Ext4FileSystem::transaction_forget(u32 block)
 {
+    MetadataCache::forget(nodes_[0].cache_, block);
     const auto slot = transaction_slot(block);
     if (slot >= transaction_count_)
     {

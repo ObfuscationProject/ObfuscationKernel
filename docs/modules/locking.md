@@ -335,6 +335,15 @@ CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints
 releases the gate with the transaction frozen. An arriving operation can
 finish that generation synchronously before touching the buffers.
 
+The clean metadata tags and images share the per-mount `fs_provider`
+gate (18) with transaction lookup, staging, forget and checkpoint. No
+tag or page pointer escapes a gate hold. The root directory owns these
+pages for the mount lifetime. Reclaim follows `fs_provider` → `slab` (72)
+→ `frame` (74), or takes `frame` directly under the gate. Allocator locks
+are released before device I/O. Neither the allocator nor the identity
+lock calls back into the metadata cache. Readers cannot pass a pending
+checkpoint to inspect old home blocks.
+
 At the end of each operation or checkpoint step the gate holder copies
 the durable report, journal sequence, staged block count and cache state
 under `identity_lock_` before releasing the gate. `durable_report()` takes

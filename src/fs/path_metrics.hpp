@@ -1,15 +1,16 @@
 #pragma once
 
-// Single-threaded hosted workload only.
+// Per-thread counters for hosted workloads only.
 #ifdef OK_HOST_PATH_METRICS
 namespace ok::fs
 {
 struct PathMetrics
 {
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
+    unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
 };
 
-inline PathMetrics path_metrics;
+inline thread_local PathMetrics path_metrics;
 } // namespace ok::fs
 
 #define OK_PATH_COUNT(field) (++::ok::fs::path_metrics.field)

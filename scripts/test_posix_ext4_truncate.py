@@ -57,7 +57,8 @@ def main():
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
                   if args.sanitize else []),
-                "-DOK_HOST_PATH_METRICS", f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
+                "-pthread", "-DOK_HOSTED_LOCK_MODEL", "-DOK_HOST_PATH_METRICS",
+                f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
                 *(str(root / source) for source in SOURCES),
                 str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(executable),
             ], check=True)

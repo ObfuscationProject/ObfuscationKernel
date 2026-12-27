@@ -1,6 +1,7 @@
 #include "ext4/checksum.hpp"
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
+#include "ext4/metadata_cache.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
@@ -12,6 +13,8 @@ namespace ok::fs
 {
 namespace
 {
+using ext4_detail::MetadataCache;
+
 u16 r16(const std::byte* p)
 {
     return std::to_integer<u16>(p[0]) | (std::to_integer<u16>(p[1]) << 8);
@@ -275,6 +278,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
             journal_abort();
         }
         undo_active_ = false;
+        if (failed_ || !status)
+        {
+            static_cast<void>(nodes_[0].cache_.clear());
+        }
         smp::ScopedSpinLock guard(identity_lock_);
         if (!status)
         {
@@ -1064,6 +1071,7 @@ Status Ext4FileSystem::freeze_clean()
                 return status;
             }
             writable_ = false;
+            static_cast<void>(nodes_[0].cache_.clear());
             report_.frozen = true;
             return Status::success();
         }
@@ -1086,6 +1094,8 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
+            // Reclaim even on a quiet mount.
+            MetadataCache::reclaim(nodes_[0].cache_, cache_memory_);
             clock_ns_ = now_ns;
             clock_known_ = true;
             // Access times alone (batch_finish) wait for the next real commit.
@@ -1521,6 +1531,7 @@ Status Ext4FileSystem::read_block(u32 block, Block& out) const
 
 Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
 {
+    MetadataCache::forget(nodes_[0].cache_, block);
     if (!durable())
     {
         return write_block(block, data);
@@ -1548,6 +1559,7 @@ Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
 
 Status Ext4FileSystem::write_block(u32 block, const Block& data)
 {
+    MetadataCache::forget(nodes_[0].cache_, block);
     if (durable())
     {
         if (failed_)
@@ -1665,7 +1677,27 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
     Block buffer{};
     const auto table = group_layout_[group].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
-    if (auto status = read_block(table + offset / block_size_, buffer); !status.ok())
+    const auto block = table + offset / block_size_;
+    const auto within = offset % block_size_;
+    MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+    if (auto status = cache.read(
+            {block, MetadataCache::Kind::table},
+            1u << (within / inode_size_),
+            {buffer.data(), block_size_},
+            failed_ || report_.frozen || checkpoint_.phase != Phase::idle
+                || transaction_slot(block) < transaction_count_,
+            [&] { return read_block(block, buffer); },
+            [&]() -> Status
+            {
+                if (metadata_csum_
+                    && !ext4_detail::inode_checksum_valid(csum_seed_, ino, buffer.data() + within, inode_size_))
+                {
+                    return Status::io_error("ext4 inode checksum mismatch");
+                }
+                return {};
+            }
+        );
+        !status)
     {
         return status;
     }
@@ -1673,10 +1705,6 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
     for (usize i = 0; i < inode_size_; ++i)
     {
         out[i] = buffer[offset % block_size_ + i];
-    }
-    if (metadata_csum_ && !ext4_detail::inode_checksum_valid(csum_seed_, ino, out.data(), inode_size_))
-    {
-        return Status::io_error("ext4 inode checksum mismatch");
     }
     if (r32(out.data() + 108))
     {
@@ -1789,19 +1817,33 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
             return io_status(corrupt());
         }
         expected_depth = depth - 1;
-        if (auto status = read_block(next, tree); !status.ok())
+        MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+        if (auto status = cache.read(
+                {next, MetadataCache::Kind::extent, owner, r32(node.data() + 100)},
+                1,
+                {tree.data(), block_size_},
+                !owner || failed_ || report_.frozen || checkpoint_.phase != Phase::idle
+                    || transaction_slot(next) < transaction_count_,
+                [&] { return read_block(next, tree); },
+                [&]() -> Status
+                {
+                    const auto* h = tree.data();
+                    if (owner && metadata_csum_
+                        && (r16(h + 4) > (block_size_ - 12) / 12
+                            || ext4_detail::extent_block_checksum(inode_seed_of(owner, node), h)
+                                   != r32(h + ext4_detail::extent_tail_offset(h))))
+                    {
+                        return Status::io_error("ext4 extent block checksum mismatch");
+                    }
+                    return {};
+                }
+            );
+            !status)
         {
             return status;
         }
         header = tree.data();
         available = block_size_;
-        if (owner && metadata_csum_
-            && (r16(header + 4) > (block_size_ - 12) / 12
-                || ext4_detail::extent_block_checksum(inode_seed_of(owner, node), header)
-                       != r32(header + ext4_detail::extent_tail_offset(header))))
-        {
-            return Status::io_error("ext4 extent block checksum mismatch");
-        }
     }
     return io_status(corrupt());
 }
@@ -2178,7 +2220,8 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
             {
                 continue;
             }
-            if ((is_inode && (flags & 1u)) || (!is_inode && (flags & 2u)))
+            const bool uninitialized = flags & (is_inode ? 1u : 2u);
+            if (uninitialized)
             {
                 if (auto status = initialize_group(group, is_inode); !status)
                 {
@@ -2186,7 +2229,26 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 }
             }
             const auto bitmap = is_inode ? group_layout_[group].inode_bitmap : group_layout_[group].block_bitmap;
-            if (auto status = read_block(bitmap, buffer); !status.ok())
+            // A synthesized bitmap has no checksum in the old descriptor.
+            const ext4_detail::BitmapChecksum checksum(d, is_inode, desc_size_, metadata_csum_ && !uninitialized);
+            MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+            if (auto status = cache.read(
+                    {bitmap,
+                     is_inode ? MetadataCache::Kind::inode_bitmap : MetadataCache::Kind::block_bitmap,
+                     group,
+                     checksum.expected},
+                    1,
+                    {buffer.data(), block_size_},
+                    failed_ || report_.frozen || checkpoint_.phase != Phase::idle
+                        || transaction_slot(bitmap) < transaction_count_,
+                    [&] { return read_block(bitmap, buffer); },
+                    [&]() -> Status
+                    {
+                        return checksum
+                            .verify(csum_seed_, buffer.data(), (is_inode ? inodes_per_group_ : blocks_per_group_) / 8);
+                    }
+                );
+                !status)
             {
                 return status;
             }
@@ -2323,7 +2385,26 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
             return io_status(corrupt());
         }
         const auto bitmap = is_inode ? group_layout_[group].inode_bitmap : group_layout_[group].block_bitmap;
-        if (auto status = read_block(bitmap, buffer); !status.ok())
+        const ext4_detail::BitmapChecksum
+            checksum(buffer.data() + descriptor_offset(group), is_inode, desc_size_, metadata_csum_);
+        MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+        if (auto status = cache.read(
+                {bitmap,
+                 is_inode ? MetadataCache::Kind::inode_bitmap : MetadataCache::Kind::block_bitmap,
+                 group,
+                 checksum.expected},
+                1,
+                {buffer.data(), block_size_},
+                failed_ || report_.frozen || checkpoint_.phase != Phase::idle
+                    || transaction_slot(bitmap) < transaction_count_,
+                [&] { return read_block(bitmap, buffer); },
+                [&]() -> Status
+                {
+                    return checksum
+                        .verify(csum_seed_, buffer.data(), (is_inode ? inodes_per_group_ : blocks_per_group_) / 8);
+                }
+            );
+            !status)
         {
             return status;
         }
@@ -2396,7 +2477,21 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
     {
         return io_status(corrupt());
     }
-    if (auto status = read_block(physical.value(), out); !status.ok())
+    MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+    if (auto status = cache.read(
+            {physical.value(),
+             MetadataCache::Kind::directory,
+             ino,
+             r32(directory.data() + 100),
+             (r32(directory.data() + 32) & index_flag) | (logical == 0)},
+            1,
+            {out.data(), block_size_},
+            failed_ || report_.frozen || checkpoint_.phase != Phase::idle
+                || transaction_slot(physical.value()) < transaction_count_,
+            [&] { return read_block(physical.value(), out); },
+            [&]() -> Status { return durable() ? verify_directory_block(ino, directory, logical, out) : Status{}; }
+        );
+        !status)
     {
         return status;
     }
@@ -2419,10 +2514,6 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
     if (!info.root && !info.skip)
     {
         info.end = directory_end();
-    }
-    if (auto status = verify_directory_block(ino, directory, logical, out); !status)
-    {
-        return status;
     }
     return info;
 }

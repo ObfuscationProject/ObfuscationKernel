@@ -39,6 +39,154 @@ void start_reads(posix::PosixService& service)
     }
 }
 
+// Leave the allocator below its low watermark until housekeeping runs.
+void pressure(fs::Ext4FileSystem& volume, memory::MemoryManager& manager)
+{
+    auto& frames = manager.frames();
+    const auto before = frames.free_frames();
+    auto cached = volume.durable_report().cached_pages;
+    CHECK(cached > 1);
+    std::vector<memory::PhysicalFrame> held;
+    while (frames.free_frames() > frames.total_frames() / 64)
+    {
+        auto frame = frames.allocate();
+        CHECK(frame);
+        held.push_back(frame.value());
+    }
+    CHECK(volume.commit_due(1));
+    for (auto frame : held)
+    {
+        CHECK(frames.release(frame));
+    }
+    CHECK(volume.durable_report().cached_pages == 1);
+    CHECK(frames.free_frames() >= before + cached - 1);
+    std::printf(
+        "pressure released %u charged pages, %zu frames including index storage\n",
+        cached - 1,
+        frames.free_frames() - before
+    );
+}
+
+void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManager& manager, fs::VirtualFileSystem& vfs)
+{
+    auto* root = volume.root();
+    disk.disarm();
+    CHECK(root->query_metadata());
+    // Fail directory allocation after staging its inode, then retry it.
+    const auto descriptor = [&](usize offset)
+    {
+        u32 block{};
+        for (usize i = 0; i < 4; ++i)
+        {
+            block |= std::to_integer<u32>(disk.bytes[4096 + offset + i]) << (8 * i);
+        }
+        CHECK(block && block < disk.bytes.size() / 4096);
+        return block * 4096;
+    };
+    for (usize offset : {4u, 0u})
+    {
+        auto& bitmap = disk.bytes[descriptor(offset) + 32];
+        bitmap ^= std::byte{1};
+        CHECK(root->create("bad", fs::NodeType::directory).code() == StatusCode::io_error);
+        bitmap ^= std::byte{1};
+        CHECK(!volume.durable_report().staged_blocks && !vfs.lookup("/bad"));
+    }
+    CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
+    CHECK(root->remove("bad", true) && volume.sync());
+
+    CHECK(vfs.create("/sparse", fs::NodeType::regular));
+    auto sparse = vfs.resolve({}, "/sparse");
+    CHECK(sparse);
+    auto* node = sparse.value().node();
+    for (usize i = 0; i < 6; ++i)
+    {
+        CHECK(node->write(i * 8192, bytes("x")));
+    }
+    CHECK(volume.sync());
+    // Different holes miss the file page cache but share an extent leaf.
+    disk.arm();
+    CHECK(node->read(4096, 1) && disk.trace.size() >= 2);
+    disk.arm();
+    fs::path_metrics = {};
+    CHECK(node->read(12288, 1) && disk.trace.empty() && fs::path_metrics.hits >= 2);
+    disk.disarm();
+    CHECK(sparse.value().release() && vfs.unlink("/sparse") && volume.sync());
+    CHECK(vfs.create("/change", fs::NodeType::regular));
+    CHECK(volume.durable_report().staged_blocks);
+    CHECK(vfs.lookup("/change"));
+    CHECK(vfs.rename("/change", "/changed"));
+    CHECK(!vfs.lookup("/change") && vfs.lookup("/changed"));
+    CHECK(volume.sync() && !vfs.lookup("/change") && vfs.lookup("/changed"));
+    CHECK(vfs.unlink("/changed") && volume.sync() && !vfs.lookup("/changed"));
+    for (int i = 0; i < 20; ++i)
+    {
+        CHECK(vfs.create("/dir" + std::to_string(i), fs::NodeType::directory));
+    }
+    CHECK(volume.sync());
+    fs::path_metrics = {};
+    for (int i = 0; i < 20; ++i)
+    {
+        CHECK(!vfs.lookup("/dir" + std::to_string(i) + "/none"));
+    }
+    CHECK(
+        fs::path_metrics.evictions && volume.durable_report().cached_pages == 1 + manager.frames().total_frames() / 1024
+    );
+    std::printf(
+        "peak metadata pages=%u evictions=%u\n",
+        volume.durable_report().cached_pages - 1,
+        fs::path_metrics.evictions
+    );
+
+    // Host threads stand in for distinct gate owners.
+    auto reader = [&]
+    {
+        smp::ScopedHostedCpu cpu(1);
+        for (int i = 0; i < 128; ++i)
+        {
+            auto child = root->lookup_child_retained("run");
+            CHECK(child && child.value()->query_metadata() && child.value()->release());
+        }
+    };
+    std::thread peer(reader);
+    for (int i = 0; i < 32; ++i)
+    {
+        CHECK(root->create("race", fs::NodeType::regular));
+        CHECK(root->remove("race", false));
+    }
+    peer.join();
+    CHECK(volume.sync());
+    auto covered = root->lookup_child_retained("run");
+    CHECK(covered);
+    auto info = covered.value()->query_metadata();
+    CHECK(info && info.value().attributes.inode <= 16);
+    pressure(volume, manager);
+    disk.arm();
+    auto child = root->lookup_child_retained("bin");
+    CHECK(child && child.value()->release() && disk.trace.size() == 2);
+    const usize table = disk.trace[0].first * 512;
+    const usize directory = disk.trace[1].first * 512;
+    pressure(volume, manager);
+    // Warming inode 2 must not certify the covered inode in the same block.
+    auto& bad = disk.bytes[table + (info.value().attributes.inode - 1) * 256 + 4];
+    bad ^= std::byte{1};
+    disk.arm();
+    CHECK(root->query_metadata());
+    CHECK(covered.value()->query_metadata().status().code() == StatusCode::io_error);
+    CHECK(disk.trace.size() == 1);
+    bad ^= std::byte{1};
+    CHECK(covered.value()->query_metadata() && disk.trace.size() == 2 && covered.value()->release());
+    disk.bytes[directory + 4095] ^= std::byte{1};
+    CHECK(root->lookup_child_retained("bin").status().code() == StatusCode::io_error);
+    disk.bytes[directory + 4095] ^= std::byte{1};
+    disk.arm();
+    child = root->lookup_child_retained("bin");
+    CHECK(child && child.value()->release() && disk.trace.size() == 1);
+    pressure(volume, manager);
+    disk.arm(2);
+    CHECK(root->lookup_child_retained("bin").status().code() == StatusCode::io_error && disk.triggered);
+    CHECK(volume.durable_report().cached_pages == 1 && !volume.sync());
+}
+
 void path_walks(const Bytes& image, bool mounted)
 {
     alignas(4096) static std::array<std::byte, 64 * 1024 * 1024> ram;
@@ -123,6 +271,8 @@ void path_walks(const Bytes& image, bool mounted)
         elf[128] = std::byte{0xc3};
         CHECK(service.write(fd.value(), elf) && service.close(fd.value()));
         CHECK(volume->sync());
+        CHECK(volume->root()->query_metadata());
+        pressure(*volume, manager);
     }
     std::set<u64> blocks;
     auto count = [&]
@@ -158,6 +308,10 @@ void path_walks(const Bytes& image, bool mounted)
             auto unlink = count();
             if (!round)
             {
+                if (mounted && !relative)
+                {
+                    CHECK(open == 2 && !rename && !unlink);
+                }
                 continue;
             }
             auto m = fs::path_metrics;
@@ -179,7 +333,16 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             const bool prefix = mounted && !relative;
-            CHECK(open == (prefix ? 4 : 0) && rename == (prefix ? 4 : 0) && unlink == (prefix ? 4 : 0));
+            std::printf(
+                "metadata=%u hits=%u evictions=%u crc=%u pages=%u\n",
+                m.metadata,
+                m.hits,
+                m.evictions,
+                m.crc_bytes,
+                volume->durable_report().cached_pages
+            );
+            CHECK(!open && !rename && !unlink);
+            CHECK(m.metadata == (prefix ? 12 : 0) && m.hits == m.metadata && !m.crc_bytes);
             CHECK(m.searches == (relative ? 3 : 12) && m.crossings == (relative ? 0 : 3));
             CHECK(m.walks == 3 && !m.sweeps && !m.parents && m.operations == (prefix ? 9 : 0));
         }
@@ -208,13 +371,27 @@ void path_walks(const Bytes& image, bool mounted)
     for (int round = 0; round < 2; ++round)
     {
         disk.arm();
+        fs::path_metrics = {};
         auto file = service.open("/a/b/c/d/e/file", posix::o_RDONLY);
         CHECK(file && service.close(file.value()));
         auto deep = count();
         disk.arm();
         start_reads(service);
         auto start = count();
-        CHECK(deep == 25 && start == 21);
+        auto m = fs::path_metrics;
+        std::printf(
+            "metadata=%u hits=%u evictions=%u crc=%u pages=%u\n",
+            m.metadata,
+            m.hits,
+            m.evictions,
+            m.crc_bytes,
+            volume->durable_report().cached_pages
+        );
+        if (round)
+        {
+            CHECK(!deep && !start && m.hits == 46 && !m.crc_bytes);
+        }
         std::printf("round=%d deep=%zu start=%zu\n", round, deep, start);
     }
+    cache_contract(disk, *volume, manager, vfs);
 }
