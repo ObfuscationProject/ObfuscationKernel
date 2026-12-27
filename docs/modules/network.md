@@ -60,14 +60,20 @@ Layers:
   wake poll waiters even when the NIC has no transmit credit. Only output
   watches link the shared transmit-credit channel. Link failure wakes
   all socket polls and blocked receivers.
-- The 16 UDP sockets share 64 datagram slots. Each socket retains two
+- By default the 16 UDP sockets share 64 datagram slots. Each socket retains two
   guaranteed slots (the SDK queue capacity) and can hold eight in total
   (11,776 payload bytes reported by SO_RCVBUF). Of 32 extra slots, up to
   16 are charged to one opening effective UID across both families and
   personalities. Consume and last close return the charges. Exhaustion
-  drops the incoming datagram. Payload storage totals 94,208 bytes.
-  Including metadata the whole service takes 98,728 bytes on hosted
-  x86-64. Alignment and pointer widths depend on the profile.
+  drops the incoming datagram. The kernel embeds the pool even at rest.
+  The extra 32 slots cost 46 KiB of permanent payload storage (94,208
+  bytes total, up from 47,104), plus metadata. Closing every socket
+  leaves that memory allocated.
+  For small-memory images configure xmake with `--small_udp_pool=y`.
+  This removes the extra slots and keeps two per socket (2,944 bytes
+  reported by SO_RCVBUF). Use the matching SDK. Including metadata the
+  service takes 98,728 bytes by default or 50,568 with the smaller pool
+  on hosted x86-64. Alignment and pointer widths depend on the profile.
 - UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux

@@ -106,8 +106,13 @@ class NativeUdpService final
 public:
     static constexpr usize socket_capacity = 16;
     // Two slots per socket are guaranteed even when the burst pool is full.
-    static constexpr usize queue_capacity = 2, burst_capacity = 8;
+    static constexpr usize queue_capacity = 2;
+#ifdef OK_SMALL_UDP_POOL
+    static constexpr usize burst_capacity = queue_capacity, shared_slots = 0, user_slots = 0;
+#else
+    static constexpr usize burst_capacity = 8;
     static constexpr usize shared_slots = 32, user_slots = 16;
+#endif
     static constexpr usize datagrams = socket_capacity * queue_capacity + shared_slots;
     static constexpr usize datagram_capacity = 1472;
     static constexpr usize frame_capacity = 1514;

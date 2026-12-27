@@ -265,7 +265,7 @@ void queue_and_wire()
         CHECK(ingress(service, 40000, 40002).value().kind == NativeUdpFrameKind::udp_queued);
     }
     const auto full = service.readiness(endpoint).value();
-    CHECK(full.queued_datagrams == 8);
+    CHECK(full.queued_datagrams == NativeUdpService::burst_capacity);
     const auto drops = service.dropped_frames();
     CHECK(ingress(service, 40000, 40003).value().kind == NativeUdpFrameKind::dropped);
     CHECK(ingress(service, 40000, 40002).value().kind == NativeUdpFrameKind::dropped);

@@ -81,7 +81,7 @@ void bursts()
     for (usize left = 65536; left;)
     {
         usize count{};
-        while (count < 8 && left)
+        while (count < udp.burst_capacity && left)
         {
             const usize n = left < body.size() ? left : body.size();
             body[0] = std::byte{static_cast<u8>(7 - count)};
@@ -111,6 +111,17 @@ void bursts()
         }
         CHECK(udp.deliver(data).value().kind == Kind::dropped);
     };
+#ifdef OK_SMALL_UDP_POOL
+    CHECK(sizeof(udp) < 52 * 1024 && udp.datagrams == 32 && udp.burst_capacity == 2);
+    fill(9000, 2);
+    for (u16 i = 1; i < 16; ++i)
+    {
+        open(1, 9000 + i);
+        fill(9000 + i, 2);
+    }
+    CHECK(udp.consume(first));
+    fill(9000, 1);
+#else
     fill(9000, 8);
     for (u16 i = 1; i < 16; ++i)
     {
@@ -127,6 +138,7 @@ void bursts()
     CHECK(!udp.take_changed([](u32) {}));
     fill(9002, 1);
     fill(9006, 4);
+#endif
 }
 
 void ipv6_sockets()
