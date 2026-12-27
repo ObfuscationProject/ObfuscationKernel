@@ -62,14 +62,17 @@ void take_text(const char (&source)[OK_WINDOW_TEXT_CAPACITY], Text& text)
     }
 }
 
+// Printable ASCII; spaces only among the parameters, after the first semicolon.
 bool valid_type(const char (&source)[OK_WINDOW_TYPE_CAPACITY])
 {
     usize size = 0;
-    while (size < OK_WINDOW_TYPE_CAPACITY && source[size] > ' ' && source[size] <= '~')
+    bool parameters = false;
+    while (size < OK_WINDOW_TYPE_CAPACITY && source[size] >= (parameters ? ' ' : '!') && source[size] <= '~')
     {
+        parameters |= size && source[size] == ';';
         ++size;
     }
-    return size && size < OK_WINDOW_TYPE_CAPACITY && !source[size];
+    return size && size < OK_WINDOW_TYPE_CAPACITY && !source[size] && source[size - 1] != ' ' && source[0] != ';';
 }
 
 bool edge(u32 value)

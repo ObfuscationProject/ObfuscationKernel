@@ -265,7 +265,8 @@ struct ok_window_clipboard
     uint32_t item;   /* SET: 0; GET: ignored; out: the item's number, 0 when there never was one */
     uint64_t data;   /* the address of the bytes, 0 with length 0 */
     uint32_t reserved[2];
-    char type[OK_WINDOW_TYPE_CAPACITY]; /* a media type: printable ASCII with a zero; GET: out */
+    char type[OK_WINDOW_TYPE_CAPACITY]; /* a media type: printable ASCII with a zero,
+                                         * spaces only after the first ';'; GET: out */
 };
 
 /* One window of the scene that has a picture and is not hidden. */

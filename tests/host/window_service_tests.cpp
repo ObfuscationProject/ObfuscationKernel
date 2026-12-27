@@ -2001,7 +2001,11 @@ void clipboard()
     CHECK(code(set(desk.other, item(OK_WINDOW_MAX_CLIPBOARD + 1, serial))) == StatusCode::invalid_argument);
     CHECK(code(set(desk.manager, item(5, serial))) == StatusCode::permission);
     CHECK(code(set(desk.other, item(5, serial, ""))) == StatusCode::invalid_argument);
-    CHECK(code(set(desk.other, item(5, serial, "text plain"))) == StatusCode::invalid_argument);
+    for (const char* wrong :
+         {"text plain", " text/plain", "text/plain ", "text/plain; ", "; charset=utf-8", "a/b;\tc=d"})
+    {
+        CHECK(code(set(desk.other, item(5, serial, wrong))) == StatusCode::invalid_argument);
+    }
     CHECK(
         code(set(desk.other, item(5, serial, std::string(OK_WINDOW_TYPE_CAPACITY, 'a'))))
         == StatusCode::invalid_argument
@@ -2009,7 +2013,7 @@ void clipboard()
     CHECK(service.pages() == before && get(desk.other).first.item == 0);
     auto stale = item(0, serial);
     CHECK(service.prepare_clipboard(desk.other, stale, nullptr) && stale.item == 1);
-    CHECK(set(desk.other, item(5000, serial, "text/html")) && service.pages() == before + 3);
+    CHECK(set(desk.other, item(5000, serial, "text/html; charset=utf-8")) && service.pages() == before + 3);
     Retired retired{};
     auto clear = item(0, serial);
     CHECK(code(service.set_clipboard(desk.other, clear, nullptr, retired, stale.item)) == StatusCode::busy);
@@ -2026,7 +2030,9 @@ void clipboard()
     CHECK(service.focused()->number == mine && service.readable(desk.program));
     CHECK(told(desk.program) == 1 && told(desk.program) == 0);
     auto [first, pages] = get(desk.program);
-    CHECK(first.length == 5000 && first.item == 1 && std::string_view(first.type) == "text/html" && pages);
+    CHECK(
+        first.length == 5000 && first.item == 1 && std::string_view(first.type) == "text/html; charset=utf-8" && pages
+    );
 
     // A reader keeps its item while another replaces it, and past the desktop.
     desk.press(30);
