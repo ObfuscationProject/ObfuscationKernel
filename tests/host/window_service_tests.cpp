@@ -2319,6 +2319,48 @@ void random_requests(u32 seed)
         CHECK(state.pointer_x() == 799 && state.pointer_y() == 0);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 100, 100);
+        desk.go(98, 150);
+        desk.press(left_button);
+        const auto delta = static_cast<i32>(10 + random() % 30);
+        desk.go(98 - delta, 150);
+        if (seed % 2)
+        {
+            desk.release(left_button);
+        }
+        desk.draw(desk.program, top, 200 + delta, 100, desk.at(top).serial);
+        if (!(seed % 2))
+        {
+            desk.release(left_button);
+        }
+        CHECK(desk.at(top).x == 100 - delta);
+        auto limits = sized<ok_window_set>();
+        limits.fields = OK_WINDOW_SET_LIMITS;
+        limits.window = top;
+        limits.minimum_width = 250;
+        CHECK(state.set_window(desk.program, limits));
+        desk.draw(desk.program, top, 250, 100, desk.at(top).serial);
+        CHECK(desk.at(top).x == 100 - delta);
+        // Minimizing asks for the same size again: the answer is still due.
+        desk.go(98 - delta, 150);
+        desk.press(left_button);
+        desk.go(88 - delta, 150);
+        desk.release(left_button);
+        auto hide = sized<ok_window_set>();
+        hide.fields = OK_WINDOW_SET_STATE;
+        hide.window = top;
+        for (const u32 minimized : {OK_WINDOW_STATE_MINIMIZED, 0U})
+        {
+            hide.state = minimized;
+            CHECK(state.set_window(desk.program, hide));
+        }
+        desk.draw(desk.program, top, 260, 100, desk.at(top).serial);
+        CHECK(desk.at(top).x == 90 - delta);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

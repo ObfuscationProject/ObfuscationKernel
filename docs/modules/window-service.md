@@ -127,7 +127,9 @@ the device that began it is lost, whatever other devices hold.
   on the title within 400 ms maximize, and the three buttons act on the release if
   the pointer is still on them. Only complete buttons count, from the right
   in close, maximize, minimize order. While a left or top edge is dragged,
-  the opposite edge stays in place whatever size the program's next picture has.
+  the opposite edge stays in place until the resize configure is answered
+  or another size supersedes it. Release alone leaves an outstanding answer anchored.
+  Each further resize motion that changes the size sets a new anchor.
 - **Popups** close when a press lands outside them or their window loses the
   focus. `DISMISSED` carries the outside press serial, or zero when no
   press caused the dismissal.

@@ -1164,9 +1164,8 @@ Status Service::present(Connection& connection, const ok_window_present& request
         }
         give_back(*window, *window->content);
     }
-    // The last picture of a finished resize: the edges are free again.
-    if (grab_.window != window
-        && (request.serial == window->serial || (buffer.width == window->width && buffer.height == window->height)))
+    // The anchor belongs to the configure, even if the button is still down.
+    if (request.serial == window->serial || (buffer.width == window->width && buffer.height == window->height))
     {
         window->moving_edges = 0;
     }
@@ -2324,10 +2323,6 @@ void Service::begin_drag(Window& window, Part part, u32 edges)
         grab_.device,
         grab_.window->number
     };
-    if (part == Part::edge)
-    {
-        window.moving_edges = edges & (OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_TOP);
-    }
 }
 
 void Service::drag()
@@ -2360,6 +2355,7 @@ void Service::drag()
         || clamp(height, window.minimum_height, window.maximum_height) != window.height)
     {
         configure(window, width, height);
+        window.moving_edges = grab_.edges & (OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_TOP);
     }
 }
 
@@ -3055,8 +3051,14 @@ void Service::cancel_buffer(Buffer& buffer, Retired& retired)
 
 void Service::configure(Window& window, u32 width, u32 height)
 {
-    window.width = clamp(width, window.minimum_width, window.maximum_width);
-    window.height = clamp(height, window.minimum_height, window.maximum_height);
+    width = clamp(width, window.minimum_width, window.maximum_width);
+    height = clamp(height, window.minimum_height, window.maximum_height);
+    if (width != window.width || height != window.height)
+    {
+        window.moving_edges = 0; // Another size than the user dragged it to.
+    }
+    window.width = width;
+    window.height = height;
     ++window.serial;
     window.configure_unread = true;
     notify(*window.connection);
