@@ -552,11 +552,14 @@ void nothing_is_created_in_a_removed_directory()
             CHECK(f.vfs.create(parent, NodeType::directory));
             auto held = f.vfs.resolve({}, parent);
             CHECK(held);
+            const bool shm = parent.starts_with("/dev/shm/");
+            const auto before = f.vfs.ram_statistics(shm);
             at(ADDRESS(RamNode::attach_child), false, [&] { CHECK(f.vfs.rmdir(parent)); });
             CHECK(f.vfs.create({}, parent + "/C", type, 0755, 0, 0, "target").code() == StatusCode::not_found);
             CHECK(held.value().node()->metadata().link_count == 0);
             CHECK(held.value().node()->list_from(0).value().count == 0);
-            // ~Fixture: both nodes are free again.
+            const auto after = f.vfs.ram_statistics(shm);
+            CHECK(after.free_files == before.free_files && after.free_blocks == before.free_blocks);
         }
     }
 }
