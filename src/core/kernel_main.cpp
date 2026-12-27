@@ -165,10 +165,12 @@ namespace ok::detail
         {
             static_cast<void>(ok::ok_poll_network());
         }
-        // Storage housekeeping: the root provider's batch commits by age. The
-        // provider serializes itself with its fs_provider gate, and only this
-        // CPU's loop touches the hook state, so it runs outside the BKL too
-        // (inside it on the forced arm and before native userland starts).
+        // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
+        // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
+        // native userland runs, like the bottom halves above.
+        const bool tasks_worked = !native_shutdown_pending() && ok::sched::run_kernel_tasks();
+        // One deferred storage slice per turn, outside task and timer callbacks.
+        // A task may have committed shutdown or completed the pending request.
         if (auto now = ok::arch::monotonic_nanoseconds(); now && !native_shutdown_pending())
         {
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
@@ -178,10 +180,6 @@ namespace ok::detail
                 platform_write("\n");
             }
         }
-        // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
-        // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
-        // native userland runs, like the bottom halves above.
-        const bool tasks_worked = !native_shutdown_pending() && ok::sched::run_kernel_tasks();
         if (unlocked)
         {
             ok::interrupt::lock_kernel_serving_interrupts();

@@ -2275,8 +2275,11 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             [](void* fs, u64 now) { return static_cast<fs::Ext4FileSystem*>(fs)->commit_due(now); },
             mount.get()
         );
+        CHECK(sched::kernel_tasks_pending() && sched::kernel_timer_deadline() == 0);
         CHECK(fs::run_storage_housekeeping(1) && joined.active && joined.submits == 1);
+        CHECK(sched::kernel_timer_deadline() == 1'000'001);
         CHECK(fs::stop_storage_housekeeping().ok() == !failure && !joined.active && joined.borrowed.empty());
+        CHECK(sched::kernel_timer_deadline() == ~u64{0});
         CHECK(writer.poll().ok() == !failure && !writer.mount);
         CHECK(mount->freeze_clean().ok() == !failure);
     }
@@ -2371,7 +2374,10 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         );
         populate(*volume);
         fs::set_storage_housekeeping(age, volume.get());
-        CHECK(fs::run_storage_housekeeping(1) && fs::run_storage_housekeeping(6'000'000'001) && disk.active);
+        CHECK(fs::run_storage_housekeeping(1));
+        CHECK(sched::kernel_timer_deadline() == 1 + fs::storage_housekeeping_interval_ns);
+        CHECK(fs::run_storage_housekeeping(6'000'000'001) && disk.active);
+        CHECK(sched::kernel_timer_deadline() == 6'001'000'001);
         if (failure)
         {
             disk.fail_at = disk.barriers;

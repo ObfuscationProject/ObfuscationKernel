@@ -37,6 +37,7 @@ void return_point(Point);
 #include "../../src/smp/cpu_time.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
 #include "ok/core/module_services.hpp"
+#include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 #undef OK_RETURN_POINT
@@ -190,6 +191,12 @@ void bounds()
     expect_entries(4);
     CHECK(native_module_timer_cancel(timer));
     sched::set_task_owner_generation(0, 0);
+    fs::set_storage_housekeeping([](void*, u64) { return Status{}; }, nullptr);
+    CHECK(sched::kernel_timer_deadline() == 0);
+    expect_entries(1);
+    CHECK(fs::run_storage_housekeeping(mock::now));
+    CHECK(sched::kernel_timer_deadline() == mock::now + fs::storage_housekeeping_interval_ns);
+    CHECK(fs::stop_storage_housekeeping() && sched::kernel_timer_deadline() == ~u64{0});
     post = []
     {
         if (calls == 2)

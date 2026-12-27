@@ -223,7 +223,7 @@ accounting and RCU transitions. A frozen trap still defers before dispatch.
 
 The turn starts at the clock sample before housekeeping. Admission to
 another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
-the earliest scheduler, module timer or network deadline. Child waits
+the earliest scheduler, module timer, storage or network deadline. Child waits
 use the scheduler heap. A missing or backwards sample ends the turn.
 These are checks between calls. One call
 or user interval can run longer, as can a single file chunk. A timer trap
@@ -239,8 +239,8 @@ it to repeat. CPU 0 resets before step admission, housekeeping and pick.
 Secondaries reset before checking hotplug, bottom halves and run queues.
 The first repeat checks for peers, pending signals, events, bottom halves,
 hotplug, display service, UDP readiness changes, ready tasks and RCU work.
-It samples the module timer and network deadline. A nonempty UDP send
-queue makes that deadline immediate, or 10 ms ahead without NIC credit. A pending
+It samples module timers and storage and network deadlines. A nonempty UDP send
+queue makes the network deadline immediate, or 10 ms ahead without NIC credit. A pending
 shutdown stops every repeat. Each repeat checks a
 fresh clock sample against the earliest limit. An active display lease
 requires a pass between entries so poll sees serviced vblank events.

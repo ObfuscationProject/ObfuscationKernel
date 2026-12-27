@@ -3,6 +3,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/smp/lock.hpp"
 #include "split_sync.hpp"
+#include "storage_work.hpp"
 
 namespace ok::fs
 {
@@ -40,6 +41,7 @@ void set_storage_housekeeping(StorageHousekeeping hook, void* context)
     periodic = {};
     housekeeping_hook = hook;
     housekeeping_context = context;
+    storage_deadline = hook ? 0 : ~u64{0};
     housekeeping_ran = false;
 }
 
@@ -47,6 +49,7 @@ Status stop_storage_housekeeping()
 {
     housekeeping_hook = nullptr;
     housekeeping_context = nullptr;
+    storage_deadline = ~u64{0};
     if (!periodic.mount)
     {
         return {};
@@ -57,7 +60,9 @@ Status stop_storage_housekeeping()
     return periodic.poll(true);
 }
 
-Status run_storage_housekeeping(u64 now_ns)
+namespace
+{
+Status advance_storage(u64 now_ns)
 {
     if (!housekeeping_hook)
     {
@@ -112,6 +117,25 @@ Status run_storage_housekeeping(u64 now_ns)
     {
         housekeeping_hook = nullptr;
     }
+    return status;
+}
+
+} // namespace
+
+Status run_storage_housekeeping(u64 now_ns)
+{
+    const auto status = advance_storage(now_ns);
+    if (!housekeeping_hook)
+    {
+        storage_deadline = ~u64{0};
+        return status;
+    }
+    // A yielded slice needs CPU time. For device waits the IRQ may arrive
+    // earlier, but a missed edge must not leave the journal asleep.
+    constexpr u64 retry_ns = 1'000'000;
+    const auto start = periodic.mount ? now_ns : housekeeping_last;
+    const auto delay = periodic.mount ? retry_ns : storage_housekeeping_interval_ns;
+    storage_deadline = periodic.mount && !periodic.waiting ? 0 : (start > ~u64{0} - delay ? ~u64{0} : start + delay);
     return status;
 }
 

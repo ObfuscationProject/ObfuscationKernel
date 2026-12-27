@@ -90,7 +90,7 @@ struct Observation
     unsigned idle{};
     unsigned waits{};
     ok::u64 deadline{};
-    unsigned network{};
+    unsigned network{}, storage{};
     unsigned userland{};
     unsigned gui{};
     unsigned boundary{};
@@ -110,7 +110,7 @@ bool runtime_ok{true};
 bool native_userland_started{};
 Queued queued{};
 bool data_lost{};
-bool commit_at_idle{}, committed{};
+bool commit_at_idle{}, commit_during_work{}, committed{};
 ok::u64 network_deadline{~ok::u64{0}}, module_deadline{~ok::u64{0}}, scheduler_deadline{~ok::u64{0}};
 } // namespace
 
@@ -246,6 +246,10 @@ bool kernel_tasks_pending()
 
 bool run_kernel_tasks()
 {
+    if (commit_during_work)
+    {
+        committed = true;
+    }
     return false;
 }
 
@@ -312,6 +316,7 @@ struct Housekeeping : Status
 
 Housekeeping run_storage_housekeeping(u64)
 {
+    ++observation.storage;
     return {};
 }
 } // namespace fs
@@ -612,6 +617,21 @@ int main()
     }
     observation = {};
     queued = Queued::none;
+    runtime_ok = commit_during_work = true;
+    try
+    {
+        ok::detail::desktop_loop(false);
+    }
+    catch (Stop stop)
+    {
+        if (stop != Stop::terminal || observation.storage || observation.boundary != 2)
+        {
+            std::cerr << "started a checkpoint across a deferred-work shutdown\n";
+            return 1;
+        }
+    }
+    observation = {};
+    committed = commit_during_work = false;
     runtime_ok = commit_at_idle = true;
     try
     {

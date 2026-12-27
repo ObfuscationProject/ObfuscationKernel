@@ -591,7 +591,10 @@ count. Successful retirement survives a later device or last-close error,
 including during cancellation. Admission joiners, explicit sync waiters
 and subsequent operations still see the failure.
 
-CPU 0 advances a periodic ticket on each housekeeping pass and starts new
+CPU 0 advances one periodic ticket after each deferred task pass, outside
+timer callbacks. A yielded checkpoint keeps the CPU runnable. A submitted
+request sets a 1 ms fallback deadline and an IRQ can prompt an earlier poll.
+The same deadline bounds direct user returns and idle. CPU 0 starts new
 age checks at most once per second. If the tick joined another checkpoint
 before it could transfer mapped stores, it retries the hook on the pass
 that finishes the join. After eight joins it drains the next checkpoint

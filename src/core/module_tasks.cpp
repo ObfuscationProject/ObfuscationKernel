@@ -4,6 +4,7 @@
 // module, the hooks the CPU loops call, and the exported calls of
 // ok/core/module_services.hpp.
 
+#include "../fs/storage_work.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
@@ -538,12 +539,13 @@ bool run_kernel_tasks()
 
 bool kernel_tasks_pending()
 {
-    return tasks_instance.pending();
+    return tasks_instance.pending() || (Platform::cpu() == KernelTasks::task_cpu && fs::storage_deadline == 0);
 }
 
 u64 kernel_timer_deadline()
 {
-    return tasks_instance.next_timer_deadline();
+    const auto timer = tasks_instance.next_timer_deadline();
+    return Platform::cpu() == KernelTasks::task_cpu && fs::storage_deadline < timer ? fs::storage_deadline : timer;
 }
 
 void set_task_owner_generation(usize slot, u32 generation)

@@ -12,9 +12,9 @@ namespace ok::sched
 // CPU 0's loop, each pass: a quiescent state, due timers, ready tasks,
 // grace periods and RCU callbacks. True when it did work.
 bool run_kernel_tasks();
-// Ready tasks, due timers or outstanding RCU work: the loop should not idle.
+// Ready tasks, due timers, runnable storage or outstanding RCU work prevent idle.
 [[nodiscard]] bool kernel_tasks_pending();
-// Earliest module timer, or the maximum timestamp when empty.
+// Earliest module timer or CPU 0 storage deadline, maximum when empty.
 [[nodiscard]] u64 kernel_timer_deadline();
 // Open the slot before init. Zero closes submissions before destruction.
 void set_task_owner_generation(usize slot, u32 generation);
