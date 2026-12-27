@@ -133,7 +133,8 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
-  counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
+  counters. The CPU publishes dispatch counts with its accounting times
+  under the same 32-bit sequence counter. Occupying a CPU takes a
   pin on the process slot that vacating it drops. Exit vacates only the
   calling CPU's binding. Before changing lineage it checks the group's
   placement mirrors and freezes dispatch under the task lock. A remote

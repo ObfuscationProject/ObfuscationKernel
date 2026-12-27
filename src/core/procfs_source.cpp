@@ -151,9 +151,9 @@ fs::ProcSystem describe_system(void* context)
     out.page_size = arch::execution::page_size;
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
     out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
-    out.created_processes = scheduler.created_processes();
     {
         const TaskTableHold table{scheduler};
+        out.created_processes = scheduler.created_processes();
         for (const auto& process : scheduler.processes())
         {
             ++out.processes;
@@ -174,7 +174,7 @@ fs::ProcSystem describe_system(void* context)
         if (out.online_cpus & (u32{1} << cpu))
         {
             out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
-            out.switches += scheduler.cpu_stats(cpu).dispatches;
+            out.switches += scheduler.cpu_slot(cpu).times.read().dispatches;
         }
     }
     return out;

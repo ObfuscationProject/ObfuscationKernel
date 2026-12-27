@@ -56,11 +56,12 @@ protects the PID a node names.
 
 A process description pins the slot before taking `mm` for the page count,
 command name and argument bytes. Exec publishes the command under the same
-gate as the new image.
-It then rechecks visibility under the task table, which protects lineage.
+gate as the new image. The reader rechecks visibility under the task
+table, which protects lineage.
 The process's task lock protects the thread count, scheduling state and
-CPU accounting. The system running count also takes each process's task
-lock in turn. Separate reads may see different values.
+CPU accounting. The system counts sample process creation under the
+task table and take each process's task lock in turn for the running count.
+Separate reads may see different values.
 
 A directory read continues by position. A process that ends between two
 `getdents64` calls of one listing can hide another from that listing.
@@ -71,8 +72,9 @@ The scheduler charges time, not ticks: a thread's stretch on a CPU starts
 when the CPU slot is occupied and is added to its process and to the CPU when
 it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
+(`set_accounting_clock`). Other CPUs read a CPU's times and dispatch counts
+under a seqcount of 32-bit words (`CpuTimes`), since half of the profiles lack
+64-bit atomics. A read adds the running stretch. The runtime samples the clock
 around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs

@@ -355,6 +355,15 @@ void accounting()
     clock_now = 1700; // idle
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
+    CHECK(scheduler->cpu_slot(0).times.read().dispatches == 2);
+    CHECK(scheduler->total_dispatches() == 2 && scheduler->cpu_stats(0).dispatches == 2);
+    sched::CpuTimes counts;
+    counts.write({123, 456, 0xffffffff, 0xfffffffe});
+    counts.dispatch(true, 789);
+    counts.dispatch(true, 999);
+    const auto sample = counts.read();
+    CHECK(sample.since_ns == 999 && sample.busy_ns == 456);
+    CHECK(sample.dispatches == 0x100000001 && sample.busy_dispatches == 0x100000000);
     clock_now = 1800;
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600

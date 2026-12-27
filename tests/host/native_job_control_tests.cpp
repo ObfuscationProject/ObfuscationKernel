@@ -751,6 +751,34 @@ void proc_readers(Kernel& kernel)
     expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
     expect(smp::lock_stat_total(smp::LockStat::mm, false) > published);
     under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
+    // Publish between the reader reaching the table and acquiring it.
+    auto& scheduler = kernel.scheduler();
+    activate(kernel, pid, pid);
+    const auto child = scheduler.fork_process(pid, false);
+    CHECK(child);
+    fs::ProcSystem system;
+    std::thread reader;
+    {
+        const sched::TaskTableLock::Guard guard{scheduler.task_table_lock()};
+        const auto contended = [] { return smp::lock_stat_total(smp::LockStat::task_table, true); };
+        const auto initial = contended();
+        reader = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                system = source.system(source.context);
+            }
+        );
+        while (contended() == initial)
+        {
+            std::this_thread::yield();
+        }
+        CHECK(scheduler.publish_fork(pid, child.value()));
+    }
+    reader.join();
+    expect(system.last_pid == child.value() && system.created_processes == scheduler.created_processes());
+    release(kernel, child.value());
+    CHECK(kernel.posix().activate(0));
     CHECK(kernel.scheduler().stop_process(pid, 19));
     expect(source.process(source.context, pid, snapshot) && snapshot.state == 'T');
     release(kernel, pid);
