@@ -39,7 +39,7 @@ public:
     template <typename Submit>
     Status restore(Submit submit)
     {
-        owed_ = true;
+        request_ = Request::pending;
         return settle(submit);
     }
 
@@ -52,7 +52,7 @@ public:
         {
             return Status::busy("fw_cfg still owns the rescue console's transfer");
         }
-        if (!owed_)
+        if (request_ == Request::none)
         {
             return {};
         }
@@ -60,17 +60,17 @@ public:
         access_.length = std::byteswap(length_);
         access_.address = std::byteswap(data_);
         outstanding_ = true;
+        request_ = Request::submitted;
         asm volatile("" ::: "memory");
         submit(&access_);
         if (!wait(attempts))
         {
             return Status::busy("fw_cfg still owns the rescue console's transfer");
         }
-        if (access_.control)
+        if (request_ == Request::pending)
         {
             return Status::io_error("fw_cfg refused the rescue console's configuration");
         }
-        owed_ = false;
         return {};
     }
 
@@ -83,16 +83,32 @@ public:
     // The item is not wanted any more. An unfinished transfer stays recorded.
     void forget()
     {
-        owed_ = false;
+        request_ = Request::none;
     }
 
 private:
+    // The outstanding descriptor can predate the latest restore or forget.
+    enum class Request : u8
+    {
+        none,
+        pending,
+        submitted,
+    };
+
     bool wait(usize left)
     {
         for (; outstanding_ && left; --left)
         {
             asm volatile("" ::: "memory");
-            outstanding_ = (std::byteswap(u32{access_.control}) & ~error) != 0;
+            const auto control = std::byteswap(u32{access_.control});
+            if (!(control & ~error))
+            {
+                outstanding_ = false;
+                if (request_ == Request::submitted)
+                {
+                    request_ = control ? Request::pending : Request::none;
+                }
+            }
         }
         return !outstanding_;
     }
@@ -102,7 +118,7 @@ private:
     u32 length_{};
     u32 command_{};
     bool outstanding_{};
-    bool owed_{};
+    Request request_{};
 };
 
 } // namespace ok::driver::qemu_virt

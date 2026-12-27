@@ -63,6 +63,26 @@ void rescue_transfer()
     CHECK(item.settle(complete).code() == StatusCode::io_error && submissions == 3 && item.inspect());
     answer = 0;
     CHECK(item.settle(complete) && submissions == 4 && item.settle(keep) && submissions == 4);
+    // Either observer can collect a late success without submitting again.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 5);
+    finish(0);
+    CHECK(item.inspect() && item.settle(keep) && submissions == 5);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 6);
+    finish(0);
+    CHECK(item.settle(keep) && submissions == 6);
+    // An earlier success cannot answer a newer request.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 7);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 7);
+    finish(0);
+    CHECK(item.inspect() && item.settle(complete) && submissions == 8);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 9);
+    item.forget();
+    CHECK(item.inspect().code() == StatusCode::busy);
+    finish(FwCfgWrite::error);
+    CHECK(item.settle(keep) && submissions == 9);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 10);
+    finish(FwCfgWrite::error);
+    CHECK(item.inspect() && item.settle(complete) && submissions == 11);
     // Platforms without such a console owe nothing.
     CHECK(display::settle_rescue_console(false) && display::settle_rescue_console(true));
 }

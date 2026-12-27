@@ -183,7 +183,9 @@ to return its descriptor before reusing it.
 
 `settle_rescue_console(false)` inspects the descriptor once.
 `settle_rescue_console(true)` waits for a bounded time and repeats a failed
-reclaim.
+reclaim. Either call can observe a late success. It completes only the
+submitted request. A newer reclaim stays pending. A late refusal cannot
+revive a forgotten request.
 
 PREPARE refuses an unfinished transfer (EBUSY) but allows a live lease.
 After service groups quiesce, COMMIT refuses any remaining seat lease
