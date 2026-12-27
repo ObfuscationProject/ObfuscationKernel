@@ -22,7 +22,7 @@ namespace ok::display
 // build that uses one keeps no vague-linkage copy of a kernel object (the OS
 // packaging step refuses unexported ones, ok/core/kernel_state.hpp).
 constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
-constexpr std::string_view input_interface{"ok.input.device.v1"};
+constexpr std::string_view input_interface{"ok.input.device.v2"};
 
 struct ScanoutMode
 {
@@ -84,6 +84,27 @@ struct InputRecord
     i32 value{0};
 };
 
+enum class InputOrigin : u8
+{
+    poll,
+    interrupt
+};
+
+// Keep the origin with the record from staging through dequeue.
+struct InputSample
+{
+    InputRecord record{};
+    InputOrigin origin{};
+
+    constexpr InputSample() = default;
+
+    constexpr InputSample(InputRecord value, InputOrigin source)
+        : record(value)
+        , origin(source)
+    {
+    }
+};
+
 // The range of one absolute axis: minimum < maximum, both reachable.
 struct InputAxis
 {
@@ -99,7 +120,7 @@ public:
     [[nodiscard]] virtual u32 capabilities() const = 0;
     // Moves the events the hardware has delivered since the last call into
     // `events` (never more than its size) and returns how many it wrote.
-    virtual usize poll(std::span<InputRecord> events) = 0;
+    virtual usize poll(std::span<InputSample> events) = 0;
 
     // A lease starts or ends. A device that shares hardware with the kernel
     // rescue console takes it here and gives it back (lend_rescue_input).

@@ -173,19 +173,30 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     {
         bool rescue{};
         bool key_ready{};
-        bool incoming{};
+        bool incoming{}, via_irq{}, race{};
 
         u32 capabilities() const override
         {
             return 1u << OK_INPUT_TYPE_KEY;
         }
 
-        usize poll(std::span<display::InputRecord> events) override
+        usize poll(std::span<display::InputSample> events) override
         {
+            if (race)
+            {
+                race = false;
+                const smp::ScopedHostedCpu secondary{1};
+                ok_interrupt_top_half(5);
+                CHECK(interrupt::drain_platform_irqs() == 1);
+            }
             if (key_ready)
             {
                 key_ready = false;
-                events[0] = {OK_INPUT_TYPE_KEY, 30, 1};
+                events[0] = {
+                    {OK_INPUT_TYPE_KEY, 30, 1},
+                    via_irq ? display::InputOrigin::interrupt : display::InputOrigin::poll
+                };
+                via_irq = false;
                 return 1;
             }
             if (!rescue)
@@ -193,9 +204,9 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
                 return 0;
             }
             rescue = false;
-            events[0] = {OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1};
-            events[1] = {OK_INPUT_TYPE_KEY, display::chord_left_alt, 1};
-            events[2] = {OK_INPUT_TYPE_KEY, display::chord_key, 1};
+            events[0] = {{OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1}, display::InputOrigin::poll};
+            events[1] = {{OK_INPUT_TYPE_KEY, display::chord_left_alt, 1}, display::InputOrigin::poll};
+            events[2] = {{OK_INPUT_TYPE_KEY, display::chord_key, 1}, display::InputOrigin::poll};
             return 3;
         }
     };
@@ -282,7 +293,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
             auto& device = static_cast<Keyboard&>(self.device());
             if (device.incoming)
             {
-                device.key_ready = true;
+                device.via_irq = device.key_ready = true;
                 ok_interrupt_top_half(6);
                 CHECK(interrupt::drain_platform_irqs() == 1);
             }
@@ -400,7 +411,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         other,
         +[](interrupt::InputIrq&)
         {
-            other.key_ready = true;
+            other.via_irq = other.key_ready = true;
             return interrupt::InputCount{1};
         }
     );
@@ -411,6 +422,23 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(process.leader().wait_registration.source() == sched::WakeSource::poll);
     CHECK(kernel.posix().activate(process.pid()));
     CHECK(interrupt::unbind_input_irq(second));
+    read_input();
+    CHECK(complete);
+    read_input();
+    CHECK(!complete);
+    // The IRQ arrives inside poll(), after the pass cleared its marks.
+    keyboard.race = true;
+    CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::interrupt);
+    CHECK(kernel.posix().activate(process.pid()));
+    read_input();
+    CHECK(complete);
+    read_input();
+    CHECK(!complete);
+    keyboard.key_ready = true;
+    CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::poll);
+    CHECK(kernel.posix().activate(process.pid()));
     const auto before_release = kicks;
     control(OK_SEAT_IOC_RELEASE);
     deliver();

@@ -105,9 +105,9 @@ runtime admits it, whenever the kernel lock is free), and the event posts of
 those bottom halves reach CPU 0 as IPIs. Only a bottom half reporting new
 records from a leased input device through its own binding posts seat work.
 The first remote post of a burst sends a device IPI. CPU 0 checks for
-pending seat work before halting. The next seat service pass takes the
-per-device marks and attributes reader wakes to posted work, polling
-or a lease change
+pending seat work before halting. The marks schedule service. The oldest
+readable record supplies the IRQ or poll origin for a reader wake.
+Lease changes use thread attribution
 ([display and input](display-input.md)).
 
 Construct a `DeviceCompletion` from the device binding for each request.

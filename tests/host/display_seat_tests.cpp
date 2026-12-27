@@ -89,12 +89,12 @@ public:
         return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY);
     }
 
-    usize poll(std::span<display::InputRecord> events) override
+    usize poll(std::span<display::InputSample> events) override
     {
         usize count = 0;
         while (count < events.size() && next < pending.size())
         {
-            events[count++] = pending[next++];
+            events[count++] = {pending[next++], display::InputOrigin::poll};
         }
         ++polls;
         return count;
@@ -484,7 +484,7 @@ public:
         return kinds;
     }
 
-    usize poll(std::span<display::InputRecord>) override
+    usize poll(std::span<display::InputSample>) override
     {
         return 0;
     }

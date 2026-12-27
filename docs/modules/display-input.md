@@ -12,7 +12,7 @@ own display and keyboard paths remain only as the text rescue console.
 | Piece | Where |
 | --- | --- |
 | UAPI records, ioctl numbers, versions | `include/ok/uapi/display.h` (version 2), `include/ok/uapi/input.h` (version 1) |
-| Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v1`) |
+| Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v2`) |
 | seat0 state | `include/ok/display/seat.hpp` (`ok::display::Seat`), instance in `src/driver/display_seat.cpp` |
 | Module device attachment | `src/core/display_attach.cpp` (`attach_module_scanout`, `attach_module_input`) |
 | Device nodes | `include/ok/fs/display_node.hpp`, `src/fs/devfs.cpp` |
@@ -69,8 +69,8 @@ to its output. The record is an addition: `ok_input_device_info`, the event
 layout and `OK_INPUT_UAPI_VERSION` (1) are unchanged, so programs built
 against UAPI 0.18.0 behave as before.
 
-Input queue: each input slot queues 512 records (8 KiB; 64 KiB for the
-eight slots). One service pass takes at most 16 batches of 16 records from a
+Each input slot queues 512 records (8 KiB) and 512 bytes of origin
+tags, for a total of 68 KiB across the eight slots. One service pass takes at most 16 batches of 16 records from a
 device, so the queue holds two full passes, and a burst of 100 key events
 (200 records, each key with its SYN report) reaches a client that reads only
 after the pass that took the burst. A read copies through a 64-record stack
@@ -125,9 +125,10 @@ even for a quiet loan. No reinitialization reads or flushes pending bytes.
 
 The first remote post sends CPU 0 a device IPI. CPU 0 checks the mask
 before idling. The CPU servicing the seat takes the mask before polling,
-so a handler racing the poll leaves work for another pass. A posted
-device's reader wake counts as interrupt, an unmarked input as poll,
-and a lease change as thread. The rescue controller mode is independent. Housekeeping samples
+so a handler racing the poll leaves work for another pass. Drivers return `InputSample`
+records tagged at insertion under the device lock. The oldest readable
+record determines interrupt or poll credit even if the mark and harvest
+land in different passes. Lease changes count as thread wakes. The rescue controller mode is independent. Housekeeping samples
 the service clock after taking its turn and keeps the readiness time
 monotonic. Idle ticks still serve polled controllers and software vblank.
 

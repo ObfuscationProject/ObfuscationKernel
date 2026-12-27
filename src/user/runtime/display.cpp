@@ -402,7 +402,7 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all, sched::WakeSource
     scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
 }
 
-void wake_nodes(Kernel& kernel, u32 posted = 0)
+void wake_nodes(Kernel& kernel)
 {
     // Retirement and read-side revocation can end a lease between passes.
     static constinit display::SeatPid last_holder{};
@@ -430,9 +430,9 @@ void wake_nodes(Kernel& kernel, u32 posted = 0)
     }
     for (u32 index = 0; index < display::max_inputs; ++index)
     {
-        const auto source = all                            ? sched::WakeSource::thread
-                            : (posted & (u32{1} << index)) ? sched::WakeSource::interrupt
-                                                           : sched::WakeSource::poll;
+        const auto source = all                                ? sched::WakeSource::thread
+                            : seat.input_from_interrupt(index) ? sched::WakeSource::interrupt
+                                                               : sched::WakeSource::poll;
         wake_node(kernel, {fs::DisplayNodeKind::input, index}, all, source);
     }
 }
@@ -469,10 +469,8 @@ bool display_service(Kernel& kernel, u64 now)
     smp::check_bkl("display.service");
     auto& seat = display::seat();
     // The CPU servicing the seat takes the marks. Racing posts survive for the next pass.
-    u32 posted;
     {
         const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);
-        posted = interrupt::seat_work_pending.load(std::memory_order_relaxed);
         interrupt::seat_work_pending.store(0, std::memory_order_release);
     }
     if (now < serviced_ns)
@@ -482,7 +480,7 @@ bool display_service(Kernel& kernel, u64 now)
     seat.service(now);
     serviced_ns = now;
     report_revocation(seat.take_revocation());
-    wake_nodes(kernel, posted);
+    wake_nodes(kernel);
     // Polled controllers and vblank still need periodic service.
     const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
