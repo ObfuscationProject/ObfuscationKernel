@@ -2,7 +2,8 @@
 """Hosted model test of the PCI configuration facility (include/ok/arch/pci_config.hpp).
 
 Two threads share a model of the board's address and data pair; no bus is
-accessed. The sources are also checked for a second user of the real pair.
+accessed. The rescue input probe runs against model configuration registers.
+The sources are also checked for a second user of the real pair or LoongArch ECAM.
 """
 import argparse
 import os
@@ -32,9 +33,18 @@ def main():
     users = [name for name in users if name != "include/ok/arch/piix4_pm_poweroff.hpp"]
     if users != [OWNER]:
         raise SystemExit(f"the PCI configuration registers belong to {OWNER} alone: {users}")
+    for name in ("src/arch/loongarch64/platform.cpp", "include/ok/driver/qemu_virt/virtio_pci_input.hpp"):
+        if re.search(r"0x2000'?0000\b|pcie?_?ecam", code((root / name).read_text()), re.IGNORECASE):
+            raise SystemExit(f"{name} must use the PCI configuration service for LoongArch ECAM")
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              "-fno-omit-frame-pointer"] if args.sanitize else []
     with tempfile.TemporaryDirectory(prefix="ok-pci-config-") as directory:
+        probe = Path(directory) / "pci-input"
+        subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-fno-exceptions", "-fno-pie", "-no-pie", *flags,
+                        "-DOK_ARCH_TARGET_LOONGARCH64", f"-I{root / 'include'}",
+                        str(root / "tests/host/virtio_pci_input_tests.cpp"), "-o", str(probe)], check=True)
+        subprocess.run([str(probe)], check=True)
         for debug in ([], ["-DOK_LOCK_DEBUG"]):
             output = Path(directory) / f"pci-config{len(debug)}"
             subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",

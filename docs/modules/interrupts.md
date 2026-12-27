@@ -28,6 +28,8 @@ an interrupt when no thread is runnable and no device event is left to serve.
 `TrapKind::interrupt` reports a device line that preempted user code.
 `virtio_mmio_line()` and `pci_intx_line()` give drivers their board's line.
 PCI drivers read the pin and line registers through `ok/arch/pci_config.hpp`.
+This includes the LoongArch rescue input devices. Their bottom halves
+acknowledge INTx by reading the Virtio ISR in device MMIO.
 The native runtime initializes its backend (the trap vectors) and starts the
 service before it mounts the root, so the root's disk and the entropy source
 complete through their lines from the first request.

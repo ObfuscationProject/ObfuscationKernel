@@ -36,7 +36,10 @@ Built-in drivers:
   another user of the pair in the kernel's sources. On big-endian Malta
   the GT-64120 takes a little-endian selector. It converts downstream data
   itself, so the kernel swaps data only for the bridge at bus 0, slot 0,
-  on both reads and writes.
+  on both reads and writes. The LoongArch rescue keyboard and mouse use
+  the same service for discovery, BAR setup, command, capabilities and INTx
+  pin reads. Only the service maps ECAM. The driver accesses the Virtio
+  registers in the assigned BARs directly.
 - `PciBusDriver`: records PCIe configuration-space style device identities and
   exposes enumeration to the kernel. The initial model publishes an emulated
   xHCI controller so bus/device probing is testable before real MMIO access is

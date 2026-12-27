@@ -1,12 +1,13 @@
 #pragma once
 
+#include "ok/arch/pci_config.hpp"
 #include "ok/core/types.hpp"
 #include "virtio_input.hpp"
 
 namespace ok::driver::qemu_virt
 {
 
-template <uptr PciEcamBase, uptr PciMmioBase>
+template <uptr PciMmioBase>
 class VirtioPciInputDevice final
 {
 public:
@@ -19,8 +20,8 @@ public:
         initialized_ = true;
         for (u8 slot = first_pci_slot; slot < max_pci_slots; ++slot)
         {
-            if (pci_config_read16(slot, pci_vendor_id) != virtio_vendor_id
-                || pci_config_read16(slot, pci_device_id) != virtio_modern_input_device_id)
+            const u32 id = arch::pci_config_read({slot, 0}, pci_vendor_id);
+            if (static_cast<u16>(id) != virtio_vendor_id || (id >> 16) != virtio_modern_input_device_id)
             {
                 continue;
             }
@@ -125,9 +126,7 @@ private:
     static constexpr uptr pci_bar1_offset = 0x0000;
     static constexpr uptr pci_bar4_offset = 0x8000;
     static constexpr u16 pci_vendor_id = 0x00;
-    static constexpr u16 pci_device_id = 0x02;
     static constexpr u16 pci_command = 0x04;
-    static constexpr u16 pci_status = 0x06;
     static constexpr u16 pci_capability_pointer = 0x34;
     static constexpr u16 pci_interrupt_pin = 0x3d;
     static constexpr u16 pci_bar0 = 0x10;
@@ -136,7 +135,7 @@ private:
     static constexpr u16 pci_bar5 = 0x24;
     static constexpr u16 pci_command_memory = 1u << 1;
     static constexpr u16 pci_command_bus_master = 1u << 2;
-    static constexpr u16 pci_status_capability_list = 1u << 4;
+    static constexpr u32 pci_status_capability_list = 1u << 20;
     static constexpr u8 pci_cap_vendor_specific = 0x09;
     static constexpr u16 virtio_vendor_id = 0x1af4;
     static constexpr u16 virtio_modern_input_device_id = 0x1052;
@@ -221,34 +220,10 @@ private:
         return *reinterpret_cast<volatile u64*>(address);
     }
 
-    static uptr pci_config_address(u8 slot, u16 offset)
-    {
-        return PciEcamBase + (static_cast<uptr>(slot) << 15) + offset;
-    }
-
     static u8 pci_config_read8(u8 slot, u16 offset)
     {
-        return mmio8(pci_config_address(slot, offset));
-    }
-
-    static u16 pci_config_read16(u8 slot, u16 offset)
-    {
-        return mmio16(pci_config_address(slot, offset));
-    }
-
-    static u32 pci_config_read32(u8 slot, u16 offset)
-    {
-        return mmio32(pci_config_address(slot, offset));
-    }
-
-    static void pci_config_write16(u8 slot, u16 offset, u16 value)
-    {
-        mmio16(pci_config_address(slot, offset)) = value;
-    }
-
-    static void pci_config_write32(u8 slot, u16 offset, u32 value)
-    {
-        mmio32(pci_config_address(slot, offset)) = value;
+        const u32 word = arch::pci_config_read({slot, 0}, offset & ~3u);
+        return static_cast<u8>(word >> (8 * (offset & 3u)));
     }
 
     static uptr assigned_bar_base(u8 slot, u8 bar)
@@ -267,16 +242,18 @@ private:
 
     static void configure_bars(u8 slot)
     {
-        pci_config_write32(slot, pci_bar0, 0);
-        pci_config_write32(slot, pci_bar1, static_cast<u32>(assigned_bar_base(slot, 1)));
-        pci_config_write32(slot, pci_bar4, static_cast<u32>(assigned_bar_base(slot, 4)));
-        pci_config_write32(slot, pci_bar5, 0);
-        pci_config_write16(slot, pci_command, pci_command_memory | pci_command_bus_master);
+        const arch::PciFunction function{slot, 0};
+        arch::pci_config_write(function, pci_bar0, 0);
+        arch::pci_config_write(function, pci_bar1, static_cast<u32>(assigned_bar_base(slot, 1)));
+        arch::pci_config_write(function, pci_bar4, static_cast<u32>(assigned_bar_base(slot, 4)));
+        arch::pci_config_write(function, pci_bar5, 0);
+        // Zeroes in the status half leave latched events alone.
+        arch::pci_config_write(function, pci_command, pci_command_memory | pci_command_bus_master);
     }
 
     static u32 cap_read32(u8 slot, u8 cap, u8 offset)
     {
-        return pci_config_read32(slot, static_cast<u16>(cap + offset));
+        return arch::pci_config_read({slot, 0}, static_cast<u16>(cap + offset));
     }
 
     bool load_caps(u8 slot)
@@ -286,7 +263,7 @@ private:
         isr_cfg_ = 0;
         device_cfg_ = 0;
         notify_multiplier_ = 0;
-        if ((pci_config_read16(slot, pci_status) & pci_status_capability_list) == 0)
+        if ((arch::pci_config_read({slot, 0}, pci_command) & pci_status_capability_list) == 0)
         {
             return false;
         }

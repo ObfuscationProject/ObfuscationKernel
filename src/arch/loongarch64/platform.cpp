@@ -11,14 +11,13 @@ namespace
 
 constexpr ok::uptr uart_base = 0x1fe001e0;
 constexpr ok::uptr fw_cfg_base = 0x1e020000;
-constexpr ok::uptr pcie_ecam_base = 0x20000000;
 constexpr ok::uptr pcie_mmio_base = 0x40000000;
 constexpr ok::uptr uart_rbr_thr = uart_base + 0x00;
 constexpr ok::uptr uart_lsr = uart_base + 0x05;
 constexpr ok::u8 uart_lsr_data_ready = 1u << 0;
 constexpr ok::u8 uart_lsr_tx_empty = 1u << 5;
 using RamFb = ok::driver::qemu_virt::RamFbConsole<fw_cfg_base>;
-using VirtioPciInput = ok::driver::qemu_virt::VirtioPciInputDevice<pcie_ecam_base, pcie_mmio_base>;
+using VirtioPciInput = ok::driver::qemu_virt::VirtioPciInputDevice<pcie_mmio_base>;
 
 VirtioPciInput virtio_keyboard;
 VirtioPciInput virtio_mouse;
