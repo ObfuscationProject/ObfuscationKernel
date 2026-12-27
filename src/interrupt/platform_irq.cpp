@@ -584,20 +584,34 @@ void InputIrq::invoke(void* context, IrqLine)
     binding.handler_(binding);
 }
 
-Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger)
+Status InputIrq::install(IrqLine line, IrqTrigger trigger)
 {
     if (!smp::require_bkl("bind_input_irq"))
     {
         return Status::denied("input attachment requires the kernel lock");
     }
-    if (!binding.handler_ || binding.bound_)
+    if (!handler_ || bound_)
     {
         return Status::invalid_argument("invalid input binding");
     }
-    binding.line_ = line;
-    auto status = bind_line(line, trigger, InputIrq::invoke, &binding, reinterpret_cast<uptr>(binding.handler_));
-    binding.bound_ = status.ok();
+    line_ = line;
+    auto status = bind_line(line, trigger, invoke, this, reinterpret_cast<uptr>(handler_));
+    bound_ = status.ok();
     return status;
+}
+
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger, InputArm arm)
+{
+    if (auto status = binding.install(line, trigger); !status)
+    {
+        return status;
+    }
+    // Completions before notification enable need not raise a line.
+    const InputArm::Lock::Guard guard(arm.lock);
+    arm.enable(binding);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    arm.harvest(binding);
+    return {};
 }
 
 Status unbind_input_irq(InputIrq& binding)
@@ -635,11 +649,11 @@ Status bind_ps2_irqs(Ps2Irqs& pair)
     {
         return mouse.status();
     }
-    if (auto status = bind_input_irq(pair.keyboard_, keys.value().line, keys.value().trigger); !status)
+    if (auto status = pair.keyboard_.install(keys.value().line, keys.value().trigger); !status)
     {
         return status;
     }
-    if (auto status = bind_input_irq(pair.mouse_, mouse.value().line, mouse.value().trigger); !status)
+    if (auto status = pair.mouse_.install(mouse.value().line, mouse.value().trigger); !status)
     {
         if (auto removed = unbind_input_irq(pair.keyboard_); !removed)
         {

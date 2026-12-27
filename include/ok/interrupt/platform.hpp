@@ -45,8 +45,18 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
+class Ps2Irqs;
 class InputIrq;
-Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger);
+
+struct InputArm
+{
+    using Lock = smp::RankedSpinLock<smp::LockRank::device>;
+    Lock& lock;
+    void (&enable)(InputIrq&);
+    void (&harvest)(InputIrq&);
+};
+
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger, InputArm arm);
 Status unbind_input_irq(InputIrq& binding);
 void post_input_records(const InputIrq& binding, usize added, usize auxiliary);
 
@@ -76,10 +86,14 @@ public:
     }
 
 private:
-    friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger);
+    friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger, InputArm);
+#if defined(__x86_64__) || defined(__i386__)
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+#endif
+    friend class Ps2Irqs;
+    Status install(IrqLine line, IrqTrigger trigger);
     friend Status unbind_input_irq(InputIrq&);
     friend void post_input_records(const InputIrq&, usize, usize);
-    friend class Ps2Irqs;
 
     constexpr InputIrq(display::InputDevice& keyboard, display::InputDevice& mouse, Handler handler)
         : device_(keyboard)

@@ -288,11 +288,28 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     static interrupt::InputIrq shared(foreign, peer);
     const auto nic = +[](void*, interrupt::IrqLine) { interrupt::post_event(interrupt::EventSource::network); };
-    CHECK(interrupt::bind_input_irq(unrelated, 6, interrupt::IrqTrigger::level));
-    CHECK(interrupt::bind_input_irq(shared, 5, interrupt::IrqTrigger::level));
+    static interrupt::InputArm::Lock queue_lock;
+    static usize used{}, recycled{};
+    const interrupt::InputArm arm{
+        queue_lock,
+        *+[](interrupt::InputIrq&)
+        {
+            CHECK(queue_lock.owned_by_current_cpu());
+            used = 64;
+        },
+        *+[](interrupt::InputIrq&)
+        {
+            CHECK(queue_lock.owned_by_current_cpu() && used == 64);
+            recycled += used;
+            used = 0;
+        }
+    };
+    CHECK(interrupt::bind_input_irq(unrelated, 6, interrupt::IrqTrigger::level, arm));
+    CHECK(interrupt::bind_input_irq(shared, 5, interrupt::IrqTrigger::level, arm));
     CHECK(interrupt::platform_irq_handlers_within(reinterpret_cast<uptr>(peer), 1) == 1);
-    CHECK(interrupt::bind_input_irq(binding, 5, interrupt::IrqTrigger::level));
-    CHECK(!interrupt::bind_input_irq(binding, 6, interrupt::IrqTrigger::level));
+    CHECK(interrupt::bind_input_irq(binding, 5, interrupt::IrqTrigger::level, arm));
+    CHECK(!interrupt::bind_input_irq(binding, 6, interrupt::IrqTrigger::level, arm));
+    CHECK(recycled == 3 * 64 && !used);
     CHECK(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nic, nullptr));
     static usize kicks{};
     smp::detail::online.store(3);
@@ -377,7 +394,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
             self.post_records(1);
         }
     );
-    CHECK(interrupt::bind_input_irq(second, 8, interrupt::IrqTrigger::level));
+    CHECK(interrupt::bind_input_irq(second, 8, interrupt::IrqTrigger::level, arm));
     deliver(8);
     keyboard.key_ready = true;
     CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);

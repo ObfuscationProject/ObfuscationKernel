@@ -93,7 +93,11 @@ ioctl. A woken read re-dispatches.
 While a lease is active the kernel publishes the attached input devices
 for IRQ handlers. Construct an `interrupt::InputIrq` with the device and
 callback. Bind and remove it with `bind_input_irq` and `unbind_input_irq`
-under the kernel lock. Keep it alive through removal. The callback calls
+under the kernel lock. Supply an InputArm with the handler's queue lock,
+notification enable and harvest functions. After installation the kernel
+takes that lock, enables notifications, fences and harvests once more.
+Repost all consumed descriptors, including lease-start discards.
+Keep it alive through removal. The callback calls
 `binding.post_records(added)` after publishing records for `poll()`.
 Only the currently executing callback on this CPU can post through its
 own binding. Another handler on that line and a nested drain cannot borrow
