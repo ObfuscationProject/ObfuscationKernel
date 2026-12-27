@@ -1177,11 +1177,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     {
         const bool relative = number == N::renameat || number == N::linkat;
         FixedString<256> source, destination;
-        if (auto status = string_from_user(space, a[relative ? 1 : 0], source); !status.ok())
+        if (auto status = pathname_from_user(space, a[relative ? 1 : 0], source); !status.ok())
         {
             return error(status);
         }
-        if (auto status = string_from_user(space, a[relative ? 3 : 1], destination); !status.ok())
+        if (auto status = pathname_from_user(space, a[relative ? 3 : 1], destination); !status.ok())
         {
             return error(status);
         }
@@ -1214,11 +1214,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     if (number == N::symlink || number == N::symlinkat)
     {
         FixedString<256> target, path;
-        if (auto status = string_from_user(space, a[0], target); !status.ok())
+        if (auto status = pathname_from_user(space, a[0], target); !status.ok())
         {
             return error(status);
         }
-        if (auto status = string_from_user(space, a[number == N::symlink ? 1 : 2], path); !status.ok())
+        if (auto status = pathname_from_user(space, a[number == N::symlink ? 1 : 2], path); !status.ok())
         {
             return error(status);
         }
@@ -1542,7 +1542,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (path_arg >= 0)
     {
-        if (auto status = string_from_user(space, a[path_arg], path); !status.ok())
+        if (auto status = pathname_from_user(space, a[path_arg], path); !status.ok())
         {
             return error(status);
         }

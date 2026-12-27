@@ -559,6 +559,10 @@ Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view nam
     {
         return Status::not_directory();
     }
+    if (name.size() >= max_path_segment)
+    {
+        return Status::name_too_long("FAT name exceeds 31 bytes");
+    }
     const u32 parent = static_cast<u32>(&directory - nodes_.data());
     if (name == ".")
     {
@@ -1697,6 +1701,10 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
         || attributes.mode != (directory ? 0755u : 0644u))
     {
         return Status::unsupported("FAT supports root-owned fixed 0644/0755 attributes");
+    }
+    if (name.size() >= max_path_segment)
+    {
+        return Status::name_too_long("FAT name exceeds 31 bytes");
     }
     if (!name_valid(name))
     {

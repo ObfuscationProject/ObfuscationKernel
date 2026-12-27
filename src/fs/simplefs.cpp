@@ -730,6 +730,10 @@ Result<FixedString<simplefs_name_capacity>> SimpleDiskFileSystem::normalize_name
             return Status::unsupported("SimpleFS currently supports a flat root directory");
         }
     }
+    if (path.size() >= simplefs_name_capacity)
+    {
+        return Status::name_too_long("SimpleFS name exceeds 31 bytes");
+    }
     FixedString<simplefs_name_capacity> name{};
     if (auto status = name.assign(path); !status.ok())
     {

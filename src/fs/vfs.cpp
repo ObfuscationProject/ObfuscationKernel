@@ -192,15 +192,11 @@ bool valid_component(std::string_view name)
 // is ENAMETOOLONG there, as on any filesystem with a shorter NAME_MAX.
 Status ram_component(std::string_view name, const char* invalid)
 {
-    if (!valid_component(name))
-    {
-        return Status::invalid_argument(invalid);
-    }
     if (name.size() >= max_path_segment)
     {
         return Status::name_too_long("RAM name exceeds 31 bytes");
     }
-    return {};
+    return valid_component(name) ? Status{} : Status::invalid_argument(invalid);
 }
 } // namespace
 
@@ -2722,8 +2718,11 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                     return status;
                 }
             }
-            if (type == NodeType::symlink
-                && (target.empty() || target.size() >= 256 || target.find('\0') != std::string_view::npos))
+            if (type == NodeType::symlink && target.size() >= 256)
+            {
+                return Status::name_too_long("symlink target exceeds pathname capacity");
+            }
+            if (type == NodeType::symlink && (target.empty() || target.find('\0') != std::string_view::npos))
             {
                 return Status::invalid_argument("invalid symlink target");
             }

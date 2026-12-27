@@ -1255,6 +1255,13 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
+
+inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+{
+    auto status = string_from_user(space, address, path);
+    return status.code() == StatusCode::overflow ? Status::name_too_long("native pathname exceeds capacity") : status;
+}
+
 i64 error(Status status);
 Status encode_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
 Status set_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);

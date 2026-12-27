@@ -3798,6 +3798,10 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     {
         return Status::not_found("ext4 node was removed");
     }
+    if (name.size() > max_name_length)
+    {
+        return Status::name_too_long("ext4 name exceeds 255 bytes");
+    }
     auto data = fs_->inode(ino_);
     if (!data)
     {
@@ -4277,7 +4281,11 @@ Status Ext4Node::create_symlink_active(
     {
         return Status::not_found("ext4 node was removed");
     }
-    if (!valid_name(name) || target.empty() || target.find('\0') != std::string_view::npos)
+    if (auto status = name_status(name, "invalid symbolic link name"); !status)
+    {
+        return status;
+    }
+    if (target.empty() || target.find('\0') != std::string_view::npos)
     {
         return Status::invalid_argument("invalid symbolic link");
     }
@@ -4727,9 +4735,9 @@ Status Ext4Node::link_active(std::string_view name, Node& target, const ResolveC
     {
         return Status::cross_device("hard link crosses filesystems");
     }
-    if (!valid_name(name))
+    if (auto status = name_status(name, "invalid hard link name"); !status)
     {
-        return Status::invalid_argument("invalid hard link name");
+        return status;
     }
     auto& source = static_cast<Ext4Node&>(target);
     if (!source.ino_)
@@ -4836,9 +4844,12 @@ Result<bool> Ext4Node::rename_active(
     {
         return Status::cross_device("rename crosses filesystems");
     }
-    if (!valid_name(old_name) || !valid_name(new_name))
+    for (auto name : {old_name, new_name})
     {
-        return Status::invalid_argument("invalid rename component");
+        if (auto status = name_status(name, "invalid rename component"); !status)
+        {
+            return status;
+        }
     }
     auto& new_parent = static_cast<Ext4Node&>(destination);
     if (!new_parent.ino_)
@@ -5186,9 +5197,9 @@ Status Ext4Node::remove_active(
     {
         return Status::not_found("ext4 node was removed");
     }
-    if (!valid_name(name))
+    if (auto status = name_status(name, "invalid removal name"); !status)
     {
-        return Status::invalid_argument("invalid removal name");
+        return status;
     }
     auto parent = fs_->inode(ino_);
     if (!parent)

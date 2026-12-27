@@ -35,6 +35,9 @@ invalid allocation data, unsupported records and names before enabling writes.
 FAT32 mirrors and clean flags are checked. Both exFAT boot regions, checksums,
 allocation bitmap, entry-set/name checksums and ASCII upcase mapping are checked.
 
+Names are limited to 31 bytes. Runtime lookup, creation and removal return
+ENAMETOOLONG for longer components before any directory search.
+
 Retained lookup/create acquires lifetime ownership within the provider operation.
 Creation and removal take the shared VFS name gate before provider admission.
 Removal compares the retained victim with the live entry, including alias

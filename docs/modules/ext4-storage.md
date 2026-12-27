@@ -106,6 +106,8 @@ after a successful block read on descent.
 The separate bounded writer selected by `--journal_root=mounted-metadata`
 accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
 Outside that range it refuses timestamped data writes and mode or owner changes.
+Its 31-byte component limit applies to lookups and namespace changes.
+Longer components return ENAMETOOLONG before a directory search or update.
 
 ## Supported on-disk format (legacy profile)
 
@@ -118,7 +120,7 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
   at most four physical runs. Sparse holes read as zeros. Initialized extents
   beyond EOF and unwritten-extent mutation are explicitly unsupported.
 - Regular files, symbolic links and ordinary linear directories; Linux-layout 32-bit uid/gid updates; other creator OS layouts are rejected.
-- 128 cached nodes, 31-byte component names, 64-entry directory listing buffers.
+- 128 cached nodes, 255-byte component names, 32-entry directory listing pages.
 
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the

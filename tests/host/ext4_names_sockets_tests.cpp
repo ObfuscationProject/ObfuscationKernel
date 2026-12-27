@@ -205,8 +205,14 @@ void mutate(Fixture& f)
     auto refused = s.open(too_long, posix::o_CREAT | posix::o_WRONLY, 0644);
     CHECK(!refused && refused.status().code() == StatusCode::name_too_long);
     CHECK(syscall::ErrnoMapper::errno_for(refused.status()) == 36);
-    CHECK(!s.mkdir(too_long, 0755));
-    CHECK(!s.stat(too_long));
+    CHECK(s.mkdir(too_long, 0755).code() == StatusCode::name_too_long);
+    CHECK(s.stat(too_long).status().code() == StatusCode::name_too_long);
+    auto& root = *f.fs.root();
+    CHECK(root.lookup_child_retained(too_long).status().code() == StatusCode::name_too_long);
+    CHECK(root.create_symlink(too_long, "file", 0, 0).code() == StatusCode::name_too_long);
+    CHECK(root.link(too_long, root).code() == StatusCode::name_too_long);
+    CHECK(root.rename("names", root, too_long).code() == StatusCode::name_too_long);
+    CHECK(root.remove(too_long, false).code() == StatusCode::name_too_long);
     // A long directory, entered and left by name, and a long rename and link.
     const auto deep = long_name(240, 'd');
     CHECK(s.mkdir(deep, 0755));

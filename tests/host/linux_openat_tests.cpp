@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -389,8 +390,12 @@ void test_profile(
     CHECK(kernel.posix().stat("/work/file").value().size == 2 * (sizeof(data) - 1));
     std::memset(mock::memory.data() + 128, 'a', 256);
     CHECK(call(posix::at_FDCWD, path_address, 0) == -36);
-    CHECK(open("/work/abcdefghijklmnopqrstuvwxyz0123456789", 0) == -36);
-    CHECK(open("/work/abcdefghijklmnopqrstuvwxyz0123456789", Open::create | Open::nofollow) == -36);
+    const auto limit = "/work/" + std::string(31, 'a');
+    CHECK(open(limit, exclusive) == 4 && kernel.posix().close(4));
+    CHECK(open(limit + "a", 0) == -36);
+    CHECK(open(limit + "a", Open::create | Open::nofollow) == -36);
+    CHECK(kernel.posix().unlink(limit));
+    CHECK(open(std::string(245, '/') + "/work/file", 0) == 4 && kernel.posix().close(4));
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
         CHECK(open("/work/file", u64{1} << 40) == 4);
@@ -677,6 +682,28 @@ int main()
     CHECK(kernel.posix().set_identity(0, 0));
     CHECK(kernel.vfs().create("/work", fs::NodeType::directory));
     CHECK(kernel.vfs().create("/large", fs::NodeType::directory));
+    const auto invoke = [&](syscall::Number number, std::array<uptr, 6> args)
+    {
+        bool complete = true;
+        const auto result = native::dispatch(kernel, pid, {static_cast<uptr>(number), args}, complete);
+        CHECK(complete);
+        return result;
+    };
+    const auto limit = "/work/" + std::string(31, 'n');
+    put_path(limit);
+    CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == 3 && kernel.posix().close(3));
+    put_path(limit + "n");
+    CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == -36);
+    put_path(std::string(255 - limit.size(), '/') + limit);
+    CHECK(invoke(syscall::Number::open, {path_address}) == 3 && kernel.posix().close(3));
+    put_path(std::string(256, 'n'));
+    CHECK(invoke(syscall::Number::open, {path_address}) == -36);
+    CHECK(invoke(syscall::Number::stat, {path_address, hw::user_begin + 512}) == -36);
+    CHECK(invoke(syscall::Number::unlink, {path_address}) == -36);
+    put_path(limit, path_address + 512);
+    CHECK(invoke(syscall::Number::rename, {path_address + 512, path_address}) == -36);
+    CHECK(invoke(syscall::Number::symlink, {path_address, path_address + 512}) == -36);
+    CHECK(kernel.posix().unlink(limit));
     CHECK(kernel.posix().symlinkat("file", posix::at_FDCWD, "/work/link"));
     static LargeNode directory(true), large;
     directory.child = &large;

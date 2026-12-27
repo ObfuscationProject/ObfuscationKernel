@@ -6401,6 +6401,10 @@ class Ext4MountedMetadata final
 
         Result<Node*> lookup_child(std::string_view name) override
         {
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
             return mount_->read_operation(
                 [&]() -> Result<Node*>
                 {
@@ -6427,6 +6431,10 @@ class Ext4MountedMetadata final
 
         Result<Node*> lookup_child_retained(std::string_view name) override
         {
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
             Node* retained{};
             auto found = mount_->read_operation(
                 [&]() -> Result<Node*>
@@ -6821,6 +6829,10 @@ class Ext4MountedMetadata final
             {
                 return commit.status;
             }
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
             return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context, check);
         }
 
@@ -6831,6 +6843,10 @@ class Ext4MountedMetadata final
 
         Status rename(std::string_view old_name, Node& destination, std::string_view new_name) override
         {
+            if (auto status = check_length(old_name, new_name); !status)
+            {
+                return status;
+            }
             return mount_->rename_dispatch(*this, old_name, destination, new_name);
         }
 
@@ -6841,6 +6857,10 @@ class Ext4MountedMetadata final
             const RenameCheck& check
         ) override
         {
+            if (auto status = check_length(old_name, new_name); !status)
+            {
+                return status;
+            }
             RenameAttempt attempt{check};
             auto status = mount_->rename_dispatch(*this, old_name, destination, new_name, &attempt);
             return status ? Result<bool>{!attempt.changed} : Result<bool>{status};
@@ -6852,6 +6872,15 @@ class Ext4MountedMetadata final
         }
 
     private:
+        static Status check_length(std::string_view name, std::string_view other = {})
+        {
+            if (name.size() >= max_path_segment || other.size() >= max_path_segment)
+            {
+                return Status::name_too_long("mounted metadata name exceeds 31 bytes");
+            }
+            return {};
+        }
+
         // Mount lock held; lifetime acquisition performs no I/O.
         Status retain_locked()
         {
@@ -8709,6 +8738,10 @@ private:
         const ResolveContext& context
     )
     {
+        if (auto status = MountedNode::check_length(name); !status)
+        {
+            return status;
+        }
         const NameCommit commit;
         if (!commit.status)
         {

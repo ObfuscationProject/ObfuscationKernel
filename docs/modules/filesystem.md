@@ -33,7 +33,9 @@ Native string arguments, including both rename paths and unlink, use
 checked copies bounded by the current page and the remaining 256-byte
 capacity. A refused range is retried in smaller pieces. A terminator ends
 the walk before the next page. The Linux open adapter has its own bytewise
-copy in the SDK.
+copy in the SDK. Both pathname boundaries report ENAMETOOLONG if no NUL
+appears in the first 256 bytes. Other native strings retain their overflow
+status.
 
 Symlink creation returns the provider's publication status without looking
 up the new name again. A concurrent unlink cannot turn that success into
@@ -74,9 +76,10 @@ reports the free nodes and buffers. The boot archive may take at most
 beyond that, so that userland keeps room for sockets and runtime directories.
 Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
-failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
-are limited to 31 bytes (`max_path_segment`); a longer valid component is
-ENAMETOOLONG there, for lookups as for creations.
+failed with ENOMEM. RAM, SimpleFS and FAT names are limited to 31 bytes
+(`max_path_segment`). Lookup and creation return ENAMETOOLONG for longer
+components. The boot archive parser treats a component over 31 bytes as
+malformed input and rejects the archive with EINVAL.
 
 ## Retained RAM lookup
 
@@ -171,7 +174,8 @@ and mutation cost in release builds without lookup counters.
 
 Pathname components and directory entries hold up to 255 bytes
 (`max_name_length`, Linux `NAME_MAX`); each filesystem refuses names beyond
-its own limit with ENAMETOOLONG, and ext4 stores the full 255 bytes (lookup,
+its own limit with ENAMETOOLONG. The ext4 block writer stores the full 255
+bytes (lookup,
 create, rename, link, unlink, readdir, htree and the durable writer's
 directory entries; statfs reports `name_max` 255). Before
 `fix/ext4-names-and-sockets` the single constant `max_path_segment = 32`
@@ -226,8 +230,9 @@ retained, so `connect` finds the listener by identity), and the binding's
 release releases it like any retained path, outside the scheduler's
 `ofd_table` lock. `unlink` removes the inode like a blockless file. The
 read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
-socket creation (EOPNOTSUPP); the mounted-metadata lane also keeps its own
-31-byte namespace planner limit (`include/ok/fs/ext4/dir.hpp`).
+socket creation (EOPNOTSUPP). The mounted metadata provider enforces its
+31-byte planner limit at lookup, creation, rename and removal
+(`include/ok/fs/ext4/dir.hpp`).
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
