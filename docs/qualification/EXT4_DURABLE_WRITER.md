@@ -265,7 +265,7 @@ Kept separate; none of them is physical power loss on hardware.
     again after a commit and check the tree, tail and `e2fsck -fn`. Check
     last close behind another orphan, mount cleanup, 100 victims in one
     orphan-file block, a linked orphan-file entry and short-log refusal.
-    Check linked noatime and block-mapped orphans. Shrink 9,000 scattered
+    Check noatime recovery and refusal of block-mapped orphans without writes. Shrink 9,000 scattered
     blocks in at most 40 bounded commits on the normal ring and repeat on a
     116-block ring with smaller steps.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group

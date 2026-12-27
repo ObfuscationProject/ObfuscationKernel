@@ -1861,12 +1861,16 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
     if (le16(record.data() + 26))
     {
         // Resume a linked truncate from the committed size without a new timestamp.
-        // Linux shrinks files whose flags this writer refuses (chattr +A) and
-        // block-mapped ones. Neither may stop the mount: flags do not matter
-        // here, and a file without a plain extent tree only leaves the list.
-        constexpr u32 huge_file_flag = 0x40000; // i_blocks counts filesystem blocks.
-        if (const u32 flags = le32(record.data() + 32);
-            type == mode_regular && !is_inline(record) && (flags & (extents_flag | huge_file_flag)) == extents_flag)
+        // Only retire a recovery record after completing the recorded shrink.
+        if (type != mode_regular)
+        {
+            return Status::unsupported("ext4 linked orphan is not a regular file");
+        }
+        if (auto status = writable(record, true); !status)
+        {
+            return status;
+        }
+        if (!is_inline(record))
         {
             const u64 size = le32(record.data() + 4);
             if (auto status = extent_truncate(ino, record, static_cast<u32>((size + block_size_ - 1) / block_size_));

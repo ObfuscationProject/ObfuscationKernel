@@ -152,8 +152,9 @@ tree, checksums, block counts and allocation state before checkpointing.
 After replay, writable mount resumes a linked regular file at its recorded
 size and frees an unlinked inode completely. Both orphan formats accept
 the Linux noatime flag on regular files during recovery. Ordinary extent
-writes still reject that flag. A linked file without a plain extent tree keeps
-its blocks and only leaves the list. Only the final step retires
+writes still reject that flag. Writable recovery refuses an unsupported linked layout, including
+a block-mapped inode, with its chain entry or orphan-file slot intact.
+Linux or an offline recovery tool can then finish the shrink. Only the final step retires
 the marker. A cut during recovery can repeat this process. Truncates that
 fit one step need no new orphan link.
 

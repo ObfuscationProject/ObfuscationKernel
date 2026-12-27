@@ -423,8 +423,7 @@ def scattered(app, tmp):
 
 
 def foreign_orphans(app, tmp):
-    # Interrupted Linux truncates of files this writer does not write: one with
-    # the noatime flag, one block-mapped. Neither may keep the volume from mounting.
+    # Recovery can ignore noatime, but cannot retire unknown mappings.
     data = tmp / 'foreign-data'
     data.write_bytes(b'x' * 20000)
     for via_file in (False, True):
@@ -442,10 +441,11 @@ def foreign_orphans(app, tmp):
         assert 'orphans=1' in run([app, image, 'replay']).stdout
         assert 'orphans=0' in run([app, image, 'replay']).stdout
         fsck_clean(image, 'noatime last close')
-    for kind in ('noatime', 'block-mapped'):
+    for kind in ('noatime', 'block-mapped', 'block-mapped-slot'):
         image = tmp / f'foreign-{kind}.img'
-        mkfs(image, '1024', PROFILES['csum-htree'], '16M', 512)
-        if kind == 'block-mapped':
+        profile = 'modern' if kind == 'block-mapped-slot' else 'csum-htree'
+        mkfs(image, '1024', PROFILES[profile], '16M', 512)
+        if kind.startswith('block-mapped'):
             debugfs(image, 'feature -extent', write=True)
         debugfs(image, f'write {data} linked', write=True)
         debugfs(image, 'feature extent', write=True)
@@ -453,15 +453,22 @@ def foreign_orphans(app, tmp):
             debugfs(image, 'sif /linked flags 0x80080', write=True)
         ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /linked'))[1])
         debugfs(image, 'sif /linked size 5000', write=True)
-        debugfs(image, f'ssv last_orphan {ino}', write=True)
+        if kind == 'block-mapped-slot':
+            put_orphans(image, '1024', [ino])
+        else:
+            debugfs(image, f'ssv last_orphan {ino}', write=True)
+        if kind.startswith('block-mapped'):
+            stat = debugfs(image, 'stat /linked')
+            assert '(IND)' in stat and 'Blockcount: 42' in stat, stat
+            assert 'plain extent inode' in run([app, image, 'reject']).stdout
+            continue
         assert 'orphans=1' in run([app, image, 'replay']).stdout
         assert 'orphans=0' in run([app, image, 'replay']).stdout
         stat = debugfs(image, 'stat /linked')
         assert debugfs(image, 'cat /linked') == 'x' * 5000 and 'Links: 1' in stat, stat
-        if kind == 'noatime':
-            assert 'Flags: 0x80080' in stat and 'Blockcount: 10' in stat, stat
-            fsck_clean(image, 'flagged truncate')
-    print('PASS interrupted Linux truncates of flagged and block-mapped files mount', flush=True)
+        assert 'Flags: 0x80080' in stat and 'Blockcount: 10' in stat, stat
+        fsck_clean(image, 'flagged truncate')
+    print('PASS noatime recovery and preservation of unsupported block-mapped orphans', flush=True)
 
 
 def orphan_file(app, tmp, block_size):
