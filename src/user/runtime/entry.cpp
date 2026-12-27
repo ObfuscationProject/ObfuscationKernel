@@ -2051,8 +2051,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
-    // Seat0: input, the rescue chord, vblank and the device_read wakes.
-    static_cast<void>(display_service(kernel, now));
     if (!runtime_failure)
     {
         started = false;
@@ -2063,7 +2061,9 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     // sleeps and PTY VTIME timers are thread keys, so no step scans them.
     std::array<u16, sched::max_processes> due_timers{};
     usize due_timer_count = 0;
-    const auto expiry = expire_at_sample(kernel.scheduler(), arch::monotonic_nanoseconds, due_timers, due_timer_count);
+    // Publish seat readiness at the expiry sample before completing polls.
+    const auto expiry =
+        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
     if (!expiry)
     {
         fail_runtime(expiry.status());

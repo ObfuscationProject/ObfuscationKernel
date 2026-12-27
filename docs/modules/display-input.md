@@ -113,7 +113,10 @@ only producer of readiness, poll readiness is read at the time of the last
 pass rather than the live clock (so a vblank deadline alone never makes a
 parked poll ready without a wake), and each wake is covered by an owed-wake
 mark from before the commit is visible (under the lock) until
-`wake_waiters` returned.
+`wake_waiters` returned. Service samples the clock under the housekeeping
+locks before draining input. After the drain it publishes vblank readiness
+and wakes readers at the same monotonic instant used to expire waits.
+A poll therefore sees a due flip before its timeout can complete.
 
 Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
 service pass even when the holder never reads, revokes the lease: scanouts

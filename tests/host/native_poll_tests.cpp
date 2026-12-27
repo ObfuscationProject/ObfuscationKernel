@@ -25,6 +25,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 bool writable = true;
+u64 now = 3000000042;
 } // namespace mock
 
 namespace ok::arch
@@ -36,7 +37,7 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return u64{3000000042};
+    return mock::now;
 }
 
 u64 clock_resolution_ns()
@@ -172,6 +173,8 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     struct Keyboard final : display::InputDevice
     {
         bool rescue{};
+        u64 delay{};
+        bool key{};
 
         u32 capabilities() const override
         {
@@ -180,6 +183,14 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 
         usize poll(std::span<display::InputRecord> events) override
         {
+            mock::now += delay;
+            delay = 0;
+            if (key)
+            {
+                key = false;
+                events[0] = {OK_INPUT_TYPE_KEY, 30, 1};
+                return 1;
+            }
             if (!rescue)
             {
                 return 0;
@@ -192,6 +203,38 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         }
     };
 
+    struct Screen final : display::ScanoutDevice
+    {
+        u32 pixel{};
+
+        display::ScanoutMode mode() const override
+        {
+            return {1, 1, 4, 100000, false};
+        }
+
+        u32* framebuffer() override
+        {
+            return &pixel;
+        }
+
+        Status activate() override
+        {
+            return {};
+        }
+
+        Status flush(u32, u32, u32, u32) override
+        {
+            return {};
+        }
+
+        Status deactivate() override
+        {
+            return {};
+        }
+    };
+
+    static Screen screen;
+    CHECK(display::seat().add_scanout(screen, "test"));
     static Keyboard keyboard;
     static fs::DeviceFileSystem devfs;
     CHECK(display::seat().add_input(keyboard, "keyboard"));
@@ -225,7 +268,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         const std::array<uptr, 6> args{static_cast<uptr>(input.value()), hw::user_begin, sizeof(ok_input_event)};
         CHECK(native::display_read(kernel, process, args, complete, result));
     };
-    CHECK(!native::display_service(kernel, 1) && sequence() == wakes);
+    const auto service = [&]
+    {
+        CHECK(native::display_service(kernel));
+        return native::display_service_due();
+    };
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     // A repeated acquire that cannot store its answer keeps the lease it had.
     {
@@ -244,17 +292,60 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         mock::writable = true;
         CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
     }
-    CHECK(native::display_service(kernel, 2) && sequence() == wakes);
+    CHECK(service() && sequence() == wakes);
+    {
+        // Device polling crosses both vblank and the later poll timeout.
+        auto& device = display::seat();
+        const auto fd = kernel.posix().open("/dev/display0", OK_O_RDONLY);
+        CHECK(fd);
+        auto buffer = device.reserve_buffer(process.pid(), 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+        CHECK(buffer && device.commit_buffer(*buffer.value(), {}));
+        const auto handle = buffer.value()->handle;
+        CHECK(device.present(
+            process.pid(),
+            0,
+            handle,
+            OK_DISPLAY_PRESENT_EVENT,
+            mock::now,
+            [](auto, usize) { return mock::memory.data(); }
+        ));
+        const ok_pollfd watch{fd.value(), OK_POLLIN, 0};
+        std::memcpy(mock::memory.data(), &watch, sizeof(watch));
+        CHECK(
+            native::dispatch(kernel, process.pid(), {OK_SYS_POLL, {hw::user_begin, 1, 11}}, complete) == 0 && !complete
+        );
+        keyboard.delay = 12000000;
+        native::started = true;
+        {
+            native::StepLock lock;
+            CHECK(native::housekeeping(kernel, lock, 0, mock::now - 1));
+        }
+        CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+        CHECK(kernel.posix().activate(process.pid()));
+        complete = true;
+        auto resumed = native::resume_owned_wait(kernel, process, process.leader(), complete);
+        CHECK(resumed && *resumed == 1 && complete);
+        CHECK(device.destroy_buffer(process.pid(), 0, handle, [](auto) { return Status{}; }));
+        CHECK(kernel.posix().close(fd.value()));
+        const auto latest = mock::now;
+        mock::now -= 12000000;
+        keyboard.key = true;
+        const auto sample = native::display_service(kernel);
+        CHECK(sample && sample.value() == mock::now && native::serviced_ns == latest && sequence() == ++wakes);
+        std::array<ok_input_event, 1> events{};
+        const auto read = device.read_input(process.pid(), 0, mock::now, events);
+        CHECK(read && read.value() == 1 && events[0].timestamp_ns == latest);
+    }
     control(OK_SEAT_IOC_RELEASE);
-    CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
     CHECK(native::retire_display_owner(process.pid()));
-    CHECK(!native::display_service(kernel, 4) && sequence() == ++wakes);
+    CHECK(!service() && sequence() == ++wakes);
     CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(kernel.posix().activate(process.pid()));
-    CHECK(!native::display_service(kernel, 5) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;
     read_input();
@@ -268,12 +359,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(native::display_poll_events(kernel, process.pid(), opened.description, 0, events));
         CHECK(events == OK_POLLERR);
     }
-    CHECK(!native::display_service(kernel, 6) && sequence() == wakes);
-    CHECK(!native::display_service(kernel, 7) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;
-    CHECK(!native::display_service(kernel, 8) && sequence() == ++wakes);
-    CHECK(!native::display_service(kernel, 9) && sequence() == wakes);
+    CHECK(!service() && sequence() == ++wakes);
+    CHECK(!service() && sequence() == wakes);
     CHECK(kernel.posix().close(input.value()) && kernel.posix().close(seat.value()));
 }
 

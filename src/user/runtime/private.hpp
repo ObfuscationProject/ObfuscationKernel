@@ -1386,9 +1386,9 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held:
-// display_service_due() then keeps the step's pass going.
-bool display_service(Kernel& kernel, u64 now);
+// readable nodes on their device_read channel. Returns the sample for heap
+// expiry. While a lease is held, display_service_due() keeps the pass going.
+Result<u64> display_service(Kernel& kernel);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for
 // any other node.

@@ -438,20 +438,41 @@ i64 park_read(Kernel& kernel, fs::DisplayNode node, bool& complete)
 }
 } // namespace
 
-bool display_service(Kernel& kernel, u64 now)
+Result<u64> display_service(Kernel& kernel)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
-    seat.service(now);
-    serviced_ns = now;
+    if (seat.holder())
+    {
+        const auto start = arch::monotonic_nanoseconds();
+        if (!start)
+        {
+            return start.status();
+        }
+        if (start.value() > serviced_ns)
+        {
+            serviced_ns = start.value();
+        }
+        seat.service(serviced_ns);
+    }
     report_revocation(seat.take_revocation());
+    // Device polling may cross a vblank and a later poll timeout.
+    const auto end = arch::monotonic_nanoseconds();
+    if (!end)
+    {
+        return end.status();
+    }
+    if (end.value() > serviced_ns)
+    {
+        serviced_ns = end.value();
+    }
     wake_nodes(kernel);
     // A lease holder's readers wait for input from polled controllers
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
     // its pass going while one is held.
     const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
-    return due;
+    return end;
 }
 
 bool display_service_due()
