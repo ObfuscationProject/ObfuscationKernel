@@ -309,17 +309,34 @@ static void check_irq_retirement()
         interrupt::IrqRouter<interrupt::ModelIrqChip>& router;
         Serviced& next;
         interrupt::IrqHandler handler{};
+        std::atomic<bool> entered{};
     } state{router, replacement};
 
     state.handler = [](void* data, interrupt::IrqLine line)
     {
         auto& self = *static_cast<Rebind*>(data);
-        CHECK(self.router.unbind(line, self.handler, data));
+        self.entered = true;
+        while (self.router.bound(line))
+        {
+            std::this_thread::yield();
+        }
         CHECK(self.router.bind(line, level, service, &self.next));
         CHECK(self.router.top_half(line));
     };
     CHECK(router.bind(5, level, state.handler, &state));
+    std::thread retire(
+        [&]
+        {
+            smp::ScopedHostedCpu hosted(1);
+            while (!state.entered)
+            {
+                std::this_thread::yield();
+            }
+            CHECK(router.unbind(5, state.handler, &state));
+        }
+    );
     CHECK(router.top_half(5) && router.drain() == 2);
+    retire.join();
     CHECK(replacement.calls == 1 && replacement.masked_during && !chip.masked(5));
 }
 
@@ -479,8 +496,10 @@ public:
 
     Status mask(interrupt::IrqLine line)
     {
-        return chip_.mask(line);
+        return fail_mask ? Status::io_error("model mask") : chip_.mask(line);
     }
+
+    bool fail_mask{};
 
     Status unmask(interrupt::IrqLine line)
     {
@@ -735,8 +754,10 @@ public:
 
     Status mask(interrupt::IrqLine line)
     {
-        return chip_.mask(line);
+        return fail_mask ? Status::io_error("model mask") : chip_.mask(line);
     }
+
+    bool fail_mask{};
 
     Status unmask(interrupt::IrqLine line)
     {
@@ -918,30 +939,38 @@ static void check_irq_unbind_waits_for_running()
     CHECK(router.controller_errors() == 0);
 }
 
-// A handler that unbinds its own line does not wait for itself.
-static void self_unbinding_service(void* context, interrupt::IrqLine line);
-
-struct SelfUnbinding
-{
-    interrupt::IrqRouter<EdgeModelIrqChip>* router{};
-    bool unbound{};
-};
-
-static void self_unbinding_service(void* context, interrupt::IrqLine line)
-{
-    auto& state = *static_cast<SelfUnbinding*>(context);
-    state.unbound = state.router->unbind(line, self_unbinding_service, context).ok();
-}
-
+// Both contexts must survive the local snapshot, including its later callback.
 static void check_irq_self_unbind()
 {
     EdgeModelIrqChip chip;
     interrupt::IrqRouter<EdgeModelIrqChip> router(chip);
-    CHECK(chip.initialize().ok());
-    SelfUnbinding state{&router};
-    CHECK(router.bind(7, interrupt::IrqTrigger::level, self_unbinding_service, &state).ok());
+    CHECK(chip.initialize());
+
+    struct Shared
+    {
+        interrupt::IrqRouter<EdgeModelIrqChip>& router;
+        interrupt::IrqHandler first{};
+        interrupt::IrqHandler peer{};
+        int calls{};
+    } state{router};
+
+    state.first = [](void* context, interrupt::IrqLine line)
+    {
+        auto& s = *static_cast<Shared*>(context);
+        CHECK(s.router.unbind(line, s.peer, context).code() == StatusCode::busy);
+        CHECK(s.router.unbind(line, s.first, context).code() == StatusCode::busy);
+    };
+    state.peer = [](void* context, interrupt::IrqLine) { ++static_cast<Shared*>(context)->calls; };
+    CHECK(router.bind(7, interrupt::IrqTrigger::level, state.first, &state));
+    CHECK(router.bind(7, interrupt::IrqTrigger::level, state.peer, &state));
     smp::ScopedHostedCpu hosted(1);
-    CHECK(router.top_half(7) && router.drain() == 1 && state.unbound && !router.bound(7) && !router.running());
+    CHECK(router.top_half(7) && router.drain() == 1 && state.calls == 1 && !router.running());
+    CHECK(router.unbind(7, state.first, &state));
+    chip.fail_mask = true;
+    CHECK(router.unbind(7, state.peer, &state).code() == StatusCode::io_error && router.bound(7));
+    chip.fail_mask = false;
+    CHECK(router.top_half(7) && router.drain() == 1 && state.calls == 2);
+    CHECK(router.unbind(7, state.peer, &state) && !router.bound(7));
 }
 
 // A device that edges on every handler run (an unmasked edge line under a

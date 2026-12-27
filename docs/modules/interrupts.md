@@ -58,7 +58,10 @@ lines on chips that lose masked edges.
 one lowers it. A sharer joining later waits for the next interrupt.
 The last unbind drops the pending event and marks the line `retired`,
 so a drain still running the old handlers cannot unmask a new binding.
-The driver still quiesces its device before it unbinds.
+The driver still quiesces its device before it unbinds. Even raw removal
+returns busy inside a local snapshot of the line. Defer removal of self
+or peer until the snapshot finishes. A failed final mask leaves the
+handler registered for retry.
 
 If the line is already running, a drain leaves it pending. Both that
 path and the two-pass limit republish the summary and post CPU 0.
