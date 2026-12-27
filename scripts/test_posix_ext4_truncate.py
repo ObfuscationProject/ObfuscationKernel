@@ -42,6 +42,12 @@ def main():
                 "-E", "lazy_itable_init=0", "-m", "0", str(image), "16M",
             ], check=True)
             images.append((block_size, image))
+        walks = output / "walks.img"
+        subprocess.run([
+            "mke2fs", "-q", "-t", "ext4", "-b", "4096", "-I", "256",
+            "-O", "none,has_journal,extent,filetype,sparse_super,large_file,metadata_csum,dir_index",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0", "-m", "0", str(walks), "32M",
+        ], check=True)
         profiles = ARCHITECTURES if args.arch == "all" else (args.arch,)
         for arch in profiles:
             executable = output / f"truncate-{arch}"
@@ -51,10 +57,11 @@ def main():
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
                   if args.sanitize else []),
-                f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
+                "-DOK_HOST_PATH_METRICS", f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
                 *(str(root / source) for source in SOURCES),
                 str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(executable),
             ], check=True)
+            subprocess.run([str(executable), str(walks), "walks"], check=True)
             for block_size, image in images:
                 subprocess.run([str(executable), str(image)], check=True)
                 print(f"PASS {arch}: hosted POSIX/ext4 {block_size}-byte truncate "

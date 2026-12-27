@@ -3,6 +3,7 @@
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "path_metrics.hpp"
 #include "ram_directory.hpp"
 #include "ram_lookup_stats.hpp"
 
@@ -3596,6 +3597,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     FinalComponent policy
 )
 {
+    OK_PATH_COUNT(walks);
     if (path.empty())
     {
         return Status::not_found("empty pathname");
@@ -3639,6 +3641,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::not_directory("path component has no node");
         }
+        OK_PATH_COUNT(searches);
         auto parent_metadata = current.node->query_metadata();
         if (!parent_metadata)
         {
@@ -3806,6 +3809,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 {
                     return status;
                 }
+                OK_PATH_COUNT(crossings);
                 auto mounted = PathHandle{mounts_[i].root, i + 1};
                 if (auto status = transfer_retained(current_hold, PathReference(mounted)); !status)
                 {
@@ -3916,6 +3920,7 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
 
 Result<bool> VirtualFileSystem::protects_mount(Node& node)
 {
+    OK_PATH_COUNT(sweeps);
     for (const auto& mount : mounts_)
     {
         if (!mount.attached())

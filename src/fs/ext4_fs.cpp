@@ -5,6 +5,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/lock.hpp"
+#include "path_metrics.hpp"
 #include "split_sync.hpp"
 
 namespace ok::fs
@@ -86,6 +87,7 @@ bool power_of(u32 value, u32 base)
 
 Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
 {
+    OK_PATH_COUNT(operations);
     // The fs_provider gate (smp::ServingGate): a re-entry on the owning CPU is
     // busy; a waiter spins SPINNING and serves its interrupts, since the
     // holder may wait for a device line routed to it. The identity checks
@@ -449,6 +451,10 @@ Result<Node*> Ext4Node::lookup_child(std::string_view name)
 
 Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
 {
+    if (name == "..")
+    {
+        OK_PATH_COUNT(parents);
+    }
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
