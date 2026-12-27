@@ -809,10 +809,10 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         }
         if (rcu_enter(RcuMode::idle))
         {
-            cpu_time[cpu].idle.mark_now(true);
+            cpu_time[cpu].begin_idle_wait();
             ok::arch::smp::wait_local();
             rcu_resume();
-            cpu_time[cpu].idle.mark_now(false);
+            cpu_time[cpu].end_idle_wait();
         }
     }
 #else

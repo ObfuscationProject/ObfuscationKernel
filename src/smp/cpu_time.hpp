@@ -38,6 +38,25 @@ private:
 struct CpuTime
 {
     CpuInterval user, idle, online;
+
+    void begin_idle_wait()
+    {
+        idle.mark_now(true);
+        waiting_.store(true, std::memory_order_release);
+    }
+
+    // Some waits handle the interrupt before returning to their caller.
+    void end_idle_wait()
+    {
+        if (waiting_.load(std::memory_order_acquire))
+        {
+            waiting_.store(false, std::memory_order_relaxed);
+            idle.mark_now(false);
+        }
+    }
+
+private:
+    std::atomic<bool> waiting_{};
 };
 
 inline constinit std::array<CpuTime, max_cpus> cpu_time{};

@@ -81,7 +81,9 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
   counters exclude the intervals between slots. `cutime` and `cstime` are zero.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
   user entry to trap return. Idle spans only the CPU 0 scheduler halt or
-  the secondary loop's local wait, including an ongoing wait. The scheduler
+  the secondary loop's local wait, including an ongoing wait. Tick, device
+  and IPI wake hooks close the interval even when the backend handles the
+  interrupt inside the wait. The wait return covers spurious wakes. The scheduler
   idle flag merely advertises availability. Polling, device waits inside
   syscalls, bottom halves, module work and all remaining online time count
   as system. The scheduler's fair clock still measures slot time alone.

@@ -11,6 +11,7 @@
 #include "ok/time/interval_timer.hpp"
 #include "ok/time/latency_histogram.hpp"
 #include "ok/user/native_signal_info.hpp"
+#include "smp/cpu_time.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -29,6 +30,39 @@ using namespace ok;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
+static u64 idle_now;
+static unsigned idle_reads;
+
+Result<u64> ok::arch::monotonic_nanoseconds()
+{
+    ++idle_reads;
+    return idle_now;
+}
+
+static void check_idle_wake()
+{
+    auto& cpu = smp::cpu_time[0];
+    idle_now = 100;
+    cpu.begin_idle_wait();
+    idle_now = 150;
+    ok_interrupt_tick();
+    idle_now = 200;
+    cpu.end_idle_wait();
+    CHECK(cpu.idle.total(idle_now) == 50 && idle_reads == 2);
+    cpu.begin_idle_wait();
+    idle_now = 225;
+    ok_interrupt_wake();
+    idle_now = 250;
+    ok_interrupt_top_half(8);
+    CHECK(cpu.idle.total(idle_now) == 75 && idle_reads == 4);
+    cpu.begin_idle_wait();
+    idle_now = 275;
+    ok_interrupt_top_half(8);
+    idle_now = 300;
+    cpu.end_idle_wait();
+    CHECK(cpu.idle.total(idle_now) == 100 && idle_reads == 6);
+}
 
 struct Serviced
 {
@@ -1204,6 +1238,7 @@ static void check_latency_histogram()
 
 int main()
 {
+    check_idle_wake();
     check_entry_pic();
     check_irq_router();
     check_irq_routing();

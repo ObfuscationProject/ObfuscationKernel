@@ -757,6 +757,13 @@ void claim_platform_irq()
 
 namespace
 {
+void finish_idle_wait()
+{
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+    smp::cpu_time[smp::current_cpu()].end_idle_wait();
+#endif
+}
+
 // `waits`: the line (waiting_value) or waiting_any a device waiter drains
 // itself, so top halves of it on other CPUs end the wait (wake_waiters); 0
 // for the kernel loop's idle.
@@ -794,17 +801,12 @@ bool wait_here(u32 waits)
 #if defined(OK_PLATFORM_IRQ_WAIT)
         if (!waits)
         {
-            smp::cpu_time[smp::current_cpu()].idle.mark_now(true);
+            smp::cpu_time[smp::current_cpu()].begin_idle_wait();
         }
 #endif
         halt_until_interrupt();
         smp::rcu_resume();
-#if defined(OK_PLATFORM_IRQ_WAIT)
-        if (!waits)
-        {
-            smp::cpu_time[smp::current_cpu()].idle.mark_now(false);
-        }
-#endif
+        finish_idle_wait(); // Also covers a spurious wake.
     }
     self.waiting_line.store(0, std::memory_order_relaxed);
     return true;
@@ -1151,6 +1153,7 @@ IrqStatistics platform_irq_statistics()
 // and other CPUs waiting in wait_for_interrupt() are sent an IPI.
 extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
 {
+    ok::interrupt::finish_idle_wait();
     using namespace ok::interrupt;
     // Top halves take only ranks from irq_router up (top_half_asserts).
     const ok::smp::TopHalfScope top_half;
@@ -1167,6 +1170,7 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
 
 extern "C" void ok_interrupt_tick()
 {
+    ok::interrupt::finish_idle_wait();
     auto& self = ok::interrupt::local_interrupts();
     ok::interrupt::bump(self.ticks);
     ok::smp::return_work[0].post();
@@ -1175,5 +1179,6 @@ extern "C" void ok_interrupt_tick()
 
 extern "C" void ok_interrupt_wake()
 {
+    ok::interrupt::finish_idle_wait();
     ok::interrupt::local_interrupts().woken.store(true, std::memory_order_relaxed);
 }
