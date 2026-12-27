@@ -82,6 +82,17 @@ participants or callbacks. The task service supplies cooperative waits and
 wakeups. Native modules use the existing
 [context-checked exports](module-services.md#rcu) and the same head layout.
 
+### Bounded kernel storage
+
+`src/smp/rcu_pool.hpp` reserves a fixed slot with an intrusive head and
+charges its full size, including padding, before publication. An abandoned
+reservation rolls back. A published object keeps the charge through removal
+and callback execution until the callback returns its slot. This conservative
+limit covers live and deferred objects together. The pool must outlive its
+callbacks. The writer clears the old root before enqueue and can leave it
+empty on refusal, using the locked lookup. No wait or further reservation
+is needed to discard a cache. Module-owned heads use their existing path.
+
 ## How a period ends
 
 The rank-49 `module_rcu` lock serializes period targets, participant changes

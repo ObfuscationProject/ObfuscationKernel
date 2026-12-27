@@ -1,4 +1,5 @@
 // Hosted model. CPU identities and transitions are simulated.
+#include "../../src/smp/rcu_pool.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/gate.hpp"
@@ -145,6 +146,61 @@ void discipline()
 }
 #endif
 auto invoke = [](auto fn, RcuHead* head) { fn(head); };
+
+struct Index : RcuHead
+{
+    u32 value{};
+};
+
+template <usize Slots, usize Limit>
+void pressure()
+{
+    static RcuPool<Index, Slots, Limit> pool;
+    static usize callbacks{};
+    std::atomic<Index*> root{};
+    {
+        // Abandon construction after a successful reservation.
+        auto pending = pool.reserve();
+        assert(pending.get() && pool.charged_bytes() == sizeof(Index));
+    }
+    assert(!root.load() && !pool.charged_bytes());
+    {
+        ModelGuard held;
+        for (u32 n = 1; n <= 2; ++n)
+        {
+            auto next = pool.reserve();
+            assert(next.get());
+            next.get()->value = n;
+            next.publish(root);
+            auto* old = held.load(root);
+            rcu_publish(root, nullptr);
+            rcu.call_rcu(
+                *old,
+                [](RcuHead* head)
+                {
+                    auto* index = static_cast<Index*>(head);
+                    assert(index->value == ++callbacks);
+                    index->value = 0;
+                    pool.reclaim(head);
+                }
+            );
+            assert(!rcu.poll_grace_period() && !rcu.run_callbacks(invoke));
+            assert(old->value == n);
+        }
+        assert(!pool.reserve().get() && !root.load());
+        assert(pool.charged_bytes() == 2 * sizeof(Index));
+    }
+    const auto prefix = rcu.barrier_target();
+    for (usize n = 1; n <= 2; ++n)
+    {
+        rcu.report_quiescent();
+        assert(rcu.poll_grace_period());
+        assert(pool.charged_bytes() == (3 - n) * sizeof(Index));
+        assert(rcu.run_callbacks(invoke) && callbacks == n);
+        assert(pool.charged_bytes() == (2 - n) * sizeof(Index));
+    }
+    assert(rcu.callbacks_run() == prefix && pool.reserve().get());
+}
 
 void deferred()
 {
@@ -407,6 +463,8 @@ int main()
     assert(!root.load());
     rcu_state.local().passes.store(~u32{0} - 7);
     deferred();
+    pressure<2, 3 * sizeof(Index)>();
+    pressure<3, 3 * sizeof(Index) - 1>();
 #if defined(OK_HOSTED_LOCK_MODEL)
     boundaries();
     publication();
