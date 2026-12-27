@@ -105,7 +105,10 @@ class NativeUdpService final
 {
 public:
     static constexpr usize socket_capacity = 16;
-    static constexpr usize queue_capacity = 2;
+    // Two slots per socket are guaranteed even when the burst pool is full.
+    static constexpr usize queue_capacity = 2, burst_capacity = 8;
+    static constexpr usize shared_slots = 32, user_slots = 16;
+    static constexpr usize datagrams = socket_capacity * queue_capacity + shared_slots;
     static constexpr usize datagram_capacity = 1472;
     static constexpr usize frame_capacity = 1514;
 
@@ -145,7 +148,7 @@ public:
     [[nodiscard]] bool local_address(const IpAddress& address) const;
     // A socket's family is fixed at open; addresses of the other family are
     // refused. IPv6 sockets need the attached interface.
-    Result<u32> open(Family family = Family::ipv4);
+    Result<u32> open(Family family = Family::ipv4, u32 uid = 0);
     [[nodiscard]] Result<Family> family(u32 handle) const;
     Status close(u32 handle);
     // Ports 1-1023 are the caller's policy (Linux CAP_NET_BIND_SERVICE: the
@@ -265,7 +268,14 @@ private:
         u16 peer_port{};
         NativeUdpOptions options{};
         usize head{}, count{};
-        std::array<Datagram, queue_capacity> queue{};
+        std::array<u8, burst_capacity> queue{};
+        usize owner{};
+    };
+
+    struct Owner
+    {
+        u32 uid{};
+        usize sockets{}, extra{};
     };
 
     [[nodiscard]] Socket* find(u32 handle);
@@ -278,7 +288,14 @@ private:
     NativeUdpFrame drop();
     Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
 
+    void dequeue(Socket& socket);
+
     std::array<Socket, socket_capacity> sockets_{};
+    std::array<Owner, socket_capacity> owners_{};
+    std::array<Datagram, datagrams> messages_{};
+    static_assert(datagrams <= 256);
+    std::array<u8, datagrams> free_{};
+    usize returned_{}, next_{}, extra_{};
     NativeUdpLink link_{};
     EthernetInterface* interface_{};
     bool configured_{};

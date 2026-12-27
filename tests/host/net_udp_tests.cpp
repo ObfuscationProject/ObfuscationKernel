@@ -63,6 +63,67 @@ struct Fixture
     }
 };
 
+void bursts()
+{
+    Fixture f;
+    auto& udp = f.udp;
+    using Kind = net::NativeUdpFrameKind;
+    auto open = [&](u32 uid, u16 port)
+    {
+        auto socket = udp.open(Family::ipv4, uid);
+        CHECK(socket && udp.bind(socket.value(), {}, port));
+        return socket.value();
+    };
+    const auto first = open(1, 9000);
+    std::array<std::byte, 1472> body{};
+    std::array<std::byte, 1500> packet{};
+    usize delivered{};
+    for (usize left = 65536; left;)
+    {
+        usize count{};
+        while (count < 8 && left)
+        {
+            const usize n = left < body.size() ? left : body.size();
+            body[0] = std::byte{static_cast<u8>(7 - count)};
+            auto built = wire::build_udp(packet, router4, self4, 4000, 9000, 7, 64, std::span{body}.first(n));
+            CHECK(built);
+            CHECK(udp.deliver(std::span{packet}.first(built.value())).value().kind == Kind::udp_queued);
+            ++count;
+            left -= n;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            auto d = udp.peek(first);
+            CHECK(d && wire::byte(d.value().payload, 0) == 7 - i);
+            delivered += d.value().payload.size();
+            CHECK(udp.consume(first));
+        }
+    }
+    CHECK(delivered == 65536 && udp.dropped_frames() == 0);
+    std::printf("UDP burst bytes=%zu service_bytes=%zu\n", delivered, sizeof(udp));
+
+    auto fill = [&](u16 port, usize count)
+    {
+        auto data = udp4(router4, self4, port);
+        for (usize i = 0; i < count; ++i)
+        {
+            CHECK(udp.deliver(data).value().kind == Kind::udp_queued);
+        }
+        CHECK(udp.deliver(data).value().kind == Kind::dropped);
+    };
+    fill(9000, 8);
+    for (u16 i = 1; i < 16; ++i)
+    {
+        open(i / 3 + 1, 9000 + i);
+        fill(9000 + i, i >= 6 ? 2 : (i % 3 == 2 ? 6 : 8));
+    }
+    CHECK(udp.consume(first));
+    fill(9002, 1);
+    CHECK(udp.close(first));
+    fill(9002, 1);
+    fill(9006, 4);
+}
+
 void ipv6_sockets()
 {
     Fixture f;
@@ -231,6 +292,7 @@ void icmp_refusal()
 
 int main()
 {
+    bursts();
     ipv6_sockets();
     ipv4_through_interface();
     icmp_refusal();

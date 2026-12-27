@@ -1950,7 +1950,10 @@ i64 native_udp_call(
                 return error(status);
             }
         }
-        auto opened = kernel.native_udp().open(a[0] == OK_AF_INET6 ? net::Family::ipv6 : net::Family::ipv4);
+        auto opened = kernel.native_udp().open(
+            a[0] == OK_AF_INET6 ? net::Family::ipv6 : net::Family::ipv4,
+            process->credentials().euid
+        );
         if (!opened)
         {
             return error(opened.status());

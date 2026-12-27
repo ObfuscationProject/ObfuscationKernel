@@ -3205,7 +3205,7 @@ private:
                         case SocketOption::send_buffer:
                             return static_cast<u32>(Udp::datagram_capacity);
                         case SocketOption::receive_buffer:
-                            return static_cast<u32>(Udp::queue_capacity * Udp::datagram_capacity);
+                            return static_cast<u32>(Udp::burst_capacity * Udp::datagram_capacity);
                         case SocketOption::protocol:
                             return OK_IPPROTO_UDP;
                         case SocketOption::domain:

@@ -979,7 +979,7 @@ void udp_refusal(Kernel& kernel, bool linux)
 
     for (const auto& [option, value] :
          {Read{OK_SO_SNDBUF, 1472},
-          Read{OK_SO_RCVBUF, 2944},
+          Read{OK_SO_RCVBUF, 11776},
           Read{OK_SO_PROTOCOL, 17},
           Read{OK_SO_DOMAIN, 2},
           Read{OK_SO_ACCEPTCONN, 0},

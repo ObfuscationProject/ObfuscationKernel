@@ -260,15 +260,22 @@ void queue_and_wire()
     CHECK(ingress(service, 40000, 40001).value().kind == NativeUdpFrameKind::dropped);
     CHECK(service.readiness(endpoint).value().sequence == before.sequence);
     CHECK(ingress(service, 40000, 40002).value().kind == NativeUdpFrameKind::udp_queued);
+    for (usize i = 2; i < NativeUdpService::burst_capacity; ++i)
+    {
+        CHECK(ingress(service, 40000, 40002).value().kind == NativeUdpFrameKind::udp_queued);
+    }
     const auto full = service.readiness(endpoint).value();
-    CHECK(full.queued_datagrams == 2);
+    CHECK(full.queued_datagrams == 8);
     const auto drops = service.dropped_frames();
     CHECK(ingress(service, 40000, 40003).value().kind == NativeUdpFrameKind::dropped);
     CHECK(ingress(service, 40000, 40002).value().kind == NativeUdpFrameKind::dropped);
     CHECK(service.dropped_frames() == drops + 2 && service.readiness(endpoint).value().sequence == full.sequence);
     CHECK(service.consume(endpoint));
-    CHECK(service.peek(endpoint).value().source_port == 40002);
-    CHECK(service.consume(endpoint));
+    for (usize i = 1; i < full.queued_datagrams; ++i)
+    {
+        CHECK(service.peek(endpoint).value().source_port == 40002);
+        CHECK(service.consume(endpoint));
+    }
     CHECK(service.connect(endpoint, link.peer_ip, 0));
     CHECK(ingress(service, 40000, 0).value().kind == NativeUdpFrameKind::udp_queued);
     CHECK(ingress(service, 40000, 65535).value().kind == NativeUdpFrameKind::udp_queued);

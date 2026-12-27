@@ -55,7 +55,15 @@ Layers:
   Distinct specific addresses can share a port. Delivery chooses the most
   specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit.
-- UDP receive queues retain only tickets. Under the task lock, notification
+- The 16 UDP sockets share 64 datagram slots. Each socket retains two
+  guaranteed slots (the SDK queue capacity) and can hold eight in total
+  (11,776 payload bytes reported by SO_RCVBUF). Of 32 extra slots, up to
+  16 are charged to one opening effective UID across both families and
+  personalities. Consume and last close return the charges. Exhaustion
+  drops the incoming datagram. Payload storage totals 94,208 bytes.
+  Including metadata the whole service takes 98,720 bytes on hosted
+  x86-64. Alignment and pointer widths depend on the profile.
+- UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux
   receive membership lookups and exec preflight take the network service
