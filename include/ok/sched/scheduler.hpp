@@ -2396,6 +2396,7 @@ private:
     Status begin_process_exit(ProcessId pid);
     [[nodiscard]] const ProcessControlBlock* session_process(ProcessId task) const;
     Status finish_process(ProcessId pid, i32 code, u8 signal);
+    void change_process_group(ProcessControlBlock& process, ProcessId group);
     void wake_job_waiters(const ProcessControlBlock& process);
     [[nodiscard]] ProcessControlBlock* console_caller();
     void retire_console_process(ProcessId pid);

@@ -2899,6 +2899,32 @@ Result<ProcessId> SchedulerState::session_id(ProcessId caller, i32 pid) const
     return process->session_id();
 }
 
+// Under the task table, a move can remove the last match or bring a report.
+void SchedulerState::change_process_group(ProcessControlBlock& process, ProcessId group)
+{
+    const auto previous = process.process_group_id();
+    if (previous == group)
+    {
+        return;
+    }
+    process.group_.id = group;
+    const auto parent = process.parent_pid();
+    if (!parent)
+    {
+        return;
+    }
+    bool pending;
+    {
+        TaskHold hold{task_slot(process)};
+        pending = process.departed() || process.job_.stop_report || process.job_.continue_report;
+    }
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(previous)));
+    if (pending)
+    {
+        wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(group)));
+    }
+}
+
 Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
 {
     const auto* source = find(caller);
@@ -2967,7 +2993,7 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
     }
     {
         const TableHold table{task_table_};
-        process->group_.id = static_cast<ProcessId>(pgid);
+        change_process_group(*process, static_cast<ProcessId>(pgid));
     }
     {
         // A lost console authority's wake, owed until cancel_console_epoch
@@ -3005,7 +3031,7 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
     {
         const TableHold table{task_table_};
         process->session_.id = caller;
-        process->group_.id = caller;
+        change_process_group(*process, caller);
     }
     process->ctty_detached_ = false;
     {

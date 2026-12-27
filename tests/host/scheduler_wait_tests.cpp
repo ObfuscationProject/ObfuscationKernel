@@ -264,6 +264,62 @@ void test_pipe_writer_peer_exit()
     CHECK(!broken && broken.status().code() == StatusCode::broken_pipe);
 }
 
+void test_group_wait_membership()
+{
+    for (bool session : {false, true})
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto parent = f.create();
+        const auto child = s.fork_process(parent);
+        CHECK(child);
+        const auto key = SchedulerState::child_group_wait_key(parent);
+        const auto ticket = f.wait(parent, ThreadWaitReason::child, key);
+        CHECK(s.set_process_group(child.value(), 0, parent));
+        CHECK(s.find(parent)->leader().wait_registration.pending(ticket));
+        if (session)
+        {
+            CHECK(s.create_session(child.value()));
+        }
+        else
+        {
+            CHECK(s.set_process_group(child.value(), 0, 0));
+        }
+        CHECK(!s.find(parent)->leader().wait_registration.pending(ticket));
+        CHECK(s.find(child.value())->process_group_id() == child.value());
+    }
+
+    for (unsigned report = 0; report < 4; ++report)
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto parent = f.create();
+        const auto peer = s.fork_process(parent);
+        const auto child = s.fork_process(parent);
+        const auto other = s.fork_process(parent);
+        CHECK(peer && child && other && s.set_process_group(parent, peer.value(), 0));
+        CHECK(s.fork_process(other.value()));
+        if (report == 3)
+        {
+            CHECK(s.exit_process(child.value(), 12));
+        }
+        else if (report)
+        {
+            CHECK(s.stop_process(child.value(), 19));
+            if (report == 2)
+            {
+                CHECK(s.continue_process(child.value()));
+            }
+        }
+        const auto unrelated =
+            f.wait(other.value(), ThreadWaitReason::child, SchedulerState::child_group_wait_key(parent));
+        const auto next = f.wait(parent, ThreadWaitReason::child, SchedulerState::child_group_wait_key(peer.value()));
+        CHECK(s.set_process_group(parent, child.value(), peer.value()));
+        CHECK(s.find(parent)->leader().wait_registration.pending(next) == (report == 0));
+        CHECK(s.find(other.value())->leader().wait_registration.pending(unrelated));
+    }
+}
+
 void test_parent_channels()
 {
     for (usize count : {1, 4, 16})
@@ -997,6 +1053,7 @@ int main()
     test_pipe_readiness_and_peer_exit();
     test_pipe_writer_peer_exit();
     test_parent_channels();
+    test_group_wait_membership();
 #ifdef OK_SCHEDULER_WAIT_MODEL
     test_fork_and_live_adoption();
 #endif

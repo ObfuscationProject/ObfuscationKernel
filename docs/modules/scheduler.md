@@ -358,7 +358,10 @@ so retirement cannot change the slots during that check.
 
 The scheduler hashes the parent's PID together with the child selector
 (specific PID, any child or process group). Exit, stop and continue wake
-matching waiters of that parent. Explicit reparenting wakes the former
+matching waiters of that parent. A group change by setpgid or setsid
+wakes the parent's old group channel to recheck eligibility and the new
+one if the child carries an exit, stop or continue report. Unchanged
+membership leaves both channels alone. Explicit reparenting wakes the former
 parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle
