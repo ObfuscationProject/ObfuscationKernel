@@ -367,7 +367,7 @@ void test_parent_channels()
 namespace ok::sched
 {
 Scheduler* forking{};
-ProcessId linking{}, adopting{};
+ProcessId linking{}, adopting{}, thread_group{};
 
 void observe_child_link(ProcessId child)
 {
@@ -381,9 +381,26 @@ void observe_child_link(ProcessId child)
 
 void observe_state_read(ProcessId pid)
 {
-    CHECK(pid != adopting);
+    CHECK(pid != adopting && pid != thread_group);
 }
 } // namespace ok::sched
+
+void test_thread_group_lifecycle()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    CHECK(s.configure_cpus(2) && s.set_online_cpus(3));
+    const auto pid = f.create();
+    const auto peer = s.create_thread(pid, f.context);
+    CHECK(peer && s.activate_thread(pid, pid, 1) && s.activate_thread(pid, peer.value(), 0));
+    thread_group = pid;
+    const auto child = s.create_thread(pid, f.context);
+    CHECK(child);
+    const auto remaining = s.exit_thread(pid, peer.value());
+    CHECK(remaining && remaining.value() == 2);
+    thread_group = 0;
+    CHECK(s.current_tid(1) == pid && s.find_thread(pid, child.value()));
+}
 
 void test_fork_and_live_adoption()
 {
@@ -1076,6 +1093,7 @@ int main()
     test_parent_channels();
     test_group_wait_membership();
 #ifdef OK_SCHEDULER_WAIT_MODEL
+    test_thread_group_lifecycle();
     test_fork_and_live_adoption();
 #endif
     test_explicit_reparent();

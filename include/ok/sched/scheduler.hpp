@@ -994,7 +994,7 @@ public:
         {
             return Status::not_found("process not found");
         }
-        if (process->state() == ProcessState::exited || process->state() == ProcessState::zombie)
+        if (process->departed())
         {
             return Status::invalid_argument("cannot create a thread for an exited process");
         }

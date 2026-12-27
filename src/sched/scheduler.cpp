@@ -385,22 +385,21 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
     {
         return Status::not_found("thread retirement identity not found");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited
-        || thread->state == ProcessState::exited)
-    {
-        return Status::already_exists("thread is already retired");
-    }
-    if (thread_running_on_other_cpu(*thread, cpu))
-    {
-        return Status::busy("thread is owned by another CPU");
-    }
-    if (thread->entry_stack.pool || thread->kernel_stack_top)
-    {
-        return Status::busy("thread-owned kernel stack must be retired first");
-    }
     {
         auto& slot = task_slot(*process);
         TaskHold hold{slot};
+        if (process->departed() || thread->state == ProcessState::exited)
+        {
+            return Status::already_exists("thread is already retired");
+        }
+        if (thread_running_on_other_cpu(*thread, cpu))
+        {
+            return Status::busy("thread is owned by another CPU");
+        }
+        if (thread->entry_stack.pool || thread->kernel_stack_top)
+        {
+            return Status::busy("thread-owned kernel stack must be retired first");
+        }
         thread->wait_registration.cancel();
         thread->native_deadline.cancel();
         forget_wait_deadline_locked(process->thread_index(*thread));

@@ -120,7 +120,9 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   place), live or exited. `live_threads()` yields live slots,
   `thread_records()` live and exited ones, `leader()` slot 0 whatever its
   state, `main_thread()` the leader while it lives and else the lowest live
-  slot. Thread exit keeps an exited record; a later clone reuses the first
+  slot. Thread creation and exit check the stored process lifecycle without
+  reading siblings' scheduling states. Exit checks the retiring thread's
+  state and CPU under its task lock. A later clone reuses the first
   exited record that holds nothing, and exec clears every sibling slot.
 - `ThreadHandle{index = slot * 8 + thread, tid}` names a thread while that
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
