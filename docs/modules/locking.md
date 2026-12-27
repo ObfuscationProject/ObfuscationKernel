@@ -406,6 +406,9 @@ polling the devices under the BKL. A rescue input poll cannot clear it.
   `VirtualFileSystem::lock_`, `ram_pool_`, ext4 `identity_lock_`, the
   journalled filesystem's locks and `BlockSessions::lock_`.
 - The spare channel list lock never nests with a channel bucket lock.
+  Wait registration checks that its owner is running without an active
+  ticket under the task lock, releases it to unlink stale channels and
+  validates again at arm. A busy return preserves the original wait.
 - Each pending wait bitmap has a writer lock. Readers use the published
   words and recheck the owner. A pipe slot lock can enclose a bit update.
 

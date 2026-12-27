@@ -3937,6 +3937,14 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
     {
         return Status::not_found("no current thread to block");
     }
+    // A refused second arm must leave the live ticket's channels intact.
+    {
+        TaskHold hold{task_slot(*process)};
+        if (current->state != ProcessState::running || current->wait_registration.active())
+        {
+            return Status::busy("wait owner is not running or already waiting");
+        }
+    }
     // Owner unlink: entries the previous wait left go before this one links.
     release_wait_links(*process, *current);
     WaitTicket armed{};

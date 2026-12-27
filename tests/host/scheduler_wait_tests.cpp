@@ -54,10 +54,10 @@ void test_identity_rearm_and_completion_order()
     CHECK(!f.scheduler.register_current_wait(ThreadWaitReason::none, 0));
     CHECK(!f.scheduler.register_current_wait(ThreadWaitReason::poll, 0));
     const auto owner = f.create(), other = f.create();
-    const auto ticket = f.wait(owner);
+    const auto ticket = f.wait(owner, ThreadWaitReason::pipe_read, 17);
     auto* thread = f.scheduler.find_thread(ticket.owner, ticket.thread);
     CHECK(thread && f.scheduler.current_thread() == thread);
-    CHECK(!f.scheduler.register_current_wait(ThreadWaitReason::poll, 18));
+    CHECK(f.scheduler.register_current_wait(ThreadWaitReason::poll, 18).status().code() == StatusCode::busy);
     auto forged = ticket;
     forged.owner = other;
     CHECK(!f.scheduler.complete_wait(forged, WaitCompletion::ready));
@@ -76,7 +76,8 @@ void test_identity_rearm_and_completion_order()
     const auto key = f.scheduler.find(ticket.owner)->thread_index(*thread);
     CHECK(f.scheduler.arm_wait_deadline(ticket, 30));
     CHECK(f.scheduler.deadline_of(key) == 30 && f.scheduler.earliest_deadline() == 30);
-    CHECK(f.scheduler.complete_wait(ticket, WaitCompletion::ready));
+    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 17);
+    CHECK(thread->wait_registration.completion() == WaitCompletion::ready);
     // The wait's heap key goes with it; the sleep record is the owner's.
     CHECK(f.scheduler.deadline_of(key) == DeadlineHeap<deadline_keys>::never);
     CHECK(f.scheduler.earliest_deadline() == DeadlineHeap<deadline_keys>::never);
