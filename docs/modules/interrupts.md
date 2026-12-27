@@ -46,11 +46,17 @@ lists, statistics and every controller read-modify-write sequence (GICD_ICFGR,
 the PLIC enable words and thresholds, the 8259 mask shadow, the I/O APIC's
 index/data register pair) under one
 `irq_router` lock, taken with interrupts masked and never held while a
-handler runs. A drain claims a line's pending flag by atomic exchange, so one
-CPU at a time runs that line's handlers, and the line stays masked from its
-top half until they returned. Bottom halves still run under the kernel lock:
-the boot CPU's loop, a secondary CPU's runtime step and a driver waiting
-inside a syscall drain them. The boot CPU alone consumes the event sources;
+handler runs. Under that one hold a drain takes the pending flag, claims the
+line and copies its handlers, so one CPU at a time runs a line's handlers,
+and the line stays masked from its top half until they returned. An event
+belongs to the handlers bound when it arrived: `pending_count` is their
+number, removing one of them lowers it, and a sharer that joins later waits
+for the next interrupt. The last unbind drops the pending event and marks the
+line `retired`, so a drain that still runs the old handlers does not unmask a
+line that has a new binding by then. The driver still quiesces its device
+before it unbinds. Any CPU drains, with or without the kernel lock: the boot
+CPU's loop, a secondary CPU's runtime step and a driver waiting inside a
+syscall. The boot CPU alone consumes the event sources;
 a post made on another CPU that finds its source idle sends CPU 0 an IPI
 (`ipi_device`), so its idle wait ends.
 

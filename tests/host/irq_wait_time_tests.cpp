@@ -136,6 +136,107 @@ static void check_irq_router()
     CHECK(router.controller_errors() == 0);
 }
 
+// An event belongs to the handlers bound when it arrived: not to a handler
+// that takes over the line, and not to a sharer that joins later.
+static void check_irq_retirement()
+{
+    interrupt::ModelIrqChip chip;
+    interrupt::IrqRouter<interrupt::ModelIrqChip> router(chip);
+    CHECK(chip.initialize());
+    Serviced first{.chip = &chip}, peer{.chip = &chip}, replacement{.chip = &chip};
+    constexpr auto level = interrupt::IrqTrigger::level;
+    CHECK(router.bind(4, level, service, &first));
+    CHECK(router.bind(4, level, service, &peer));
+    CHECK(router.top_half(4));
+    // A surviving sharer keeps its event. A replacement cannot inherit it.
+    CHECK(router.unbind(4, service, &first));
+    CHECK(router.bind(4, level, service, &replacement));
+    CHECK(router.drain() == 1 && peer.calls == 1 && !first.calls && !replacement.calls);
+    CHECK(!chip.masked(4));
+
+    CHECK(router.top_half(4));
+    CHECK(router.unbind(4, service, &peer));
+    CHECK(router.unbind(4, service, &replacement));
+    CHECK(router.bind(4, level, service, &first));
+    CHECK(!router.drain() && !first.calls);
+    CHECK(router.top_half(4) && router.drain() == 1 && first.calls == 1);
+
+    // An old completion must not unmask a new binding's pending level.
+    struct Rebind
+    {
+        interrupt::IrqRouter<interrupt::ModelIrqChip>& router;
+        Serviced& next;
+        interrupt::IrqHandler handler{};
+    } state{router, replacement};
+
+    state.handler = [](void* data, interrupt::IrqLine line)
+    {
+        auto& self = *static_cast<Rebind*>(data);
+        CHECK(self.router.unbind(line, self.handler, data));
+        CHECK(self.router.bind(line, level, service, &self.next));
+        CHECK(self.router.top_half(line));
+    };
+    CHECK(router.bind(5, level, state.handler, &state));
+    CHECK(router.top_half(5) && router.drain() == 2);
+    CHECK(replacement.calls == 1 && replacement.masked_during && !chip.masked(5));
+}
+
+// The same between CPUs: one drains all the time while another replaces the
+// handler of a line with a pending event. A handler runs only for an
+// interrupt that arrived after its own bind.
+static void check_irq_retirement_race()
+{
+    struct Binding
+    {
+        std::atomic<bool> live{false};
+        std::atomic<unsigned> early{0};
+    };
+
+    interrupt::ModelIrqChip chip;
+    interrupt::IrqRouter<interrupt::ModelIrqChip> router(chip);
+    CHECK(chip.initialize());
+    constexpr auto handler = [](void* data, interrupt::IrqLine)
+    {
+        auto& self = *static_cast<Binding*>(data);
+        if (!self.live.load())
+        {
+            self.early.fetch_add(1);
+        }
+    };
+    Binding old{}, next{};
+    std::atomic<bool> done{false};
+    std::array<std::thread, 2> drains;
+    for (usize i = 0; i < drains.size(); ++i)
+    {
+        drains[i] = std::thread(
+            [&, i]
+            {
+                smp::ScopedHostedCpu hosted(static_cast<smp::CpuId>(i + 1));
+                while (!done.load())
+                {
+                    static_cast<void>(router.drain());
+                }
+            }
+        );
+    }
+    old.live = true;
+    for (int round = 0; round < 30000; ++round)
+    {
+        CHECK(router.bind(4, interrupt::IrqTrigger::level, handler, &old));
+        CHECK(router.top_half(4));
+        CHECK(router.unbind(4, handler, &old));
+        CHECK(router.bind(4, interrupt::IrqTrigger::level, handler, &next));
+        CHECK(!chip.masked(4)); // The old drain is over, nothing is pending.
+        CHECK(router.unbind(4, handler, &next));
+    }
+    done = true;
+    for (auto& drain : drains)
+    {
+        drain.join();
+    }
+    CHECK(next.early.load() == 0 && !router.running() && router.controller_errors() == 0);
+}
+
 // Routing on a chip that can target CPUs: the first bind places the line, a
 // shared handler keeps it there, retarget moves it, unbind forgets it.
 static void check_irq_routing()
@@ -526,8 +627,8 @@ static void held_service(void* context, interrupt::IrqLine line)
 
 // unbind() against a handler running on another CPU: it returns only after
 // the handler returned, so the module may free the context then (spec 2, IRQ
-// rules). A drain on a third CPU that finds the line running gives its pending
-// flag back, and the running CPU serves the edge at its recheck.
+// rules). A drain on a third CPU that finds the line running leaves it
+// pending, and the running CPU serves the edge at its recheck.
 static void check_irq_unbind_waits_for_running()
 {
     EdgeModelIrqChip chip;
@@ -623,7 +724,7 @@ static void check_irq_unbind_waits_for_running()
     CHECK(!chip.masked(6));
     {
         smp::ScopedHostedCpu hosted(2);
-        // The flag CPU 2 gave back was the one CPU 1 served at its recheck.
+        // The flag CPU 2 left pending was the one CPU 1 served at its recheck.
         static_cast<void>(router.drain());
         CHECK(!router.pending() && router.serviced(6) == 2);
     }
@@ -1200,6 +1301,8 @@ int main()
 {
     check_entry_pic();
     check_irq_router();
+    check_irq_retirement();
+    check_irq_retirement_race();
     check_irq_routing();
     check_irq_retarget_away();
     check_irq_follow_against_leave();
