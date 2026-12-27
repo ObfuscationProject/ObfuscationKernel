@@ -217,7 +217,11 @@ retrying. Engine loss recovers pending keys. Owner loss cancels them.
 The engine reads KEY with the generation in field. Answer each press
 once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
 names an offered serial and generation, never an invented key. Releases
-follow the same decision automatically. Until a decision, later keys wait.
+follow the same decision automatically. FORWARD delivers a tagged
+KEY with values[2] = FORWARD. CONSUME delivers a KEY_CONSUMED marker.
+The program finishes dispatch and returns DISPATCHED with the same
+field and serial if the widget has not changed. Otherwise END. Only
+one press at a time reaches the engine. Until a decision, later keys wait.
 One seat holds up to 64 intercepted events. At capacity, after one second
 without an answer to the oldest press, or on final engine release, the
 service forwards undecided keys in order to the still active field and

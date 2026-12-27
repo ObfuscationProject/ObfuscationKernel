@@ -128,16 +128,21 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
     }
     if (action == OK_WINDOW_FIELD_END)
     {
-        end_field(false);
+        end_field(dispatch_ != 0);
         return Status::success();
     }
     if (begin)
     {
+        if (dispatch_ && key_count_)
+        {
+            return Status::busy("finish dispatch first");
+        }
         // The program must dispatch earlier input before selecting a widget.
         for (u32 i = 0; i < owner.queue_count; ++i)
         {
             const auto& event = owner.queue[(owner.queue_head + i) % OK_WINDOW_MAX_QUEUED];
-            if (event.type == OK_WINDOW_EVENT_BUTTON || (event.type == OK_WINDOW_EVENT_KEY && event.on))
+            if (event.type == OK_WINDOW_EVENT_BUTTON || event.decided
+                || (event.type == OK_WINDOW_EVENT_KEY && event.on))
             {
                 return Status::busy("dispatch earlier input");
             }
@@ -193,43 +198,76 @@ void Service::deliver_key(Window& window, const QueuedEvent& event)
     notify(connection);
 }
 
-// A release can precede the decision on its press or wait behind another key.
+// The program may change widgets in response to any forwarded key.
+void Service::offer_key()
+{
+    if (!key_count_ || dispatch_)
+    {
+        return;
+    }
+    auto& method = *field_->connection->desktop->method;
+    auto& press = intercepted_[first_key_].event;
+    press.x = static_cast<i32>(generation_);
+    press.y = static_cast<i32>(generation_ >> 32);
+    queue(method, press);
+    for (u32 i = 1; i < key_count_; ++i)
+    {
+        auto& later = intercepted_[(first_key_ + i) % intercepted_.size()].event;
+        if (later.serial == press.serial)
+        {
+            later.x = press.x;
+            later.y = press.y;
+            queue(method, later);
+            break;
+        }
+    }
+    notify(method);
+}
+
 bool Service::intercept(Pressed& pressed, QueuedEvent event)
 {
-    if (!field_ || field_->number != event.window || !field_->connection->desktop->method)
+    if (!field_ || field_->number != event.window)
     {
         return false;
     }
     auto& method = *field_->connection->desktop->method;
-    const bool offer = event.on || pressed.route != Route::direct;
-    if (key_count_ == intercepted_.size() || method.queue_lost || method.queue_count == OK_WINDOW_MAX_QUEUED)
+    if (key_count_ == intercepted_.size() || method.queue_count == OK_WINDOW_MAX_QUEUED)
     {
         end_field(true);
         return false;
     }
-    if (offer)
+    if (!event.on)
     {
-        event.x = static_cast<i32>(generation_);
-        event.y = static_cast<i32>(generation_ >> 32);
-        queue(method, event);
-        notify(method);
+        const bool offered = !dispatch_ && key_count_ && intercepted_[first_key_].event.serial == event.serial;
+        if (offered || pressed.route == Route::forwarded || pressed.route == Route::consumed)
+        {
+            event.x = static_cast<i32>(generation_);
+            event.y = static_cast<i32>(generation_ >> 32);
+            queue(method, event);
+            notify(method);
+        }
+        if (!key_count_ || pressed.route == Route::consumed)
+        {
+            return false;
+        }
     }
-    if (!event.on && (!key_count_ || pressed.route == Route::consumed))
-    {
-        return false;
-    }
-    if (event.on)
+    else
     {
         pressed.route = Route::waiting;
     }
     event.queued_ms = static_cast<u32>(milliseconds_);
     intercepted_[(first_key_ + key_count_++) % intercepted_.size()] = {event, pressed.route};
+    if (key_count_ == 1)
+    {
+        offer_key();
+    }
     return true;
 }
 
-void Service::decide(bool forward)
+void Service::decide(bool forward, bool answered)
 {
-    const auto& press = intercepted_[first_key_].event;
+    auto press = intercepted_[first_key_].event;
+    press.decided = answered;
     const auto route = forward ? Route::forwarded : Route::consumed;
     for (auto& down : pressed_)
     {
@@ -251,6 +289,14 @@ void Service::decide(bool forward)
     {
         deliver_key(*field_, press);
     }
+    else if (answered)
+    {
+        press.type = OK_WINDOW_EVENT_KEY_CONSUMED;
+        press.code = 0;
+        press.on = false;
+        queue(*field_->connection, press);
+        notify(*field_->connection);
+    }
     do
     {
         first_key_ = (first_key_ + 1) % intercepted_.size();
@@ -267,27 +313,49 @@ void Service::decide(bool forward)
     } while (true);
 }
 
-Status Service::return_key(Connection& method, const ok_window_return_key& request)
+Status Service::return_key(Connection& connection, const ok_window_return_key& request)
 {
-    if (method.ended)
+    if (connection.ended)
     {
-        return Status::no_device("the desktop has ended");
+        return Status::no_device("the connection has ended");
     }
-    if (!method.desktop || method.desktop->method != &method)
+    if (request.reserved || !request.serial || !request.field)
     {
-        return Status::permission("not the input method");
+        return Status::invalid_argument("key record");
     }
-    if (!field_ || field_->connection->desktop != method.desktop || request.field != generation_)
+    if (!field_ || request.field != generation_)
     {
         return Status::no_device("old field");
     }
-    if (request.reserved || !offered_ || !key_count_ || intercepted_[first_key_].event.serial != request.serial
-        || (request.action != OK_WINDOW_KEY_FORWARD && request.action != OK_WINDOW_KEY_CONSUME))
+    if (request.action == OK_WINDOW_KEY_DISPATCHED)
     {
-        return Status::invalid_argument("not the oldest offered key");
+        if (field_->connection != &connection)
+        {
+            return Status::permission("not the program");
+        }
+        if (!decision_read_ || request.serial != dispatch_)
+        {
+            return Status::invalid_argument("not the delivered decision");
+        }
+        dispatch_ = 0;
+        decision_read_ = false;
+        offer_key();
     }
-    --offered_;
-    decide(request.action == OK_WINDOW_KEY_FORWARD);
+    else
+    {
+        if (field_->connection->desktop->method != &connection)
+        {
+            return Status::permission("not the input method");
+        }
+        if (!offer_read_ || !key_count_ || intercepted_[first_key_].event.serial != request.serial
+            || (request.action != OK_WINDOW_KEY_FORWARD && request.action != OK_WINDOW_KEY_CONSUME))
+        {
+            return Status::invalid_argument("not the offered key");
+        }
+        offer_read_ = false;
+        dispatch_ = request.serial;
+        decide(request.action == OK_WINDOW_KEY_FORWARD, true);
+    }
     check_method();
     return Status::success();
 }
@@ -331,7 +399,9 @@ void Service::end_field(bool recover)
     }
     dismiss_candidate();
     field_ = nullptr;
-    offered_ = 0;
+    dispatch_ = 0;
+    offer_read_ = false;
+    decision_read_ = false;
     if (auto* method = owner.desktop->method)
     {
         // Drop unread offers. Preserve independent pointer events.

@@ -111,10 +111,17 @@ void random_shell_requests(u32 seed)
                 s.key(30 + below(5), below(2), step * 50);
                 break;
         }
-        for (const auto& key : desk.only(desk.program, OK_WINDOW_EVENT_KEY))
+        for (const auto& key : desk.events(desk.program))
         {
-            CHECK(key.window == root);
-            CHECK(key.values[1] ? down.insert(key.serial).second : down.erase(key.serial) == 1);
+            if (key.type == OK_WINDOW_EVENT_KEY)
+            {
+                CHECK(key.window == root);
+                CHECK(key.values[1] ? down.insert(key.serial).second : down.erase(key.serial) == 1);
+            }
+            if (key.type == OK_WINDOW_EVENT_KEY_CONSUMED || (key.type == OK_WINDOW_EVENT_KEY && key.values[2]))
+            {
+                CHECK(key.field == desk.field.field && desk.dispatched(key.serial));
+            }
         }
         const auto output = desk.output();
         const auto& work = output.work;

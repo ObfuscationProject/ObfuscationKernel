@@ -3159,7 +3159,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         event.milliseconds = queued.milliseconds;
         if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && queued.type == OK_WINDOW_EVENT_KEY && queued.on)
         {
-            ++offered_;
+            offer_read_ = true;
         }
         if (queued.type == OK_WINDOW_EVENT_FOCUS)
         {
@@ -3169,9 +3169,18 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         {
             event.values[0] = queued.code;
             event.values[1] = queued.on;
-            if (queued.type == OK_WINDOW_EVENT_KEY)
+            if (queued.type == OK_WINDOW_EVENT_KEY || queued.decided)
             {
                 event.field = static_cast<u32>(queued.x) | (u64{static_cast<u32>(queued.y)} << 32);
+                if (queued.decided)
+                {
+                    event.values[2] = queued.on ? OK_WINDOW_KEY_FORWARD : OK_WINDOW_KEY_CONSUME;
+                    if (field_ && field_->connection == &connection && event.field == generation_
+                        && event.serial == dispatch_)
+                    {
+                        decision_read_ = true;
+                    }
+                }
             }
             else
             {

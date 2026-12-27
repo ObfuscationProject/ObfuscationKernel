@@ -259,6 +259,9 @@ struct ok_window_present
 
 /* TEXT_FIELD: window, field, caret x/y/width/height. All zero on reset. */
 #define OK_WINDOW_EVENT_TEXT_FIELD 19U
+/* Program: ordered decision, no key to dispatch. A forwarded KEY has
+ * values[2] = KEY_FORWARD. A recovered KEY has values[2] = 0. */
+#define OK_WINDOW_EVENT_KEY_CONSUMED 20U
 #define OK_WINDOW_FIELD_BEGIN 1U
 #define OK_WINDOW_FIELD_UPDATE 2U
 #define OK_WINDOW_FIELD_END 3U
@@ -276,6 +279,7 @@ struct ok_window_text_field
 
 #define OK_WINDOW_KEY_FORWARD 1U
 #define OK_WINDOW_KEY_CONSUME 2U
+#define OK_WINDOW_KEY_DISPATCHED 3U /* program: handled decision, same widget */
 #define OK_WINDOW_MAX_INTERCEPTED 64U
 
 struct ok_window_return_key
@@ -304,7 +308,7 @@ struct ok_window_event
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
-    uint64_t field;        /* TEXT_FIELD and intercepted KEY, else zero */
+    uint64_t field;        /* TEXT_FIELD, offered KEY and its decision, else zero */
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */

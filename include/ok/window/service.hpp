@@ -265,7 +265,8 @@ struct QueuedEvent
     i32 y{};
     u32 queued_ms{};
     u16 code{};
-    u8 type : 7 {};
+    u8 type : 6 {};
+    u8 decided : 1 {};
     u8 on : 1 {}; // Pressed, or focused.
     u8 modifiers{};
 };
@@ -369,7 +370,7 @@ public:
     Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
     Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);
-    Status return_key(Connection& method, const ok_window_return_key& request);
+    Status return_key(Connection& connection, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
     Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;
     Status task(const Connection& shell, const ok_window_task& request);
@@ -592,12 +593,15 @@ private:
     std::array<Intercept, OK_WINDOW_MAX_INTERCEPTED> intercepted_{};
     u32 first_key_{};
     u32 key_count_{};
-    u32 offered_{};
+    u32 dispatch_{}; // No second offer until the program has handled this serial.
+    bool offer_read_{};
+    bool decision_read_{};
+    void offer_key();
     void revoke_method(Desktop& desktop, Retired& retired);
     void field_changed(Connection& connection);
     void end_field(bool recover);
     bool intercept(Pressed& pressed, QueuedEvent event);
-    void decide(bool forward);
+    void decide(bool forward, bool answered = false);
     void deliver_key(Window& window, const QueuedEvent& event);
     void check_method();
 

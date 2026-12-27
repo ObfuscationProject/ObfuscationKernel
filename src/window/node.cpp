@@ -748,7 +748,14 @@ public:
             case OK_WINDOW_IOC_RETURN_KEY:
                 return with(
                     ok_window_return_key{},
-                    [&](const auto& record) { return service.return_key(connection, record); }
+                    [&](const auto& record)
+                    {
+                        if (!connection.ended && !connection.opened_by(call.pid, call.euid))
+                        {
+                            return Status::permission("not the key endpoint");
+                        }
+                        return service.return_key(connection, record);
+                    }
                 );
             case OK_WINDOW_IOC_REPOSITION:
                 return with(

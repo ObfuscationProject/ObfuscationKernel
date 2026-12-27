@@ -364,6 +364,14 @@ struct Typing : ShellDesk
         return service.return_key(engine, {sizeof(ok_window_return_key), serial, field.field, action, 0});
     }
 
+    Status dispatched(u32 serial)
+    {
+        return service.return_key(
+            program,
+            {sizeof(ok_window_return_key), serial, field.field, OK_WINDOW_KEY_DISPATCHED, 0}
+        );
+    }
+
     void finish_typing()
     {
         close(engine);
@@ -394,13 +402,23 @@ void input_method()
     desk.release(31);
     CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).empty());
     const auto keys = desk.only(engine, OK_WINDOW_EVENT_KEY);
-    CHECK(keys.size() == 4 && keys[0].field == desk.field.field);
-    CHECK(!desk.answer(keys[1].serial) && desk.answer(keys[0].serial));
-    CHECK(!desk.answer(keys[0].serial));
-    CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == 1);
-    CHECK(desk.answer(keys[1].serial, OK_WINDOW_KEY_CONSUME));
-    const auto released = desk.only(program, OK_WINDOW_EVENT_KEY);
-    CHECK(released.size() == 1 && released[0].serial == keys[0].serial && !released[0].values[1]);
+    CHECK(keys.size() == 2 && keys[0].field == desk.field.field && keys[0].serial == keys[1].serial);
+    CHECK(!desk.answer(keys[0].serial + 1) && desk.answer(keys[0].serial));
+    CHECK(!desk.answer(keys[0].serial) && !desk.dispatched(keys[0].serial));
+    const auto first = desk.only(program, OK_WINDOW_EVENT_KEY);
+    CHECK(first.size() == 1 && first[0].values[2] == OK_WINDOW_KEY_FORWARD);
+    CHECK(desk.only(engine, OK_WINDOW_EVENT_KEY).empty());
+    CHECK(!desk.dispatched(keys[0].serial + 1) && desk.dispatched(keys[0].serial));
+    const auto second = desk.only(engine, OK_WINDOW_EVENT_KEY);
+    CHECK(second.size() == 2 && second[0].values[0] == 31 && second[0].serial == second[1].serial);
+    CHECK(desk.answer(second[0].serial, OK_WINDOW_KEY_CONSUME));
+    const auto released = desk.events(program);
+    CHECK(
+        released.size() == 2 && released[0].type == OK_WINDOW_EVENT_KEY_CONSUMED
+        && released[0].field == desk.field.field
+    );
+    CHECK(released[1].serial == keys[0].serial && !released[1].values[1]);
+    CHECK(desk.dispatched(second[0].serial) && !desk.dispatched(second[0].serial));
     desk.press(32);
     const auto old = desk.only(engine, OK_WINDOW_EVENT_KEY).front().serial;
     auto stale = desk.field;
@@ -417,7 +435,7 @@ void input_method()
     desk.press(34);
     desk.press(35);
     auto offers = desk.only(engine, OK_WINDOW_EVENT_KEY);
-    CHECK(offers.size() == 2 && desk.answer(offers[0].serial));
+    CHECK(offers.size() == 1 && desk.answer(offers[0].serial));
     desk.release(34);
     desk.close(engine);
     desk.release(35);
@@ -599,13 +617,16 @@ void lost_field()
     desk.release(30);
     CHECK(desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
     desk.enable();
-    for (u32 i = 0; i <= OK_WINDOW_MAX_QUEUED / 2; ++i)
+    CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
+    for (u32 i = 0; i < OK_WINDOW_MAX_QUEUED / 2; ++i)
     {
-        desk.press(31);
-        desk.release(31);
-        const auto keys = desk.only(desk.engine, OK_WINDOW_EVENT_KEY);
-        CHECK(keys.size() == 2 && desk.answer(keys[0].serial));
+        CHECK(desk.service.show_desktop(desk.manager, desk.greeter));
+        CHECK(desk.service.show_desktop(desk.manager, desk.desktop_number));
     }
+    desk.enable();
+    desk.press(31);
+    const auto keys = desk.only(desk.engine, OK_WINDOW_EVENT_KEY);
+    CHECK(keys.size() == 1 && desk.answer(keys[0].serial));
     CHECK(desk.program.queue_lost && desk.only(desk.program, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
     CHECK(!desk.operation(desk.engine, OK_WINDOW_FIELD_CHECK, 17));
     desk.enable();
@@ -662,8 +683,30 @@ void widget_boundaries()
     next.finish_typing();
 }
 
+void shortcut_transition()
+{
+    Typing desk;
+    desk.enable();
+    desk.press(28);
+    const auto enter = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+    desk.press(32);
+    desk.release(32);
+    CHECK(desk.only(desk.engine, OK_WINDOW_EVENT_KEY).empty());
+    CHECK(desk.answer(enter.serial));
+    CHECK(!desk.dispatched(enter.serial));
+    const auto returned = desk.only(desk.program, OK_WINDOW_EVENT_KEY);
+    CHECK(returned.size() == 1 && returned[0].field == enter.field);
+    CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
+    CHECK(!desk.dispatched(enter.serial) && desk.only(desk.engine, OK_WINDOW_EVENT_KEY).empty());
+    desk.release(28);
+    const auto direct = desk.only(desk.program, OK_WINDOW_EVENT_KEY);
+    CHECK(direct.size() == 3 && direct[0].values[0] == 32 && !direct[0].field && direct[2].serial == enter.serial);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    shortcut_transition();
     widget_boundaries();
     lost_field();
     field_peers();
