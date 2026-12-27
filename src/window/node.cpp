@@ -530,9 +530,10 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     }
     {
         const Guard guard(lock);
-        if (taken)
+        // During revocation the zap must finish before the scene lets go.
+        if (taken && !revoking)
         {
-            service.finish_scene(connection, record.serial, generation, status && !revoking);
+            service.finish_scene(connection, record.serial, generation, status.ok());
         }
         for (usize i = 0; i < snapshot.pages.size(); ++i)
         {
@@ -944,12 +945,9 @@ public:
 
     void input_lost(u32 device, u64 now_ns) override
     {
-        {
-            const Guard guard(lock);
-            decoders[device] = {};
-            service.input_lost(device, static_cast<u32>(now_ns / 1'000'000));
-        }
-        wake();
+        const Guard guard(lock);
+        decoders[device] = {};
+        service.input_lost(device, static_cast<u32>(now_ns / 1'000'000));
     }
 
     bool input(
@@ -958,19 +956,21 @@ public:
         const std::array<display::InputAxis, 2>& axes
     ) override
     {
+        const Guard guard(lock);
+        if (!service.takes_input() || revoking)
         {
-            const Guard guard(lock);
-            if (!service.takes_input() || revoking)
-            {
-                return false;
-            }
-            for (const auto& event : events)
-            {
-                decoders[device].feed(service, event, axes, device);
-            }
+            return false;
         }
-        wake();
+        for (const auto& event : events)
+        {
+            decoders[device].feed(service, event, axes, device);
+        }
         return true;
+    }
+
+    void finish_input() override
+    {
+        wake();
     }
 
 private:

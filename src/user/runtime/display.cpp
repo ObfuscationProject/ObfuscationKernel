@@ -340,12 +340,20 @@ i64 display_control(
 // pass through housekeeping, retirement through process teardown.
 //
 // Blocking reads and polls wait on the channel (device_read, node key). The
-// service pass is the only producer of readiness: poll readiness is read at
+// service pass publishes timed readiness: poll readiness is read at
 // the time of the last pass (serviced_ns), so time alone (a vblank deadline)
 // never makes a wait ready without a wake. Each wake is covered by an owed
 // mark (spec 4.10) so that the exact poll audit tells it from a lost one.
 constinit u64 serviced_ns{};
 constinit std::atomic<bool> service_due{};
+
+bool update_service_due()
+{
+    const auto& seat = display::seat();
+    const bool due = seat.holder() || seat.retirement_pending();
+    service_due.store(due, std::memory_order_relaxed);
+    return due;
+}
 
 u64 node_key(fs::DisplayNode node)
 {
@@ -432,10 +440,8 @@ bool display_service(Kernel& kernel, u64 now)
     wake_nodes(kernel, revoked != 0);
     // A lease holder's readers wait for input from polled controllers
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
-    // its pass going while one is held or a scanout is retiring.
-    const bool due = seat.holder() != 0 || seat.retirement_pending();
-    service_due.store(due, std::memory_order_relaxed);
-    return due;
+    // its pass going while one is held or a device is retiring.
+    return update_service_due();
 }
 
 bool display_service_due()
@@ -504,10 +510,7 @@ bool display_ioctl(
         case fs::DisplayNodeKind::seat:
             // A lease change makes every node of the former holder ready (POLLERR).
             result = seat_control(kernel, process, a[1], a[2]);
-            if (display::seat().retirement_pending())
-            {
-                service_due.store(true, std::memory_order_relaxed);
-            }
+            update_service_due();
             wake_nodes(kernel, true);
             return true;
         case fs::DisplayNodeKind::display:
@@ -623,7 +626,7 @@ bool display_read(
                 display::reclaim_rescue_console();
                 report_revocation(revoked);
                 wake_nodes(kernel, true);
-                service_due.store(display::seat().retirement_pending(), std::memory_order_relaxed);
+                update_service_due();
             }
             if (!count && copied)
             {
@@ -659,7 +662,16 @@ bool display_read(
                 events,
                 events.size(),
                 [&](std::span<ok_display_event> out)
-                { return display::seat().read_display_events(process.pid(), target.node.index, now.value(), out); }
+                {
+                    auto count =
+                        display::seat().read_display_events(process.pid(), target.node.index, now.value(), out);
+                    // Consuming the event can expose POLLERR even if the copy faults.
+                    if (count && count.value() && out[0].type == OK_DISPLAY_EVENT_LEASE_REVOKED)
+                    {
+                        wake_node(kernel, target.node, true);
+                    }
+                    return count;
+                }
             );
             return true;
         }
@@ -728,17 +740,22 @@ bool display_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std
 Status retire_display_owner(sched::ProcessId pid)
 {
     smp::check_bkl("display.retire");
-    Status deferred{};
-    const auto status = display::seat().retire(pid, release_storage, &deferred);
-    if (!deferred)
+    Status scanout{}, input{};
+    const auto status = display::seat().retire(pid, release_storage, &scanout, &input);
+    update_service_due();
+    const auto report = [&](const char* message, Status deferred)
     {
-        service_due.store(true, std::memory_order_relaxed);
-        emit("OK_SEAT_BLANK_RETRY pid=");
-        emit_number(pid);
-        emit(" status=");
-        emit_number(static_cast<u32>(deferred.code()));
-        emit("\n");
-    }
+        if (!deferred)
+        {
+            emit(message);
+            emit_number(pid);
+            emit(" status=");
+            emit_number(static_cast<u32>(deferred.code()));
+            emit("\n");
+        }
+    };
+    report("OK_SEAT_BLANK_RETRY pid=", scanout);
+    report("OK_SEAT_INPUT_RETRY pid=", input);
     display::reclaim_rescue_console();
     return status;
 }

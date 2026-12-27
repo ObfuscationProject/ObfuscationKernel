@@ -2030,8 +2030,14 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
-    // Seat0: input, the rescue chord, vblank and the device_read wakes.
-    static_cast<void>(display_service(kernel, now));
+    // A raw read may have collected input while this step waited for the lock.
+    const auto collected = arch::monotonic_nanoseconds();
+    if (!collected)
+    {
+        fail_runtime(collected.status());
+        return false;
+    }
+    static_cast<void>(display_service(kernel, collected.value()));
     if (!runtime_failure)
     {
         started = false;
@@ -3010,6 +3016,8 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.
+// Display work does not count: it is due on the clock, and the idle tick ends
+// the wait in time for it. A held lease must not keep the CPU awake.
 bool idle()
 {
     const auto cpu = smp::current_cpu();

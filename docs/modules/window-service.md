@@ -57,8 +57,9 @@ takes, and the kernel decides that from the caller's effective uid.
   repeats and unmatched releases are ignored. Recovery retains only the
   desktop's lock modifiers. Destroying a window drops its logical presses
   and queued events immediately and preserves the order of the others.
-  A frame press belongs to the grabbed window too. Its destruction frees
-  the pointer without sending a client a release for a press it never saw.
+  A frame press owns the whole button sequence even when it starts no drag.
+  Destroying its window frees the pointer without sending a client a release
+  for a press it never saw.
 - **Copying answers.** For an event read or `GET_SCENE`, the node checks the
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
@@ -79,10 +80,11 @@ the connection immediately, including between seat passes. The seat removes
 each batch only when the service accepts it under the window lock. If the
 compositor has left, the raw reader can still take the records. Both paths
 merge queue heads by timestamp, breaking ties by device number and keeping
-each device's order. A driver reporting loss drops only its device's queued
-records, unfinished motion and holds. A shared key or button stays down until
-the last device releases it or reports loss. Losing the last button cancels
-the grab without clicking a frame button.
+each device's order. Loss clears that device's queue immediately. Its decoder
+reset and releases follow the same merge order as input from other devices.
+A shared key or button stays down until the last device releases it or
+reports loss. Losing the last button cancels the grab without clicking a
+frame button.
 
 - **Who gets it.** Only the shown desktop. Keys go to the window with the focus,
   the pointer to the uppermost window under it. From the first button's press to
@@ -150,7 +152,8 @@ time and find every window as it was.
    After the final header store it checks the connection, serial and cover
    generation under the lock. Only a complete, current answer can lift the
    cover and qualify a scene for lock completion. A failed or stale copy
-   requests another `SCENE` without restoring consumed damage.
+   requests another `SCENE` without restoring consumed damage. A failed copy
+   of the current scene also releases its pictures and returns its frame requests.
 3. It maps a picture at the scene's `offset` read only. A writable mapping
    fails with `EACCES`, as does a later `mprotect` of the whole picture with
    `PROT_WRITE` or `PROT_READ | PROT_WRITE`. A picture's number names no other while
@@ -163,13 +166,19 @@ time and find every window as it was.
    scene. A fault prepared before invalidation cannot reinstall an old pixel.
    Program mappings keep their access. The ended compositor gets `ENXIO` on
    scene, title, screen and frame requests.
-4. `FRAME_DONE` completes the newest scene by serial. Programs whose new
+4. `FRAME_DONE` completes the newest scene by serial. It returns `EAGAIN`
+   while that scene is being copied, even if the serial is already visible
+   to another thread. Only the matching copy can finish delivery. Repeating
+   completion cannot send a second `FRAME`. Programs whose new
    picture was in it get `FRAME`, the notice to draw the next picture. The
    scene was shown or its turn passed. This does not prove the picture was
    visible, for example if the compositor could not map it. Hidden windows
    stay out of new scenes. Replaced pictures are released on completion.
-   Superseding an unfinished scene or substituting black returns the frame
-   requests to the windows. A vblank for black produces no `FRAME`.
+   Superseding an unfinished scene returns the frame requests to the windows.
+   A black substitute belongs to the current serial even during copy. A full
+   successful presentation on that display can replace it. If black remains
+   at completion, the service returns the requests and asks for another
+   `SCENE`. A vblank for black produces no `FRAME`.
 
 A title is read apart (`GET_TITLE`), when its number in the scene changes.
 
@@ -185,7 +194,8 @@ leaves the display outstanding.
 | --- | --- | --- |
 | Open or covered | Watchdog deadline, or no compositor with an exposed image | Start blanking the current lease. |
 | Open | Compositor closes with no exposed image | Enter covered without a flush. |
-| Blanking | Failed flush or stale confirmation | Keep substituting black and retry on the next pass. |
+| Blanking | Failed flush | Keep substituting black. Retry only the displays still outstanding for this generation. |
+| Blanking | Generation changes | Discard earlier confirmations and clear all active displays for the new generation. |
 | Blanking | All current scanouts cleared for the same generation | Enter covered, advance the generation and request a fresh scene. |
 | Covered | Present or incomplete, stale or failed scene copy | Keep showing black. A failed or stale copy requests a new scene. |
 | Covered | Current scene copied out in full | Open. A copy finishing during blanking cannot open the cover. |
@@ -197,7 +207,8 @@ leaves the display outstanding.
 
 `LOCK`, `UNLOCK`, lease loss and confirmed cover advance the cover generation.
 The seat flushes outside the window lock. Only active displays of the current
-lease participate in its watchdog. Housekeeping retries retirement separately.
+lease participate in its watchdog. A display activated or switched to a new
+mode during retries needs its own blank. Housekeeping retries retirement separately.
 A retiring display refuses `PRESENT` and `SET_MODE` with `EAGAIN`. Other
 displays can show the new owner's pictures immediately.
 
@@ -235,7 +246,8 @@ lock per desktop waits for a measurement that asks for it.
   memory that runs out inside a buffer; the seat's input handed over and taken
   back, two fake screens with failed flushes, late copy faults and a mapping
   table with a recording backend for fork and revocation. Scene tests
-  fragment free memory and take another scene during copy. Five threads use
-  the real lock while desktops end under their programs and the compositor.
+  fragment free memory, take another scene, present black and attempt
+  completion during copy. Five threads use the real lock while desktops end
+  under their programs and the compositor.
   `--sanitize` adds the address, undefined behaviour and thread sanitizers.
 - Guest: the ObfuscationOS window probe, on the ten profiles.

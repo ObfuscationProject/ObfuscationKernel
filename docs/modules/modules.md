@@ -120,10 +120,13 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
   driver vtable and `ok.input.device.v1` name stay the same.
 - `ok/display/seat.hpp` changes the seat layout and the kernel's
   `InputTaker` callbacks for device loss, retirement masks and actual blanking.
+  `finish_input()` collects wakes after a handover. `Seat::retire` reports
+  scanout and input errors separately.
   `revocation_pending(pid, display)` replaces `revoked()` and
   `retirement_pending()` replaces `blank_pending()`.
 - `ok/window/service.hpp` changes the service and desktop state and splits
-  scene capture from copy completion. No new module export symbol, user
+  scene capture from copy completion. Each serial tracks delivery, completion
+  and black substitutes. No new module export symbol, user
   record, ioctl number or UAPI version is required.
 
 ## ABI history

@@ -527,7 +527,7 @@ Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanosec
     desktop->retiring = retiring_;
     desktop->blanked = false;
     desktop->locked_unread = false;
-    lock_scene_ = false;
+    scene_.lock_eligible = false;
     if (compositor_)
     {
         scene_changed();
@@ -1097,11 +1097,10 @@ Status Service::take_scene(
         window->frame_wanted = false;
         picture.held = true;
     }
-    scene_ = scene_ == ~u32{0} ? 1 : scene_ + 1;
+    scene_ = {scene_.serial == ~u32{0} ? 1 : scene_.serial + 1, ScenePhase::copying};
     compositor_->scene_unread = false;
-    lock_scene_ = false;
     generation = cover_generation_;
-    request.serial = scene_;
+    request.serial = scene_.serial;
     request.desktop = shown_;
     request.count = static_cast<u32>(count);
     request.cursor = cursor();
@@ -1112,14 +1111,25 @@ Status Service::take_scene(
 
 void Service::finish_scene(const Connection& compositor, u32 serial, u64 generation, bool copied)
 {
-    if (!copied || compositor_ != &compositor || serial != scene_ || generation != cover_generation_
-        || cover_ == Cover::blanking)
+    if (compositor_ != &compositor || serial != scene_.serial || scene_.phase != ScenePhase::copying)
+    {
+        scene_changed();
+        return;
+    }
+    if (!copied)
+    {
+        let_go(true);
+        scene_changed();
+        return;
+    }
+    scene_.phase = ScenePhase::delivered;
+    if (generation != cover_generation_ || cover_ == Cover::blanking)
     {
         scene_changed();
         return;
     }
     cover_ = Cover::open;
-    lock_scene_ = true;
+    scene_.lock_eligible = true;
 }
 
 Status Service::frame_done(const Connection& compositor, const ok_window_frame& request)
@@ -1128,12 +1138,30 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
     {
         return status;
     }
-    if (request.reserved || !request.serial || request.serial != scene_)
+    if (request.reserved || !request.serial || request.serial != scene_.serial)
     {
         return Status::invalid_argument("not the newest scene");
     }
+    if (scene_.phase == ScenePhase::copying)
+    {
+        return Status::would_block("scene copy in progress");
+    }
+    if (scene_.lock_eligible && !uncovered_ && !covered() && !scene_.black)
+    {
+        complete_lock(false);
+    }
+    if (scene_.phase == ScenePhase::done)
+    {
+        return Status::success();
+    }
     // A vblank for black still ends the scene, but cannot pace its windows.
-    let_go(covered());
+    if (covered() || scene_.black)
+    {
+        let_go(true);
+        scene_changed();
+        return Status::success();
+    }
+    let_go(false);
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
@@ -1146,10 +1174,6 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
                 notify(*window->connection);
             }
         }
-    }
-    if (lock_scene_ && !uncovered_ && !covered())
-    {
-        complete_lock(false);
     }
     return Status::success();
 }
@@ -1182,18 +1206,20 @@ bool Service::begin_present(u32 display)
 {
     if (covered())
     {
+        scene_.black |= 1U << display;
         return false;
     }
     exposed_ |= 1U << display;
     uncovered_ |= 1U << display;
-    presenting_scene_ = lock_scene_ ? scene_ : 0;
+    presenting_scene_ = scene_.lock_eligible ? scene_.serial : 0;
     return true;
 }
 
 void Service::presented(u32 display)
 {
-    if (lock_scene_ && presenting_scene_ == scene_)
+    if (scene_.lock_eligible && presenting_scene_ == scene_.serial)
     {
+        scene_.black &= ~(1U << display);
         uncovered_ &= ~(1U << display);
     }
 }
@@ -1224,7 +1250,7 @@ void Service::confirm_cover(u64 generation, bool performed)
     ++cover_generation_; // A scene still being copied predates this blank.
     cover_ = Cover::covered;
     exposed_ = uncovered_ = 0;
-    lock_scene_ = false;
+    scene_.lock_eligible = false;
     // Even a greeter already awaiting vblank was erased.
     scene_changed();
     complete_lock(performed);
@@ -1330,6 +1356,7 @@ void Service::give_back(Window& window, Buffer& buffer)
 
 void Service::let_go(bool superseded)
 {
+    scene_.phase = ScenePhase::done;
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
@@ -1360,7 +1387,7 @@ void Service::compositor_gone()
     compositor_->scene_unread = false;
     compositor_ = nullptr;
     let_go(true);
-    lock_scene_ = false;
+    scene_.lock_eligible = false;
     cover_ = exposed_ || cover_ == Cover::blanking ? Cover::blanking : Cover::covered;
 }
 
@@ -1599,9 +1626,10 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         pressed.window = target.window->number;
         activate(toplevel);
         settle(); // The focus is told before the press.
+        // Even a frame press without a drag owns the whole sequence.
+        grab_.window = target.window;
         if (target.part == Part::content)
         {
-            grab_.window = target.window;
             grab_.part = Part::content;
         }
         else if (pressed.code == OK_INPUT_BTN_LEFT)

@@ -518,8 +518,22 @@ private:
     usize pages_{};
     PageLimits limits_{};
 
-    u32 scene_{};             // The newest scene the compositor took.
-    bool lock_scene_{};       // It received one since the last LOCK.
+    enum class ScenePhase : u8
+    {
+        done,
+        copying,
+        delivered,
+    };
+
+    struct Scene
+    {
+        u32 serial{};
+        ScenePhase phase{};
+        u32 black{}; // Displays still showing a substitute for this scene.
+        bool lock_eligible{};
+    };
+
+    Scene scene_{};
     u64 cover_nanoseconds_{}; // Deadline of the first outstanding LOCK.
     enum class Cover : u8
     {

@@ -88,7 +88,17 @@ class FakeInput final : public display::InputDevice
 public:
     u32 capabilities() const override
     {
-        return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY);
+        return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY) | (absolute ? 1u << OK_INPUT_TYPE_ABS : 0);
+    }
+
+    Result<display::InputAxis> axis(u16 code) const override
+    {
+        if (!absolute)
+        {
+            return InputDevice::axis(code);
+        }
+        ++queries;
+        return display::InputAxis{0, 100, 0};
     }
 
     usize poll(std::span<display::InputRecord> events) override
@@ -117,9 +127,12 @@ public:
     Status deactivate() override
     {
         ++deactivations;
-        return {};
+        return deactivate_status;
     }
 
+    Status deactivate_status{};
+    bool absolute{};
+    mutable usize queries{};
     std::vector<display::InputRecord> pending;
     usize next{}, polls{}, activations{}, deactivations{};
 };
@@ -588,6 +601,28 @@ void successive_leases()
     }
 }
 
+void input_retirement()
+{
+    display::Seat seat;
+    FakeInput first, second;
+    CHECK(seat.add_input(first, "first") && seat.add_input(second, "second"));
+    CHECK(seat.acquire(1, alive_set({1})));
+    first.deactivate_status = Status::io_error("controller busy");
+    Status scanout{}, input{};
+    CHECK(seat.retire(1, release, &scanout, &input) && scanout && !input && seat.retirement_pending());
+    CHECK(!seat.service(1) && first.deactivations == 2 && second.deactivations == 1);
+    first.key(30, 1);
+    CHECK(seat.acquire(2, alive_set({2})) && first.activations == 1 && second.activations == 2);
+    std::array<ok_input_event, 2> raw{};
+    CHECK(seat.read_input(2, 0, 2, raw).status().code() == StatusCode::would_block);
+    first.deactivate_status = {};
+    CHECK(!seat.service(3) && !seat.retirement_pending() && first.activations == 2);
+    CHECK(!seat.input_readable(2, 0) && first.deactivations == 3 && second.deactivations == 1);
+    first.key(31, 1);
+    CHECK(seat.read_input(2, 0, 4, raw).value() == 2 && raw[0].code == 31);
+    CHECK(seat.release(2));
+}
+
 void discard_backlog()
 {
     display::Seat seat;
@@ -645,7 +680,13 @@ struct Leaving final : display::InputTaker
 {
     bool connected{true};
     usize accept{};
+    usize batches{};
     std::vector<u16> codes;
+
+    void finish_input() override
+    {
+        ++batches;
+    }
 
     bool takes() override
     {
@@ -701,6 +742,31 @@ struct Leaving final : display::InputTaker
     }
 };
 
+void merged_spans()
+{
+    display::Seat seat;
+    FakeInput first, second;
+    first.absolute = second.absolute = true;
+    CHECK(seat.add_input(first, "first") && seat.add_input(second, "second"));
+    CHECK(seat.acquire(42, alive_set({42})));
+    for (u16 code = 30; code < 36; ++code)
+    {
+        first.key(code, 1);
+        if (code == 32)
+        {
+            second.key(42, 1);
+        }
+        CHECK(!seat.service(code));
+    }
+    Leaving taker;
+    seat.set_input_taker(taker);
+    taker.accept = 3;
+    CHECK(!seat.service(40) && taker.connected && !taker.accept && taker.batches == 1);
+    CHECK((taker.codes == std::vector<u16>{30, 31, 32, 42, 33, 34, 35}));
+    CHECK(first.queries == 2 && second.queries == 2);
+    CHECK(seat.release(42));
+}
+
 void declined_input()
 {
     display::Seat seat;
@@ -731,6 +797,7 @@ void declined_input()
     taker.connected = true;
     taker.accept = 3;
     CHECK(!seat.service(129) && !taker.connected && (taker.codes == std::vector<u16>{42, 30, 31}));
+    CHECK(taker.batches == 1);
     CHECK(!seat.input_readable(42, 0) && seat.read_input(42, 1, 130, raw).value() == 2);
     CHECK(raw[0].code == 42 && !raw[0].value && raw[0].timestamp_ns == 128);
     CHECK(seat.release(42));
@@ -928,7 +995,9 @@ int main()
     modes();
     successive_leases();
     successive_revocations();
+    input_retirement();
     discard_backlog();
+    merged_spans();
     declined_input();
     axes();
     FakeScanout second(64, 32, 256);

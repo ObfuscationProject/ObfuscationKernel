@@ -36,6 +36,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
+bool fail_copy{};
 sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
 
@@ -163,7 +164,7 @@ Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize 
 
 Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
 {
-    if (!user_range(space, address, size, true))
+    if (mock::fail_copy || !user_range(space, address, size, true))
     {
         return Status::fault();
     }
@@ -452,6 +453,27 @@ struct ExitScreen final : display::ScanoutDevice
     }
 };
 
+struct TestKeyboard final : display::InputDevice
+{
+    bool pending{};
+
+    u32 capabilities() const override
+    {
+        return 1U << OK_INPUT_TYPE_KEY;
+    }
+
+    usize poll(std::span<display::InputRecord> events) override
+    {
+        if (!pending)
+        {
+            return 0;
+        }
+        pending = false;
+        events[0] = {OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED};
+        return 1;
+    }
+};
+
 void display_exit(Kernel& kernel)
 {
     auto created = kernel.scheduler().create_user_process(
@@ -462,8 +484,48 @@ void display_exit(Kernel& kernel)
     const auto owner = created.value();
     static ExitScreen screen;
     auto& seat = display::seat();
-    CHECK(seat.add_scanout(screen, "test") && seat.acquire(owner, [](display::SeatPid) { return true; }));
+    static TestKeyboard keyboard;
+    CHECK(seat.add_scanout(screen, "test") && seat.add_input(keyboard, "test"));
     CHECK(kernel.posix().activate(owner));
+    auto& process = *kernel.scheduler().find(owner);
+    const auto control = kernel.posix().open("/dev/seat0", posix::o_RDWR);
+    CHECK(control);
+    const auto lease = [&](uptr command)
+    {
+        put(0, ok_seat_lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0});
+        i64 result{};
+        bool complete = true;
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(control.value()), command, ua(0)},
+                complete,
+                result
+            )
+        );
+        CHECK(complete && !result);
+    };
+    lease(OK_SEAT_IOC_ACQUIRE);
+    CHECK(native::display_service_due());
+    lease(OK_SEAT_IOC_RELEASE);
+    CHECK(!native::display_service_due());
+    lease(OK_SEAT_IOC_ACQUIRE);
+    native::runtime_kernel = &kernel;
+    native::started = true;
+    // The step sampled its deadline clock before another CPU read input.
+    const auto deadline_sample = mock::now;
+    ok_input_event key{};
+    ++mock::now;
+    keyboard.pending = true;
+    CHECK(seat.read_input(owner, 0, mock::now, {&key, 1}) && key.timestamp_ns == mock::now);
+    ++mock::now;
+    keyboard.pending = true;
+    {
+        native::StepLock lock;
+        CHECK(native::housekeeping(kernel, lock, 0, deadline_sample));
+    }
+    CHECK(seat.read_input(owner, 0, mock::now, {&key, 1}) && key.timestamp_ns == mock::now);
     const auto fd = kernel.posix().open("/dev/display0", posix::o_RDWR);
     CHECK(fd);
     const auto id = kernel.scheduler().find(owner)->fd_table().entry(fd.value())->description;
@@ -472,8 +534,26 @@ void display_exit(Kernel& kernel)
     CHECK(seat.acquire(owner + 1, alive));
     u16 ready{};
     CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLIN);
-    ok_display_event event{};
-    CHECK(seat.read_display_events(owner, 0, mock::now, {&event, 1}) && event.type == OK_DISPLAY_EVENT_LEASE_REVOKED);
+    // A sibling consumes the revocation, then faults on the user copy.
+    const ok_pollfd poll{fd.value(), 0, 0};
+    bool complete = true;
+    CHECK(native::begin_poll(kernel, owner, {ua(0), {&poll, 1}}, complete) == 0 && !complete);
+    CHECK(process.state() == sched::ProcessState::blocked);
+    mock::fail_copy = true;
+    complete = true;
+    i64 result{};
+    CHECK(
+        native::display_read(
+            kernel,
+            process,
+            {static_cast<uptr>(fd.value()), ua(0), sizeof(ok_display_event)},
+            complete,
+            result
+        )
+    );
+    mock::fail_copy = false;
+    CHECK(complete && result == -OK_EFAULT && process.state() != sched::ProcessState::blocked);
+    native::cancel_poll(kernel, owner);
     CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLERR);
     CHECK(seat.release(owner + 1) && seat.acquire(owner, alive));
     auto buffer = seat.reserve_buffer(owner, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
@@ -485,6 +565,7 @@ void display_exit(Kernel& kernel)
     native::release_process(kernel, owner);
     CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
     CHECK(kernel.scheduler().exit_process(owner, 0));
+    CHECK(kernel.scheduler().enter_idle(0) == sched::SchedulerState::IdleCheck::halt && native::idle());
     CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
     CHECK(!screen.deactivations && seat.active(0));
     screen.fail = false;
@@ -494,6 +575,10 @@ void display_exit(Kernel& kernel)
     screen.busy = false;
     CHECK(!native::display_service(kernel, mock::now) && !seat.retirement_pending());
     CHECK(!seat.active(0) && screen.deactivations == 3 && screen.flushes == flushed);
+    CHECK(native::idle());
+    kernel.scheduler().leave_idle(0);
+    native::started = false;
+    native::runtime_kernel = nullptr;
     std::puts("PASS hosted display exit with deferred blank and deactivation");
 }
 
