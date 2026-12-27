@@ -77,6 +77,21 @@ void console(std::string_view text)
     }
 }
 
+Status invoke_shutdown(std::string_view name, ModuleShutdown callback, ModuleShutdownPhase phase)
+{
+    // Native code cannot be safely cancelled if it never returns.
+    console("OK_MODULE_SHUTDOWN phase=");
+    console(
+        phase == ModuleShutdownPhase::capability  ? "capability"
+        : phase == ModuleShutdownPhase::preflight ? "preflight"
+                                                  : "stop"
+    );
+    console(" module=");
+    console(name);
+    console("\n");
+    return callback(phase);
+}
+
 // Constructor and destructor tables: .init_array/.fini_array, or the legacy
 // .ctors/.dtors some bare-metal toolchains emit. Arrays run forward
 // (.fini_array backward); .ctors runs backward and .dtors forward, as crtstuff
@@ -916,7 +931,11 @@ Status NativeModuleLoader::shutdown_preflight(bool final)
             result = Status::unsupported("unqualified native module owner");
             break;
         }
-        result = entry.shutdown(final ? ModuleShutdownPhase::preflight : ModuleShutdownPhase::capability);
+        result = invoke_shutdown(
+            entry.name.view(),
+            entry.shutdown,
+            final ? ModuleShutdownPhase::preflight : ModuleShutdownPhase::capability
+        );
         if (!result)
         {
             break;
@@ -935,18 +954,20 @@ Status NativeModuleLoader::shutdown_stop()
     }
     stopping_ = true;
     arch::synchronize_published_code();
+    Status first{};
     for (usize index = modules_.size(); index; --index)
     {
         const auto& entry = modules_[index - 1];
         if (entry.state == NativeModuleState::live)
         {
-            if (auto status = entry.shutdown(ModuleShutdownPhase::stop); !status)
+            auto status = invoke_shutdown(entry.name.view(), entry.shutdown, ModuleShutdownPhase::stop);
+            if (!status && first)
             {
-                return status;
+                first = status;
             }
         }
     }
-    return {};
+    return first;
 }
 
 Status NativeModuleLoader::publish_device(

@@ -14,7 +14,21 @@
 
 #include <chrono>
 #include <csetjmp>
+#include <string>
 #include <string_view>
+
+namespace
+{
+std::string* shutdown_trace{};
+} // namespace
+
+extern "C" void ok_platform_console_write_char(char c)
+{
+    if (shutdown_trace)
+    {
+        shutdown_trace->push_back(c);
+    }
+}
 
 namespace ok
 {
@@ -98,9 +112,20 @@ struct HostedModuleInventory
         }
     }
 
+    static void add_failure(NativeModuleLoader& loader, ModuleShutdown callback)
+    {
+        auto& entry = loader.modules_[1];
+        CHECK(entry.name.assign("speaker"));
+        entry.state = NativeModuleState::initializing;
+        entry.generation = 1;
+        CHECK(loader.register_shutdown({1, 1}, callback));
+        entry.state = NativeModuleState::live;
+    }
+
     static void seed(NativeModuleLoader& loader, ModuleShutdown callback)
     {
         auto& entry = loader.modules_[0];
+        CHECK(entry.name.assign("keyboard"));
         entry.state = NativeModuleState::initializing;
         entry.generation = 1;
         NativeModuleContext context{0, 1};
@@ -1544,25 +1569,45 @@ int main(int argc, char** argv)
     {
         auto& loader = native_module_loader();
         static usize probes{}, checks{}, stops{};
+        std::string trace;
+        shutdown_trace = &trace;
         static bool fail{};
         fail = mode == "module-failure";
         const auto hook = +[](ModuleShutdownPhase phase) -> Status
         {
             if (phase == ModuleShutdownPhase::capability)
             {
+                CHECK(shutdown_trace->ends_with("phase=capability module=keyboard\n"));
                 ++probes;
                 return {};
             }
             if (phase == ModuleShutdownPhase::preflight)
             {
+                CHECK(shutdown_trace->ends_with("phase=preflight module=keyboard\n"));
                 ++checks;
                 return {};
             }
+            CHECK(shutdown_trace->ends_with("phase=stop module=keyboard\n"));
             ++stops;
             CHECK(!storage_seals && !interrupt::platform_irqs_started());
             return fail ? Status::fault("reset failed") : Status{};
         };
         HostedModuleInventory::seed(loader, mode == "module-unknown" ? nullptr : hook);
+        if (fail)
+        {
+            HostedModuleInventory::add_failure(
+                loader,
+                [](ModuleShutdownPhase phase) -> Status
+                {
+                    if (phase != ModuleShutdownPhase::stop)
+                    {
+                        return {};
+                    }
+                    CHECK(!stops && shutdown_trace->ends_with("phase=stop module=speaker\n"));
+                    return Status::io_error("speaker refused");
+                }
+            );
+        }
         CHECK(!loader.shutdown_stop());
         if (mode == "module-unknown")
         {
@@ -1577,7 +1622,12 @@ int main(int argc, char** argv)
             CHECK(checks == 1 && stops == 1 && !loader.shutdown_stop());
             CHECK(!loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
             CHECK(boundary_status.ok() != fail && storage_seals == (!fail ? 1u : 0u));
+            CHECK(
+                !fail
+                || (boundary_status.code() == StatusCode::io_error && boundary_status.message() == "speaker refused")
+            );
         }
+        shutdown_trace = nullptr;
     }
     else if (mode == "pending")
     {

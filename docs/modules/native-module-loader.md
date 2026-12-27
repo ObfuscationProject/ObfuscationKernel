@@ -382,6 +382,11 @@ owns both checks and the stop walk. After IRQ retirement it stops attached
 playback, platform input and the extension before calling the loader once
 in descending slot order. An attached driver must tolerate the earlier
 service reset. An unacknowledged reset prevents a clean storage seal.
-No ordering between dependent drivers is guaranteed. Retain references and
+The loader prints `OK_MODULE_SHUTDOWN phase=… module=…` before each
+synchronous call. Each module must bound its own waits. A hung callback
+leaves its name on the console and prevents further progress. Native
+callbacks cannot be cancelled safely. A returned stop failure leaves the
+inventory sealed. The loader continues independent stops and returns the
+first failure. No ordering between dependent drivers is guaranteed. Retain references and
 storage, avoid exit or unload, and return reset failures. An owner delegated
 to the distribution checks that delegation and leaves storage usable for seal.
