@@ -68,6 +68,10 @@ void test_identity_rearm_and_completion_order()
     ++forged.generation;
     CHECK(!f.scheduler.complete_wait(forged, WaitCompletion::timeout));
     CHECK(thread->wait_registration.pending(ticket));
+    // A matching registration alone cannot arm a retired thread's slot.
+    thread->slot_state = ThreadSlotState::exited;
+    CHECK(!f.scheduler.arm_wait_deadline(ticket, 1));
+    thread->slot_state = ThreadSlotState::live;
     CHECK(thread->native_deadline.arm(10, 0, 20, false));
     const auto key = f.scheduler.find(ticket.owner)->thread_index(*thread);
     CHECK(f.scheduler.arm_wait_deadline(ticket, 30));
@@ -764,31 +768,41 @@ struct QueueFixture
     }
 };
 
-// Sample between changing the local binding and publishing its accounting.
+// Cross each publication from the reader side. A writer cannot read its own odd sequence.
 void test_cpu_stats_publication()
 {
     QueueFixture f{2};
     const auto pid = f.user();
-    static Scheduler* owner;
-    static CpuSchedulingStats during;
-    owner = &f.scheduler;
-    f.scheduler.set_accounting_clock(
-        []() noexcept -> u64
-        {
-            const smp::ScopedHostedCpu reader{1};
-            during = owner->cpu_stats(0);
-            CHECK(owner->current_pid(0) == during.current_pid && owner->current_tid(0) == during.current_tid);
-            return 1;
-        }
-    );
-    f.run(pid);
-    CHECK(!during.dispatches && !during.current_pid && !during.current_tid);
-    const auto running = f.scheduler.cpu_stats(0);
+    auto& scheduler = f.scheduler;
+    scheduler.set_accounting_clock([]() noexcept -> u64 { return 1; });
+    const auto sample_across = [&](auto change)
+    {
+        const smp::ScopedHostedCpu reader{1};
+        unsigned reads = 0;
+        const auto result = scheduler.cpu_slot(0).times.observe(
+            [&](CpuTimes::Sample sample)
+            {
+                if (++reads == 1)
+                {
+                    CHECK(
+                        scheduler.current_pid(0) == sample.current.pid && scheduler.current_tid(0) == sample.current.tid
+                    );
+                    const smp::ScopedHostedCpu writer{0};
+                    change();
+                }
+                return sample;
+            }
+        );
+        const auto stats = scheduler.cpu_stats(0);
+        CHECK(reads == 2 && stats.dispatches == result.dispatches);
+        CHECK(stats.current_pid == result.current.pid && stats.current_tid == result.current.tid);
+        CHECK(scheduler.current_pid(0) == stats.current_pid && scheduler.current_tid(0) == stats.current_tid);
+        return stats;
+    };
+    const auto running = sample_across([&] { f.run(pid); });
     CHECK(running.dispatches == 1 && running.current_pid == pid && running.current_tid == pid);
-    CHECK(f.scheduler.activate_thread(pid, pid));
-    f.scheduler.put_prev(0);
-    CHECK(during.dispatches == 2 && during.current_pid == pid && during.current_tid == pid);
-    const auto idle = f.scheduler.cpu_stats(0);
+    CHECK(scheduler.activate_thread(pid, pid));
+    const auto idle = sample_across([&] { scheduler.put_prev(0); });
     CHECK(idle.dispatches == 2 && !idle.current_pid && !idle.current_tid);
 }
 
@@ -855,7 +869,9 @@ void test_queue_path_transitions()
     f.scheduler.put_prev(0);
     const auto probed = f.scheduler.pick(0);
     CHECK(probed && probed->ref == (ThreadRef{pid, pid}) && probed->probed);
-    CHECK(f.thread(pid).state == ProcessState::blocked && !f.thread(pid).probe && f.thread(pid).on_cpu == 0);
+    CHECK(f.thread(pid).state == ProcessState::blocked && f.thread(pid).probe && f.thread(pid).on_cpu == 0);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(!f.scheduler.resume_current(0));
     CHECK(f.scheduler.complete_wait(ticket.value(), WaitCompletion::interrupted));
     CHECK(f.scheduler.resume_current(0) && f.thread(pid).state == ProcessState::running);
@@ -979,9 +995,9 @@ void test_queue_path_exec_from_sibling()
         CHECK(f.thread(pid).on_cpu == no_cpu && f.thread(pid).queued_cpu == no_cpu);
         f.run(pid, sibling.value());
         auto& process = *f.scheduler.find(pid);
-        f.scheduler.account_user_mode(true);
+        f.scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
         clock += 45;
-        f.scheduler.account_user_mode(false);
+        f.scheduler.account_user_mode(sched::SchedulerState::UserEntry::trapped);
         clock += 52;
         f.scheduler.put_prev(0);
         f.run(pid, sibling.value());

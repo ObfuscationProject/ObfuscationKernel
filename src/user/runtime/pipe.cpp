@@ -775,10 +775,17 @@ bool IoOwner::current(const sched::ProcessControlBlock& process, const sched::Th
 
 namespace
 {
+auto pipe_wait_scan(std::optional<bool> writing)
+{
+    const bool empty =
+        (writing == true || pipe_read_objects.empty()) && (writing == false || pipe_write_objects.empty());
+    return std::span{pipe_slots.data(), empty ? 0 : pipe_slots.size()};
+}
+
 void prune_pipes(Kernel& kernel, std::optional<bool> writing)
 {
     auto& scheduler = kernel.scheduler();
-    for (auto& slot : pipe_slots)
+    for (auto& slot : pipe_wait_scan(writing))
     {
         if (!slot.pid.load(std::memory_order_acquire))
         {

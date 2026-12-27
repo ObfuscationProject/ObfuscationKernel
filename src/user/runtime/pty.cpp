@@ -5,6 +5,7 @@
 // Slave reads, and slave writes under TOSTOP, pass the job-control gate at
 // entry and again when a continue ended their wait.
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -199,7 +200,7 @@ bool pty_owner_current(
 
 void prune_pty_waits(Kernel& kernel)
 {
-    for (const auto& entry : pty_waits)
+    for (const auto& entry : wait_scan(pty_wait_objects, pty_waits))
     {
         if (!entry.pid)
         {

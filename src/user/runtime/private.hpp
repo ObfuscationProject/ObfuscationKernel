@@ -593,7 +593,8 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
-    u16 epoll_description{};
+    u16 epoll_description{sched::invalid_description};
+    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
 
@@ -602,7 +603,7 @@ struct PollWait
     {
         std::array<u64, sched::max_process_fds> epoll_data{};
         std::array<u32, sched::max_process_fds> epoll_events{};
-        // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+        // EPOLLET: bit 63 marks a valid stamp of the last report (epoll_edge) or
         // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
         std::array<u64, sched::max_process_fds> epoll_edge{};
         std::array<u64, sched::max_process_fds> epoll_stamp_now{};
@@ -623,6 +624,17 @@ struct PollWait
     u8 nesting{};
     SelectSets sets{};
     std::array<u64, 3> ready_sets{};
+    // Earliest timerfd expiry in the last readiness pass, including nested epoll.
+    u64 timer_deadline{};
+
+    void watch_timer(u64 next)
+    {
+        if (next && (!timer_deadline || next < timer_deadline))
+        {
+            timer_deadline = next;
+        }
+    }
+
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel
@@ -1403,9 +1415,10 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held:
-// display_service_due() then keeps the step's pass going.
-bool display_service(Kernel& kernel, u64 now);
+// readable nodes on their device_read channel. Returns the sample for heap
+// expiry. While a lease is held, display_service_due() keeps the pass going.
+Result<u64> display_service(Kernel& kernel);
+void display_poll_timeout(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for
 // any other node.
@@ -1416,7 +1429,7 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, 
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1805,7 +1818,8 @@ PipeSignalResume private_resume_pipe_signal(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool writing
+    bool writing,
+    bool probed
 );
 
 bool private_pipe_signal_ready(
@@ -1913,6 +1927,62 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
+bool private_timer_review_pending();
+void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
+void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
+
+// Keep the original ticket for validation even when the reported overrun changed.
+template <typename Queue>
+bool consume_signal(
+    sched::ProcessId pid,
+    Queue& queue,
+    const typename Queue::Delivery& ticket,
+    bool shared,
+    const sched::PendingSignalInfo* prepared = nullptr
+)
+{
+    auto info = prepared ? *prepared : ticket.info;
+    if (!prepared)
+    {
+        private_timer_preview(pid, info);
+    }
+    if (!queue.consume(ticket))
+    {
+        return false;
+    }
+    private_timer_dequeued(pid, info, shared);
+    return true;
+}
+
+// Cancelling the POSIX timer leaves only a coalesced ITIMER_REAL to settle.
+template <typename Queue>
+void cancel_timer_records(sched::ProcessId pid, Queue& queue, bool shared, u32 signal = 0, i32 timer = -1)
+{
+    typename Queue::Delivery ticket;
+    while (queue.peek_timer(ticket, signal, timer))
+    {
+        const sched::PendingSignalInfo occurrence{ticket.info.signal};
+        if (!consume_signal(pid, queue, ticket, shared, &occurrence))
+        {
+            fail_runtime(Status::fault("timer cancellation lost its queue ticket"));
+            return;
+        }
+    }
+}
+
+enum class SignalDiscard : u8
+{
+    ignored,
+    job_control
+};
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+);
+
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);
@@ -1942,6 +2012,7 @@ bool private_child_reap(Kernel& kernel);
 // running Linux process whose interrupting signal is gone.
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 void private_jobctl_settle(Kernel& kernel);
 void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_terminal_park_settle(Kernel& kernel);

@@ -183,3 +183,63 @@ Linux processes' `ITIMER_REAL` and POSIX timers (`src/user/runtime/timers.cpp`)
 expire in the runtime step, so the tick that ends an idle wait also serves
 them; their signals use the pending-signal queues and rearm on dequeue. See
 [Linux interval timers](../abi/linux-timers.md).
+
+Housekeeping samples monotonic time again after device service, immediately
+before expiring the heap. Process timers use that sample. A finite
+`rt_sigtimedwait` samples once under the kernel lock and signal gate at
+resume, after any CPU that expired its key. A matching pending signal
+still takes precedence over timeout. CPU 0 checks again
+before idle so a deadline crossed during selection gets another pass.
+
+CPU 0 publishes an idle window before reading the scheduler and module
+timer heads. It passes the earlier monotonic deadline to the interrupt
+wait. An earlier remote head cancels the window and sends one kick after
+the queue lock is released. Further arms share that wake. A clock setting
+also forces a new pass for realtime projections. A kick after the final
+check stays pending for the masked wait. UP kernels omit the remote
+compare-exchange and keep local cancellation. Device waits keep their original
+watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
+
+CPU 0 rechecks kernel task and RCU work after publishing the window.
+A remote RCU kick cancels admission and sends an IPI even when neither
+timer head moved. Each halt attempt enters RCU idle, including retries
+after a spurious wake. The wait resumes RCU on return even if a final
+clock or work check refused the halt. See [kernel RCU](rcu.md).
+
+Idle converts the same raw counter it uses as the comparator origin.
+On AArch64 and RV64 a later sample on another CPU advances the shared
+monotonic floor only for software time, including the final expiry check.
+It cannot shorten the interval added to an older counter reading.
+ARM writes the absolute physical compare register, RISC-V writes
+`mtimecmp` and Malta writes the low 32 bits of the target to CP0 Compare.
+The BookE and LoongArch countdowns subtract elapsed counter ticks just
+before loading. LoongArch uses the architecture interrupt save and restore
+operations on every exit. Only the hardware load rounds up to the timer
+quantum. The expiry check uses the original end. The following limits
+preserve the maintenance interval on an empty machine.
+
+| Boot CPU | Idle timer | Maximum per wait |
+| --- | --- | --- |
+| aarch64, arm32 | Physical generic timer | CNTFRQ / 100 |
+| rv64, rv32 | CLINT, split write on RV32 | 100,000 ticks |
+| loongarch64 | TCFG, rounded up to four ticks | Stable frequency / 100 rounded down to four ticks |
+| mips, mips64 | CP0 Compare, calibrated Count rate | 1,000,000 counts (6.25 ms at 160 MHz) |
+| ppc | BookE decrementer | 4,000,000 ticks |
+
+A spurious wake retains the absolute target. BookE, LoongArch and
+Malta check the counter after programming and return to service if
+the original count has elapsed. This covers a missed Compare match or a
+decrementer expiry erased by the status clear. For a software deadline,
+BookE and LoongArch retry loads spanning more than 10 µs, each time
+subtracting a fresh counter reading from the same end. Three slow loads
+return to service. With no software deadline a live watchdog suffices.
+User entry and driver waits still retry missed writes until the full
+watchdog is live. Without a clock and without a deadline, idle retains
+the profile's original timer setting.
+
+On i386 and x86_64, PIT channel 0 stays in mode 2 with divisor 11,932.
+CPU 0 checks the deadline before halting. A shorter wait can last until
+the next periodic tick (about 10 ms) unless another interrupt wakes the
+CPU. Every IRQ0 counts as a tick and contributes a latency sample in the
+interrupted context. The PIC and I/O APIC acknowledgement paths and
+secondary local APIC timers are unchanged.

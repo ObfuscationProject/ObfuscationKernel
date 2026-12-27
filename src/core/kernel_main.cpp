@@ -160,6 +160,7 @@ namespace ok::detail
         {
             ok::interrupt::lock_kernel_serving_interrupts();
         }
+        ok::sched::idle_window.reviewing_clock();
         static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
         // User CPU hotplug: one request from /sys/devices/system/cpu per pass.
@@ -234,7 +235,16 @@ namespace ok::detail
         {
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();
-            waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
+            ok::sched::idle_window.begin();
+            const auto scheduler = native_userland_started ? ok::ok_userland_deadline() : ~ok::u64{0};
+            const auto module = ok::sched::kernel_timer_deadline();
+            const auto target = scheduler < module ? scheduler : module;
+            if ((!native_userland_started || ok::ok_userland_idle()) && !ok::sched::kernel_tasks_pending()
+                && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending() && ok::sched::idle_window.valid())
+            {
+                waited = ok::interrupt::idle_until_interrupt(target);
+            }
+            ok::sched::idle_window.end();
             if (!waited)
             {
                 if (ok::smp::rcu_enter(ok::smp::RcuMode::idle))

@@ -227,6 +227,14 @@ public:
             // Without a queue slot the waiter is re-evaluated on every pass.
             record->queued = bool(queue(record->endpoint).enlist(thread->wait_registration));
             add(record->queued ? stats_.queued : stats_.unqueued);
+            // The link pass owns completion and checks readiness before timeout.
+            constexpr u64 ns_per_ms = 1'000'000;
+            if (deadline && *deadline <= ~u64{0} / ns_per_ms)
+            {
+                static_cast<void>(
+                    scheduler_.arm_wait_deadline(record->ticket, *deadline * ns_per_ms, sched::DeadlineAction::probe)
+                );
+            }
         }
         return ticket.value();
     }

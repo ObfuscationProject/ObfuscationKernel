@@ -130,14 +130,15 @@ public:
         return queue_.refresh_timer(signal, timer, overrun);
     }
 
-    void discard_timer(u32 signal, i32 timer)
+    [[nodiscard]] bool peek_timer(Delivery& out, u32 signal = 0, i32 timer = -1) const
     {
-        queue_.discard_timer(signal, timer);
-    }
-
-    void discard_timers()
-    {
-        queue_.discard_timers();
+        typename Queue::Delivery allocated;
+        if (!queue_.peek_timer(allocated, signal, timer))
+        {
+            return false;
+        }
+        out = {allocated.info, owner_, allocated, this, 0};
+        return true;
     }
 
     [[nodiscard]] bool peek(const sched::SignalMask& blocked, Delivery& out) const

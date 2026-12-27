@@ -548,9 +548,10 @@ independent skeptic, found these, fixed before the merge:
   to the event that readied them.
 - Wake attribution is by readiness kind: a socket wait made ready by queued
   data is credited to the link even if the data arrived before it slept.
-- Wait and timer granularity is the 100 Hz tick; no one-shot deadline
-  programming. The measured latency is that of the tick's interrupt; a sleep
-  or interval timer still ends up to one tick late.
+- These runs measured tick interrupt latency with periodic service.
+  The [current idle wait](../modules/interrupts.md) retains the periodic
+  PIT on i386 and x86_64. The other eight profiles can arm an earlier
+  deadline. The measurements here predate that change.
 - Latency and drift are single-CPU QEMU TCG evidence on a shared host, not a
   hardware claim. x86's PIT reading is modulo one 10 ms period.
 - The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32 in these

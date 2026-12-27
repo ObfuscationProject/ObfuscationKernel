@@ -1,5 +1,6 @@
 #include <ok/net/native_tcp_ethernet.hpp>
 #include <ok/net/tcp_stream_checked.hpp>
+#include <ok/sched/idle_window.hpp>
 #include "../../src/user/tcp_immediate_operation.hpp"
 #include "tcp_test_storage.hpp"
 
@@ -427,14 +428,22 @@ void waiter_completion_controls()
     auto& f = *owner;
     const auto fd = f.connected();
     const auto id = f.description(fd);
+    sched::idle_window.begin();
     auto ticket = f.wait(fd, tcp::Readiness::read_interest, 20);
+    CHECK(!sched::idle_window.valid() && f.scheduler.earliest_deadline() == 20'000'000);
+    sched::idle_window.end();
+    std::array<u16, sched::max_processes> due{};
+    f.scheduler.expire_deadlines(20'000'000, due);
+    CHECK(f.scheduler.wait_pending(ticket) && f.process().leader().probe);
     CHECK(f.service.endpoints().tick(20));
     CHECK(f.waits.poll());
     CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::timeout);
     CHECK(f.scheduler.open_description(id)->references == 1);
     CHECK(f.waits.finish(ticket));
-    ticket = f.wait(fd);
+    ticket = f.wait(fd, tcp::Readiness::read_interest, 21);
+    CHECK(f.scheduler.earliest_deadline() == 21'000'000);
     CHECK(f.scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+    CHECK(f.scheduler.earliest_deadline() == ~u64{0});
     CHECK(f.waits.cancel(ticket, sched::WaitCompletion::interrupted));
     CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::ready);
     CHECK(f.waits.observe(ticket).value().owns_description);

@@ -184,7 +184,9 @@ fs::ProcSystem describe_system(void* context)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
-            out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
+            const auto time = scheduler.cpu_time(cpu);
+            out.cpu_busy_ns[cpu] = time.busy_ns;
+            out.cpu_idle_ns[cpu] = time.idle_ns;
         }
     }
     return out;

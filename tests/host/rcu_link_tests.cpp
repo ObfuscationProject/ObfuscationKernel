@@ -121,6 +121,27 @@ void mixed_clients()
         }
     ));
     assert(rcu_state.active() && !(rcu_state.local().passes & RcuCpu::sampled));
+    // CPU 0 has passed its last pending check. No timer advances it.
+    {
+        static unsigned calls{};
+        RcuHead head{};
+        const ScopedHostedCpu boot(0);
+        sched::idle_window.begin();
+        assert(!sched::kernel_tasks_pending() && sched::kernel_timer_deadline() == ~u64{0});
+        assert(rcu_enter(RcuMode::idle));
+        {
+            const ScopedHostedCpu producer(1);
+            call_rcu(head, [](RcuHead*) { ++calls; });
+            assert(!sched::idle_window.valid());
+            assert(!rcu.poll_grace_period());
+            rcu_report();
+            assert(rcu.poll_grace_period());
+        }
+        assert(!calls && sched::kernel_tasks_pending());
+        rcu_resume();
+        sched::idle_window.end();
+        assert(sched::run_kernel_tasks() && calls == 1 && !sched::kernel_tasks_pending());
+    }
     sched::set_task_owner_generation(0, 1);
     int data = 42;
     std::atomic<int*> root{&data};

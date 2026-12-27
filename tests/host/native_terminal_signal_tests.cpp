@@ -13,6 +13,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_child_exit_runtime_fixture.hpp"
+#include "ok/sched/idle_window.hpp"
 
 namespace
 {
@@ -819,7 +820,10 @@ void vtime(Kernel& kernel)
         expect(take(kernel, pid, fds[1], 1) == 1);
     }
 
+    sched::idle_window.begin();
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
+    expect(!sched::idle_window.valid() && kernel.scheduler().earliest_deadline() == mock::now + 200000000ULL);
+    sched::idle_window.end();
     auto object = native::pty_wait_object(pid, reader);
     expect(
         pending(kernel, pid, reader)

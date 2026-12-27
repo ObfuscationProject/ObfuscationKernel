@@ -79,10 +79,11 @@ chunk, refilling it until the request or the queue is exhausted.
 Blocking and readiness: a blocking read with nothing to return parks the
 thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its
 node; a poll or select of a display or input node watches the same channel.
-Housekeeping runs `display_service` (CPU 0 on every pass, another CPU when a
-deadline is due), which drains seat0's input devices while a lease is held
-(so queues fill from device interrupts and ticks, not only on read), handles
-the rescue chord and wakes the channel of every readable node. Lease
+Housekeeping runs `display_service` on every CPU 0 pass. Another CPU can
+run it when a deadline is due or timer signals need review. The service
+drains seat0's input devices while a lease is held, handles the rescue
+chord and wakes the channel of every readable node. Device interrupts
+and ticks can therefore fill the queues between reads. Lease
 changes wake every attached node from the ioctl or service pass. The next
 pass also detects retirement and read-side revocation by comparing the
 holder and generation with the last sweep. Without a holder and with no
@@ -107,12 +108,18 @@ never races a reader on another CPU: every reader of the lease and the queues
 holds the same lock. Devices attach only through the module loader
 (`acquire_device`, `check_bkl("module.*")`).
 
-The poll audit is exact for these waits (spec 4.10): the service pass is the
-only producer of readiness, poll readiness is read at the time of the last
-pass rather than the live clock (so a vblank deadline alone never makes a
-parked poll ready without a wake), and each wake is covered by an owed-wake
-mark from before the commit is visible (under the lock) until
-`wake_waiters` returned.
+The poll audit reads the last published readiness time (spec 4.10).
+A vblank deadline alone never makes a parked poll ready without a wake.
+An owed-wake mark covers each wake until `wake_waiters` returns.
+Service samples the clock under the housekeeping
+locks before draining input. After the drain it publishes vblank readiness
+and wakes readers at the same monotonic instant used to expire waits.
+A channel wake can remove a poll deadline before vblank. An owner resuming
+at or past timeout advances vblank readiness through its clock sample
+under the kernel lock and wakes newly readable displays before evaluating
+the descriptors, including nested epoll sets. Polls of epoll descriptors
+also enter under the kernel lock because the set can include seat nodes.
+Input remains serviced by the device pass.
 
 Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
 service pass even when the holder never reads, revokes the lease: scanouts

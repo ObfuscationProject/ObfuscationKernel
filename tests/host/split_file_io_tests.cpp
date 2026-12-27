@@ -11,14 +11,6 @@
 #include <memory>
 #include <vector>
 
-namespace ok::arch
-{
-Result<time::RealtimeSample> realtime_sample()
-{
-    return Status::not_initialized();
-}
-} // namespace ok::arch
-
 namespace
 {
 namespace io = native::file_io;

@@ -66,8 +66,9 @@ bool wait_for_line(IrqLine line);
 // The boot CPU's kernel loop idle (kernel lock released): as
 // wait_for_interrupt(), but a top half on another CPU does not end it. That
 // CPU drains its line itself, and the bottom halves' event posts reach CPU 0
-// as IPIs.
-bool idle_until_interrupt();
+// as IPIs. The caller publishes idle_window before sampling the absolute
+// monotonic deadline. The maximum timestamp selects ordinary maintenance.
+bool idle_until_interrupt(u64 deadline);
 [[nodiscard]] IrqStatistics platform_irq_statistics();
 // One CPU's share: `delivered` top halves it ran, `serviced` lines it drained,
 // `waits` it entered, `ticks` (CPU 0 only).

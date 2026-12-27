@@ -1,5 +1,6 @@
 // Native and Linux UDP receive owners, TCP immediate operations and UDP socket calls.
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -638,7 +639,7 @@ Status scan_native_udp_receives(Kernel& kernel)
     {
         return status;
     }
-    for (const auto& entry : native_udp_receive_waits)
+    for (const auto& entry : wait_scan(native_udp_receive_objects, native_udp_receive_waits))
     {
         if (!entry.pid)
         {
@@ -1227,7 +1228,7 @@ Status prune_departed_linux_udp_receives(Kernel& kernel)
     // Network service state (net/service_gate.hpp).
     const net::ServiceScope net_service;
     Status failure{};
-    for (const auto& entry : linux_udp_receive_waits)
+    for (const auto& entry : wait_scan(linux_udp_receive_objects, linux_udp_receive_waits))
     {
         if (!entry.pid)
         {
@@ -1667,7 +1668,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     {
         return status;
     }
-    for (const auto& entry : linux_udp_receive_waits)
+    for (const auto& entry : wait_scan(linux_udp_receive_objects, linux_udp_receive_waits))
     {
         if (!entry.pid || !entry.object.pool)
         {
@@ -1756,7 +1757,7 @@ Status notify_udp_receives(Kernel& kernel)
         {
             return false;
         }
-        for (const auto& entry : native_udp_receive_waits)
+        for (const auto& entry : wait_scan(native_udp_receive_objects, native_udp_receive_waits))
         {
             if (!entry.pid)
             {
@@ -1780,7 +1781,7 @@ Status notify_udp_receives(Kernel& kernel)
             }
             return evaluated.value();
         }
-        for (const auto& entry : linux_udp_receive_waits)
+        for (const auto& entry : wait_scan(linux_udp_receive_objects, linux_udp_receive_waits))
         {
             if (!entry.pid || !entry.object.pool)
             {
@@ -1840,11 +1841,11 @@ Status notify_udp_receives(Kernel& kernel)
         {
             waiting = waiting || queue.waiting();
         }
-        for (const auto& entry : native_udp_receive_waits)
+        for (const auto& entry : wait_scan(native_udp_receive_objects, native_udp_receive_waits))
         {
             waiting = waiting || entry.pid;
         }
-        for (const auto& entry : linux_udp_receive_waits)
+        for (const auto& entry : wait_scan(linux_udp_receive_objects, linux_udp_receive_waits))
         {
             waiting = waiting || entry.pid;
         }

@@ -1,8 +1,13 @@
+#include "arch/mips_common/compare.hpp"
+#include "arch/ppc/decrementer.hpp"
 #include "arch/x86_common/entry_pic.hpp"
+#include "arch/x86_common/pit.hpp"
 #include "interrupt/console_ring.hpp"
+#include "interrupt/idle_deadline.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
@@ -43,6 +48,45 @@ static void service(void* context, interrupt::IrqLine line)
     ++seen.calls;
     seen.last = line;
     seen.masked_during = seen.chip->masked(line);
+}
+
+static void check_pit()
+{
+    using arch::x86::Pit;
+    using interrupt::TimerWake;
+    usize writes{};
+    Pit::periodic(
+        [&](u16 port, u8 value)
+        {
+            constexpr u8 bytes[]{0x34, 0x9c, 0x2e};
+            CHECK(writes < 3 && port == (writes ? 0x40 : 0x43) && value == bytes[writes]);
+            ++writes;
+        }
+    );
+    CHECK(writes == 3 && Pit::divisor == 11932);
+    // Every edge counts, including the first after idle. Only latch the count.
+    for (auto wake : {TimerWake::idle, TimerWake::user, TimerWake::idle, TimerWake::user})
+    {
+        const auto ticks = interrupt::platform_irq_statistics().ticks;
+        const auto& latency = interrupt::timer_latency(wake);
+        const auto samples = latency.count();
+        unsigned reads{};
+        const auto latch = [&](u16 port, u8 value)
+        {
+            CHECK(port == 0x43 && value == 0 && writes == 3);
+            ++writes;
+        };
+        const auto read = [&](u16 port) -> u8
+        {
+            CHECK(port == 0x40 && writes == 4 && reads < 2);
+            return static_cast<u8>((Pit::divisor - 100) >> (8 * reads++));
+        };
+        Pit::tick(read, latch, wake);
+        CHECK(reads == 2 && writes == 4);
+        CHECK(interrupt::platform_irq_statistics().ticks == ticks + 1);
+        CHECK(latency.count() == samples + 1 && latency.maximum() == time::ticks_to_nanoseconds(100, Pit::frequency));
+        writes = 3;
+    }
 }
 
 static void check_entry_pic()
@@ -920,6 +964,161 @@ static void check_console_ring()
     CHECK(!interrupt::take_event(EventSource::console) && quiet_calls == 2);
 }
 
+// An ideal counter with no intervening service time or external interrupts.
+static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u32 expected)
+{
+    using interrupt::IdleDeadline;
+    constexpr u64 second = time::nanoseconds_per_second;
+    const auto ns = [&](u64 ticks) { return (ticks * second + timer.hz - 1) / timer.hz; };
+    const auto baseline = 120 * timer.hz / timer.maximum;
+    u64 empty = 0;
+    for (u64 at = 0; at < 120 * timer.hz;)
+    {
+        IdleDeadline idle{};
+        const auto ticks = idle.ticks(ns(at), timer);
+        CHECK(ticks == timer.maximum);
+        at += ticks;
+        empty += at <= 120 * timer.hz;
+    }
+    CHECK(empty == baseline);
+    CHECK(IdleDeadline{1000000}.ticks(0, timer) == expected);
+    // A 3 ms deschedule during conversion cannot move a 4 ms comparator.
+    u64 counter = 0xfffffff0;
+    const auto read = [&] { return counter; };
+    const auto sample = [&](u64& origin)
+    {
+        origin = counter;
+        counter += 3 * timer.hz / 1000;
+        return Result<u64>{0};
+    };
+    IdleDeadline delayed{4000000};
+    const auto arm = interrupt::idle_arm(&delayed, timer, sample, read);
+    const auto end = 0xfffffff0ULL + time::duration_ticks(4000000, timer.hz).value();
+    CHECK(arm.compare() == end);
+    CHECK(static_cast<u32>(arm.origin) + arm.ticks == static_cast<u32>(end));
+    u32 loaded{};
+    CHECK(arm.countdown(timer, read, [&](u32 count) { loaded = count; }));
+    CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
+    // Lose the CPU between calculating the count and writing it.
+    unsigned writes{};
+    CHECK(arm.countdown(
+        timer,
+        read,
+        [&](u32 count)
+        {
+            if (!writes++)
+            {
+                counter += timer.hz / 2000;
+            }
+            loaded = count;
+        }
+    ));
+    CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
+    CHECK(writes == 2);
+    writes = 0;
+    CHECK(!arm.countdown(
+        timer,
+        read,
+        [&](u32)
+        {
+            ++writes;
+            counter += timer.hz / 50000;
+        }
+    ));
+    CHECK(writes == 3 && counter < end);
+    CHECK(!arm.countdown(timer, read, [&](u32) { counter = end; }));
+    CHECK(!arm.countdown(timer, read, [](u32) { CHECK(false); }));
+    usize before = 0, after = 0;
+    for (const u64 us : {100, 500, 1000, 2000, 5000, 9000, 10000, 11000, 100000})
+    {
+        const u64 target = us * 1000;
+        const u64 needed = time::duration_ticks(target, timer.hz).value();
+        before += (needed + timer.maximum - 1) / timer.maximum;
+        u64 elapsed = 0;
+        while (elapsed < needed)
+        {
+            IdleDeadline idle{target};
+            const u64 count = idle.ticks(elapsed * second / timer.hz, timer);
+            CHECK(count && count <= timer.maximum && count % timer.quantum == 0);
+            elapsed += count;
+            ++after;
+        }
+        CHECK(elapsed - needed < timer.quantum + 1);
+        CHECK(IdleDeadline{target}.ticks(ns(elapsed), timer) == 0);
+    }
+    CHECK(after == before);
+    std::printf(
+        "%s model: empty 120s %llu -> %llu, sleep wakes %zu -> %zu, 1ms ticks %u -> %u\n",
+        profile,
+        static_cast<unsigned long long>(baseline),
+        static_cast<unsigned long long>(empty),
+        before,
+        after,
+        timer.maximum,
+        expected
+    );
+}
+
+static void check_one_shots()
+{
+    using interrupt::IdleTimer;
+    for (auto timer : {IdleTimer::booke(), IdleTimer::stable(100000000)})
+    {
+        interrupt::IdleDeadline maintenance{};
+        const auto arm = interrupt::idle_arm(
+            &maintenance,
+            timer,
+            [](u64& raw)
+            {
+                raw = 0;
+                return Result<u64>{0};
+            },
+            [] { return u64{0}; }
+        );
+        u64 counter{};
+        unsigned reads{};
+        const auto read = [&]
+        {
+            ++reads;
+            return counter;
+        };
+        CHECK(arm.countdown(
+            timer,
+            read,
+            [&](u32 count)
+            {
+                CHECK(count == timer.maximum);
+                counter += 12 * timer.hz / 1000000;
+            }
+        ));
+        CHECK(reads == 2);
+    }
+    check_idle_timer("rv64", IdleTimer::clint(), 10000);
+    check_idle_timer("aarch64", IdleTimer::generic(62500000), 62500);
+    check_idle_timer("rv32", IdleTimer::clint(), 10000);
+    check_idle_timer("arm32", IdleTimer::generic(62500000), 62500);
+    check_idle_timer("loongarch64", IdleTimer::stable(100000000), 100000);
+    check_idle_timer("mips", IdleTimer::malta(160000000), 160000);
+    check_idle_timer("mips64", IdleTimer::malta(160000000), 160000);
+    check_idle_timer("ppc", IdleTimer::booke(), 400000);
+    CHECK((interrupt::IdleArm{~u64{0} - 2, 3}.compare() == 0));
+    CHECK(arch::mips::compare_ahead(0xfffffff0, 3, 20));
+    CHECK(!arch::mips::compare_ahead(0xfffffff0, 4, 20));
+    CHECK(!arch::ppc::decrementer_live(30, 32, 1));
+    CHECK(arch::ppc::decrementer_live(~u64{0}, 0, 2));
+    CHECK(interrupt::IdleDeadline{1000000}.ticks(0, IdleTimer::malta(159997001)) == 159998);
+    // TCFG rounds the load, but admission ends at the requested tick.
+    const auto stable = IdleTimer::stable(100000001);
+    const interrupt::IdleArm arm{0, interrupt::IdleDeadline{1000000}.ticks(0, stable)};
+    u64 now{};
+    const auto load = [&](u32 count)
+    {
+        CHECK(count == 100004);
+        now = 100001;
+    };
+    CHECK(!arm.countdown(stable, [&] { return now; }, load));
+}
+
 static void check_calibrated_clock()
 {
     time::ModelClockSource source(24'000'000); // 24 MHz, like the QEMU virt generic timer
@@ -934,6 +1133,33 @@ static void check_calibrated_clock()
     CHECK(clock.monotonic_ns().value() == 1'500'000'125);
     auto deadline = clock.deadline_ticks(250'000'000);
     CHECK(deadline && deadline.value() == source.counter() + 6'000'000);
+    CHECK(clock.deadline_ticks(1).value() == source.counter() + 1);
+    CHECK(clock.deadline_ticks(125).value() == source.counter() + 3);
+    source.advance(~u64{0} - source.counter());
+    CHECK(!clock.deadline_ticks(1));
+    CHECK(time::duration_ticks(1, ~u64{0}).value() == 18446744074ULL);
+    CHECK(!time::duration_ticks(~u64{0}, ~u64{0}));
+    CHECK(!time::duration_ticks(1, 0));
+    using interrupt::IdleDeadline;
+    CHECK(IdleDeadline{10}.ticks(10, {1000, 10}) == 0);
+    CHECK(IdleDeadline{9}.ticks(10, {1000, 10}) == 0);
+    CHECK(IdleDeadline{11}.ticks(10, {1000, 10}) == 1);
+    CHECK(IdleDeadline{51}.ticks(10, {100000000, 1000000, 4}) == 5);
+    CHECK(IdleDeadline{~u64{0} - 1}.ticks(0, interrupt::IdleTimer::clint()) == 100000);
+    IdleDeadline maintenance{};
+    CHECK(maintenance.ticks(0, interrupt::IdleTimer::clint()) == 100000);
+    CHECK(maintenance.ticks(9000000, interrupt::IdleTimer::clint()) == 10000);
+    CHECK(maintenance.ticks(10000000, interrupt::IdleTimer::clint()) == 0);
+    sched::IdleWindow window;
+    window.clock_changed();
+    window.begin();
+    CHECK(!window.valid());
+    window.end();
+    window.reviewing_clock();
+    window.begin();
+    CHECK(window.valid() && window.interrupt() && !window.valid() && !window.interrupt());
+    window.end();
+    CHECK(!window.interrupt());
     time::ModelClockSource zero(0);
     time::CalibratedClock<time::ModelClockSource> broken(zero);
     CHECK(broken.initialize().code() == StatusCode::invalid_argument);
@@ -1214,11 +1440,13 @@ int main()
     check_console_ring();
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
+    check_one_shots();
     check_calibrated_clock();
     check_interval_timer();
     check_timer_codec();
     check_timer_records();
     check_latency_histogram();
+    check_pit();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }

@@ -45,7 +45,8 @@ struct Model
         .processes = 3,
         .running = 1,
         .online_cpus = 0b101,
-        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000}
+        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000},
+        .cpu_idle_ns = {10'340'000'000, 1'000'000'000, 12'000'000'000}
     };
 
     fs::ProcProcess& add(u64 pid, std::string_view name, u32 uid)
@@ -422,25 +423,56 @@ void accounting()
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );
-    // The owner vacates while the reader samples the clock.
-    static sched::Scheduler* owner;
-    owner = scheduler.get();
+    // The sampled CPU closes its slice while the reader is taking the clock.
+    static sched::Scheduler* closing;
+    closing = scheduler.get();
     scheduler->set_accounting_clock(
-        []() noexcept -> u64
+        []() noexcept
         {
-            if (owner)
+            if (auto* owner = closing)
             {
-                auto* running = owner;
-                owner = nullptr;
-                clock_now = 1801;
-                running->put_prev(0);
-                clock_now = 1820;
+                closing = nullptr;
+                clock_now = 1810;
+                owner->put_prev(0);
+                clock_now = 2050;
             }
             return clock_now;
         }
     );
-    const auto observed = scheduler->cpu_busy_ns(0);
-    CHECK(observed == 601 && scheduler->cpu_busy_ns(0) == observed);
+    const auto closed = scheduler->cpu_time(0);
+    CHECK(closed.busy_ns == 610 && closed.idle_ns == 1440);
+    CHECK(scheduler->cpu_busy_ns(0) == 610);
+    // An idle reader overlaps a new dispatch and retries against the open slice.
+    static sched::Scheduler* starting;
+    static const auto next = a.value();
+    starting = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept
+        {
+            if (auto* owner = starting)
+            {
+                starting = nullptr;
+                clock_now = 2060;
+                CHECK(owner->mark_on_cpu(next, next, 0));
+                clock_now = 2100;
+            }
+            return clock_now;
+        }
+    );
+    const auto running = scheduler->cpu_time(0);
+    CHECK(running.busy_ns == 650 && running.idle_ns == 1450);
+    scheduler->put_prev(0);
+    // A slice dispatched before clock setup has no measured start to fold.
+    scheduler->set_accounting_clock(nullptr);
+    CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
+    scheduler->set_accounting_clock([]() noexcept { return clock_now; });
+    clock_now = 2200;
+    CHECK(scheduler->cpu_time(0).idle_ns == 1550);
+    scheduler->put_prev(0);
+    CHECK(scheduler->cpu_time(0).idle_ns == 1550);
+    CHECK(scheduler->total_dispatches() == 4);
+    CHECK(scheduler->cpu_stats(0).dispatches == 4);
+    CHECK(scheduler->cpu_slot(0).times.read().current.pid == 0);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');

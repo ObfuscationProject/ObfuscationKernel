@@ -145,12 +145,13 @@ Result<hw::Trap> enter_unlocked(
     // holder may wait for a device line routed to this CPU, and the step
     // asks the frozen check after its capture (smp::bkl_thread_frozen).
     const bool held = smp::kernel_lock.owned_by_current_cpu();
-    runtime_kernel->scheduler().account_user_mode(true);
-    smp::begin_user(space.root);
+    using Entry = sched::SchedulerState::UserEntry;
     if (held)
     {
         smp::bkl_unlock();
     }
+    runtime_kernel->scheduler().account_user_mode(Entry::begin);
+    smp::begin_user(space.root);
     // Trap handlers can resume earlier. Always close failed entries here.
     const bool entered = smp::rcu_enter(smp::RcuMode::user);
     auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
@@ -159,7 +160,7 @@ Result<hw::Trap> enter_unlocked(
         smp::rcu_resume();
     }
     smp::end_user();
-    runtime_kernel->scheduler().account_user_mode(false);
+    runtime_kernel->scheduler().account_user_mode(trap ? Entry::trapped : Entry::refused);
     if (held)
     {
         interrupt::lock_kernel_serving_interrupts();

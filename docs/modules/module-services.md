@@ -14,7 +14,7 @@ DMA and contexts that can sleep.
 | Module-to-module imports | done | `OK_MODULE_REQUIRES` (see `native-module-loader.md`) |
 | 3 vmap, `ioremap`, write-combining | done: a kernel window on x86_64, aarch64 and ppc; direct aliases (contiguous arrays only) on the other seven | `native_module_vmap`, `native_module_vunmap`, `native_module_ioremap`, `native_module_iounmap`, `native_module_mapping_grant`, `native_module_kernel_translation` |
 | 8 Kernel threads, work queues | done (tasks on CPU 0) | `native_module_task_create`, `_task_wake`, `_task_stop`, `_task_should_stop`, `_task_current`, `_task_yield`, `_may_wait`; `native_module_workqueue_create`, `_workqueue_destroy`, `_queue_work`, `_queue_delayed_work`, `_mod_delayed_work`, `_flush_workqueue`, `_flush_work`, `_cancel_work_sync`, `_cancel_delayed_work`, `_cancel_delayed_work_sync` |
-| 9 Timers, `msleep` | done (tick resolution) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
+| 9 Timers, `msleep` | done | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
 | 10 Mutexes, wait queues, completions | done | `native_module_wait_event`, `_wake_up`, `_complete`, `_complete_all`, `_wait_for_completion`, `_try_wait_for_completion`, `_mutex_lock`, `_mutex_trylock`, `_mutex_unlock` |
 | 11 RCU support | done | `native_module_rcu_read_lock`, `_rcu_read_unlock`, `_synchronize_rcu`, `_call_rcu`, `_rcu_barrier` |
 | 13 User copies | done in K2 (`module-files.md`) | `native_module_copy_from_user`, `_copy_to_user`, `_get_user`, `_put_user`, `_user_range`, for the process a module file operation runs for |
@@ -428,9 +428,12 @@ the OS layer on these.
 
 One-shot timers keep an absolute monotonic deadline in a list sorted by
 deadline under the `module_timers` lock. CPU 0 runs due callbacks from its
-loop (or a driver) in atomic context. The resolution is the loop's pass:
-the periodic tick ends an idle wait, so a timer fires within a tick of its
-deadline (about 10 ms on the QEMU boards). `msleep` and `usleep_range` are
+loop (or a driver) in atomic context. The loop can read the head deadline
+under the same lock, including the timers of sleeping tasks and delayed
+work. An earlier head cancels CPU 0's idle window. The [idle timer](interrupts.md)
+uses the earlier of this head and the scheduler deadline on one-shot
+platforms. Callback latency also depends on progress through the kernel
+loop. `msleep` and `usleep_range` are
 timed waits on no condition; `usleep_range` waits at least its minimum.
 `cancel` reports whether the timer was pending; `cancel_sync` also waits for
 a running callback.
@@ -558,8 +561,8 @@ K2 with the calls that supply the process.
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
 - **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
-  scalability work, not needed for correctness. Timer
-  resolution is the tick. Waits from interrupt bottom halves are not
+  scalability work, not needed for correctness. Both x86 profiles retain
+  a periodic PIT. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
   forbids them). A kernel task's interruptible wait ends only on a stop
   request; signals end the waits of module file calls (K2). Task stacks have a canary,

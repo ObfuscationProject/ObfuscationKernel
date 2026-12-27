@@ -162,6 +162,8 @@ struct RcuPlatform
 
     static void kick()
     {
+        // A callback can arrive after the last pending check, before halt.
+        static_cast<void>(sched::idle_window.interrupt());
         Platform::kick(0);
     }
 #if defined(OK_LOCK_DEBUG)
@@ -498,6 +500,11 @@ bool run_kernel_tasks()
 bool kernel_tasks_pending()
 {
     return tasks_instance.pending();
+}
+
+u64 kernel_timer_deadline()
+{
+    return tasks_instance.next_timer_deadline();
 }
 
 void set_task_owner_generation(usize slot, u32 generation)

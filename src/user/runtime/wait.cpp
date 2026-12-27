@@ -4,6 +4,7 @@
 #include "ok/abi/linux_usage.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -106,6 +107,20 @@ void emit_poll_arm(const PollWait& wait)
 }
 } // namespace
 
+static void release_poll_targets(Kernel& kernel, const PollWait& wait)
+{
+    for (usize i = 0; i < wait.count; ++i)
+    {
+        if (wait.descriptions[i] != sched::invalid_description)
+        {
+            if (auto status = kernel.scheduler().release_description(wait.descriptions[i]); !status)
+            {
+                runtime_failure = status;
+            }
+        }
+    }
+}
+
 void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view reason, i64 result)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
@@ -143,14 +158,12 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
             kernel.scheduler().release_wait_links(*process, *owner);
         }
     }
-    for (usize i = 0; i < wait.count; ++i)
+    release_poll_targets(kernel, wait);
+    if (wait.epoll)
     {
-        if (wait.descriptions[i] != sched::invalid_description)
+        if (auto status = kernel.scheduler().release_description(wait.epoll_description); !status)
         {
-            if (auto status = kernel.scheduler().release_description(wait.descriptions[i]); !status)
-            {
-                runtime_failure = status;
-            }
+            runtime_failure = status;
         }
     }
     if (auto status = poll_objects.destroy(object); !status)
@@ -214,7 +227,7 @@ static bool tcp_installed(const sched::ProcessControlBlock& process, const PollW
 // here; wakes and deadlines complete a poll and its owner settles it.
 void prune_poll_waits(Kernel& kernel)
 {
-    for (const auto& entry : poll_waits)
+    for (const auto& entry : wait_scan(poll_objects, poll_waits))
     {
         if (!entry.pid)
         {
@@ -267,7 +280,32 @@ struct ChannelScan
     usize count{};
     bool unwatched{};
     bool unaudited{}; // A module file is watched (module-files.md).
-    u64 deadline{};   // The earliest timerfd expiration a watched descriptor waits for; 0 none.
+
+    struct Instance
+    {
+        u16 description{};
+        u32 revision{};
+    };
+
+    std::array<Instance, sched::max_epoll_objects> instances{};
+    usize instance_count{};
+
+    void remember(u16 description, u32 revision)
+    {
+        for (usize i = 0; i < instance_count; ++i)
+        {
+            if (instances[i].description == description)
+            {
+                return;
+            }
+        }
+        if (instance_count == instances.size())
+        {
+            unwatched = true;
+            return;
+        }
+        instances[instance_count++] = {description, revision};
+    }
 };
 
 void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::ThreadWaitReason reason, u64 key)
@@ -279,7 +317,7 @@ void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::T
             return;
         }
     }
-    // Two channels per descriptor at most (max_wait_links).
+    // A nested set can exhaust the link budget.
     if (count == channels.size())
     {
         unwatched = true;
@@ -294,7 +332,7 @@ void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::T
 // endpoints, the console input, UDP sockets (the receive-change pass, which
 // also follows transmit credit), TCP streams (their wait pass), eventfd
 // counters, timerfd settings (plus the timer's next expiration as a
-// deadline) and, for an epoll instance, the channels of what it watches.
+// deadline) and an epoll instance with the channels of what it watches.
 // Regular files, memfds and console output are always ready and need none.
 // A source without a channel sets `unwatched` and that poll re-evaluates on
 // a timer: a TCP stream with no endpoint yet (always ready unless only
@@ -364,17 +402,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         else if (handle.kind == sched::DesktopKind::timerfd)
         {
             add_channel(channels, count, unwatched, Reason::device_read, sched::timerfd_wait_key(handle));
-            if (auto now = arch::monotonic_nanoseconds(); now)
-            {
-                if (auto ready = scheduler.timerfd_readiness(id, now.value());
-                    ready && ready.value().next && (!scan.deadline || ready.value().next < scan.deadline))
-                {
-                    scan.deadline = ready.value().next;
-                }
-            }
         }
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
+            add_channel(channels, count, unwatched, Reason::device_read, sched::epoll_wait_key(handle));
             std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
             if (auto listed = scheduler.epoll_registrations(id, entries); listed)
             {
@@ -452,6 +483,19 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
 
 usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
 {
+    auto& scheduler = kernel.scheduler();
+    if (wait.epoll)
+    {
+        const auto handle = scheduler.open_description(wait.epoll_description)->desktop;
+        add_channel(
+            scan.channels,
+            scan.count,
+            scan.unwatched,
+            sched::ThreadWaitReason::device_read,
+            sched::epoll_wait_key(handle)
+        );
+        scan.remember(wait.epoll_description, wait.epoll_revision);
+    }
     for (usize i = 0; i < wait.count; ++i)
     {
         const auto id = wait.descriptions[i];
@@ -459,13 +503,21 @@ usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
         {
             continue;
         }
+        if (!wait.epoll)
+        {
+            const auto* open = scheduler.open_description(id);
+            if (open && open->desktop.kind == sched::DesktopKind::epoll)
+            {
+                scan.remember(id, scheduler.epoll_revision(id));
+            }
+        }
         description_channels(kernel, wait, id, static_cast<u16>(wait.fds[i].events), scan, wait.nesting);
     }
     return scan.count;
 }
 
 // EPOLLET: the wake stamp of a registration's target, sampled before its
-// readiness check. Bit 32 marks a target whose readiness no channel covers;
+// readiness check. Bit 63 marks a target whose readiness no channel covers;
 // such an entry reports while ready (level), as a stamp cannot follow it.
 u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 {
@@ -473,20 +525,18 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     const auto* description = kernel.scheduler().referenced_description(id);
     if (!description)
     {
-        return u64{1} << 32;
+        return sched::epoll_edge_valid;
     }
     if (description->desktop.kind == sched::DesktopKind::timerfd)
     {
-        auto now = arch::monotonic_nanoseconds();
-        auto ready = now ? kernel.scheduler().timerfd_readiness(id, now.value())
-                         : Result<sched::SchedulerState::TimerfdReadiness>{now.status()};
-        return ready ? static_cast<u32>(ready.value().stamp) : u64{1} << 32;
+        // The readiness sample supplies both the expiration stamp and the retry.
+        return sched::epoll_edge_valid;
     }
     ChannelScan scan{};
     description_channels(kernel, wait, id, static_cast<u16>(wait.fds[index].events), scan, wait.nesting);
     if (scan.unwatched || !scan.count)
     {
-        return u64{1} << 32;
+        return sched::epoll_edge_valid;
     }
     u32 stamp = 0;
     for (usize i = 0; i < scan.count; ++i)
@@ -499,6 +549,10 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 // How soon a poll some of whose sources have no channel re-evaluates.
 constexpr u64 poll_retry_ns = 10'000'000;
 } // namespace
+
+#ifdef OK_TIMERFD_POLL_MODEL
+void (*before_poll_links)(Kernel&){};
+#endif
 
 // Arms a poll's wait (spec 4.3 A3): registers it, links every watched
 // channel, then checks readiness again. A waker sets its condition before it
@@ -560,6 +614,12 @@ Result<usize> arm_poll(
     const usize count = poll_channels(kernel, wait, scan);
     const auto& channels = scan.channels;
     const bool channel_less = scan.unwatched;
+#ifdef OK_TIMERFD_POLL_MODEL
+    if (before_poll_links)
+    {
+        before_poll_links(kernel);
+    }
+#endif
     // A link the exhausted pool refused counts unqueued there.
     bool linked = true;
     for (usize i = 0; i < count; ++i)
@@ -567,6 +627,16 @@ Result<usize> arm_poll(
         if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key))
         {
             linked = false;
+        }
+    }
+    // A control wake before the links can leave a quiet new target unlinked.
+    for (usize i = 0; i < scan.instance_count; ++i)
+    {
+        const auto& instance = scan.instances[i];
+        if (instance.revision != scheduler.epoll_revision(instance.description))
+        {
+            static_cast<void>(scheduler.complete_wait(wait.ticket, sched::WaitCompletion::ready));
+            break;
         }
     }
     wait.unwatched = channel_less || !linked;
@@ -586,21 +656,17 @@ Result<usize> arm_poll(
             );
         }
     }
-    // A timerfd expires on its deadline, not on a wake: re-evaluate then.
-    if (scan.deadline)
+    // A setter may have finished its wake before the links went in.
+    auto ready = poll_ready(kernel, wait);
+    if (wait.timer_deadline)
     {
-        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, scan.deadline, sched::DeadlineAction::retry));
+        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timer_deadline, sched::DeadlineAction::retry));
     }
     if (wait.timeout.armed())
     {
         static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timeout.deadline()));
     }
-    auto ready = poll_ready(kernel, wait);
-    if (!ready)
-    {
-        return ready.status();
-    }
-    return ready.value();
+    return ready;
 }
 
 template <posix::ReadinessPolicy Policy>
@@ -639,12 +705,42 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
 
 namespace
 {
-u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id);
+Status load_epoll(Kernel& kernel, PollWait& wait)
+{
+    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
+    auto listed = kernel.scheduler().epoll_registrations(
+        wait.epoll_description,
+        entries,
+        wait.nesting ? nullptr : &wait.epoll_revision
+    );
+    if (!listed)
+    {
+        return listed.status();
+    }
+    if (!wait.nesting)
+    {
+        release_poll_targets(kernel, wait);
+    }
+    wait.count = listed.value();
+    for (usize i = 0; i < wait.count; ++i)
+    {
+        const auto& entry = entries[i];
+        wait.fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
+        wait.descriptions[i] = entry.description;
+        wait.reports.epoll_data[i] = entry.data;
+        wait.reports.epoll_events[i] = entry.events;
+        wait.reports.epoll_edge[i] = entry.edge;
+    }
+    return {};
+}
+
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer);
 
 // A desktop descriptor's readiness: an epoll instance by its registrations
 // (nested_epoll_events), the others by desktop.cpp.
-bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events)
+bool desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16& events, bool& timer)
 {
+    const auto id = wait.descriptions[index];
     const auto* description = kernel.scheduler().referenced_description(id);
     if (!description || !description->desktop)
     {
@@ -652,15 +748,31 @@ bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events
     }
     if (description->desktop.kind == sched::DesktopKind::epoll)
     {
-        events = nested_epoll_events(kernel, wait, id);
+        events = nested_epoll_events(kernel, wait, id, timer);
+        // The nested check may have accounted a lazy expiry. Keep channel
+        // counters separate so a removed channel cannot cancel a revision.
+        if (wait.epoll && !(wait.reports.epoll_stamp_now[index] & sched::epoll_edge_valid))
+        {
+            const u64 edges = kernel.scheduler().epoll_edges(id);
+            wait.reports.epoll_stamp_now[index] |= (edges & 0x7fffffffu) << 32;
+        }
         return true;
     }
-    return desktop_poll_events(kernel, wait, id, events);
+    timer = description->desktop.kind == sched::DesktopKind::timerfd;
+    return desktop_poll_events(kernel, wait, index, events);
 }
 } // namespace
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 {
+    wait.timer_deadline = 0;
+    if (wait.epoll && !wait.nesting && wait.epoll_revision != kernel.scheduler().epoll_revision(wait.epoll_description))
+    {
+        if (const auto status = load_epoll(kernel, wait); !status)
+        {
+            return status;
+        }
+    }
     if (wait.tcp_endpoint.generation && wait.transfer.request.operation != lu::TcpCall::connect)
     {
         const net::ServiceScope net;
@@ -713,7 +825,10 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     }
     usize count = 0;
     wait.ready_sets = {};
-    // EPOLLET stamps are sampled before any readiness check (edge_stamp).
+    static_assert(sched::max_process_fds <= 64);
+    u64 timer_reports = 0;
+    usize timers = 0;
+    // Sample channel stamps before checking readiness.
     if (wait.epoll)
     {
         for (usize i = 0; i < wait.count; ++i)
@@ -721,7 +836,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             wait.reports.epoll_stamp_now[i] = (wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].fd >= 0
                                                       && wait.descriptions[i] != sched::invalid_description
                                                   ? edge_stamp(kernel, wait, i)
-                                                  : u64{1} << 32;
+                                                  : sched::epoll_edge_valid;
         }
     }
     wait.ready_source = sched::WakeSource::thread;
@@ -757,7 +872,8 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             {
                 canonical |= OK_POLLOUT;
             }
-            if (u16 desktop_events{}; desktop_readiness(kernel, wait, wait.descriptions[i], desktop_events))
+            bool timer = false;
+            if (u16 desktop_events{}; desktop_readiness(kernel, wait, i, desktop_events, timer))
             {
                 // An eventfd, timerfd or signalfd, or an epoll instance.
                 u16 result = desktop_events & (OK_POLLERR | OK_POLLHUP);
@@ -770,6 +886,11 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
                     result |= requested & (OK_POLLOUT | wait.write_normal);
                 }
                 entry.revents = static_cast<i16>(result);
+                if (timer && (result & (OK_POLLIN | wait.read_normal)))
+                {
+                    timer_reports |= u64{1} << i;
+                    ++timers;
+                }
                 if (wait.select_sets)
                 {
                     const auto bit = u64{1} << entry.fd;
@@ -943,14 +1064,30 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     {
         for (usize i = 0; i < wait.count; ++i)
         {
-            if ((wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].revents
-                && !(wait.reports.epoll_stamp_now[i] >> 32) && (wait.reports.epoll_edge[i] >> 32)
-                && static_cast<u32>(wait.reports.epoll_edge[i]) == static_cast<u32>(wait.reports.epoll_stamp_now[i]))
+            const u64 last = wait.reports.epoll_edge[i], now = wait.reports.epoll_stamp_now[i];
+            if (!(wait.reports.epoll_events[i] & 0x80000000u) || !wait.fds[i].revents || (now & sched::epoll_edge_valid)
+                || !(last & sched::epoll_edge_valid))
+            {
+                continue;
+            }
+            if (last == (sched::epoll_edge_valid | now))
             {
                 wait.fds[i].revents = 0;
                 --count;
+                timers -= (timer_reports >> i) & 1;
+            }
+            else if (static_cast<u32>(last) == static_cast<u32>(now) && !((timer_reports >> i) & 1))
+            {
+                // No channel of the set moved: an expiry in it is the edge,
+                // whatever else in the set is still ready.
+                ++timers;
             }
         }
+    }
+    // A simultaneous channel report still needs the ordinary wake audit.
+    if (count && count == timers)
+    {
+        wait.ready_source = sched::WakeSource::timer;
     }
     return count;
 }
@@ -961,15 +1098,9 @@ namespace
 // is readable while one of its registrations would report: its
 // registrations are evaluated as an epoll_wait of their own, one level
 // deeper (Linux ep_eventpoll_poll). Past max_epoll_nesting it is not ready.
-u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer)
 {
     if (outer.nesting >= sched::max_epoll_nesting)
-    {
-        return 0;
-    }
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
-    auto listed = kernel.scheduler().epoll_registrations(id, entries);
-    if (!listed || !listed.value())
     {
         return 0;
     }
@@ -982,17 +1113,14 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
     inner.linux_events = true;
     inner.epoll = true;
     inner.epoll_description = id;
-    inner.epoll_capacity = static_cast<u32>(listed.value());
     inner.nesting = static_cast<u8>(outer.nesting + 1);
-    inner.count = listed.value();
-    for (usize i = 0; i < listed.value(); ++i)
+    if (!load_epoll(kernel, inner) || !inner.count)
     {
-        inner.fds[i] = {entries[i].fd, static_cast<i16>(entries[i].events & 0x3c7u), 0};
-        inner.descriptions[i] = entries[i].description;
-        inner.reports.epoll_events[i] = entries[i].events;
-        inner.reports.epoll_edge[i] = entries[i].edge_valid ? (u64{1} << 32) | entries[i].edge_stamp : 0;
+        return 0;
     }
     auto ready = poll_ready(kernel, inner);
+    outer.watch_timer(inner.timer_deadline);
+    timer = inner.ready_source == sched::WakeSource::timer;
     return ready && ready.value() ? static_cast<u16>(OK_POLLIN) : u16{0};
 }
 
@@ -1037,7 +1165,8 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
         {
             ++written;
             const bool oneshot = (wait.reports.epoll_events[i] & 0x40000000u) != 0;
-            const bool edge = (wait.reports.epoll_events[i] & 0x80000000u) && !(wait.reports.epoll_stamp_now[i] >> 32);
+            const bool edge = (wait.reports.epoll_events[i] & 0x80000000u)
+                              && !(wait.reports.epoll_stamp_now[i] & sched::epoll_edge_valid);
             if (oneshot || edge)
             {
                 kernel.scheduler().epoll_reported_entry(
@@ -1046,7 +1175,7 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
                     wait.fds[i].fd,
                     oneshot,
                     edge,
-                    static_cast<u32>(wait.reports.epoll_stamp_now[i])
+                    wait.reports.epoll_stamp_now[i]
                 );
             }
         }
@@ -1308,7 +1437,7 @@ void cancel_child_wait(Kernel& kernel, sched::ProcessId pid)
 
 void prune_child_waits(Kernel& kernel)
 {
-    for (const auto& entry : child_waits)
+    for (const auto& entry : wait_scan(child_wait_objects, child_waits))
     {
         if (!entry.pid)
         {
@@ -1718,11 +1847,7 @@ static i64 begin_readiness_wait(
         return finish(-22);
     }
     if (request.epoll.epoll != sched::invalid_description
-        && (request.epoll.descriptions.size() != request.descriptors.size()
-            || request.epoll.data.size() != request.descriptors.size()
-            || request.epoll.events.size() != request.descriptors.size()
-            || (!request.epoll.edges.empty() && request.epoll.edges.size() != request.descriptors.size())
-            || !request.epoll.capacity || request.epoll.record_bytes > 16
+        && (!request.descriptors.empty() || !request.epoll.capacity || request.epoll.record_bytes > 16
             || request.epoll.data_offset + 8u > request.epoll.record_bytes))
     {
         return finish(-22);
@@ -1734,8 +1859,8 @@ static i64 begin_readiness_wait(
             return finish(-22);
         }
     }
-    // Child and console readiness read other processes, and seat0 needs
-    // the kernel lock too. Retry before taking any pins (WP7a).
+    // Child, console and display checks need the kernel lock. An epoll
+    // set can acquire any of them after this scan. Retry before pinning.
     if (smp::in_kernel_free())
     {
         for (const auto& descriptor : request.descriptors)
@@ -1745,6 +1870,7 @@ static i64 begin_readiness_wait(
                 if (const auto* open = kernel.scheduler().open_description(slot->description);
                     open
                     && (open->child_events || open->console || open->input_console
+                        || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())
                 {
@@ -1813,32 +1939,32 @@ static i64 begin_readiness_wait(
     {
         wait->sets = *sets;
     }
-    const bool epoll = request.epoll.epoll != sched::invalid_description;
-    if (epoll)
-    {
-        wait->epoll = true;
-        wait->epoll_description = request.epoll.epoll;
-        wait->epoll_capacity = request.epoll.capacity;
-        wait->epoll_record = request.epoll.record_bytes;
-        wait->epoll_data_offset = request.epoll.data_offset;
-    }
     auto done = [&](i64 result)
     {
         cancel_poll(kernel, object);
         return finish(result);
     };
-    for (usize i = 0; i < wait->count; ++i)
+    if (request.epoll.epoll != sched::invalid_description)
+    {
+        if (const auto status = kernel.scheduler().retain_description(request.epoll.epoll); !status)
+        {
+            return done(error(status));
+        }
+        wait->epoll = true;
+        wait->epoll_description = request.epoll.epoll;
+        wait->epoll_capacity = request.epoll.capacity;
+        wait->epoll_record = request.epoll.record_bytes;
+        wait->epoll_data_offset = request.epoll.data_offset;
+        if (const auto status = load_epoll(kernel, *wait); !status)
+        {
+            return done(error(status));
+        }
+    }
+    for (usize i = 0; i < request.descriptors.size(); ++i)
     {
         wait->fds[i] = request.descriptors[i];
         u16 description = sched::invalid_description;
-        if (epoll)
-        {
-            description = request.epoll.descriptions[i];
-            wait->reports.epoll_data[i] = request.epoll.data[i];
-            wait->reports.epoll_events[i] = request.epoll.events[i];
-            wait->reports.epoll_edge[i] = request.epoll.edges.empty() ? 0 : request.epoll.edges[i];
-        }
-        else if (const auto* slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
+        if (const auto* slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
         {
             description = slot->description;
             if (connect.generation)
@@ -2169,8 +2295,12 @@ std::optional<i64> resume_poll(
         }
         return error(now.status());
     }
-    auto ready = poll_ready(kernel, wait);
     const bool expired = wait.timeout.armed() && now.value() >= wait.timeout.deadline();
+    if (expired)
+    {
+        display_poll_timeout(kernel, now.value());
+    }
+    auto ready = poll_ready(kernel, wait);
     if (ready && ready.value() == 0 && !expired)
     {
         auto armed = arm_poll(kernel, thread, object, wait, true);
@@ -2368,6 +2498,18 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
     if (ready && ready.value() == 0)
     {
         return;
+    }
+    // Readiness can cross a timerfd retry after housekeeping sampled the heap.
+    if (ready && wait.ready_source == sched::WakeSource::timer)
+    {
+        const auto end = kernel.scheduler().deadline_of(wait.ticket.index);
+        if (const auto now = arch::monotonic_nanoseconds(); now && end <= now.value())
+        {
+            static_cast<void>(
+                kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, sched::WakeSource::timer)
+            );
+            return;
+        }
     }
     // Exact (spec 4.10). A producer marks the channel (or its change flag
     // stands) from before its commit is visible until its wake_waiters

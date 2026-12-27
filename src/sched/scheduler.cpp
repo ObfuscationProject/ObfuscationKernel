@@ -7,6 +7,7 @@
 #include "ok/user/native_shared_files.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "resource_drain.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
@@ -1318,28 +1319,56 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     }
 }
 
-void SchedulerState::account_user_mode(bool entering)
+void SchedulerState::account_user_mode(UserEntry entry)
 {
     const auto& current = cpu_slots_[smp::current_cpu()];
     if (!current.thread || !current.process)
     {
         return;
     }
+    // Leave task-lock contention outside the measured stretch.
+    const auto now = entry == UserEntry::trapped ? accounting_now() : 0;
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
-    const auto now = accounting_now();
-    if (entering)
+    if (entry == UserEntry::begin)
     {
-        thread.user_since_ns = now;
+        thread.user_since_ns = accounting_now();
         return;
     }
-    if (thread.user_since_ns && now > thread.user_since_ns)
+    if (entry == UserEntry::trapped && thread.user_since_ns && now > thread.user_since_ns)
     {
         const auto elapsed = now - thread.user_since_ns;
         thread.user_ns += elapsed;
         current.process->user_ns_ += elapsed;
     }
     thread.user_since_ns = 0;
+}
+
+static u64 residency_ns(
+    const SchedulerState& scheduler,
+    const ProcessControlBlock& process,
+    const ThreadControlBlock* selected,
+    u64 now,
+    bool classified
+)
+{
+    u64 total = selected ? selected->cpu_ns : process.cpu_ns();
+    // Exit marks a record before vacate_cpu_slot folds its last slice.
+    for (const auto& thread : process.thread_records())
+    {
+        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
+        {
+            continue;
+        }
+        const auto since = scheduler.cpu_slot(thread.on_cpu).times.read().since_ns;
+        // Neither side of the split can claim an entry until the backend returns.
+        const auto end = classified && thread.user_since_ns ? thread.user_since_ns : now;
+        if (since && end > since)
+        {
+            total += end - since;
+        }
+    }
+    return total;
 }
 
 CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
@@ -1354,27 +1383,21 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     {
         return {};
     }
-    u64 total = selected ? selected->cpu_ns : process.cpu_ns_;
-    u64 user = selected ? selected->user_ns : process.user_ns_;
-    const auto now = accounting_now();
-    // Exit marks a record before vacate_cpu_slot folds its last slice.
-    for (const auto& thread : process.thread_records())
-    {
-        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
-        {
-            continue;
-        }
-        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
-        if (since && now > since)
-        {
-            total += now - since;
-        }
-        if (thread.user_since_ns && now > thread.user_since_ns)
-        {
-            user += now - thread.user_since_ns;
-        }
-    }
+    const auto total = residency_ns(*this, process, selected, accounting_now(), true);
+    const auto user = selected ? selected->user_ns : process.user_ns_;
     return {user, total > user ? total - user : 0};
+}
+
+void SchedulerState::begin_probe(smp::CpuId cpu)
+{
+    if (cpu >= cpu_slots_.size() || !cpu_slots_[cpu].occupied())
+    {
+        return;
+    }
+    auto& current = cpu_slots_[cpu];
+    TaskHold hold{task_slot(*current.process)};
+    // A probe arriving during the check must survive the next park.
+    current.thread->probe = false;
 }
 
 bool SchedulerState::resume_current(smp::CpuId cpu)
@@ -1703,13 +1726,19 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     {
         TaskHold hold{slot};
         auto times = current.times.read();
-        const auto now = accounting_now();
-        const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
+        u64 now{}, ran{};
+        current.times.publish(
+            [&]
+            {
+                now = accounting_now();
+                ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
+                times.current = {};
+                times.since_ns = 0;
+                times.busy_ns += ran;
+                return times;
+            }
+        );
         slot.pcb.cpu_ns_ += ran;
-        times.current = {};
-        times.since_ns = 0;
-        times.busy_ns += ran;
-        current.times.write(times);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running)
@@ -1746,19 +1775,25 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
     {
         return process.cpu_ns_;
     }
-    const auto usage = cpu_usage(process, 0);
-    return usage.user + usage.system;
+    TaskHold hold{task_slot(process)};
+    return residency_ns(*this, process, nullptr, accounting_now(), false);
 }
 
-u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
+SchedulerState::CpuTime SchedulerState::cpu_time(smp::CpuId cpu) const
 {
     if (cpu >= cpu_slots_.size())
     {
-        return 0;
+        return {};
     }
-    u64 now{};
-    const auto times = cpu_slots_[cpu].times.read([&] { now = accounting_now(); });
-    return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
+    return cpu_slots_[cpu].times.observe(
+        [&](CpuTimes::Sample times)
+        {
+            const auto now = accounting_now();
+            const auto ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
+            const auto busy = times.busy_ns + ran;
+            return CpuTime{busy, now > busy ? now - busy : 0};
+        }
+    );
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, ThreadControlBlock& thread)
@@ -1807,7 +1842,6 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
         smp::count_check(smp::KernelCheck::pin, "occupied CPU slot dispatched again");
     }
     forget_queued_locked(slot, thread);
-    thread.probe = false;
     if (thread.state != ProcessState::blocked)
     {
         thread.state = ProcessState::running;
@@ -1825,7 +1859,17 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     current.process = &process;
     current.thread = &thread;
     static_assert(max_task_id <= ~u32{0}); // One word per identity in CpuTimes.
-    current.times.dispatch(account_cpu, accounting_now(), {current.pid, current.tid});
+    auto times = current.times.read();
+    current.times.publish(
+        [&]
+        {
+            times.since_ns = accounting_now();
+            times.current = {current.pid, current.tid};
+            ++times.dispatches;
+            times.busy_dispatches += account_cpu;
+            return times;
+        }
+    );
 }
 
 void SchedulerState::install_thread(
@@ -3944,35 +3988,51 @@ void SchedulerState::forget_wait_deadline_locked(u16 index)
     }
 }
 
+namespace
+{
+void wake_timer_owner(bool earlier)
+{
+    if (earlier && idle_window.earlier(smp::current_cpu() != 0))
+    {
+        smp::send_ipi(0, smp::ipi_kick);
+    }
+}
+} // namespace
+
 bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, DeadlineAction action)
 {
     if (ticket.index >= deadline_thread_keys)
     {
         return false;
     }
-    auto& slot = slots_[ticket.index / max_threads_per_process];
-    TaskHold hold{slot};
-    if (!pending_wait_locked(slot, ticket))
+    bool earlier;
     {
-        return false;
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        TaskHold hold{slot};
+        if (!pending_wait_locked(slot, ticket))
+        {
+            return false;
+        }
+        const DeadlineLock::Guard guard{deadline_lock_};
+        auto& entry = deadline_waits_[ticket.index];
+        // One wait, one deadline: the earlier of two arms of the same wait.
+        const DeadlineEntry armed{
+            static_cast<u32>(ticket.owner),
+            static_cast<u32>(ticket.thread),
+            static_cast<u32>(ticket.generation),
+            action
+        };
+        if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
+            && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
+        {
+            return true;
+        }
+        entry = armed;
+        earlier = deadline < deadlines_.earliest();
+        deadlines_.set(ticket.index, deadline);
+        publish_earliest_locked();
     }
-    const DeadlineLock::Guard guard{deadline_lock_};
-    auto& entry = deadline_waits_[ticket.index];
-    // One wait, one deadline: the earlier of two arms of the same wait.
-    const DeadlineEntry armed{
-        static_cast<u32>(ticket.owner),
-        static_cast<u32>(ticket.thread),
-        static_cast<u32>(ticket.generation),
-        action
-    };
-    if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
-        && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
-    {
-        return true;
-    }
-    entry = armed;
-    deadlines_.set(ticket.index, deadline);
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
     return true;
 }
 
@@ -3983,16 +4043,21 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
         return;
     }
     const auto key = static_cast<u16>(deadline_thread_keys + process_slot);
-    const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadline == DeadlineHeap<deadline_keys>::never)
+    bool earlier;
     {
-        deadlines_.remove(key);
+        const DeadlineLock::Guard guard{deadline_lock_};
+        earlier = deadline < deadlines_.earliest();
+        if (deadline == DeadlineHeap<deadline_keys>::never)
+        {
+            deadlines_.remove(key);
+        }
+        else
+        {
+            deadlines_.set(key, deadline);
+        }
+        publish_earliest_locked();
     }
-    else
-    {
-        deadlines_.set(key, deadline);
-    }
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
 }
 
 u64 SchedulerState::deadline_of(u16 key)
@@ -4037,8 +4102,6 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
                 {
                     break;
                 }
-                // A process key at 0 is due on every step (a timer awaiting
-                // its signal's dequeue or the wall clock): it was not late.
                 if (when != 0 && now - when > late)
                 {
                     late = now - when;

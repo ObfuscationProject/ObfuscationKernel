@@ -665,9 +665,16 @@ public:
 
     void write(Sample value) noexcept
     {
+        publish([&] { return value; });
+    }
+
+    // Both ends of a slice take their clock sample inside the update.
+    void publish(auto sample) noexcept
+    {
         const auto start = __atomic_load_n(&sequence_, __ATOMIC_RELAXED);
         __atomic_store_n(&sequence_, start + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
+        const Sample value = sample();
         const u32 words[word_count]{
             static_cast<u32>(value.since_ns),
             static_cast<u32>(value.since_ns >> 32),
@@ -687,38 +694,42 @@ public:
         __atomic_store_n(&sequence_, start + 2, __ATOMIC_RELEASE);
     }
 
-    [[nodiscard]] Sample read() const noexcept
-    {
-        return read([] {});
-    }
-
-    // A running slice must cover the clock sample used to extend it.
-    template <typename SampleClock>
-    requires std::invocable<SampleClock&>
-    [[nodiscard]] Sample read(SampleClock&& sample_clock) const noexcept
+    [[nodiscard]] auto observe(auto measure) const noexcept
     {
         for (;;)
         {
             const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
+            if (before & 1)
+            {
+                arch::ArchOperations::spin_pause();
+                continue;
+            }
             u32 words[word_count];
             for (usize i = 0; i < word_count; ++i)
             {
                 words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
             }
-            sample_clock();
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
-            {
-                return {
+            const auto value = measure(
+                Sample{
                     words[0] | u64{words[1]} << 32,
                     words[2] | u64{words[3]} << 32,
                     words[4] | u64{words[5]} << 32,
                     words[6] | u64{words[7]} << 32,
                     {words[8], words[9]}
-                };
+                }
+            );
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
+            {
+                return value;
             }
             arch::ArchOperations::spin_pause();
         }
+    }
+
+    [[nodiscard]] Sample read() const noexcept
+    {
+        return observe([](Sample sample) { return sample; });
     }
 
 private:

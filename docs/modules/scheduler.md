@@ -145,8 +145,8 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
 - A step with due deadlines can expire thread tickets under the signal
-  gate before taking the kernel lock. It puts due process keys back for
-  the serialized timer service, including when the housekeeping turn is
+  gate before taking the kernel lock. It republishes due process keys at
+  zero so the serialized timer service sees them even if housekeeping is
   busy. CPU 0 still takes the kernel lock for the other sweeps.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters. The CPU publishes dispatch counts with its accounting times
@@ -282,6 +282,12 @@ its group is frozen (see group transitions below). After the unlock the waker
 fences and wakes the chosen CPU with a reschedule IPI if that CPU published
 itself idle.
 
+When Linux `rt_sigaction` changes a non-interrupting disposition to an
+interrupting one, the signal gate also covers a fresh probe of eligible
+waits. A shared occurrence retained for a blocked thread can now interrupt
+an unmasked sibling. The probe follows the committed action even if copying
+the previous action back to the caller fails.
+
 - `pick(cpu)` takes the next entry from the CPU's own queue (bounded by the
   count it found plus one), then steals the oldest entry another online queue
   holds for this CPU, try-locking victims in order of length; the steal
@@ -291,7 +297,13 @@ itself idle.
   field alone; one the affinity no longer admits is queued again where it may
   run. A runnable thread becomes running; a probed one stays blocked until its
   resume completes the wait (`resume_current`). Pick fills the `CpuSlot` and
-  takes the slot pin of spec 3.2 (b).
+  takes the slot pin of spec 3.2 (b). The owner consumes a probe only when
+  it starts the recheck. Giving up the pick before then preserves the probe,
+  even when a failed exec thaws a wait whose deadline already expired.
+  A single-threaded pipe or UNIX stream recheck can consume its probe under
+  the signal gate alone. A retry that needs the kernel lock leaves the
+  probe for the locked path, including across a job-control stop.
+  Periodic audits are a safety net. Expiry and thaw need no audit pass.
 - `put_prev(cpu)` (and `vacate_cpu_slot`, which `activate(0)`, exit and exec
   use) turns a running thread back to runnable, queues it if
   it may run, drops the CPU-slot pin and releases `on_cpu` last.
@@ -327,6 +339,9 @@ itself idle.
   and futex moves require a live process and thread with the exact pending
   ticket under the task lock. When a poll is ready while its ticket is still
   pending, the audit distinguishes these cases.
+  - When only timerfds report readiness and the poll deadline is due, the
+    owner completes a timer wake. This includes nested epoll reports. A
+    simultaneous channel report still goes through the wake audit.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake
@@ -351,6 +366,8 @@ itself idle.
     For [child events](process-resources.md#native-child-events), exit holds
     the kernel lock through adoption and the any-child wake. The poll audit
     takes the same lock, so it cannot observe a pending wake in between.
+    A child-event recheck keeps the original absolute poll timeout. As
+    with epoll, an earlier watched timer can request a retry on that ticket.
 - Completed waits are counted per CPU and per source (`wakes()` sums them).
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
   `clear_on_cpu` remain for the hosted models; they take the same task
@@ -464,3 +481,12 @@ the named parent thread or select the lowest live native TID under
 that process's task lock. The waiting thread retains its original
 selector for restart and status checks. A second waiter in the same parent
 may need to recheck after a sibling consumes the report.
+
+### Empty wait indexes
+
+Housekeeping reads the live object count under each pool lock before
+walking the poll, pipe, PTY, child and UDP indexes. A walk of the shared
+pipe continuation table can skip it when both read and write pools are
+empty. A pass over a single kind checks just that pool. The two Linux UDP
+passes share a pool. Populated indexes retain their full ownership checks.
+UDP change notifications still run for poll listeners.

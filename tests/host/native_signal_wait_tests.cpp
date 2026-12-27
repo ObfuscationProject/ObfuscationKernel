@@ -928,7 +928,44 @@ void fallback_and_realtime(Kernel& kernel)
     retire(kernel, g);
 }
 
-void scheduler_steps(Kernel& kernel, bool finite)
+void remote_timeout(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& t = thread(kernel, g.pid, g.peer);
+    only_waiter(kernel, g);
+    input(mask({10}), 0, 41);
+    expect(!begin(kernel, g, g.peer, false, true).complete);
+    expect(native::step(kernel));
+    const auto deadline = native::signal_waits.find(t)->timeout.deadline();
+    const auto stale = deadline - 1;
+    mock::now = deadline;
+    {
+        const smp::ScopedHostedCpu other{1};
+        std::array<u16, sched::max_processes> due{};
+        expect(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
+    }
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
+    const auto abandoned = kernel.scheduler().pick(0);
+    expect(abandoned && abandoned->probed && abandoned->ref.tid == g.peer);
+    const auto claim = kernel.scheduler().claim_transition(g.pid, g.pid, sched::GroupTransition::exec);
+    expect(claim.outcome == sched::SchedulerState::ClaimOutcome::claimed);
+    kernel.scheduler().put_prev(0);
+    kernel.scheduler().unfreeze(g.pid, g.pid);
+    const auto picked = kernel.scheduler().pick(0);
+    expect(picked && picked->probed && picked->ref.tid == g.peer);
+    {
+        native::StepLock lock;
+        lock.take();
+        const native::SignalHold signals;
+        expect(native::resume_interrupted_wait(kernel, picked->ref, stale, true) == native::InterruptedWait::proceed);
+    }
+    expect(!t.syscall_pending && !native::signal_waits.find(t));
+    expect(t.native_frame.registers[14] == static_cast<u64>(-11));
+    expect(kernel.posix().activate(0).ok());
+    retire(kernel, g);
+}
+
+void scheduler_steps(Kernel& kernel, bool finite, bool cross_deadline = false)
 {
     const auto g = create(kernel);
     auto& t = thread(kernel, g.pid, g.peer);
@@ -943,6 +980,12 @@ void scheduler_steps(Kernel& kernel, bool finite)
     if (finite)
     {
         mock::now = native::signal_waits.find(t)->timeout.deadline();
+        if (cross_deadline)
+        {
+            // Expiry probes the owner after the first step sample.
+            --mock::now;
+            mock::after_sample_ns = 1;
+        }
     }
     else
     {
@@ -1690,8 +1733,10 @@ int main()
         }
     }
     cancellation_and_wake(kernel, false, false, true);
+    remote_timeout(kernel);
     scheduler_steps(kernel, false);
     scheduler_steps(kernel, true);
+    scheduler_steps(kernel, true, true);
     owner_retirement(kernel, false);
     owner_retirement(kernel, true);
     admission_rollback(kernel);

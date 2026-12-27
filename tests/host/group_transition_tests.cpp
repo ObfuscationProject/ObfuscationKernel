@@ -1256,6 +1256,7 @@ void sigcont_with_probe()
         const smp::ScopedHostedCpu hosted{3};
         const auto picked = f.scheduler.pick(3);
         CHECK(picked && picked->probed);
+        f.scheduler.begin_probe(3);
         // The resume finds no signal: the wait parks again, unprobed.
         f.scheduler.put_prev(3);
         CHECK(f.entries(pid, pid) == 0 && f.thread(pid).wait_registration.pending(ticket));

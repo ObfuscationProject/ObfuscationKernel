@@ -5,14 +5,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
-#include "ok/arch/realtime.hpp"
 #include "ok/fs/procfs.hpp"
-
-// procfs falls back to the monotonic clock of the model.
-ok::Result<ok::time::RealtimeSample> ok::arch::realtime_sample()
-{
-    return Status::unsupported("no realtime clock in this model");
-}
 
 namespace
 {

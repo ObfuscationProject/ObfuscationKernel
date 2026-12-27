@@ -271,6 +271,12 @@ public:
         return mutating_ ? Status::busy("object pool mutation is active") : fault_;
     }
 
+    [[nodiscard]] bool empty() const
+    {
+        const Guard guard(lock_);
+        return !mutating_ && live_ == 0;
+    }
+
     [[nodiscard]] ObjectAccounting accounting() const
     {
         const Guard guard(lock_);

@@ -4,6 +4,7 @@
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
 #include "native_udp_receive_model.hpp"
 #include "ok/net/native_tcp_sdk_profile.hpp"
+#include "ok/sched/idle_window.hpp"
 
 #include <algorithm>
 #include <source_location>
@@ -1788,8 +1789,11 @@ void blocking_streams(Kernel& kernel)
     expect(invoke(kernel, group, 49, {listener, address_pointer, 16}) == 0);
     expect(invoke(kernel, group, 50, {listener, 4}) == 0);
     timeout(listener, 66, 5000);
+    sched::idle_window.begin();
     invoke(kernel, group, 43, {listener}, true);
     expect(poll_wait(group.pid)->timeout.deadline() == mock::now + 5000000);
+    expect(!sched::idle_window.valid() && kernel.scheduler().earliest_deadline() == mock::now + 5000000);
+    sched::idle_window.end();
     mock::now += 5000001;
     resume(-11);
     timeout(listener, 20, 0);

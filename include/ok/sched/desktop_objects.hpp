@@ -49,26 +49,35 @@ inline constexpr u64 eventfd_counter_max = 0xfffffffffffffffeULL;
 // Linux EP_MAX_NESTS: an epoll instance may watch instances four deep.
 inline constexpr usize max_epoll_nesting = 4;
 
+// Bit 63 distinguishes a recorded edge from an unreported registration.
+inline constexpr u64 epoll_edge_valid = u64{1} << 63;
+
 // One epoll registration (Linux keys it by file and descriptor number).
 struct EpollEntry
 {
     u16 description{0xffffu};
     i32 fd{-1};
     u32 events{};    // Linux EPOLL* bits as registered.
-    u64 data{};      // epoll_data, returned verbatim.
     bool disabled{}; // EPOLLONESHOT after its report, until EPOLL_CTL_MOD.
-    // EPOLLET: the target's wake stamp at its last report (desktop-abi.md);
-    // a ready entry reports again only once the stamp moved.
-    bool edge_valid{};
-    u32 edge_stamp{};
+    u64 data{};      // epoll_data, returned verbatim.
+    u64 edge{};      // Last reported stamp with epoll_edge_valid set.
 };
 
 struct EpollObject
 {
     bool used{};
+    u16 description{0xffffu};
     u32 generation{};
+    u32 revision{}; // Registration changes and descendant expirations: new edges.
+    u32 retired{};  // Entries reported or closed: an owner's copy is stale, no new edge.
     usize count{};
     std::array<EpollEntry, max_epoll_entries> entries{};
+
+    // What a parked owner compares its registrations with.
+    [[nodiscard]] u32 snapshot() const
+    {
+        return revision + retired;
+    }
 };
 
 struct EventfdObject
@@ -92,11 +101,11 @@ struct TimerfdObject
     u64 expirations{}; // Unread expirations.
     u64 total{};       // Every expiration ever: the EPOLLET stamp.
 
-    void expire(u64 now)
+    bool expire(u64 now)
     {
         if (!next || now < next)
         {
-            return;
+            return false;
         }
         u64 count = 1;
         if (interval)
@@ -110,6 +119,7 @@ struct TimerfdObject
         }
         expirations += count;
         total += count;
+        return true;
     }
 };
 
@@ -257,6 +267,20 @@ public:
         return const_cast<DesktopObjects*>(this)->eventfd(handle);
     }
 
+    void expire(u16 description, TimerfdObject& timer, u64 now)
+    {
+        if (timer.expire(now))
+        {
+            notify_parents(description);
+        }
+    }
+
+    void changed(EpollObject& object)
+    {
+        ++object.revision;
+        notify_parents(object.description);
+    }
+
     // A description's last release: Linux drops a closed file from every
     // epoll set and releases its locks. Returns the keys whose locks went.
     usize purge_description(u16 description, std::array<u64, max_flock_entries>& released_keys)
@@ -272,6 +296,7 @@ public:
                 if (object.entries[index].description == description)
                 {
                     remove_entry(object, index);
+                    ++object.retired;
                 }
                 else
                 {
@@ -393,6 +418,36 @@ public:
     }
 
 private:
+    // Visit each ancestor once even if several paths lead to the same file.
+    void notify_parents(u16 description)
+    {
+        std::array<u16, max_epoll_objects + 1> pending{description};
+        std::array<bool, max_epoll_objects> seen{};
+        usize end = 1;
+        for (usize next = 0; next < end; ++next)
+        {
+            for (usize slot = 0; slot < epolls_.size(); ++slot)
+            {
+                auto& parent = epolls_[slot];
+                if (!parent.used || seen[slot])
+                {
+                    continue;
+                }
+                for (usize i = 0; i < parent.count; ++i)
+                {
+                    const auto& entry = parent.entries[i];
+                    if (!entry.disabled && entry.description == pending[next])
+                    {
+                        ++parent.revision;
+                        seen[slot] = true;
+                        pending[end++] = parent.description;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     std::array<EpollObject, max_epoll_objects> epolls_{};
     std::array<EventfdObject, max_eventfd_objects> eventfds_{};
     std::array<TimerfdObject, max_timerfd_objects> timerfds_{};
@@ -402,7 +457,12 @@ private:
 };
 
 // Wait channel keys (ThreadWaitReason::device_read; display nodes use keys
-// below 2^16): an eventfd's readers and pollers, and a flock key's waiters.
+// below 2^16). A control operation wakes even an empty epoll instance.
+[[nodiscard]] constexpr u64 epoll_wait_key(DesktopHandle handle)
+{
+    return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
+}
+
 [[nodiscard]] constexpr u64 eventfd_wait_key(DesktopHandle handle)
 {
     return 0x4500000000000000ULL | (u64{handle.generation} << 16) | handle.slot;

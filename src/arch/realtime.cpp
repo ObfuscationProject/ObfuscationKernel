@@ -1,6 +1,8 @@
 #include "ok/arch/realtime.hpp"
 
 #include "ok/arch/clock.hpp"
+#include "ok/sched/idle_window.hpp"
+#include "ok/smp/bringup.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/time/rtc.hpp"
 
@@ -219,6 +221,19 @@ time::RealtimeInfo realtime_clock_info()
 
 namespace
 {
+Status notify_setting(Status status)
+{
+    if (status)
+    {
+        sched::idle_window.clock_changed();
+        if (smp::current_cpu() != 0 && sched::idle_window.interrupt())
+        {
+            smp::send_ipi(0, smp::ipi_kick);
+        }
+    }
+    return status;
+}
+
 // Holding realtime_lock.
 Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
 {
@@ -232,8 +247,12 @@ Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
 
 Status set_realtime(time::EpochTime value, time::MonotonicPoint point)
 {
-    const RealtimeGuard guard(realtime_lock);
-    return commit_locked(value, point);
+    Status status;
+    {
+        const RealtimeGuard guard(realtime_lock);
+        status = commit_locked(value, point);
+    }
+    return notify_setting(status);
 }
 
 Status set_realtime_now(time::EpochTime value)
@@ -241,8 +260,12 @@ Status set_realtime_now(time::EpochTime value)
     // The sample is taken inside the lock: a reading on another CPU (a kernel
     // section's clock_gettime, an ext4 timestamp) cannot advance the anchor
     // past it before the commit.
-    const RealtimeGuard guard(realtime_lock);
-    return time::commit_realtime_setting(value, [] { return monotonic_sample(); }, commit_locked);
+    Status status;
+    {
+        const RealtimeGuard guard(realtime_lock);
+        status = time::commit_realtime_setting(value, [] { return monotonic_sample(); }, commit_locked);
+    }
+    return notify_setting(status);
 }
 
 } // namespace ok::arch

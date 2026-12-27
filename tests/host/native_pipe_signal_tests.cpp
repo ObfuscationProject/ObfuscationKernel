@@ -447,6 +447,12 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
         CHECK(open->references == 2);
         if (event == Event::rearm)
         {
+            // A signal may be gone by the time its probe runs.
+            CHECK(scheduler.probe_wait(call.ticket));
+            free_step(kernel);
+            const auto quiet = scheduler.wait_snapshot(process, thread);
+            CHECK(quiet.view == sched::SchedulerState::WaitView::parked && !quiet.probed);
+            CHECK(quiet.ticket == call.ticket && thread.queued_cpu == sched::no_cpu);
             CHECK(scheduler.complete_wait(call.ticket, sched::WaitCompletion::ready));
             race([&] { free_step(kernel); }, [&] { native::prune_pipe_waits(kernel); });
             const auto next = native::pipe_continuation(thread);

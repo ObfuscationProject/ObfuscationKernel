@@ -1,4 +1,5 @@
 // Native start/step loop, user entry and syscall dispatch.
+#include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
 #include "ok/fs/page_cache.hpp"
@@ -1906,11 +1907,25 @@ enum class InterruptedWait : u8
 };
 
 InterruptedWait resume_interrupted_wait(
-    [[maybe_unused]] Kernel& kernel,
+    Kernel& kernel,
     [[maybe_unused]] sched::ThreadRef chosen,
-    [[maybe_unused]] u64 now
+    [[maybe_unused]] u64 now,
+    bool probed
 )
 {
+    if (probed)
+    {
+        const auto cpu = smp::current_cpu();
+#ifdef OK_PRIVATE_POLL_MASK
+        // A disposition may have changed since housekeeping. Keep the probe across a stop.
+        const auto& current = kernel.scheduler().cpu_slot(cpu);
+        if (private_jobctl_stop_wait(kernel, *current.process, *current.thread))
+        {
+            return InterruptedWait::stay;
+        }
+#endif
+        kernel.scheduler().begin_probe(cpu);
+    }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
@@ -1934,8 +1949,21 @@ InterruptedWait resume_interrupted_wait(
             return InterruptedWait::stay;
         }
     }
-    else if (private_signal_wait_ready(kernel, *owner, *selected, now))
+    else if (
+        const auto* wait = signal_waits.find(*selected); wait && wait->phase == PrivateSignalWaitState::Phase::waiting
+    )
     {
+        // Another CPU may have expired the key since this step began.
+        if (wait->timeout.armed())
+        {
+            const auto sample = arch::monotonic_nanoseconds();
+            if (!sample)
+            {
+                fail_runtime(sample.status());
+                return InterruptedWait::failed;
+            }
+            now = sample.value();
+        }
         if (!private_signal_wait_complete(kernel, *owner, *selected, now))
         {
             return InterruptedWait::stay;
@@ -2061,9 +2089,7 @@ using StepLock = BasicStepLock<ServingAcquire>;
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
 // every pass and waits for the lock (serving its lines); another CPU only
-// when a deadline is due, and only when the lock and the token are free: on
-// contention it skips and CPU 0's next pass runs them (HousekeepingTurn).
-// False when the runtime stopped.
+// for a due deadline or timer review when the lock and token are free.
 bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 {
     auto& scheduler = kernel.scheduler();
@@ -2083,7 +2109,11 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
             scheduler.set_process_deadline(processes[i], 0);
         }
     }
-    if (cpu != 0 && scheduler.earliest_deadline() > now)
+    bool due = cpu == 0 || scheduler.earliest_deadline() <= now;
+#if defined(OK_STEP_SIGNALS)
+    due = due || private_timer_review_pending();
+#endif
+    if (!due)
     {
         return true;
     }
@@ -2165,8 +2195,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
-    // Seat0: input, the rescue chord, vblank and the device_read wakes.
-    static_cast<void>(display_service(kernel, now));
     if (!runtime_failure)
     {
         started = false;
@@ -2176,7 +2204,17 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     // wait here; due process keys run their timers below. Poll timeouts,
     // sleeps and PTY VTIME timers are thread keys, so no step scans them.
     std::array<u16, sched::max_processes> due_timers{};
-    const usize due_timer_count = kernel.scheduler().expire_deadlines(now, due_timers);
+    usize due_timer_count = 0;
+    // Publish seat readiness at the expiry sample before completing polls.
+    const auto expiry =
+        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
+    if (!expiry)
+    {
+        fail_runtime(expiry.status());
+        return false;
+    }
+    now = expiry.value();
+    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
     // Expired timers queue their signals before interruptible waits are chosen.
     private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
@@ -3182,7 +3220,8 @@ bool idle()
 {
     const auto cpu = smp::current_cpu();
     return runtime_kernel != nullptr && runtime_kernel->scheduler().cpu_idle(cpu)
-           && runtime_kernel->scheduler().run_queue(cpu).empty();
+           && runtime_kernel->scheduler().run_queue(cpu).empty()
+           && idle_before_deadline(runtime_kernel->scheduler().earliest_deadline(), arch::monotonic_nanoseconds);
 }
 
 // Ends a process whose file mapping refused an access.
@@ -3197,6 +3236,10 @@ static void finish_file_fault(
     const auto& numbering = private_job_numbering(process.resources().personality);
     finish(kernel, pid, 0, fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11);
 }
+
+#ifdef OK_TIMER_SIGNAL_MODEL
+void (*before_signal_delivery)(Kernel&, sched::ThreadControlBlock&){};
+#endif
 
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
 // then the next thread from the run queues: its resume, its user entry, its
@@ -3330,7 +3373,7 @@ bool step(Kernel& kernel)
         const auto call = pipe_continuation(*running);
         if (call.object.pool)
         {
-            const auto resumed = private_resume_pipe_signal(kernel, *process, *running, call.writing);
+            const auto resumed = private_resume_pipe_signal(kernel, *process, *running, call.writing, picked->probed);
             if (resumed == PipeSignalResume::stay || (resumed == PipeSignalResume::locked && lock.take_for(chosen.pid)))
             {
                 put_prev();
@@ -3349,6 +3392,7 @@ bool step(Kernel& kernel)
         put_prev();
         return runtime_failure.ok();
     }
+    std::optional<SignalHold> resume_signals;
     if (lock.held())
     {
         // A probed poll (the audit's or a signal's): readiness no wake
@@ -3358,14 +3402,26 @@ bool step(Kernel& kernel)
         {
             audit_probed_poll(kernel, chosen);
         }
-        const SignalHold signals;
-        if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value());
+        resume_signals.emplace();
+        if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value(), picked->probed);
             settled != InterruptedWait::proceed)
         {
             put_prev();
             return settled == InterruptedWait::stay ? runtime_failure.ok() : false;
         }
+        // Keep a committed interruption and its delivery under one hold.
+        // Unfinished calls may still need to poll a module without the gate.
+        if (running->syscall_pending)
+        {
+            resume_signals.reset();
+        }
     }
+#ifdef OK_TIMER_SIGNAL_MODEL
+    if (before_signal_delivery)
+    {
+        before_signal_delivery(kernel, *running);
+    }
+#endif
     // Owner unlink (spec 4.3): what a finished wait left on its channels goes.
     kernel.scheduler().settle_wait_links(cpu);
     // A probed thread runs only once its resume completed the wait.
@@ -3480,15 +3536,20 @@ bool step(Kernel& kernel)
     {
         running->unix_connect = {};
 #if defined(OK_STEP_SIGNALS)
-        if (lock.held() && ![&] {
-                const SignalHold signals;
-                return private_signal_deliver(kernel, *process, *running);
-            }())
+        if (lock.held())
         {
-            put_prev();
-            return true;
+            if (!resume_signals)
+            {
+                resume_signals.emplace();
+            }
+            if (!private_signal_deliver(kernel, *process, *running))
+            {
+                put_prev();
+                return true;
+            }
         }
 #endif
+        resume_signals.reset();
         if (running->tls.set_tid_address)
         {
             const uptr destination = running->tls.set_tid_address;

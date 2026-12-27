@@ -66,7 +66,7 @@ u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thr
         {
             return 0;
         }
-        return view.consume(next) ? signal : 0;
+        return consume_signal(state.pid, view, next, next.from_shared) ? signal : 0;
     }
     return 0;
 }
@@ -155,25 +155,6 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
         }
     }
     return false;
-}
-
-// Linux flush_sigqueue_mask for one signal: shared, every thread, owed kernel
-// signals and owed timer expiries (Linux queued their records at expiry).
-void jobctl_discard(PrivateSignalActions& state, sched::ProcessControlBlock& process, u32 signal)
-{
-    state.shared.discard(signal);
-    for (auto& thread : process.thread_records())
-    {
-        if (jobctl_live(thread))
-        {
-            if (auto* queue = private_signal_queue(thread))
-            {
-                queue->discard(signal);
-            }
-        }
-    }
-    private_jobctl_discard_owed(process.pid(), signal);
-    private_timer_discard_owed(process.pid(), signal);
 }
 
 // CLD_STOPPED/CLD_CONTINUED to a Linux parent; `status` carries the signal in
@@ -467,6 +448,27 @@ void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u3
     jobctl_notify_parent(kernel, process, sched::ChildExitStatus::stopped(signal));
 }
 
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+{
+    if (process.job_control().stopped)
+    {
+        return true;
+    }
+    auto* state = private_signal_find(process.pid());
+    if (state && process.resources().personality == Personality::linux)
+    {
+        while (const auto signal = jobctl_take_stop(*state, thread))
+        {
+            if (!private_jobctl_discard_stop(kernel, process, signal))
+            {
+                private_jobctl_stop(kernel, process, signal);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void private_jobctl_settle(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
@@ -489,15 +491,12 @@ void private_jobctl_settle(Kernel& kernel)
             {
                 continue;
             }
-            const auto signal = jobctl_take_stop(*state, thread);
-            if (!signal || private_jobctl_discard_stop(kernel, process, signal))
+            if (private_jobctl_stop_wait(kernel, process, thread))
             {
-                // The last eligible peer may have exited or blocked the signal.
-                private_park_condemn(kernel, process, thread);
-                continue;
+                break;
             }
-            private_jobctl_stop(kernel, process, signal);
-            break;
+            // The last eligible peer may have exited or blocked the signal.
+            private_park_condemn(kernel, process, thread);
         }
     }
     private_terminal_park_settle(kernel);
@@ -556,14 +555,14 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
         // 2. Any stop discards a pending SIGCONT, whatever its action.
         if (job::stop_family(numbering, signal))
         {
-            jobctl_discard(*state, recipient, numbering.cont);
+            discard_signals(kernel, recipient, state->shared, numbering.cont, SignalDiscard::job_control);
         }
         // 3. SIGCONT discards pending stops and continues, even ignored or blocked.
         else if (signal == numbering.cont)
         {
             for (const auto stop : {numbering.stop, numbering.tstp, numbering.ttin, numbering.ttou})
             {
-                jobctl_discard(*state, recipient, stop);
+                discard_signals(kernel, recipient, state->shared, stop, SignalDiscard::job_control);
             }
             file_io::stops[recipient.process_slot()].store(0, std::memory_order_release);
             if (scheduler.continue_process(pid))

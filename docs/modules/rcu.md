@@ -172,6 +172,11 @@ The coordinator may set the sample bit on any participating CPU.
 
 ### Entry and membership
 
+The [idle wait](interrupts.md) reports idle around each halt attempt.
+An idle CPU can therefore cover a grace period without a periodic tick.
+CPU 0 checks pending work again inside the idle window. A remote callback
+that needs service cancels the window and kicks CPU 0.
+
 On aarch64 the EL0 vectors read the kernel-only `TPIDR_EL1`. On rv64 the
 native vector checks MPP before using the saved kernel stack and restores
 kernel `tp` before reinstalling `mtvec` or enabling interrupts. Both resume

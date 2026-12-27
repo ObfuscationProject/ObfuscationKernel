@@ -3,6 +3,7 @@
 #include "native_runtime_units.hpp"
 #include "ok/fs/devfs.hpp"
 #include "ok/fs/procfs.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/uapi/job_control.h"
 #include "ok/user/linux_bootstrap.hpp"
 
@@ -183,6 +184,8 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     struct Keyboard final : display::InputDevice
     {
         bool rescue{};
+        u64 delay{};
+        bool key{};
 
         u32 capabilities() const override
         {
@@ -191,6 +194,14 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 
         usize poll(std::span<display::InputRecord> events) override
         {
+            mock::now += delay;
+            delay = 0;
+            if (key)
+            {
+                key = false;
+                events[0] = {OK_INPUT_TYPE_KEY, 30, 1};
+                return 1;
+            }
             if (!rescue)
             {
                 return 0;
@@ -203,6 +214,38 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         }
     };
 
+    struct Screen final : display::ScanoutDevice
+    {
+        u32 pixel{};
+
+        display::ScanoutMode mode() const override
+        {
+            return {1, 1, 4, 100000, false};
+        }
+
+        u32* framebuffer() override
+        {
+            return &pixel;
+        }
+
+        Status activate() override
+        {
+            return {};
+        }
+
+        Status flush(u32, u32, u32, u32) override
+        {
+            return {};
+        }
+
+        Status deactivate() override
+        {
+            return {};
+        }
+    };
+
+    static Screen screen;
+    CHECK(display::seat().add_scanout(screen, "test"));
     static Keyboard keyboard;
     static fs::DeviceFileSystem devfs;
     CHECK(display::seat().add_input(keyboard, "keyboard"));
@@ -236,7 +279,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         const std::array<uptr, 6> args{static_cast<uptr>(input.value()), hw::user_begin, sizeof(ok_input_event)};
         CHECK(native::display_read(kernel, process, args, complete, result));
     };
-    CHECK(!native::display_service(kernel, 1) && sequence() == wakes);
+    const auto service = [&]
+    {
+        CHECK(native::display_service(kernel));
+        return native::display_service_due();
+    };
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     // A repeated acquire that cannot store its answer keeps the lease it had.
     {
@@ -255,17 +303,101 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         mock::writable = true;
         CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
     }
-    CHECK(native::display_service(kernel, 2) && sequence() == wakes);
+    CHECK(service() && sequence() == wakes);
+    {
+        // Device polling crosses both vblank and the later poll timeout.
+        auto& device = display::seat();
+        const auto fd = kernel.posix().open("/dev/display0", OK_O_RDONLY);
+        CHECK(fd);
+        auto buffer = device.reserve_buffer(process.pid(), 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+        CHECK(buffer && device.commit_buffer(*buffer.value(), {}));
+        const auto handle = buffer.value()->handle;
+        CHECK(device.present(
+            process.pid(),
+            0,
+            handle,
+            OK_DISPLAY_PRESENT_EVENT,
+            mock::now,
+            [](auto, usize) { return mock::memory.data(); }
+        ));
+        const ok_pollfd watch{fd.value(), OK_POLLIN, 0};
+        std::memcpy(mock::memory.data(), &watch, sizeof(watch));
+        CHECK(
+            native::dispatch(kernel, process.pid(), {OK_SYS_POLL, {hw::user_begin, 1, 11}}, complete) == 0 && !complete
+        );
+        keyboard.delay = 12000000;
+        native::started = true;
+        {
+            native::StepLock lock;
+            CHECK(native::housekeeping(kernel, lock, 0, mock::now - 1));
+        }
+        CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+        CHECK(kernel.posix().activate(process.pid()));
+        complete = true;
+        auto resumed = native::resume_owned_wait(kernel, process, process.leader(), complete);
+        CHECK(resumed && *resumed == 1 && complete);
+        std::array<ok_display_event, 1> flips{};
+        CHECK(device.read_display_events(process.pid(), 0, mock::now, flips).value() == 1);
+        // A timer setter wins the channel wake, then the owner misses a vblank.
+        const auto timer = static_cast<i32>(native::desktop_timerfd_create(kernel, process.pid(), 1, true, true));
+        const auto epoll = static_cast<i32>(native::desktop_epoll_create(kernel, process.pid(), false));
+        CHECK(timer >= 0 && epoll >= 0);
+        CHECK(native::desktop_epoll_control(kernel, process.pid(), epoll, 1, fd.value(), OK_POLLIN, 1) == 0);
+        const auto timer_id = process.fd_table().entry(timer)->description;
+        for (const auto watched : {fd.value(), epoll})
+        {
+            mock::now = (mock::now / 10000000 + 1) * 10000000;
+            CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, 0, 0));
+            CHECK(device.present(
+                process.pid(),
+                0,
+                handle,
+                OK_DISPLAY_PRESENT_EVENT,
+                mock::now,
+                [](auto, usize) { return mock::memory.data(); }
+            ));
+            std::array<ok_pollfd, 2> pair{{{watched, OK_POLLIN, 0}, {timer, OK_POLLIN, 0}}};
+            std::memcpy(mock::memory.data(), pair.data(), sizeof(pair));
+            complete = true;
+            CHECK(
+                native::dispatch(kernel, process.pid(), {OK_SYS_POLL, {hw::user_begin, 2, 11}}, complete) == 0
+                && !complete
+            );
+            mock::now += 8000000;
+            CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, mock::now + 1000000000, 0));
+            CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+            mock::now += 1000000;
+            CHECK(service() && native::serviced_ns == mock::now);
+            mock::now += 3000000;
+            CHECK(kernel.posix().activate(process.pid()));
+            complete = true;
+            CHECK(native::resume_owned_wait(kernel, process, process.leader(), complete) == 1 && complete);
+            std::memcpy(pair.data(), mock::memory.data(), sizeof(pair));
+            CHECK(pair[0].revents == OK_POLLIN && !pair[1].revents);
+            CHECK(device.read_display_events(process.pid(), 0, mock::now, flips).value() == 1);
+        }
+        CHECK(kernel.posix().close(timer) && kernel.posix().close(epoll));
+        CHECK(device.destroy_buffer(process.pid(), 0, handle, [](auto) { return Status{}; }));
+        CHECK(kernel.posix().close(fd.value()));
+        const auto latest = mock::now;
+        mock::now -= 12000000;
+        keyboard.key = true;
+        const auto sample = native::display_service(kernel);
+        CHECK(sample && sample.value() == mock::now && native::serviced_ns == latest && sequence() == ++wakes);
+        std::array<ok_input_event, 1> events{};
+        const auto read = device.read_input(process.pid(), 0, mock::now, events);
+        CHECK(read && read.value() == 1 && events[0].timestamp_ns == latest);
+    }
     control(OK_SEAT_IOC_RELEASE);
-    CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
     CHECK(native::retire_display_owner(process.pid()));
-    CHECK(!native::display_service(kernel, 4) && sequence() == ++wakes);
+    CHECK(!service() && sequence() == ++wakes);
     CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(kernel.posix().activate(process.pid()));
-    CHECK(!native::display_service(kernel, 5) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;
     read_input();
@@ -279,12 +411,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(native::display_poll_events(kernel, process.pid(), opened.description, 0, events));
         CHECK(events == OK_POLLERR);
     }
-    CHECK(!native::display_service(kernel, 6) && sequence() == wakes);
-    CHECK(!native::display_service(kernel, 7) && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
+    CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;
-    CHECK(!native::display_service(kernel, 8) && sequence() == ++wakes);
-    CHECK(!native::display_service(kernel, 9) && sequence() == wakes);
+    CHECK(!service() && sequence() == ++wakes);
+    CHECK(!service() && sequence() == wakes);
     CHECK(kernel.posix().close(input.value()) && kernel.posix().close(seat.value()));
 }
 
@@ -463,7 +595,10 @@ void child_events(Kernel& kernel)
     auto pipe = posix.pipe(posix::o_NONBLOCK);
     CHECK(pipe);
     fds[2] = {pipe.value()[0], OK_POLLIN, 0};
+    sched::idle_window.begin();
     poll(200, 0, true);
+    CHECK(!sched::idle_window.valid());
+    sched::idle_window.end();
     const auto deadline = mock::now + 200'000'000;
     CHECK(scheduler.earliest_deadline() == deadline);
     mock::now += 50'000'000;
@@ -480,7 +615,9 @@ void child_events(Kernel& kernel)
     CHECK(!fds[0].revents && !fds[1].revents && !fds[2].revents && collect() == 0);
     // Native shutdown discovery needs no fork.
     CHECK(kernel.vfs().create("/proc", fs::NodeType::directory));
-    kernel_procfs.attach(kernel_proc_source(kernel));
+    const auto source = kernel_proc_source(kernel);
+    CHECK(scheduler.total_dispatches() && source.system(source.context).switches == scheduler.total_dispatches());
+    kernel_procfs.attach(source);
     CHECK(kernel.vfs().mount("/proc", kernel_procfs.root()));
     std::memcpy(mock::memory.data(), "/proc", 6);
     const auto directory = call({OK_SYS_OPEN, {hw::user_begin, OK_O_DIRECTORY}});
@@ -598,7 +735,9 @@ int main()
     CHECK(kernel.posix().activate(pid));
     auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
+    const auto initial_time = mock::now;
     seat_wakes(kernel, *process);
+    mock::now = initial_time;
     // Exercise actual personality adapters against the shared native boundary.
     // Register/byte layouts are explicit golden inputs, not generated by the adapter.
     using Profile = abi::linux_user::Profile;

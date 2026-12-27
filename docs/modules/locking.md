@@ -128,6 +128,15 @@ raised after the call released its gates. A terminating default on a Linux
 UDP receive keeps the selected signal under the signal gate and leaves
 `net_service` before group exit can drop and retake the BKL and signal gate.
 
+When a signal interrupts a wait, the owner keeps the signal gate from
+the interruption decision through handler delivery. Before committing an
+interruption the owner checks queue order again under that gate. A preceding
+default stop preserves the sleep or poll, its original timeout and the probe
+that continue will requeue. A sibling performing
+`rt_sigtimedwait` cannot take the shared occurrence after the owner commits
+`EINTR`. The gate is released before user entry and before resuming a
+still-pending syscall that may poll a module.
+
 Loopback delivery stays inside `net_service`. UDP copies into the destination
 queue directly. TCP completes the transmit ticket before processing the
 segment at its peer. Each reply waits for another iteration, with at most
@@ -136,8 +145,11 @@ once. Socket calls can advance both ends on one CPU. Under the same
 gate, they wake changed TCP channels once per transfer attempt,
 including on a partial write before it parks. The scheduler handles remote
 CPU notification. The network poller continues any remaining packets and
-handles native stream wait deadlines. Linux socket waits use scheduler
-deadlines. There is no second socket lock or recursive dispatch. TCP
+handles native stream wait deadlines. A native stream wait also arms a
+scheduler probe when its absolute millisecond deadline fits in nanoseconds.
+This bounds idle while leaving the network pass to check readiness before
+timeout. Linux socket waits use scheduler deadlines. There is no second
+socket lock or recursive dispatch. TCP
 connections use the object allocator under the service gate. Blocking
 TCP calls take the signal gate before the network gate, retain the open
 description, link the poll wait and recheck readiness. Dispatch drops

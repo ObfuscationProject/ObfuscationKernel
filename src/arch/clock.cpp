@@ -382,7 +382,12 @@ Status initialize_clock()
     return clock_failure = clock_state.initialize(frequency.value(), PlatformClock::read(), PlatformClock::width);
 }
 
-Result<u64> monotonic_nanoseconds()
+u64 detail::read_clock_counter()
+{
+    return PlatformClock::read();
+}
+
+static Result<u64> sample_clock(u64* origin)
 {
     if (invalidated())
     {
@@ -392,9 +397,14 @@ Result<u64> monotonic_nanoseconds()
     {
         return clock_failure;
     }
-    auto sample = []
+    auto sample = [origin]
     {
-        auto result = clock_state.sample(PlatformClock::read());
+        const auto counter = PlatformClock::read();
+        if (origin)
+        {
+            *origin = counter;
+        }
+        auto result = origin ? clock_state.at_counter(counter) : clock_state.sample(counter);
         if (!result)
         {
             fail_clock(result.status());
@@ -407,6 +417,16 @@ Result<u64> monotonic_nanoseconds()
     }
     const smp::RankedSpinLock<smp::LockRank::monotonic_clock>::Guard guard(clock_lock);
     return sample();
+}
+
+Result<u64> monotonic_nanoseconds()
+{
+    return sample_clock(nullptr);
+}
+
+Result<u64> detail::monotonic_at_counter(u64& counter)
+{
+    return sample_clock(&counter);
 }
 
 Result<time::MonotonicPoint> monotonic_sample()

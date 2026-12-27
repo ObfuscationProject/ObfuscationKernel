@@ -198,7 +198,7 @@ struct ThreadControlBlock
     ThreadSlotState slot_state{ThreadSlotState::free};
     // A blocked thread whose wait a pending signal may interrupt: the queue
     // admits it so that its resume re-evaluates the wait (spec 4.7). Written
-    // under the task lock; pick clears it.
+    // under the task lock and consumed when the owner starts its check.
     bool probe{false};
     // Whether a signal can interrupt the active wait (spec 4.7), recorded by
     // the owner when it parks, so that generation decides from it without
@@ -1071,7 +1071,13 @@ public:
     Status kill_process(ProcessId pid);
     Status activate(ProcessId pid, smp::CpuId cpu = smp::current_cpu());
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
-    void account_user_mode(bool entering);
+    enum class UserEntry : u8
+    {
+        begin,
+        trapped,
+        refused
+    };
+    void account_user_mode(UserEntry entry);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
@@ -1166,10 +1172,14 @@ public:
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    // A parked owner takes a reference per entry and its matching revision.
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, u32* retained_revision = nullptr);
+    [[nodiscard]] u32 epoll_revision(u16 epoll) const;
+    // The part of the revision that is an edge for the sets watching `epoll`.
+    [[nodiscard]] u32 epoll_edges(u16 epoll) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
-    // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
-    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
+    // EPOLLET keeps the stamp of the reported readiness sample.
+    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
     // Whether `target` is, or (four instances deep at most) watches, the
     // epoll description `epoll`: Linux refuses such an EPOLL_CTL_ADD (ELOOP).
     [[nodiscard]] bool epoll_reaches(u16 target, u16 epoll) const;
@@ -1976,6 +1986,8 @@ public:
         vacate_cpu_slot(cpu);
     }
 
+    // The owner consumes the probe only when starting the recheck.
+    void begin_probe(smp::CpuId cpu);
     // After a probed pick: whether the thread on `cpu` is runnable now (its
     // resume completed the wait); it then becomes running.
     bool resume_current(smp::CpuId cpu);
@@ -2221,7 +2233,19 @@ public:
 
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
-    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const;
+
+    struct CpuTime
+    {
+        u64 busy_ns{};
+        u64 idle_ns{};
+    };
+
+    [[nodiscard]] CpuTime cpu_time(smp::CpuId cpu) const;
+
+    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const
+    {
+        return cpu_time(cpu).busy_ns;
+    }
 
     [[nodiscard]] u64 created_processes() const
     {
