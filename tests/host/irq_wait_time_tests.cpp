@@ -999,8 +999,33 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     u32 loaded{};
     CHECK(arm.countdown(timer, read, [&](u32 count) { loaded = count; }));
     CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
-    // A slow write still leaves a live countdown. A missed expiry must return.
-    CHECK(arm.countdown(timer, read, [&](u32) { counter += timer.hz / 2000; }));
+    // Lose the CPU between calculating the count and writing it.
+    unsigned writes{};
+    CHECK(arm.countdown(
+        timer,
+        read,
+        [&](u32 count)
+        {
+            if (!writes++)
+            {
+                counter += timer.hz / 2000;
+            }
+            loaded = count;
+        }
+    ));
+    CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
+    CHECK(writes == 2);
+    writes = 0;
+    CHECK(!arm.countdown(
+        timer,
+        read,
+        [&](u32)
+        {
+            ++writes;
+            counter += timer.hz / 50000;
+        }
+    ));
+    CHECK(writes == 3 && counter < end);
     CHECK(!arm.countdown(timer, read, [&](u32) { counter = end; }));
     CHECK(!arm.countdown(timer, read, [](u32) { CHECK(false); }));
     usize before = 0, after = 0;
@@ -1040,7 +1065,16 @@ static void check_one_shots()
     for (auto timer : {IdleTimer::booke(), IdleTimer::stable(100000000)})
     {
         interrupt::IdleDeadline maintenance{};
-        const interrupt::IdleArm arm{0, maintenance.ticks(0, timer)};
+        const auto arm = interrupt::idle_arm(
+            &maintenance,
+            timer,
+            [](u64& raw)
+            {
+                raw = 0;
+                return Result<u64>{0};
+            },
+            [] { return u64{0}; }
+        );
         u64 counter{};
         unsigned reads{};
         const auto read = [&]

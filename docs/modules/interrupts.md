@@ -213,12 +213,15 @@ preserve the maintenance interval on an empty machine.
 | ppc | BookE decrementer | 4,000,000 ticks |
 
 A spurious wake retains the absolute target. BookE, LoongArch and
-Malta read the counter once after programming and return to service if
-the original count has elapsed. A slow write alone never cancels the
-halt. This check covers a missed Compare match or a decrementer expiry
-erased by the status clear. User entry and driver waits still retry missed
-writes until the full watchdog is live. Without a clock and without a
-deadline, idle retains the profile's original timer setting.
+Malta check the counter after programming and return to service if
+the original count has elapsed. This covers a missed Compare match or a
+decrementer expiry erased by the status clear. For a software deadline,
+BookE and LoongArch retry loads spanning more than 10 µs, each time
+subtracting a fresh counter reading from the same end. Three slow loads
+return to service. With no software deadline a live watchdog suffices.
+User entry and driver waits still retry missed writes until the full
+watchdog is live. Without a clock and without a deadline, idle retains
+the profile's original timer setting.
 
 On i386 and x86_64, PIT channel 0 stays in mode 2 with divisor 11,932.
 CPU 0 checks the deadline before halting. A shorter wait can last until

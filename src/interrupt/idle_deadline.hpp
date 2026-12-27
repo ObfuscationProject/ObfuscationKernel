@@ -40,24 +40,37 @@ struct IdleArm
 {
     u64 origin{};
     u32 ticks{};
+    bool maintenance{};
 
     [[nodiscard]] u64 compare() const
     {
         return ticks > ~u64{0} - origin ? 0 : origin + ticks;
     }
 
-    // A slow load is safe until the original end, even on BookE where
-    // the status clear can erase a decrementer expiry.
+    // Bracket each write. A live watchdog suffices only without a software deadline.
     bool countdown(IdleTimer timer, auto read, auto load) const
     {
-        const u64 elapsed = read() - origin;
-        if (elapsed >= ticks)
+        const auto tolerance = timer.hz / 100000; // 10 us plus hardware rounding.
+        for (unsigned attempt = 0; attempt < 3; ++attempt)
         {
-            return false;
+            const u64 before = read() - origin;
+            if (before >= ticks)
+            {
+                return false;
+            }
+            const auto remaining = ticks - static_cast<u32>(before);
+            load((remaining + timer.quantum - 1) / timer.quantum * timer.quantum);
+            const u64 after = read() - origin;
+            if (after >= ticks)
+            {
+                return false; // The BookE status clear may have erased the expiry.
+            }
+            if (maintenance || after - before <= tolerance)
+            {
+                return true;
+            }
         }
-        const auto remaining = ticks - static_cast<u32>(elapsed);
-        load((remaining + timer.quantum - 1) / timer.quantum * timer.quantum);
-        return read() - origin < ticks;
+        return false;
     }
 };
 
@@ -65,6 +78,7 @@ struct IdleDeadline
 {
     static constexpr u64 never = ~u64{0};
     u64 target{never};
+    bool maintenance{target == never}; // Survives the cap across spurious wakes.
 
     [[nodiscard]] bool due(u64 now) const
     {
@@ -111,8 +125,8 @@ inline IdleArm idle_arm(IdleDeadline* idle, IdleTimer timer, auto sample, auto r
     const auto now = sample(origin);
     if (!now || !timer.hz)
     {
-        return idle->target == IdleDeadline::never ? IdleArm{read(), timer.maximum} : IdleArm{};
+        return idle->target == IdleDeadline::never ? IdleArm{read(), timer.maximum, true} : IdleArm{};
     }
-    return {origin, idle->ticks(now.value(), timer)};
+    return {origin, idle->ticks(now.value(), timer), idle->maintenance};
 }
 } // namespace ok::interrupt
