@@ -817,9 +817,12 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
         };
         members(poll_waits);
         members(futex_waits);
-        for (const auto& wait : lock_waits)
+        for (const auto& row : lock_waits.rows)
         {
-            result.wait_members += wait.description != sched::invalid_description;
+            for (const auto& wait : row)
+            {
+                result.wait_members += wait.description != sched::invalid_description;
+            }
         }
         for (const auto& slot : pipe_slots)
         {

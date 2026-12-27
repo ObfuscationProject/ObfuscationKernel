@@ -553,6 +553,10 @@ struct ProcessResources
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
+    // The native SHM gate serializes membership and shrink rollback.
+    ProcessResources* shm_next{};
+    ProcessResources** shm_previous{};
+    void* shm_rollback{};
     arch::execution::AddressSpace native_space{};
     user::native::MappingPages native_pages{};
     FileDescriptorTable files{};

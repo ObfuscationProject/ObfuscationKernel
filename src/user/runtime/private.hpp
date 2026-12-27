@@ -123,6 +123,33 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+template <typename T>
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+using ProcessTable = memory::OwnerColumn<T, sched::max_processes>;
+#else
+using ProcessTable = std::array<T, sched::max_processes>;
+#endif
+
+template <typename T>
+struct ThreadTable
+{
+    ProcessTable<std::array<T, sched::max_threads_per_process>> rows{};
+
+    auto& block(usize index)
+    {
+        return rows[index];
+    }
+
+    T& operator[](usize index)
+    {
+        return block(index / sched::max_threads_per_process)[index % sched::max_threads_per_process];
+    }
+
+    static constexpr usize size()
+    {
+        return sched::max_thread_slots;
+    }
+};
 namespace hw = arch::execution;
 namespace lu = abi::linux_user;
 using LinuxExec = lu::ExecBootstrap<lu::configured_native_profile()>;
@@ -195,6 +222,10 @@ struct QuarantinedSpace
         }
     }
 
+    QuarantinedSpace* next{};
+    QuarantinedSpace** previous{};
+    QuarantinedSpace* retry_next{};
+    u32 saved_space{}, saved_translations{};
     usize pinned_count{};
     bool used{};
     bool reserved{};
@@ -218,7 +249,124 @@ inline constexpr usize shm_quarantine_slots = sched::max_processes;
 // reserved it or claimed it busy; that CPU destroys tables and releases
 // frames after unlocking (entries are popped under the lock, destroyed
 // outside it).
-extern std::array<QuarantinedSpace, space_quarantine_slots + shm_quarantine_slots> quarantined_spaces;
+// Concurrent retirements own stable records until the final unclaim.
+// Additional pages are reserved before process publication.
+class RetirementRows
+{
+    static constexpr usize capacity = space_quarantine_slots + shm_quarantine_slots;
+    static constexpr usize per_page = 4096 / sizeof(QuarantinedSpace);
+    static_assert(per_page);
+    QuarantinedSpace* head_{};
+    QuarantinedSpace* free_{};
+    usize committed_{};
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    memory::TaskRuns runs_;
+#else
+    std::array<QuarantinedSpace, capacity> storage_{};
+#endif
+public:
+    struct Cursor
+    {
+        QuarantinedSpace* row;
+        bool operator==(const Cursor&) const = default;
+
+        Cursor& operator++()
+        {
+            row = row->next;
+            return *this;
+        }
+
+        QuarantinedSpace& operator*() const
+        {
+            return *row;
+        }
+    };
+
+    static constexpr usize size()
+    {
+        return capacity;
+    }
+
+    Cursor begin()
+    {
+        return {head_};
+    }
+
+    Cursor end()
+    {
+        return {};
+    }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    Status bind(memory::FrameAllocator& frames)
+    {
+        return runs_.bind(frames, frames.free_frames());
+    }
+#endif
+    Status provision(usize count)
+    {
+        if (count > capacity)
+        {
+            return Status::no_memory("retirement rows exhausted");
+        }
+        while (committed_ < count)
+        {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+            auto page = runs_.allocate_object_run(1, 4096, false);
+            if (!page)
+            {
+                return page.status();
+            }
+#endif
+            for (usize i = 0; i < per_page && committed_ < capacity; ++i)
+            {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+                auto* row =
+                    new (reinterpret_cast<void*>(page.value() + i * sizeof(QuarantinedSpace))) QuarantinedSpace{};
+#else
+                auto* row = &storage_[committed_];
+#endif
+                row->next = free_;
+                free_ = row;
+                ++committed_;
+            }
+        }
+        return {};
+    }
+
+    QuarantinedSpace* reserve()
+    {
+        if (!free_ && !provision(committed_ + 1))
+        {
+            return nullptr;
+        }
+        auto* row = free_;
+        free_ = row->next;
+        row->next = head_;
+        if (head_)
+        {
+            head_->previous = &row->next;
+        }
+        row->previous = &head_;
+        head_ = row;
+        row->reserved = true;
+        return row;
+    }
+
+    void recycle(QuarantinedSpace& row)
+    {
+        *row.previous = row.next;
+        if (row.next)
+        {
+            row.next->previous = row.previous;
+        }
+        row.previous = nullptr;
+        row.next = free_;
+        free_ = &row;
+    }
+};
+
+extern RetirementRows quarantined_spaces;
+Status prepare_retirement(usize owners);
 extern smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock;
 // Slots in use, read without the lock to skip an empty retry pass.
 extern std::atomic<u32> quarantine_live;
@@ -849,7 +997,7 @@ struct LockWait
     u32 flock{};
 };
 
-extern std::array<LockWait, sched::max_thread_slots> lock_waits;
+extern ThreadTable<LockWait> lock_waits;
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
 void cancel_file_requests(Kernel& kernel, sched::ProcessId pid);
@@ -1767,7 +1915,17 @@ struct PrivateSignalActions
     ChildExitLineage lineage{};
 };
 
-extern std::array<PrivateSignalActions, sched::max_processes> private_signal_actions;
+struct OwedKernelSignals
+{
+    sched::ProcessId pid{};
+    u64 epoch{};
+    u32 bits{};
+};
+
+extern ProcessTable<OwedKernelSignals> jobctl_owed;
+void bind_timer_fields(sched::SchedulerState::ProcessRows& rows);
+void construct_timer_fields(uptr address);
+extern ProcessTable<PrivateSignalActions> private_signal_actions;
 extern memory::LeaseTable<PrivateSignalQueue> private_signal_queues;
 extern memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks;
 
@@ -2206,7 +2364,7 @@ KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid
 
 struct KernelGroupSignal
 {
-    u8 matched{}, sent{}, ignored{}, departed{}, owed{};
+    u32 matched{}, sent{}, ignored{}, departed{}, owed{};
 };
 
 KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId group, u32 signal);

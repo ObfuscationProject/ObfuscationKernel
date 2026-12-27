@@ -999,7 +999,7 @@ void job_control_park(Kernel& kernel, bool early_continue)
     auto& claim = native::file_io::requests[process.thread_index(thread_of(kernel, member, writer))];
     for (const bool early : {true, false})
     {
-        native::file_io::publish(claim, {member, writer});
+        native::file_io::publish(claim, {member, writer}, process.thread_index(thread_of(kernel, member, writer)));
         claim.writer = 1;
         CHECK(native::file_io::acquire(scheduler, claim) && claim.owns);
         enter(kernel, member, member, linux_read, fds[1], read_at, 1);

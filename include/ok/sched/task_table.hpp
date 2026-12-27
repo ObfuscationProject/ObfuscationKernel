@@ -106,7 +106,7 @@ struct ExitRequest
 using TaskLock = smp::RankedSpinLock<smp::LockRank::task>;
 using TaskTableLock = smp::RankedSpinLock<smp::LockRank::task_table>;
 
-template <typename Pcb>
+template <typename Pcb, bool External = false>
 struct BasicProcessSlot
 {
     TaskLock task{};
@@ -143,7 +143,45 @@ struct BasicProcessSlot
     GroupTransition transition{GroupTransition::none};
     u32 transition_tid{};
     ExitRequest exit_request{};
-    Pcb pcb{};
+    std::conditional_t<External, Pcb*, Pcb> pcb{};
+    void* storage{};
+    void (*retire)(void*, u16, Pcb*){};
+
+    Pcb& block()
+    {
+        if constexpr (External)
+        {
+            return *pcb;
+        }
+        else
+        {
+            return pcb;
+        }
+    }
+
+    const Pcb& block() const
+    {
+        if constexpr (External)
+        {
+            return *pcb;
+        }
+        else
+        {
+            return pcb;
+        }
+    }
+
+    void reclaim()
+    {
+        if constexpr (External)
+        {
+            if (pcb)
+            {
+                retire(storage, number, pcb);
+                pcb = nullptr;
+            }
+        }
+    }
 
     [[nodiscard]] ProcessLifecycle state() const
     {
@@ -268,7 +306,7 @@ public:
 
     [[nodiscard]] auto* get() const
     {
-        return slot_ ? &slot_->pcb : nullptr;
+        return slot_ ? &slot_->block() : nullptr;
     }
 
     [[nodiscard]] auto* operator->() const
@@ -304,6 +342,7 @@ public:
     // Caller holds the slot's task lock and no pin remains.
     static void free_locked(Slot& slot)
     {
+        slot.reclaim();
         slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::free), std::memory_order_release);
         slot.pid.store(0, std::memory_order_release);
         if (slot.directory)
@@ -446,12 +485,12 @@ public:
 
         Pcb& operator*() const
         {
-            return slot_[*remaining_].pcb;
+            return slot_[*remaining_].block();
         }
 
         Pcb* operator->() const
         {
-            return &slot_[*remaining_].pcb;
+            return &slot_[*remaining_].block();
         }
 
         Iterator& operator++()
@@ -504,7 +543,7 @@ public:
 
     [[nodiscard]] Pcb* at(usize slot) const
     {
-        return slot < count_ && slots_[slot].visible() ? &slots_[slot].pcb : nullptr;
+        return slot < count_ && slots_[slot].visible() ? &slots_[slot].block() : nullptr;
     }
 
     [[nodiscard]] usize size() const

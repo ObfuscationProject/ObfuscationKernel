@@ -5,6 +5,8 @@
 #include "ok/core/types.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
+#include "ok/memory/task_runs.hpp"
+#include "ok/sched/children.hpp"
 #include "ok/sched/console_control.hpp"
 #include "ok/sched/console_input.hpp"
 #include "ok/sched/deadline.hpp"
@@ -738,7 +740,8 @@ private:
     bool has_execed_{}; // Successful image replacement since this process was forked.
     SignalState signals_{};
     ProcessResources resources_{};
-    StaticVector<ProcessId, max_process_children> children_{};
+    Status append_child(ProcessId child);
+    ChildLinks<max_process_children>::List children_{};
     i32 exit_code_{0};
     u8 termination_signal_{0};
     JobControlState job_{}; // Only the scheduler stops or continues a process.
@@ -778,7 +781,7 @@ private:
     std::array<ThreadControlBlock, max_threads_per_process> threads_{};
 };
 
-using ProcessSlot = BasicProcessSlot<ProcessControlBlock>;
+using ProcessSlot = BasicProcessSlot<ProcessControlBlock, true>;
 using ProcessPin = BasicProcessPin<ProcessSlot>;
 using ProcessRange = BasicProcessRange<ProcessSlot, ProcessControlBlock>;
 using ConstProcessRange = BasicProcessRange<const ProcessSlot, const ProcessControlBlock>;
@@ -989,7 +992,28 @@ class SchedulerState
 
 protected:
     SchedulerState();
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    ~SchedulerState();
+#else
     ~SchedulerState() = default;
+#endif
+public:
+    using ProcessRows = memory::OwnerRows<max_processes>;
+    Status bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve = 32);
+
+    ProcessRows& process_fields()
+    {
+        return fields_;
+    }
+
+    using PrepareFields = Status (*)(uptr, usize);
+
+    void set_process_fields(PrepareFields prepare)
+    {
+        prepare_fields_ = prepare;
+    }
+
+protected:
     Result<ProcessId> dispatch_selected(smp::CpuId cpu, Result<ProcessId> next, ThreadId requested = 0);
 
 public:
@@ -1902,7 +1926,7 @@ public:
     // The PCB of the slot a thread index falls in, whatever its lifecycle.
     [[nodiscard]] ProcessControlBlock& slot_process(u32 index)
     {
-        return slots_[index / max_threads_per_process].pcb;
+        return slots_[index / max_threads_per_process].block();
     }
 
     // A thread's handle; invalid for a TCB outside the slot table.
@@ -2324,7 +2348,7 @@ public:
     [[nodiscard]] const ProcessControlBlock* visible_process(ProcessId pid) const
     {
         const auto* slot = visible_slot(pid);
-        return slot ? &slot->pcb : nullptr;
+        return slot ? &slot->block() : nullptr;
     }
 
     [[nodiscard]] ProcessLifecycle lifecycle_of(ProcessId pid) const
@@ -2407,7 +2431,7 @@ private:
 
     [[nodiscard]] bool in_table(const ProcessControlBlock& process) const
     {
-        return process.process_slot_ < slots_.size() && &slots_[process.process_slot_].pcb == &process;
+        return process.process_slot_ < slots_.size() && slots_[process.process_slot_].pcb == &process;
     }
 
     void install_thread(ProcessControlBlock& process, ThreadControlBlock& slot, const ThreadControlBlock& created);
@@ -2655,6 +2679,15 @@ private:
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
     mutable TaskTableLock task_table_{};
+    ChildLinks<max_process_children> children_{};
+    memory::TaskRuns process_runs_{};
+    bool frame_backed_{};
+    ProcessRows fields_{};
+    PrepareFields prepare_fields_{};
+    usize field_count_{};
+    smp::SpinLock fields_lock_{};
+    Status allocate_block(ProcessSlot& slot, ProcessId pid, std::string_view name);
+    void release_block(u16 slot, ProcessControlBlock* block);
     TaskDirectory directory_{};
     TaskBits<max_processes> staged_forks_{};
 
@@ -2707,7 +2740,7 @@ private:
 
     ThreadControlBlock& indexed_thread(u32 index)
     {
-        return slots_[index / max_threads_per_process].pcb.thread_slot(index % max_threads_per_process);
+        return slots_[index / max_threads_per_process].block().thread_slot(index % max_threads_per_process);
     }
 
     DeadlineWord earliest_{~u64{0}};

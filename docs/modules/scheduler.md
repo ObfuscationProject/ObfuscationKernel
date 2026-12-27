@@ -94,25 +94,19 @@ tests are not hardware preemption or SMP evidence.
 
 ## Task storage
 
-Processes and threads live in fixed slots (`include/ok/sched/task_table.hpp`,
-smp-scaling WP2). Nothing moves or compacts, so a PCB or TCB pointer stays
-valid memory for the scheduler's lifetime; what it names is checked by id.
+Only the anchors in `include/ok/sched/task_table.hpp` are permanent.
+A PCB and its eight TCBs stay at one address from preparation through last
+unpin. Their address can change when a slot is reused.
 
-- 64 `ProcessSlot`s. Each holds the slot's `task` lock, the `pid` and
-  `lifecycle` words that any CPU may load (free, embryo, live, exiting, zombie,
-  reaped), a pin count, the per-thread affinity words (`thread_affinity`, the
-  sched_setaffinity masks) and the PCB. Allocation walks forward from the last
-  allocated slot, so slot order follows creation order until it wraps. It
-  claims a slot (embryo), builds the PCB in place and publishes the pid,
-  holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
-  `publish_slot` and `release_slot`, which the task-table model drives as
-  well). A free slot that still counts a pin is never claimed; it counts
-  `pin_asserts`. Two atomic 32-bit words index occupied slots. Publication
-  sets the bit before exposing the pid. Freeing clears it after the last pin.
-  Lookups and policy walks visit the set bits in slot order and recheck the
-  slot identity or lifecycle. `find(pid)` requires the kernel lock or the
-  task table (`check_lookup`). Other callers use `pin(pid)`. The
-  `SchedulerPolicy` concept takes the [live, zombie] range from `processes()`.
+- 64 `ProcessSlot` anchors hold the task lock, identity, lifecycle, pins,
+  group transition state and placement and affinity mirrors. A next-fit
+  bitmap reserves an embryo before allocation. The PCB and the process's
+  private runtime fields occupy a charged direct-map run. Failed preparation
+  returns the run and slot before the PID can become visible.
+- Publication takes the task table and task locks in that order. Indexed
+  lookups validate the identity and lifecycle. `find(pid)` needs the kernel
+  or table lock unless the caller owns the CPU slot. Other callers use a
+  pin. Scheduling policies iterate visible processes in slot order.
 - `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
   marks the slot reaped and frees it at once when no pin is held; otherwise
   the last unpin frees it. A reaped slot is invisible to lookups but keeps
@@ -169,9 +163,10 @@ reuse, pins against reap, exited-slot iteration).
 
 ## Per-CPU run queues
 
-`SchedulerState` owns one `CpuRunQueue` per CPU (`include/ok/sched/run_queue.hpp`):
-a bounded queue of `ThreadHandle{index, tid}` entries, never PCB/TCB addresses
-(see Task storage above). Each queue has its own `run_queue` lock (rank 56, a
+`SchedulerState` owns one `ActiveRunQueue` per CPU. It links nodes in
+the queued TCBs. Removal under the queue lock detaches the node before the
+TCB can be recycled. Picks carry only a checked handle across unlock.
+Each queue has its own `run_queue` lock (rank 56, a
 `RankedSpinLock` on every profile so that the exported layout is one),
 selected at build time through `SchedulerRunQueue` and constrained by the
 `RunQueue` concept; every queue operation takes only that lock, so no path
@@ -208,7 +203,7 @@ The queue check consumes no entry or probe. One chunk can take longer.
 The normal end of the step requeues the caller. A new pick continues its
 saved cursor before another trap decode or return to user mode.
 
-Each thread slot has one request with its original counted description,
+Each process allocation includes one request per thread slot with its original counted description,
 arguments, vector descriptors, byte and vector progress, append decision
 and any wait ticket. Buffer contents are copied a chunk at a time. A
 sibling's close or dup2 cannot redirect the transfer. Conflicting writers

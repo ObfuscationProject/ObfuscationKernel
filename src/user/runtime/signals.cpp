@@ -788,7 +788,7 @@ bool private_signal_decode(const hw::UserFrame& current, Read&& read, PrivateSig
 }
 #endif
 using PrivateSignalView = SignalPendingView<PrivateSignalQueue, PrivateProcessQueue>;
-std::array<PrivateSignalActions, sched::max_processes> private_signal_actions{};
+ProcessTable<PrivateSignalActions> private_signal_actions{};
 memory::LeaseTable<PrivateSignalQueue> private_signal_queues{};
 memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks{};
 
@@ -808,6 +808,9 @@ PrivateSignalActions* private_signal_find(sched::ProcessId pid)
         {
             return &private_signal_actions[*slot];
         }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+        return nullptr;
+#endif
     }
     for (auto& entry : private_signal_actions)
     {
@@ -842,6 +845,9 @@ static PrivateSignalActions* claim_signal_owner(Kernel& kernel, const sched::Pro
     {
         return claim(private_signal_actions[slot]);
     }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    return nullptr;
+#endif
     for (auto& entry : private_signal_actions)
     {
         if ((!entry.pid || !kernel.scheduler().visible_process(entry.pid)) && entry.epoch != ~u64{0})
@@ -925,18 +931,14 @@ void private_signal_retire(sched::ProcessId pid)
     const SignalHold hold;
     private_timer_retire(pid);
     private_jobctl_retire(pid);
-    for (auto& entry : private_signal_actions)
+    if (auto* entry = private_signal_find(pid))
     {
-        if (entry.pid == pid)
-        {
-            entry.shared.retire();
-            entry.pid = 0;
-            entry.table = {};
-            entry.group_kill = false;
-            entry.deferred_fatal = 0;
-            entry.lineage = {};
-            return;
-        }
+        entry->shared.retire();
+        entry->pid = 0;
+        entry->table = {};
+        entry->group_kill = false;
+        entry->deferred_fatal = 0;
+        entry->lineage = {};
     }
 }
 

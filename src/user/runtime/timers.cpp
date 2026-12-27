@@ -49,8 +49,23 @@ struct ProcessTimers
     std::array<PosixTimer, posix_timers_per_process> posix{};
 };
 
-constinit std::array<ProcessTimers, sched::max_processes> process_timers{};
+constinit ProcessTable<ProcessTimers> process_timers{};
 constinit PrivateTimerCounters timer_counters{};
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+}
+
+void bind_timer_fields(sched::SchedulerState::ProcessRows& rows)
+{
+    process_timers.bind(rows);
+}
+
+void construct_timer_fields(uptr address)
+{
+    process_timers.construct(address);
+}
+namespace
+{
+#endif
 
 // Indexed by process slot with a stored pid check; an entry made without the
 // runtime kernel is found by its pid.
@@ -66,6 +81,9 @@ ProcessTimers* find_timers(sched::ProcessId pid)
         {
             return &process_timers[*slot];
         }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+        return nullptr;
+#endif
     }
     for (auto& entry : process_timers)
     {
@@ -93,6 +111,9 @@ ProcessTimers* acquire_timers(sched::ProcessId pid)
             process_timers[*slot].pid = pid;
             return &process_timers[*slot];
         }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+        return nullptr;
+#endif
     }
     for (auto& entry : process_timers)
     {
@@ -396,7 +417,16 @@ void schedule_timers(const ProcessTimers& timers)
     {
         return;
     }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    const auto slot = runtime_kernel->scheduler().slot_of(timers.pid);
+    if (!slot)
+    {
+        return;
+    }
+    const auto index = *slot;
+#else
     const auto index = static_cast<usize>(&timers - process_timers.data());
+#endif
     bool review = false;
     const auto deadline = timers_next(timers, review);
     timer_reviews.set(index, review);
@@ -419,8 +449,9 @@ bool service_timers(Kernel& kernel, ProcessTimers& timers, u64 now)
     auto* process = kernel.scheduler().find(timers.pid);
     if (!process || process->departed())
     {
-        timers = {};
+        timers = {.pid = timers.pid};
         schedule_timers(timers);
+        timers.pid = 0;
         return false;
     }
     service_real(kernel, *process, timers, now);
@@ -1060,8 +1091,9 @@ void private_timer_retire(sched::ProcessId pid)
 {
     if (auto* timers = find_timers(pid))
     {
-        *timers = {};
+        *timers = {.pid = timers->pid};
         schedule_timers(*timers);
+        timers->pid = 0;
     }
 }
 

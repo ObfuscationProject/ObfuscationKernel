@@ -290,7 +290,7 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     resources_ = {};
     threads_ = {};
     live_mask_ = record_mask_ = live_count_ = record_count_ = 0;
-    children_ = {};
+    children_.clear();
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
@@ -380,12 +380,17 @@ const ThreadControlBlock* ProcessControlBlock::main_thread() const
     return nullptr;
 }
 
-Status ProcessControlBlock::add_child(ProcessId child)
+Status ProcessControlBlock::append_child(ProcessId child)
 {
 #ifdef OK_SCHEDULER_WAIT_MODEL
     extern void observe_child_link(ProcessId);
     observe_child_link(child);
 #endif
+    return children_.push_back(child);
+}
+
+Status ProcessControlBlock::add_child(ProcessId child)
+{
     for (const auto pid : children_)
     {
         if (pid == child)
@@ -393,17 +398,19 @@ Status ProcessControlBlock::add_child(ProcessId child)
             return Status::already_exists("child process already linked");
         }
     }
-    return children_.push_back(child);
+    return append_child(child);
 }
 
 Status ProcessControlBlock::remove_child(ProcessId child)
 {
-    for (usize i = 0; i < children_.size(); ++i)
+    usize i = 0;
+    for (auto id : children_)
     {
-        if (children_[i] == child)
+        if (id == child)
         {
             return children_.erase_at(i);
         }
+        ++i;
     }
     return Status::not_found("child process not linked");
 }

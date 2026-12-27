@@ -274,6 +274,16 @@ Status Kernel::boot(KernelConfig config)
     }
     if (memory_.objects().initialized())
     {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+        if (auto status = user::native::bind_process_columns(*this); !status)
+        {
+            return status;
+        }
+#endif
+        if (auto status = scheduler_.bind_process_frames(memory_.frames(), memory_.frames().free_frames()); !status)
+        {
+            return status;
+        }
         if (auto status = native_tcp_.endpoints().attach_storage(memory_.objects()); !status)
         {
             return status;

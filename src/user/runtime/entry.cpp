@@ -22,6 +22,16 @@ SharedNativeCapture<lu::configured_native_profile()> shared_capture{entry_stacks
 #if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
 memory::TaskRuns stack_runs;
 
+void process_columns(auto visit)
+{
+    visit(file_io::requests.rows);
+    visit(lock_waits.rows);
+#ifdef OK_PRIVATE_POLL_MASK
+    visit(private_signal_actions);
+    visit(jobctl_owed);
+#endif
+}
+
 void lease_fields(auto visit)
 {
     syscall_origins.fields(visit);
@@ -81,6 +91,38 @@ Status start_stacks(Kernel&)
 #endif
 } // namespace
 
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+Status bind_process_columns(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    auto& frames = kernel.memory().frames();
+    if (auto status = quarantined_spaces.bind(frames); !status)
+    {
+        return status;
+    }
+    auto& rows = scheduler.process_fields();
+    process_columns([&](auto& field) { field.bind(rows); });
+#ifdef OK_PRIVATE_POLL_MASK
+    bind_timer_fields(rows);
+#endif
+    scheduler.set_process_fields(
+        [](uptr base, usize owners) -> Status
+        {
+            if (auto status = prepare_retirement(owners); !status)
+            {
+                return status;
+            }
+            process_columns([&](auto& field) { field.construct(base); });
+#ifdef OK_PRIVATE_POLL_MASK
+            construct_timer_fields(base);
+#endif
+            return {};
+        }
+    );
+    return {};
+}
+#endif
+
 constinit std::array<EntryCpu, smp::max_cpus> entry_cpus{};
 
 void count_entry(std::atomic<uptr> EntryCpu::* counter)
@@ -127,8 +169,7 @@ usize file_request_count()
 Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, bool& complete)
 {
     const file_io::Lock::Guard guard(file_io::lock);
-    for (auto& request :
-         std::span{file_io::requests}.subspan(process.thread_index(process.leader()), sched::max_threads_per_process))
+    for (auto& request : file_io::requests.block(process.process_slot()))
     {
         if (request.caller.pid == process.pid() && request.admitted)
         {
@@ -160,8 +201,7 @@ void cancel_file_requests(Kernel& kernel, sched::ProcessId pid)
     }
     file_io::end_drain(scheduler, *process);
     file_io::stops[process->process_slot()].store(0, std::memory_order_release);
-    for (auto& request :
-         std::span{file_io::requests}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
+    for (auto& request : file_io::requests.block(process->process_slot()))
     {
         if (request.caller.pid != pid)
         {

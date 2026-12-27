@@ -19,6 +19,8 @@ bool jobctl_stop_decided(const sched::ProcessControlBlock& process)
 }
 
 #ifdef OK_PRIVATE_POLL_MASK
+ProcessTable<OwedKernelSignals> jobctl_owed{};
+
 namespace
 {
 using JobActions = SignalActionCodec<private_signal_profile>;
@@ -110,17 +112,18 @@ bool jobctl_live(const sched::ThreadControlBlock& thread)
 
 // Kernel signals a Linux handler could not take yet (timers.cpp pattern).
 // Bit n is signal n in the recipient's numbering; every kernel signal is < 32.
-struct OwedKernelSignals
-{
-    sched::ProcessId pid{};
-    u64 epoch{};
-    u32 bits{};
-};
-
-std::array<OwedKernelSignals, sched::max_processes> jobctl_owed{};
-
 OwedKernelSignals* jobctl_owed_find(sched::ProcessId pid)
 {
+    if (runtime_kernel)
+    {
+        auto index = runtime_kernel->scheduler().slot_of(pid);
+        if (!index)
+        {
+            return nullptr;
+        }
+        auto& entry = jobctl_owed[*index];
+        return entry.pid == pid && entry.bits ? &entry : nullptr;
+    }
     for (auto& entry : jobctl_owed)
     {
         if (entry.pid == pid && entry.bits)
@@ -145,6 +148,16 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
             return true;
         }
         *entry = {};
+    }
+    if (runtime_kernel)
+    {
+        auto index = runtime_kernel->scheduler().slot_of(state.pid);
+        if (!index)
+        {
+            return false;
+        }
+        jobctl_owed[*index] = {state.pid, state.epoch, u32{1} << signal};
+        return true;
     }
     for (auto& entry : jobctl_owed)
     {
@@ -373,7 +386,7 @@ void jobctl_orphan_pass(
         return;
     }
     const auto group = exited->process_group_id(), session = exited->session_id();
-    std::array<sched::ProcessId, sched::max_process_children + 1> groups{};
+    std::array<u32, sched::max_process_children + 1> groups{};
     usize count{};
     const auto consider = [&](sched::ProcessId candidate, sched::ProcessId ignored)
     {
@@ -889,7 +902,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
     // The group is enumerated and signalled under the task table (spec 4.7).
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
     // Snapshot PIDs only; each send may change the process table.
-    std::array<sched::ProcessId, sched::max_processes> targets{};
+    std::array<u32, sched::max_processes> targets{};
     usize count = 0;
     for (const auto& process : kernel.scheduler().processes())
     {
@@ -899,7 +912,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
         }
     }
     KernelGroupSignal result{};
-    result.matched = static_cast<u8>(count);
+    result.matched = static_cast<u32>(count);
     for (usize i = 0; i < count; ++i)
     {
         switch (send_kernel_process_signal(kernel, targets[i], signal))
@@ -967,12 +980,9 @@ bool private_jobctl_service(Kernel& kernel)
 
 void private_jobctl_retire(sched::ProcessId pid)
 {
-    for (auto& entry : jobctl_owed)
+    if (auto* entry = jobctl_owed_find(pid))
     {
-        if (entry.pid == pid)
-        {
-            entry = {};
-        }
+        *entry = {};
     }
 }
 

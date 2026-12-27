@@ -315,7 +315,7 @@ i64 desktop_vector_io(
     return result;
 }
 
-constinit std::array<LockWait, sched::max_thread_slots> lock_waits{};
+constinit ThreadTable<LockWait> lock_waits{};
 
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
@@ -338,8 +338,7 @@ void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid
     {
         return;
     }
-    for (auto& slot :
-         std::span{lock_waits}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
+    for (auto& slot : lock_waits.block(process->process_slot()))
     {
         if (slot.ticket.owner == pid && (!tid || slot.ticket.thread == tid))
         {

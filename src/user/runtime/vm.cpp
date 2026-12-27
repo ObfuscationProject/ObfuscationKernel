@@ -39,7 +39,7 @@ Status memory_preparation = Status::not_initialized("native memory not prepared 
 bool memory_preparation_attempted{};
 } // namespace
 #endif
-std::array<QuarantinedSpace, space_quarantine_slots + shm_quarantine_slots> quarantined_spaces{};
+RetirementRows quarantined_spaces{};
 constinit smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock{};
 constinit std::atomic<u32> quarantine_live{};
 
@@ -54,24 +54,23 @@ void count_live(bool add)
 }
 } // namespace
 
+Status prepare_retirement(usize owners)
+{
+    const RetireGuard guard(mm_retire_lock);
+    return quarantined_spaces.provision(2 * owners + 1);
+}
+
 QuarantinedSpace* reserve_quarantine()
 {
     const RetireGuard guard(mm_retire_lock);
-    for (auto& saved : quarantined_spaces)
-    {
-        if (!saved.used && !saved.reserved && !saved.busy)
-        {
-            saved.reserved = true;
-            return &saved;
-        }
-    }
-    return nullptr;
+    return quarantined_spaces.reserve();
 }
 
 void cancel_quarantine(QuarantinedSpace& saved)
 {
     const RetireGuard guard(mm_retire_lock);
     saved.reserved = false;
+    quarantined_spaces.recycle(saved);
 }
 
 void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, bool table_retired, bool pin_complete)
@@ -108,6 +107,10 @@ void unclaim_quarantine(QuarantinedSpace& saved)
 {
     const RetireGuard guard(mm_retire_lock);
     saved.busy = false;
+    if (!saved.used && !saved.reserved)
+    {
+        quarantined_spaces.recycle(saved);
+    }
 }
 
 void set_quarantine_state(QuarantinedSpace& saved, bool table_retired, bool pin_complete)
@@ -280,7 +283,9 @@ Status activate_pool([[maybe_unused]] Kernel* kernel)
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects()
 {
-    std::array<memory::ObjectHandle, sched::max_processes> handles{};
+    constexpr usize samples = 64;
+    constexpr usize sample_pages = (samples + PollObjects::slots_per_page - 1) / PollObjects::slots_per_page;
+    std::array<memory::ObjectHandle, samples> handles{};
     usize count{};
     Status result{};
     const auto users_before = page_pool.user_count();
@@ -312,7 +317,7 @@ Status check_runtime_objects()
         record.pid = static_cast<sched::ProcessId>(count + 1);
         record.fds.back().fd = static_cast<i32>(count + 117);
     }
-    if (result)
+    if (result && samples == sched::max_processes)
     {
         auto excess = poll_objects.create();
         if (excess)
@@ -324,7 +329,10 @@ Status check_runtime_objects()
         {
             result = excess.status();
         }
-        if (page_pool.object_count() != objects_before + poll_object_pages || page_pool.user_count() != users_before)
+    }
+    if (result)
+    {
+        if (page_pool.object_count() != objects_before + sample_pages || page_pool.user_count() != users_before)
         {
             result = Status::fault("kernel object page accounting failed");
         }
@@ -362,7 +370,7 @@ Status check_runtime_objects()
     emit(" records=");
     emit_number(count);
     emit(" pages=");
-    emit_number(poll_object_pages);
+    emit_number(sample_pages);
     emit(" slots_per_page=");
     emit_number(PollObjects::slots_per_page);
     emit(" remaining=");
@@ -526,28 +534,21 @@ constexpr smp::LockRank shm_rank{21};
 static_assert(smp::LockRank::block_request < shm_rank && shm_rank < smp::LockRank::mm);
 using ShmGate = smp::ServingGate<shm_rank>;
 constinit ShmGate shm_gate{};
-constinit std::array<sched::ProcessResources*, sched::max_processes> shm_owners{};
+constinit sched::ProcessResources* shm_owners{};
 constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
 
 Status remember_shm(sched::ProcessResources& resources)
 {
-    sched::ProcessResources** empty{};
-    for (auto& owner : shm_owners)
+    if (!resources.shm_previous)
     {
-        if (owner == &resources)
+        if (shm_owners)
         {
-            return {};
+            shm_owners->shm_previous = &resources.shm_next;
         }
-        if (!owner)
-        {
-            empty = &owner;
-        }
+        resources.shm_next = shm_owners;
+        resources.shm_previous = &shm_owners;
+        shm_owners = &resources;
     }
-    if (!empty)
-    {
-        return Status::no_memory("shared memory process table is full");
-    }
-    *empty = &resources;
     return {};
 }
 } // namespace
@@ -560,12 +561,15 @@ void release_address_space(sched::ProcessResources& resources)
         runtime_failure = mappings.status();
         return;
     }
-    for (auto& owner : shm_owners)
+    if (resources.shm_previous)
     {
-        if (owner == &resources)
+        *resources.shm_previous = resources.shm_next;
+        if (resources.shm_next)
         {
-            owner = nullptr;
+            resources.shm_next->shm_previous = resources.shm_previous;
         }
+        resources.shm_next = nullptr;
+        resources.shm_previous = nullptr;
     }
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     auto space = resources.native_space;
@@ -765,24 +769,27 @@ Status retry_quarantined_retirement()
         return result;
     }
     // Pop one retired slot at a time under the lock; finish it outside.
-    std::array<QuarantinedSpace*, std::tuple_size_v<decltype(quarantined_spaces)>> claimed{};
-    usize count{};
-    while (count < claimed.size())
+    QuarantinedSpace* claimed{};
+    auto remaining = quarantine_live.load(std::memory_order_relaxed);
+    while (remaining--)
     {
         auto* saved = claim_quarantine({}, true);
         if (!saved)
         {
             break;
         }
-        claimed[count++] = saved;
+        saved->retry_next = claimed;
+        claimed = saved;
         if (auto status = finish_quarantine(*saved); !status && result)
         {
             result = status;
         }
     }
-    for (usize index = 0; index < count; ++index)
+    while (claimed)
     {
-        unclaim_quarantine(*claimed[index]);
+        auto* row = claimed;
+        claimed = row->retry_next;
+        unclaim_quarantine(*row);
     }
     if (!result)
     {
@@ -1903,31 +1910,38 @@ Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size)
     {
         return status;
     }
-    std::array<ShmRevocation, sched::max_processes> changes{};
     Status status{};
-    for (usize i = 0; status && i < shm_owners.size(); ++i)
+    for (auto* owner = shm_owners; status && owner; owner = owner->shm_next)
     {
-        if (auto* owner = shm_owners[i])
+        ShmRevocation change{};
+        status = revoke_shm(*owner, handle.slot, first, change);
+        if (change.saved)
         {
-            status = revoke_shm(*owner, handle.slot, first, changes[i]);
+            owner->shm_rollback = change.saved;
+            change.saved->saved_space = change.space;
+            change.saved->saved_translations = change.translations;
         }
     }
-    for (auto& change : changes)
+    for (auto* owner = shm_owners; status && owner; owner = owner->shm_next)
     {
-        if (status && change.saved)
+        if (auto* saved = static_cast<QuarantinedSpace*>(owner->shm_rollback))
         {
-            status = change.drop_aliases();
+            status = ShmRevocation{saved}.drop_aliases();
         }
     }
     if (status)
     {
         status = files.resize(handle, size);
     }
-    for (usize i = 0; i < shm_owners.size(); ++i)
+    for (auto* owner = shm_owners; owner; owner = owner->shm_next)
     {
-        auto* owner = shm_owners[i];
-        auto& change = changes[i];
-        if (owner && (status || change.saved))
+        ShmRevocation change{};
+        if (auto* saved = static_cast<QuarantinedSpace*>(owner->shm_rollback))
+        {
+            change = {saved, saved->saved_space, saved->saved_translations};
+            owner->shm_rollback = nullptr;
+        }
+        if (status || change.saved)
         {
             const sched::AddressSpaceGate::Hold hold(owner->mm);
             if (!status)

@@ -36,7 +36,7 @@ struct ChildExitLifecycle
         sched::ProcessId from{}, to{};
         u64 from_epoch{}, to_epoch{};
         sched::ThreadId to_tid{};
-        StaticVector<sched::ProcessId, sched::max_process_children> live_children{};
+        StaticVector<u32, sched::max_process_children> live_children{};
     };
     enum class Notification : u8
     {

@@ -17,6 +17,7 @@
 namespace
 {
 long live_pages = 0;
+bool refuse{};
 
 } // namespace
 
@@ -24,6 +25,10 @@ namespace ok::arch::execution
 {
 Result<uptr> allocate_table_pages(usize pages, usize)
 {
+    if (refuse)
+    {
+        return Status::no_memory("mock refusal");
+    }
     void* run = std::aligned_alloc(page_size, pages * page_size);
     if (!run)
     {
@@ -88,6 +93,42 @@ using ok::arch::execution::PageMapping;
 using ok::arch::execution::user_begin;
 
 namespace hw = ok::arch::execution;
+
+int stable_chunks()
+{
+    hw::SpaceTable<Space, 2065> table;
+    auto first = table.acquire();
+    CHECK(first && table.pages() == 1 && table.capacity() < 2065);
+    auto* anchor = first.value();
+    table.publish(*anchor, 1);
+    const auto handle = table.handle(*anchor);
+    while (table.live() < table.capacity())
+    {
+        CHECK(table.acquire());
+    }
+    refuse = true;
+    CHECK(!table.acquire() && table.find(handle) == &anchor->space);
+    refuse = false;
+    while (table.live() < 2065)
+    {
+        CHECK(table.acquire());
+    }
+    CHECK(!table.acquire() && table.find(handle) == &anchor->space);
+    CHECK(table.release(anchor->space));
+    CHECK(table.acquire().value() == anchor && !table.find(handle));
+    usize count{};
+    table.each(
+        [&](Space& space, uptr)
+        {
+            if (table.release(space))
+            {
+                ++count;
+            }
+        }
+    );
+    CHECK(count == 2065 && table.release_idle() && !live_pages);
+    return 0;
+}
 
 int device_keys()
 {
@@ -491,6 +532,10 @@ int refusal()
 
 int main()
 {
+    if (stable_chunks())
+    {
+        return 1;
+    }
     if (exercise<ok::arch::execution::SpaceTable<Space>>(false))
     {
         return 1;

@@ -13,6 +13,23 @@ its address-space handle and page ownership list belong to the same process.
 The native runtime must release physical backing and destroy the hardware space
 before reaping. Reaping a process that still owns native pages returns `busy`.
 
+The scheduler allocates one process block before publishing the PID.
+The kernel binds native signal actions, owed signals, timers, file requests
+and record lock waits to this run. The last pin returns it after reap.
+The rescue task manager samples CPU use for up to 64 processes per view.
+Standalone hosted fixtures can supply their own flat runtime tables.
+
+Parent lists use a shared pool with room for both sides of adoption. The
+scheduler validates child identities and duplicate links before changing
+parents. The native group-signal results use 32-bit counters.
+
+Fixed address-space registries acquire stable pages as slots fill. A free
+list supplies vacant entries and an active list drives visits. Idle shutdown
+returns those pages. Retirement records grow in charged batches before
+process publication and stay available for retries. A shrink walks registered
+SHM owners, keeping each rollback directory in its reserved record. No array
+of per-process rollback records is needed on the kernel stack.
+
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
 keeping descriptor flags and tables independent. An occupancy mask tracks

@@ -52,6 +52,7 @@ struct Creation
 struct Request
 {
     sched::ThreadRef caller{};
+    u32 index{};
     i32 fd{};
     u16 description{sched::invalid_description};
     u64 writer{};
@@ -84,7 +85,7 @@ struct Request
     }
 };
 
-inline constinit std::array<Request, sched::max_thread_slots> requests{};
+inline constinit ThreadTable<Request> requests{};
 using Lock = smp::FineLock<smp::LockRank{47}>;
 inline constinit Lock lock{};
 inline constinit Request* owners{};
@@ -109,13 +110,14 @@ inline void end_drain(sched::SchedulerState& scheduler, const sched::ProcessCont
 
 inline auto& stop_signal(const Request& request)
 {
-    return stops[(&request - requests.data()) / sched::max_threads_per_process];
+    return stops[request.index / sched::max_threads_per_process];
 }
 
-inline void publish(Request& request, sched::ThreadRef caller)
+inline void publish(Request& request, sched::ThreadRef caller, u32 index)
 {
     request.caller = caller;
-    active[&request - requests.data()].store(1, std::memory_order_release);
+    request.index = index;
+    active[request.index].store(1, std::memory_order_release);
 }
 
 inline Status wait_for(sched::SchedulerState& scheduler, Request& owner, sched::WaitTicket& ticket)
@@ -231,8 +233,9 @@ inline void drop_claims(sched::SchedulerState& scheduler, Request& request)
 
 inline void unpublish(Request& request)
 {
+    auto index = request.index;
     request = {};
-    active[&request - requests.data()].store(0, std::memory_order_release);
+    active[index].store(0, std::memory_order_release);
 }
 
 inline void release(sched::SchedulerState& scheduler, Request& request)
@@ -606,7 +609,7 @@ i64 begin(
     {
         return error(status);
     }
-    publish(request, {process.pid(), thread->tid});
+    publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
     request.description = pin.id();
     request.fd = fd;
     request.call = call;
@@ -707,7 +710,7 @@ struct FileCalls
         {
             return result;
         }
-        publish(request, {process.pid(), thread->tid});
+        publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
         if (!pending.create_from)
         {
             request.target_truncation(scheduler, size);
