@@ -177,6 +177,27 @@ CASES.update({
     'ds1338-wrap': (root(e500_rtc(ranges=(0, 0xffffffff, 0xfffff000, 0x10000))), NO_POWER),
 })
 
+CCSR = (0, 0xf, 0xe0000000, 0x10000)
+for name, window in {
+    'full': (0, 0xf, 0xe0001000, 0x10000),
+    'first-byte': (0x2fff, 0xf, 0xe0001000, 2),
+    'last-byte': (0x3013, 0xf, 0xe0005000, 8),
+    'interior': (0x3008, 0xf, 0xe0001000, 1),
+}.items():
+    for order, ranges in enumerate((CCSR + window, window + CCSR)):
+        CASES[f'ds1338-conflict-{name}-{order}'] = (root(e500_rtc(ranges=ranges)), NO_POWER)
+
+CASES.update({
+    'ds1338-consistent': (root(e500_rtc(ranges=(0x3008, 0xf, 0xe0003008, 1) + CCSR + CCSR)),
+                          NO_POWER + ' ds1338=0xe0003000'),
+    'ds1338-adjacent': (root(e500_rtc(ranges=CCSR + (0x3014, 0xf, 0xe0001000, 1))),
+                        NO_POWER + ' ds1338=0xe0003000'),
+    'ds1338-split': (root(e500_rtc(ranges=(0, 0xf, 0xe0000000, 0x3010, 0x3010, 0xf, 0xe0003010, 4))), NO_POWER),
+    'toy-conflict': (root(('bus', [('#address-cells', cells(2)), ('#size-cells', cells(2)),
+                                   ('ranges', cells(0, 0, 0, 0, 0, 0x20000000,
+                                                    0, 0x100d01ff, 0, 0x100d0000, 0, 1))], [toy()])), NO_POWER),
+})
+
 
 BOARDS = {
     'aarch64': ('aarch64-elf', 'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'cortex-a57', '-m', '512M'],

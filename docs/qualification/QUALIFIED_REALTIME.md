@@ -83,6 +83,10 @@ fallback. Discovery reads the clock once for its boot line and publishes
 nothing: the one-shot anchor is acquired where the other boards acquire it.
 Calling `read_epoch_source` before discovery refuses without touching the device.
 
+At each bus with nonempty `ranges`, one window must cover the entire block.
+Every window touching even one byte of the block must agree on its mapping.
+Reordering windows cannot select a different clock.
+
 - The `loongson,ls7a-rtc` node supplies a word-aligned `reg` in the virt I/O
   window (normally `0x100d0100`, length `0x100`). Direct `-kernel` boot
   leaves the LS7A calendar disabled. The kernel sets

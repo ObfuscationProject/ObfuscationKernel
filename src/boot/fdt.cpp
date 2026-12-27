@@ -1287,17 +1287,101 @@ private:
         return true;
     }
 
-    Result<u64> cells(usize offset, u32 count) const
+    Result<u64> cells(const std::byte* data, u32 count) const
     {
         if (count == 1)
         {
-            return u64{be32(blob_.data() + offset)};
+            return u64{be32(data)};
         }
         if (count == 2)
         {
-            return be64(blob_.data() + offset);
+            return be64(data);
         }
         return Status::unsupported("FDT address with more than two cells");
+    }
+
+    static bool intersects(PhysicalRange a, PhysicalRange b)
+    {
+        return a.size && b.size
+               && (a.address <= b.address ? b.address - a.address < a.size : a.address - b.address < b.size);
+    }
+
+    Result<u64> translate(
+        PhysicalRange reg,
+        std::span<const std::byte> ranges,
+        u32 child_cells,
+        u32 parent_cells,
+        u32 size_cells,
+        bool whole_block
+    ) const
+    {
+        if (child_cells > 2 || parent_cells > 2 || size_cells > 2)
+        {
+            return malformed();
+        }
+        if (ranges.empty())
+        {
+            return reg.address;
+        }
+        const usize entry = 4 * (child_cells + parent_cells + size_cells);
+        if (!entry || ranges.size() % entry)
+        {
+            return malformed();
+        }
+        bool found = false, covered = false;
+        u64 translated = 0;
+        for (usize offset = 0; offset < ranges.size(); offset += entry)
+        {
+            const auto* base = ranges.data() + offset;
+            auto child = cells(base, child_cells);
+            auto host = cells(base + 4 * child_cells, parent_cells);
+            auto length = cells(base + 4 * (child_cells + parent_cells), size_cells);
+            if (!child || !host || !length)
+            {
+                return Status::unsupported("FDT range with more than two cells");
+            }
+            const PhysicalRange window{child.value(), length.value()};
+            if (!intersects(reg, window))
+            {
+                continue;
+            }
+            if (!validate_range(window) || !validate_range({host.value(), window.size}))
+            {
+                return Status::overflow("FDT bus range wraps");
+            }
+            // Compare at the register base even for a window covering only the tail.
+            u64 candidate;
+            if (window.address > reg.address)
+            {
+                const u64 gap = window.address - reg.address;
+                if (host.value() < gap)
+                {
+                    return Status::invalid_argument("conflicting FDT bus ranges");
+                }
+                candidate = host.value() - gap;
+            }
+            else
+            {
+                const u64 delta = reg.address - window.address;
+                candidate = host.value() + delta;
+                covered |= reg.size <= window.size - delta;
+            }
+            if (!whole_block)
+            {
+                return candidate;
+            }
+            if (found && translated != candidate)
+            {
+                return Status::invalid_argument("conflicting FDT bus ranges");
+            }
+            translated = candidate;
+            found = true;
+        }
+        if (!covered)
+        {
+            return Status::invalid_argument("FDT register lies outside its bus ranges");
+        }
+        return translated;
     }
 
     Result<u64> register_address(usize index) const
@@ -1323,7 +1407,7 @@ private:
         {
             return malformed();
         }
-        auto address = cells(node.reg_offset, parent.address_cells);
+        auto address = cells(blob_.data() + node.reg_offset, parent.address_cells);
         if (!address)
         {
             return address.status();
@@ -1336,7 +1420,7 @@ private:
             {
                 return malformed();
             }
-            auto size = cells(node.reg_offset + 4 * parent.address_cells, parent.size_cells);
+            auto size = cells(blob_.data() + node.reg_offset + 4 * parent.address_cells, parent.size_cells);
             if (!size || size.value() < required || !validate_range({value, size.value()}))
             {
                 return Status::invalid_argument("invalid RTC register span");
@@ -1351,45 +1435,19 @@ private:
             {
                 return Status::unsupported("FDT bus without ranges cannot be translated");
             }
-            if (bus.address_cells > 2 || above.address_cells > 2 || bus.size_cells > 2)
+            auto translated = translate(
+                {value, span},
+                blob_.subspan(bus.ranges_offset, bus.ranges_size),
+                bus.address_cells,
+                above.address_cells,
+                bus.size_cells,
+                required != 0
+            );
+            if (!translated)
             {
-                return malformed();
+                return translated.status();
             }
-            if (!bus.ranges_size)
-            {
-                continue; // identity
-            }
-            const usize entry = 4 * (usize{bus.address_cells} + above.address_cells + bus.size_cells);
-            if (!entry || bus.ranges_size % entry)
-            {
-                return malformed();
-            }
-            bool found = false;
-            for (usize at_range = 0; at_range < bus.ranges_size && !found; at_range += entry)
-            {
-                const usize base = bus.ranges_offset + at_range;
-                auto child = cells(base, bus.address_cells);
-                auto host = cells(base + 4 * bus.address_cells, above.address_cells);
-                auto length = cells(base + 4 * (bus.address_cells + above.address_cells), bus.size_cells);
-                if (!child || !host || !length)
-                {
-                    return Status::unsupported("FDT range with more than two cells");
-                }
-                if (value >= child.value() && length.value() >= span && value - child.value() <= length.value() - span)
-                {
-                    if (!validate_range({host.value(), length.value()})
-                        || !validate_range({child.value(), length.value()}))
-                    {
-                        return Status::overflow("FDT bus range wraps");
-                    }
-                    value = host.value() + (value - child.value());
-                    found = true;
-                }
-            }
-            if (!found)
-            {
-                return Status::invalid_argument("FDT register lies outside its bus ranges");
-            }
+            value = translated.value();
         }
         return PhysicalRange{value, span};
     }
