@@ -52,6 +52,10 @@ constexpr usize read_chunk = 16;
 
 i64 result(const Status& status)
 {
+    if (status.code() == StatusCode::unsupported)
+    {
+        return -OK_EOPNOTSUPP;
+    }
     return status ? 0 : -static_cast<i64>(syscall::ErrnoMapper::errno_for(status));
 }
 
@@ -873,13 +877,9 @@ public:
 
     i64 read(ModuleFile& file, const ModuleCall& call, uptr address, usize size, u64&) override
     {
-        std::array<ok_window_event_v2, read_chunk> events{};
+        std::array<ok_window_event, read_chunk> events{};
         auto& connection = *static_cast<Connection*>(file.private_data);
-        const auto stride = [&]
-        {
-            const Guard guard(lock);
-            return connection.extended ? sizeof(ok_window_event_v2) : sizeof(ok_window_event);
-        }();
+        constexpr usize stride = sizeof(ok_window_event);
         const usize room = size / stride;
         if (!room)
         {
@@ -894,10 +894,6 @@ public:
         const auto count = [&]
         {
             const Guard guard(lock);
-            if (connection.extended != (stride == sizeof(ok_window_event_v2)))
-            {
-                return Result<usize>{Status::would_block("connection changed")};
-            }
             if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
                 && !connection.opened_by(call.pid, call.euid))
             {
@@ -911,19 +907,6 @@ public:
         }
         wake(); // A reader may have caught up with its input.
         const usize bytes = count.value() * stride;
-        if (stride == sizeof(ok_window_event))
-        {
-            // Pack the v1 prefixes forward in the same staging area.
-            auto data = std::as_writable_bytes(std::span{events});
-            for (usize i = 0; i < count.value(); ++i)
-            {
-                events[i].size = stride;
-                for (usize j = 0; j < stride; ++j)
-                {
-                    data[i * stride + j] = data[i * sizeof(ok_window_event_v2) + j];
-                }
-            }
-        }
         const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
         return copied ? static_cast<i64>(bytes) : result(copied);
     }

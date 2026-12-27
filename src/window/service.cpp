@@ -311,9 +311,9 @@ void unstack(Desktop& desktop, Window& window)
     --desktop.windows;
 }
 
-ok_window_event_v2 event_of(u32 type, u32 window)
+ok_window_event event_of(u32 type, u32 window)
 {
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     event.size = sizeof(event);
     event.type = type;
     event.window = window;
@@ -450,7 +450,7 @@ void Service::index_window(Window& window)
     block.focusable &= ~bit;
     if (!window.shown)
     {
-        if (was_shown && parent && !window.dismissed && window.content && window.connection->extended)
+        if (was_shown && parent && !window.dismissed && window.content)
         {
             hide_popup(window);
         }
@@ -684,10 +684,13 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return status;
     }
-    if ((request.version != OK_WINDOW_UAPI_VERSION && request.version != OK_WINDOW_UAPI_VERSION_2)
-        || !zero(request.reserved))
+    if (request.version != OK_WINDOW_UAPI_VERSION)
     {
-        return Status::invalid_argument("window service version");
+        return Status::unsupported("window interface version");
+    }
+    if (!zero(request.reserved))
+    {
+        return Status::invalid_argument("connect record");
     }
     if (connection.role)
     {
@@ -712,7 +715,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
             return Status::busy("the desktops have a manager");
         }
         manager_ = &connection;
-        connection.extended = request.version == OK_WINDOW_UAPI_VERSION_2;
         connection.role = request.role;
         if (readable(connection))
         {
@@ -735,7 +737,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
             return Status::busy("the screen has a compositor");
         }
         compositor_ = &connection;
-        connection.extended = request.version == OK_WINDOW_UAPI_VERSION_2;
         connection.role = request.role;
         scene_changed();
         settle(); // The pointer rests on something, and nobody may move it.
@@ -775,10 +776,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     }
     if (request.role == OK_WINDOW_ROLE_INPUT_METHOD)
     {
-        if (request.version != OK_WINDOW_UAPI_VERSION_2)
-        {
-            return Status::invalid_argument("input method event version");
-        }
         if (desktop->method)
         {
             return Status::busy("the desktop has an input method");
@@ -791,7 +788,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         desktop->method = &connection;
         desktops_changed();
     }
-    connection.extended = request.version == OK_WINDOW_UAPI_VERSION_2;
     connection.role = request.role;
     connection.desktop = desktop;
     ++desktop->connections;
@@ -1058,9 +1054,9 @@ Status Service::reserve_window(Connection& connection, ok_window_create& request
             & ~(top     ? OK_WINDOW_CREATE_UNDECORATED
                 : popup ? OK_WINDOW_CREATE_GRABBED | OK_WINDOW_CREATE_PASSIVE
                         : 0U))
-        || ((passive || grabbed) && !connection.extended) || (passive && grabbed) || (grabbed != (request.serial != 0))
-        || (!candidate && request.field) || (!popup && (request.parent || request.x || request.y)) || request.x < -far
-        || request.x > far || request.y < -far || request.y > far)
+        || (passive && grabbed) || (grabbed != (request.serial != 0)) || (!candidate && request.field)
+        || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
+        || request.y < -far || request.y > far)
     {
         return Status::invalid_argument("window record");
     }
@@ -1406,17 +1402,14 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     auto& desktop = *connection.desktop;
     const usize bytes = usize{request.width} * 4 * request.height;
     const usize pages = (bytes + buffer_page_size - 1) / buffer_page_size;
-    if (connection.extended)
+    ok_window_budget budget{};
+    if (auto status = get_budget(connection, budget); !status)
     {
-        ok_window_budget budget{};
-        if (auto status = get_budget(connection, budget); !status)
-        {
-            return status;
-        }
-        if (bytes / 4 > budget.max_pixels)
-        {
-            return Status::overflow("picture exceeds repaint budget");
-        }
+        return status;
+    }
+    if (bytes / 4 > budget.max_pixels)
+    {
+        return Status::overflow("picture exceeds repaint budget");
     }
     if (!room)
     {
@@ -1595,8 +1588,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::busy("the buffer is in use");
     }
-    if (connection.extended && (window->parent || window == candidate_)
-        && (buffer.width > window->width || buffer.height > window->height))
+    if ((window->parent || window == candidate_) && (buffer.width > window->width || buffer.height > window->height))
     {
         return request.serial == window->serial ? Status::invalid_argument("picture exceeds popup")
                                                 : Status::would_block("reconfigure popup");
@@ -3464,10 +3456,10 @@ bool Service::private_input(const Connection& connection) const
            || ((field_ || field_pending_) && focused_->connection == &connection);
 }
 
-Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2> out)
+Result<usize> Service::read(Connection& connection, std::span<ok_window_event> out)
 {
     usize count = 0;
-    const auto put = [&](bool& unread, const ok_window_event_v2& event)
+    const auto put = [&](bool& unread, const ok_window_event& event)
     {
         if (unread && count < out.size())
         {
@@ -3556,7 +3548,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
         while (auto* window = pass.window)
         {
             u8 field = 0;
-            const auto emit = [&](bool& unread, const ok_window_event_v2& event)
+            const auto emit = [&](bool& unread, const ok_window_event& event)
             {
                 if (field++ >= pass.field && unread && count < out.size())
                 {
@@ -3570,8 +3562,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
                 size.serial = window->serial;
                 size.values[0] = static_cast<i32>(window->width);
                 size.values[1] = static_cast<i32>(window->height);
-                const bool positioned =
-                    connection.extended && (window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE);
+                const bool positioned = (window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE);
                 size.values[2] = positioned ? window->x : static_cast<i32>(window->state);
                 size.values[3] = positioned ? window->y : 0;
                 emit(window->configure_unread, size);

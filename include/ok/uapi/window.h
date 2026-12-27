@@ -2,7 +2,7 @@
 #define OK_UAPI_WINDOW_H
 
 /*
- * Window service UAPI, versions 1 and 2 (docs/modules/window-service.md): desktops,
+ * Window service UAPI (docs/modules/window-service.md): desktops,
  * windows and their buffers on /dev/windows. Fixed-width records with a size
  * prefix; no pointers, no C++ types, the same layout on every profile.
  *
@@ -46,15 +46,14 @@
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
  * window or buffer, and any request of a connection that has ended; EBUSY a role
  * that is taken or a buffer in use; EINVAL a malformed record; ENOSPC a limit
- * below; EOVERFLOW a v2 picture above the repaint limit; ENOMEM no memory;
+ * below; EOVERFLOW a picture above the repaint limit; ENOMEM no memory;
  * EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>
 
-#define OK_WINDOW_UAPI_VERSION 1
-#define OK_WINDOW_UAPI_VERSION_2 2 /* CONNECT opts into ok_window_event_v2 */
-#define OK_WINDOW_INPUT_METHOD_VERSION 1
+/* CONNECT rejects any other version with EOPNOTSUPP. */
+#define OK_WINDOW_UAPI_VERSION 3U
 
 #define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
 #define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
@@ -77,7 +76,7 @@
 struct ok_window_connect
 {
     uint32_t size;    /* sizeof(struct ok_window_connect) */
-    uint32_t version; /* in: OK_WINDOW_UAPI_VERSION or OK_WINDOW_UAPI_VERSION_2 */
+    uint32_t version; /* in: OK_WINDOW_UAPI_VERSION */
     uint32_t role;    /* OK_WINDOW_ROLE_* */
     uint32_t desktop; /* desktop roles: its number; others: 0 */
     uint32_t reserved[4];
@@ -212,7 +211,7 @@ struct ok_window_set
 #define OK_WINDOW_FORMAT_ARGB8888 2U /* premultiplied */
 
 /* GET_BUDGET: four-byte pixels per picture, before edge and slot limits.
- * A snapshot, no reservation. Version 2 CREATE_BUFFER returns EOVERFLOW
+ * A snapshot, no reservation. CREATE_BUFFER returns EOVERFLOW
  * above max_pixels. ENOSPC reports competing charges or occupied slots. */
 struct ok_window_budget
 {
@@ -244,7 +243,7 @@ struct ok_window_rectangle
     uint32_t height;
 };
 
-/* Version 2: oversized popup or candidate with an older or zero serial:
+/* Oversized popup or candidate with an older or zero serial:
  * EAGAIN, keep the buffer and repaint for the newest CONFIGURE. */
 struct ok_window_present
 {
@@ -257,8 +256,7 @@ struct ok_window_present
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE]; /* inside the buffer */
 };
 
-/* Version 1: CONFIGURE always reports state in values[2].
- * Version 2 popup and candidate CONFIGURE: width, height, resolved x and y.
+/* Popup and candidate CONFIGURE: width, height, resolved x and y.
  * Popup coordinates are parent-relative, candidate coordinates are on screen. */
 #define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
 #define OK_WINDOW_EVENT_CLOSE 2U           /* overlay outside press: its serial, otherwise zero */
@@ -348,20 +346,6 @@ struct ok_window_event
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
     uint32_t flags;        /* OK_WINDOW_RELEASE_*, otherwise 0 */
-    uint32_t reserved;
-};
-
-/* Version 2 extends the complete v1 record. */
-struct ok_window_event_v2
-{
-    uint32_t size;
-    uint32_t type;
-    uint32_t window;
-    uint32_t serial;
-    int32_t values[4];
-    uint32_t modifiers;
-    uint32_t milliseconds;
-    uint32_t flags;
     uint32_t reserved;
     uint64_t field; /* TEXT_FIELD, engine keys, decisions and recovered offers */
 };
@@ -504,8 +488,8 @@ struct ok_window_scene_window
 };
 
 /* The compositor's view of the shown desktop, bottom to top. The pictures of a
- * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
- * programs get them back only then. Both the array and the header must
+ * scene stay in compositor ownership until FRAME_DONE or the next GET_SCENE.
+ * Existing mappings survive destruction. A first mapping can already fail. Both the array and the header must
  * pass the initial write checks. A later copy fault loses the answer.
  * On lease loss existing read-only picture mappings, including forked
  * copies, read as zero. Scene and frame requests then return ENXIO. */

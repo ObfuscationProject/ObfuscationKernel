@@ -234,8 +234,7 @@ Record sized()
 ok_window_connect role(u32 role, u32 desktop = 0)
 {
     auto record = sized<ok_window_connect>();
-    record.version = role == OK_WINDOW_ROLE_INPUT_METHOD || role == OK_WINDOW_ROLE_SHELL ? OK_WINDOW_UAPI_VERSION_2
-                                                                                         : OK_WINDOW_UAPI_VERSION;
+    record.version = OK_WINDOW_UAPI_VERSION;
     record.role = role;
     record.desktop = desktop;
     return record;
@@ -389,10 +388,10 @@ struct Model
     }
 
     // Every event the connection has, in the order a reader gets them.
-    std::vector<ok_window_event_v2> events(Connection& connection)
+    std::vector<ok_window_event> events(Connection& connection)
     {
-        std::vector<ok_window_event_v2> all;
-        ok_window_event_v2 event{};
+        std::vector<ok_window_event> all;
+        ok_window_event event{};
         while (true)
         {
             auto count = service.read(connection, {&event, 1});
@@ -440,8 +439,8 @@ void roles_and_desktops()
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_MANAGER))) == StatusCode::permission);
     CHECK(code(service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER, 1))) == StatusCode::invalid_argument);
     auto wrong = role(OK_WINDOW_ROLE_MANAGER);
-    wrong.version = 3;
-    CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::invalid_argument);
+    wrong.version = 2;
+    CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::unsupported);
     wrong = role(OK_WINDOW_ROLE_MANAGER);
     wrong.reserved[3] = 1;
     CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::invalid_argument);
@@ -529,13 +528,12 @@ struct Session : Model
     Connection manager{}, program{}, other{};
     u32 desktop_number{};
 
-    explicit Session(u32 version = OK_WINDOW_UAPI_VERSION)
+    Session()
     {
         CHECK(service.open(manager, 0, nullptr) && service.open(program, 1000, nullptr));
         CHECK(service.open(other, 1000, nullptr) && service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
         desktop_number = desktop(manager, 1000);
         auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
-        join.version = version;
         CHECK(service.connect(program, 1000, join));
         CHECK(service.connect(other, 1000, join));
     }
@@ -752,6 +750,7 @@ void buffers()
     CHECK(service.pages() == 0 && model.records == 0);
 
     // Memory: one desktop's share, and what is kept for the login screen.
+    service.limit({1000, 1600, 100});
     Connection users[3], greeter;
     for (u32 i = 0; i < 3; ++i)
     {
@@ -762,7 +761,7 @@ void buffers()
     }
     const auto pages = [&](Connection& connection, u32 count)
     { return model.buffer(connection, picture(connection.windows->number, 1024, count)).status(); };
-    CHECK(code(pages(users[0], 400)) == StatusCode::no_space && pages(users[0], 399) && pages(users[1], 399));
+    CHECK(code(pages(users[0], 400)) == StatusCode::overflow && pages(users[0], 399) && pages(users[1], 399));
     CHECK(code(pages(users[2], 100)) == StatusCode::no_space && pages(users[2], 99));
     CHECK(code(pages(users[2], 1)) == StatusCode::no_space && service.pages() == 900);
     // Another CPU may try to spend the charge before the node frees the pages.
@@ -837,9 +836,9 @@ struct Desk : Session
     u32 now{1000};
     std::vector<u32> buffers_of{};
 
-    explicit Desk(u32 version = OK_WINDOW_UAPI_VERSION)
-        : Session(version)
+    Desk()
     {
+        service.limit({8191, 4096, 2048});
         CHECK(service.open(compositor, 71, nullptr));
         CHECK(code(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR))) == StatusCode::permission);
         CHECK(
@@ -969,7 +968,7 @@ struct Desk : Session
     }
 
     // The events of one kind, without the others.
-    std::vector<ok_window_event_v2> only(Connection& connection, u32 type)
+    std::vector<ok_window_event> only(Connection& connection, u32 type)
     {
         auto all = events(connection);
         std::erase_if(all, [&](const auto& event) { return event.type != type; });
@@ -1543,7 +1542,7 @@ void lock_and_seat()
     service.wheel(1, 1, desk.now);
     CHECK(desk.events(desk.program).empty());
     CHECK(code(service.set_screen(desk.compositor, Desk::screen(800, 600))) == StatusCode::no_device);
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     CHECK(desk.compositor.ended && code(service.read(desk.compositor, {&event, 1}).status()) == StatusCode::no_device);
     Connection next;
     CHECK(service.open(next, 71, nullptr) && service.connect(next, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
@@ -2485,7 +2484,7 @@ void known_orders(u32 seed)
         {
             CHECK(state.resize(second, 180 + random() % 30, 100));
             desk.go(420 + i, 120);
-            ok_window_event_v2 event{};
+            ok_window_event event{};
             CHECK(state.read(desk.program, {&event, 1}).value() == 1);
             key |= event.type == OK_WINDOW_EVENT_KEY;
             wheel |= event.type == OK_WINDOW_EVENT_WHEEL;
@@ -2497,7 +2496,7 @@ void known_orders(u32 seed)
         // The reader stops between the queue and the pointer; a click comes, then a movement.
         desk.press(30);
         desk.go(430, 120);
-        ok_window_event_v2 event{};
+        ok_window_event event{};
         CHECK(state.read(desk.program, {&event, 1}).value() == 1 && event.type == OK_WINDOW_EVENT_KEY);
         desk.press(left_button);
         desk.go(440, 120);
@@ -2522,12 +2521,13 @@ void known_orders(u32 seed)
     {
         Desk desk;
         auto& state = desk.service;
-        state.limit({12, 8, 4});
+        state.limit({12, 16, 4});
         Connection login{};
         CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
         const auto form = desk.window(login, toplevel()).value();
         const auto top = desk.window(desk.program, toplevel()).value();
-        const auto ordinary = [&] { CHECK(desk.buffer(desk.program, picture(top, 32, 224))); };
+        const auto ordinary = [&]
+        { CHECK(desk.buffer(desk.program, picture(top, 32, 96)) && desk.buffer(desk.program, picture(top, 32, 96))); };
         if (seed % 2)
         {
             ordinary();
@@ -2745,7 +2745,7 @@ void known_orders(u32 seed)
         auto title = sized<ok_window_title>();
         auto view = sized<ok_window_scene>();
         u64 generation{};
-        ok_window_event_v2 event{};
+        ok_window_event event{};
         for (const auto& answer :
              {state.connect(gone, 0, role(1 + random() % 4)),
               state.create_desktop(gone, desktop, index),
@@ -3045,7 +3045,7 @@ void random_requests(u32 seed)
         {
             now.focus = 0;
         }
-        std::array<ok_window_event_v2, 3> events{};
+        std::array<ok_window_event, 3> events{};
         while (wanted)
         {
             const auto count = service.read(connection, {events.data(), 1 + below(events.size())});
@@ -3735,6 +3735,15 @@ void through_the_node(Machine& machine)
     const usize free_before = machine.free();
     Program manager(machine, 0), program(machine, 1000);
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    for (auto draft : {1U, 2U})
+    {
+        for (auto role_id : {OK_WINDOW_ROLE_PROGRAM, OK_WINDOW_ROLE_COMPOSITOR})
+        {
+            auto old = role(role_id);
+            old.version = draft;
+            CHECK(program(OK_WINDOW_IOC_CONNECT, old) == -OK_EOPNOTSUPP);
+        }
+    }
     connect.size = 8;
     CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == -OK_EINVAL);
     CHECK(manager.number(OK_WINDOW_IOC_CONNECT, 0) == -OK_EFAULT && manager.number(1, 0) == -OK_ENOTTY);
@@ -3758,7 +3767,7 @@ void through_the_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_CONNECT, connect) == 0 && program.poll() == 0);
 
     ok_window_event events[4]{};
-    CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 47) == -OK_EINVAL);
+    CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 55) == -OK_EINVAL);
     auto window = toplevel();
     std::mt19937 orders(13);
     for (unsigned i = 0; i < 12; ++i)
@@ -3808,7 +3817,7 @@ void through_the_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, lost) == -OK_ENXIO && !connection.account->pages);
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0 && buffer.length == 1280 * 800 * 4);
     auto big = picture(window.window, 1280, 840);
-    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_ENOSPC); // The process limit.
+    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_EOVERFLOW);
 
     ModuleMapping mapping{};
     auto& operations = *program.file->operations;
@@ -3900,8 +3909,10 @@ void greeter_reserve(Machine& machine)
         connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
         auto window = toplevel();
         CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0 && client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
-        // 2,044 data pages and four tables. The revocation page takes the last ordinary slot.
-        auto buffer = picture(window.window, 1024, 2044);
+        // Two pictures charge 2,044 data pages and four tables.
+        auto buffer = picture(window.window, 1024, 1022);
+        CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+        pages += buffer.height;
         if (i == 2)
         {
             CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == -OK_ENOSPC);
@@ -4797,7 +4808,8 @@ void process_limits(Machine& machine)
     clients.pop_back();
     Program reopened(machine, 1000, 17);
     CHECK(reopened(OK_WINDOW_IOC_CONNECT, connect) == 0 && reopened(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
-    auto big = picture(window.window, 1024, 2044);
+    auto big = picture(window.window, 1024, 1022);
+    CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
     CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
     ModuleMapping mapping{};
     CHECK(reopened.file->operations->mmap(*reopened.file, reopened.call, {big.offset, 4096, 3, 1}, mapping) == 0);
@@ -5162,7 +5174,7 @@ int main()
     static_assert(sizeof(ok_window_connect) == 32 && sizeof(ok_window_desktop) == 16 && sizeof(ok_window_create) == 48);
     static_assert(sizeof(ok_window_set) == 560 && sizeof(ok_window_buffer) == 48 && sizeof(ok_window_present) == 288);
     static_assert(
-        sizeof(ok_window_event) == 48 && sizeof(ok_window_screen) == 32 && sizeof(ok_window_action) == 32
+        sizeof(ok_window_event) == 56 && sizeof(ok_window_screen) == 32 && sizeof(ok_window_action) == 32
         && sizeof(ok_window_clipboard) == 96 && offsetof(ok_window_buffer, length) == 32
     );
     static_assert(

@@ -87,7 +87,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         return Status::invalid_argument("field record");
     }
     auto* desktop = connection.desktop;
-    if (!connection.extended || !desktop || desktop->greeter || !connection.account || connection.opener_retired
+    if (!desktop || desktop->greeter || !connection.account || connection.opener_retired
         || connection.owner != desktop->uid
         || (connection.role != OK_WINDOW_ROLE_PROGRAM && !(check && desktop->method == &connection)))
     {

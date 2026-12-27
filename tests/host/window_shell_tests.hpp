@@ -79,7 +79,6 @@ struct ShellDesk : Desk
     Connection shell{};
 
     ShellDesk()
-        : Desk(OK_WINDOW_UAPI_VERSION_2)
     {
         CHECK(
             service.open(shell, 1000, nullptr)
@@ -254,7 +253,7 @@ void shell_tasks()
     entry.cursor = 0;
     CHECK(s.get_toplevel(shell, entry) && (entry.flags & OK_WINDOW_SCENE_UNRESPONSIVE));
     CHECK(desk.look().front().flags & OK_WINDOW_SCENE_UNRESPONSIVE);
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     CHECK(s.read(desk.program, {&event, 1}) && event.type == OK_WINDOW_EVENT_KEY);
     CHECK(!desk.program.unresponsive && s.readable(shell));
     set.fields = OK_WINDOW_SET_APPLICATION;
@@ -332,7 +331,6 @@ struct Typing : ShellDesk
         program = {};
         CHECK(service.open(program, 1000, nullptr, &client));
         auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
-        join.version = OK_WINDOW_UAPI_VERSION_2;
         CHECK(service.connect(program, 1000, join));
         field.window = shown(program, 50, 60);
         field.action = OK_WINDOW_FIELD_BEGIN;
@@ -945,7 +943,7 @@ void stop_repeat()
             desk.release(14);
         }
         CHECK(desk.answer(key.serial));
-        ok_window_event_v2 first{};
+        ok_window_event first{};
         CHECK(desk.service.read(desk.program, {&first, 1}) && first.type == OK_WINDOW_EVENT_KEY && first.values[1]);
         CHECK(desk.dispatched(key.serial));
         if (!early)
@@ -1033,30 +1031,6 @@ void private_retirement()
     }
 }
 
-void popup_versions()
-{
-    Desk desk;
-    auto& s = desk.service;
-    auto& p = desk.program;
-    const auto root = desk.shown(p, 40, 50);
-    auto menu = popup(root);
-    menu.x = 11;
-    const auto id = desk.window(p, menu).value();
-    const auto configured = desk.only(p, OK_WINDOW_EVENT_CONFIGURE);
-    CHECK(configured.size() == 1 && !configured[0].values[2] && !configured[0].values[3]);
-    desk.draw(p, id, 120, 80);
-    CHECK(desk.look().back().x == 51);
-    CHECK(!s.reposition(p, {sizeof(ok_window_reposition), id, 1, 2, 3, 4}));
-    desk.finish();
-
-    Typing client;
-    menu.parent = client.field.window;
-    CHECK(client.window(client.program, menu));
-    const auto placed = client.only(client.program, OK_WINDOW_EVENT_CONFIGURE);
-    CHECK(placed.size() == 1 && placed[0].values[2] == 11 && placed[0].values[3] == menu.y);
-    client.finish_typing();
-}
-
 void stale_popup()
 {
     Typing desk;
@@ -1132,7 +1106,7 @@ void short_state_reads()
     auto& s = desk.service;
     auto& p = desk.program;
     auto& e = desk.engine;
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     const auto read = [&](Connection& connection)
     {
         CHECK(s.read(connection, {&event, 1}).value() == 1);
@@ -1288,7 +1262,6 @@ void shell_tests()
     short_state_reads();
     withdraw_pictures();
     stale_popup();
-    popup_versions();
     private_retirement();
     candidate_barrier();
     stop_repeat();

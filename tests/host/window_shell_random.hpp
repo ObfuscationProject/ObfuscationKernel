@@ -463,7 +463,7 @@ void shell_node(Machine& machine)
     {
         const auto pid = file->call.pid;
         const auto ready = file->poll();
-        ok_window_event_v2 event{};
+        ok_window_event event{};
         file->call.pid = pid + 100;
         CHECK(file->poll() == module_poll_err && file->read(&event, sizeof(event)) == -OK_EPERM);
         CHECK(file->number(OK_WINDOW_IOC_GET_DESKTOPS, 0) == -OK_EPERM);
@@ -533,7 +533,7 @@ void shell_node(Machine& machine)
     live.action = OK_WINDOW_FIELD_END;
     live.peer_pid = 0;
     CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, live));
-    ok_window_event_v2 reset{};
+    ok_window_event reset{};
     CHECK(
         method.read(&reset, sizeof(reset)) == sizeof(reset) && reset.type == OK_WINDOW_EVENT_TEXT_FIELD && !reset.field
     );
@@ -560,7 +560,7 @@ void shell_node(Machine& machine)
     keyboard.type(30, 1);
     keyboard.type(30, 0);
     CHECK(!seat.service(120'000'000'000ULL));
-    ok_window_event_v2 events[8]{};
+    ok_window_event events[8]{};
     method.call.pid = 8;
     CHECK(method.read(events, sizeof(events)) == -OK_EPERM);
     method.call.pid = grant.pid;

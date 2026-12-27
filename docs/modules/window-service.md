@@ -176,10 +176,7 @@ the device that began it is lost, whatever other devices hold.
   the opposite edge stays in place until the resize configure is answered
   or another size supersedes it. Release alone leaves an outstanding answer anchored.
   Each further resize motion that changes the size sets a new anchor.
-- **Popups.** Version 1 keeps the requested position and size, permits a
-  different picture size and reports state and zero in CONFIGURE words
-  2 and 3. For fitted popups, GRABBED, PASSIVE and REPOSITION negotiate
-  version 2. Ask for a parent-relative rectangle at creation or with
+- **Popups.** Ask for a parent-relative rectangle at creation or with
   `REPOSITION`. `CONFIGURE` values are width, height, resolved x and y. The
   service slides each axis into the work area, reducing an oversized extent.
   A move, new work area or screen can change that answer. The original
@@ -259,15 +256,11 @@ decisions. It never receives a composition string. No client-side key offer,
 
 ### Selecting the interface
 
-Use `<ok/uapi/window.h>`. These names omit the `OK_WINDOW_` prefix. Require
-`OK_WINDOW_INPUT_METHOD_VERSION == 1` at build time for this complete
-interface. The engine and composing programs must request
-`OK_WINDOW_UAPI_VERSION_2` (2) at CONNECT. EINVAL means an unsupported
-version for an otherwise valid request. Use version 1 for direct input.
-A header with only the earlier SET_TEXT_FIELD definition is insufficient.
-With an older SDK such as ABI 102, or an unsupported ioctl at runtime,
-type directly and leave the engine disabled. Use matching SDK and kernel
-builds on every profile.
+Use `<ok/uapi/window.h>` with `OK_WINDOW_UAPI_VERSION == 3` for every
+role. CONNECT rejects any other version with EOPNOTSUPP before taking
+the role. Rebuild all endpoints with the matching SDK. A failed CONNECT
+is terminal for that startup attempt. Never wait for events or presentation
+after a version error.
 
 Open `/dev/windows` with `O_RDWR | O_NONBLOCK | O_CLOEXEC`. Initialize
 each record to zero and set `size = sizeof(record)`. Pass a pointer to
@@ -282,9 +275,8 @@ Keep all 64 bits, including in socket messages.
 | `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
 | `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
 
-Version 1 keeps the 48-byte `ok_window_event`. Version 2 reads whole
-56-byte `ok_window_event_v2` records with the same prefix. Both carry
-release flags at offset 40. Only version 2 carries `field` at offset 48.
+Read up to 16 whole 56-byte `ok_window_event` records per call.
+Release flags occupy offset 40 and the field generation starts at 48.
 Poll the window fd alongside the socket. POLLIN is normal,
 including on the engine fd. Drain reads through EAGAIN and dispatch the
 records in order. POLLHUP ends the role even without a readable event.
@@ -669,10 +661,6 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-Base v1 record sizes and request numbers are unchanged. The new input
-method extension supersedes the draft field and key layouts. Recompile
-both endpoints. The final eight bytes of CREATE_WINDOW and v2 event records
-now hold a field number where applicable.
 `OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
 per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
@@ -690,8 +678,8 @@ whole number and the connection. Picture and buffer numbers use values
 
 GET_BUDGET returns a 16-byte snapshot. Compare width times height to
 max_pixels, the permanent limit per picture for two equal pictures with
-empty accounts. Version 2 refuses larger buffers with EOVERFLOW before
-charging. Version 1 retains single-picture admission. available_pixels
+empty accounts. CREATE_BUFFER refuses larger buffers with EOVERFLOW before
+charging. available_pixels
 and pair_pixels give the current maximum for one additional picture or
 each of two additional equal pictures within that safe limit. The counts
 include rounding and table charges, available PID, desktop, ordinary and
@@ -728,7 +716,7 @@ can keep the opener's buffer charge even after the program file is gone.
 The last buffer reference releases the opener and desktop charges. The
 system charge stays until the node frees the pages. Failed buffer reservations,
 allocations and buffer reply copies leave no new charge. Old compositor
-views occupy their slots until the last pin drops. Apart from the v2
+views occupy their slots until the last pin drops. Apart from the
 repaint limit, a service limit or quota gives `ENOSPC`.
 A failed allocation or mapping gives `ENOMEM`,
 and full process or global file tables give `EMFILE` or `ENFILE`. A short

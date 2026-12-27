@@ -126,8 +126,8 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
   `retirement_pending()` replaces `blank_pending()`.
 - `ok/window/service.hpp` changes the service and desktop state and splits
   scene capture from copy completion. Each serial tracks delivery, completion
-  and black substitutes. These changes keep the ABI102 window records
-  and ioctl numbers.
+  and black substitutes. The window interface is now version 3.
+  Rebuild all clients, including the compositor, for 56-byte events.
 
 ## ABI history
 

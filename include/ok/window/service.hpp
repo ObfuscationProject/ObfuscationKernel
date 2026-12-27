@@ -316,7 +316,6 @@ struct Connection
         return role && role != OK_WINDOW_ROLE_PROGRAM;
     }
 
-    bool extended{};
     bool opener_retired{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
@@ -510,7 +509,7 @@ public:
     Status dismiss(u32 popup);
 
     // Whole events, as many as fit; would_block when none is due.
-    Result<usize> read(Connection& connection, std::span<ok_window_event_v2> out);
+    Result<usize> read(Connection& connection, std::span<ok_window_event> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
     [[nodiscard]] bool private_input(const Connection& connection) const;
 
