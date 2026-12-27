@@ -445,6 +445,32 @@ void mutexes()
     CHECK(tasks.unlock(shared_mutex));
 }
 
+// An unlock wakes a task to retry. A new contender can get there first.
+void mutex_retry()
+{
+    KernelMutex mutex{};
+    CHECK(tasks.try_lock(mutex));
+    auto& waiter = spawn(
+        [](void* data)
+        {
+            auto& lock = *static_cast<KernelMutex*>(data);
+            CHECK(tasks.lock(lock, WaitMode::interruptible));
+            CHECK(tasks.unlock(lock));
+            return 1;
+        },
+        &mutex
+    );
+    CHECK(tasks.wake(waiter));
+    for (int round = 0; round < 8; ++round)
+    {
+        CHECK(tasks.run_pending(1) && waiter.state == KernelTaskState::blocked);
+        CHECK(tasks.unlock(mutex) && waiter.state == KernelTaskState::ready);
+        CHECK(tasks.try_lock(mutex));
+    }
+    CHECK(tasks.unlock(mutex) && tasks.run_pending(1));
+    CHECK(finish(waiter) == 1 && !mutex.owner && !mutex.waiters.head);
+}
+
 void completions()
 {
     static Completion done;
@@ -590,6 +616,33 @@ void interruptions()
 }
 
 // ---- Timers ---------------------------------------------------------------------------
+
+// A storage call can keep CPU 0 away from the timer pass for many ticks.
+void late_timer()
+{
+    static u64 elapsed{};
+
+    struct Clock : ModelPlatform
+    {
+        static u64 now_ns()
+        {
+            return elapsed;
+        }
+    };
+
+    BasicKernelTasks<FifoTaskPolicy, HostedSwitch, Clock, decltype(domain)> loop{domain};
+    u64 fired{};
+    KernelTimer timer{};
+    timer.data = &fired;
+    timer.callback = [](KernelTimer* t) { *static_cast<u64*>(t->data) = Clock::now_ns(); };
+    CHECK(!loop.arm_timer(timer, 10 * ms, 2));
+    elapsed = 10 * ms - 1;
+    loop.run_pending();
+    CHECK(!fired);
+    elapsed = 300 * ms;
+    CHECK(loop.pending() && !fired);
+    CHECK(loop.run_pending() && fired == elapsed && loop.statistics().timers_fired == 1);
+}
 
 void timers()
 {
@@ -1214,6 +1267,60 @@ void delayed_lifetime()
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
+// Exercise the recursive-owner check while other CPUs change owners.
+void mutex_owners()
+{
+    KernelMutex mutex{};
+    unsigned count{};
+    test::race(
+        3,
+        [&](smp::CpuId)
+        {
+            for (unsigned i = 0; i < 2000; ++i)
+            {
+                CHECK(tasks.lock(mutex, WaitMode::uninterruptible));
+                CHECK(tasks.lock(mutex, WaitMode::uninterruptible).code() == StatusCode::busy);
+                ++count;
+                CHECK(tasks.unlock(mutex));
+            }
+        }
+    );
+    CHECK(count == 6000 && !mutex.owner && !test::lock_violations());
+}
+
+// Stop a polling task from another CPU and free it as soon as stop returns.
+void remote_stop()
+{
+    std::atomic<bool> running{false};
+    auto& task = spawn(
+        [](void* data)
+        {
+            static_cast<std::atomic<bool>*>(data)->store(true);
+            while (!tasks.should_stop())
+            {
+                std::this_thread::yield();
+            }
+            return 17;
+        },
+        &running
+    );
+    CHECK(tasks.wake(task));
+    std::thread owner(
+        [&]
+        {
+            const smp::ScopedHostedCpu here(1);
+            while (!running.load())
+            {
+                std::this_thread::yield();
+            }
+            CHECK(finish(task) == 17);
+        }
+    );
+    CHECK(tasks.run_pending(1));
+    owner.join();
+    CHECK(!tasks.statistics().live && !test::lock_violations());
+}
+
 // Another CPU destroys queues whose workers run on CPU 0, and frees them at
 // once.
 void remote_destroy()
@@ -2625,8 +2732,10 @@ int main()
     lifecycle();
     wait_queues();
     mutexes();
+    mutex_retry();
     completions();
     interruptions();
+    late_timer();
     timers();
     work_queues();
     work_cancellation();
@@ -2641,6 +2750,8 @@ int main()
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)
+    mutex_owners();
+    remote_stop();
     remote_destroy();
     WorkModel{}.run(40000);
     WaitModel::runs(1500);

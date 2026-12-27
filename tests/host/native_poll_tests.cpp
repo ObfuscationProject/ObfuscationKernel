@@ -179,6 +179,68 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 }
 } // namespace ok::arch::execution
 
+void vblank_wait(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    struct Scanout final : display::ScanoutDevice
+    {
+        u32 pixel{};
+
+        display::ScanoutMode mode() const override
+        {
+            return {1, 1, 4, 60000, false};
+        }
+
+        u32* framebuffer() override
+        {
+            return &pixel;
+        }
+
+        Status activate() override
+        {
+            return {};
+        }
+
+        Status flush(u32, u32, u32, u32) override
+        {
+            return {};
+        }
+
+        Status deactivate() override
+        {
+            return {};
+        }
+    };
+
+    static Scanout scanout;
+    const auto index = display::seat().add_scanout(scanout, "model");
+    CHECK(index && index.value() == 1);
+    const auto fd = kernel.posix().open("/dev/display1", OK_O_RDWR);
+    CHECK(fd);
+    const auto wait = [&](u64 sequence, i64 expected, u64 timestamp)
+    {
+        ok_display_vblank request{sizeof(request), 0, sequence, 42};
+        std::memcpy(mock::memory.data(), &request, sizeof(request));
+        bool complete = true;
+        i64 result{};
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(fd.value()), OK_DISPLAY_IOC_WAIT_VBLANK, hw::user_begin},
+                complete,
+                result
+            )
+        );
+        CHECK(complete && result == expected && !process.leader().wait_registration.active());
+        std::memcpy(&request, mock::memory.data(), sizeof(request));
+        CHECK(request.sequence == sequence && request.timestamp_ns == timestamp);
+    };
+    wait(u64{1} << 63, -OK_EOVERFLOW, 42);
+    wait(1'106'804'644'423, -OK_EOVERFLOW, 42);
+    wait(180, 0, 3'000'000'000);
+    CHECK(kernel.posix().close(fd.value()));
+}
+
 void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 {
     struct Keyboard final : display::InputDevice
@@ -286,6 +348,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
+    vblank_wait(kernel, process);
     // A repeated acquire that cannot store its answer keeps the lease it had.
     {
         const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};

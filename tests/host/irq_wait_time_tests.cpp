@@ -2,6 +2,7 @@
 #include "arch/ppc/decrementer.hpp"
 #include "arch/x86_common/entry_pic.hpp"
 #include "arch/x86_common/pit.hpp"
+#include "hosted_race.hpp"
 #include "interrupt/console_ring.hpp"
 #include "interrupt/idle_deadline.hpp"
 #include "ok/abi/linux_timer.hpp"
@@ -11,6 +12,7 @@
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/kernel_lock.hpp"
 #include "ok/smp/return_work.hpp"
 #include "ok/time/clocksource.hpp"
 #include "ok/time/interval_timer.hpp"
@@ -1021,8 +1023,7 @@ static void check_wake_source()
     CHECK(registration.source() == sched::WakeSource::timer);
 }
 
-// The hosted build has no controller, so start_platform_irqs() never runs and
-// the event sources are exercised directly.
+// Exercise event sources before starting the model controller.
 static void check_event_sources()
 {
     using interrupt::EventSource;
@@ -1656,6 +1657,83 @@ static void check_latency_histogram()
     );
 }
 
+// A CPU holding the BKL cannot exclude a completion on another CPU.
+static void check_platform_drain()
+{
+    using namespace interrupt;
+    using Lock = smp::RankedSpinLock<smp::LockRank::device>;
+
+    struct Device
+    {
+        Lock lock{};
+        unsigned pending{1}, completed{}, discarded{};
+        bool held{};
+    } device;
+
+    const auto complete = +[](void* data, IrqLine)
+    {
+        auto& state = *static_cast<Device*>(data);
+        Lock::Guard guard(state.lock);
+        state.held = smp::kernel_lock.owned_by_current_cpu();
+        if (state.pending)
+        {
+            --state.pending;
+            ++state.completed;
+        }
+    };
+    const auto violations = test::lock_violations();
+    {
+        smp::BklGuard boot;
+        CHECK(start_platform_irqs() && bind_platform_irq(3, IrqTrigger::level, complete, &device));
+    }
+    const auto remote_irq = []
+    {
+        smp::ScopedHostedCpu secondary(1);
+        ok_interrupt_top_half(3);
+    };
+    auto& work = smp::return_work[0];
+    work.begin();
+    CHECK(work.try_idle());
+    smp::detail::online.store(0b11);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept { ++model_ipis[cpu]; };
+    const auto before = model_ipis[0];
+    remote_irq();
+    const auto expected = before + (smp::concurrent_locks ? 1 : 0);
+    CHECK(work.pending() && model_ipis[0] == expected);
+
+    smp::BklGuard boot;
+    CHECK(drain_platform_irqs() == 1 && device.held && device.completed == 1);
+    work.begin();
+    remote_irq();
+    CHECK(!work.try_idle() && model_ipis[0] == expected);
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(1);
+    smp::cpu_record(0).ipi_pending.store(0);
+    test::race(
+        3,
+        [&](smp::CpuId cpu)
+        {
+            if (cpu == 1)
+            {
+                CHECK(drain_platform_irqs() == 1);
+                return;
+            }
+            Lock::Guard guard(device.lock);
+            if (cpu == 2)
+            {
+                ++device.pending;
+            }
+            else
+            {
+                device.discarded += device.pending;
+                device.pending = 0;
+            }
+        }
+    );
+    CHECK(!device.held && device.completed + device.pending + device.discarded == 2);
+    CHECK(unbind_platform_irq(3, complete, &device) && test::lock_violations() == violations);
+}
+
 int main()
 {
     check_idle_wake();
@@ -1686,6 +1764,7 @@ int main()
     check_timer_records();
     check_latency_histogram();
     check_pit();
+    check_platform_drain();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }

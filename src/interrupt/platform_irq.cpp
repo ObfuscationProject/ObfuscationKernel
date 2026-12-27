@@ -160,14 +160,10 @@ void bump(std::atomic<usize>& counter, usize amount = 1)
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
 
-// A top half made `line` pending: every other CPU waiting in
-// wait_for_interrupt() for that line, or for any line, may need it (a driver
-// holding the kernel lock drains only on its own CPU), so each gets an IPI.
+// Each remote waiter for this line or any line needs an IPI.
 // The fence orders the pending store before the `waiting_line` loads, against
 // the waiter's opposite order.
-// Waiters hold the kernel lock, so there is at most one; a line bind() placed
-// then moves to it, and the completions it waits for next end its halt
-// directly instead of through another CPU's IPI.
+// Follow a sole waiter so the next completion ends its halt directly.
 void wake_waiters(smp::CpuId self, IrqLine line)
 {
     const u32 others = smp::online_mask() & ~(u32{1} << self);

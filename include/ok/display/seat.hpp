@@ -347,7 +347,7 @@ public:
         }
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            if (deadline_of(display, slot.pending[index].sequence) <= now_ns)
+            if (slot.pending[index].deadline_ns <= now_ns)
             {
                 return true;
             }
@@ -375,7 +375,7 @@ public:
         const auto& slot = scanouts_[display];
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            const auto deadline = deadline_of(display, slot.pending[index].sequence);
+            const auto deadline = slot.pending[index].deadline_ns;
             if (!earliest || deadline < earliest)
             {
                 earliest = deadline;
@@ -557,20 +557,34 @@ public:
     }
 
     // --- Vblank ------------------------------------------------------------
+    // Whole nanoseconds in one period. Boundaries keep the fraction too.
     [[nodiscard]] u64 period_ns(u32 display) const
     {
-        const u64 refresh = has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
-        return 1'000'000'000'000ull / (refresh ? refresh : default_refresh_mhz);
+        return vblank_scale / refresh_mhz(display);
     }
 
     [[nodiscard]] u64 sequence_at(u32 display, u64 now_ns) const
     {
-        return now_ns / period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 tail = now_ns % vblank_scale;
+        // Split the remaining 10^12 ns at a millisecond so even a u32 rate fits.
+        constexpr u64 ms = 1'000'000;
+        const u64 fraction = (tail / ms * rate + tail % ms * rate / ms) / ms;
+        return now_ns / vblank_scale * rate + fraction;
     }
 
-    [[nodiscard]] u64 deadline_of(u32 display, u64 sequence) const
+    [[nodiscard]] Result<u64> deadline_of(u32 display, u64 sequence) const
     {
-        return sequence * period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 whole = sequence / rate;
+        const u64 tail = sequence % rate;
+        // Round up once, at the boundary. Both remainders are below the u32 rate.
+        const u64 fraction = tail * (vblank_scale / rate) + (tail * (vblank_scale % rate) + rate - 1) / rate;
+        if (whole > (~u64{0} - fraction) / vblank_scale)
+        {
+            return Status::overflow("vblank deadline exceeds the monotonic clock");
+        }
+        return whole * vblank_scale + fraction;
     }
 
     // --- Present -----------------------------------------------------------
@@ -596,6 +610,12 @@ public:
         if (!owned)
         {
             return owned.status();
+        }
+        const u64 sequence = sequence_at(display, now_ns) + 1;
+        const auto deadline = deadline_of(display, sequence);
+        if (!deadline)
+        {
+            return deadline.status();
         }
         const auto& buffer = *owned.value();
         auto& slot = scanouts_[display];
@@ -645,17 +665,15 @@ public:
             return status;
         }
         ++slot.presents;
-        PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
-        result.deadline_ns = deadline_of(display, result.sequence);
         if (flags & OK_DISPLAY_PRESENT_EVENT)
         {
             if (slot.pending_count == slot.pending.size())
             {
                 return Status::would_block("too many unread flip events");
             }
-            slot.pending[slot.pending_count++] = {result.sequence, handle};
+            slot.pending[slot.pending_count++] = {sequence, deadline.value(), handle};
         }
-        return result;
+        return PresentResult{sequence, deadline.value()};
     }
 
     [[nodiscard]] u64 presents(u32 display) const
@@ -691,7 +709,7 @@ public:
         for (usize index = 0; index < slot.pending_count; ++index)
         {
             const auto flip = slot.pending[index];
-            const auto deadline = deadline_of(display, flip.sequence);
+            const auto deadline = flip.deadline_ns;
             if (deadline <= now_ns && slot.event_count < slot.events.size())
             {
                 push_event(
@@ -889,9 +907,17 @@ public:
     }
 
 private:
+    static constexpr u64 vblank_scale = 1'000'000'000'000;
+
+    [[nodiscard]] u32 refresh_mhz(u32 display) const
+    {
+        return has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
+    }
+
     struct Flip
     {
         u64 sequence{0};
+        u64 deadline_ns{0};
         u32 handle{0};
     };
 

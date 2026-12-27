@@ -208,7 +208,7 @@ struct KernelTask
     void* argument{nullptr};
     KernelTaskState state{KernelTaskState::free};
     bool wake_pending{false};
-    bool stop_requested{false};
+    std::atomic<bool> stop_requested{false};
     bool timer_fired{false};
     u8 owner{0xff};
     u32 generation{0};
@@ -488,7 +488,7 @@ public:
             {
                 return Status::invalid_argument("not a kernel task");
             }
-            task.stop_requested = true;
+            task.stop_requested.store(true, std::memory_order_release);
             if (task.state == KernelTaskState::created)
             {
                 task.state = KernelTaskState::exited;
@@ -553,7 +553,7 @@ public:
     [[nodiscard]] bool should_stop() const
     {
         const auto* task = current_task();
-        return task != nullptr && task->stop_requested;
+        return task != nullptr && task->stop_requested.load(std::memory_order_acquire);
     }
 
     // Whether the caller may block or drive a wait.
@@ -698,7 +698,7 @@ public:
             {
                 result = Status::success();
             }
-            else if (mode == WaitMode::interruptible && task->stop_requested)
+            else if (mode == WaitMode::interruptible && should_stop())
             {
                 result = Status::interrupted("kernel task was asked to stop");
             }
@@ -824,12 +824,12 @@ public:
         {
             return Status::success();
         }
-        if (mutex.owner == holder())
-        {
-            return Status::busy("mutex is already held by this context");
-        }
         {
             WaitGuard guard(mutex.waiters.lock);
+            if (mutex.owner == holder())
+            {
+                return Status::busy("mutex is already held by this context");
+            }
             ++mutex.contentions;
         }
 
@@ -862,7 +862,7 @@ public:
             }
             mutex.owner = nullptr;
         }
-        // The first waiter retries; FIFO wakes keep waiters from starving.
+        // The first waiter retries. Another caller may already own the lock.
         wake_up(mutex.waiters, 1);
         return Status::success();
     }

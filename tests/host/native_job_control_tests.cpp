@@ -883,7 +883,7 @@ void task_locked_readers(Kernel& kernel)
             );
         }
     );
-    CHECK(!queue.waiting() && s.wait_pending(poll.value()));
+    CHECK(queue.tickets == decltype(queue.tickets){} && s.wait_pending(poll.value()));
     CHECK(queue.enlist(s, poll.value()));
     under_task(
         kernel,

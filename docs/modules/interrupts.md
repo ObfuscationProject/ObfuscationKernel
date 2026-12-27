@@ -48,7 +48,8 @@ index/data register pair) under one
 `irq_router` lock, taken with interrupts masked and released before a
 handler runs. Under one hold a drain claims the pending line and copies
 its handlers. Only one CPU runs them at a time. The line stays masked
-from its top half until the handlers return.
+from its top half until the handlers return, except for edge-triggered
+lines on chips that lose masked edges.
 `pending_count` covers the handlers bound when the event arrived. Removing
 one lowers it. A sharer joining later waits for the next interrupt.
 The last unbind drops the pending event and marks the line `retired`,
@@ -57,11 +58,18 @@ The driver still quiesces its device before it unbinds.
 
 If the line is already running, a drain leaves it pending. Both that
 path and the two-pass limit republish the summary and post CPU 0.
-The boot loop, a secondary step or a driver waiting in a syscall can
-drain without the kernel lock. Only the boot CPU
-consumes event sources. A remote post that finds a source idle sends
-CPU 0 an IPI (`ipi_device`). A remote bottom half that needs another
-pass also wakes CPU 0 if it already committed to sleep.
+
+Any CPU can drain pending lines. CPU 0's loop keeps the big kernel lock
+(BKL) during boot and forced dispatch (`smp_unlocked=n`). In the normal
+native runtime it drops the BKL before draining. Secondary CPUs and drivers
+waiting inside syscalls can also drain. Handlers inherit the caller's lock
+state. A driver must synchronize ring access across submission, completion,
+reset and handlers of other lines, even if its caller holds the BKL.
+Bottom halves take locks ranked `device` or higher and cannot sleep.
+
+Only the boot CPU consumes event sources. A remote post that finds a
+source idle sends CPU 0 an IPI (`ipi_device`). A remote bottom half that
+needs another pass also wakes CPU 0 if it already committed to sleep.
 
 On controllers that can target CPUs (`RoutableIrqChip`: GICv2 through
 GICD_ITARGETSR, one target per line; the PLIC through hart h's M-mode context
@@ -69,7 +77,7 @@ GICD_ITARGETSR, one target per line; the PLIC through hart h's M-mode context
 line bound while N CPUs are online goes to the (line mod N)-th online CPU in
 logical order. aarch64, rv64 and x86_64 route this way; arm32 and rv32 run
 one CPU, and i386 keeps the 8259 on CPU 0. A line follows its device waiter:
-when a top half has to end another CPU's `wait_for_interrupt()` with an IPI,
+when a top half wakes exactly one remote device waiter with an IPI,
 it also moves its line there (`IrqRouter::follow()`), so the next completions
 of a driver that keeps waiting on that CPU end its halt directly; otherwise
 every remote completion costs an IPI. `retarget_platform_irq()` moves one
@@ -104,8 +112,9 @@ checks for pending lines; a top half on another CPU marks its line pending
 before it reads who waits and sends each waiter an IPI, which stays pending at
 the waiter's controller until its halt claims it, so no wake is lost. On
 aarch64, rv64 and x86_64 (on the I/O APIC) a driver waiting inside a
-syscall on a secondary CPU halts there instead of polling; it keeps the kernel
-lock while it waits. An x86_64 boot left on the 8259 fallback polls there.
+syscall on a secondary CPU can halt there. A caller that already holds the
+kernel lock retains it across the wait. An x86_64 boot left on the 8259
+fallback polls there.
 
 The boot loop calls `idle_until_interrupt()`. A remote top half publishes
 the pending line and posts CPU 0. This prevents a halt or kicks CPU 0

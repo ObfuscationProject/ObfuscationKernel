@@ -14,7 +14,7 @@ DMA and contexts that can sleep.
 | Module-to-module imports | done | `OK_MODULE_REQUIRES` (see `native-module-loader.md`) |
 | 3 vmap, `ioremap`, write-combining | done: a kernel window on x86_64, aarch64 and ppc; direct aliases (contiguous arrays only) on the other seven | `native_module_vmap`, `native_module_vunmap`, `native_module_ioremap`, `native_module_iounmap`, `native_module_mapping_grant`, `native_module_kernel_translation` |
 | 8 Kernel threads, work queues | done (tasks on CPU 0) | `native_module_task_create`, `_task_wake`, `_task_stop`, `_task_should_stop`, `_task_current`, `_task_yield`, `_may_wait`; `native_module_workqueue_create`, `_workqueue_destroy`, `_queue_work`, `_queue_delayed_work`, `_mod_delayed_work`, `_flush_workqueue`, `_flush_work`, `_cancel_work_sync`, `_cancel_delayed_work`, `_cancel_delayed_work_sync` |
-| 9 Timers, `msleep` | done | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
+| 9 Timers, `msleep` | done (best effort) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
 | 10 Mutexes, wait queues, completions | done | `native_module_wait_event`, `_wake_up`, `_complete`, `_complete_all`, `_wait_for_completion`, `_try_wait_for_completion`, `_mutex_lock`, `_mutex_trylock`, `_mutex_unlock` |
 | 11 RCU support | done | `native_module_rcu_read_lock`, `_rcu_read_unlock`, `_synchronize_rcu`, `_call_rcu`, `_rcu_barrier` |
 | 13 User copies | done in K2 (`module-files.md`) | `native_module_copy_from_user`, `_copy_to_user`, `_get_user`, `_put_user`, `_user_range`, for the process a module file operation runs for |
@@ -371,6 +371,12 @@ yields or exits:
   (`task_cpu`); a runner per CPU is later work that changes no caller. Wakes may come from any CPU (a bottom half, another
   task, a timer) and are SMP-safe: a wake from another CPU sends CPU 0 an
   IPI, which ends its idle wait.
+- Stop publishes an atomic request for the running task to poll or observe
+  in an interruptible wait. CPU 0 publishes exit under `module_tasks` after
+  switching off the stack and checking its canary. The final wake uses the
+  scheduler's exit queue, so the joining CPU can free the record as soon as
+  it observes exit. Stopping a task before its first wake skips the entry
+  and returns `-4`.
 - The switch is a per-profile assembly routine (`src/arch/task_switch.cpp`)
   that saves the callee-saved registers of the profile's ABI on the stack,
   including the callee-saved floating-point registers on the hard-float
@@ -418,25 +424,36 @@ thread whose module file call the CPU runs must take a signal or exit
 condition is checked first on every pass, so a wake that lands with the
 signal wins and an interrupted wait consumes nothing.
 
-Mutexes are sleeping locks with an owner (a task, or a non-task context on a
-CPU) and a FIFO of waiters; unlock hands the lock to the first waiter, so a
-waiter cannot be starved. Completions are a count and a wait queue
+Mutexes are sleeping locks. The wait queue lock protects every owner check
+and change, including the recursive lock check (`busy`). Unlock clears the
+owner and wakes the first queued task to retry. A new caller or a non-task
+context polling on a CPU can acquire the mutex before that task runs.
+Only queued tasks have FIFO wake order. Acquisition order is unspecified
+and starvation is possible. An interrupted lock attempt leaves ownership
+unchanged.
+
+Completions are a count and a wait queue
 (`complete`, `complete_all`, waits with timeouts). `ww_mutex` is written in
 the OS layer on these.
 
 ### Timers and sleeping
 
 One-shot timers keep an absolute monotonic deadline in a list sorted by
-deadline under the `module_timers` lock. CPU 0 runs due callbacks from its
-loop (or a driver) in atomic context. The loop can read the head deadline
-under the same lock, including the timers of sleeping tasks and delayed
-work. Publishing a new head ends a retained syscall turn. An earlier
-head also cancels CPU 0's idle window. Both the [idle timer](interrupts.md)
-and the [syscall turn](scheduler.md#bounded-return-on-cpu-0) use the
-earliest of this head and the scheduler and network deadlines. Callback
-latency also depends on progress through the kernel loop. `msleep` and
-`usleep_range` are timed waits on no condition. `usleep_range` waits at
-least its minimum.
+deadline under the `module_timers` lock. CPU 0 runs due callbacks in atomic
+context at its next timer pass, either from the kernel loop or while
+driving a wait. The loop reads the head deadline under the same lock,
+including the timers of sleeping tasks and delayed work. Publishing a new
+head ends a retained syscall turn. An earlier head also cancels CPU 0's
+idle window. Both the [idle timer](interrupts.md) and the
+[syscall turn](scheduler.md#bounded-return-on-cpu-0) use the earliest of
+this head and the scheduler and network deadlines.
+
+The deadline is the earliest callback time. There is no upper bound on
+lateness. Storage housekeeping runs before the timer pass. A stalled
+flush can delay timers and user dispatch even if the driver drains device
+interrupts while waiting. Delayed work and sleeps share this limitation.
+`msleep` and `usleep_range` are timed waits on no condition.
+`usleep_range` uses its minimum as the requested delay.
 `cancel` reports whether the timer was pending; `cancel_sync` also waits for
 a running callback.
 
@@ -544,10 +561,11 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
   completion;
 - a mutex two tasks contend for across yields (no lost increment,
   contention counted), non-owner unlock and relock refused, a non-task lock
-  that drives the holder;
+  that drives the holder, a woken task retrying after repeated acquisitions
+  by a newcomer and concurrent owner checks on three model CPUs;
 - completions (one wake, complete_all), timeouts;
 - timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
-  refused;
+  refused, a 10 ms timer first serviced at 300 ms on a model clock;
 - ordered queues in order, cancel of a pending item, an unbound queue whose
   two items overlap, an item that queues itself again and is cancelled, one
   that moves between queues while it runs, one that frees itself, delayed
