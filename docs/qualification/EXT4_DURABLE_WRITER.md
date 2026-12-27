@@ -287,8 +287,9 @@ Kept separate; none of them is physical power loss on hardware.
     fifth disjoint extent fails with `no_space` when tree growth needs
     another block. The data block remains available for reuse.
   - A root reference or an open unlinked inode prevents `freeze_clean()`.
-    After last close the journal is empty, the recovery marker is clear
-    and the sealed mount refuses writes.
+    The latter status identifies the held inode, reference count and name
+    even after last close. After a successful retry the journal is empty,
+    the recovery marker is clear and the sealed mount refuses writes.
   - Age (D12): through the housekeeping hook, an idle batch stays staged
     before 5 s and commits after; an overwrite with nothing staged goes home;
     a failing hook is reported once and dropped.

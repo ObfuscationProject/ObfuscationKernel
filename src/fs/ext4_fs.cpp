@@ -1184,6 +1184,57 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
     return root_retention_.issue();
 }
 
+Status Ext4FileSystem::seal_admission()
+{
+    const Ext4Node* held{};
+    u32 references{};
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        for (const auto& node : nodes_)
+        {
+            if (node.phase_ == Ext4Node::Phase::detached && node.references_)
+            {
+                held = &node;
+                references = node.references_;
+                break;
+            }
+        }
+        if (detached_ && !held)
+        {
+            return Status::busy("ext4 detached inode pending cleanup");
+        }
+    }
+    if (!held)
+    {
+        return root_retention_.begin_drain();
+    }
+    // The gate protects the name until return. Status needs a longer-lived copy.
+    auto& text = seal_refusal_;
+    const auto number = [&](u32 value)
+    {
+        char digits[10];
+        usize start = sizeof(digits);
+        do
+        {
+            digits[--start] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value);
+        static_cast<void>(text.append({digits + start, sizeof(digits) - start}));
+    };
+    static_cast<void>(text.assign("ext4 detached inode="));
+    number(held->ino_);
+    static_cast<void>(text.append(" refs="));
+    number(references);
+    static_cast<void>(text.append(" file=\""));
+    for (const char c : held->name())
+    {
+        const char shown = c == '"' ? '\'' : (c > 0 && c < ' ') || c == 0x7f ? ' ' : c;
+        static_cast<void>(text.append(shown));
+    }
+    static_cast<void>(text.append('"'));
+    return Status::busy(text.view());
+}
+
 Status Ext4FileSystem::freeze_clean()
 {
     if (gate_.owned_by_current_cpu())
@@ -1208,14 +1259,8 @@ Status Ext4FileSystem::freeze_clean()
             {
                 return status;
             }
-            bool held{};
-            {
-                smp::ScopedSpinLock guard(identity_lock_);
-                held = detached_ != 0;
-            }
-            // Last close still needs writable admission. Leave root leases retryable.
-            const auto admission =
-                held ? Status::busy("ext4 detached inode still held") : root_retention_.begin_drain();
+            // Last close still needs writable admission.
+            const auto admission = seal_admission();
             auto barrier = sync_active();
             if (barrier && admission && report_.data_lost)
             {

@@ -2788,16 +2788,20 @@ int main(int argc, char** argv)
         }
         CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
         CHECK_OK(reference.value().release());
-        auto orphan = make(*root, "open");
+        constexpr std::string_view held_name = "open\"\nfile";
+        auto orphan = make(*root, held_name);
+        const auto ino = orphan->metadata().attributes.inode;
         CHECK_OK(orphan->write(0, bytes(pattern(4096, 29))));
-        CHECK_OK(root->remove("open", false));
+        CHECK_OK(root->remove(held_name, false));
         CHECK_OK(orphan->truncate(100));
-        CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
+        const auto refused = filesystem.freeze_clean();
+        CHECK(refused.code() == StatusCode::busy);
         CHECK(!filesystem.durable_report().frozen);
         auto retry = filesystem.retain_root();
         CHECK(retry && retry.value().release());
         CHECK_OK(orphan.node->release());
         orphan.node = nullptr;
+        CHECK(refused.message() == "ext4 detached inode=" + std::to_string(ino) + " refs=1 file=\"open' file\"");
         CHECK_OK(filesystem.freeze_clean());
         const auto report = filesystem.durable_report();
         CHECK(report.frozen && !report.staged_blocks && !report.dirty_pages);

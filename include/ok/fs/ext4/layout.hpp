@@ -439,6 +439,7 @@ public:
     // empties the journal, clears needs_recovery and refuses later writes.
     // After shutdown gave up mapped data (Ext4DurableReport::data_lost) the
     // same steps run, but needs_recovery is left set.
+    // A held orphan's diagnostic lasts until the next such refusal or unmount.
     Status freeze_clean();
 
 private:
@@ -448,6 +449,7 @@ private:
     // Drop the provider gate even when a ticket keeps the batch frozen.
     Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr, bool keep_gate = false);
     Status drain_detached();
+    Status seal_admission();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
 
@@ -888,6 +890,7 @@ private:
     std::array<Ext4Node, 128> nodes_{};
     // Under identity_lock_: unlinked identities and the subset with no references.
     usize detached_{}, ready_detached_{};
+    FixedString<name_capacity + 64> seal_refusal_{};
 #ifdef OK_EXT4_GATE_MODEL
     usize detached_visits_{};
 #endif
