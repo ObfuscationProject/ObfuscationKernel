@@ -431,7 +431,7 @@ public:
     // caller holds the seat lease.
     // The node lends a fresh account. Only the first open retains it.
     Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
-    Designation* pending_open(u32 pid, u32 uid, Connection& connection);
+    Designation* pending_open(u32 pid, u32 uid, Connection* connection = nullptr);
     void retire_process(u32 pid, Retired& retired);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);

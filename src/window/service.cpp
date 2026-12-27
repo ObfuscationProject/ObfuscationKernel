@@ -499,7 +499,7 @@ void Service::index_group(Window& window, bool force)
 
 // ---- Connections and desktops ------------------------------------------------
 
-Designation* Service::pending_open(u32 pid, u32 uid, Connection& connection)
+Designation* Service::pending_open(u32 pid, u32 uid, Connection* connection)
 {
     if (pid)
     {
@@ -510,8 +510,11 @@ Designation* Service::pending_open(u32 pid, u32 uid, Connection& connection)
                 if (desktop.shell_grant.next_pid == pid || desktop.method_grant.next_pid == pid)
                 {
                     const bool shell = desktop.shell_grant.next_pid == pid;
-                    connection.reserved_role = shell ? OK_WINDOW_ROLE_SHELL : OK_WINDOW_ROLE_INPUT_METHOD;
-                    connection.reserved_desktop = desktop.number;
+                    if (connection)
+                    {
+                        connection->reserved_role = shell ? OK_WINDOW_ROLE_SHELL : OK_WINDOW_ROLE_INPUT_METHOD;
+                        connection->reserved_desktop = desktop.number;
+                    }
                     return shell ? &desktop.shell_grant : &desktop.method_grant;
                 }
             }
@@ -522,7 +525,7 @@ Designation* Service::pending_open(u32 pid, u32 uid, Connection& connection)
 
 Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
 {
-    auto* grant = pending_open(candidate ? candidate->pid : 0, uid, connection);
+    auto* grant = pending_open(candidate ? candidate->pid : 0, uid, &connection);
     u32 open = 0, total = 0, protected_opens = 0, managers = 0;
     for (const auto* other = connections_; other; other = other->next)
     {

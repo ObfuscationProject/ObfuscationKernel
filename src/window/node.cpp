@@ -50,6 +50,7 @@ bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
+static_assert(ordinary_connections == fs::ModuleFileTable::ordinary_window_files);
 static_assert(
     ordinary_connections + 2 * (1 + OK_WINDOW_MAX_DESKTOPS + OK_WINDOW_MAX_DESKTOPS - 1)
     == fs::ModuleFileTable::kernel_file_capacity
@@ -728,7 +729,16 @@ public:
             return Status::no_memory("window account");
         }
         candidate->pid = call.pid;
-        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file, candidate); });
+        const auto status = run(
+            [&](Retired&)
+            {
+                if ((call.flags & module_call_window_service) && !service.pending_open(call.pid, call.euid))
+                {
+                    return Status::permission("expired service grant");
+                }
+                return service.open(*connection, call.euid, &file, candidate);
+            }
+        );
         if (connection->account != candidate)
         {
             discard(candidate);
@@ -1228,6 +1238,12 @@ private:
 
 constinit SeatInput seat_input{};
 } // namespace
+
+bool reserved_open(u32 pid, u32 uid)
+{
+    const Guard guard(lock);
+    return service.pending_open(pid, uid);
+}
 
 void retire_process(u64 pid)
 {

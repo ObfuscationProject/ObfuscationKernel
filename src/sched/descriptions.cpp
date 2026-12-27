@@ -54,7 +54,7 @@ Result<i32> SchedulerState::create_child_events(ProcessId pid)
     return slot.value().publish_checked({.child_events = true}, true);
 }
 
-Result<u16> SchedulerState::allocate_description(OpenFileDescription description)
+Result<u16> SchedulerState::allocate_description(OpenFileDescription description, bool window_service)
 {
     // The table under ofd_table, the providers under their own locks (WP7a:
     // free calls of several CPUs allocate at once).
@@ -155,7 +155,8 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
             }
         }
     }
-    const auto limit = claimable(descriptions_.size(), system_open_descriptions);
+    const auto limit =
+        window_service ? descriptions_.size() : claimable(descriptions_.size(), system_open_descriptions);
     for (usize i = 3; i < limit; ++i)
     {
         OK_PATH_COUNT(description_slots);

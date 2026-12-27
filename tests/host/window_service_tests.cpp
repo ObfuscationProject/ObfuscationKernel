@@ -3699,7 +3699,12 @@ struct Program
     {
         call.pid = pid;
         call.euid = uid;
-        auto handle = machine.table.open_node(machine.node, 2, call);
+        auto opening = call;
+        if (reserved_open(pid, uid))
+        {
+            opening.flags |= module_call_window_service;
+        }
+        auto handle = machine.table.open_node(machine.node, 2, opening);
         CHECK(handle);
         file = machine.table.acquire(handle.value()).value();
         CHECK(machine.table.put(handle.value()));

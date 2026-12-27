@@ -792,7 +792,10 @@ full. Other mappings, including fork copies, use ordinary capacity.
 The eight greeter-specific slots are replaced by 34 for service pictures.
 
 NEXT_OPEN protects a service file even at the ordinary PID and UID
-limits. At saturation a root open is restricted to the manager.
+limits. At saturation a root open is restricted to the manager. Use the
+canonical /dev/windows path without O_CREAT. A designated open can
+use the scheduler's system description reserve. POSIX verifies the
+resolved device and the node rechecks the grant before consuming it.
 The opener's account follows the file through
 duplication, passing and fork. A process using connections from two
 opening PIDs can therefore hold more than 128 windows.

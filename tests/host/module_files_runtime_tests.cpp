@@ -716,6 +716,7 @@ void window_waits(Kernel& kernel)
     put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_MANAGER, 0, {}});
     CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
     auto& process = *scheduler.find(client.value());
+    process.set_credentials(user::default_user_credentials());
     auto& thread = process.leader();
     CHECK(process.process_slot() != 0);
     thread.native_active = true;
@@ -724,8 +725,35 @@ void window_waits(Kernel& kernel)
         put(0, ok_window_desktop{sizeof(ok_window_desktop), process.credentials().euid, 0, 0});
         CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
         const auto number = get<ok_window_desktop>(0).desktop;
+        put(0,
+            ok_window_designate{
+                sizeof(ok_window_designate),
+                number,
+                static_cast<u32>(client.value()),
+                OK_WINDOW_DESIGNATE_NEXT_OPEN
+            });
+        CHECK(!native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_DESIGNATE_SHELL, ua(0)));
         pid = client.value();
         CHECK(posix.activate(pid));
+        std::array<u16, sched::max_open_descriptions> occupied{};
+        usize held = 0;
+        while (auto slot = scheduler.allocate_description({}))
+        {
+            CHECK(scheduler.retain_description(slot.value()));
+            occupied[held++] = slot.value();
+        }
+        auto panel = posix.open("/dev/windows", posix::o_RDWR);
+        CHECK(panel);
+        put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_SHELL, number, {}});
+        CHECK(!native_call(syscall::Number::ioctl, panel.value(), OK_WINDOW_IOC_CONNECT, ua(0)));
+        CHECK(!posix.open("/dev/windows", posix::o_RDWR));
+        put(128, ok_pollfd{panel.value(), OK_POLLIN, 0});
+        CHECK(!native_call(syscall::Number::poll, ua(128), 1, 0));
+        CHECK(posix.close(panel.value()));
+        while (held)
+        {
+            CHECK(scheduler.release_description(occupied[--held]));
+        }
         auto window = posix.open("/dev/windows", posix::o_RDWR);
         CHECK(window);
         const auto fd = window.value();

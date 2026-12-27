@@ -66,8 +66,9 @@ struct ModuleCall
 
 enum ModuleCallFlags : u32
 {
-    module_call_linux = 1U,    // The caller runs in the Linux personality.
-    module_call_nonblock = 2U, // The descriptor is O_NONBLOCK.
+    module_call_window_service = 4U, // A designated window open, rechecked by the node.
+    module_call_linux = 1U,          // The caller runs in the Linux personality.
+    module_call_nonblock = 2U,       // The descriptor is O_NONBLOCK.
 };
 
 // What an operation (ioctl, read, write) returns when an interruptible wait
