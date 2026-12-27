@@ -758,6 +758,20 @@ public:
         return consume(handle, *pair, planned.value());
     }
 
+    [[nodiscard]] Result<Transfer> write_text(Handle master, std::span<const std::byte> text)
+    {
+        const auto* pair = resolve(master);
+        if (!pair || master.side != Side::master || !pair->slave_opens)
+        {
+            return Status::no_device("terminal recipient closed");
+        }
+        if (auto status = pair->slave.ldisc.check_text(pair->slave.termios, text); !status)
+        {
+            return status;
+        }
+        return write(master, text);
+    }
+
     [[nodiscard]] Result<Transfer> write(Handle handle, std::span<const std::byte> input)
     {
         auto* pair = resolve(handle);
