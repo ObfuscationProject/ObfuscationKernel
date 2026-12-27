@@ -198,7 +198,10 @@ bool native_module_mod_delayed_work(
 Status native_module_flush_workqueue(ModuleWorkQueue* queue);
 // True when the item had been pending or running.
 Result<bool> native_module_flush_work(WorkItem& item);
-// True when a pending item was removed; false after waiting for a running one.
+// Removes a pending item and waits for a running one, in either order and
+// also when the running function queued the item again; nothing can queue it
+// until the call returns. True when it was pending. Delayed work needs
+// native_module_cancel_delayed_work_sync.
 Result<bool> native_module_cancel_work_sync(WorkItem& item);
 bool native_module_cancel_delayed_work(DelayedWork& work);
 Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work);

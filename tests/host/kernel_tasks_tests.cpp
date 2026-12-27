@@ -210,6 +210,16 @@ void drive(Condition condition)
     }
 }
 
+// The same, one task switch at a time, to stop inside a work function.
+template <typename Condition>
+void step(Condition condition)
+{
+    while (!condition())
+    {
+        static_cast<void>(tasks.run_pending(1));
+    }
+}
+
 // ---- Tasks and wait queues ----------------------------------------------------
 
 void lifecycle()
@@ -656,7 +666,7 @@ void work_queues()
     blocker.function = [](WorkItem*) { CHECK(tasks.wait_for(gate, WaitMode::uninterruptible, wait_forever)); };
     victim.function = &record;
     CHECK(tasks.queue_work(*ordered, blocker) && tasks.queue_work(*ordered, victim));
-    drive([&] { return ordered->running[0] == &blocker; });
+    drive([&] { return blocker.state == WorkState::idle; });
     CHECK(tasks.cancel_work_sync(victim).value() == true);
     tasks.complete(gate, false);
     CHECK(tasks.flush_work(blocker));
@@ -699,6 +709,160 @@ void work_queues()
     destroy_queue(ordered);
     destroy_queue(unbound);
     CHECK(tasks.statistics().live == 0);
+}
+
+// A synchronous cancel of an item that runs and is pending again: it returns
+// after the callback did, and the callback cannot queue the item meanwhile.
+void work_cancellation()
+{
+    auto* queue = make_queue(WorkQueueKind::unbound, 2);
+
+    struct State
+    {
+        ModuleWorkQueue* queue;
+        unsigned calls{};
+        bool returned{};
+        bool requeued{};
+    } state{queue};
+
+    WorkItem item{};
+    item.data = &state;
+    item.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        CHECK(++run.calls == 1);
+        CHECK(tasks.queue_work(*run.queue, *work));
+        tasks.yield();
+        run.requeued = tasks.queue_work(*run.queue, *work);
+        run.returned = true;
+    };
+    CHECK(tasks.queue_work(*queue, item));
+    step([&] { return state.calls == 1; });
+    CHECK(!state.returned);
+    auto cancelled = tasks.cancel_work_sync(item);
+    CHECK(cancelled && cancelled.value() && state.returned && !state.requeued);
+    CHECK(tasks.flush(*queue) && state.calls == 1);
+
+    // A second worker must skip a running item and reach its dependency.
+    struct Handoff
+    {
+        ModuleWorkQueue* queue;
+        Completion gate{};
+        unsigned calls{};
+        bool inside{};
+    } handoff{queue};
+
+    WorkItem next{}, signal{};
+    next.data = signal.data = &handoff;
+    next.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<Handoff*>(work->data);
+        CHECK(!run.inside);
+        run.inside = true;
+        if (!run.calls++)
+        {
+            CHECK(tasks.queue_work(*run.queue, *work));
+            CHECK(tasks.wait_for(run.gate, WaitMode::uninterruptible, 100 * ms));
+        }
+        run.inside = false;
+    };
+    signal.function = [](WorkItem* work) { tasks.complete(static_cast<Handoff*>(work->data)->gate, false); };
+    CHECK(tasks.queue_work(*queue, next));
+    CHECK(tasks.run_pending(1));
+    CHECK(tasks.queue_work(*queue, signal));
+    CHECK(tasks.flush(*queue) && handoff.calls == 2);
+    destroy_queue(queue);
+
+    // Removing the last pending occurrence must wake an item flusher.
+    queue = make_queue(WorkQueueKind::ordered, 1);
+    Completion gate{};
+    WorkItem blocker{}, victim{};
+    blocker.data = &gate;
+    blocker.function = [](WorkItem* work)
+    { CHECK(tasks.wait_for(*static_cast<Completion*>(work->data), WaitMode::uninterruptible, wait_forever)); };
+    victim.function = [](WorkItem*) { CHECK(false); };
+    CHECK(tasks.queue_work(*queue, blocker) && tasks.queue_work(*queue, victim));
+    auto& waiter = spawn(
+        [](void* data)
+        {
+            auto flushed = tasks.flush_work(*static_cast<WorkItem*>(data));
+            CHECK(flushed && flushed.value());
+            return 0;
+        },
+        &victim
+    );
+    CHECK(tasks.wake(waiter));
+    CHECK(tasks.run_pending() && waiter.state == KernelTaskState::blocked);
+    auto removed = tasks.cancel_work_sync(victim);
+    CHECK(removed && removed.value() && waiter.state == KernelTaskState::ready);
+    CHECK(finish(waiter) == 0);
+    tasks.complete(gate, false);
+    destroy_queue(queue);
+}
+
+// An item queued on a second queue while the first one still runs it: it runs
+// again, after the first callback returned, and an ordered queue keeps its
+// order for it.
+void work_between_queues()
+{
+    struct State
+    {
+        ModuleWorkQueue* second;
+        std::array<int, 8> order{};
+        usize count{0};
+        bool inside{false};
+    } state{make_queue(WorkQueueKind::ordered, 1)};
+
+    auto* first = make_queue(WorkQueueKind::ordered, 1);
+    WorkItem item{}, later{};
+    item.data = later.data = &state;
+    item.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        CHECK(!run.inside);
+        run.inside = true;
+        run.order[run.count++] = 1;
+        CHECK(tasks.sleep(1 * ms));
+        run.order[run.count++] = 2;
+        run.inside = false;
+    };
+    later.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        run.order[run.count++] = 3;
+    };
+    CHECK(tasks.queue_work(*first, item));
+    step([&] { return state.count == 1; });
+    CHECK(tasks.queue_work(*state.second, item) && !tasks.queue_work(*first, item));
+    CHECK(tasks.queue_work(*state.second, later));
+    CHECK(tasks.flush(*state.second));
+    CHECK(state.count == 5 && (state.order == std::array<int, 8>{1, 2, 1, 2, 3}));
+    CHECK(!tasks.flush_work(item).value());
+
+    // The function frees its item; the kernel does not look at it again.
+    struct Owner
+    {
+        WorkItem item{};
+        int* freed;
+    };
+
+    int freed = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        auto* owner = new Owner{{}, &freed};
+        owner->item.data = owner;
+        owner->item.function = [](WorkItem* work)
+        {
+            auto* self = static_cast<Owner*>(work->data);
+            ++*self->freed;
+            delete self;
+            tasks.yield();
+        };
+        CHECK(tasks.queue_work(*first, owner->item));
+    }
+    CHECK(tasks.flush(*first) && freed == 4);
+    destroy_queue(first);
+    destroy_queue(state.second);
 }
 
 // ---- RCU ---------------------------------------------------------------------------------
@@ -1105,6 +1269,8 @@ int main()
     interruptions();
     timers();
     work_queues();
+    work_cancellation();
+    work_between_queues();
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)

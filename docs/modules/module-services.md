@@ -441,9 +441,21 @@ A work queue owns worker tasks: one for an ordered queue (items run one at a
 time in queueing order), up to `max_active` for an unbound one (items may
 run concurrently at their blocking points). A work item is pending from
 queueing until a worker takes it; queueing a pending item does nothing.
-`flush_work` and `flush_workqueue` queue a barrier item and wait for it (an
-ordered queue) or wait until the item, or everything queued before, has
-run. `cancel_work_sync` removes a pending item or waits for a running one.
+The item may queue itself again while it runs, on the same queue or another
+one, but it never runs twice at once: an unbound queue passes over an item
+that still runs, an ordered queue waits for it. The function may free its
+item, so the kernel keeps running items by address in a list of its own
+(`WorkRun`) and does not touch an item once its function started.
+
+`flush_work` waits until the item is neither pending nor running, and
+`flush_workqueue` until everything queued before has run or was cancelled.
+`cancel_work_sync` removes a pending item, waits for a running one, and
+refuses to queue the item until it returns: the caller may then free it. Its
+result says whether the item was pending, also when it had to wait as well.
+A function that waits for its own item gets `invalid_argument`. A producer
+whose item is refused sees the same `false` as for a pending item. Delayed
+work needs `cancel_delayed_work_sync`, which covers the timer too.
+
 Delayed work uses a timer to queue the item on a queue owned by the same
 module. Destroying a queue drains it and stops its workers. Creation checks
 wait admission before allocating.
@@ -505,7 +517,9 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
 - timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
   refused;
 - ordered queues in order, cancel of a pending item, an unbound queue whose
-  two items overlap, delayed work after its delay, cancel and modify;
+  two items overlap, an item that queues itself again and is cancelled, one
+  that moves between queues while it runs, one that frees itself, delayed
+  work after its delay, cancel and modify;
 - RCU callbacks after a period, barriers, synchronize in and outside a task,
   a second online CPU that holds a period open until it reports or idles, a
   read-side section that refuses to block.
