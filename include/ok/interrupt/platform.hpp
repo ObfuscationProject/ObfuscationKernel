@@ -224,7 +224,7 @@ enum class TimerWake : u8
     user,
 };
 void record_timer_latency(TimerWake wake, u64 late, u64 frequency);
-[[nodiscard]] const time::LatencyHistogram& timer_latency(TimerWake wake);
+[[nodiscard]] time::LatencyHistogram timer_latency(TimerWake wake);
 
 // Driver waits for a device (a block or entropy request, a blocking transmit)
 // by how they waited: on the device's bound line, reading the device once and

@@ -1050,12 +1050,37 @@ void udp_inflight(Kernel& kernel)
     network.transmit = Status::would_block("hosted NIC ring is full");
     const std::array<std::byte, 64> frame{};
     CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().size() == 1);
+    const auto queued = kernel.network_statistics();
+    CHECK(queued.pending == 1 && queued.queued == 1 && !queued.flushed);
     CHECK(kernel.posix().close(fd));
     CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::busy);
     CHECK(prepare(kernel) == -16 && commit(kernel) == -22);
     unchanged(kernel, 0);
     network.transmit = {};
     CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    const auto drained = kernel.network_statistics();
+    CHECK(!drained.pending && drained.flushed == 1 && queued.pending == 1);
+    CHECK(!net::service_gate.owned_by_current_cpu());
+    std::thread sender(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 1000; ++n)
+            {
+                const net::ServiceScope service;
+                CHECK(kernel.transmit_datagram(frame));
+            }
+        }
+    );
+    u64 previous = drained.direct;
+    for (usize n = 0; n < 1000; ++n)
+    {
+        const auto sample = kernel.network_statistics();
+        CHECK(sample.direct >= previous && sample.direct <= drained.direct + 1000 && !sample.pending);
+        previous = sample.direct;
+    }
+    sender.join();
+    CHECK(kernel.network_statistics().direct == drained.direct + 1000);
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
 }

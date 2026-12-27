@@ -96,7 +96,7 @@ has them all.
 | 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
 | 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
-| 80 | `irq_router` | A | 1 | Platform interrupt router; the lowest rank a top half takes |
+| 80 | `irq_router` | A | 2 | Separate locks for routing and timer histograms, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
 | 86 | `affinity_report` | A, leaf | 1 | The scheduler's broken-affinity ring (WP7b) |

@@ -1269,6 +1269,24 @@ static void check_latency_histogram()
         && interrupt::timer_latency(interrupt::TimerWake::user).minimum() == 200
         && interrupt::timer_latency(interrupt::TimerWake::user).maximum() == 4000
     );
+    const auto& saved = interrupt::timer_latency(interrupt::TimerWake::idle);
+    std::thread writer(
+        []
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 10000; ++n)
+            {
+                interrupt::record_timer_latency(interrupt::TimerWake::idle, 1, 1000000000);
+            }
+        }
+    );
+    for (usize n = 0; n < 1000; ++n)
+    {
+        const auto snapshot = interrupt::timer_latency(interrupt::TimerWake::idle);
+        CHECK(snapshot.percentile(1000) == snapshot.maximum());
+    }
+    writer.join();
+    CHECK(saved.count() == 1 && interrupt::timer_latency(interrupt::TimerWake::idle).count() == 10001);
     interrupt::count_device_wait(interrupt::DeviceWait::block, true);
     interrupt::count_device_wait(interrupt::DeviceWait::block, true);
     interrupt::count_device_wait(interrupt::DeviceWait::block, false);

@@ -112,7 +112,10 @@ as polled, including the final storage FLUSH on a still-bound line.
 `record_timer_latency()` records how long after its programmed expiry each
 timer interrupt was observed, for the
 idle wait's tick and the tick that preempts user code
-(`time::LatencyHistogram`, `ok/time/latency_histogram.hpp`). The interrupt
+(`time::LatencyHistogram`, `ok/time/latency_histogram.hpp`). A timer lock protects recording and
+copying each histogram. Percentiles use the private copy. Network reports
+snapshot TCP and UDP waits under the service gate and transmit counters
+under the nested stack lock. Output follows lock release. The interrupt
 report prints both as `OK_IRQ_COMPLETIONS` and `OK_TIMER_LATENCY`. With
 secondary CPUs started (a CPU parked by hotplug still counts) it ends with `OK_SMP_IRQS scope=hardware
 cpuK=<top halves run>:<lines drained>:<interrupt waits> ... routes=<line>@<cpu>,...`.

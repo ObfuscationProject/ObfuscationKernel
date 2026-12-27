@@ -400,7 +400,8 @@ reference counter, and UART transmit waits for the holding register.
 how many counter ticks after its programmed expiry the kernel observed it.
 `OK_TIMER_LATENCY scope=hardware unit=ns idle=… user=…` reports, for the
 tick that ends the idle wait and for the tick that preempts user code, the
-samples, minimum, median, 99th percentile and maximum. The histogram
+samples, minimum, median, 99th percentile and maximum from a synchronized
+copy. The histogram
 (`time::LatencyHistogram`) has eight buckets per power of two, so the
 percentiles are bucket bounds within an eighth of their value; the minimum
 and maximum are exact.

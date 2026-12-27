@@ -1173,6 +1173,8 @@ namespace
 // counted per CPU by the waiting driver, under the kernel lock or inside a
 // section, and summed on read.
 constinit std::array<time::LatencyHistogram, 2> timer_latencies{};
+using TimerLock = smp::RankedSpinLock<smp::LockRank::irq_router>;
+constinit TimerLock timer_lock{};
 
 struct alignas(64) CpuDeviceWaits
 {
@@ -1185,11 +1187,14 @@ constinit std::array<CpuDeviceWaits, smp::max_cpus> device_waits{};
 
 void record_timer_latency(TimerWake wake, u64 late, u64 frequency)
 {
-    timer_latencies[static_cast<usize>(wake)].record(time::ticks_to_nanoseconds(late, frequency));
+    const auto ns = time::ticks_to_nanoseconds(late, frequency);
+    const TimerLock::Guard guard(timer_lock);
+    timer_latencies[static_cast<usize>(wake)].record(ns);
 }
 
-const time::LatencyHistogram& timer_latency(TimerWake wake)
+time::LatencyHistogram timer_latency(TimerWake wake)
 {
+    const TimerLock::Guard guard(timer_lock);
     return timer_latencies[static_cast<usize>(wake)];
 }
 

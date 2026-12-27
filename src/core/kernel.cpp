@@ -794,6 +794,22 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
     return {};
 }
 
+Kernel::NetworkStatistics Kernel::network_statistics()
+{
+    const net::ServiceScope service;
+    const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+    const auto& backlog = transmit_backlog_;
+    return {
+        native_tcp_waits_.stats(),
+        backlog.direct(),
+        backlog.queued(),
+        backlog.flushed(),
+        backlog.refused(),
+        backlog.dropped(),
+        backlog.size()
+    };
+}
+
 Status Kernel::poll_network()
 {
     // The link poller is network service work (net/service_gate.hpp): it runs

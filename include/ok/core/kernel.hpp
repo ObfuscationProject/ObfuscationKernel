@@ -127,6 +127,15 @@ public:
         return transmit_backlog_;
     }
 
+    struct NetworkStatistics
+    {
+        net::TcpWaitStats tcp{};
+        u64 direct{}, queued{}, flushed{}, refused{}, dropped{};
+        usize pending{};
+    };
+
+    [[nodiscard]] NetworkStatistics network_statistics();
+
     Status activate_native_tcp();
     // Configures the link once: the distribution's interface configuration
     // when it has one, else its static link.
