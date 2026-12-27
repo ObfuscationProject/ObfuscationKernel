@@ -224,8 +224,7 @@ void mutate(Fixture& f)
         std::snprintf(tail, sizeof(tail), "-%03zu", i);
         write_file(s, "many/" + long_name(150, 'm') + tail, "");
     }
-    // An AF_UNIX listener on ext4: bind creates the socket inode, connect finds
-    // it; a 255-byte socket name binds too.
+    // An AF_UNIX listener on ext4: bind creates the socket inode, connect finds it.
     auto listener = s.unix_socket(0);
     CHECK(listener);
     CHECK(bind(s, listener.value(), "wayland-0"));
@@ -240,7 +239,25 @@ void mutate(Fixture& f)
     CHECK(!s.open("wayland-0", posix::o_RDONLY));
     auto second = s.unix_socket(0);
     CHECK(second);
-    CHECK(bind(s, second.value(), long_name(255, 's')));
+    // An address holds 108 name bytes, and getsockname answers with the name. A
+    // longer one is refused whole: no node, whole or cut, and the socket stays unbound.
+    for (const usize length : {109u, 255u})
+    {
+        const auto name = long_name(length, 's');
+        const auto refused_bind = bind(s, second.value(), name);
+        CHECK(!refused_bind && refused_bind.code() == StatusCode::overflow);
+        CHECK(!s.stat(name) && !s.stat(name.substr(0, 108)) && !s.stat(name.substr(0, 107)));
+    }
+    const auto longest = long_name(108, 's');
+    CHECK(bind(s, second.value(), longest));
+    const auto bound = f.scheduler.unix_name(description(s, second.value()), false);
+    CHECK(bound && bound.value().view() == longest);
+    // The socket inode itself takes any name that ext4 admits.
+    {
+        auto parent = f.vfs.resolve({}, dir);
+        CHECK(parent);
+        CHECK(f.vfs.create_socket({.start = parent.value().handle()}, long_name(255, 's'), 0755));
+    }
     auto rebind = s.unix_socket(0);
     CHECK(rebind);
     auto busy = bind(s, rebind.value(), "wayland-0");
@@ -276,6 +293,7 @@ void verify(Fixture& f)
         long_name(230, 'l'),
         "many",
         "wayland-0",
+        long_name(108, 's'),
         long_name(255, 's')
     };
     std::sort(expected.begin(), expected.end());
@@ -290,7 +308,7 @@ void verify(Fixture& f)
     CHECK(s.chdir(".."));
     const auto many = listing(s, "many");
     CHECK(many.size() == 70 && many.front() == long_name(150, 'm') + "-000");
-    for (const auto& name : {std::string("wayland-0"), long_name(255, 's')})
+    for (const auto& name : {std::string("wayland-0"), long_name(108, 's'), long_name(255, 's')})
     {
         auto stat = s.stat(name);
         CHECK(stat && stat.value().type == fs::NodeType::socket);
