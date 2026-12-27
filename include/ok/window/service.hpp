@@ -122,13 +122,16 @@ struct Window
     u8 kind{};
     u8 layer{};
     u8 keyboard{};
+    bool passive{};
     i32 x{}; // On the desktop; a popup's is relative to its parent.
     i32 y{};
     u32 state{}; // OK_WINDOW_STATE_*
-    u32 minimum_width{};
-    u32 minimum_height{};
-    u32 maximum_width{};
-    u32 maximum_height{};
+    u16 minimum_width{};
+    u16 minimum_height{};
+    u16 maximum_width{};
+    u16 maximum_height{};
+    i16 popup_x{}, popup_y{}; // Requested before fitting to the work area.
+    u16 popup_width{}, popup_height{};
     Text title{};
     Text application{};
     u32 title_serial{};
@@ -300,7 +303,8 @@ struct Connection
     bool output_unread{};
     Connection* observer_next{};
     Connection** observer_link{};
-    bool wake{};          // Something became readable since the node last looked.
+    bool wake{}; // Something became readable since the node last looked.
+    u32 press_root{};
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or was told of.
     bool clipboard_unread{};
@@ -351,6 +355,7 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status reposition(Connection& connection, const ok_window_reposition& request);
     Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;
     Status task(const Connection& shell, const ok_window_task& request);
     void tick(u64 nanoseconds);
@@ -582,6 +587,8 @@ private:
     void activate(Window& toplevel);
     void appear(Window& toplevel);
     void set_state(Window& toplevel, u32 state);
+    void resolve_popup(Window& window, bool force = false);
+    void fit_popups(Desktop& desktop);
     void raise_root(Window& window);
     void layout_layer(Layer& layer);
     void update_work(Desktop& desktop, bool screen_changed = false);

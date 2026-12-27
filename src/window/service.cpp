@@ -452,9 +452,14 @@ void Service::index_window(Window& window)
 
 void Service::index_group(Window& window)
 {
+    if (window.parent)
+    {
+        resolve_popup(window);
+    }
     index_window(window);
     for (auto* at = window.above; at && at->parent; at = at->above)
     {
+        resolve_popup(*at);
         index_window(*at);
     }
 }
@@ -818,6 +823,8 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     }
     const bool popup = request.kind == OK_WINDOW_KIND_POPUP;
     constexpr i32 far = OK_WINDOW_MAX_EDGE;
+    const bool grabbed = request.flags & OK_WINDOW_CREATE_GRABBED;
+    const bool passive = request.flags & OK_WINDOW_CREATE_PASSIVE;
     const bool layer = request.kind == OK_WINDOW_KIND_LAYER;
     const bool top = request.kind == OK_WINDOW_KIND_TOPLEVEL;
     if (layer && connection.role != OK_WINDOW_ROLE_SHELL)
@@ -826,7 +833,11 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     }
     if ((!popup && !top && !layer)
         || (layer ? (request.width || request.height) : (!edge(request.width) || !edge(request.height)))
-        || (request.flags & ~(top ? OK_WINDOW_CREATE_UNDECORATED : 0U)) || !zero(request.reserved)
+        || (request.flags
+            & ~(top     ? OK_WINDOW_CREATE_UNDECORATED
+                : popup ? OK_WINDOW_CREATE_GRABBED | OK_WINDOW_CREATE_PASSIVE
+                        : 0U))
+        || (passive && grabbed) || (grabbed != (request.serial != 0)) || !zero(request.reserved)
         || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
         || request.y < -far || request.y > far)
     {
@@ -840,6 +851,18 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
         {
             return Status::no_device("no such parent");
         }
+        const auto& root = root_of(*record.parent);
+        if (grabbed
+            && (!newest_press(connection, request.serial) || root.number != connection.press_root
+                || (root.kind == OK_WINDOW_KIND_TOPLEVEL && &root != focused_)))
+        {
+            return Status::permission("not the opening press");
+        }
+        record.passive = passive;
+        record.popup_x = request.x;
+        record.popup_y = request.y;
+        record.popup_width = request.width;
+        record.popup_height = request.height;
     }
     Layer* available{};
     if (layer)
@@ -892,6 +915,10 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     if (available)
     {
         available->window = &record;
+    }
+    else if (popup)
+    {
+        resolve_popup(record, true);
     }
     else
     {
@@ -950,7 +977,7 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
         return Status::invalid_argument("window limits");
     }
     const bool state = request.fields & OK_WINDOW_SET_STATE;
-    if ((limits && window->kind == OK_WINDOW_KIND_LAYER)
+    if ((limits && window->kind != OK_WINDOW_KIND_TOPLEVEL)
         || (state
             && (window->kind != OK_WINDOW_KIND_TOPLEVEL
                 || (request.state & ~(OK_WINDOW_STATE_MINIMIZED | OK_WINDOW_STATE_MAXIMIZED)))))
@@ -1198,6 +1225,10 @@ Status Service::present(Connection& connection, const ok_window_present& request
     if (window->kind == OK_WINDOW_KIND_LAYER && !window->serial)
     {
         return Status::invalid_argument("set the layer first");
+    }
+    if (window->parent && (selected->width > window->width || selected->height > window->height))
+    {
+        return Status::invalid_argument("picture exceeds popup");
     }
     auto& buffer = *selected;
     if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved) || request.serial > window->serial)
@@ -1851,6 +1882,10 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
             {
                 keep_reachable(*window);
             }
+            else if (window->parent)
+            {
+                resolve_popup(*window);
+            }
             index_window(*window);
         }
     }
@@ -2022,6 +2057,7 @@ void Service::press(u32 code, u32 milliseconds, u32 devices)
         event.serial = slot->serial;
         event.milliseconds = milliseconds;
         focused_->connection->last_serial = slot->serial;
+        focused_->connection->press_root = focused_->number;
         send(*focused_, event);
     }
 }
@@ -2093,6 +2129,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
     event.x = pointer_x_ - area.x;
     event.y = pointer_y_ - area.y;
     grab_.window->connection->last_serial = pressed.serial;
+    grab_.window->connection->press_root = root_of(*grab_.window).number;
     send(*grab_.window, event);
 }
 
@@ -2771,7 +2808,12 @@ void Service::dismiss_others(Desktop& desktop, const Window* kept)
 {
     for (auto* window = desktop.popups; window; window = window->popup_next)
     {
-        if (!kept || !within(*kept, *window))
+        const auto* ancestor = window;
+        while (ancestor->parent && ancestor->passive)
+        {
+            ancestor = ancestor->parent;
+        }
+        if (ancestor->parent && (!kept || !within(*kept, *ancestor)))
         {
             dismiss_one(*window);
         }
@@ -2946,7 +2988,8 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         size.serial = window->serial;
         size.values[0] = static_cast<i32>(window->width);
         size.values[1] = static_cast<i32>(window->height);
-        size.values[2] = static_cast<i32>(window->state);
+        size.values[2] = window->parent ? window->x : static_cast<i32>(window->state);
+        size.values[3] = window->parent ? window->y : 0;
         put(window->configure_unread, size);
         for (auto* buffer : window->buffers)
         {

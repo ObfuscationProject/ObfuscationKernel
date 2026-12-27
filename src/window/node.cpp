@@ -682,6 +682,11 @@ public:
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_REPOSITION:
+                return with(
+                    ok_window_reposition{},
+                    [&](const auto& record) { return service.reposition(connection, record); }
+                );
             case OK_WINDOW_IOC_GET_TOPLEVEL:
                 return answer(
                     call,

@@ -115,6 +115,16 @@ struct ok_window_desktops
 #define OK_WINDOW_KIND_POPUP 2U /* bound to a parent, above it, gone with it */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
+#define OK_WINDOW_CREATE_GRABBED 2U     /* popup: serial of opening press required */
+#define OK_WINDOW_CREATE_PASSIVE 4U     /* popup: no outside-press dismissal */
+
+struct ok_window_reposition
+{
+    uint32_t size;
+    uint32_t window;
+    int32_t x, y;
+    uint32_t width, height;
+};
 
 struct ok_window_create
 {
@@ -127,7 +137,8 @@ struct ok_window_create
     int32_t y;
     uint32_t window; /* out: its number, never 0 */
     uint32_t flags;  /* OK_WINDOW_CREATE_* */
-    uint32_t reserved[3];
+    uint32_t serial; /* opening press for GRABBED, otherwise zero */
+    uint32_t reserved[2];
 };
 
 #define OK_WINDOW_SET_TITLE 1U
@@ -205,6 +216,7 @@ struct ok_window_present
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE]; /* inside the buffer */
 };
 
+/* Popup CONFIGURE values: width, height, resolved x and y relative to the parent. */
 #define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
 #define OK_WINDOW_EVENT_CLOSE 2U           /* the user asked; the program decides */
 #define OK_WINDOW_EVENT_BUFFER_RELEASED 3U /* values[0]: the buffer */
@@ -458,5 +470,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_SET_LAYER 0x6f570016U
 #define OK_WINDOW_IOC_GET_TOPLEVEL 0x6f570017U
 #define OK_WINDOW_IOC_TASK 0x6f570018U
+#define OK_WINDOW_IOC_REPOSITION 0x6f570019U
 
 #endif

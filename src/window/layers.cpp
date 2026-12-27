@@ -236,5 +236,6 @@ void Service::update_work(Desktop& desktop, bool screen_changed)
             index_group(window);
         }
     }
+    fit_popups(desktop);
 }
 } // namespace ok::window

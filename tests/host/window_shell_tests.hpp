@@ -251,8 +251,61 @@ void shell_tasks()
     desk.finish();
 }
 
+void menus()
+{
+    static_assert(sizeof(ok_window_reposition) == 24);
+    ShellDesk desk;
+    auto& s = desk.service;
+    const auto id = desk.shown(desk.program, 690, 550, 100, 50);
+    auto menu = popup(id);
+    menu.x = menu.y = 80;
+    menu.flags = OK_WINDOW_CREATE_GRABBED;
+    CHECK(!desk.window(desk.program, menu));
+    desk.click(710, 560);
+    menu.serial = desk.program.last_serial;
+    desk.click(2, 2);
+    CHECK(!desk.window(desk.program, menu));
+    desk.click(710, 560);
+    menu.serial = desk.program.last_serial;
+    auto number = desk.window(desk.program, menu).value();
+    auto changes = desk.only(desk.program, OK_WINDOW_EVENT_CONFIGURE);
+    CHECK(changes.size() == 1 && changes[0].values[2] == 10 && changes[0].values[3] == 0);
+    desk.paint(desk.program, number);
+    auto sub = popup(number);
+    sub.x = sub.y = 100;
+    const auto child = desk.window(desk.program, sub).value();
+    desk.paint(desk.program, child);
+    auto move = sized<ok_window_reposition>();
+    move.window = number;
+    move.x = move.y = -8192;
+    move.width = 8192;
+    move.height = 70;
+    CHECK(!s.reposition(desk.other, move) && s.reposition(desk.program, move));
+    CHECK(desk.at(number).width == 800 && desk.at(number).x == -690 && desk.at(number).y == -550);
+    CHECK(desk.at(child).x == 100 && desk.at(child).y == 100);
+    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
+    panel.anchors = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    panel.height = panel.exclusive = 20;
+    CHECK(s.set_layer(desk.shell, panel));
+    desk.paint(desk.shell, panel.window);
+    CHECK(desk.at(number).y == -530);
+    CHECK(s.set_screen(desk.compositor, Desk::screen(500, 400)));
+    CHECK(desk.at(number).width == 500);
+    desk.click(400, 350);
+    CHECK(!s.reposition(desk.program, move));
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_DISMISSED).size() == 2);
+    menu.flags = OK_WINDOW_CREATE_PASSIVE;
+    menu.serial = 0;
+    auto tip = desk.window(desk.program, menu).value();
+    desk.click(300, 300);
+    CHECK(!desk.at(tip).dismissed);
+    desk.close(desk.shell);
+    desk.finish();
+}
+
 void shell_tests()
 {
+    menus();
     shell_tasks();
     layers();
     manager_state();
