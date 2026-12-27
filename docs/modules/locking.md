@@ -131,6 +131,19 @@ checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
+**Wait observation.** `wait_snapshot` takes the task lock once for thread
+state, placement, class, ticket, channel and result. A completed ticket
+retains its channel for descriptor binding. Pruning uses the stored process
+lifecycle and the owner's slot and state. UDP scans keep `net_service` for
+socket ownership and take this snapshot for scheduler state.
+
+Signal admission treats an armed wait of unknown class as provisionally
+interruptible, even under the BKL. Only the owner inspects the continuation
+under construction and records its class at park. `probe_wait` checks the
+ticket and chooses the current placement under the same task lock. It queues
+a parked waiter or leaves the probe for the armed owner's `put_prev` and
+kicks a remote owner after unlocking.
+
 **Signal interruption.** Under the waiter's `task` lock, `signal_wait`
 checks the ticket and either wins, observes a completed matching ticket,
 or rejects a stale ticket. A competing completion keeps its wake source

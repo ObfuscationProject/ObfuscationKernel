@@ -613,6 +613,11 @@ TIOCNOTTY from another member only detaches that member.
 
 ### 9.9 Interrupted terminal calls — landed (S7)
 
+Each PTY arm and rearm links the ticket before checking readiness again
+under the tty lock. A read checks its requested count and VMIN/VTIME state.
+A write checks the next uncommitted byte, including expansion and signal
+outbox space. A ready operation completes the new ticket immediately.
+
 A Linux console read and a Linux PTY read or write that waits binds its
 captured syscall origin when the wait is armed (a PTY call keeps its captured
 continuation; a console read re-dispatches its frame and binds every wait it

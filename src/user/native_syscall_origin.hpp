@@ -925,7 +925,9 @@ public:
                     process,
                     view,
                     scheduler,
-                    Adapter::Family::module_call
+                    unix_operation == Call::recvfrom ? Adapter::Family::pipe_read
+                    : unix_operation == Call::sendto ? Adapter::Family::pipe_write
+                                                     : Adapter::Family::module_call
                 );
             }
             return {};
@@ -1066,6 +1068,12 @@ public:
         return observed.value().trap();
     }
 
+    [[nodiscard]] u64 image(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record ? record->identity.image : 0;
+    }
+
     [[nodiscard]] Identity identity(
         const sched::ProcessControlBlock& process,
         const sched::ThreadControlBlock& thread
@@ -1141,7 +1149,11 @@ public:
             const auto operation = Adapter::Codec::syscall_number(
                 binding.vectors.count ? abi::linux_user::Operation::readv : abi::linux_user::Operation::read
             );
-            if (!call || !operation || call.value().number != *operation
+            if (!call || !operation
+                || (call.value().number != *operation
+                    && (binding.vectors.count
+                        || abi::linux_user::tcp_call<Selected>(call.value().number)
+                               != abi::linux_user::TcpCall::recvfrom))
                 || static_cast<i32>(call.value().arguments[0]) != binding.fd
                 || call.value().arguments[1] != binding.output)
             {
@@ -1169,7 +1181,11 @@ public:
             const auto operation = Adapter::Codec::syscall_number(
                 binding.vectors.count ? abi::linux_user::Operation::writev : abi::linux_user::Operation::write
             );
-            if (!call || !operation || call.value().number != *operation
+            if (!call || !operation
+                || (call.value().number != *operation
+                    && (binding.vectors.count
+                        || abi::linux_user::tcp_call<Selected>(call.value().number)
+                               != abi::linux_user::TcpCall::sendto))
                 || static_cast<i32>(call.value().arguments[0]) != binding.fd
                 || call.value().arguments[1] != binding.input)
             {
@@ -1310,12 +1326,18 @@ public:
         const auto* record = resolve(identity, false);
         const auto* thread =
             record && record->scheduler ? record->scheduler->find_thread(identity.pid, identity.tid) : nullptr;
+        const auto* process = thread ? record->scheduler->find(identity.pid) : nullptr;
         return record && record->kind == Kind::linux_restart && record->bound
                && record->family == Adapter::Family::pipe_write && record->terminal == Terminal::none
-               && record->write_binding == binding && same_frame(record->frame, frame) && thread
-               && thread->syscall_pending && thread->wait_registration.ticket() == binding.ticket
-               && !thread->wait_registration.active()
-               && thread->wait_registration.completion() == sched::WaitCompletion::cancelled;
+               && record->write_binding == binding && same_frame(record->frame, frame) && process
+               && thread->syscall_pending
+               && record->scheduler->observe_wait(
+                      *process,
+                      *thread,
+                      binding.ticket,
+                      sched::ThreadWaitReason::pipe_write,
+                      binding.pipe
+                  ) == sched::WaitCompletion::cancelled;
     }
 
     // A FUTEX_WAIT whose wait completed (woken, timed out or cancelled) and
@@ -1329,14 +1351,9 @@ public:
     ) const
     {
         const auto* record = resolve(identity, false);
-        const auto* thread =
-            record && record->scheduler ? record->scheduler->find_thread(identity.pid, identity.tid) : nullptr;
         return record && record->kind == Kind::linux_restart && record->bound
                && family_admits<FutexBinding>(record->family) && record->terminal == terminal_tag<FutexBinding>()
-               && record->futex_binding == binding && same_frame(record->frame, frame) && thread
-               && thread->syscall_pending && thread->wait_registration.ticket() == binding.ticket
-               && !thread->wait_registration.active()
-               && thread->wait_registration.completion() != sched::WaitCompletion::none;
+               && record->futex_binding == binding && same_frame(record->frame, frame) && completed_futex_wait(*record);
     }
 
     bool advance_pipe_write(
@@ -1507,7 +1524,7 @@ public:
             }
         }
         const auto* record = restart_record<Binding>(identity);
-        if (!family_admits<Binding>(record->family) || !record->site.bytes)
+        if (!record || !family_admits<Binding>(record->family) || !record->site.bytes)
         {
             return Status::unsupported("syscall restart has no captured opcode qualification");
         }
@@ -1560,6 +1577,10 @@ public:
             return false;
         }
         auto* record = const_cast<Record*>(restart_record<Binding>(identity));
+        if (!record)
+        {
+            return false;
+        }
         record->live = false;
         record->bound = false;
         return true;
@@ -2189,7 +2210,8 @@ private:
         }
         else
         {
-            return resolve(identity);
+            // validate_bound already checked the ticket under task.
+            return resolve(identity, false);
         }
     }
 
@@ -2335,11 +2357,11 @@ private:
         }
         const auto* process = record.scheduler ? record.scheduler->find(identity.pid) : nullptr;
         const auto* thread = record.scheduler ? record.scheduler->find_thread(identity.pid, identity.tid) : nullptr;
+        const auto wait = process && thread ? record.scheduler->wait_snapshot(*process, *thread)
+                                            : sched::SchedulerState::WaitSnapshot{};
         if (!process || !thread || process->resources().personality != sched::UserPersonality::linux
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
-            || thread->state != sched::ProcessState::running || thread->wait_registration.active()
-            || thread->wait_registration.ticket() != record.linux_udp_wait
+            || process->departed() || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
+            || wait.state != sched::ProcessState::running || wait.active || wait.ticket != record.linux_udp_wait
             || thread->dispatch_count != record.linux_udp_dispatch || record.scheduler->current_thread() != thread
             || record.scheduler->current_pid() != identity.pid
             || !same_space(process->resources().native_space, identity.space)
@@ -2370,8 +2392,7 @@ private:
         const auto* process = record.scheduler ? record.scheduler->find(identity.pid) : nullptr;
         const auto* thread = record.scheduler ? record.scheduler->find_thread(identity.pid, identity.tid) : nullptr;
         const auto personality = capture.linux_ ? sched::UserPersonality::linux : sched::UserPersonality::native;
-        if (!process || !thread || process->resources().personality != personality
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
+        if (!process || !thread || process->resources().personality != personality || process->departed()
             || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
             || thread->state != sched::ProcessState::running || thread->wait_registration.active()
             || thread->wait_registration.ticket() != record.tcp_wait || thread->dispatch_count != record.tcp_dispatch
@@ -2448,10 +2469,8 @@ private:
         const auto* process = record.scheduler ? record.scheduler->find(identity.pid) : nullptr;
         const auto* thread = record.scheduler ? record.scheduler->find_thread(identity.pid, identity.tid) : nullptr;
         if (!process || !thread || process->resources().personality != sched::UserPersonality::linux
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
-            || (thread->state != sched::ProcessState::running && thread->state != sched::ProcessState::runnable
-                && thread->state != sched::ProcessState::blocked)
+            || process->departed() || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
+            || !record.scheduler->wait_snapshot(*process, *thread).live()
             || !same_space(process->resources().native_space, identity.space)
             || !same_frame(thread->native_frame, record.frame)
             || !pure_linux_udp(
@@ -2500,28 +2519,32 @@ private:
                           : !binding.ticket.generation && !binding.request_sequence);
     }
 
+    [[nodiscard]] static std::optional<sched::WaitCompletion> udp_completion(
+        const Record& record,
+        sched::WaitTicket ticket,
+        u32 endpoint
+    )
+    {
+        const auto* process = record.scheduler->find(record.identity.pid);
+        const auto* thread = record.scheduler->find_thread(record.identity.pid, record.identity.tid);
+        if (!process || !thread || !thread->native_active || !thread->syscall_pending)
+        {
+            return std::nullopt;
+        }
+        const auto wait = record.scheduler->wait_snapshot(*process, *thread);
+        return wait.active || wait.runnable() ? wait.observe(ticket, sched::ThreadWaitReason::udp_receive, endpoint)
+                                              : std::nullopt;
+    }
+
     [[nodiscard]] static bool current_linux_udp_wait(
         const Record& record,
         const LinuxUdpReceiveBinding& binding,
         sched::WaitCompletion cause
     )
     {
-        const auto* thread =
-            record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || thread->wait_registration.ticket() != binding.ticket || !binding.ticket.generation
-            || !valid_linux_udp_binding(record.identity, binding, true))
-        {
-            return false;
-        }
-        if (cause == sched::WaitCompletion::none)
-        {
-            return thread->wait_registration.pending(binding.ticket) && thread->state == sched::ProcessState::blocked
-                   && thread->wait_reason == sched::ThreadWaitReason::udp_receive
-                   && thread->wait_key == binding.endpoint;
-        }
-        return cause == sched::WaitCompletion::ready && !thread->wait_registration.active()
-               && thread->wait_registration.completion() == cause
-               && (thread->state == sched::ProcessState::running || thread->state == sched::ProcessState::runnable);
+        return record.scheduler && valid_linux_udp_binding(record.identity, binding, true)
+               && (cause == sched::WaitCompletion::none || cause == sched::WaitCompletion::ready)
+               && udp_completion(record, binding.ticket, binding.endpoint) == cause;
     }
 
     [[nodiscard]] bool current_linux_udp_access(const Identity& identity, const LinuxUdpReceiveBinding& binding) const
@@ -2529,16 +2552,20 @@ private:
         const auto* record = resolve_linux_udp_receive_identity(identity);
         const auto* thread =
             record && record->scheduler ? record->scheduler->find_thread(identity.pid, identity.tid) : nullptr;
-        if (!record || !thread || record->linux_udp_receive_binding != binding
-            || record->scheduler->current_pid() != identity.pid || record->scheduler->current_thread() != thread
-            || thread->state != sched::ProcessState::running)
+        const auto* process = thread ? record->scheduler->find(identity.pid) : nullptr;
+        if (!process || record->linux_udp_receive_binding != binding || record->scheduler->current_pid() != identity.pid
+            || record->scheduler->current_thread() != thread)
+        {
+            return false;
+        }
+        const auto wait = record->scheduler->wait_snapshot(*process, *thread);
+        if (wait.state != sched::ProcessState::running || wait.active)
         {
             return false;
         }
         return binding.ticket.generation
                    ? current_linux_udp_wait(*record, binding, sched::WaitCompletion::ready)
-                   : valid_linux_udp_binding(identity, binding, false) && !thread->wait_registration.active()
-                         && thread->wait_registration.ticket() == record->linux_udp_wait
+                   : valid_linux_udp_binding(identity, binding, false) && wait.ticket == record->linux_udp_wait
                          && thread->dispatch_count == record->linux_udp_dispatch;
     }
 
@@ -2585,11 +2612,9 @@ private:
         }
         const auto* process = record.scheduler ? record.scheduler->find(identity.pid) : nullptr;
         const auto* thread = record.scheduler ? record.scheduler->find_thread(identity.pid, identity.tid) : nullptr;
-        if (!process || process->resources().personality != sched::UserPersonality::native
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
+        if (!process || process->resources().personality != sched::UserPersonality::native || process->departed()
             || !thread || !thread->native_active || !thread->syscall_pending || owned(*thread) != &record
-            || (thread->state != sched::ProcessState::running && thread->state != sched::ProcessState::runnable
-                && thread->state != sched::ProcessState::blocked)
+            || !record.scheduler->wait_snapshot(*process, *thread).live()
             || !same_space(process->resources().native_space, record.identity.space)
             || !same_frame(thread->native_frame, record.frame))
         {
@@ -2631,34 +2656,25 @@ private:
         NativeUdpWaitState state
     )
     {
-        const auto* thread =
-            record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->native_active || !thread->syscall_pending
-            || thread->wait_registration.ticket() != binding.ticket || !description || !description->references
-            || !description->readable || description->native_udp_handle != binding.endpoint)
+        if (!description || !description->references || !description->readable
+            || description->native_udp_handle != binding.endpoint)
         {
             return false;
         }
+        const auto cause = udp_completion(record, binding.ticket, binding.endpoint);
         if (state == NativeUdpWaitState::pending)
         {
-            return thread->wait_registration.pending(binding.ticket) && thread->state == sched::ProcessState::blocked
-                   && thread->wait_reason == sched::ThreadWaitReason::udp_receive
-                   && thread->wait_key == binding.endpoint;
-        }
-        if (thread->wait_registration.active()
-            || (thread->state != sched::ProcessState::runnable && thread->state != sched::ProcessState::running))
-        {
-            return false;
+            return cause == sched::WaitCompletion::none;
         }
         switch (state)
         {
             case NativeUdpWaitState::ready:
-                return thread->wait_registration.completion() == sched::WaitCompletion::ready;
+                return cause == sched::WaitCompletion::ready;
             case NativeUdpWaitState::cancelled:
-                return thread->wait_registration.completion() == sched::WaitCompletion::cancelled;
+                return cause == sched::WaitCompletion::cancelled;
             case NativeUdpWaitState::interrupted:
-                return thread->wait_registration.completion() == sched::WaitCompletion::interrupted;
+                return cause == sched::WaitCompletion::interrupted;
             default:
                 return false;
         }
@@ -2727,13 +2743,28 @@ private:
                && binding.description != sched::invalid_description && binding.pipe != sched::invalid_description;
     }
 
+    [[nodiscard]] static std::optional<sched::WaitCompletion> futex_completion(
+        const Record& record,
+        const FutexBinding& binding
+    )
+    {
+        const auto* process = record.scheduler ? record.scheduler->find(record.identity.pid) : nullptr;
+        const auto* thread =
+            process ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
+        if (!thread || !thread->syscall_pending)
+        {
+            return std::nullopt;
+        }
+        return record.scheduler
+            ->observe_wait(*process, *thread, binding.ticket, sched::ThreadWaitReason::futex, binding.address);
+    }
+
     [[nodiscard]] static bool current_wait(const Record& record, const FutexBinding& binding)
     {
-        const auto* thread =
-            record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        return thread && thread->syscall_pending && thread->state == sched::ProcessState::blocked
-               && thread->wait_reason == sched::ThreadWaitReason::futex && thread->wait_key == binding.address
-               && thread->wait_registration.pending(binding.ticket);
+        const auto cause = futex_completion(record, binding);
+        // Initial binding retains a racing result. Restart still needs a pending wait.
+        return cause == sched::WaitCompletion::none
+               || (!record.bound && (cause == sched::WaitCompletion::ready || cause == sched::WaitCompletion::timeout));
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const FutexBinding& binding)
@@ -2831,7 +2862,9 @@ private:
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ModuleCallBinding& binding)
     {
         return binding.ticket.generation && binding.ticket.owner == identity.pid
-               && binding.ticket.thread == identity.tid && binding.fd >= 0 && binding.key;
+               && binding.ticket.thread == identity.tid && binding.fd >= 0
+               && (binding.key || binding.reason == sched::ThreadWaitReason::pipe_read
+                   || binding.reason == sched::ThreadWaitReason::pipe_write);
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const TerminalControlBinding& binding)
@@ -3035,11 +3068,8 @@ private:
         {
             return false;
         }
-        const auto* thread =
-            record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        return thread && thread->syscall_pending && thread->wait_registration.ticket() == record.futex_binding.ticket
-               && !thread->wait_registration.active()
-               && thread->wait_registration.completion() != sched::WaitCompletion::none;
+        const auto cause = futex_completion(record, record.futex_binding);
+        return cause && *cause != sched::WaitCompletion::none;
     }
 
     [[nodiscard]] static bool executable(const sched::ProcessResources& resources, uptr address, usize bytes)

@@ -259,7 +259,9 @@ outcome:
   `docs/qualification/NATIVE_RESTART_PUBLICATION.md`): the call parks on the
   file's channel (`device_read`, the file's key) with a retry deadline of one
   millisecond and binds a `ModuleCallBinding` (ticket, descriptor, key) to
-  its origin. The park's owner check finds the binding, so the wait is
+  its origin. A notification that completes the exact ticket READY before
+  the deadline is installed leaves the same restart decision in force.
+  The park's owner check finds the binding, so the wait is
   interruptible and the pending signal probes it at once; the resume
   (`ModuleCallAccess`, in the terminal signal family) then publishes the
   restart (the original frame, its program counter on the system call

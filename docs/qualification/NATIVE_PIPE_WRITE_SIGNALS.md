@@ -31,8 +31,9 @@ the old request. The eventual re-entry obtains a fresh wait and resolves its
 descriptor anew. N64/PPC use the typed restart publication path. Ignored, blocked
 and stale-origin signals cannot acquire publication authority.
 
-Thread exit, group finish, process release, exec retirement and stale-wait
-pruning cancel the owned operation and release the description pin. Separate
+Thread exit, group finish, process release and exec retirement cancel the
+owned operation and release the description pin. Pruning a stale wait with
+committed progress leaves the original caller its count to publish. Separate
 PIPE_WRITE diagnostics identify admission, rearm, origin and terminal events.
 Consumer integration and full native validation are still required.
 

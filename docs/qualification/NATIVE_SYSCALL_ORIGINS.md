@@ -45,8 +45,8 @@ and advances only the exact ticket. Previous permits then fail validation.
 
 Permit validation re-resolves canonical process/thread storage by stable IDs from
 the captured scheduler. It checks current lease, image, address space, the full
-unmodified syscall-input frame, pending exact wait and readable original pipe
-description. A cancelled/replaced wait is rejected before the prune sweep. No
+unmodified syscall-input frame, exact pending or READY ticket and readable
+original pipe description. A cancelled/replaced wait is rejected before the prune sweep. No
 movable PCB, TCB or frame pointer is retained, so process compaction needs no
 origin pointer rebasing. Existing n64/PPC readiness relocation transactions remain
 unchanged and independently required.

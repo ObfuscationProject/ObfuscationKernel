@@ -351,6 +351,33 @@ void run()
         CHECK(!f->origins.validate_bound(id, t.native_frame, binding));
         CHECK(!f->origins.prepare_restart(id, t.native_frame, binding));
     }
+    // A shared wake or deadline may precede the first bind.
+    for (auto cause : {sched::WaitCompletion::ready, sched::WaitCompletion::timeout})
+    {
+        auto f = std::make_unique<F>();
+        const bool timed = cause == sched::WaitCompletion::timeout;
+        const auto number = *lu::Codec<P>::syscall_number(lu::Operation::futex);
+        const auto id = f->capture(number, 0, timed);
+        auto& t = f->thread();
+        t.syscall_pending = true;
+        const auto ticket = f->scheduler.register_current_wait(sched::ThreadWaitReason::futex, word);
+        CHECK(ticket && f->scheduler.complete_wait(ticket.value(), cause));
+        typename Origin::FutexBinding binding{
+            {&f->origins, 1, 1, 1},
+            ticket.value(),
+            word,
+            0,
+            7,
+            number,
+            timed ? word + 16 : 0,
+            timed ? 1000u : 0u,
+            timed ? 1u : 0u
+        };
+        CHECK(f->origins.bind(id, t.native_frame, binding));
+        CHECK(f->origins.validate_completed_futex(id, t.native_frame, binding));
+        CHECK(!f->origins.validate_bound(id, t.native_frame, binding));
+        CHECK(!f->origins.prepare_restart(id, t.native_frame, binding));
+    }
     for (u32 unsupported : {1u, 129u, 3u, 9u, 137u, 256u})
     {
         auto f = std::make_unique<F>();

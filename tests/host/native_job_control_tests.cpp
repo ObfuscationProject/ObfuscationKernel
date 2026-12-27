@@ -199,6 +199,7 @@ sched::WaitTicket park(Kernel& kernel, u64 pid)
     auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::vfs_operation, 0);
     CHECK(ticket);
     kernel.scheduler().find_thread(pid, pid)->syscall_pending = true;
+    kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     return ticket.value();
 }
 
@@ -701,6 +702,38 @@ void own_group_orphan(Kernel& kernel, bool child_member)
     release(kernel, q);
 }
 
+void signal_during_arm(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    handle(kernel, pid, 1);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    const auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::pipe_read, 0);
+    CHECK(ticket);
+    auto* thread = scheduler.current_thread();
+    thread->syscall_pending = true;
+    // The caller has not published a continuation yet.
+    expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::sent);
+    expect(thread->probe && shared(pid).pending_mask().contains(1));
+    scheduler.settle_park(0, sched::WaitClass::interruptible, false);
+    // READY between directed lookup and admission must still admit the signal.
+    const auto admit = [&](const auto& process, const auto& target, i32 signal, const auto& wait)
+    {
+        CHECK(wait.ticket == ticket.value());
+        unpark(kernel, pid, ticket.value());
+        return native::private_jobctl_admit_blocked(kernel, process, target, signal, wait);
+    };
+    const auto deliver = [](auto&, auto&, auto) -> i64 { return 0; };
+    expect(
+        user::send_directed_signal<
+            lu::Profile::x86_64>(scheduler, *scheduler.find(pid), false, {pid, pid, 1}, deliver, admit)
+        == 0
+    );
+    expect(!thread->wait_registration.active());
+    drain(pid);
+    release(kernel, pid);
+}
+
 // Kernel senders: a caught signal no thread can take is owed and drained once
 // a wait completes; SIG_IGN, CONT, pid-slot reuse and an exec into another
 // personality drop it, a same-personality exec keeps it.
@@ -983,6 +1016,7 @@ int main()
     orphan_pass(kernel, false);
     own_group_orphan(kernel, true);
     own_group_orphan(kernel, false);
+    signal_during_arm(kernel);
     owed(kernel);
     acted_not_refused(kernel);
     timer_retry(kernel);

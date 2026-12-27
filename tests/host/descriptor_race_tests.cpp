@@ -657,6 +657,13 @@ void wake_versus_observation()
                 barrier.arrive_and_wait();
                 for (;;)
                 {
+                    const auto snapshot = f.scheduler.wait_snapshot(*process, owner);
+                    CHECK(snapshot.ticket == ticket && snapshot.wait_class == WaitClass::interruptible);
+                    CHECK(snapshot.reason == ThreadWaitReason::pipe_read && snapshot.key == pipe);
+                    CHECK(
+                        snapshot.active ? snapshot.view == SchedulerState::WaitView::parked
+                                        : snapshot.runnable() && snapshot.completion == WaitCompletion::ready
+                    );
                     const auto seen =
                         f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_read, pipe);
                     if (!seen)
@@ -683,6 +690,7 @@ void wake_versus_observation()
             auto armed = f.scheduler.arm_pipe_wait(ThreadWaitReason::pipe_read, pipe);
             CHECK(armed);
             ticket = armed.value();
+            f.scheduler.settle_park(0, WaitClass::interruptible, false);
             f.scheduler.put_prev(0);
             // Another channel, or an older ticket, is not this wait.
             CHECK(!f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_write, pipe));
@@ -707,6 +715,75 @@ void wake_versus_observation()
     }
     expect_clean_checks();
     std::printf("wake_versus_observation rounds=%zu pending=%zu stale=0\n", rounds, pending.load());
+}
+
+// The generator observed an armed wait. Race its probe against put_prev,
+// then inspect a ready receive while its owner is picked.
+void probe_versus_park()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto& owner = f.thread(pid);
+    auto& process = *f.scheduler.find(pid);
+    constexpr usize rounds = 4000;
+    Barrier barrier{2};
+    Order order;
+    std::thread generator(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                const auto wait = f.scheduler.wait_snapshot(process, owner);
+                CHECK(wait.view == SchedulerState::WaitView::armed && wait.wait_class == WaitClass::interruptible);
+                barrier.arrive_and_wait();
+                order.before(round, 1);
+                CHECK(f.scheduler.probe_wait(wait.ticket, true));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+                barrier.arrive_and_wait();
+                for (unsigned i = 0; i < 8; ++i)
+                {
+                    const auto ready = f.scheduler.wait_snapshot(process, owner);
+                    CHECK(ready.runnable() && ready.ticket == wait.ticket && ready.completion == WaitCompletion::ready);
+                }
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    const smp::ScopedHostedCpu cpu{0};
+    WaitTicket ticket{};
+    for (usize round = 0; round < rounds; ++round)
+    {
+        f.run(pid);
+        auto armed = f.scheduler.register_current_wait(ThreadWaitReason::udp_receive, 1);
+        CHECK(armed);
+        CHECK(!f.scheduler.probe_wait(ticket, true));
+        ticket = armed.value();
+        f.scheduler.settle_park(0, WaitClass::interruptible, false);
+        barrier.arrive_and_wait();
+        barrier.arrive_and_wait();
+        order.before(round, 0);
+        f.scheduler.put_prev(0);
+        order.after(round, 0);
+        barrier.arrive_and_wait();
+        CHECK(owner.probe && owner.queued_cpu != no_cpu);
+        CHECK(f.scheduler.complete_wait(ticket, WaitCompletion::ready));
+        barrier.arrive_and_wait();
+        f.run(pid);
+        barrier.arrive_and_wait();
+        f.scheduler.settle_wait_links(0);
+        f.scheduler.put_prev(0);
+    }
+    generator.join();
+    process.set_state(ProcessState::zombie);
+    CHECK(!f.scheduler.observe_wait(process, owner, ticket, ThreadWaitReason::udp_receive, 1));
+    process.set_state(ProcessState::runnable);
+    owner.state = ProcessState::exited;
+    CHECK(!f.scheduler.observe_wait(process, owner, ticket, ThreadWaitReason::udp_receive, 1));
+    expect_clean_checks();
+    std::printf("probe_versus_park rounds=%zu lost=0\n", rounds);
 }
 
 // The AF_UNIX rights collection against a send (spec 4.13): one CPU passes
@@ -1287,6 +1364,7 @@ int main()
     two_thread_openat();
     pipe_no_lost_wake();
     wake_versus_observation();
+    probe_versus_park();
     unix_gc_versus_send();
     tty_commit_retry();
     ram_rename_versus_lookup();

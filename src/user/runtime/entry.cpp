@@ -215,17 +215,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (const auto object = pipe_write_object(pid, calling_tid); object.pool)
         {
-            auto saved = pipe_write_objects.resolve(object);
-            if (!saved)
-            {
-                runtime_failure = saved.status();
-                return error(saved.status());
-            }
-            if (caller->wait_registration.ticket() == saved.value()->ticket)
-            {
-                return resume_pipe_write(kernel, *process, object, complete);
-            }
-            cancel_pipe_write(kernel, object);
+            return resume_pipe_write(kernel, *process, object, complete);
         }
     }
     // Blocking may clear the current CPU slot; retain identity rather than
@@ -1881,7 +1871,8 @@ InterruptedWait resume_interrupted_wait(
         }
     }
     else if (
-        selected->state == sched::ProcessState::blocked && !private_sleep_signal_complete(kernel, *owner, *selected)
+        kernel.scheduler().wait_snapshot(*owner, *selected).state == sched::ProcessState::blocked
+        && !private_sleep_signal_complete(kernel, *owner, *selected)
     )
     {
         return InterruptedWait::stay;
@@ -1906,20 +1897,18 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
 #if defined(OK_STEP_SIGNALS)
     for (auto& candidate : kernel.scheduler().processes())
     {
-        if (candidate.state() == sched::ProcessState::created || candidate.state() == sched::ProcessState::zombie
-            || candidate.state() == sched::ProcessState::exited || candidate.job_control().stopped)
+        if (candidate.departed() || candidate.job_control().stopped)
         {
             continue;
         }
         for (auto& thread : candidate.live_threads())
         {
-            if (!thread.native_active || thread.state != sched::ProcessState::blocked || thread.probe
-                || thread.on_cpu != sched::no_cpu || thread.queued_cpu != sched::no_cpu)
+            const auto wait = kernel.scheduler().wait_snapshot(candidate, thread);
+            if (!thread.native_active || wait.view != sched::SchedulerState::WaitView::parked || wait.probed)
             {
                 continue;
             }
-            if (private_wait_signal_ready(kernel, candidate, thread, now)
-                && kernel.scheduler().probe_parked(candidate, thread))
+            if (private_wait_signal_ready(kernel, candidate, thread, now) && kernel.scheduler().probe_wait(wait.ticket))
             {
                 smp::count_check(smp::KernelCheck::audit_repairs, "audit: interrupted wait without a probe");
                 ++repairs;
@@ -2117,7 +2106,8 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     }
     auto& process = *slot.process;
     auto& thread = *slot.thread;
-    if (!thread.native_active || thread.state != sched::ProcessState::blocked || !thread.wait_registration.active())
+    if (!thread.native_active
+        || kernel.scheduler().wait_snapshot(process, thread).view == sched::SchedulerState::WaitView::not_waiting)
     {
         return;
     }
@@ -2146,9 +2136,11 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
 // stays uninterruptible; a kill ends it.
 void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
 {
-    const bool lock_wait = thread.wait_reason == sched::ThreadWaitReason::device_read
-                           && ((thread.wait_key >> 56) == 0x46 || (thread.wait_key >> 56) == 0x49);
-    if (process.resources().personality != Personality::linux || !thread.wait_registration.active()
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    const bool lock_wait =
+        wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
+    if (process.resources().personality != Personality::linux
+        || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || (!lock_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
@@ -2168,10 +2160,7 @@ void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, s
     static_cast<void>(syscall_origins.bind_module_call(
         origin,
         thread.native_frame,
-        {thread.wait_registration.ticket(),
-         static_cast<i32>(static_cast<u32>(call.value().arguments[0])),
-         thread.wait_key,
-         thread.wait_reason}
+        {wait.ticket, static_cast<i32>(static_cast<u32>(call.value().arguments[0])), wait.key, wait.reason}
     ));
 }
 
@@ -3951,7 +3940,7 @@ bool step(Kernel& kernel)
 #endif
         auto* resumed = route.free ? running : kernel.scheduler().find_thread(chosen.pid, chosen.tid);
         if (!route.free && after && resumed && resumed->native_active && !complete
-            && resumed->wait_reason == sched::ThreadWaitReason::device_read)
+            && kernel.scheduler().wait_snapshot(*after, *resumed).reason == sched::ThreadWaitReason::device_read)
         {
             bind_descriptor_wait(kernel, *after, *resumed);
         }

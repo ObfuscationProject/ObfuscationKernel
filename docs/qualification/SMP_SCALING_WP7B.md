@@ -155,8 +155,8 @@ at 0 for `hotplug` and `signal`; `process` and `wait` still read above 0.
     builds, and the predicate decides it. The field keeps its name and its
     place in `OK_SMP_KERNEL_CHECKS` (no format change). The gate still
     requires 0.
-  - An armed wait whose owner has not parked yet keeps the predicate, as in
-    WP4d.
+  - An armed wait whose class is still unknown is provisionally
+    interruptible until its owner settles the park.
 - **The signal gate** (spec 4.7, with a deviation: see below).
   - **What it covers.** All of the runtime's signal state is under one class
     B gate, `signal_gate`: a `ServingGate` at the new rank `signal` = 12,
@@ -218,17 +218,17 @@ at 0 for `hotplug` and `signal`; `process` and `wait` still read above 0.
   - A blocking sigsuspend or sigtimedwait is armed without the BKL. Its
     resume still runs under it and counts as a bail-out.
   - `signal` joins `converted_families`.
-- **Generation inside a free call reads no wait objects** (spec 4.7).
-  - The waiter's wait objects and syscall-origin records belong to their
-    owner, or to a BKL holder (`check_owner_or_bkl`).
-  - So a generator in a free syscall (`smp::in_kernel_free()`) takes an
-    armed wait whose owner has not recorded its class yet as interruptible.
+- **Generation during wait construction** (spec 4.7).
+  - Even a BKL holder can observe a free caller constructing its wait.
+    A generator samples the state, placement, class and ticket together
+    under `task` and leaves the wait object to its owner.
   - It probes a waiter by signal state alone: a signal wait always, any
     other interruptible waiter when a pending signal it does not block
     would interrupt it (`private_signal_interrupting`).
   - The resume re-evaluates the wait's own readiness and parks again what
     it does not end.
-  - Under the BKL, and in the hosted models, generation is unchanged.
+  - The exact-ticket probe decides placement again under `task`, so a
+    concurrent park cannot lose the probe.
 - **Integration with WP7a** (this round).
   - Ranks: the signal gate stays at 12 and WP7a's network service gate
     moves to 13. A signal holder may tear down socket state (process exit,
@@ -279,10 +279,8 @@ state is what a conversion has to put under a lock of its own first.
   - The 22 arm sites do not know the class before they create their wait
     objects (WP4d). The class stays recorded at park and is now
     authoritative there.
-  - Under the BKL, generation still runs the predicate for an armed wait
-    whose owner has not parked yet (every locked arm site holds the BKL).
-  - Inside a free syscall, generation takes such a wait as interruptible.
-    It probes by signal state, not by the wait objects (above).
+  - Until the owner records its class, an armed wait is provisionally
+    interruptible. Both locked and free generators probe by signal state.
 - **A caught signal pending at fork does not abort the fork.**
   - Linux returns `-ERESTARTNOINTR`. That needs a fork restart: the
     syscall-restart adapters (`native_syscall_restart.hpp`) admit only

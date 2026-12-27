@@ -142,7 +142,7 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
     if (auto* process = kernel.scheduler().find(wait.pid))
     {
         if (auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
-            owner && !owner->wait_registration.active())
+            owner && !kernel.scheduler().wait_snapshot(*process, *owner).active)
         {
             kernel.scheduler().release_wait_links(*process, *owner);
         }
@@ -234,13 +234,17 @@ void prune_poll_waits(Kernel& kernel)
         const auto& wait = *resolved.value();
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !thread->native_active || process->state() == sched::ProcessState::zombie
-            || process->state() == sched::ProcessState::exited || thread->state == sched::ProcessState::exited
-            || !kernel.scheduler().observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::poll))
+        const auto cause =
+            process && thread
+                ? kernel.scheduler().observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::poll)
+                : std::nullopt;
+        if (!cause || !thread->native_active)
         {
             cancel_poll(kernel, object);
         }
-        else if (wait.tcp_endpoint.generation && thread->wait_registration.active() && !tcp_installed(*process, wait))
+        else if (
+            wait.tcp_endpoint.generation && *cause == sched::WaitCompletion::none && !tcp_installed(*process, wait)
+        )
         {
             // A pin keeps the stream alive, but a close need not change its readiness.
             static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
@@ -1166,8 +1170,7 @@ i64 child_wait_probe(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
         {
             continue;
         }
-        const bool dead =
-            child->state() == sched::ProcessState::zombie || child->state() == sched::ProcessState::exited;
+        const bool dead = child->departed();
         // Linux wait_task_zombie: without WEXITED a zombie is skipped and
         // leaves ECHILD in place; it can never become reportable.
         if (dead && !request.exited)
@@ -1308,21 +1311,20 @@ void prune_child_waits(Kernel& kernel)
         const auto& wait = *resolved.value();
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !thread->native_active || !thread->syscall_pending
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited
-            || !kernel.scheduler().observe_wait(
-                *process,
-                *thread,
-                wait.ticket,
-                sched::ThreadWaitReason::child,
-                child_wait_key(wait.operation)
-            ))
+        const auto cause = process && thread ? kernel.scheduler().observe_wait(
+                                                   *process,
+                                                   *thread,
+                                                   wait.ticket,
+                                                   sched::ThreadWaitReason::child,
+                                                   child_wait_key(wait.operation)
+                                               )
+                                             : std::nullopt;
+        if (!cause || !thread->native_active || !thread->syscall_pending)
         {
             cancel_child_wait(kernel, object);
             continue;
         }
-        if (thread->wait_registration.active() && child_wait_probe(kernel, wait.pid, wait.operation) != -11)
+        if (*cause == sched::WaitCompletion::none && child_wait_probe(kernel, wait.pid, wait.operation) != -11)
         {
             static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
         }

@@ -452,6 +452,11 @@ void binding_and_rearm()
     CHECK(f.scheduler->complete_wait(binding.ticket, sched::WaitCompletion::ready));
     CHECK(f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::ready));
     CHECK(f.scheduler->activate_thread(f.pid, f.pid));
+    CHECK(f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::ready));
+    // A departed slot no longer owns even a matching completed ticket.
+    f.thread().slot_state = sched::ThreadSlotState::exited;
+    CHECK(!f.origins.validate_native_udp(captured.value(), f.thread().native_frame, binding, WaitState::ready));
+    f.thread().slot_state = sched::ThreadSlotState::live;
     auto rearmed = f.scheduler->register_current_wait(sched::ThreadWaitReason::udp_receive, f.endpoint);
     CHECK(rearmed);
     auto after = binding;

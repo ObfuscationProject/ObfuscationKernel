@@ -66,6 +66,7 @@ struct DirectedSignalTarget
     sched::ProcessControlBlock* process{};
     sched::ThreadControlBlock* thread{};
     bool retired_leader{};
+    sched::SchedulerState::WaitSnapshot wait{};
 
     [[nodiscard]] explicit operator bool() const
     {
@@ -100,14 +101,15 @@ struct DirectedSignalTarget
             {
                 continue;
             }
-            const bool retired = thread.state == sched::ProcessState::exited;
+            const auto wait = scheduler.wait_snapshot(process, thread);
+            const bool retired = wait.state == sched::ProcessState::exited;
             // The group leader remains addressable until wait/reap even after
             // its native entry resources are gone. Retired nonleaders do not.
             if (retired && tid != process.pid())
             {
                 return {};
             }
-            return {&process, &thread, retired};
+            return {&process, &thread, retired, wait};
         }
     }
     return {};
@@ -174,8 +176,17 @@ template <abi::linux_user::Profile Profile, typename Deliver, typename AdmitBloc
     }
     // Only a caller with a qualified wait continuation may admit blocked tasks.
     // The default remains refusal; signal masks and blocked waits are distinct.
-    if (target.thread->state == sched::ProcessState::blocked
-        && !std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal))
+    if (target.wait.state == sched::ProcessState::blocked
+        && ![&] {
+            if constexpr (requires { admit_blocked(*target.process, *target.thread, signal, target.wait); })
+            {
+                return admit_blocked(*target.process, *target.thread, signal, target.wait);
+            }
+            else
+            {
+                return std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal);
+            }
+        }())
     {
         return -95;
     }

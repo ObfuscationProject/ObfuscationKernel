@@ -607,9 +607,9 @@ Status scan_native_udp_receives(Kernel& kernel)
         }
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !thread->native_active || !thread->syscall_pending
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket)
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.live() || !thread->native_active || !thread->syscall_pending || snapshot.ticket != wait.ticket)
         {
             retire_native_udp_receive(kernel, object);
             if (!runtime_failure)
@@ -619,9 +619,9 @@ Status scan_native_udp_receives(Kernel& kernel)
             continue;
         }
         using State = SyscallOrigins::NativeUdpWaitState;
-        if (!thread->wait_registration.active())
+        if (!snapshot.active)
         {
-            const auto cause = thread->wait_registration.completion();
+            const auto cause = snapshot.completion;
             const auto state = cause == sched::WaitCompletion::ready         ? std::optional<State>{State::ready}
                                : cause == sched::WaitCompletion::cancelled   ? std::optional<State>{State::cancelled}
                                : cause == sched::WaitCompletion::interrupted ? std::optional<State>{State::interrupted}
@@ -1164,8 +1164,7 @@ Status prune_departed_linux_udp_receives(Kernel& kernel)
                 Status::fault("Linux UDP receive owner disappeared before checked retirement")
             );
         }
-        if (process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited)
+        if (!kernel.scheduler().wait_snapshot(*process, *thread).live())
         {
             if (!entry.object.pool)
             {
@@ -1606,8 +1605,9 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
         }
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || process->state() == sched::ProcessState::exited
-            || process->state() == sched::ProcessState::zombie || thread->state == sched::ProcessState::exited)
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.live())
         {
             if (auto status = retire_linux_udp_receive(kernel, object, LinuxUdpReceiveRetirement::process_exit);
                 !status)
@@ -1616,8 +1616,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
             }
             continue;
         }
-        const auto cause =
-            thread->wait_registration.active() ? sched::WaitCompletion::none : thread->wait_registration.completion();
+        const auto cause = snapshot.completion;
         if (!wait.capture || !wait.binding || *wait.binding != linux_udp_receive_binding(object, wait)
             || !syscall_origins.validate_linux_udp_receive(
                 *wait.capture,
@@ -1628,7 +1627,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
         {
             return fail(Status::denied("Linux UDP receive scan lost current captured owner"));
         }
-        if (wait.phase == LinuxUdpReceivePhase::published && thread->wait_registration.active())
+        if (wait.phase == LinuxUdpReceivePhase::published && snapshot.active)
         {
             // Readiness is the queue's business (notify_udp_receives); a pass
             // still notices a description that became nonblocking or closed.

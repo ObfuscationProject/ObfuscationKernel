@@ -514,7 +514,13 @@ with their own locks (`futex_bucket`, smp-scaling WP4c): FUTEX_WAIT compares
 the word and queues under its bucket (through `uaccess::with_user_word`), and
 WAKE_OP and CMP_REQUEUE hold the caller's `mm` and both buckets, so a compare
 and the enqueue or requeue that follows it cannot be split by another futex
-call. i386 has no CMPXCHG and starts no secondary CPU,
+call. If READY or TIMEOUT wins before initial origin binding, the exact
+ticket still authorizes the result. Only a pending ticket can restart.
+Requeue prepares destination pins before waking anyone, counts successful
+wakes and moves under each waiter's task lock, and fills positions lost to
+expiry in queue order.
+
+i386 has no CMPXCHG and starts no secondary CPU,
 so it uses plain aligned accesses; the build refuses that fallback on a
 profile that defines `OK_ARCH_SMP_START`. The SDK profiles
 `kernel-lock-atomic-word-...-v2` (wake-op) and

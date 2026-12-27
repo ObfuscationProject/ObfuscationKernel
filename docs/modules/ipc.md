@@ -35,6 +35,12 @@ lock (`docs/modules/scheduler.md`). `scripts/test_descriptor_races.py` races
 the pipe, AF_UNIX rights and PTY commit paths on host threads with the real
 locks (scope=model).
 
+Pipe and PTY writes, including vectored writes, retain the original frame,
+image and entry stack identity independently of restart authority. If the
+wait or capture becomes invalid after bytes moved, the original caller gets
+the committed count. Pruning leaves that result for the owner to publish.
+A replacement frame or image receives no result from the old call.
+
 The [pipe adapter](../abi/linux-pipes.md) describes resizing and atomic
 writes. The [UNIX stream adapter](../abi/linux-unix-pathname.md) describes
 names, half-close, credentials and the fixed transport limits.

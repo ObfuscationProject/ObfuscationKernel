@@ -66,7 +66,7 @@ u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thr
 
 bool jobctl_completed(const sched::ProcessControlBlock& process)
 {
-    return process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited;
+    return process.departed();
 }
 
 const job::Numbering& jobctl_numbering(const sched::ProcessControlBlock& process)
@@ -98,7 +98,7 @@ bool jobctl_blocks(const sched::ThreadControlBlock& thread, u32 signal)
 
 bool jobctl_live(const sched::ThreadControlBlock& thread)
 {
-    return thread.native_active && thread.state != sched::ProcessState::exited;
+    return thread.native_active && thread.slot_state == sched::ThreadSlotState::live;
 }
 
 // Kernel signals a Linux handler could not take yet (timers.cpp pattern).
@@ -462,7 +462,7 @@ void private_jobctl_settle(Kernel& kernel)
     for (auto& process : kernel.scheduler().processes())
     {
         if (process.resources().personality != Personality::linux || process.job_control().stopped
-            || process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+            || process.departed())
         {
             continue;
         }
@@ -473,7 +473,8 @@ void private_jobctl_settle(Kernel& kernel)
         }
         for (auto& thread : process.thread_records())
         {
-            if (!thread.native_active || thread.state != sched::ProcessState::blocked)
+            if (!thread.native_active
+                || kernel.scheduler().wait_snapshot(process, thread).state != sched::ProcessState::blocked)
             {
                 continue;
             }
@@ -666,8 +667,8 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
         unblocked = true;
         // A waiting thread qualifies by its wait's interruptible class (spec
         // 4.7), recorded when it parked.
-        qualified |= thread.state == sched::ProcessState::runnable || thread.state == sched::ProcessState::running
-                     || private_wait_interruptible(kernel, recipient, thread);
+        const auto wait = kernel.scheduler().wait_snapshot(recipient, thread);
+        qualified |= wait.runnable() || private_wait_interruptible(kernel, recipient, thread, wait);
     }
     if (!ignored && unblocked && !qualified && !recipient.job_control().stopped)
     {
@@ -764,22 +765,23 @@ bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     const auto& numbering = jobctl_numbering(recipient);
     const auto value = static_cast<u32>(signal);
     return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont
-           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target);
+           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
 }
 
 KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto* recipient = kernel.scheduler().find(pid);
-    if (!recipient || recipient->execution() != sched::ProcessExecution::user_process
-        || recipient->state() == sched::ProcessState::created || jobctl_completed(*recipient))
+    if (!recipient || recipient->execution() != sched::ProcessExecution::user_process || recipient->created()
+        || jobctl_completed(*recipient))
     {
         return KernelSignalSend::departed;
     }
@@ -1486,10 +1488,8 @@ struct TerminalSignalFamily
         if (kernel.scheduler().find(process.pid()) != &process
             || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
             || process.resources().personality != Personality::linux || thread.owner != process.pid()
-            || !thread.native_active || !thread.syscall_pending || process.state() == sched::ProcessState::zombie
-            || process.state() == sched::ProcessState::exited
-            || (thread.state != sched::ProcessState::blocked && thread.state != sched::ProcessState::runnable
-                && thread.state != sched::ProcessState::running))
+            || !thread.native_active || !thread.syscall_pending
+            || !kernel.scheduler().wait_snapshot(process, thread).live())
         {
             return false;
         }
@@ -1657,8 +1657,9 @@ void private_terminal_park_settle(Kernel& kernel)
         }
         for (auto& thread : process.thread_records())
         {
-            if (thread.state != sched::ProcessState::blocked
-                || thread.wait_reason != sched::ThreadWaitReason::job_control || !thread.wait_registration.active())
+            const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+            if (wait.view == sched::SchedulerState::WaitView::not_waiting
+                || wait.reason != sched::ThreadWaitReason::job_control)
             {
                 continue;
             }
@@ -1670,9 +1671,7 @@ void private_terminal_park_settle(Kernel& kernel)
             {
                 continue;
             }
-            static_cast<void>(
-                kernel.scheduler().complete_wait(thread.wait_registration.ticket(), sched::WaitCompletion::ready)
-            );
+            static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
         }
     }
 }

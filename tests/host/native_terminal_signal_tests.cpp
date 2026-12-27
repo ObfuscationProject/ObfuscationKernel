@@ -359,6 +359,19 @@ void pty_write_signal(Kernel& kernel)
     expect(take(kernel, pid, fds[1], sched::pipe_capacity) == sched::pipe_capacity);
     release(kernel, pid);
 
+    // A revoked binding cannot resume from byte zero or copy the suffix.
+    pid = linux_process(kernel, writer);
+    fds = make_pair(kernel, pid);
+    enter(kernel, pid, writer, linux_write, fds[0], input_at, 6000);
+    auto& revoked = thread_of(kernel, pid, writer);
+    expect(pending(kernel, pid, writer));
+    native::syscall_origins.revoke(revoked);
+    expect(take(kernel, pid, fds[1], sched::pipe_capacity) == sched::pipe_capacity);
+    resume(kernel, pid, writer);
+    expect(!revoked.syscall_pending && revoked.native_frame.registers[14] == sched::pipe_capacity);
+    expect(!native::pty_wait_object(pid, writer).pool);
+    release(kernel, pid);
+
     // The slave's buffer is full before the call: no progress, so SA_RESTART restarts.
     pid = linux_process(kernel, writer);
     fds = make_pair(kernel, pid);

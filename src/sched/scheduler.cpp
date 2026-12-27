@@ -1428,18 +1428,35 @@ void SchedulerState::settle_park(smp::CpuId cpu, WaitClass wait_class, bool prob
     }
 }
 
-SchedulerState::WaitView SchedulerState::wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
+SchedulerState::WaitSnapshot SchedulerState::wait_snapshot(
+    const ProcessControlBlock& process,
+    const ThreadControlBlock& thread
+) const
 {
     if (!in_table(process))
     {
-        return WaitView::not_waiting;
+        return {};
     }
-    TaskHold hold{task_slot(process)};
-    if (thread.state != ProcessState::blocked || !thread.wait_registration.active())
+    TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
+    if (process.departed() || thread.slot_state != ThreadSlotState::live || thread.owner != process.pid())
     {
-        return WaitView::not_waiting;
+        return {};
     }
-    return thread.on_cpu != no_cpu ? WaitView::armed : WaitView::parked;
+    const auto& registration = thread.wait_registration;
+    const auto view = thread.state != ProcessState::blocked || !registration.active() ? WaitView::not_waiting
+                      : thread.on_cpu != no_cpu                                       ? WaitView::armed
+                                                                                      : WaitView::parked;
+    return {
+        thread.state,
+        view,
+        thread.wait_class,
+        registration.ticket(),
+        registration.active() ? thread.wait_reason : thread.completed_reason,
+        registration.active() ? thread.wait_key : thread.completed_key,
+        registration.completion(),
+        registration.active(),
+        thread.probe || thread.queued_cpu != no_cpu
+    };
 }
 
 bool SchedulerState::probe_armed(ProcessControlBlock& process, ThreadControlBlock& thread)
@@ -3880,18 +3897,18 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
     return written;
 }
 
-bool SchedulerState::probe_wait(WaitTicket ticket)
+bool SchedulerState::probe_wait(WaitTicket ticket, bool kick_owner)
 {
     if (ticket.index >= max_thread_slots)
     {
         return false;
     }
     auto& slot = slots_[ticket.index / max_threads_per_process];
-    smp::CpuId placed = no_cpu;
+    smp::CpuId placed = no_cpu, owner = no_cpu;
     {
         TaskHold hold{slot};
         auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
-        if (thread.tid != ticket.thread || thread.state != ProcessState::blocked
+        if (thread.tid != ticket.thread || thread.owner != ticket.owner || thread.state != ProcessState::blocked
             || !thread.wait_registration.pending(ticket) || thread.probe)
         {
             return false;
@@ -3902,6 +3919,14 @@ bool SchedulerState::probe_wait(WaitTicket ticket)
         {
             placed = enqueue_locked(slot, thread);
         }
+        else if (kick_owner)
+        {
+            owner = thread.on_cpu;
+        }
+    }
+    if (owner < smp::max_cpus && owner != smp::current_cpu())
+    {
+        smp::send_ipi(owner, smp::ipi_kick);
     }
     notify_cpu(placed);
     return true;
@@ -3947,22 +3972,7 @@ std::optional<WaitCompletion> SchedulerState::observe_wait(
     std::optional<u64> key
 ) const
 {
-    if (!in_table(process))
-    {
-        return std::nullopt;
-    }
-    TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
-    if (thread.wait_registration.ticket() != ticket)
-    {
-        return std::nullopt;
-    }
-    if (!thread.wait_registration.active())
-    {
-        return thread.wait_registration.completion();
-    }
-    const bool parked =
-        thread.state == ProcessState::blocked && thread.wait_reason == reason && (!key || thread.wait_key == *key);
-    return parked ? std::optional{WaitCompletion::none} : std::nullopt;
+    return wait_snapshot(process, thread).observe(ticket, reason, key);
 }
 
 void SchedulerState::settle_waits(const ProcessControlBlock& process) const
@@ -4049,6 +4059,8 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
         // The wait's deadline goes with it (task -> deadline). A sleep's own
         // record (native_deadline) is the owner's: its resume settles it.
         forget_wait_deadline_locked(process.thread_index(*thread));
+        thread->completed_reason = thread->wait_reason;
+        thread->completed_key = thread->wait_key;
         thread->wait_reason = ThreadWaitReason::none;
         thread->wait_key = 0;
         thread->probe = false;

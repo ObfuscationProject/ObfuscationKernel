@@ -111,8 +111,10 @@ the others wait on. Two threads that accept at once no longer give one of them
 
 A signal ends the wait with `EINTR`, or restarts the call when its handler has
 `SA_RESTART`, as for a pipe read. The same holds for a waiting `sendto` and
-`recvfrom`. The wait has no timeout: `SO_SNDTIMEO` and `SO_RCVTIMEO` are
-unsupported on these sockets.
+`recvfrom`. Plain connected stream transfers use the pipe continuations.
+Pathname calls that park for redispatch bind the original channel and ticket
+together, even when readiness wins before binding. The wait has no timeout.
+`SO_SNDTIMEO` and `SO_RCVTIMEO` are unsupported on these sockets.
 
 Datagrams, seqpacket, persistent socket creation, explicit user-supplied
 SCM_CREDENTIALS and legacy pathname socketcall are unsupported.
@@ -121,9 +123,10 @@ The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an
 ownership model. These tests do not prove native traps, address-space isolation,
 hardware, SMP, shutdown or power-loss behavior.
-`scripts/test_unix_pathname_models.py` builds and runs them. The waits, their
-signals and the race of several clients and acceptors on several CPUs are guest
-tests: ObfuscationOS `scripts/test_unix_waits.py`.
+`scripts/test_unix_pathname_models.py` builds and runs them. The hosted module-file signal
+and blocking pipe write tests also exercise UNIX stream binding and restart.
+ObfuscationOS `scripts/test_unix_waits.py` tests waits, signals and competing
+clients and acceptors on several guest CPUs.
 
 The separate native and static-musl probes fork before creating sockets; the
 client execs a new image before creating its endpoint. They check actual peer

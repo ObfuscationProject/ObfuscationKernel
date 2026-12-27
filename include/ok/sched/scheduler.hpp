@@ -194,6 +194,9 @@ struct ThreadControlBlock
     // the owner when it parks, so that generation decides from it without
     // reading the wait's objects; unknown from the arm until then.
     WaitClass wait_class{WaitClass::unknown};
+    // A descriptor call can bind its channel after a readiness wake.
+    ThreadWaitReason completed_reason{};
+    u64 completed_key{};
 };
 
 // A thread whose allowed CPUs all went offline (docs/modules/sysfs.md): its
@@ -386,6 +389,16 @@ public:
     }
 
     [[nodiscard]] ProcessState derived_state() const;
+
+    [[nodiscard]] bool created() const
+    {
+        return state_ == ProcessState::created;
+    }
+
+    [[nodiscard]] bool departed() const
+    {
+        return state_ == ProcessState::zombie || state_ == ProcessState::exited;
+    }
 
     // Stores a lifecycle value; running and blocked are derived, never stored.
     void set_state(ProcessState state)
@@ -1598,6 +1611,27 @@ public:
     void notify_cpus(u32 kicks);
     // Whether `ticket` is its thread's pending wait, read under its task lock.
     [[nodiscard]] bool wait_pending(WaitTicket ticket);
+
+    // A futex move and timeout must agree on which happened first.
+    template <typename Move>
+    requires requires(Move move) { move(); }
+    bool move_pending_wait(WaitTicket ticket, Move&& move)
+    {
+        if (ticket.index >= max_thread_slots)
+        {
+            return false;
+        }
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        TaskGuard guard{slot};
+        const auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
+        if (thread.state != ProcessState::blocked || !thread.wait_registration.pending(ticket))
+        {
+            return false;
+        }
+        move();
+        return true;
+    }
+
     // How `ticket` stands while it is still `thread`'s latest wait: none while
     // the thread is blocked on it for `reason` (and `key`), else how it was
     // completed. No value: the wait was replaced, or the thread is parked for
@@ -1612,8 +1646,8 @@ public:
         std::optional<u64> key = std::nullopt
     ) const;
     // Sets the probe of a pending wait (spec 4.7 A5: a timed signal wait
-    // reached its deadline) and queues the thread if it is parked.
-    bool probe_wait(WaitTicket ticket);
+    // reached its deadline) and queues a parked owner. Signal generators also kick an armed owner.
+    bool probe_wait(WaitTicket ticket, bool kick_owner = false);
     [[nodiscard]] ThreadControlBlock* find_thread(ProcessId pid, ThreadId tid);
     [[nodiscard]] ThreadControlBlock* current_thread();
     // Spec 4.3 A2: unlinks the channel's entries a batch at a time under the
@@ -1895,7 +1929,58 @@ public:
         armed,
         parked,
     };
-    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread);
+
+    struct WaitSnapshot
+    {
+        ProcessState state{ProcessState::exited};
+        WaitView view{WaitView::not_waiting};
+        WaitClass wait_class{};
+        WaitTicket ticket{};
+        ThreadWaitReason reason{};
+        u64 key{};
+        WaitCompletion completion{};
+        bool active{};
+        bool probed{};
+
+        [[nodiscard]] bool runnable() const
+        {
+            return state == ProcessState::running || state == ProcessState::runnable;
+        }
+
+        [[nodiscard]] bool live() const
+        {
+            return runnable() || state == ProcessState::blocked;
+        }
+
+        [[nodiscard]] std::optional<WaitCompletion> observe(
+            WaitTicket expected,
+            ThreadWaitReason channel,
+            std::optional<u64> expected_key = std::nullopt
+        ) const
+        {
+            if (!live() || ticket != expected || !ticket.generation)
+            {
+                return std::nullopt;
+            }
+            if (active
+                && (view == WaitView::not_waiting || reason != channel || (expected_key && key != *expected_key)))
+            {
+                return std::nullopt;
+            }
+            return completion;
+        }
+    };
+
+    [[nodiscard]] WaitSnapshot wait_snapshot(
+        const ProcessControlBlock& process,
+        const ThreadControlBlock& thread
+    ) const;
+
+    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
+    {
+        return wait_snapshot(process, thread).view;
+    }
+
     // Probes an armed thread (its put_prev queues it) and kicks its CPU out
     // of user mode; false when it is not armed.
     bool probe_armed(ProcessControlBlock& process, ThreadControlBlock& thread);

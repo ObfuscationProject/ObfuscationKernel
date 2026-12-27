@@ -199,12 +199,8 @@ bool pty_owner_current(
     const PtyWait& wait
 )
 {
-    const auto& space = process.resources().native_space;
-    return process.pid() == wait.pid && thread.owner == wait.pid && thread.tid == wait.tid
-           && process.resources().personality == wait.personality && thread.native_active && thread.syscall_pending
-           && wait.lease.pool && thread.entry_stack == wait.lease && validate_entry_stack(entry_stacks, thread)
-           && SyscallOrigins::same_frame(thread.native_frame, wait.frame) && space.root == wait.space.root
-           && space.slot == wait.space.slot && space.generation == wait.space.generation;
+    return process.pid() == wait.pid && thread.tid == wait.tid && wait.lease.pool && wait.current(process, thread)
+           && validate_entry_stack(entry_stacks, thread);
 }
 } // namespace
 
@@ -226,17 +222,16 @@ void prune_pty_waits(Kernel& kernel)
         const auto& wait = *resolved.value();
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !pty_owner_current(*process, *thread, wait)
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited
-            || !kernel.scheduler().observe_wait(
-                *process,
-                *thread,
-                wait.ticket,
-                pty_wait_reason(wait.writing),
-                pty_wait_key(wait.endpoint)
-            ))
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.observe(wait.ticket, pty_wait_reason(wait.writing), pty_wait_key(wait.endpoint))
+            || !pty_owner_current(*process, *thread, wait))
         {
+            if (snapshot.live() && wait.writing && wait.committed && wait.current(*process, *thread))
+            {
+                static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
+                continue;
+            }
             cancel_pty_wait(kernel, object);
         }
     }
@@ -404,16 +399,44 @@ sched::TerminalRef pty_terminal_ref(sched::private_pty::Handle endpoint)
     return {static_cast<u16>(endpoint.slot + 1), endpoint.generation};
 }
 
-// Arms, keeps or clears the VTIME timer of a read about to wait (Linux
-// n_tty_read): VTIME is taken when the read first waits; with VMIN 0 one timer
-// runs from the start of the read; below VMIN it restarts whenever a byte was
-// received since it was armed.
-Status pty_arm_timer(Kernel& kernel, PtyWait& wait)
+Result<bool> pty_next_byte_ready(Kernel& kernel, const PtyWait& wait)
 {
+    if (wait.committed >= wait.count)
+    {
+        return true;
+    }
+    std::byte next{};
+    if (auto status = gather_pty_suffix(wait.space, {&next, 1}, wait); !status)
+    {
+        return status;
+    }
+    return kernel.scheduler().pty_write_progress(wait.description, next);
+}
+
+Status arm_pty_wait(Kernel& kernel, PtyWait& wait)
+{
+    // Link before checking the predicate. A later change wakes this ticket.
+    auto& scheduler = kernel.scheduler();
+    auto ticket = scheduler.register_current_wait(pty_wait_reason(wait.writing), pty_wait_key(wait.endpoint));
+    if (!ticket)
+    {
+        return ticket.status();
+    }
+    wait.ticket = ticket.value();
     if (wait.writing)
     {
+        const auto ready = pty_next_byte_ready(kernel, wait);
+        if (!ready)
+        {
+            return ready.status();
+        }
+        if (ready.value())
+        {
+            static_cast<void>(scheduler.complete_wait(wait.ticket, sched::WaitCompletion::ready));
+        }
         return {};
     }
+    // Capture VTIME once. Restart an interbyte timer on new input.
     auto state = kernel.scheduler().pty_read_state(wait.description, wait.count, wait.vtime);
     if (!state)
     {
@@ -423,6 +446,10 @@ Status pty_arm_timer(Kernel& kernel, PtyWait& wait)
     if (!wait.vtime.captured)
     {
         wait.vtime = {value.vtime, true};
+    }
+    if (value.wait == PtyReadWait::none)
+    {
+        static_cast<void>(scheduler.complete_wait(wait.ticket, sched::WaitCompletion::ready));
     }
     if (!value.timer_deciseconds)
     {
@@ -501,12 +528,7 @@ void pty_rebind(
 // may not fit); an unreadable buffer is ready, its re-dispatch faults.
 bool pty_write_ready(Kernel& kernel, const PtyWait& wait)
 {
-    std::byte next{};
-    if (wait.committed >= wait.count || !gather_pty_suffix(wait.space, {&next, 1}, wait))
-    {
-        return true;
-    }
-    const auto progress = kernel.scheduler().pty_write_progress(wait.description, next);
+    const auto progress = pty_next_byte_ready(kernel, wait);
     return !progress || progress.value();
 }
 
@@ -521,14 +543,29 @@ i64 resume_pty_io(Kernel& kernel, sched::ProcessControlBlock& process, memory::O
     }
     auto& wait = *resolved.value();
     auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-    if (!thread || !pty_owner_current(process, *thread, wait) || thread->wait_registration.ticket() != wait.ticket
-        || thread->wait_registration.active())
+    const bool owner = thread && pty_owner_current(process, *thread, wait);
+    const auto cause = owner ? kernel.scheduler().observe_wait(
+                                   process,
+                                   *thread,
+                                   wait.ticket,
+                                   pty_wait_reason(wait.writing),
+                                   pty_wait_key(wait.endpoint)
+                               )
+                             : std::nullopt;
+    if (!cause || *cause == sched::WaitCompletion::none
+        || (wait.writing && wait.committed && wait.origin
+            && !syscall_origins.validate_bound(
+                syscall_origins.identity(process, *thread),
+                thread->native_frame,
+                pty_write_origin_binding(object, wait)
+            )))
     {
-        cancel_pty_wait(kernel, object);
-        complete = false;
-        return -125;
+        complete = thread && wait.writing && wait.committed && wait.current(process, *thread);
+        const i64 result = complete ? static_cast<i64>(wait.committed) : -125;
+        cancel_pty_wait(kernel, object, "cancelled", result);
+        return result;
     }
-    const auto completion = thread->wait_registration.completion();
+    const auto completion = *cause;
     // A VTIME expiry retries the read with the timer expired (n_tty_read).
     const bool timer_expired = completion == sched::WaitCompletion::timeout && !wait.writing && wait.deadline;
     if (completion != sched::WaitCompletion::ready && !timer_expired)
@@ -589,21 +626,12 @@ i64 resume_pty_io(Kernel& kernel, sched::ProcessControlBlock& process, memory::O
         && ((transferred && wait.writing && wait.committed < wait.count)
             || (!transferred && transferred.status().code() == StatusCode::would_block)))
     {
-        if (auto status = pty_arm_timer(kernel, wait); !status)
+        if (auto status = arm_pty_wait(kernel, wait); !status)
         {
             const auto result = pty_terminal_result(wait, error(status));
             cancel_pty_wait(kernel, object, "error", result);
             return result;
         }
-        auto registration =
-            kernel.scheduler().register_current_wait(pty_wait_reason(wait.writing), pty_wait_key(wait.endpoint));
-        if (!registration)
-        {
-            const auto result = pty_terminal_result(wait, error(registration.status()));
-            cancel_pty_wait(kernel, object, "error", result);
-            return result;
-        }
-        wait.ticket = registration.value();
         pty_arm_deadline(kernel, wait);
         thread->terminal_gate_mark = process.job_control().continue_generation;
         pty_rebind(process, *thread, object, before, wait);
@@ -688,9 +716,7 @@ i64 begin_pty_io(
     PtyWait initial{};
     initial.pid = process.pid();
     initial.tid = tid;
-    initial.space = process.resources().native_space;
-    initial.lease = thread->entry_stack;
-    initial.frame = thread->native_frame;
+    initial.capture(process, *thread);
     initial.address = address;
     initial.count = count;
     initial.fd = fd;
@@ -698,7 +724,6 @@ i64 begin_pty_io(
     initial.endpoint = description->pty_endpoint;
     initial.vectors = vectors;
     initial.writing = writing;
-    initial.personality = process.resources().personality;
     auto transferred = writing ? attempt_pty_write(kernel, process, initial) : attempt_pty_io(kernel, process, initial);
     const bool blocking = !(description->flags & posix::o_NONBLOCK);
     if ((transferred && (!writing || initial.committed == count || !blocking))
@@ -752,20 +777,12 @@ i64 begin_pty_io(
     }
     auto& wait = *resolved.value();
     wait = initial;
-    if (auto status = pty_arm_timer(kernel, wait); !status)
+    if (auto status = arm_pty_wait(kernel, wait); !status)
     {
         const auto result = pty_terminal_result(wait, error(status));
         cancel_pty_wait(kernel, object);
         return result;
     }
-    auto registration = kernel.scheduler().register_current_wait(pty_wait_reason(writing), pty_wait_key(wait.endpoint));
-    if (!registration)
-    {
-        const auto result = pty_terminal_result(wait, error(registration.status()));
-        cancel_pty_wait(kernel, object);
-        return result;
-    }
-    wait.ticket = registration.value();
     wait.request = wait.ticket.generation;
     pty_arm_deadline(kernel, wait);
     thread->terminal_gate_mark = process.job_control().continue_generation;
@@ -782,7 +799,6 @@ i64 begin_pty_io(
                         : syscall_origins.bind(origin, thread->native_frame, pty_read_origin_binding(object, wait));
             if (!bound)
             {
-                wait.origin = 0;
                 syscall_origins.revoke(*thread);
             }
         }

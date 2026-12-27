@@ -827,7 +827,23 @@ extern PipeReadObjects pipe_read_objects;
 extern std::array<PollWaitIndex, pipe_read_capacity> pipe_read_waits;
 
 // Writes retain the copied request and original open description across waits.
-struct PipeWriteWait
+// A revoked restart permit cannot turn a partial write into a fresh call.
+struct IoOwner
+{
+    hw::AddressSpace space{};
+    memory::KernelEntryStackHandle lease{};
+    hw::UserFrame frame{};
+    Personality personality{};
+    u64 image{}, epoch{};
+
+    void capture(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+    [[nodiscard]] bool current(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    ) const;
+};
+
+struct PipeWriteWait : IoOwner
 {
     sched::ProcessId pid{};
     sched::ThreadId tid{};
@@ -852,15 +868,12 @@ using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_
 extern PipeWriteObjects pipe_write_objects;
 extern std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits;
 
-struct PtyWait
+struct PtyWait : IoOwner
 {
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
     u64 request{};
-    hw::AddressSpace space{};
-    memory::KernelEntryStackHandle lease{};
-    hw::UserFrame frame{};
     uptr address{};
     usize count{}, committed{};
     i32 fd{}; // Diagnostic only after admission.
@@ -868,13 +881,12 @@ struct PtyWait
     sched::private_pty::Handle endpoint{};
     PipeVectors vectors{};
     bool writing{};
-    Personality personality{Personality::native}; // Captured at admission; the owner must keep it.
-    u64 origin{};                                 // Linux syscall origin capture that bound this wait (0: none).
-    u64 deadline{};                               // VTIME expiry (monotonic ns), 0 when no timer runs.
-    u64 received_mark{};                          // Slave bytes received when the interbyte timer was last armed.
-    u8 timer{};                                   // Armed VTIME length in deciseconds.
-    bool interbyte{};                             // The timer restarts on new input (VMIN > 0).
-    sched::private_pty::ReadTimer vtime{};        // VTIME captured when the read first waited.
+    u64 origin{};                          // Linux syscall origin capture that bound this wait (0: none).
+    u64 deadline{};                        // VTIME expiry (monotonic ns), 0 when no timer runs.
+    u64 received_mark{};                   // Slave bytes received when the interbyte timer was last armed.
+    u8 timer{};                            // Armed VTIME length in deciseconds.
+    bool interbyte{};                      // The timer restarts on new input (VMIN > 0).
+    sched::private_pty::ReadTimer vtime{}; // VTIME captured when the read first waited.
 };
 
 // A blocked PTY write would move a byte now or fail at once (signal readiness).
@@ -1804,14 +1816,12 @@ std::optional<bool> private_free_wait_admitted(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
 );
-// Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
-// interruptible class its owner recorded at park (the predicate decides an
-// armed wait not parked yet; a parked wait without a class counts
-// admit_shadow_mismatch, WP7b). False for a thread not waiting.
+// Generators use the same observation for placement and admission.
 bool private_wait_interruptible(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Generation's probe (spec 4.7): after a signal was queued for `process`,
 // every waiting thread whose wait it may interrupt is probed; a parked one
@@ -1919,7 +1929,8 @@ bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Kernel-originated signals (Linux SEND_SIG_PRIV): SI_KERNEL, no permission
 // check, `signal` in native numbering and translated per recipient. A caught

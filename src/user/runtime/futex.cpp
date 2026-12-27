@@ -849,6 +849,9 @@ i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOp
     return result;
 }
 
+#ifdef OK_FUTEX_REQUEUE_MODEL
+sched::WaitTicket requeue_expiry{};
+#endif
 i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueRequest& request)
 {
     if (!runtime_failure)
@@ -916,10 +919,9 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     }
     const auto from = futex_bucket_of(source.value()), to = futex_bucket_of(destination.value());
     const bool same_key = same_futex_key(source.value(), destination.value());
-    // The pending waits chosen in queue order: the first `wakes` are woken,
-    // the next `transfers` move to the destination.
+    // Keep replacements in queue order. A deadline can win after preflight.
     std::array<FutexWait*, futex_waits.size()> chosen{};
-    usize wakes = 0, transfers = 0, woken = 0;
+    usize candidates = 0, woken = 0, moved = 0;
     u32 kicks = 0;
     {
         const FutexBucketTable::PairGuard pair{futex_buckets, from, to};
@@ -940,8 +942,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
         for (auto* wait = futex_buckets[from].head; wait != nullptr;)
         {
             auto* next = wait->bucket_next;
-            if ((wakes == request.wake_limit && transfers == request.requeue_limit)
-                || wakes + transfers == chosen.size())
+            if (candidates == chosen.size())
             {
                 break;
             }
@@ -953,23 +954,32 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
                 {
                     futex_buckets.unlink(from, *wait);
                 }
-                else if (wakes < request.wake_limit)
-                {
-                    chosen[wakes++] = wait;
-                }
                 else
                 {
-                    chosen[wakes + transfers++] = wait;
+                    chosen[candidates++] = wait;
                 }
             }
             wait = next;
         }
+        const usize wakes = candidates < request.wake_limit ? candidates : request.wake_limit;
+        const usize transfers = candidates - wakes < request.requeue_limit ? candidates - wakes : request.requeue_limit;
         if (!same_key && !futex_buckets.sequences_left(to, transfers))
         {
             return error(Status::overflow("futex queue sequence exhausted"));
         }
         // Every fallible new pin precedes the wakes and the moves; each one
         // has a discoverable waiter owner before the next fallible operation.
+        const auto release_pin = [](FutexWait& wait)
+        {
+            if (auto status = page_pool.unpin(wait.pending_transfer_frame); !status)
+            {
+                stop_futex_runtime(status);
+                return false;
+            }
+            wait.pending_transfer_pin_owned = false;
+            wait.pending_transfer_frame = {};
+            return true;
+        };
         for (usize index = wakes; index < wakes + transfers; ++index)
         {
             auto& wait = *chosen[index];
@@ -983,57 +993,89 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
                 for (usize undo = wakes; undo < index; ++undo)
                 {
                     auto& pinned = *chosen[undo];
-                    if (!pinned.pending_transfer_pin_owned)
+                    if (pinned.pending_transfer_pin_owned && !release_pin(pinned))
                     {
-                        continue;
-                    }
-                    if (auto failure = page_pool.unpin(pinned.pending_transfer_frame); !failure)
-                    {
-                        stop_futex_runtime(failure);
                         return -5;
                     }
-                    pinned.pending_transfer_pin_owned = false;
-                    pinned.pending_transfer_frame = {};
                 }
                 return error(status);
             }
             wait.pending_transfer_frame = destination.value().frame;
             wait.pending_transfer_pin_owned = true;
         }
-        for (usize index = 0; index < wakes; ++index)
+#ifdef OK_FUTEX_REQUEUE_MODEL
+        if (requeue_expiry.generation)
         {
-            if (wake_listed(kernel, from, *chosen[index], kicks))
-            {
-                ++woken;
-            }
+            static_cast<void>(
+                kernel.scheduler().complete_wait(std::exchange(requeue_expiry, {}), sched::WaitCompletion::timeout)
+            );
         }
-        for (usize index = wakes; index < wakes + transfers; ++index)
+#endif
+        // Keep completed records listed until their spare pins have been
+        // reassigned or released. Owner unlink takes the same bucket.
+        usize index = 0, spare = wakes;
+        for (; index < candidates && woken < wakes; ++index)
+        {
+            woken += kernel.scheduler().complete_wait(
+                chosen[index]->ticket,
+                sched::WaitCompletion::ready,
+                sched::WakeSource::thread,
+                kicks
+            );
+        }
+        for (; index < candidates && moved < transfers; ++index)
         {
             auto& wait = *chosen[index];
             const bool reuse = wait.pin_owned && destination.value().shared
                                && same_futex_frame(wait.key.frame, destination.value().frame);
-            if (wait.pin_owned && !reuse)
+            // A replacement beyond the prepared range takes the pin of a
+            // skipped waiter on the same key.
+            auto* pin = &wait;
+            if (destination.value().shared && !reuse && !wait.pending_transfer_pin_owned)
             {
-                if (auto status = page_pool.unpin(wait.key.frame); !status)
+                while (spare < wakes + transfers && (!chosen[spare] || !chosen[spare]->pending_transfer_pin_owned))
                 {
-                    stop_futex_runtime(status);
-                    transfers = 0;
+                    ++spare;
+                }
+                if (spare == wakes + transfers)
+                {
+                    stop_futex_runtime(Status::fault("futex requeue lost prepared pin"));
                     break;
                 }
-                wait.pin_owned = false;
+                pin = chosen[spare];
             }
-            wait.key = destination.value();
-            if (!reuse)
+            Status result{};
+            if (!kernel.scheduler().move_pending_wait(
+                    wait.ticket,
+                    [&]
+                    {
+                        if (wait.pin_owned && !reuse)
+                        {
+                            result = page_pool.unpin(wait.key.frame);
+                            if (!result)
+                            {
+                                return;
+                            }
+                        }
+                        pin->pending_transfer_pin_owned = false;
+                        pin->pending_transfer_frame = {};
+                        wait.key = destination.value();
+                        wait.pin_owned = wait.key.shared;
+                        if (!same_key)
+                        {
+                            futex_buckets.move(from, to, wait);
+                        }
+                    }
+                ))
             {
-                wait.pin_owned = wait.pending_transfer_pin_owned;
-                wait.pending_transfer_pin_owned = false;
-                wait.pending_transfer_frame = {};
+                continue;
             }
-            // A requeue onto its own key keeps the wait's place and number.
-            if (!same_key)
+            if (!result)
             {
-                futex_buckets.move(from, to, wait);
+                stop_futex_runtime(result);
+                break;
             }
+            ++moved;
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE)
             emit("OK_NATIVE_FUTEX_REQUEUE_TRANSFER pid=");
             emit_number(wait.pid);
@@ -1053,6 +1095,23 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
             emit_number(wait.key.shared);
             emit("\n");
 #endif
+            chosen[index] = nullptr;
+        }
+        for (usize done = 0; done < candidates; ++done)
+        {
+            auto* wait = chosen[done];
+            if (!wait)
+            {
+                continue;
+            }
+            if (wait->pending_transfer_pin_owned && runtime_failure)
+            {
+                static_cast<void>(release_pin(*wait));
+            }
+            if (done < index)
+            {
+                futex_buckets.unlink(from, *wait);
+            }
         }
     }
     kernel.scheduler().notify_cpus(kicks);
@@ -1060,7 +1119,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     {
         return -5;
     }
-    return static_cast<i64>(woken + transfers);
+    return static_cast<i64>(woken + moved);
 }
 
 namespace
