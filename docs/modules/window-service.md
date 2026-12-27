@@ -87,7 +87,8 @@ the decoder and releases the device's held codes before processing later
 input.
 A shared key or button stays down until the last device releases it or
 reports loss. Losing the last button cancels the grab without clicking a
-frame button.
+frame button. A move, a resize or a press on a frame button also ends when
+the device that began it is lost, whatever other devices hold.
 
 - **Who gets it.** Only the shown desktop. Keys go to the window with the focus,
   the pointer to the uppermost window under it. From the first button's press to
@@ -271,7 +272,7 @@ The last buffer reference releases the opener and desktop charges. The
 system charge stays until the node frees the pages. Failed buffer reservations,
 allocations and buffer reply copies leave no new charge. Old compositor
 views occupy their slots until the last pin drops. A service limit
-gives `ENOSPC`, failed storage or mapping admission gives `ENOMEM`,
+or quota gives `ENOSPC`, a failed allocation or mapping gives `ENOMEM`,
 and full process or global file tables give `EMFILE` or `ENFILE`. A short
 scene array gives `ENOSPC` without taking the previous scene.
 

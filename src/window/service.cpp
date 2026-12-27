@@ -1813,6 +1813,12 @@ void Service::input_lost(u32 device, u32 milliseconds)
     {
         grab_ = {}; // Unplugging must not click a frame button.
     }
+    else if (grab_.device == bit && grab_.part != Part::content)
+    {
+        // Nor may a button that another device still holds finish the action.
+        grab_.part = Part::none;
+        scene_changed();
+    }
     settle();
 }
 
@@ -1943,6 +1949,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         settle(); // The focus is told before the press.
         // Even a frame press without a drag owns the whole sequence.
         grab_.window = target.window;
+        grab_.device = pressed.devices;
         if (target.part == Part::content)
         {
             grab_.part = Part::content;
@@ -2295,7 +2302,8 @@ void Service::begin_drag(Window& window, Part part, u32 edges)
         window.x,
         window.y,
         window.content ? window.content->width : window.width,
-        window.content ? window.content->height : window.height
+        window.content ? window.content->height : window.height,
+        grab_.device
     };
     if (part == Part::edge)
     {

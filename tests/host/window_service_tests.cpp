@@ -1215,6 +1215,36 @@ void lost_grabs()
     desk.press(left_button);
     service.input_lost(0, 4);
     CHECK(!desk.at(survivor).close_unread && desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).empty());
+
+    // A frame action ends with the device that began it, whatever another one holds.
+    for (u32 other : {left_button, u32{OK_INPUT_BTN_RIGHT}})
+    {
+        desk.go(590, 90);
+        service.key(left_button, true, 5, 0);
+        service.key(other, true, 5, 1);
+        service.input_lost(0, 6);
+        service.key(other, false, 7, 1);
+        CHECK(!desk.at(survivor).close_unread);
+        desk.go(410, 90);
+        service.key(left_button, true, 1000, 0);
+        service.key(other, true, 1000, 1);
+        const auto before = desk.at(survivor).x;
+        service.input_lost(0, 1001);
+        desk.go(450, 90);
+        CHECK(desk.at(survivor).x == before);
+        service.key(other, false, 1002, 1);
+        // The device that did not begin it changes nothing.
+        desk.go(410, 90);
+        service.key(left_button, true, 3000, 0);
+        service.key(other, true, 3000, 1);
+        service.input_lost(1, 3001);
+        desk.go(420, 90);
+        CHECK(desk.at(survivor).x == before + 10);
+        desk.go(410, 90);
+        service.key(left_button, false, 3002, 0);
+        CHECK(desk.at(survivor).x == before);
+    }
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).empty());
     desk.finish();
 }
 

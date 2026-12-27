@@ -491,6 +491,7 @@ private:
         i32 window_y{};
         u32 width{};
         u32 height{};
+        u32 device{}; // The bit of the device whose press began it.
     };
 
     struct Pressed
