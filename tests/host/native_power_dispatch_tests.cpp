@@ -525,6 +525,315 @@ void named_memory(Kernel& kernel)
     CHECK(kernel.posix().close(file.value()));
 }
 
+i32 udp_socket(Kernel& kernel);
+
+// A backend that refuses a PC without an executable translation, as the SMP
+// backends do; the others return other codes.
+StatusCode entry_refusal{StatusCode::not_found};
+bool restore_refused{};
+
+Result<hw::Trap> refusing_entry(
+    hw::AddressSpace& space,
+    hw::UserFrame& frame,
+    const hw::KernelEntryStackView& view,
+    memory::KernelEntryStackHandle,
+    u64,
+    u64
+)
+{
+    auto& resources = native::space_owner(space)->resources();
+    for (const auto& page : resources.native_pages)
+    {
+        if (frame.pc - page.virtual_address < hw::page_size && (page.flags & hw::page_execute))
+        {
+            return hw::enter_owned(space, frame, view);
+        }
+    }
+    if (restore_refused)
+    {
+        CHECK(native::resolve_shm_fault(resources, frame.pc) == native::ModuleFaultResult::resolved);
+    }
+    return Status{entry_refusal, "no executable translation"};
+}
+
+// The other CPU of a race: it owns the process's mm and shm_gate, lets the
+// caller reach mm, revokes the page as a shrink does, and rolls back once the
+// caller waits for the shrink (or gave up).
+template <class Operation>
+i64 across_rollback(sched::ProcessResources& resources, u16 slot, Operation operation)
+{
+    std::atomic<bool> holds{}, done{};
+    const auto& spins = smp::cpu_modes[0].spins;
+    const auto before = spins.load();
+    std::thread peer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            const native::ShmGate::Guard gate(native::shm_gate);
+            native::ShmRevocation change{};
+            {
+                const sched::AddressSpaceGate::Hold hold(resources.mm);
+                holds = true;
+                while (spins.load() == before)
+                {
+                    std::this_thread::yield();
+                }
+                CHECK(native::revoke_shm(resources, slot, 1, change) && change.saved);
+            }
+            while (spins.load() < before + 2 && !done)
+            {
+                std::this_thread::yield();
+            }
+            {
+                const sched::AddressSpaceGate::Hold hold(resources.mm);
+                change.rollback(resources);
+            }
+            change.finish();
+        }
+    );
+    while (!holds)
+    {
+        std::this_thread::yield();
+    }
+    const i64 result = operation();
+    done = true;
+    peer.join();
+    return result;
+}
+
+void i386_register(hw::UserFrame& frame, usize index, u64 value)
+{
+    constexpr usize map[]{7, 6, 5, 4, 0, 2, 1, 0};
+    frame.registers[map[index]] = value;
+}
+
+// Whether TCP owns a legacy socketcall after the capture of its trap.
+bool tcp_socketcall(Kernel& kernel, sched::ProcessControlBlock& process, u32 selector, uptr words)
+{
+    using C = lu::Codec<lu::Profile::i386>;
+    static native::SyscallOriginTable<lu::Profile::i386> origins{native::entry_stacks};
+    static native::VfsStatContinuation<lu::Profile::i386> vfs{native::entry_stacks};
+    static native::SharedNativeCapture<lu::Profile::i386> capture{native::entry_stacks};
+    auto& thread = process.leader();
+    CHECK(origins.prepare(thread) && vfs.prepare(thread));
+    CHECK(kernel.scheduler().activate_thread(process.pid(), thread.tid));
+    const auto saved = thread.native_frame;
+    thread.native_frame = {};
+    thread.native_frame.pc = hw::user_begin + 2;
+    thread.native_frame.sp = hw::user_begin + 4096;
+    i386_register(thread.native_frame, C::profile.number_register, 102);
+    i386_register(thread.native_frame, C::profile.argument_registers[0], selector);
+    i386_register(thread.native_frame, C::profile.argument_registers[1], words);
+    const auto view = native::entry_stacks.activate_entry(thread.entry_stack, {process.pid(), thread.tid}, 0);
+    CHECK(view);
+    const auto trap = std::exchange(mock::entry_trap, hw::Trap{hw::TrapKind::syscall, 128});
+    CHECK(capture.enter(origins, vfs, process, thread, view.value(), kernel.scheduler()));
+    mock::entry_trap = trap;
+    CHECK(!process.resources().mm.held());
+    CHECK(native::entry_stacks.deactivate_entry(thread.entry_stack, {process.pid(), thread.tid}, 0));
+    const bool owned = origins.has_tcp_immediate(thread);
+    origins.retire(thread);
+    thread.native_frame = saved;
+    return owned;
+}
+
+// Every way to a page that a truncation revoked: it comes back after the file
+// regrew or the shrink rolled back, and past the end the access fails.
+void revoked_pages(Kernel& kernel)
+{
+    using Fault = native::ModuleFaultResult;
+    constexpr usize page = hw::page_size;
+    mock::spaces_enabled = true;
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(1);
+    auto& resources = process.resources();
+    const auto file = kernel.posix().open("/dev/shm/revoked", posix::o_CREAT | posix::o_RDWR, 0600).value();
+    const auto size = [&](usize pages)
+    {
+        CHECK(kernel.posix().activate(1) && scheduler.activate_thread(1, process.leader().tid));
+        CHECK(kernel.posix().ftruncate(file, pages * page));
+    };
+    const auto map = [&](uptr protection)
+    {
+        const auto address = call(
+            kernel,
+            syscall::Number::mmap,
+            {0, 3 * page, protection, posix::map_SHARED, static_cast<uptr>(file), 0}
+        );
+        CHECK(address > 0);
+        return static_cast<uptr>(address);
+    };
+    size(3);
+    const uptr data = map(3), word = data + page;
+    // Only Linux programs map a file with execute permission.
+    resources.personality = sched::UserPersonality::linux;
+    const uptr code = map(5);
+    resources.personality = sched::UserPersonality::native;
+    const auto present = [&](uptr address) { return hw::user_range(resources.native_space, address, 4, false); };
+    const auto cycle = [&]
+    {
+        size(1);
+        size(3);
+        CHECK(!present(word));
+    };
+
+    // A handler or restorer in a revoked page keeps the access of its mapping.
+    size(1);
+    CHECK(native::executable_address(resources, code + page) && !native::executable_address(resources, word));
+    hw::UserFrame handler{};
+    handler.pc = code + page;
+    handler.sp = data + 64;
+    CHECK(native::private_signal_can_enter(process, handler));
+    handler.pc = word;
+    CHECK(!native::private_signal_can_enter(process, handler));
+    size(3);
+
+    // An access resolves what it reaches before the first hole, whatever its size.
+    cycle();
+    CHECK(call(kernel, syscall::Number::munmap, {word, page}) == 0);
+    const auto everything = hw::user_end - data;
+    CHECK(
+        native::resolve_user_access(resources.native_space, data, everything, false, nullptr).code()
+        == StatusCode::not_found
+    );
+    CHECK(!present(data + 2 * page));
+    CHECK(native::resolve_user_access(resources.native_space, data + 2 * page, everything / 2, false, nullptr));
+    CHECK(present(data + 2 * page));
+    CHECK(
+        call(
+            kernel,
+            syscall::Number::mmap,
+            {word, page, 3, posix::map_SHARED | posix::map_FIXED, static_cast<uptr>(file), page}
+        )
+        == static_cast<i64>(word)
+    );
+    cycle();
+    CHECK(native::resolve_user_access(resources.native_space, data, 3 * page, false, nullptr));
+    CHECK(present(word) && present(data + 2 * page));
+
+    // Words that a concurrent shrink takes away until it rolls back.
+    const auto slot = resources.native_pages.view().find(word)->shm_slot;
+    const auto domain = native::FutexKeyDomain::anonymous_shared_operation;
+    CHECK(
+        across_rollback(
+            resources,
+            slot,
+            [&] { return native::futex_wake_operation(kernel, 1, {data, word, 1, 1, 0, false, domain}); }
+        )
+        == 0
+    );
+    CHECK(
+        across_rollback(
+            resources,
+            slot,
+            [&] { return native::futex_requeue(kernel, 1, {word, data, 1, 1, 0, true, false, domain}); }
+        )
+        == 0
+    );
+    native::RobustUserAccess robust{kernel, process};
+    CHECK(across_rollback(resources, slot, [&] { return robust.load32(word) ? 0 : -14; }) == 0);
+    CHECK(across_rollback(resources, slot, [&] { return robust.compare_exchange32(word, 0, 5) ? 0 : -14; }) == 0);
+    CHECK(robust.load32(word).value() == 5);
+    auto request = native::FutexRequest{native::FutexOperation::wake, word};
+    request.domain = domain;
+    CHECK(
+        across_rollback(
+            resources,
+            slot,
+            [&]
+            {
+                bool complete = true;
+                return native::futex(kernel, 1, request, complete);
+            }
+        )
+        == 0
+    );
+    CHECK(native::runtime_failure && !native::quarantine_live.load());
+
+    // An interface request whose record lies in a page that came back.
+    const auto udp = udp_socket(kernel);
+    std::array<u8, 40> record{'e', 't', 'h', '0'};
+    cycle();
+    CHECK(kernel.posix().pwrite(file, std::as_bytes(std::span{record}), page).value() == record.size());
+    hw::UserFrame frame{};
+    frame.registers[14] = 16; // ioctl
+    frame.registers[9] = static_cast<uptr>(udp);
+    frame.registers[10] = 0x8915; // SIOCGIFADDR
+    frame.registers[11] = word;
+    bool complete = true;
+    const auto refuse = [](hw::Syscall, bool&) -> i64 { return -38; };
+    CHECK(user::linux_bootstrap::dispatch<lu::Profile::x86_64>(kernel, 1, frame, complete, refuse) == 0 && complete);
+    CHECK(kernel.posix().pread(file, std::as_writable_bytes(std::span{record}), page).value() == record.size());
+    CHECK(record[16] == 2 && record[20] == 192);
+
+    // The descriptor of a socketcall, peeked at with and without siblings.
+    CHECK(kernel.activate_native_tcp());
+    const auto stream = kernel.native_tcp_operations().open(1);
+    CHECK(stream);
+    const std::array<u32, 2> words{static_cast<u32>(stream.value()), 0};
+    const auto personality = std::exchange(resources.personality, sched::UserPersonality::linux);
+    for (const bool sibling : {false, true})
+    {
+        if (sibling)
+        {
+            CHECK(scheduler.create_thread(1, process.leader().context) && process.live_count() == 2);
+        }
+        for (const u32 selector : {2U, 4U, 9U, 11U})
+        {
+            cycle();
+            CHECK(kernel.posix().pwrite(file, std::as_bytes(std::span{words}), page).value() == sizeof(words));
+            CHECK(tcp_socketcall(kernel, process, selector, word) && present(word));
+        }
+        // Unreadable words belong to the path that decodes the selector.
+        size(1);
+        CHECK(tcp_socketcall(kernel, process, 4, word) && tcp_socketcall(kernel, process, 13, 0));
+        CHECK(!tcp_socketcall(kernel, process, 2, word) && !tcp_socketcall(kernel, process, 15, word));
+        size(3);
+    }
+    resources.personality = personality;
+
+    // A thread preempted in a page that a truncation revoked.
+    native::shared_capture.set_entry(refusing_entry);
+    const auto child = call(kernel, syscall::Number::fork, {});
+    CHECK(child > 1);
+    auto& preempted = *scheduler.find(child);
+    auto& thread = preempted.leader();
+    thread.syscall_pending = false;
+    process.leader().native_frame.pc = hw::user_begin;
+    // Steps until the child was entered, refused or finished once more.
+    const auto step = [&]
+    {
+        const auto dispatched = thread.dispatch_count;
+        for (usize i = 0; i < 8 && thread.dispatch_count == dispatched; ++i)
+        {
+            CHECK(native::step(kernel) && native::runtime_failure);
+        }
+        CHECK(thread.dispatch_count != dispatched);
+    };
+    thread.native_frame.pc = code + page + 16;
+    for (const u32 round : {0U, 1U, 2U, 3U})
+    {
+        entry_refusal = round & 1 ? StatusCode::fault : StatusCode::not_found;
+        // Or a sibling on another CPU restored it before the refusal is judged.
+        restore_refused = round & 2;
+        cycle();
+        const auto entries = mock::entries;
+        step();
+        CHECK(preempted.live_count() == 1 && native::executable_address(preempted.resources(), code + page));
+        CHECK(native::resolve_shm_fault(preempted.resources(), code + page) == Fault::none);
+        while (mock::last_frame.pc != code + page + 16)
+        {
+            step();
+        }
+        CHECK(mock::entries > entries && preempted.live_count() == 1);
+        mock::last_frame = {};
+    }
+    restore_refused = false;
+    size(1);
+    step();
+    CHECK(preempted.state() == sched::ProcessState::zombie && (preempted.wait_status() & 127) == 7);
+}
+
 i32 udp_socket(Kernel& kernel)
 {
     const auto fd = call(kernel, syscall::Number::socket, {OK_AF_INET, OK_SOCK_DGRAM, 0, 0, 0, 0});
@@ -653,8 +962,9 @@ int main(int argc, char** argv)
     CHECK(argc == 2);
     static Kernel kernel;
     const std::string_view mode{argv[1]};
-    const bool networked = mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
-    setup(kernel, networked ? &network : nullptr, mode == "halt");
+    const bool networked =
+        mode == "revoked" || mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
+    setup(kernel, networked ? &network : nullptr, mode == "halt" || mode == "revoked");
     if (mode == "wire")
     {
         wire(kernel);
@@ -692,6 +1002,10 @@ int main(int argc, char** argv)
         named_memory(kernel);
         clean_action(kernel, OK_POWER_HALT);
         CHECK(!kernel.vfs().shm_mounted() && !native::shared_files.ledger().files);
+    }
+    else if (mode == "revoked")
+    {
+        revoked_pages(kernel);
     }
     else if (mode == "reboot-preflight")
     {

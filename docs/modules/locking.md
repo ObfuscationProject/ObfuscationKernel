@@ -156,8 +156,10 @@ checks the space and translation sequences under `mm` before reusing a
 saved directory.
 File faults release `mm` after the first lookup, take `shm_gate`, then
 recheck the record under `mm`. Shared futex lookup drops its own `mm`
-hold for this recovery and rechecks access before taking a key. Operations
-on two words prepare both before holding `mm` across the pair.
+hold for this recovery and rechecks access before taking a key. An
+operation that holds `mm` across one or two words looks for revoked records
+under that hold; it drops `mm`, restores them and retries, a bounded number
+of times.
 No shared file spin lock spans a translation update or wait.
 The file table reserves mount capacity under `shared_files`
 before the allocator stages new frames outside that lock.

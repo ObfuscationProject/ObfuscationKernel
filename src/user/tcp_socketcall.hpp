@@ -127,6 +127,13 @@ struct TcpSocketcall final
                    : Status{};
     }
 
+    // Whether no other socket path decodes the selector: listen, send, recv,
+    // shutdown and setsockopt.
+    [[nodiscard]] static constexpr bool tcp_only(u32 selector)
+    {
+        return selector == 4 || selector == 9 || selector == 10 || selector == 13 || selector == 14;
+    }
+
     // One target word in the profile's byte order.
     [[nodiscard]] static u64 word(std::span<const std::byte> bytes)
     {

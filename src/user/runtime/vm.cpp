@@ -36,7 +36,7 @@ Status memory_preparation = Status::not_initialized("native memory not prepared 
 bool memory_preparation_attempted{};
 } // namespace
 #endif
-std::array<QuarantinedSpace, sched::max_processes + 1> quarantined_spaces{};
+std::array<QuarantinedSpace, space_quarantine_slots + shm_quarantine_slots> quarantined_spaces{};
 constinit smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock{};
 constinit std::atomic<u32> quarantine_live{};
 
@@ -1937,6 +1937,125 @@ Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size)
     return status;
 }
 
+bool executable_address(sched::ProcessResources& resources, uptr address)
+{
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    address &= ~(hw::page_size - 1);
+    const auto& pages = resources.native_pages;
+    const auto index = record_at(pages, address);
+    if (index == pages.size() || pages[index].virtual_address != address)
+    {
+        return false;
+    }
+    const auto& page = pages[index];
+    return ((page.shm & shm_revoked) ? page.shm & shm_access : page.flags) & hw::page_execute;
+}
+
+namespace
+{
+// Holding mm: the first revoked page that an access to [address, address +
+// size) meets. The walk ends at the first page that is neither revoked nor
+// readable (a copy stops there), so its cost is bounded by the mapped pages.
+std::optional<uptr> revoked_page(const sched::ProcessResources& resources, uptr address, usize size)
+{
+    if (!size || address < hw::user_begin || address >= hw::user_end || size > hw::user_end - address)
+    {
+        return std::nullopt;
+    }
+    const auto& pages = resources.native_pages;
+    const uptr limit = address + size;
+    uptr page = address & ~(hw::page_size - 1);
+    for (usize index = record_at(pages, page); page < limit; page += hw::page_size)
+    {
+        if (index < pages.size() && pages[index].virtual_address == page)
+        {
+            const auto& record = pages[index++];
+            if (record.shm & shm_revoked)
+            {
+                return page;
+            }
+            if (!(record.flags & hw::page_read))
+            {
+                break;
+            }
+        }
+        // A module's page has no record.
+        else if (!hw::user_range(resources.native_space, page, 1))
+        {
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+// Restores the revoked pages that an access to the range meets, up to the
+// first that cannot come back. The caller does not hold mm. Returns how many
+// came back.
+usize restore_shm_range(sched::ProcessResources& resources, uptr address, usize size)
+{
+    usize restored = 0;
+    for (const uptr limit = address + size; address < limit;)
+    {
+        std::optional<uptr> page;
+        {
+            const sched::AddressSpaceGate::Hold hold(resources.mm);
+            page = revoked_page(resources, address, limit - address);
+        }
+        if (!page)
+        {
+            break;
+        }
+        const auto result = resolve_shm_fault(resources, *page);
+        if (result != ModuleFaultResult::resolved && result != ModuleFaultResult::none)
+        {
+            break;
+        }
+        ++restored;
+        address = *page + hw::page_size;
+    }
+    return restored;
+}
+} // namespace
+
+usize hold_restored(
+    std::optional<sched::AddressSpaceGate::Hold>& hold,
+    sched::ProcessResources& resources,
+    std::initializer_list<UserRange> ranges
+)
+{
+    const bool nested = resources.mm.owned_by_current_cpu();
+    usize restored = 0;
+    for (usize pass = 0;; ++pass)
+    {
+        hold.emplace(resources.mm);
+        if (nested || pass == uaccess::max_retries)
+        {
+            return restored;
+        }
+        const UserRange* revoked = nullptr;
+        for (const auto& range : ranges)
+        {
+            if (!revoked && revoked_page(resources, range.address, range.size))
+            {
+                revoked = &range;
+            }
+        }
+        if (!revoked)
+        {
+            return restored;
+        }
+        hold.reset();
+        const usize count = restore_shm_range(resources, revoked->address, revoked->size);
+        if (!count)
+        {
+            // The page lies past the end of the file: the access fails.
+            hold.emplace(resources.mm);
+            return restored;
+        }
+        restored += count;
+    }
+}
+
 ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr address)
 {
     using Fault = ModuleFaultResult;
@@ -3126,20 +3245,12 @@ ok::Status ok::user::native::resolve_user_access(
     // Pages of module file mappings the access reaches are asked of their
     // module with no lock held (module-files.md row 15).
     const usize populated = populate_module_pages(resources, address, size);
-    usize restored{};
-    if (!resources.mm.owned_by_current_cpu() && address >= hw::user_begin && address < hw::user_end
-        && size <= hw::user_end - address)
-    {
-        for (uptr page = address & ~(hw::page_size - 1); page < address + size; page += hw::page_size)
-        {
-            restored += resolve_shm_fault(resources, page) == ModuleFaultResult::resolved;
-        }
-    }
+    std::optional<sched::AddressSpaceGate::Hold> hold;
+    const usize restored = hold_restored(hold, resources, {{address, size}});
     if ((populated || restored) && !attempt)
     {
         return Status{};
     }
-    const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (!same_space(resources.native_space, space))
     {
         return attempt ? (*attempt)() : Status::not_found("user space was replaced");

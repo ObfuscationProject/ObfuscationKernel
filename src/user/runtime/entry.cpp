@@ -3036,18 +3036,17 @@ bool idle()
            && runtime_kernel->scheduler().run_queue(cpu).empty();
 }
 
-// Whether the process maps the page of `address` with execute permission.
-static bool executable_address(const sched::ProcessResources& resources, uptr address)
+// Ends a process whose file mapping refused an access.
+static void finish_file_fault(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    sched::ProcessId pid,
+    ModuleFaultResult fault
+)
 {
-    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(resources).mm);
-    for (const auto& page : resources.native_pages)
-    {
-        if (page.virtual_address == (address & ~uptr(hw::page_size - 1)))
-        {
-            return (page.flags & hw::page_execute) != 0;
-        }
-    }
-    return false;
+    emit("OK_NATIVE scope=hardware fault=contained\n");
+    const auto& numbering = private_job_numbering(process.resources().personality);
+    finish(kernel, pid, 0, fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11);
 }
 
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
@@ -3364,12 +3363,16 @@ bool step(Kernel& kernel)
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
         const bool ppc_linux = process->resources().personality == Personality::linux;
-        // A refused entry (a sibling unmapped the code this thread was preempted
-        // in) ran nothing, so it has no capture: that ends the process below,
-        // not the runtime. Every trap needs one.
+        // A refused entry (the code this thread was preempted in is unmapped or
+        // revoked) ran nothing, so it has no capture: the process ends below or
+        // enters the same frame again. Every trap needs a capture.
         const bool ppc_capture_valid =
             !ppc_linux || !trap || (!bad_capture && private_ppc_capture(*process, *running, view));
-        if (ppc_linux && (!trap || !ppc_capture_valid))
+        if (ppc_linux && !trap)
+        {
+            private_ppc_refuse(*running);
+        }
+        else if (!ppc_capture_valid)
         {
             private_ppc_revoke(*running);
         }
@@ -3476,16 +3479,27 @@ bool step(Kernel& kernel)
         }
         else if (!trap)
         {
-            lock.take();
-            if (!executable_address(process->resources(), running->native_frame.pc))
+            // The code went away while the thread was preempted: the refusal
+            // stands for the fault its fetch would take, as in Linux. A page
+            // that came back, here or on another CPU since the entry began, is
+            // entered at the next dispatch.
+            auto& resources = process->resources();
+            const uptr pc = running->native_frame.pc;
+            const auto fault =
+                executable_address(resources, pc) ? resolve_shm_fault(resources, pc) : ModuleFaultResult::segmentation;
+            if (fault == ModuleFaultResult::resolved
+                || (fault == ModuleFaultResult::none && trap.status().code() == StatusCode::not_found
+                    && resources.mm.translation_sequence.load(std::memory_order_acquire) != translations))
             {
-                // The code went away while the thread was preempted: the fetch
-                // would fault, as in Linux.
-                emit("OK_NATIVE scope=hardware fault=contained\n");
-                finish(kernel, chosen.pid, 0, 11);
+            }
+            else if (fault != ModuleFaultResult::none)
+            {
+                lock.take();
+                finish_file_fault(kernel, *process, chosen.pid, fault);
             }
             else
             {
+                lock.take();
                 finish(kernel, chosen.pid, 127);
                 emit("OK_NATIVE scope=hardware enter=failed reason=");
                 emit(trap.status().message());
@@ -3534,14 +3548,7 @@ bool step(Kernel& kernel)
             if (module_fault != ModuleFaultResult::resolved)
             {
                 lock.take();
-                emit("OK_NATIVE scope=hardware fault=contained\n");
-                const auto& numbering = private_job_numbering(process->resources().personality);
-                finish(
-                    kernel,
-                    chosen.pid,
-                    0,
-                    module_fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11
-                );
+                finish_file_fault(kernel, *process, chosen.pid, module_fault);
             }
         }
         else if (

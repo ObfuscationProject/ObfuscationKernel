@@ -1493,9 +1493,9 @@ i64 dispatch(
                     *request,
                     a[2] & Codec::word_mask,
                     [&](u64 address, std::span<u8> bytes)
-                    { return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                    { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
-                    { return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
                 );
             }
         }

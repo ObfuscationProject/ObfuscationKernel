@@ -2868,7 +2868,17 @@ void check_named_shared_file()
     CHECK(hw::user_range(resources.native_space, address, 4, true));
     CHECK(native::retry_quarantined_retirement());
     unchanged();
-    CHECK(native::resize_shm(files, file, 123));
+    {
+        // A shrink has slots of its own beside those of every other retirement.
+        std::array<std::optional<native::ImageRetirementReservation>, native::space_quarantine_slots> held;
+        for (auto& slot : held)
+        {
+            auto reserved = native::ImageRetirementReservation::reserve();
+            CHECK(reserved);
+            slot.emplace(std::move(reserved.value()));
+        }
+        CHECK(native::resize_shm(files, file, 123));
+    }
     CHECK(!mock::page(resources.native_space, address) && mock::page(resources.native_space, shared.value()));
     CHECK(files.mount_usage().used == 1);
     CHECK(native::native_mprotect(resources, address, hw::page_size, 3));

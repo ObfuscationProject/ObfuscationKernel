@@ -932,7 +932,8 @@ public:
         }
         auto tcp_operation = linux_tcp_direct_call<Selected>(observation.frame(), scheduler, process);
         // A socketcall's descriptor lives in its argument array: one copied
-        // head decides whether TCP owns it (TcpSocketcall).
+        // head decides whether TCP owns it (TcpSocketcall). This runs under the
+        // capture's space hold, so prepare_words made the head readable.
         if (tcp_operation == abi::linux_user::TcpCall::none)
         {
             tcp_operation = linux_tcp_socketcall_call<Selected>(
@@ -1039,6 +1040,35 @@ public:
         // n64/PPC observation consumption still occurs while this view is
         // active. Runtime revokes this unbound record if that validation fails.
         return {};
+    }
+
+    // Before observe(): makes the argument words that it reads of a socketcall
+    // readable. Under `hold` no page of a shared file can be restored.
+    static void prepare_words(
+        const BackendCapture::Observation& observation,
+        sched::ProcessControlBlock& process,
+        BackendCapture::SpaceHold& hold
+    )
+    {
+        using Socketcall = TcpSocketcall<Selected>;
+        if constexpr (Socketcall::available)
+        {
+            if (process.resources().personality != sched::UserPersonality::linux
+                || !Adapter::syscall_trap(observation.trap()))
+            {
+                return;
+            }
+            const auto route = Socketcall::route(Adapter::Bridge::snapshot(observation.frame()));
+            if (!Socketcall::interval(route))
+            {
+                return;
+            }
+            const auto words = static_cast<uptr>(route.array);
+            if (!arch::execution::user_range(observation.space(), words, socketcall_head, false))
+            {
+                restore_words(observation.space(), words, process, hold);
+            }
+        }
     }
 
     // Compatibility path for callers owning only the restart observer.
@@ -1931,6 +1961,31 @@ public:
     }
 
 private:
+    // Bytes of a socketcall's argument array that observe() reads.
+    static constexpr usize socketcall_head = 8;
+
+    // Drops `hold`, restores the words and takes it (again), so also after a
+    // call without one. A shrink may revoke the page again meanwhile: bounded
+    // retries. The space keeps its handle until this thread leaves the CPU.
+    [[gnu::noinline]] static void restore_words(
+        Space space,
+        uptr words,
+        sched::ProcessControlBlock& process,
+        BackendCapture::SpaceHold& hold
+    )
+    {
+        for (usize retry = 0; retry < uaccess::max_retries; ++retry)
+        {
+            hold.reset();
+            const bool readable = uaccess::user_range(space, words, socketcall_head);
+            hold.emplace(process.resources().mm);
+            if (!readable || arch::execution::user_range(space, words, socketcall_head, false))
+            {
+                return;
+            }
+        }
+    }
+
     enum class Terminal : u8
     {
         none,

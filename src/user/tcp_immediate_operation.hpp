@@ -159,7 +159,9 @@ requires abi::linux_user::SupportedProfile<Selected>
 
 // A legacy socketcall on a TCP stream (TcpSocketcall): the first two
 // argument words, copied once through `read`, decide whether TCP owns it.
-// A call TCP does not own stays with the UDP and UNIX paths.
+// A call TCP does not own stays with the UDP and UNIX paths, and so does an
+// unreadable array: whoever decodes the selector answers EFAULT. TCP answers
+// for the selectors only it decodes.
 template <abi::linux_user::Profile Selected, class Read>
 requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 address, std::span<std::byte> bytes) {
     { read(address, bytes) } -> std::same_as<bool>;
@@ -173,14 +175,14 @@ requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 
 {
     using Socketcall = TcpSocketcall<Selected>;
     const auto route = Socketcall::route(abi::linux_user::NativeBridge<Selected>::snapshot(frame));
-    if (route.call == abi::linux_user::TcpCall::none || !Socketcall::interval(route))
+    if (route.call == abi::linux_user::TcpCall::none)
     {
         return abi::linux_user::TcpCall::none;
     }
     std::array<std::byte, 8> head{};
-    if (!read(route.array, std::span<std::byte>{head}))
+    if (!Socketcall::interval(route) || !read(route.array, std::span<std::byte>{head}))
     {
-        return abi::linux_user::TcpCall::none;
+        return Socketcall::tcp_only(route.selector) ? route.call : abi::linux_user::TcpCall::none;
     }
     const auto first = Socketcall::word(std::span<const std::byte>{head}.first(4));
     const auto second = Socketcall::word(std::span<const std::byte>{head}.subspan(4, 4));

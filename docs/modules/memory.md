@@ -243,6 +243,12 @@ the kernel's file-fault SIGBUS termination path (signal 10 on Linux MIPS,
 7 on the other Linux profiles). After regrowth a fault installs the new
 page or a fresh private snapshot. A kernel copy or futex lookup can restore
 the page without a preceding user access.
+A thread or signal handler whose code lies in such a page is entered once
+the page is back; past EOF the refused entry is a file fault like any other.
+Recovery for a kernel access walks the mapping records and ends at the first
+hole, so mapped pages bound its cost, never the requested length.
+The trap capture drops `mm` to make a socketcall's argument words readable
+before it reads them, as no page can be restored under `mm`.
 
 Until commit, the runtime keeps the old directories for rollback. A later
 space, an alias release or a new pin can refuse the shrink. The runtime
@@ -256,7 +262,9 @@ index for retry.
 Invalidation needs a directory and a retirement slot for each affected
 space, plus one inaccessible frame per space with shared translations.
 Only these placeholders use the full 32-bit reference count, so a space
-can revoke more than 65,535 virtual pages together. Allocation pressure
+can revoke more than 65,535 virtual pages together. The quarantine keeps
+one slot per process for a shrink beside the slots that mmap, exec and
+stack growth use, so a shrink cannot exhaust theirs. Allocation pressure
 can still refuse a shrink.
 
 Memfds retain their previous rules. Mapping a whole page past EOF is

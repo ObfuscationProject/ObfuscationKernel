@@ -51,6 +51,7 @@ public:
         {
             return observation.status();
         }
+        origins.prepare_words(observation.value(), *process, space_hold);
         auto status = origins.observe(restart_stage.value(), observation.value(), *process, *thread, view, scheduler);
         if (status)
         {
