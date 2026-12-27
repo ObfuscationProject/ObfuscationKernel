@@ -237,6 +237,7 @@ struct Desktop
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
     ok_window_rectangle work{};
     WindowMask maximized{};
+    WindowMask toplevels{};
     Window* bottom{}; // Stacking order, linked through above and below.
     Window* top{};
     Window* focus{}; // Restored when an exclusive layer leaves.
@@ -256,9 +257,10 @@ struct QueuedEvent
     u32 milliseconds{};
     i32 x{};
     i32 y{};
+    u32 queued_ms{};
     u16 code{};
-    u8 type{};
-    bool on{}; // Pressed, or focused.
+    u8 type : 7 {};
+    u8 on : 1 {}; // Pressed, or focused.
     u8 modifiers{};
 };
 
@@ -291,6 +293,10 @@ struct Connection
     bool ended_unread{};
     bool watch_desktops{};
     bool desktops_unread{};
+    bool list_unread{};
+    bool unresponsive{};
+    Connection* timed_next{};
+    Connection** timed_link{};
     bool output_unread{};
     Connection* observer_next{};
     Connection** observer_link{};
@@ -345,6 +351,9 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;
+    Status task(const Connection& shell, const ok_window_task& request);
+    void tick(u64 nanoseconds);
     Status get_output(Connection& connection, ok_window_output& request);
     Status set_layer(Connection& connection, const ok_window_layer& request);
     Status get_desktops(Connection& manager, ok_window_desktops& request);
@@ -561,6 +570,12 @@ private:
     void drop_input();
     [[nodiscard]] u8 modifiers(const Desktop& desktop) const;
     [[nodiscard]] bool button_down() const;
+    void list_changed(Desktop& desktop);
+    u32 scene_flags(const Window& window) const;
+    void watch_queue(Connection& connection);
+    Connection* timed_{};
+    u64 milliseconds_{};
+    u64 next_check_{~u64{0}};
     void queue(Connection& connection, const QueuedEvent& event);
     void send(Window& window, const QueuedEvent& event);
     void show(Desktop* desktop);

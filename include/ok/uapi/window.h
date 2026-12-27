@@ -230,6 +230,8 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_DESKTOPS_CHANGED 16U /* query again, coalesced */
 #define OK_WINDOW_EVENT_OUTPUT_CHANGED 17U
 
+#define OK_WINDOW_EVENT_LIST_CHANGED 18U /* shell: enumerate again */
+
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
 #define OK_WINDOW_MODIFIER_ALT 4U
@@ -271,6 +273,31 @@ struct ok_window_screen
 #define OK_WINDOW_EDGE_RIGHT 2U
 #define OK_WINDOW_EDGE_TOP 4U
 #define OK_WINDOW_EDGE_BOTTOM 8U
+
+/* Shell. Start at cursor 0, repeat with the returned cursor. Window 0 ends the list. */
+struct ok_window_toplevel
+{
+    uint32_t size;
+    uint32_t cursor;
+    uint32_t window;
+    uint32_t pid;   /* opening PID */
+    uint32_t state; /* OK_WINDOW_STATE_* */
+    uint32_t flags; /* OK_WINDOW_SCENE_* */
+    char application[OK_WINDOW_TEXT_CAPACITY];
+    char title[OK_WINDOW_TEXT_CAPACITY];
+};
+
+#define OK_WINDOW_TASK_ACTIVATE 1U
+#define OK_WINDOW_TASK_MINIMIZE 2U
+#define OK_WINDOW_TASK_CLOSE 3U
+
+struct ok_window_task
+{
+    uint32_t size;
+    uint32_t window;
+    uint32_t action; /* OK_WINDOW_TASK_* */
+    uint32_t reserved;
+};
 
 #define OK_WINDOW_MAX_LAYERS 8U
 #define OK_WINDOW_LAYER_BACKGROUND 1U
@@ -335,6 +362,7 @@ struct ok_window_clipboard
 
 /* One window of the scene that has a picture and is not hidden. */
 #define OK_WINDOW_SCENE_FOCUSED 1U
+#define OK_WINDOW_SCENE_UNRESPONSIVE 4U
 #define OK_WINDOW_SCENE_UNDECORATED 2U /* omit the server frame */
 
 struct ok_window_scene_window
@@ -428,5 +456,7 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_DESKTOPS 0x6f570014U
 #define OK_WINDOW_IOC_GET_OUTPUT 0x6f570015U
 #define OK_WINDOW_IOC_SET_LAYER 0x6f570016U
+#define OK_WINDOW_IOC_GET_TOPLEVEL 0x6f570017U
+#define OK_WINDOW_IOC_TASK 0x6f570018U
 
 #endif

@@ -174,6 +174,25 @@ reconfigures maximized windows using the desktop's eight-word slot mask,
 including on hidden desktops. Output resizes also reconfigure layers.
 Observers are linked per desktop and removed on disconnect or desktop end.
 
+## Task list
+
+The shell alone enumerates presented toplevels on its desktop, including
+minimized ones. Start `GET_TOPLEVEL` at cursor zero. Each answer gives the
+next cursor, window number, opening PID, application, title, state and scene
+flags. Window zero ends the list. The slot mask bounds a pass to 256 results
+and one end record, without staging an array of strings. Each answer is
+current at one instant. Read coalesced `LIST_CHANGED` and repeat the pass
+when the list changes. Use the full window number for `TASK`. ACTIVATE
+restores and raises, MINIMIZE hides, CLOSE asks the owner to save and exit.
+The session chooses its grace period and whether to end a process or desktop.
+
+The oldest unread ordered event makes its connection UNRESPONSIVE after
+five seconds on the seat's monotonic clock. The mark appears in both list
+and scene and clears as soon as the remaining queue is younger or empty.
+The seat checks only waiting queues at a deadline. Each internal event still
+fits 28 bytes, including the enqueue time in milliseconds modulo 2^32.
+No event payload or client timestamp controls the timeout.
+
 ## Session manager
 
 `GET_DESKTOPS` returns up to nine numbered desktops, their UIDs and flags.

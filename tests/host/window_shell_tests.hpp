@@ -192,8 +192,68 @@ void layers()
     desk.finish();
 }
 
+void shell_tasks()
+{
+    static_assert(sizeof(ok_window_toplevel) == 536 && sizeof(ok_window_task) == 16 && sizeof(QueuedEvent) == 28);
+    ShellDesk desk;
+    auto& s = desk.service;
+    auto& shell = desk.shell;
+    auto entry = sized<ok_window_toplevel>();
+    CHECK(!s.get_toplevel(desk.program, entry));
+    auto id = desk.shown(desk.program, 60, 70);
+    auto child = desk.window(desk.program, popup(id)).value();
+    desk.paint(desk.program, child);
+    auto set = sized<ok_window_set>();
+    set.fields = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION;
+    set.window = id;
+    std::strcpy(set.title, "File");
+    std::strcpy(set.application, "editor");
+    CHECK(s.set_window(desk.program, set));
+    CHECK(desk.only(shell, OK_WINDOW_EVENT_LIST_CHANGED).size() == 1);
+    CHECK(s.get_toplevel(shell, entry) && entry.window == id && (entry.flags & OK_WINDOW_SCENE_FOCUSED));
+    CHECK(std::string_view(entry.title) == "File" && std::string_view(entry.application) == "editor");
+    CHECK(s.get_toplevel(shell, entry) && !entry.window);
+    entry.cursor = 257;
+    CHECK(!s.get_toplevel(shell, entry));
+    auto task = sized<ok_window_task>();
+    task.window = child;
+    task.action = OK_WINDOW_TASK_MINIMIZE;
+    CHECK(!s.task(shell, task));
+    task.window = id;
+    Connection foreign{};
+    CHECK(s.open(foreign, 0, nullptr) && s.connect(foreign, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    CHECK(!s.task(foreign, task) && !s.task(desk.program, task));
+    desk.close(foreign);
+    CHECK(s.task(shell, task) && desk.look().empty());
+    entry.cursor = 0;
+    CHECK(s.get_toplevel(shell, entry) && entry.window == id && (entry.state & OK_WINDOW_STATE_MINIMIZED));
+    task.action = OK_WINDOW_TASK_ACTIVATE;
+    CHECK(s.task(shell, task) && s.focused()->number == id);
+    task.action = OK_WINDOW_TASK_CLOSE;
+    CHECK(s.task(shell, task) && desk.only(desk.program, OK_WINDOW_EVENT_CLOSE).size() == 1);
+    desk.events(shell);
+    constexpr u64 second = 1'000'000'000;
+    s.tick(4'294'966ULL * second);
+    desk.press(30);
+    s.tick(4'294'970ULL * second);
+    desk.release(30);
+    CHECK(!s.readable(shell));
+    s.tick(4'294'971ULL * second);
+    CHECK(desk.only(shell, OK_WINDOW_EVENT_LIST_CHANGED).size() == 1);
+    entry.cursor = 0;
+    CHECK(s.get_toplevel(shell, entry) && (entry.flags & OK_WINDOW_SCENE_UNRESPONSIVE));
+    CHECK(desk.look().front().flags & OK_WINDOW_SCENE_UNRESPONSIVE);
+    ok_window_event event{};
+    CHECK(s.read(desk.program, {&event, 1}) && event.type == OK_WINDOW_EVENT_KEY);
+    CHECK(!desk.program.unresponsive && s.readable(shell));
+    CHECK(desk.destroy_window(desk.program, id) && !s.task(shell, task));
+    desk.close(shell);
+    desk.finish();
+}
+
 void shell_tests()
 {
+    shell_tasks();
     layers();
     manager_state();
     client_frame();

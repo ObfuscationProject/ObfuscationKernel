@@ -682,6 +682,15 @@ public:
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_GET_TOPLEVEL:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_toplevel{},
+                    [&](auto& record) { return service.get_toplevel(connection, record); }
+                );
+            case OK_WINDOW_IOC_TASK:
+                return with(ok_window_task{}, [&](const auto& record) { return service.task(connection, record); });
             case OK_WINDOW_IOC_SET_LAYER:
                 return with(
                     ok_window_layer{},
@@ -787,6 +796,7 @@ public:
         {
             return result(count.status());
         }
+        wake(); // A reader may have caught up with its input.
         const usize bytes = count.value() * sizeof(ok_window_event);
         const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
         return copied ? static_cast<i64>(bytes) : result(copied);
@@ -958,8 +968,14 @@ public:
         {
             seat_lost(pending_, blanked_);
         }
-        const Guard guard(lock);
-        return revoking ? 0 : service.cover(nanoseconds);
+        u64 generation{};
+        {
+            const Guard guard(lock);
+            service.tick(nanoseconds);
+            generation = revoking ? 0 : service.cover(nanoseconds);
+        }
+        wake();
+        return generation;
     }
 
     void retirement_blanked(u32 displays) override

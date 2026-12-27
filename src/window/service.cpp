@@ -502,6 +502,8 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
 void Service::close(Connection& connection, Retired& retired)
 {
     remove_all(connection, retired);
+    connection.queue_count = 0;
+    watch_queue(connection);
     if (manager_ == &connection)
     {
         manager_ = nullptr;
@@ -693,6 +695,8 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
             connection->ended = true;
             connection->ended_unread = true;
             connection->queue_count = 0;
+            watch_queue(*connection);
+            connection->list_unread = false;
             connection->queue_lost = false;
             connection->clipboard_unread = false;
             notify(*connection);
@@ -957,6 +961,11 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
         || ((request.fields & OK_WINDOW_SET_APPLICATION) && !valid_text(request.application)))
     {
         return Status::invalid_argument("window text");
+    }
+    if (window->kind == OK_WINDOW_KIND_TOPLEVEL && window->content
+        && (request.fields & (OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION)))
+    {
+        list_changed(*connection.desktop);
     }
     if (request.fields & OK_WINDOW_SET_TITLE)
     {
@@ -1245,6 +1254,8 @@ Status Service::present(Connection& connection, const ok_window_present& request
         }
         else
         {
+            mark(connection.desktop->toplevels, window->number, true);
+            list_changed(*connection.desktop);
             appear(*window);
         }
     }
@@ -1441,8 +1452,7 @@ Status Service::take_scene(
         entry.window = window->number;
         entry.kind = window->kind;
         entry.state = window->state;
-        entry.flags = focused_ == window ? OK_WINDOW_SCENE_FOCUSED : 0U;
-        entry.flags |= window->undecorated ? OK_WINDOW_SCENE_UNDECORATED : 0U;
+        entry.flags = scene_flags(*window);
         entry.x = area.x;
         entry.y = area.y;
         entry.width = picture.width;
@@ -2273,7 +2283,13 @@ void Service::queue(Connection& connection, const QueuedEvent& event)
         connection.wheel_updated = {};
         return;
     }
-    connection.queue[(connection.queue_head + connection.queue_count++) % OK_WINDOW_MAX_QUEUED] = event;
+    auto& slot = connection.queue[(connection.queue_head + connection.queue_count++) % OK_WINDOW_MAX_QUEUED];
+    slot = event;
+    slot.queued_ms = static_cast<u32>(milliseconds_);
+    if (connection.queue_count == 1)
+    {
+        watch_queue(connection);
+    }
 }
 
 void Service::send(Window& window, const QueuedEvent& event)
@@ -2710,6 +2726,10 @@ void Service::set_state(Window& toplevel, u32 state)
 {
     const u32 changed = toplevel.state ^ state;
     toplevel.state = state;
+    if (toplevel.content)
+    {
+        list_changed(*toplevel.connection->desktop);
+    }
     if ((changed & OK_WINDOW_STATE_MINIMIZED) && toplevel.content)
     {
         ready_changed(*toplevel.connection->desktop, !(state & OK_WINDOW_STATE_MINIMIZED));
@@ -2800,6 +2820,7 @@ void Service::settle()
         event.type = OK_WINDOW_EVENT_FOCUS;
         if (auto* const old = focused_)
         {
+            list_changed(*old->connection->desktop);
             focused_ = nullptr;
             send(*old, event);
             for (auto* at = old->above; at && at->parent; at = at->above)
@@ -2813,6 +2834,7 @@ void Service::settle()
         focused_ = focus;
         if (focus)
         {
+            list_changed(*focus->connection->desktop);
             event.on = true;
             send(*focus, event);
             offer_clipboard();
@@ -2857,6 +2879,7 @@ void Service::forget(const Window& window)
         }
     }
     connection.queue_count = kept;
+    watch_queue(connection);
     // Suppress repeats until every device releases the physical code.
     for (auto& down : pressed_)
     {
@@ -2916,6 +2939,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         return status;
     }
     put(connection.output_unread, event_of(OK_WINDOW_EVENT_OUTPUT_CHANGED, 0));
+    put(connection.list_unread, event_of(OK_WINDOW_EVENT_LIST_CHANGED, 0));
     for (auto* window = connection.windows; window; window = window->next)
     {
         auto size = event_of(OK_WINDOW_EVENT_CONFIGURE, window->number);
@@ -2941,6 +2965,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         dismissed.serial = window->dismissed_serial;
         put(window->dismissed_unread, dismissed);
     }
+    const auto before = connection.queue_count;
     while (connection.queue_count && count < out.size())
     {
         const auto& queued = connection.queue[connection.queue_head];
@@ -2962,6 +2987,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             event.values[3] = queued.y;
         }
         out[count++] = event;
+    }
+    if (before != connection.queue_count)
+    {
+        watch_queue(connection);
     }
     if (!connection.queue_count && connection.queue_lost && count < out.size())
     {
@@ -3013,8 +3042,8 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
 
 bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.desktops_unread || connection.output_unread || connection.queue_count
-        || connection.queue_lost || connection.clipboard_unread || connection.scene_unread)
+    if (connection.ended_unread || connection.desktops_unread || connection.list_unread || connection.output_unread
+        || connection.queue_count || connection.queue_lost || connection.clipboard_unread || connection.scene_unread)
     {
         return true;
     }
@@ -3114,6 +3143,11 @@ void Service::remove_window(Window& target, Retired& retired)
         if (!window.parent && visible(window))
         {
             ready_changed(*connection.desktop, false);
+        }
+        if (window.kind == OK_WINDOW_KIND_TOPLEVEL && window.content)
+        {
+            mark(connection.desktop->toplevels, window.number, false);
+            list_changed(*connection.desktop);
         }
         mark(connection.desktop->maximized, window.number, false);
         if (window.kind == OK_WINDOW_KIND_LAYER)

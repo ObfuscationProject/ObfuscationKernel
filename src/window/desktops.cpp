@@ -32,6 +32,7 @@ Status Service::get_desktops(Connection& manager, ok_window_desktops& request)
 
 void Service::activity(u64 nanoseconds)
 {
+    tick(nanoseconds);
     if (auto* desktop = find_desktop(shown_); desktop && nanoseconds > desktop->activity_ns)
     {
         desktop->activity_ns = nanoseconds;
