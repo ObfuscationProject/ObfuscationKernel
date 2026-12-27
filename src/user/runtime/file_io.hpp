@@ -514,7 +514,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         {
             return park_sync(scheduler, request, complete);
         }
-        if (!status || (syncing && !sync.retry))
+        if (!status || (syncing && !sync.retry) || (sync.retry && request.progress.done))
         {
             const auto done = request.progress.done;
             const auto result = done ? static_cast<i64>(done) : sync_result(status, call.kind == Kind::sync_persistent);
@@ -546,6 +546,14 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
     if (request.owns && stop_signal(request).load(std::memory_order_acquire))
     {
         const auto done = request.progress.done;
+        if (!done)
+        {
+            // Helping a checkpoint did not execute the captured call.
+            drop_claims(scheduler, request);
+            request.owns = request.admitted = false;
+            complete = false;
+            return 0;
+        }
         release(scheduler, request);
         return static_cast<i64>(done);
     }

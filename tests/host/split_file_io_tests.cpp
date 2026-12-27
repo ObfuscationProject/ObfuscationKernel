@@ -1148,6 +1148,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
         parked,
         retry,
         positioned,
+        joined_prefix,
         failed,
         prefix,
         killed,
@@ -1160,6 +1161,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
           Case::parked,
           Case::retry,
           Case::positioned,
+          Case::joined_prefix,
           Case::failed,
           Case::prefix,
           Case::killed,
@@ -1221,6 +1223,14 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
             CHECK(volume->durable_report().dirty_pages == 1 && volume->durable_report().commits == before.commits);
             CHECK(disk.active == (scenario != Case::at_arm));
             CHECK(t.wait_registration.active() == disk.active);
+            fs::SyncTicket other{};
+            if (scenario == Case::joined_prefix)
+            {
+                // A helper completes page one and starts another checkpoint before page two.
+                CHECK(node->sync());
+                const fs::SyncScope scope(node, other);
+                CHECK(!node->sync() && other.waiting && !other.retry);
+            }
             CHECK(s.close_descriptor(p.resources(), 4));
             std::memset(user(info_address), 0, sizeof(vectors));
             std::memset(user(input), 'Z', page);
@@ -1252,9 +1262,10 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
                 CHECK(native::step(kernel));
             }
             const bool one = scenario == Case::killed || scenario == Case::stopped || scenario == Case::prefix;
-            const auto expected = one ? page : 2 * page;
+            const auto expected = one || scenario == Case::joined_prefix ? page : 2 * page;
             const bool failed = scenario == Case::failed;
             CHECK(!disk.active && !io::owners && !io::polling && !request.caller.tid);
+            CHECK(!other.mount || other.poll());
             CHECK(open->offset == (failed || positioned ? 17 : expected));
             if (scenario != Case::killed)
             {
@@ -1410,6 +1421,81 @@ void competing_calls(Kernel& kernel, const std::vector<std::byte>& image, memory
         release(kernel, pid);
     }
     std::puts("PASS competing writers, descriptor replacement, truncate and joining fsync (hosted)");
+}
+
+void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    auto& s = kernel.scheduler();
+    for (bool opening : {false, true})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk}
+        ));
+        auto* root = volume->root();
+        CHECK(root->create("target", fs::NodeType::regular) && root->create("other", fs::NodeType::regular));
+        auto* target = root->lookup("target");
+        auto* other = root->lookup("other");
+        CHECK(target && other && target->write(0, {user(input), page}));
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        auto id = s.allocate_description({.writable = true, .node = target});
+        CHECK(id);
+        fs::SyncTicket writer{};
+        {
+            const fs::SyncScope scope(other, writer);
+            usize offset{};
+            CHECK(!other->write_some(offset, {user(input), page}, false) && writer.waiting);
+        }
+        t.syscall_pending = true;
+        bool complete = true;
+        if (opening)
+        {
+            // Model the open after path resolution, before descriptor publication.
+            auto slot = s.reserve_descriptor_slot(p.resources(), 4);
+            CHECK(slot && slot.value().fd == 4 && s.retain_description(id.value()));
+            CHECK(
+                io::FileCalls::prepare(
+                    kernel,
+                    p,
+                    0,
+                    complete,
+                    [&](io::Request& request) -> i64
+                    {
+                        request
+                            .truncation = {slot.value(), id.value(), nullptr, posix::o_WRONLY | posix::o_TRUNC, page};
+                        return -11;
+                    }
+                )
+                == 0
+            );
+        }
+        else
+        {
+            CHECK(s.install_descriptor(p.resources(), 4, id.value()));
+            CHECK(native::dispatch(kernel, pid, {OK_SYS_FTRUNCATE, {4, 0}}, complete) == 0);
+            CHECK(s.close_descriptor(p.resources(), 4));
+        }
+        auto& request = io::requests[p.thread_index(t)];
+        CHECK(!complete && request.sync.retry && request.owns && kernel.posix().activate(0));
+        native::private_jobctl_stop(kernel, p, 19);
+        for (usize turn = 0; !p.job_control().stopped && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(p.job_control().stopped && t.syscall_pending && !io::owners && !request.owns);
+        CHECK(writer.poll() && target->metadata().size == page && s.open_description(id.value()));
+        CHECK(!opening || request.truncation.slot);
+        static_cast<void>(native::private_generate_signal(kernel, p, {{18, 0, 1, 0}}));
+        CHECK(!p.job_control().stopped && native::step(kernel) && !t.syscall_pending);
+        CHECK(t.native_frame.registers[14] == (opening ? 4u : 0u) && !target->metadata().size);
+        CHECK(opening ? p.fd_table().entry(4)->description == id.value() : !s.open_description(id.value()));
+        release(kernel, pid);
+    }
 }
 
 void checkpoint_helpers(const std::vector<std::byte>& image, memory::MemoryManager& memory)
@@ -1731,6 +1817,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     }
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
+    stopped_truncation(kernel, image, memory);
     checkpoint_helpers(image, memory);
     for (const bool failure : {false, true})
     {

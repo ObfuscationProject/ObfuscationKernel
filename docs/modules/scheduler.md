@@ -200,8 +200,11 @@ are the only unmasked recipients in a running group, generation requests
 group exit, subject to init protection. The owner rechecks pending defaults
 when parking and before another slice. The settle pass revisits a
 shared default if the last eligible peer exits or masks the signal.
-A stop closes admission and removes queued claims. Active transfers settle the completed prefix
-before the stop report. A continued contender rejoins at the tail.
+A stop closes admission and removes queued claims. Active transfers return
+their completed prefix before the stop report. A caller that only helped
+another checkpoint drops its claims but keeps its arguments, description
+and any reserved descriptor slot. On continuation it retries admission at
+the tail.
 Group retirement drops claims and references. While exec drains admitted
 requests, fresh sibling calls park with their decoded arguments and retained
 description or truncation target. If an `O_CREAT | O_TRUNC` target is
@@ -215,7 +218,8 @@ claims and the resolved append offset. On resume the thread finishes the
 pending checkpoint before staging more input. A successful checkpoint
 advances the saved prefix and any sequential offset exactly once. A
 failure returns the earlier prefix or EIO. A call that joined another
-checkpoint before admission retries its own chunk after that generation.
+checkpoint returns any completed prefix or retries its first chunk after
+that generation.
 An arriving fsync then runs its own synchronization.
 
 When a provider arms an ordinary wait before moving any bytes, the request releases
