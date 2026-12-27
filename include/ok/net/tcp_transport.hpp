@@ -1045,7 +1045,7 @@ public:
         return std::optional<PreparedPacket>{PreparedPacket{built.value(), plan_.token}};
     }
 
-    Status complete_transmit(u64 token, bool accepted, u64 now)
+    Status complete_transmit(u64 token, bool accepted, u64 now, bool route_failed = false)
     {
         if (!plan_.active || plan_.token != token)
         {
@@ -1058,7 +1058,8 @@ public:
         const Plan sent = plan_;
         plan_ = {};
         last_now_ = now;
-        if (!accepted)
+        // Ordinary sequence space has its own loss recovery. ACKs and probes do not.
+        if (!accepted && (!route_failed || sent.kind == Kind::ack || sent.kind == Kind::probe))
         {
             return Status::success();
         }
@@ -1077,7 +1078,7 @@ public:
             persist(PersistEvent::submitted, now);
             return Status::success();
         }
-        if (sent.fields.flags & tcp_ack)
+        if (accepted && (sent.fields.flags & tcp_ack))
         {
             advertised_ = sent.fields.window;
             pending_ack_ = false;

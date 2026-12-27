@@ -1294,7 +1294,7 @@ private:
     }
 
 public:
-    Status complete(TransmitTicket ticket, bool accepted, u64 now)
+    Status complete(TransmitTicket ticket, bool accepted, u64 now, bool route_failed = false)
     {
         if (callback_)
         {
@@ -1310,7 +1310,7 @@ public:
         }
         auto& slot = connections_[ticket.slot];
         const auto before = slot.core->snapshot();
-        auto result = slot.core->complete_transmit(ticket.core_token, accepted, now);
+        auto result = slot.core->complete_transmit(ticket.core_token, accepted, now, route_failed);
         if (!result)
         {
             return result;

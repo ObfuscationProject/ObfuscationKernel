@@ -578,7 +578,7 @@ public:
     // `frame` holds a network-layer packet of `length` bytes at offset 14.
     // Returns the frame length ready to transmit, or 0 when the packet is
     // held for neighbour resolution (or dropped by it, which is counted).
-    Result<usize> output(std::span<std::byte> frame, usize length)
+    Result<usize> output(std::span<std::byte> frame, usize length, bool require_hold = false)
     {
         if (!configured_)
         {
@@ -622,7 +622,7 @@ public:
                     wire::ethertype_ipv4
                 );
             }
-            return routed<wire::Ipv4>(frame, length, destination, routes4_, arp_, wire::ethertype_ipv4);
+            return routed<wire::Ipv4>(frame, length, destination, routes4_, arp_, wire::ethertype_ipv4, require_hold);
         }
         if (version == 6 && length >= 40)
         {
@@ -635,7 +635,7 @@ public:
             {
                 return finish(frame, length, wire::multicast_mac(destination), wire::ethertype_ipv6);
             }
-            return routed<wire::Ipv6>(frame, length, destination, routes6_, nd_, wire::ethertype_ipv6);
+            return routed<wire::Ipv6>(frame, length, destination, routes6_, nd_, wire::ethertype_ipv6, require_hold);
         }
         return Status::invalid_argument("packet is not IPv4 or IPv6");
     }
@@ -1578,7 +1578,8 @@ private:
         const Address& destination,
         Routes& routes,
         Cache& cache,
-        u16 type
+        u16 type,
+        bool require_hold
     )
     {
         auto route = routes.lookup(destination, now_);
@@ -1595,10 +1596,22 @@ private:
         if (mac.status().code() != StatusCode::would_block)
         {
             add(stats_.dropped);
+            if (require_hold)
+            {
+                return mac.status();
+            }
+            return usize{0};
+        }
+        if (auto held = cache.hold(route.value().next_hop, wire::Bytes{frame.data() + 14, length}); !held)
+        {
+            add(stats_.dropped);
+            if (require_hold)
+            {
+                return held;
+            }
             return usize{0};
         }
         add(stats_.held);
-        static_cast<void>(cache.hold(route.value().next_hop, wire::Bytes{frame.data() + 14, length}));
         return usize{0};
     }
 

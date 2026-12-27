@@ -970,6 +970,25 @@ void ethernet_reply_fairness()
     }
 }
 
+void ethernet_unsent_ack()
+{
+    auto owner = fixture();
+    auto& f = *owner;
+    const auto fd = f.connected();
+    Device device;
+    std::array<std::byte, 1> data{};
+    f.ingress(packet(peer, local, 201, 101, tcp_ack, data), 2);
+    CHECK(f.nic.set_up(false));
+    CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2));
+    CHECK(!device.sent && !f.service.endpoints().prepared());
+    CHECK(f.nic.set_up(true));
+    CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 3));
+    CHECK(device.sent == 1);
+    auto ip = wire::ipv4(device.outgoing[0].view().subspan(14));
+    CHECK(ip && wire::tcp(ip.value()).value().fields.acknowledgment == 202);
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), fd));
+}
+
 void ethernet_ack_batch()
 {
     auto owner = fixture();
@@ -1292,6 +1311,7 @@ int main()
     ipv6_accept();
     socket_state_and_options();
     ethernet_reply_fairness();
+    ethernet_unsent_ack();
     ethernet_ack_batch();
     ethernet_integration();
     ethernet_link_passes();

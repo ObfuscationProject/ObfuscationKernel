@@ -136,6 +136,9 @@ Layers:
   closed. Reads request a standalone update when the old window is
   small or half a buffer has opened. Only a successful
   submission advances the advertised edge and cancels the delay.
+  A neighbour queue can accept a packet for later transmission. A
+  definite routing failure leaves ACKs and probes pending for the next
+  pass. Ordinary data continues through loss recovery.
   In a receive batch, targeted replies leave the last credit and packet
   attempt for interface controls, resolved frames and round-robin TCP.
   Neither a targeted reply nor loopback moves the Ethernet TCP cursor.

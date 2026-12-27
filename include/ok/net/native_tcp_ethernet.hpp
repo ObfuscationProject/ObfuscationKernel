@@ -147,16 +147,19 @@ public:
             }
             --remaining;
             const auto packet = *prepared.value();
-            // A held or unroutable segment counts as sent: retransmission
-            // recovers it, as it would a segment lost on the wire.
-            auto framed = nic->output(outgoing_, packet.length);
+            // Zero length means the neighbour queue owns the packet.
+            auto framed = nic->output(outgoing_, packet.length, true);
             if (!framed || !framed.value())
             {
-                if (auto committed = tcp.endpoints().complete(packet.ticket, true, now); !committed)
+                if (auto committed = tcp.endpoints().complete(packet.ticket, bool(framed), now, !framed); !committed)
                 {
                     return retire(tcp, waits, committed);
                 }
-                return true;
+                if (!framed)
+                {
+                    remaining = 0;
+                }
+                return bool(framed);
             }
             auto copied = transport.try_transmit({outgoing_.data(), framed.value()});
             auto committed = tcp.endpoints().complete(packet.ticket, bool(copied), now);
