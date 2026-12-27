@@ -10,7 +10,7 @@ struct PathMetrics
     unsigned clears{}, nodes{}, buffers{};
     unsigned duplicate_slots{}, description_slots{}, detached_slots{};
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
-    unsigned ram_metadata{};
+    unsigned ram_metadata{}, credentials{}, admissions{};
 };
 
 inline thread_local PathMetrics path_metrics;

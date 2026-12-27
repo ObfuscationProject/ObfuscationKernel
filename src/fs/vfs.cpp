@@ -1373,6 +1373,7 @@ Result<u64> VirtualFileSystem::enter_operation(OperationContention* contention, 
         }
         return Status::overflow("VFS operation serial exhausted");
     }
+    OK_PATH_COUNT(admissions);
     return ++operation_serial_;
 }
 
@@ -1566,25 +1567,7 @@ VirtualFileSystem::MetadataAdmission VirtualFileSystem::try_stat_absolute(
         return MetadataAdmission(operation.status(), std::move(contention));
     }
     const ResolveContext context{.credentials = credentials, .check_search = true};
-    auto resolved = resolve_unlocked(context, path, policy);
-    if (!resolved)
-    {
-        return MetadataAdmission(resolved.status());
-    }
-    return MetadataAdmission(with_retained(
-        resolved.value(),
-        [&]() -> Result<Metadata>
-        {
-            auto* node = resolved.value().object.node;
-            auto value = node->query_metadata();
-            if (!value)
-            {
-                return value.status();
-            }
-            complete_metadata(*node, value.value());
-            return value;
-        }
-    ));
+    return MetadataAdmission(stat_unlocked(context, path, policy));
 }
 
 VirtualFileSystem::VirtualFileSystem()
@@ -3497,12 +3480,30 @@ Result<DirectoryListing> VirtualFileSystem::list(std::string_view path)
 
 Result<Metadata> VirtualFileSystem::stat(std::string_view path)
 {
+    return stat_at({}, path, FinalComponent::follow);
+}
+
+Result<Metadata> VirtualFileSystem::stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy)
+{
+    if (policy != FinalComponent::follow && policy != FinalComponent::no_follow)
+    {
+        return Status::invalid_argument("invalid stat policy");
+    }
     OperationGuard operation(*this);
     if (!operation)
     {
         return operation.status();
     }
-    auto resolved = resolve_unlocked({}, path, FinalComponent::follow);
+    return stat_unlocked(context, path, policy);
+}
+
+Result<Metadata> VirtualFileSystem::stat_unlocked(
+    const ResolveContext& context,
+    std::string_view path,
+    FinalComponent policy
+)
+{
+    auto resolved = resolve_unlocked(context, path, policy);
     if (!resolved)
     {
         return resolved.status();

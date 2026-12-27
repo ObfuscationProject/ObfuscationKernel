@@ -74,9 +74,11 @@ void walk_cost()
             path_metrics = {};
             auto stat = service->stat(path);
             assert(stat && path_metrics.ram_metadata == depth + 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 1);
             path_metrics = {};
             auto opened = service->open(path, posix::o_RDONLY);
             assert(opened && path_metrics.ram_metadata == depth + 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
             assert(service->close(opened.value()));
         }
         std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);

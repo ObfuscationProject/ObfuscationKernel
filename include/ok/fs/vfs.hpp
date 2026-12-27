@@ -1090,6 +1090,7 @@ public:
     Result<FileBuffer> read_file(std::string_view path);
     Result<DirectoryListing> list(std::string_view path);
     Result<Metadata> stat(std::string_view path);
+    Result<Metadata> stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy);
     // Caller retains node identity through this checked snapshot.
     Result<Metadata> query_metadata(Node& node) const;
     [[nodiscard]] Node* lookup(std::string_view path, usize* mount_id = nullptr);
@@ -1294,6 +1295,7 @@ private:
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
     [[nodiscard]] Status retire_ram_tree(RamNode& root);
+    Result<Metadata> stat_unlocked(const ResolveContext& context, std::string_view path, FinalComponent policy);
     void complete_metadata(const Node& node, Metadata& metadata) const;
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
