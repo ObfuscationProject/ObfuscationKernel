@@ -2573,7 +2573,7 @@ Result<Buffer*> Service::read_clipboard(Connection& connection, ok_window_clipbo
     {
         return status;
     }
-    if (request.serial || request.item || !zero(request.reserved))
+    if (request.serial || !zero(request.reserved))
     {
         return Status::invalid_argument("clipboard record");
     }

@@ -253,14 +253,16 @@ struct ok_window_action
 
 /* The desktop's one clipboard item. SET copies it and needs the newest press, as
  * an action does; it outlives the program. GET is for the program whose window has
- * the focus (EPERM otherwise) and copies as much as there is room for.
+ * the focus (EPERM otherwise) and copies as much as there is room for: ask with
+ * length 0, make room, and pass the answered record again. Another item may have
+ * come between, so compare `item` and length.
  * SET leaves the old item on copy failure. A competing update can cause EBUSY. */
 struct ok_window_clipboard
 {
     uint32_t size;   /* sizeof(struct ok_window_clipboard) */
     uint32_t serial; /* SET: of the newest press; GET: 0 */
     uint32_t length; /* SET: bytes, 0 clears it; GET: the room, out: the item's bytes */
-    uint32_t item;   /* SET: 0; out: the item's number, 0 when there never was one */
+    uint32_t item;   /* SET: 0; GET: ignored; out: the item's number, 0 when there never was one */
     uint64_t data;   /* the address of the bytes, 0 with length 0 */
     uint32_t reserved[2];
     char type[OK_WINDOW_TYPE_CAPACITY]; /* a media type: printable ASCII with a zero; GET: out */

@@ -3582,6 +3582,12 @@ void through_the_seat(Machine& machine)
     auto pasted = sized<ok_window_clipboard>();
     CHECK(manager(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == -OK_EPERM);
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == 0 && pasted.length == 5000 && pasted.item == 1);
+    // The answer with room added is the second request.
+    std::vector<std::byte> twice(pasted.length);
+    pasted.data = reinterpret_cast<uptr>(twice.data());
+    CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == 0 && pasted.item == 1);
+    CHECK(!std::memcmp(twice.data(), text.data(), text.size()));
+    pasted = sized<ok_window_clipboard>();
     pasted = sized<ok_window_clipboard>();
     pasted.length = 5;
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == -OK_EFAULT);
