@@ -1,3 +1,4 @@
+#include "../x86_common/entry_pic.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -913,26 +914,16 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
         tss.esp0 = stack_top;
     }
     const auto old_root = read_cr3();
-    const auto old_master = inb(0x21);
-    const auto old_slave = inb(0xa1);
     asm volatile("mov %%fs, %0; mov %%gs, %1" : "=m"(ok_i386_execution_kernel_fs), "=m"(ok_i386_execution_kernel_gs));
     executing = true;
     const bool routed = interrupt::platform_irqs_started();
-    if (!routed)
-    {
-        outb(0x21, 0xfe);
-        outb(0xa1, 0xff);
-    }
+    const arch::x86::EntryPicMasks masks{routed, inb, outb};
     gdt[6] = data_descriptor(frame.fs_base);
     gdt[7] = data_descriptor(frame.gs_base);
     write_cr3(space.root);
     ok_i386_execution_enter(&frame);
     write_cr3(old_root);
-    if (!routed)
-    {
-        outb(0x21, old_master);
-        outb(0xa1, old_slave);
-    }
+    masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;
     tss.esp0 = old_stack_top;

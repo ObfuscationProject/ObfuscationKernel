@@ -1,6 +1,8 @@
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -14,6 +16,11 @@ namespace ok::memory
 {
 struct KernelEntryStackPoolTestAccess
 {
+    static bool intact(const KernelEntryStackPool& pool, usize slot)
+    {
+        return pool.check_canaries(slot).ok();
+    }
+
     static void last_generation(KernelEntryStackPool& pool)
     {
         pool.generation_ = ~u64{0} - 1;
@@ -127,7 +134,14 @@ void initialization_and_owner_checks()
         "out-of-range CPU rejected"
     );
     status(pool.activate_entry(handle, {9, 2}, 0).status(), StatusCode::denied, "foreign activation denied");
-    auto activated = pool.activate_entry(handle, {1, 2}, 0);
+    status(pool.activate_entry(handle, {1, 2}, 0, 0).status(), StatusCode::fault, "zero cached top rejected");
+    status(
+        pool.activate_entry(handle, {1, 2}, 0, top.value() - 1).status(),
+        StatusCode::fault,
+        "wrong cached top rejected"
+    );
+    check(!pool.active_on(0) && !pool.accounting().activations, "bad top never activates");
+    auto activated = pool.activate_entry(handle, {1, 2}, 0, top.value());
     check(activated.ok(), "activate owned lease");
     const View view = activated.value();
     check(view.valid() && view.owner_pid() == 1 && view.owner_tid() == 2, "view binds canonical owner");
@@ -246,6 +260,59 @@ void capacity_and_storage()
     check(pool.accounting().releases == 128 && pool.accounting().peak_slots == 128, "capacity accounting exact");
 }
 
+void guard_coverage()
+{
+    Pool pool;
+    check(pool.activate(backing).ok(), "guard arena initialization");
+    const auto lease = pool.reserve({1, 1});
+    check(lease.ok(), "guard lease");
+    const auto slot = lease.value().slot;
+    const auto intact = [&] { return KernelEntryStackPoolTestAccess::intact(pool, slot); };
+    for (usize base : {usize{0}, Pool::canary_bytes + Pool::usable_bytes})
+    {
+        for (usize i = 0; i < Pool::canary_bytes; ++i)
+        {
+            auto& byte = backing[slot * Pool::slot_stride + base + i];
+            byte ^= std::byte{1};
+            check(!intact(), "every guard byte is checked");
+            byte ^= std::byte{1};
+        }
+    }
+    // Keep the original byte calculation as the hosted timing baseline.
+    const auto byte_check = [&]
+    {
+        const auto* bytes = backing.data() + slot * Pool::slot_stride;
+        for (usize i = 0; i < Pool::canary_bytes; ++i)
+        {
+            const usize offset = std::endian::native == std::endian::little ? i : (i ^ 7);
+            const auto expected =
+                std::byte{static_cast<u8>(0xa5u ^ slot ^ (lease.value().generation >> ((offset % 8) * 8)) ^ offset)};
+            if (bytes[i] != expected || bytes[Pool::canary_bytes + Pool::usable_bytes + i] != expected)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto measure = [](auto scan)
+    {
+        constexpr usize rounds = 10000;
+        const auto start = std::chrono::steady_clock::now();
+        for (usize i = 0; i < rounds; ++i)
+        {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            if (!scan())
+            {
+                check(false, "restored guards intact");
+            }
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        return std::chrono::duration<double, std::nano>(elapsed).count() / rounds;
+    };
+    const auto before = measure(byte_check);
+    std::printf("entry-stack canaries ns/check before=%.2f after=%.2f\n", before, measure(intact));
+}
+
 void guard_failure(bool suffix, unsigned path)
 {
     Pool pool;
@@ -264,6 +331,11 @@ void guard_failure(bool suffix, unsigned path)
     backing[index] ^= std::byte{1};
     if (path == 1)
     {
+        status(
+            pool.activate_entry(lease.value(), {20, 21}, 1).status(),
+            StatusCode::busy,
+            "a second activation leaves the running CPU's lease alone"
+        );
         status(
             pool.deactivate_entry(lease.value(), {20, 21}, 0),
             StatusCode::fault,
@@ -407,6 +479,7 @@ int main()
 {
     initialization_and_owner_checks();
     capacity_and_storage();
+    guard_coverage();
     for (unsigned path = 0; path < 4; ++path)
     {
         guard_failure(false, path);

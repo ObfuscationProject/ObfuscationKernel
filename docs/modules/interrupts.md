@@ -108,6 +108,11 @@ site and Status message the filesystem recorded (see
 [ext4 storage](ext4-storage.md)); the runtime reads the record, the fs code
 does not emit.
 
+On both x86 profiles, before the interrupt service starts, user entry on
+the boot CPU saves the two 8259 masks, enables only the PIT and restores the
+masks on return. After startup and on secondary CPUs, user entry leaves
+both mask ports untouched, including when routing uses the 8259 fallback.
+
 ### x86_64: the I/O APIC
 
 `arch::x86::PcIrqChip` (`src/arch/x86_64/ioapic.hpp`) is x86_64's chip. When

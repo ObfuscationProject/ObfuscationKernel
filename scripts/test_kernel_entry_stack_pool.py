@@ -87,10 +87,13 @@ def main():
         binary = source / 'artifacts/kernel-entry-stack-pool'
         state['binary'] = dict(path=str(binary), sha256=sha(binary))
         text = run([binary], 'execute')
-        match = re.fullmatch(r'PASS kernel-entry-stack-pool checks=(\d+) scope=hosted-model guest=0 smp=0\n', text)
+        match = re.fullmatch(r'entry-stack canaries ns/check before=(\d+\.\d+) after=(\d+\.\d+)\n'
+                             r'PASS kernel-entry-stack-pool checks=(\d+) scope=hosted-model guest=0 smp=0\n', text)
         if not match:
             raise RuntimeError('missing exact model completion marker')
-        state['checks'] = int(match.group(1))
+        state['ns_per_check'] = dict(before=float(match.group(1)), after=float(match.group(2)))
+        state['checks'] = int(match.group(3))
+        print(text.splitlines()[0])
         race = source / 'artifacts/kernel-entry-stack-pool-race'
         state['race_binary'] = dict(path=str(race), sha256=sha(race))
         text = run([race], 'execute-race')

@@ -150,13 +150,28 @@ public:
     Result<arch::execution::KernelEntryStackView> activate_entry(
         KernelEntryStackHandle handle,
         KernelEntryStackOwner owner,
-        u16 cpu
+        u16 cpu,
+        std::optional<uptr> expected_top = {}
     )
     {
         const Guard guard(lock_);
         if (auto status = validate(handle, owner); !status)
         {
             return status;
+        }
+        auto& record = records_[handle.slot];
+        // Its CPU reads an active record without the lock: refuse, never quarantine it here.
+        if (record.state == State::active)
+        {
+            return Status::busy("entry stack lease is active on another CPU");
+        }
+        if (auto status = check_canaries(handle.slot); !status)
+        {
+            return quarantine(record, status);
+        }
+        if (expected_top && record.top != *expected_top)
+        {
+            return Status::fault("entry stack top disagrees with canonical lease");
         }
         if (!fault_)
         {
@@ -170,18 +185,9 @@ public:
         {
             return Status::busy("another entry stack lease is active on this CPU");
         }
-        if (records_[handle.slot].state == State::active)
-        {
-            return Status::busy("entry stack lease is active on another CPU");
-        }
         if (epoch_ == ~u64{0})
         {
             return Status::overflow("entry stack activation epoch exhausted");
-        }
-        auto& record = records_[handle.slot];
-        if (auto status = check_canaries(handle.slot); !status)
-        {
-            return quarantine(record, status);
         }
         record.state = State::active;
         record.cpu = cpu;
@@ -415,31 +421,36 @@ private:
         return Status::success();
     }
 
-    static std::byte canary(usize slot, u64 generation, usize offset)
+    // Each lane carries its byte offset. Both page offsets repeat modulo 256.
+    static constexpr u64 canary(usize slot, u64 generation, usize offset)
     {
-        return std::byte{static_cast<u8>(
-            0xa5u ^ static_cast<u8>(slot) ^ static_cast<u8>(generation >> ((offset % 8) * 8)) ^ static_cast<u8>(offset)
-        )};
+        return generation ^ 0xa2a3a0a1a6a7a4a5ULL ^ ((slot ^ static_cast<u8>(offset)) * 0x0101010101010101ULL);
     }
+
+    static_assert(canary_bytes % sizeof(u64) == 0);
 
     void set_canaries(usize slot, u64 generation)
     {
-        auto bytes = backing_.subspan(slot * slot_stride, slot_stride);
-        for (usize i = 0; i < canary_bytes; ++i)
+        auto* bytes = backing_.data() + slot * slot_stride;
+        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
         {
-            bytes[i] = canary(slot, generation, i);
-            bytes[canary_bytes + usable_bytes + i] = canary(slot, generation, i + canary_bytes);
+            const auto word = canary(slot, generation, i);
+            __builtin_memcpy(bytes + i, &word, sizeof(word));
+            __builtin_memcpy(bytes + canary_bytes + usable_bytes + i, &word, sizeof(word));
         }
     }
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
-        const auto bytes = backing_.subspan(slot * slot_stride, slot_stride);
+        const auto* bytes = backing_.data() + slot * slot_stride;
         const u64 generation = records_[slot].generation;
-        for (usize i = 0; i < canary_bytes; ++i)
+        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
         {
-            if (bytes[i] != canary(slot, generation, i)
-                || bytes[canary_bytes + usable_bytes + i] != canary(slot, generation, i + canary_bytes))
+            const auto expected = canary(slot, generation, i);
+            u64 prefix, suffix;
+            __builtin_memcpy(&prefix, bytes + i, sizeof(prefix));
+            __builtin_memcpy(&suffix, bytes + canary_bytes + usable_bytes + i, sizeof(suffix));
+            if (prefix != expected || suffix != expected)
             {
                 return Status::fault("entry stack canary corruption detected");
             }

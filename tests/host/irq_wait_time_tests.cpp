@@ -1,3 +1,4 @@
+#include "arch/x86_common/entry_pic.hpp"
 #include "interrupt/console_ring.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
@@ -42,6 +43,31 @@ static void service(void* context, interrupt::IrqLine line)
     ++seen.calls;
     seen.last = line;
     seen.masked_during = seen.chip->masked(line);
+}
+
+static void check_entry_pic()
+{
+    unsigned reads{}, writes{};
+    u8 master = 0x35, slave = 0x87;
+    const auto read = [&](u16 port)
+    {
+        CHECK(!writes && port == (reads ? 0xa1 : 0x21));
+        ++reads;
+        return port == 0x21 ? master : slave;
+    };
+    const auto write = [&](u16 port, u8 value)
+    {
+        CHECK(reads == 2 && port == (writes % 2 ? 0xa1 : 0x21));
+        ++writes;
+        (port == 0x21 ? master : slave) = value;
+    };
+    const arch::x86::EntryPicMasks routed{true, read, write};
+    routed.restore(write);
+    CHECK(!reads && !writes);
+    const arch::x86::EntryPicMasks early{false, read, write};
+    CHECK(reads == 2 && writes == 2 && master == 0xfe && slave == 0xff);
+    early.restore(write);
+    CHECK(reads == 2 && writes == 4 && master == 0x35 && slave == 0x87);
 }
 
 static void check_irq_router()
@@ -1172,6 +1198,7 @@ static void check_latency_histogram()
 
 int main()
 {
+    check_entry_pic();
     check_irq_router();
     check_irq_routing();
     check_irq_retarget_away();

@@ -1,6 +1,7 @@
 #include "unavailable_realtime.hpp"
 // Actual runtime wait registration with a hosted user-copy backend; no CPU traps.
 #include "native_runtime_units.hpp"
+#include "ok/fs/devfs.hpp"
 #include "ok/user/linux_bootstrap.hpp"
 
 #include <cstdio>
@@ -166,6 +167,116 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 }
 } // namespace ok::arch::execution
 
+void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    struct Keyboard final : display::InputDevice
+    {
+        bool rescue{};
+
+        u32 capabilities() const override
+        {
+            return 1u << OK_INPUT_TYPE_KEY;
+        }
+
+        usize poll(std::span<display::InputRecord> events) override
+        {
+            if (!rescue)
+            {
+                return 0;
+            }
+            rescue = false;
+            events[0] = {OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1};
+            events[1] = {OK_INPUT_TYPE_KEY, display::chord_left_alt, 1};
+            events[2] = {OK_INPUT_TYPE_KEY, display::chord_key, 1};
+            return 3;
+        }
+    };
+
+    static Keyboard keyboard;
+    static fs::DeviceFileSystem devfs;
+    CHECK(display::seat().add_input(keyboard, "keyboard"));
+    CHECK(kernel.vfs().mount("/dev", devfs.root()));
+    const auto seat = kernel.posix().open("/dev/seat0", OK_O_RDWR);
+    const auto input = kernel.posix().open("/dev/input/event0", OK_O_RDONLY);
+    CHECK(seat && input);
+    const auto key = native::display_node_wait_key({fs::DisplayNodeKind::input, 0});
+    const auto sequence = [&] { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::device_read, key); };
+    auto wakes = sequence();
+    bool complete = true;
+    i64 result{};
+    const auto control = [&](uptr request)
+    {
+        const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+        std::memcpy(mock::memory.data(), &lease, sizeof(lease));
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(seat.value()), request, hw::user_begin},
+                complete,
+                result
+            )
+        );
+        CHECK(!result && sequence() == ++wakes);
+    };
+    const auto read_input = [&]
+    {
+        complete = true;
+        const std::array<uptr, 6> args{static_cast<uptr>(input.value()), hw::user_begin, sizeof(ok_input_event)};
+        CHECK(native::display_read(kernel, process, args, complete, result));
+    };
+    CHECK(!native::display_service(kernel, 1) && sequence() == wakes);
+    control(OK_SEAT_IOC_ACQUIRE);
+    // A repeated acquire that cannot store its answer keeps the lease it had.
+    {
+        const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+        std::memcpy(mock::memory.data(), &lease, sizeof(lease));
+        mock::writable = false;
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(seat.value()), OK_SEAT_IOC_ACQUIRE, hw::user_begin},
+                complete,
+                result
+            )
+        );
+        mock::writable = true;
+        CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
+    }
+    CHECK(native::display_service(kernel, 2) && sequence() == wakes);
+    control(OK_SEAT_IOC_RELEASE);
+    CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
+    control(OK_SEAT_IOC_ACQUIRE);
+    read_input();
+    CHECK(!complete && process.leader().wait_registration.active());
+    CHECK(native::retire_display_owner(process.pid()));
+    CHECK(!native::display_service(kernel, 4) && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(kernel.posix().activate(process.pid()));
+    CHECK(!native::display_service(kernel, 5) && sequence() == wakes);
+    control(OK_SEAT_IOC_ACQUIRE);
+    keyboard.rescue = true;
+    read_input();
+    CHECK(result == -OK_EACCES && display::seat().revoked() == process.pid());
+    // The read that found the chord wakes the nodes itself, before the next pass.
+    CHECK(sequence() == ++wakes);
+    {
+        // Without POLLIN asked, only an error can end the revoked owner's poll.
+        const auto& opened = *process.fd_table().entry(input.value());
+        u16 events{};
+        CHECK(native::display_poll_events(kernel, process.pid(), opened.description, 0, events));
+        CHECK(events == OK_POLLERR);
+    }
+    CHECK(!native::display_service(kernel, 6) && sequence() == wakes);
+    CHECK(!native::display_service(kernel, 7) && sequence() == wakes);
+    control(OK_SEAT_IOC_ACQUIRE);
+    keyboard.rescue = true;
+    CHECK(!native::display_service(kernel, 8) && sequence() == ++wakes);
+    CHECK(!native::display_service(kernel, 9) && sequence() == wakes);
+    CHECK(kernel.posix().close(input.value()) && kernel.posix().close(seat.value()));
+}
+
 int main()
 {
     static Kernel kernel;
@@ -179,6 +290,7 @@ int main()
     CHECK(kernel.posix().activate(pid));
     auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
+    seat_wakes(kernel, *process);
     // Exercise actual personality adapters against the shared native boundary.
     // Register/byte layouts are explicit golden inputs, not generated by the adapter.
     using Profile = abi::linux_user::Profile;

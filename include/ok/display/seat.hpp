@@ -293,6 +293,12 @@ public:
         return revoked_pid_;
     }
 
+    // Whether this display still has the revocation event to give that pid.
+    [[nodiscard]] bool revocation_pending(SeatPid pid, u32 display) const
+    {
+        return pid && pid == revoked_pid_ && display < max_scanouts && revoked_events_[display];
+    }
+
     // The pid a revocation took the lease from since the last call, or 0.
     [[nodiscard]] SeatPid take_revocation()
     {
