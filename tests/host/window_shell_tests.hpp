@@ -724,13 +724,10 @@ void widget_boundaries()
         desk.press(30);
         desk.click(430, 120);
         const auto events = desk.events(owner);
-        CHECK(events.size() >= 2);
-        if (same)
-        {
-            CHECK(events.front().type == OK_WINDOW_EVENT_KEY && events.front().field == desk.field.field);
-            CHECK(events.front().window == desk.field.window && !events.front().values[2]);
-        }
-        CHECK(events[same].type == OK_WINDOW_EVENT_TEXT_FIELD && events[same + 1].type == OK_WINDOW_EVENT_FOCUS);
+        CHECK(events.size() >= 3);
+        CHECK(events[0].type == OK_WINDOW_EVENT_KEY && events[0].field == desk.field.field);
+        CHECK(events[0].window == desk.field.window && !events[0].values[2]);
+        CHECK(events[1].type == OK_WINDOW_EVENT_TEXT_FIELD && events[2].type == OK_WINDOW_EVENT_FOCUS);
         desk.finish_typing();
     }
     {
@@ -751,6 +748,89 @@ void widget_boundaries()
     next.press(31);
     CHECK(next.only(next.engine, OK_WINDOW_EVENT_KEY).empty());
     next.finish_typing();
+}
+
+// However the focus moves, what was typed before reaches the program it was typed
+// into. A window that is hidden, locked away or destroyed gets nothing more.
+void focus_recovery()
+{
+    enum class Way
+    {
+        click,
+        title,
+        task,
+        overlay,
+        minimize,
+        switched,
+        lock,
+        destroy
+    };
+    for (const auto way :
+         {Way::click, Way::title, Way::task, Way::overlay, Way::minimize, Way::switched, Way::lock, Way::destroy})
+    {
+        Typing desk;
+        auto& s = desk.service;
+        const auto next = desk.shown(desk.other, 410, 100);
+        const auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+        CHECK(s.set_layer(desk.shell, overlay));
+        desk.click(70, 80);
+        desk.drain();
+        desk.enable();
+        desk.press(30);
+        desk.release(30);
+        desk.press(31);
+        const auto offer = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        switch (way)
+        {
+            case Way::click:
+                desk.click(430, 120);
+                break;
+            case Way::title:
+                desk.click(430, 95);
+                break;
+            case Way::task:
+                CHECK(s.task(desk.shell, {sizeof(ok_window_task), next, OK_WINDOW_TASK_ACTIVATE, 0}));
+                break;
+            case Way::overlay:
+                desk.paint(desk.shell, overlay.window);
+                break;
+            case Way::minimize:
+                CHECK(s.task(desk.shell, {sizeof(ok_window_task), desk.field.window, OK_WINDOW_TASK_MINIMIZE, 0}));
+                break;
+            case Way::switched:
+                CHECK(s.show_desktop(desk.manager, desk.greeter));
+                break;
+            case Way::lock:
+                CHECK(s.lock_desktop(desk.manager, desk.desktop_number, 1));
+                break;
+            case Way::destroy:
+                CHECK(desk.destroy_window(desk.program, desk.field.window));
+                break;
+        }
+        const bool kept = way <= Way::overlay;
+        CHECK(!s.focused() || s.focused()->number == (way == Way::overlay ? overlay.window : next));
+        CHECK(!desk.answer(offer.serial) && desk.only(desk.engine, OK_WINDOW_EVENT_KEY).empty());
+        desk.release(31);
+        std::vector<i32> told;
+        for (const auto& event : desk.events(desk.program))
+        {
+            if (event.type == OK_WINDOW_EVENT_KEY)
+            {
+                CHECK(event.window == desk.field.window && !event.values[2]);
+                CHECK(event.field == (event.serial == offer.serial && event.values[1] ? offer.field : 0));
+                told.push_back(event.values[1] ? event.values[0] : -event.values[0]);
+            }
+            else if (event.type == OK_WINDOW_EVENT_FOCUS)
+            {
+                CHECK(!event.values[0]);
+                told.push_back(0);
+            }
+        }
+        const std::vector<i32> all{30, -30, 31, 0, -31};
+        CHECK(told == (kept ? all : std::vector<i32>(way != Way::destroy)));
+        CHECK(desk.only(desk.other, OK_WINDOW_EVENT_KEY).empty() && desk.only(desk.shell, OK_WINDOW_EVENT_KEY).empty());
+        desk.finish_typing();
+    }
 }
 
 void shortcut_transition()
@@ -1499,6 +1579,7 @@ void shell_tests()
     field_admission();
     candidate_fit();
     shortcut_transition();
+    focus_recovery();
     widget_boundaries();
     lost_field();
     field_peers();

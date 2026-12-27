@@ -2693,11 +2693,6 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         }
         auto& toplevel = root_of(*target.window);
         pressed.window = target.window->number;
-        if (target.part == Part::content && field_ && target.window->connection == field_->connection)
-        {
-            // Recover for the owner before focus moves to its other window.
-            end_field(true);
-        }
         activate(toplevel);
         settle(); // The focus is told before the press.
         if (pressed.window != target.window->number || target.window->connection->queue_lost)
@@ -3548,7 +3543,9 @@ void Service::settle()
     auto* const focus = desktop ? keyboard_focus(*desktop) : nullptr;
     if (focus != focused_)
     {
-        end_field(false);
+        // What was typed before still belongs to the window that loses the focus,
+        // unless it was hidden, locked away or destroyed.
+        end_field(field_ && field_->connection->desktop == desktop && visible(*field_));
         scene_changed();
         QueuedEvent event{};
         event.type = OK_WINDOW_EVENT_FOCUS;

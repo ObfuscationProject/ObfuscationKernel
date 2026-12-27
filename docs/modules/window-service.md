@@ -449,12 +449,13 @@ unless a successful new activation already superseded it.
 
 - Tab, including Shift+Tab, resolves older keys first and is itself direct.
   A button delivered to the owner also resolves older keys before the
-  button, even if another toplevel of that same connection takes focus.
-  A focus transfer to another connection still cancels unanswered offers.
-  Wheel input to the owner ends interception. In all three cases
+  button. Wheel input to the owner ends interception. In all three cases
   the old field ends immediately. Following input stays direct. Finish
   the entire read batch and update widget focus before trying BEGIN again.
   Ignore a reset belonging to a batch already superseded by a new binding.
+- When the focus moves on the shown desktop, by a click, the task list or
+  an exclusive layer, the old program gets its unanswered presses back
+  before FOCUS, tagged and with values[2] zero. The new focus never sees them.
 - The seat holds at most 64 intercepted presses and releases. On capacity
   pressure, one second of waiting for the oldest pending press, engine
   queue loss or engine disappearance, the kernel forwards undecided input
@@ -468,8 +469,8 @@ unless a successful new activation already superseded it.
   Apply only a confirmed edit to its original recipient. The engine
   can pass a pending press or release its role.
 - Explicit field replacement, END with an unanswered offer, owner exit,
-  window destruction, loss of focus or seat, desktop switch, lock or end
-  cancels unanswered offers. Returning to the same window never revives
+  destroying or minimizing the window, loss of the seat, desktop switch,
+  lock or end cancels unanswered offers. Returning to the same window never revives
   them. Neither endpoint can validate the retired generation.
 - Either endpoint overflowing its ordered queue revokes the field before
   the service unlocks. The owner's overflow cancels pending input.
