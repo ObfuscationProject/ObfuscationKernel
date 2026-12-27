@@ -1188,6 +1188,39 @@ void delayed_lifetime()
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
+// Stop a polling task from another CPU and free it as soon as stop returns.
+void remote_stop()
+{
+    std::atomic<bool> running{false};
+    auto& task = spawn(
+        [](void* data)
+        {
+            static_cast<std::atomic<bool>*>(data)->store(true);
+            while (!tasks.should_stop())
+            {
+                std::this_thread::yield();
+            }
+            return 17;
+        },
+        &running
+    );
+    CHECK(tasks.wake(task));
+    std::thread owner(
+        [&]
+        {
+            const smp::ScopedHostedCpu here(1);
+            while (!running.load())
+            {
+                std::this_thread::yield();
+            }
+            CHECK(finish(task) == 17);
+        }
+    );
+    CHECK(tasks.run_pending(1));
+    owner.join();
+    CHECK(!tasks.statistics().live && !test::lock_violations());
+}
+
 // Another CPU destroys queues whose workers run on CPU 0, and frees them at
 // once.
 void remote_destroy()
@@ -2613,6 +2646,7 @@ int main()
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)
+    remote_stop();
     remote_destroy();
     WorkModel{}.run(40000);
     WaitModel::runs(1500);

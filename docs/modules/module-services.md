@@ -371,6 +371,12 @@ yields or exits:
   (`task_cpu`); a runner per CPU is later work that changes no caller. Wakes may come from any CPU (a bottom half, another
   task, a timer) and are SMP-safe: a wake from another CPU sends CPU 0 an
   IPI, which ends its idle wait.
+- Stop publishes an atomic request for the running task to poll or observe
+  in an interruptible wait. CPU 0 publishes exit under `module_tasks` after
+  switching off the stack and checking its canary. The final wake uses the
+  scheduler's exit queue, so the joining CPU can free the record as soon as
+  it observes exit. Stopping a task before its first wake skips the entry
+  and returns `-4`.
 - The switch is a per-profile assembly routine (`src/arch/task_switch.cpp`)
   that saves the callee-saved registers of the profile's ABI on the stack,
   including the callee-saved floating-point registers on the hard-float
