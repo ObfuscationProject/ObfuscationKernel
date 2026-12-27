@@ -1078,6 +1078,13 @@ public:
             pending_ack_ = false;
             ack_deadline_ = 0;
         }
+        if (sent.kind == Kind::probe && !sent.payload)
+        {
+            persist_delay_ = min64(2 * persist_delay_, max_rto_ms);
+            persist_deadline_ = deadline(now, persist_delay_);
+            persist_due_ = false;
+            return Status::success();
+        }
         if (sent.kind == Kind::ack)
         {
             return Status::success();
@@ -1337,7 +1344,7 @@ private:
     }
 
     // New data within min(peer window, congestion window), then the FIN, then
-    // a one-byte probe of a zero window once the persist timer expired.
+    // a probe of a zero window once the persist timer expired.
     bool send_next(Plan& next, u64 now)
     {
         const usize sent = sent_data(), unsent = tx_size_ > sent ? tx_size_ - sent : 0;
@@ -1352,12 +1359,14 @@ private:
             next.payload = min(min(unsent, segment()), usable);
             return true;
         }
-        if (unsent && !peer_window_ && !outstanding())
+        const bool fin_pending = !unsent && write_shutdown_ && snd_nxt_ == fin_sequence() && !fin_acknowledged_;
+        if ((unsent || fin_pending) && !peer_window_ && !outstanding())
         {
             // RFC 9293 section 3.8.6.1: probe a zero window at the RTO, backing off.
             if (!persist_deadline_)
             {
-                persist_deadline_ = deadline(now, rto_);
+                persist_delay_ = rto_;
+                persist_deadline_ = deadline(now, persist_delay_);
                 return false;
             }
             if (!persist_due_)
@@ -1365,12 +1374,19 @@ private:
                 return false;
             }
             next.kind = Kind::probe;
+            if (fin_pending)
+            {
+                // An old sequence elicits the current window without consuming FIN.
+                next.fields.sequence = snd_nxt_ - 1;
+                next.fields.flags = tcp_ack;
+                return true;
+            }
             next.fields.flags = tcp_ack | tcp_psh;
             next.offset = sent;
             next.payload = 1;
             return true;
         }
-        if (!unsent && write_shutdown_ && peer_window_ && snd_nxt_ == fin_sequence() && !fin_acknowledged_)
+        if (fin_pending && peer_window_)
         {
             next.kind = Kind::fin;
             next.fields.flags = tcp_fin | tcp_ack;
@@ -1801,7 +1817,7 @@ private:
     std::optional<u64> timed_{};
     usize advertised_{};
     u64 receive_consumed_{};
-    u64 persist_deadline_{}, rtt_sent_at_{}, ack_deadline_{};
+    u64 persist_deadline_{}, persist_delay_{}, rtt_sent_at_{}, ack_deadline_{};
     bool persist_due_{};
     bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},

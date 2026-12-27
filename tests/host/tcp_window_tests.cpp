@@ -428,6 +428,30 @@ void reassembly()
     CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
 }
 
+void fin_persist()
+{
+    Big c;
+    establish(c, 0);
+    CHECK(c.shutdown_write());
+    CHECK(!next(c, 101) && !next(c, 1100));
+    Packet pending;
+    auto prepared = c.prepare(pending.bytes, 1101);
+    CHECK(prepared && prepared.value());
+    CHECK(c.complete_transmit(prepared.value()->token, false, 1101));
+    auto probe = seen(take(c, 1101));
+    CHECK(probe.fields.flags == tcp_ack && probe.payload.empty() && probe.fields.sequence == iss);
+    CHECK(c.snapshot().send_next == iss + 1 && !c.snapshot().flight && !next(c, 1101));
+    input(c, ack(iss + 1, 0), 1102);
+    CHECK(!next(c, 3100));
+    probe = seen(take(c, 3101));
+    CHECK(probe.fields.sequence == iss && probe.fields.flags == tcp_ack && probe.payload.empty());
+    input(c, ack(iss + 1, 1), 3102);
+    auto fin = seen(take(c, 3102));
+    CHECK(fin.fields.sequence == iss + 1 && fin.fields.flags == (tcp_ack | tcp_fin));
+    input(c, ack(iss + 2), 3103);
+    CHECK(c.snapshot().state == State::fin_wait_2 && !next(c, 10000));
+}
+
 void responsive_zero_window()
 {
     Big c;
@@ -936,6 +960,7 @@ int main()
     fast_retransmit_and_recovery();
     timeout_goes_back();
     reassembly();
+    fin_persist();
     responsive_zero_window();
     zero_window_probe();
     lossy_transfer(1, 0, left, right);
