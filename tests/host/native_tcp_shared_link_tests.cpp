@@ -147,9 +147,33 @@ void readiness_exhaustion_wakes_both(Kernel& kernel, Link& extension)
     CHECK(listening);
     CHECK(kernel.native_tcp_operations().bind(tcp.pid, listening.value(), {link.local_ip, 55101}));
     CHECK(kernel.native_tcp_operations().listen(tcp.pid, listening.value(), 1));
+    // Fill both queue slots before arming an accept, then retry with room.
+    std::array<sched::WaitRegistration, 2> watchers{};
+    {
+        const net::ServiceScope service;
+        auto& waits = kernel.native_tcp_waits();
+        const auto* slot = kernel.scheduler().find(tcp.pid)->fd_table().entry(listening.value());
+        const auto stream = kernel.scheduler().open_description(slot->description)->native_tcp_handle;
+        for (usize i = 0; i < watchers.size(); ++i)
+        {
+            CHECK(watchers[i].arm(tcp.pid, 100 + i) && waits.watch(stream, watchers[i]));
+        }
+        const auto fallback = waits.arm(tcp.pid, listening.value(), net::tcp::Readiness::accept_interest);
+        CHECK(fallback && waits.cancel(fallback.value()) && waits.finish(fallback.value()));
+        for (auto& watcher : watchers)
+        {
+            CHECK(watcher.cancel());
+        }
+    }
+    native::network_kernel = &kernel;
+    const auto report = native::network_report();
+    expect(report.waits_changed && report.tcp.unqueued == 1);
+    select(kernel, tcp);
     const auto tcp_ticket =
         kernel.native_tcp_waits().arm(tcp.pid, listening.value(), net::tcp::Readiness::accept_interest);
     CHECK(tcp_ticket);
+    const auto retry = native::network_report();
+    expect(!retry.waits_changed && retry.tcp.queued == 1 && !report.tcp.queued);
     auto* tcp_thread = kernel.scheduler().find_thread(tcp.pid, tcp.pid);
     CHECK(tcp_thread);
     tcp_thread->native_active = false; // The TCP side exercises its actual scheduler coordinator only.

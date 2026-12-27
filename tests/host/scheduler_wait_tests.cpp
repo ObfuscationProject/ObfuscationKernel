@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <type_traits>
 
 using namespace ok;
 using namespace ok::sched;
@@ -303,6 +304,105 @@ void test_parent_channels()
             auto status = scheduler.wait_process(waits[0].owner, exiting);
             CHECK(status && status.value() == 23);
         }
+    }
+}
+
+#ifdef OK_SCHEDULER_WAIT_MODEL
+namespace ok::sched
+{
+Scheduler* forking{};
+ProcessId linking{}, adopting{};
+
+void observe_child_link(ProcessId child)
+{
+    if (forking)
+    {
+        CHECK(forking->task_table_lock().owned_by_current_cpu());
+        CHECK(!forking->find(child));
+        linking = child;
+    }
+}
+
+void observe_state_read(ProcessId pid)
+{
+    CHECK(pid != adopting);
+}
+} // namespace ok::sched
+
+void test_fork_and_live_adoption()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const arch::CpuContext context{.mode = arch::PrivilegeMode::user};
+    auto init = s.create_init_process(context);
+    auto parent = s.create_user_process("parent", context);
+    CHECK(init && parent && s.set_runnable(init.value()) && s.set_runnable(parent.value()));
+    CHECK(s.activate(parent.value()));
+    forking = &s;
+    auto child = s.fork_process(parent.value(), false);
+    forking = nullptr;
+    CHECK(child && linking == child.value());
+    auto* process = s.find(linking);
+    CHECK(process && process->parent_pid() == parent.value());
+    CHECK(process->process_group_id() == parent.value() && process->session_id() == parent.value());
+    CHECK(s.set_runnable(linking));
+    auto ticket = f.wait(init.value(), ThreadWaitReason::child, 0);
+    adopting = linking;
+    CHECK(s.exit_process(parent.value(), 0));
+    adopting = 0;
+    CHECK(process->parent_pid() == init.value());
+    CHECK(s.find(init.value())->leader().wait_registration.pending(ticket));
+    CHECK(s.exit_process(linking, 0));
+    CHECK(!s.find(init.value())->leader().wait_registration.pending(ticket));
+}
+#endif
+
+void test_explicit_reparent()
+{
+    for (unsigned selector = 0; selector < 3; ++selector)
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto from = f.create(), to = f.create();
+        CHECK(s.activate(from));
+        const auto child = s.fork_process(from);
+        CHECK(child);
+        const auto pid = child.value();
+        const auto key = selector == 0 ? pid : selector == 1 ? 0 : SchedulerState::child_group_wait_key(from);
+        const auto old = f.wait(from, ThreadWaitReason::child, key);
+        const auto next = f.wait(to, ThreadWaitReason::child, key);
+        CHECK(s.reparent_children(from, to));
+        CHECK(!s.find(from)->leader().wait_registration.pending(old));
+        CHECK(s.wait_process(from, pid).status().code() == StatusCode::not_found);
+        CHECK(s.find(to)->leader().wait_registration.pending(next));
+        CHECK(s.exit_process(pid, 17));
+        CHECK(!s.find(to)->leader().wait_registration.pending(next));
+        const auto status = s.wait_process(to, pid);
+        CHECK(status && status.value() == 17);
+    }
+    for (unsigned report = 0; report < 3; ++report)
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto from = f.create(), to = f.create();
+        CHECK(s.activate(from));
+        const auto child = s.fork_process(from);
+        CHECK(child);
+        if (report == 0)
+        {
+            CHECK(s.exit_process(child.value(), 42));
+        }
+        else
+        {
+            CHECK(s.stop_process(child.value(), 19));
+            if (report == 2)
+            {
+                CHECK(s.continue_process(child.value()));
+            }
+        }
+        const auto next = f.wait(to, ThreadWaitReason::child, 0);
+        CHECK(s.reparent_children(from, to));
+        CHECK(!s.find(to)->leader().wait_registration.pending(next));
     }
 }
 
@@ -851,14 +951,18 @@ void test_sparse_slots()
     const auto pick = policy.pick_next(s.processes(), pid, 0);
     CHECK(pick && pick.value() == pid);
     auto& r = s.find(pid)->resources();
+    static_assert(std::is_same_v<decltype(r.files.entry(63)), const FileDescriptor*>);
+    static_assert(std::is_const_v<std::remove_reference_t<decltype(r.files.entries())>>);
     auto slot = s.reserve_descriptor_slot(r, 63);
     CHECK(slot && slot.value().fd == 63);
+    CHECK(!r.files.set_close_on_exec(63, true));
     CHECK(visits(r.files.occupied()) == 4 && r.files.open_count() == 3);
     const auto failed = s.fork_process(pid);
     CHECK(!failed && failed.status().code() == StatusCode::busy);
     s.cancel_descriptor_slot(r, slot.value());
     CHECK(visits(r.files.occupied()) == 3);
-    CHECK(s.install_descriptor(r, 63, 1, true));
+    CHECK(s.install_descriptor(r, 63, 1, false));
+    CHECK(r.files.set_close_on_exec(63, true) && r.files.entry(63)->close_on_exec);
     const auto child = s.fork_process(pid);
     CHECK(child && visits(s.processes().indices()) == 2);
     auto& copy = s.find(child.value())->resources();
@@ -887,6 +991,10 @@ int main()
     test_pipe_readiness_and_peer_exit();
     test_pipe_writer_peer_exit();
     test_parent_channels();
+#ifdef OK_SCHEDULER_WAIT_MODEL
+    test_fork_and_live_adoption();
+#endif
+    test_explicit_reparent();
     test_adopted_report();
     test_child_exit_wake();
     test_finite_wait_capacity();

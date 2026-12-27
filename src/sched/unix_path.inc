@@ -860,12 +860,13 @@ Result<i32> SchedulerState::commit_unix_accept(UnixAccept& operation)
         else
         {
             open->flags = 2u | operation.status_flags_;
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = operation.close_on_exec_,
-                .description = child,
-                .installation = operation.token_
-            };
+            operation.resources_->files.replace(
+                fd,
+                {.used = true,
+                 .close_on_exec = operation.close_on_exec_,
+                 .description = child,
+                 .installation = operation.token_}
+            );
             for (usize index = 1; index < endpoint->pending_count; ++index)
             {
                 endpoint->pending[index - 1] = endpoint->pending[index];

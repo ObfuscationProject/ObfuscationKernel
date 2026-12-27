@@ -241,11 +241,27 @@ Result<ProcessId> SchedulerState::create_process(std::string_view name, arch::Cp
 Result<ProcessId> SchedulerState::create_process_with_pid(
     ProcessId pid,
     std::string_view name,
+    arch::CpuContext initial_context
+)
+{
+    auto slot = prepare_process(pid, name, initial_context);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    const TableHold table{task_table_};
+    publish_slot(*slot.value(), pid);
+    return pid;
+}
+
+Result<ProcessSlot*> SchedulerState::prepare_process(
+    ProcessId pid,
+    std::string_view name,
     arch::CpuContext initial_context,
     ProcessResources* parent
 )
 {
-    smp::check_bkl("SchedulerState::create_process_with_pid");
+    smp::check_bkl("SchedulerState::prepare_process");
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission is closed");
@@ -307,12 +323,7 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
         initialize_resources(process.resources());
     }
     ++created_processes_;
-    {
-        // Published last: lookups see the slot only once the PCB is complete.
-        const TableHold table{task_table_};
-        publish_slot(*slot, pid);
-    }
-    return pid;
+    return slot;
 }
 
 Result<ProcessId> SchedulerState::create_init_process(arch::CpuContext initial_context)
@@ -2697,18 +2708,17 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
             return status;
         }
     }
-    auto child_pid =
-        create_process_with_pid(next_task_id_, source->name(), calling_thread->context, &source->resources());
-    if (!child_pid)
+    auto slot = prepare_process(next_task_id_, source->name(), calling_thread->context, &source->resources());
+    if (!slot)
     {
         if (source->resources().cwd_node)
         {
             static_cast<void>(source->resources().cwd_node->release());
         }
-        return child_pid.status();
+        return slot.status();
     }
     ++next_task_id_;
-    auto* child = find(child_pid.value());
+    auto* child = &slot.value()->pcb;
     child->command_name_ = source->command_name_;
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
@@ -2728,9 +2738,6 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_resources.next_mapping_address = parent_resources.next_mapping_address;
     child_resources.file_mode_mask = parent_resources.file_mode_mask;
     child_resources.limits = parent_resources.limits;
-    child->set_parent(parent);
-    child->group_ = source->group_;
-    child->session_ = source->session_;
     child->has_execed_ = false;
     child->console_epoch_ = console_input_.inherit(source->console_epoch_);
     child->ctty_detached_ = source->ctty_detached_;
@@ -2761,13 +2768,17 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         // Lineage changes under the task table (spec 4.12), which lineage
         // readers without the kernel lock hold (getppid, getpgid, getsid).
         const TableHold table{task_table_};
-        static_cast<void>(source->add_child(child_pid.value()));
+        child->set_parent(parent);
+        child->group_ = source->group_;
+        child->session_ = source->session_;
+        static_cast<void>(source->add_child(child->pid()));
+        publish_slot(*slot.value(), child->pid());
     }
     if (publish)
     {
-        static_cast<void>(set_runnable(child_pid.value()));
+        static_cast<void>(set_runnable(child->pid()));
     }
-    return child_pid;
+    return child->pid();
 }
 
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
@@ -3219,7 +3230,7 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
         if (to_init)
         {
             static_cast<void>(init->add_child(child_pid));
-            if (child->state() == ProcessState::zombie || child->job_.stop_report || child->job_.continue_report)
+            if (child->departed() || child->job_.stop_report || child->job_.continue_report)
             {
                 wake_job_waiters(*child);
             }
@@ -3234,9 +3245,8 @@ ProcessId SchedulerState::user_adoption_target(ProcessId departing) const
     const auto* source = find(departing);
     const auto* init = find(user_init_pid);
     if (!source || departing == user_init_pid || source->execution() != ProcessExecution::user_process || !init
-        || init->execution() != ProcessExecution::user_process || source->state() == ProcessState::created
-        || init->state() == ProcessState::created || init->state() == ProcessState::zombie
-        || init->state() == ProcessState::exited)
+        || init->execution() != ProcessExecution::user_process || source->created() || init->created()
+        || init->departed())
     {
         return 0;
     }
@@ -3297,10 +3307,16 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
         {
             continue;
         }
+        // The old parent's selectors may no longer match any child.
+        wake_job_waiters(*process);
         process->set_parent(to);
         if (target != nullptr)
         {
             static_cast<void>(target->add_child(child));
+            if (process->departed() || process->job_.stop_report || process->job_.continue_report)
+            {
+                wake_job_waiters(*process);
+            }
         }
     }
     source->children().clear();

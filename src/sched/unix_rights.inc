@@ -545,12 +545,13 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
             {
                 for (usize index = 0; index < operation.held_count_; ++index)
                 {
-                    *resources.files.entry(operation.fds_[index]) = FileDescriptor{
-                        .used = true,
-                        .close_on_exec = operation.close_on_exec_,
-                        .description = operation.held_[index],
-                        .installation = operation.token_
-                    };
+                    resources.files.replace(
+                        operation.fds_[index],
+                        {.used = true,
+                         .close_on_exec = operation.close_on_exec_,
+                         .description = operation.held_[index],
+                         .installation = operation.token_}
+                    );
                 }
                 --resources.unix_receive_operations;
                 --active_unix_receives_;

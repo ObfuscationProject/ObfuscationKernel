@@ -16,7 +16,9 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
 keeping descriptor flags and tables independent. An occupancy mask tracks
-both open and reserved numbers. Fork, close-on-exec and drain walk occupied
+both open and reserved numbers. Public slot views are read-only. Slot
+replacement updates the mask, and `F_SETFD` changes only the close-on-exec
+flag under the files lock. Fork, close-on-exec and drain walk occupied
 slots in descriptor order. Fork starts with an empty child table, counts
 aliases by description and checks reference overflow before taking any
 references. It holds the parent's files lock and the description table lock

@@ -417,14 +417,62 @@ reports, open-table refusals, the first ext4 latch, failed checks and hotplug
 failures remain available without it. Private signal diagnostics have their
 own fixture switch.
 
-The kernel's `scripts/qemu_test.py` checks hotplug cycles when present.
-Use the option for the paired OS scripts that consume these families,
-including `test_smp_stress`, `test_cpu_sysfs`, `test_futex_smp_atomic`,
-`test_futex_lanes`, `test_linux_timers`, `test_native_udp_socket`,
-`test_halt_after_udp`, `test_display_input`, `test_desktop_clipboard`,
-`test_module_files`, `test_durable_ext4`, `test_musl_userland`,
-`test_shared_files` and `observe_shared_write_seal_qemu`. Select the
-option explicitly even when qualifying release SDKs.
+Exit and explicit reports use the same network snapshot routine.
+The network service gate keeps TCP and UDP wait accounting stable while
+`net_stack` protects the copy of the transmit backlog counters and depth. Both locks are released before
+printing. On ordinary exits `OK_NET_WAITS` reports a change in either
+unqueued count and `OK_NET_TX` a change in refusals or drops. A full report
+shows cumulative activity and also advances these baselines.
+
+#### ObfuscationOS qualification
+
+Set `--native_exit_reports=y` when configuring the kernel for the target
+architecture and mode, then rebuild and export that SDK and relink the OS
+image against it. This applies to release too. Startup records cannot
+establish post-probe activity or reclamation. The names below omit `.py`.
+
+| OS scripts in `scripts/` | Evidence |
+| --- | --- |
+| `test_clock_drift` | Fresh `OK_TIMER_LATENCY` after the busy phase and quit request |
+| `test_linux_timers`, `test_cpu_sysfs`, `test_futex_smp_atomic`, `test_futex_lanes`, `test_smp_stress` | Timer, CPU, hotplug, wake and lock reports |
+| `qemu_distro` | Native SMP runs on x86_64, aarch64 and rv64 require IRQ distribution |
+| `test_native_udp_socket`, `test_display_input`, `test_module_files` | Multi-CPU send or kernel check evidence |
+| `test_desktop_clipboard` | Debug kernel checks |
+| `test_musl_userland` | `--require-runtime-frames`, also via `tools/qualify_workstation` with `--musl-runtime-frames` |
+| `test_shared_files`, `observe_shared_write_seal_qemu` | Paired frame and shared-file ledger samples |
+
+Also enable the option to collect exit-time lock evidence in
+`test_halt_after_udp` and `test_durable_ext4`. These scripts tolerate
+missing records. The kernel's own `scripts/qemu_test.py` checks hotplug
+cycles when present.
+
+The following OS runners in `tools/` require fresh frame or entry-stack
+records, including those checked through shared validators.
+
+| Evidence | Runners |
+| --- | --- |
+| Baseline, workload and recovery | `qualify_object_pressure`, `qualify_mips64_softfp`, `qualify_private_futex`, `qualify_native_threads` |
+| PID 1 and adopted children | `qualify_native_init` (surviving PID 1), `qualify_native_pid1` and `qualify_service_graph` (terminal retirement) |
+| Child lifecycle | `qualify_native_child_exit`, `qualify_native_child_exit_lineage`, `qualify_native_child_exit_pressure`, `qualify_native_child_wait`, `qualify_native_child_wait_smoke` |
+| Credentials and threading | `qualify_native_credentials`, `qualify_native_pthread_smoke`, `qualify_native_robust_lists`, `qualify_native_futex_signal` |
+| Pipes | `qualify_native_pipe_blocking`, `qualify_native_pipe_read`, `qualify_native_pipe_signal`, `qualify_native_pipe_sigpipe`, `qualify_native_pipe_vector`, `qualify_native_pipe_write` |
+| Poll | `qualify_native_poll_mask_exec`, `qualify_native_poll_signal`, `qualify_native_poll_temporary_mask` |
+| Signals | `qualify_native_directed_signals`, `qualify_native_process_signals`, `qualify_native_signal_delivery_x86_64`, `qualify_native_signal_masks`, `qualify_native_signal_production`, `qualify_native_signal_sleep`, `qualify_native_signal_wait` |
+
+In `tools/`, `object_pressure_evidence` requires frame records in each
+command interval. `native_init_adoption_evidence` checks PID 1's remaining
+resources and at least four stack releases. `native_terminal_evidence`
+checks retirement after the success marker. The shared decoders in
+`object_pressure_evidence` and `entry_stack_evidence` and the final record
+checks in `native_futex_events` also serve the individual probe validators.
+
+The parser tests under `tests/tools/` use fixtures or replay captures.
+For `audit_native_child_exit_pressure` enable the option when producing
+the original serial capture. Replay itself and synthetic checks such as
+`audit_native_signal_production` need no kernel build. Check this inventory
+with `python3 -B scripts/test_exit_report_consumers.py --os-root OS_TREE`.
+
+#### Report fields
 
 Once the runtime armed its checks, the interrupt report prints on every
 profile, with one CPU too:

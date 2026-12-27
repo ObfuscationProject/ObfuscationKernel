@@ -122,9 +122,17 @@ public:
     // network poller, and a full queue refuses it (no_space, ENOBUFS).
     Status transmit_datagram(std::span<const std::byte> frame);
 
-    [[nodiscard]] const net::TransmitBacklog<>& transmit_backlog() const
+    struct TransmitStats
     {
-        return transmit_backlog_;
+        u64 direct{}, queued{}, flushed{}, refused{}, dropped{};
+        usize pending{};
+    };
+
+    [[nodiscard]] TransmitStats transmit_backlog() const
+    {
+        const decltype(net_stack_)::Guard stack(net_stack_);
+        const auto& tx = transmit_backlog_;
+        return {tx.direct(), tx.queued(), tx.flushed(), tx.refused(), tx.dropped(), tx.size()};
     }
 
     Status activate_native_tcp();
@@ -531,7 +539,7 @@ private:
     net::NativeTcpEthernetExecutor native_ethernet_executor_;
     // The network stack's lock (rank net_stack) and the datagram frames the
     // NIC could not take at once.
-    smp::RankedSpinLock<smp::LockRank::net_stack> net_stack_{};
+    mutable smp::RankedSpinLock<smp::LockRank::net_stack> net_stack_{};
     net::TransmitBacklog<> transmit_backlog_{};
     // Under net_stack: offers the backlog to the NIC; true when it is empty.
     bool flush_transmit_backlog_locked();

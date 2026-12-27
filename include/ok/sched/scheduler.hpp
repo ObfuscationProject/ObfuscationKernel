@@ -2373,7 +2373,8 @@ private:
     }
 
     [[nodiscard]] bool eligible_on(ThreadHandle handle, smp::CpuId queue, smp::CpuId cpu) const;
-    Result<ProcessId> create_process_with_pid(
+    Result<ProcessId> create_process_with_pid(ProcessId pid, std::string_view name, arch::CpuContext initial_context);
+    Result<ProcessSlot*> prepare_process(
         ProcessId pid,
         std::string_view name,
         arch::CpuContext initial_context,

@@ -893,12 +893,13 @@ Status SchedulerState::install_reserved_descriptor(
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->used && slot->reservation == reserved.token)
         {
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = close_on_exec,
-                .description = description,
-                .installation = reserved.token
-            };
+            resources.files.replace(
+                reserved.fd,
+                {.used = true,
+                 .close_on_exec = close_on_exec,
+                 .description = description,
+                 .installation = reserved.token}
+            );
             reserved = {};
             return Status::success();
         }

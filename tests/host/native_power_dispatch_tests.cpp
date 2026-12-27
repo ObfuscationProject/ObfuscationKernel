@@ -885,13 +885,13 @@ void udp_inflight(Kernel& kernel)
     network.probe_during_poll = false;
     network.transmit = Status::would_block("hosted NIC ring is full");
     const std::array<std::byte, 64> frame{};
-    CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().size() == 1);
+    CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().pending == 1);
     CHECK(kernel.posix().close(fd));
     CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::busy);
     CHECK(prepare(kernel) == -16 && commit(kernel) == -22);
     unchanged(kernel, 0);
     network.transmit = {};
-    CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    CHECK(kernel.poll_network() && !kernel.transmit_backlog().pending);
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
 }

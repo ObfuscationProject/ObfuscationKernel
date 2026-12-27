@@ -340,6 +340,10 @@ ThreadControlBlock* ProcessControlBlock::main_thread()
 
 ProcessState ProcessControlBlock::derived_state() const
 {
+#ifdef OK_SCHEDULER_WAIT_MODEL
+    extern void observe_state_read(ProcessId);
+    observe_state_read(pid_);
+#endif
     if (state_ == TaskState::created || state_ == TaskState::zombie || state_ == TaskState::exited)
     {
         return state_;
@@ -374,6 +378,10 @@ const ThreadControlBlock* ProcessControlBlock::main_thread() const
 
 Status ProcessControlBlock::add_child(ProcessId child)
 {
+#ifdef OK_SCHEDULER_WAIT_MODEL
+    extern void observe_child_link(ProcessId);
+    observe_child_link(child);
+#endif
     for (const auto pid : children_)
     {
         if (pid == child)

@@ -252,19 +252,20 @@ public:
         return SlotIndices{occupied_};
     }
 
-    [[nodiscard]] FileDescriptor* entry(FdLike fd)
+    Status set_close_on_exec(FdLike fd, bool enabled)
     {
-        return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
+        const auto* slot = entry(fd);
+        if (!slot || !slot->used)
+        {
+            return Status::bad_descriptor("bad file descriptor");
+        }
+        entries_[fd].close_on_exec = enabled;
+        return {};
     }
 
     [[nodiscard]] const FileDescriptor* entry(FdLike fd) const
     {
         return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
-    }
-
-    [[nodiscard]] auto& entries()
-    {
-        return entries_;
     }
 
     [[nodiscard]] const auto& entries() const

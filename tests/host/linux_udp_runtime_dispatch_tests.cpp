@@ -6,6 +6,18 @@
 #include <source_location>
 static_assert(lu::configured_native_profile() == lu::Profile::x86_64);
 
+static char serial[8192];
+static size_t written;
+
+extern "C" void ok_platform_console_write_char(char value)
+{
+    CHECK(!net::service_gate.owned_by_current_cpu());
+    if (written < sizeof(serial))
+    {
+        serial[written++] = value;
+    }
+}
+
 namespace
 {
 using C = lu::UdpConstants<lu::Profile::x86_64>;
@@ -324,18 +336,31 @@ void send_effects(Kernel& kernel, Group group)
     {
         expect(invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16}) == 3);
     }
-    expect(kernel.transmit_backlog().size() == backlog_capacity);
+    expect(kernel.transmit_backlog().pending == backlog_capacity);
     expect(
         invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16}) == error(E::e_nobufs)
     );
-    expect(kernel.transmit_backlog().refused() == 1);
+    expect(kernel.transmit_backlog().refused == 1);
+    native::network_kernel = &kernel;
+    const auto tx_report = [](bool failures_only)
+    {
+        written = 0;
+        native::report_network_waits(failures_only);
+        return std::string_view{serial, written};
+    };
+    expect(tx_report(true).contains("refused=1 dropped=0 pending=4"));
+    expect(tx_report(true).empty());
     // A link that refuses for good drops the backlog and fails the send.
     extension.submission_status = Status::not_initialized("synthetic link down");
     expect(
         invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16})
         == error(E::e_netdown)
     );
-    expect(kernel.transmit_backlog().empty() && kernel.transmit_backlog().dropped() == backlog_capacity);
+    const auto drained = kernel.transmit_backlog();
+    expect(!drained.pending && drained.dropped == backlog_capacity);
+    expect(tx_report(true).contains("refused=1 dropped=4 pending=0"));
+    expect(tx_report(true).empty());
+    expect(tx_report(false).contains("refused=1 dropped=4 pending=0"));
     extension.submission_status = Status::success();
     const auto* process = kernel.scheduler().find(group.pid);
     CHECK(process);

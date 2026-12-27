@@ -290,10 +290,13 @@ for their own. An exit claim taken while `pending_exit` is recorded returns
 that status (`GroupClaim::owed`): a kill accepted first decides how the
 group exits. A kill never waits: `request_group_exit` sets `pending_exit`
 with its status, probes and queues the parked threads and returns the CPUs
-to kick; the group's next picked thread exits it. Fork publishes its child
-with `publish_fork`, which refuses a parent with a pending exit under the
-task table, and no thread joins a group with a pending exit or a
-transition. A syscall a frozen thread trapped stays pending with
+to kick; the group's next picked thread exits it. Fork initializes the
+child's parent, group and session while the slot is an embryo. It adds
+the parent's child link and publishes the slot in one task-table hold.
+The native runtime later makes the child runnable with `publish_fork`,
+which refuses a parent with a pending exit under the task table. No
+thread joins a group with a pending exit or a transition. A syscall a
+frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
 `syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
 
@@ -340,7 +343,10 @@ Their lineage writes also hold the task table, so the free readers
 
 The scheduler hashes the parent's PID together with the child selector
 (specific PID, any child or process group). Exit, stop and continue wake
-matching waiters of that parent. Adoption of an already reportable child
-also notifies init. The waiting thread retains its original selector for
-restart and status checks. A second waiter in the same parent can still
-need to recheck after a sibling consumes the report.
+matching waiters of that parent. Explicit reparenting wakes the former
+parent's matching waiters to recheck eligibility. Both explicit transfer
+and adoption by init notify the new parent of a departed child or a
+pending stop or continue report. This check uses the stored lifecycle
+without scanning live threads. The waiting thread retains its original
+selector for restart and status checks. A second waiter in the same parent
+may need to recheck after a sibling consumes the report.

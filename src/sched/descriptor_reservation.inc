@@ -101,8 +101,13 @@ i32 SchedulerState::publish_descriptor_reservation(DescriptorReservation &operat
         *open_description(operation.description_) = description;
         count_pipe_endpoints(description, +1);
         --active_descriptor_reservations_;
-        *resources.files.entry(operation.fd_) = FileDescriptor{.used = true, .close_on_exec = close_on_exec,
-            .description = operation.description_, .installation = operation.token_};
+        resources.files.replace(
+            operation.fd_,
+            {.used = true,
+             .close_on_exec = close_on_exec,
+             .description = operation.description_,
+             .installation = operation.token_}
+        );
         --resources.prepared_descriptor_operations;
     }
     operation.owner_ = nullptr;

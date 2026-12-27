@@ -75,7 +75,7 @@ def main():
         if not cxx.is_file() or not xmake.is_file():
             raise ValueError('explicit host compiler and xmake are required')
         record['tool_sha256'] = {str(path): sha(path) for path in (cxx, xmake)}
-        flags = ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
+        flags = ['-DOK_SCHEDULER_WAIT_MODEL', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
         ldflags = ['-Wl,--gc-sections']
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie']

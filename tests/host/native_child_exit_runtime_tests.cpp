@@ -22,15 +22,23 @@ namespace
 void exit_reports(Kernel& kernel)
 {
     const auto parent = create(kernel);
-    for (bool failure : {false, true})
+    if constexpr (smp::lock_debug_enabled)
+    {
+        // Before binding TCP and transmit state, UDP still needs its gate.
+        const auto before = smp::lock_stat_total(smp::LockStat::net_stack, false);
+        native::report_network_waits(true);
+        expect(smp::lock_stat_total(smp::LockStat::net_stack, false) == before + 1);
+    }
+    native::network_kernel = &kernel;
+    for (unsigned attempt = 0; attempt < 4; ++attempt)
     {
         const auto child = fork(kernel, parent);
         const auto before = native::entry_stacks.accounting().releases;
-        const net::TcpWaitStats full{.unqueued = 1};
-        const auto* saved = native::tcp_wait_stats;
+        const bool failure = attempt == 1 || attempt == 3;
         if (failure)
         {
-            native::tcp_wait_stats = &full;
+            const net::ServiceScope service;
+            ++native::udp_wait_counters.unqueued;
             fs::ext4_detail::latch_record.note("test", "failed");
         }
         written = 0;
@@ -40,15 +48,47 @@ void exit_reports(Kernel& kernel)
         const auto report =
             std::string_view{serial, written}.substr(0, std::string_view{serial, written}.find("OK_NATIVE_CHILD_EXIT"));
         std::printf("exit bytes=%zu failure=%d\n", report.size(), failure);
-        native::tcp_wait_stats = saved;
-        expect(report.contains("OK_EXT4_LATCH") == failure);
-        expect(report.contains("tcp_unqueued=1") == failure);
+        expect(report.contains("OK_EXT4_LATCH") == (attempt == 1));
 #ifdef OK_NATIVE_EXIT_REPORTS
         expect(report.contains("OK_NATIVE_FRAMES") && report.contains("OK_ENTRY_STACKS"));
+        expect(report.contains("OK_NET_WAITS") == (attempt != 0));
 #else
+        expect(report.contains("OK_NET_WAITS") == failure);
         expect(failure || report.empty());
 #endif
+        if (failure)
+        {
+            expect(report.contains(attempt == 1 ? "udp_unqueued=1" : "udp_unqueued=2"));
+        }
         CHECK(kernel.scheduler().wait_process(parent, child));
+    }
+    {
+        const net::ServiceScope service;
+        ++native::udp_wait_counters.unqueued;
+    }
+    for (bool full : {true, false})
+    {
+        written = 0;
+        const auto before = smp::lock_stat_total(smp::LockStat::net_stack, false);
+        if (full)
+        {
+            native::report_interrupts();
+        }
+        else
+        {
+#ifdef OK_NATIVE_EXIT_REPORTS
+            native::report_network_waits(true);
+#else
+            native::report_exit();
+#endif
+        }
+        if constexpr (smp::lock_debug_enabled)
+        {
+            // The service gate and the backlog lock share one statistics class.
+            expect(smp::lock_stat_total(smp::LockStat::net_stack, false) == before + 2);
+        }
+        const auto output = std::string_view{serial, written};
+        expect(output.contains("udp_unqueued=3") == full);
     }
     release(kernel, parent);
 }
