@@ -516,6 +516,21 @@ def host_tree(top):
     return sorted(lines)
 
 
+def inline_zero(app, tmp):
+    image = tmp / 'inline-zero.img'
+    mkfs(image, '1024', PROFILES['csum-htree'] + ',inline_data,ext_attr,extra_isize', '8M')
+    data = tmp / 'tiny'
+    data.write_bytes(b't' * 40)
+    debugfs(image, f'write {data} tiny', write=True)
+    debugfs(image, 'ea_set /tiny user.keep preserved', write=True)
+    assert 'Flags: 0x10000000' in debugfs(image, 'stat /tiny')
+    run([app, image, 'inline-zero'])
+    assert 'Flags: 0x80000' in debugfs(image, 'stat /tiny')
+    assert 'preserved' in debugfs(image, 'ea_get /tiny user.keep')
+    fsck_clean(image, 'inline truncate on a full volume')
+    print('PASS inline truncate to zero without a free block, user attribute preserved', flush=True)
+
+
 def inline_data(app, tmp, block_size):
     # inline_data: mke2fs -d lays small files and directories out inline (in
     # i_block and system.data). The writer must read them exactly, then
@@ -707,6 +722,7 @@ def main():
     for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
         attributes(app, tmp, block_size, profile)
     crowded_orphans(app, tmp)
+    inline_zero(app, tmp)
     foreign_orphans(app, tmp)
     for block_size in ('4096', '1024'):
         orphan_file(app, tmp, block_size)

@@ -71,8 +71,9 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
   `system.data` value) are read directly; an inline directory is read as one
   synthesized block (`.`, `..`, its records). The first change to an inline
   inode's data (a write, a truncate, an insert or removal in a directory, a
-  moved directory's `..`) converts it to an extent inode with one block, as
-  Linux does when data outgrows the inode: `system.data` leaves the in-inode
+  moved directory's `..`) converts it to an extent inode. Truncation to
+  zero builds an empty extent root without allocating a data block.
+  The `system.data` entry leaves the in-inode
   attribute area (other in-inode attributes keep their bytes and hashes) and
   the flag is cleared. Metadata changes (mode, owner, times, links) keep the
   inode inline. Inline symlinks are refused. The writer never creates inline

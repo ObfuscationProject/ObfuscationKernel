@@ -724,7 +724,7 @@ private:
     Result<usize> inline_bytes(const Inode& record, std::span<std::byte> out) const;
     Result<DirectoryBlock> inline_directory_block(u32 ino, const Inode& directory, Block& out) const;
     // Converts an inline inode to an extent inode before its data changes.
-    Status inline_expand(u32 ino, Inode& record);
+    Status inline_expand(u32 ino, Inode& record, bool discard = false);
     // Reclaims the inodes Linux recorded in the orphan file (orphan_file
     // feature) and clears orphan_present.
     Status reclaim_orphan_file();

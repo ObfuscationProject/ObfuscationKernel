@@ -224,7 +224,7 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::inline_directory_block(
     return DirectoryBlock{0, end, false, false};
 }
 
-Status Ext4FileSystem::inline_expand(u32 ino, Inode& record)
+Status Ext4FileSystem::inline_expand(u32 ino, Inode& record, bool discard)
 {
     if (!is_inline(record))
     {
@@ -266,11 +266,16 @@ Status Ext4FileSystem::inline_expand(u32 ino, Inode& record)
         {
             return io_status(corrupt_inline());
         }
-        for (usize i = 0; i < size; ++i)
+        if (discard)
+        {
+            // A zero truncate must also work on a full volume.
+            put_le32(record.data() + 4, 0);
+        }
+        used = size && !discard;
+        for (usize i = 0; used && i < size; ++i)
         {
             data[i] = bytes[i];
         }
-        used = size != 0;
     }
 
     // system.data leaves the in-inode attribute area; the other entries keep

@@ -3059,11 +3059,12 @@ Status Ext4FileSystem::resize(Ext4Node& owner, Inode& node, usize size, SyncTick
     }
     const auto old = file_size(node.data());
     const auto growth = is_inline(node) ? 4 + credits::hint : 1;
-    if (auto status = journal_reserve(size < old ? credits::truncate : growth, is_inline(node) ? 1 : 0); !status)
+    if (auto status = journal_reserve(size < old ? credits::truncate : growth, size && is_inline(node) ? 1 : 0);
+        !status)
     {
         return status;
     }
-    if (auto status = inline_expand(ino, node); !status)
+    if (auto status = inline_expand(ino, node, !size); !status)
     {
         return status;
     }

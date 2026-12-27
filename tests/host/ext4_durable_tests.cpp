@@ -2555,6 +2555,24 @@ int main(int argc, char** argv)
         save(argv[1], disk.image());
         return 0;
     }
+    if (mode == "inline-zero")
+    {
+        auto& root = *filesystem.root();
+        auto tiny = find(root, "tiny");
+        CHECK(tiny && tiny->metadata().size == 40);
+        auto filler = make(root, "filler");
+        const auto free = root.filesystem_statistics();
+        CHECK(free);
+        write_all(*filler.node, 0, pattern(free.value().free_blocks * block_size, 91));
+        CHECK_OK(filesystem.sync());
+        const auto full = root.filesystem_statistics();
+        CHECK(full && !full.value().free_blocks);
+        CHECK_OK(tiny->truncate(0));
+        CHECK(!tiny->metadata().blocks && !tiny->metadata().size);
+        CHECK_OK(filesystem.sync());
+        save(argv[1], disk.image());
+        return 0;
+    }
     if (mode == "inline")
     {
         // D11 inline_data, on a mke2fs -d tree (scripts/test_ext4_durable.py
