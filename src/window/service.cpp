@@ -668,6 +668,10 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
     {
         return Status::no_device("no such desktop");
     }
+    if (desktop->cover_wanted || desktop->retiring)
+    {
+        return Status::busy("lock still awaits display completion");
+    }
     for (auto* connection = connections_; connection; connection = connection->next)
     {
         if (connection->desktop == desktop)

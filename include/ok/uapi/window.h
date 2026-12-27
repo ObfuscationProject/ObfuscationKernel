@@ -347,7 +347,8 @@ struct ok_window_title
  * one); it cannot be shown again before UNLOCK, which does not show it. The LOCKED
  * event follows once its last picture has left every display. One second
  * after the first pending LOCK, or on compositor loss, the kernel requests
- * black and retries failed flushes. A blank requests a fresh scene. */
+ * black and retries failed flushes. A blank requests a fresh scene.
+ * END_DESKTOP returns EBUSY while the lock awaits a frame or blank. */
 #define OK_WINDOW_IOC_LOCK 0x6f57000dU
 #define OK_WINDOW_IOC_UNLOCK 0x6f57000eU
 #define OK_WINDOW_IOC_SET_CLIPBOARD 0x6f57000fU

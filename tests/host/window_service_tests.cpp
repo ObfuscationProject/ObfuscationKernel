@@ -2041,6 +2041,8 @@ void clipboard()
         code(service.read_clipboard(desk.other, record = sized<ok_window_clipboard>()).status())
         == StatusCode::permission
     );
+    static_cast<void>(desk.look());
+    CHECK(desk.done(desk.scene.serial));
     CHECK(desk.end(desk.manager, desk.desktop_number) && service.pages() == 2);
     desk.unmap(*kept);
     CHECK(code(set(desk.other, item(1, 1))) == StatusCode::no_device);
@@ -2128,6 +2130,31 @@ void decoding()
 void random_requests(u32 seed)
 {
     std::mt19937 random(seed);
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto display = random() % 2;
+        static_cast<void>(desk.look());
+        CHECK(state.begin_present(display));
+        state.presented(display);
+        CHECK(state.lock_desktop(desk.manager, desk.desktop_number, 0));
+        CHECK(code(desk.end(desk.manager, desk.desktop_number)) == StatusCode::busy);
+        if (seed % 2)
+        {
+            const auto decision = state.cover(cover_nanoseconds);
+            CHECK(decision);
+            state.confirm_cover(decision, true);
+        }
+        else
+        {
+            state.seat_lost(1U << display);
+            CHECK(code(desk.end(desk.manager, desk.desktop_number)) == StatusCode::busy);
+            state.retirement_blanked(1U << display);
+        }
+        CHECK(desk.only(desk.manager, OK_WINDOW_EVENT_LOCKED).size() == 1);
+        CHECK(desk.end(desk.manager, desk.desktop_number));
+        desk.finish();
+    }
     const auto below = [&](u32 bound) { return static_cast<u32>(random() % bound); };
     Model model;
     auto& service = model.service;
@@ -2393,9 +2420,16 @@ void random_requests(u32 seed)
         else if (what == 2 && desktops.size() > 1)
         {
             const u32 at = below(static_cast<u32>(desktops.size()));
-            CHECK(model.end(manager, desktops[at]));
-            locking.erase(static_cast<i32>(desktops[at]));
-            desktops.erase(desktops.begin() + at);
+            const auto ended = model.end(manager, desktops[at]);
+            if (locking.contains(static_cast<i32>(desktops[at])))
+            {
+                CHECK(code(ended) == StatusCode::busy);
+            }
+            else
+            {
+                CHECK(ended);
+                desktops.erase(desktops.begin() + at);
+            }
         }
         else if (what < 8 && !desktops.empty() && programs.size() < 40)
         {
