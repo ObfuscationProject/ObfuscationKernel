@@ -520,6 +520,14 @@ void designated_init_adoption()
     CHECK(departing->children().erase_at(departing->children().size() - 1));
     CHECK(f.transition(parent, ChildExitStatus::normal(17)));
     CHECK(f.scheduler.find(child)->parent_pid() == user_init_pid);
+    auto repeated = adoption;
+    CHECK(repeated.live_children.push_back(child));
+    CHECK(!Lifecycle::commit_adoption(f.scheduler, repeated, f.lookup()));
+    CHECK(f.find(child)->lineage.parent == parent);
+    CHECK(init->children().push_back(child));
+    CHECK(!Lifecycle::commit_adoption(f.scheduler, adoption, f.lookup()));
+    CHECK(f.find(child)->lineage.parent == parent);
+    CHECK(init->children().erase_at(1));
     CHECK(Lifecycle::commit_adoption(f.scheduler, adoption, f.lookup()));
     CHECK(f.find(child)->lineage.parent == user_init_pid);
     CHECK(f.find(child)->lineage.parent_epoch == f.find(user_init_pid)->epoch);

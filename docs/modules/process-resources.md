@@ -79,6 +79,10 @@ Normal exit codes and termination signals are stored separately. `wait_status()`
 encodes the low eight bits of a normal exit code, including negative input, or
 the terminating signal without interpreting a negative exit as a signal.
 
+The adoption commit indexes init's child links by process slot in one
+pass. A missing or repeated link or a repeated adoption entry fails the
+batch before any lineage changes.
+
 On user process exit the live designated user PID 1 adopts both live and
 already exited user children before the exit wake, and receives wake-ups for
 any pending child reports. They become waitable by PID 1 under the same rules

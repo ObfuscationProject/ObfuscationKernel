@@ -138,6 +138,24 @@ struct ChildExitLifecycle
         {
             return Status::fault("init adoption target changed");
         }
+        // Resolve each target link once before changing any lineage.
+        std::array<u32, sched::max_processes / 32> links{};
+        for (const auto id : target->children())
+        {
+            const auto* child = scheduler.find(id);
+            if (!child || child->parent_pid() != adoption.to)
+            {
+                return Status::fault("init adoption target link changed");
+            }
+            const auto slot = child->process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = links[slot / 32];
+            if (word & bit)
+            {
+                return Status::fault("duplicate init child link");
+            }
+            word |= bit;
+        }
         for (const auto id : adoption.live_children)
         {
             const auto* child = scheduler.find(id);
@@ -147,15 +165,14 @@ struct ChildExitLifecycle
             {
                 return Status::fault("init adoption transition changed");
             }
-            usize links = 0;
-            for (const auto linked : target->children())
-            {
-                links += linked == id;
-            }
-            if (links != 1)
+            const auto slot = child->process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = links[slot / 32];
+            if (!(word & bit))
             {
                 return Status::fault("init adoption target link changed");
             }
+            word &= ~bit;
         }
         for (const auto id : adoption.live_children)
         {
