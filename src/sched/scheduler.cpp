@@ -522,6 +522,7 @@ Status SchedulerState::set_cpu_affinity(ProcessId pid, u16 cpu_affinity_mask)
     TaskHold hold{slot};
     process->set_cpu_affinity_mask(effective_mask);
     slot.affinity.store(effective_mask, std::memory_order_release);
+    smp::return_work[0].post();
     return Status::success();
 }
 
@@ -810,6 +811,10 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         if (run_queues_.get(cpu).push(handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
+            if (cpu != 0 && (allowed & 1))
+            {
+                smp::return_work[0].post();
+            }
             return cpu;
         }
         // A closed queue (its CPU went offline meanwhile) or a full one.
@@ -828,6 +833,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
     {
         return;
     }
+    smp::return_work[cpu].post();
     const auto self = smp::current_cpu();
     if (cpu != self && self < smp::max_cpus)
     {
@@ -2187,6 +2193,7 @@ void SchedulerState::store_thread_affinity(
     }
     auto& slot = slots_[index / max_threads_per_process];
     slot.thread_affinity[index % max_threads_per_process].store(mask, std::memory_order_relaxed);
+    smp::return_work[0].post();
     // The process mask's mirror follows too: exec sets the PCB mask directly.
     slot.affinity.store(process.cpu_affinity_mask(), std::memory_order_release);
 }
@@ -3571,6 +3578,7 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
         current->wait_key = key;
         current->probe = false;
         current->wait_class = initial;
+        smp::return_work[cpu].post();
     }
     // Spec 4.3 A1: linked on its channel after the arm, before the caller
     // releases the lock of the condition it checked.
@@ -3738,7 +3746,13 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
 
 void SchedulerState::publish_earliest_locked()
 {
-    earliest_.store(deadlines_.earliest(), std::memory_order_release);
+    const auto next = deadlines_.earliest();
+    const bool earlier = next < earliest_.load(std::memory_order_relaxed);
+    earliest_.store(next, std::memory_order_release);
+    if (earlier)
+    {
+        smp::return_work[0].post();
+    }
 }
 
 void SchedulerState::forget_wait_deadline_locked(u16 index)

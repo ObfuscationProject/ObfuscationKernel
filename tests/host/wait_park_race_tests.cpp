@@ -5,9 +5,11 @@
 // affinity changes and steps on the other CPUs. Host threads stand in
 // for CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/return_work.hpp"
 #include "race_coverage.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -632,10 +634,80 @@ void offline_versus_affinity()
         static_cast<unsigned long long>(broken)
     );
 }
+
+void return_notifications()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    auto& work = smp::return_work[0];
+    work.begin();
+    const auto pid = f.process();
+    CHECK(work.pending() && s.pick(0));
+    auto& process = *s.find(pid);
+    auto& thread = process.leader();
+    work.begin();
+    CHECK(!work.pending());
+    CHECK(s.set_thread_affinity(process, thread, 1) && work.pending());
+    work.begin();
+    CHECK(s.set_cpu_affinity(pid, 1) && work.pending());
+    work.begin();
+    CHECK(s.stop_process(pid, 19) && work.pending());
+    CHECK(s.continue_process(pid));
+    work.begin();
+    const auto claimer = SchedulerState::kernel_claimer(1);
+    CHECK(s.claim_transition(pid, claimer, GroupTransition::exec).kick == 1 && work.pending());
+    s.unfreeze(pid, claimer);
+    work.begin();
+    s.set_process_deadline(process.process_slot(), 55);
+    CHECK(s.earliest_deadline() == 55 && work.pending());
+    work.begin();
+    const auto ticket = s.register_current_wait(ThreadWaitReason::pipe_read, 5);
+    CHECK(ticket && work.pending());
+    s.put_prev(0);
+    work.begin();
+    CHECK(s.complete_wait(ticket.value(), WaitCompletion::ready) && work.pending());
+    CHECK(s.pick(0));
+    work.begin();
+    CHECK(s.request_group_exit(pid, {0, 9}) == 1 && work.pending());
+    s.put_prev(0);
+}
+
+// A reset racing a post must carry the source or leave the word set.
+void return_versus_post()
+{
+    smp::ReturnWork work;
+    std::barrier phase(3);
+    std::atomic<unsigned> sources[2]{};
+    constexpr unsigned rounds = 10000;
+    auto post = [&](unsigned index)
+    {
+        for (unsigned i = 1; i <= rounds; ++i)
+        {
+            phase.arrive_and_wait();
+            sources[index].store(i, std::memory_order_relaxed);
+            work.post();
+            phase.arrive_and_wait();
+        }
+    };
+    std::thread first(post, 0), second(post, 1);
+    for (unsigned i = 1; i <= rounds; ++i)
+    {
+        phase.arrive_and_wait();
+        work.begin();
+        const bool covered =
+            sources[0].load(std::memory_order_relaxed) == i && sources[1].load(std::memory_order_relaxed) == i;
+        phase.arrive_and_wait();
+        CHECK(covered || work.pending());
+    }
+    first.join();
+    second.join();
+}
 } // namespace
 
 int main()
 {
+    return_notifications();
+    return_versus_post();
     dequeue_from_other_queue();
     park_versus_complete();
     steal_versus_requeue();
