@@ -384,7 +384,7 @@ public:
     {
         if (callback_)
         {
-            return Status::busy("TCP ISS callback is active");
+            return Status::busy("TCP endpoint callback is active");
         }
         if (now < now_)
         {
@@ -584,7 +584,7 @@ public:
     {
         if (callback_)
         {
-            return Status::busy("TCP ISS callback is active");
+            return Status::busy("TCP endpoint callback is active");
         }
         auto* child = accept_child(ticket);
         if (!child || ticket.listener.owner != identity_ || ticket.listener.kind != HandleKind::listener
@@ -719,6 +719,34 @@ public:
         };
     }
 
+    template <bool Send, class Copy>
+    requires requires(Core& core, Copy& copy) { core.template transfer<Send>(0, 0, false, copy); }
+    Result<usize> transfer(Handle handle, usize size, usize offset, bool peek_only, Copy&& copy)
+    {
+        if (auto status = command(); !status)
+        {
+            return status;
+        }
+        auto* slot = connection(handle);
+        if (!slot)
+        {
+            return stale();
+        }
+        if (!ensure_connection(handle.slot))
+        {
+            return Status::io_error("TCP endpoint readiness is terminal");
+        }
+        // A copied callback may revoke its caller, but cannot recycle this ring.
+        callback_ = true;
+        auto result = slot->core->template transfer<Send>(size, offset, peek_only, copy);
+        callback_ = false;
+        if (result && result.value() && !peek_only)
+        {
+            bump(*slot);
+        }
+        return result;
+    }
+
     Result<usize> write(Handle handle, Bytes bytes)
     {
         if (auto s = command(); !s)
@@ -751,7 +779,7 @@ public:
     {
         if (callback_)
         {
-            return Status::busy("TCP ISS callback is active");
+            return Status::busy("TCP endpoint callback is active");
         }
         if (retired_)
         {
@@ -1232,7 +1260,7 @@ public:
     {
         if (callback_)
         {
-            return Status::busy("TCP ISS callback is active");
+            return Status::busy("TCP endpoint callback is active");
         }
         if (!pending_ || ticket != ticket_)
         {
@@ -1264,7 +1292,7 @@ public:
     {
         if (callback_)
         {
-            return Status::busy("TCP ISS callback is active");
+            return Status::busy("TCP endpoint callback is active");
         }
         if (pending_)
         {
@@ -1350,7 +1378,7 @@ private:
 
     Status command() const
     {
-        return callback_ ? Status::busy("TCP ISS callback is active") : status();
+        return callback_ ? Status::busy("TCP endpoint callback is active") : status();
     }
 
     Status command_time(u64 now) const

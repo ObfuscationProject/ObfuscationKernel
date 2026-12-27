@@ -140,6 +140,54 @@ std::vector<Tcp> burst(C& c, u64 now, std::deque<Packet>& store)
     return out;
 }
 
+void wrapped_copy()
+{
+    Connection<600, 600, 536> c;
+    establish(c);
+    const auto data = pattern(500);
+    CHECK(c.write(data).value() == 500);
+    take(c, 101);
+    input(c, peer({0, 0, irs + 1, iss + 501, tcp_ack, 60000}, data), 102);
+    std::array<std::byte, 500> output{};
+    CHECK(c.read(output).value() == 500);
+    const auto part = Bytes{data}.first(200);
+    input(c, peer({0, 0, irs + 501, iss + 501, tcp_ack, 60000}, part), 103);
+    CHECK(!c.transfer<false>(
+        200,
+        0,
+        false,
+        [](Bytes first, Bytes tail)
+        {
+            CHECK(first.size() == 100 && tail.size() == 100);
+            return Status::fault();
+        }
+    ));
+    CHECK(c.snapshot().receive_buffered == 200);
+    CHECK(c.read(output).value() == 200 && std::equal(part.begin(), part.end(), output.begin()));
+    auto fill = [&](std::span<std::byte> first, std::span<std::byte> tail)
+    {
+        CHECK(first.size() == 100 && tail.size() == 100);
+        std::copy_n(part.begin(), 100, first.begin());
+        std::copy_n(part.begin() + 100, 100, tail.begin());
+        return Status{};
+    };
+    CHECK(c.transfer<true>(200, 0, false, fill).value() == 200);
+    Packet blocked;
+    auto offer = c.prepare(blocked.bytes, 104);
+    CHECK(offer && offer.value());
+    CHECK(c.complete_transmit(offer.value()->token, false, 104));
+    auto retry = seen(take(c, 105));
+    CHECK(
+        retry.fields.sequence == iss + 501
+        && std::equal(part.begin(), part.end(), retry.payload.begin(), retry.payload.end())
+    );
+    auto retransmit = seen(take(c, 2105));
+    CHECK(
+        retransmit.fields.sequence == iss + 501
+        && std::equal(part.begin(), part.end(), retransmit.payload.begin(), retransmit.payload.end())
+    );
+}
+
 void slow_start_and_peer_window()
 {
     Big c;
@@ -767,6 +815,7 @@ void icmp_errors()
 
 int main()
 {
+    wrapped_copy();
     slow_start_and_peer_window();
     fast_retransmit_and_recovery();
     timeout_goes_back();

@@ -3633,7 +3633,6 @@ private:
                     return Status::would_block("TCP handshake pending");
                 }
                 const auto remaining = vector.length - io.offset;
-                const auto size = remaining < payload_.size() ? remaining : payload_.size();
                 const auto address = vector.base + io.offset;
                 if (address < vector.base)
                 {
@@ -3652,12 +3651,20 @@ private:
                     {
                         return Status::would_block("TCP send buffer full");
                     }
-                    auto bytes = std::span{payload_}.first(size < room ? size : room);
-                    if (auto status = access.read(address, bytes); !status)
-                    {
-                        return status;
-                    }
-                    const auto queued = service.write(handle, bytes);
+                    const auto queued = service.endpoints().transfer<true>(
+                        endpoint,
+                        remaining,
+                        0,
+                        false,
+                        [&](std::span<std::byte> first, std::span<std::byte> tail) -> Status
+                        {
+                            if (auto status = access.read(address, first); !status)
+                            {
+                                return status;
+                            }
+                            return tail.empty() ? Status{} : access.read(address + first.size(), tail);
+                        }
+                    );
                     if (!queued)
                     {
                         return queued.status();
@@ -3676,25 +3683,39 @@ private:
                         }
                         return Status::would_block("TCP receive needs more bytes");
                     }
-                    auto bytes = std::span{payload_}.first(size);
-                    auto preview = service.peek(handle, bytes, skipped);
-                    if (!preview)
-                    {
-                        return preview.status();
-                    }
-                    moved = preview.value();
-                    if (auto status = access.write(address, bytes.first(moved)); !status)
-                    {
-                        return status;
-                    }
-                    if (!io.peek)
-                    {
-                        auto consumed = service.read(handle, bytes.first(moved));
-                        if (!consumed || consumed.value() != moved)
+                    const auto copied = service.endpoints().transfer<false>(
+                        endpoint,
+                        remaining,
+                        skipped,
+                        io.peek,
+                        [&](net::wire::Bytes first, net::wire::Bytes tail) -> Status
                         {
-                            return Status::fault("TCP receive changed during copy");
+                            if (auto status = access.write(address, first); !status)
+                            {
+                                return status;
+                            }
+                            if (!tail.empty())
+                            {
+                                if (auto status = access.write(address + first.size(), tail); !status)
+                                {
+                                    return status;
+                                }
+                            }
+                            // A fault publishing the source length must not consume data.
+                            if (io.done)
+                            {
+                                return {};
+                            }
+                            const auto status = receive_output(access, request, semantic);
+                            // Negative socklen is a late semantic error, not a copy fault.
+                            return semantic ? Status{} : status;
                         }
+                    );
+                    if (!copied)
+                    {
+                        return copied.status();
                     }
+                    moved = copied.value();
                 }
                 if (!moved)
                 {
@@ -3722,7 +3743,11 @@ private:
         {
             return Status::denied("TCP transfer lost its captured image");
         }
-        if (!io.send && (result || io.done))
+        if (!io.send && semantic && io.done)
+        {
+            return lu::Return{0, semantic};
+        }
+        if (!io.send && result && !io.done)
         {
             if (auto status = receive_output(access, request, semantic); !status)
             {
@@ -4469,7 +4494,6 @@ private:
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
     TcpTransfer transfer_{};
-    std::array<std::byte, 4096> payload_{};
     bool busy_{};
 };
 

@@ -247,79 +247,13 @@ public:
     template <TcpUserCopy Copy>
     Result<usize> read(u64 pid, i32 fd, u64 address, usize count, Copy& copy)
     {
-        return with_stream(
-            pid,
-            fd,
-            [&](TcpStreamHandle handle) -> Result<usize>
-            {
-                if (count > (~usize{0} >> 1))
-                {
-                    return Status::invalid_argument("TCP read count exceeds ssize range");
-                }
-                const usize limit = count < scratch_.size() ? count : scratch_.size();
-                auto preview = service_.peek(handle, std::span{scratch_}.first(limit));
-                if (!preview)
-                {
-                    return preview.status();
-                }
-                const usize actual = preview.value();
-                if (actual)
-                {
-                    if (auto status = interval(address, actual); !status)
-                    {
-                        return status;
-                    }
-                    if (auto status = copy.preflight(address, actual, true); !status)
-                    {
-                        return status;
-                    }
-                    if (auto status = copy.write(address, wire::Bytes{scratch_.data(), actual}); !status)
-                    {
-                        return status;
-                    }
-                }
-                auto consumed = service_.read(handle, std::span{scratch_}.first(actual));
-                if (!consumed || consumed.value() != actual)
-                {
-                    failure_ = Status::fault("TCP receive changed during checked copy");
-                    return failure_;
-                }
-                return actual;
-            }
-        );
+        return transfer<false>(pid, fd, address, count, copy);
     }
 
     template <TcpUserCopy Copy>
     Result<usize> write(u64 pid, i32 fd, u64 address, usize count, Copy& copy)
     {
-        return with_stream(
-            pid,
-            fd,
-            [&](TcpStreamHandle handle) -> Result<usize>
-            {
-                if (count > (~usize{0} >> 1))
-                {
-                    return Status::invalid_argument("TCP write count exceeds ssize range");
-                }
-                const usize actual = count < scratch_.size() ? count : scratch_.size();
-                if (actual)
-                {
-                    if (auto status = interval(address, actual); !status)
-                    {
-                        return status;
-                    }
-                    if (auto status = copy.preflight(address, actual, false); !status)
-                    {
-                        return status;
-                    }
-                    if (auto status = copy.read(address, std::span{scratch_}.first(actual)); !status)
-                    {
-                        return status;
-                    }
-                }
-                return service_.write(handle, wire::Bytes{scratch_.data(), actual});
-            }
-        );
+        return transfer<true>(pid, fd, address, count, copy);
     }
 
     [[nodiscard]] NativeTcpStreamService& service()
@@ -335,6 +269,65 @@ public:
     }
 
 private:
+    template <bool Send, TcpUserCopy Copy>
+    Result<usize> transfer(u64 pid, i32 fd, u64 address, usize count, Copy& copy)
+    {
+        if (count > (~usize{0} >> 1))
+        {
+            return Status::invalid_argument("TCP transfer count exceeds ssize range");
+        }
+        return with_stream(
+            pid,
+            fd,
+            [&](TcpStreamHandle handle) -> Result<usize>
+            {
+                auto stream = service_.snapshot(handle);
+                if (!stream)
+                {
+                    return stream.status();
+                }
+                if (!stream.value().endpoint)
+                {
+                    return Status::invalid_argument("TCP stream is not connected");
+                }
+                return service_.endpoints().transfer<Send>(
+                    *stream.value().endpoint,
+                    count,
+                    0,
+                    false,
+                    [&](auto first, auto tail) -> Status
+                    {
+                        const auto actual = first.size() + tail.size();
+                        if (auto status = interval(address, actual); !status)
+                        {
+                            return status;
+                        }
+                        if (auto status = copy.preflight(address, actual, !Send); !status)
+                        {
+                            return status;
+                        }
+                        const auto move = [&](u64 at, auto bytes)
+                        {
+                            if constexpr (Send)
+                            {
+                                return copy.read(at, bytes);
+                            }
+                            else
+                            {
+                                return copy.write(at, bytes);
+                            }
+                        };
+                        if (auto status = move(address, first); !status)
+                        {
+                            return status;
+                        }
+                        return tail.empty() ? Status{} : move(address + first.size(), tail);
+                    }
+                );
+            }
+        );
+    }
+
     struct Mutation
     {
         bool& active;
@@ -423,7 +416,7 @@ private:
 
     sched::SchedulerState& scheduler_;
     NativeTcpStreamService& service_;
-    std::array<std::byte, 1024> scratch_{};
+
     bool mutating_{};
     Status failure_{};
 };

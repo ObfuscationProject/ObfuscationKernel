@@ -81,6 +81,10 @@ Layers:
   clock value. Expiry returns `EINPROGRESS` and leaves the attempt observable
   with poll or epoll and `SO_ERROR`. A caught signal
   interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
+- TCP copies between user memory and up to two ring spans under the
+  service gate. A failed copy leaves that range uncommitted. A partial
+  vector transfer reports prior progress. Packet assembly reads directly
+  from the send ring, which retains the data until acknowledged.
 - Linux TCP reads, including vector and message receives, wait for bytes,
   EOF or an error. `MSG_WAITALL` asks for the full length. `MSG_PEEK` leaves
   bytes queued and a peek stops at the receive window. Writes wait until

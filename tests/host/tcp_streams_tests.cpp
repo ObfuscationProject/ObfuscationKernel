@@ -408,6 +408,7 @@ void waiter_copy_and_close()
     auto read = f.operations.read(f.pid, fd, 4096, 3, copy);
     CHECK(read && read.value() == 3);
     CHECK(copy.bytes[0] == payload[0] && copy.bytes[2] == payload[2]);
+    CHECK(f.operations.write(f.pid, fd, 4096, copy.bytes.size(), copy).value() == copy.bytes.size());
     CHECK(f.waits.finish(ticket));
     CHECK(!f.waits.finish(ticket) && f.scheduler.open_description(id)->references == 1);
     ticket = f.wait(fd);

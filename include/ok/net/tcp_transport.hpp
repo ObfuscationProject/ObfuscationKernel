@@ -363,13 +363,73 @@ public:
         {
             output[i] = rx_[(rx_head_ + i) % ReceiveCapacity];
         }
-        rx_head_ = (rx_head_ + count) % ReceiveCapacity;
-        rx_size_ -= count;
-        if (state_ != State::closed && state_ != State::listen)
-        {
-            pending_ack_ = true;
-        }
+        consume(count);
         return count;
+    }
+
+    // The caller borrows at most two ring spans under the service gate.
+    // Publish the whole range only after both copies succeed.
+    template <bool Send, class Copy>
+    requires requires(Copy& copy, std::conditional_t<Send, std::span<std::byte>, Bytes> span) {
+        { copy(span, span) } -> std::same_as<Status>;
+    }
+    Result<usize> transfer(usize size, usize offset, bool peek_only, Copy&& copy)
+    {
+        if (plan_.active)
+        {
+            return Status::busy("TCP packet is prepared");
+        }
+        if constexpr (Send)
+        {
+            if (write_shutdown_ || (state_ != State::established && state_ != State::close_wait))
+            {
+                return Status::fault("TCP stream is not writable");
+            }
+            const usize count = min(size, SendCapacity - tx_size_);
+            if (!count)
+            {
+                return size ? Result<usize>{Status::would_block("TCP send buffer is full")} : Result<usize>{usize{0}};
+            }
+            const usize start = (tx_head_ + tx_size_) % SendCapacity;
+            const usize first = min(count, SendCapacity - start);
+            auto ring = std::span{tx_};
+            if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
+            {
+                return status;
+            }
+            tx_size_ += count;
+            return count;
+        }
+        else
+        {
+            if (offset > rx_size_ || (!peek_only && offset))
+            {
+                return Status::invalid_argument("TCP receive offset is invalid");
+            }
+            if (!rx_size_ && failure_ != Failure::none)
+            {
+                return Status::fault("TCP stream failed");
+            }
+            const usize count = min(size, rx_size_ - offset);
+            if (!count)
+            {
+                return !size || eof_ || read_shutdown_
+                           ? Result<usize>{usize{0}}
+                           : Result<usize>{Status::would_block("TCP receive buffer is empty")};
+            }
+            const usize start = (rx_head_ + offset) % ReceiveCapacity;
+            const usize first = min(count, ReceiveCapacity - start);
+            const Bytes ring{rx_};
+            if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
+            {
+                return status;
+            }
+            if (count && !peek_only)
+            {
+                consume(count);
+            }
+            return count;
+        }
     }
 
     Status shutdown_read()
@@ -484,6 +544,16 @@ public:
     }
 
 private:
+    void consume(usize count)
+    {
+        rx_head_ = (rx_head_ + count) % ReceiveCapacity;
+        rx_size_ -= count;
+        if (state_ != State::closed && state_ != State::listen)
+        {
+            pending_ack_ = true;
+        }
+    }
+
     Result<Ingress> ingress(const IpAddress& from, const IpAddress& to, const wire::Tcp& seg, u64 now)
     {
         const auto& f = seg.fields;
@@ -887,11 +957,10 @@ public:
         next.fields.destination_port = next.destination.port;
         next.fields.acknowledgment = (next.fields.flags & tcp_ack) ? rcv_nxt_ : 0;
         next.fields.window = window();
-        std::array<std::byte, SegmentCapacity> payload{};
-        for (usize i = 0; i < next.payload; ++i)
-        {
-            payload[i] = tx_[(tx_head_ + next.offset + i) % SendCapacity];
-        }
+        const usize start = (tx_head_ + next.offset) % SendCapacity;
+        const usize first = min(next.payload, SendCapacity - start);
+        const Bytes ring{tx_};
+        const auto data = ring.subspan(start, first), tail = ring.first(next.payload - first);
         const auto advertised = local_mss();
         const std::array<std::byte, 4> mss{
             std::byte{2},
@@ -899,7 +968,7 @@ public:
             std::byte{static_cast<u8>(advertised >> 8)},
             std::byte{static_cast<u8>(advertised)}
         };
-        const Bytes options = (next.fields.flags & tcp_syn) ? Bytes{mss} : Bytes{}, data{payload.data(), next.payload};
+        const Bytes options = (next.fields.flags & tcp_syn) ? Bytes{mss} : Bytes{};
         auto built = local_.address.v6() ? wire::build_tcp<wire::Ipv6Family>(
                                                output,
                                                local_.address.ipv6(),
@@ -908,9 +977,10 @@ public:
                                                64,
                                                next.fields,
                                                options,
-                                               data
+                                               data,
+                                               tail
                                            )
-                                         : wire::build_tcp(
+                                         : wire::build_tcp<wire::Ipv4Family>(
                                                output,
                                                local_.address.ipv4(),
                                                next.destination.address.ipv4(),
@@ -918,7 +988,8 @@ public:
                                                64,
                                                next.fields,
                                                options,
-                                               data
+                                               data,
+                                               tail
                                            );
         if (!built)
         {

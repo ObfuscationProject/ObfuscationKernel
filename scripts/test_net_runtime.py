@@ -18,6 +18,7 @@ import sys
 TESTS = (
     'tcp_immediate_runtime_tests',
     'tcp_accept_transaction_tests',
+    'tcp_streams_tests',
     'native_udp_receive_tests',
     'linux_udp_operation_body_tests',
     'linux_udp_receive_order_tests',
