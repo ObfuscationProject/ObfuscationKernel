@@ -413,6 +413,12 @@ target("okernel_image")
     set_filename("kernel.elf")
     set_values("ok.arch", ok_current_arch())
     add_deps("okernel")
+    -- kernel-sdk derives the image again from the same ELF: it waits for this
+    -- target's after_build instead of writing the same files beside it.
+    set_policy("build.fence", true)
+    -- mode.release strips every symbol, but tools/export_sdk.py finds the
+    -- module export table by its symbols. kernel.bin never carries them.
+    if is_mode("release") then set_strip("debug") end
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_files("src/core/kernel_main.cpp")
