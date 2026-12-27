@@ -29,6 +29,8 @@ def main():
                             f"-DOK_AUDIO_BIG_ENDIAN={big}", "tests/host/audio_driver_compile.cpp"],
                            cwd=root, check=True)
         print("PASS audio C layout and hosted driver declarations for ten profiles", flush=True)
+        run("irq", "tests/host/audio_irq_tests.cpp", "src/interrupt/platform_irq.cpp", "src/interrupt/interrupt.cpp",
+            "-DOK_LOCK_DEBUG", "-DOK_HOSTED_LOCK_MODEL", "-pthread")
         memory = ["src/memory/module_memory.cpp", "src/memory/slab.cpp", "src/memory/memory.cpp"]
         node = Path(directory) / "node.o"
         subprocess.run([*shlex.split(os.getenv("CXX", "g++")), *flags, "-DOK_ARCH_TARGET_X86_64",
