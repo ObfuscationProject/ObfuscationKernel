@@ -651,7 +651,7 @@ void device_nodes(FakeScanout& scanout, FakeInput& input)
     CHECK(event->metadata().attributes.special == (fs::FilesystemDevice{13, 64}));
     CHECK(!inputs->lookup("event1") && inputs->lookup("..") == &devfs.root());
     CHECK(display->read(0, 1).status().code() == StatusCode::unsupported);
-    CHECK(devfs.root().metadata().link_count == 4); // ., .., pts and input.
+    CHECK(devfs.root().metadata().link_count == 5); // ., .., pts, shm and input.
     // Every seat node is root's alone until root gives it away, node by node;
     // the new owner cannot pass it on, and the record is seat0's, so another
     // device filesystem shows the same.
