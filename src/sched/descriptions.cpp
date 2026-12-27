@@ -1692,9 +1692,9 @@ Result<u8> SchedulerState::enqueue_pty_text(
 {
     smp::check_held(tty_lock_, "SchedulerState::enqueue_pty_text");
     const TerminalRef ref{static_cast<u16>(master.slot + 1), master.generation};
-    const auto* target = terminal(ref);
-    if (generation != pty_field_.generation || ref != pty_field_.terminal || !target
-        || target->session != pty_field_.session || !pty_field_.watches(target->foreground) || !pty_recipient(master))
+    // Every change of the recipient has cleared the watch before it happened.
+    if (generation != pty_field_.generation || ref != pty_field_.terminal
+        || !pty_field_.foreground.load(std::memory_order_relaxed))
     {
         return Status::no_device("PTY recipient changed");
     }

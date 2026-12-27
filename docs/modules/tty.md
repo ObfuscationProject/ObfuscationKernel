@@ -132,8 +132,9 @@ even though the transport keeps its session and input. Closing a
 duplicate descriptor leaves an open endpoint intact. The console and
 ordinary PTY reads and writes do no window work.
 
-A conditional master write checks the live field, pair generation,
-session, foreground group and mode under the locks that cover enqueue.
+Each of these changes clears the watch before it takes effect. So a
+conditional master write only checks that the watch stands for this pair
+and this generation, under the locks that cover the enqueue.
 `tty::hides_line` is the one test for a hidden password: ICANON on and
 ECHO off. It cannot see a password read in raw mode or on a remote host.
 `NTty::check_text` admits only bytes that can all be stored literally.

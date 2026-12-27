@@ -488,7 +488,14 @@ void pty_conversions(Machine& machine)
     CHECK(commit() == -OK_EINVAL);
     --text.reserved;
     CHECK(!buffered());
+#if defined(OK_LOCK_DEBUG)
+    const auto looks = [] { return smp::lock_stat_total(smp::LockStat::task_table, false); };
+    const auto looked = looks();
+#endif
     CHECK(!commit());
+#if defined(OK_LOCK_DEBUG)
+    CHECK(looks() == looked); // The field alone says that the recipient is there.
+#endif
     read(d.slave.description);
     read(d.master);
 
