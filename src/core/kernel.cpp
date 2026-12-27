@@ -2659,7 +2659,8 @@ Status Kernel::shutdown_verify_producers_stopped() const
     {
         return Status::busy("scheduler admission remains open");
     }
-    return {};
+    // Native owner teardown runs after the last bounded reclaim.
+    return display::settle_rescue_console(false);
 }
 
 } // namespace ok

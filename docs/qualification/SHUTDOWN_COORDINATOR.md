@@ -138,9 +138,12 @@ nonrepeating boot lifetime identity. The caller is resolved from the canonical
 running PCB/TCB; native personality, original leader, one live thread and all six
 root IDs are checked again. PREPARE checks the caller's entry and the
 platform, producer and storage capabilities while services may still execute.
-COMMIT checks for reaped children and departed groups before inspecting
-backend frames, quarantine and continuation ownership. The
-adapter rechecks that quiescence at the outer boundary before closing admission.
+COMMIT checks for reaped children and departed groups before checking for
+a remaining display seat lease and inspecting backend frames, quarantine and
+continuation ownership. The adapter rechecks that quiescence at the outer
+boundary before closing admission. A seat lease must be released even when
+PID 1 owns it. Producer verification checks the rescue console descriptor
+after native retirement and again before sealing storage.
 
 Native retirement runs the real `finish` path for the original init; it does not
 substitute record deletion. Its report covers backend address-space tables,

@@ -178,13 +178,22 @@ keyboard paths (PS/2 on the PC, the first Virtio keyboard and mouse of the
 Arm, RISC-V and LoongArch virt boards). A display module that shares the
 rescue console's device, ramfb, points the firmware at its own framebuffer
 on `activate`; when the lease ends `ok_platform_display_reclaim` points it
-back. The platform remembers a firmware transfer that did not finish
-(`FwCfgWrite`) and never reuses its descriptor before the device returned it.
-`settle_rescue_console(false)` looks at it, `settle_rescue_console(true)` waits
-for a bounded time and repeats a failed reclaim. A shutdown's PREPARE refuses
-an unfinished transfer (EBUSY), and after COMMIT the producers do not count as
-stopped while the device owns it. Display modules import the same call. Driver modules take only devices nobody has claimed (a Virtio device
-whose status is nonzero belongs to the kernel rescue console).
+back. `FwCfgWrite` remembers an unfinished transfer and waits for the device
+to return its descriptor before reusing it.
+
+`settle_rescue_console(false)` inspects the descriptor once.
+`settle_rescue_console(true)` waits for a bounded time and repeats a failed
+reclaim.
+
+PREPARE refuses an unfinished transfer (EBUSY) but allows a live lease.
+After service groups quiesce, COMMIT refuses any remaining seat lease
+(EBUSY), including PID 1's. Producer retirement waits for the descriptor
+after display modules stop. The kernel inspects it again after native
+retirement and just before sealing storage. A device that still owns it
+prevents a clean seal. A terminal refusal returns the descriptor.
+Display modules import the same call. Driver modules take
+only devices nobody has claimed (a Virtio device whose status is nonzero
+belongs to the kernel rescue console).
 
 ## Evidence
 

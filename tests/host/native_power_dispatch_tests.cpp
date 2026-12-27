@@ -43,13 +43,21 @@ namespace
 struct RescueTransfer
 {
     Status inspected{}, finished{};
-    usize inspections{}, waits{};
+    usize inspections{}, waits{}, after_retirement{}, busy_at{};
 } rescue_transfer;
 } // namespace
 
 extern "C" Status ok_platform_display_settle(bool finish)
 {
     ++(finish ? rescue_transfer.waits : rescue_transfer.inspections);
+    if (!finish && native::shutdown_retirement_completed)
+    {
+        ++rescue_transfer.after_retirement;
+        if (rescue_transfer.after_retirement == rescue_transfer.busy_at)
+        {
+            return Status::busy("hosted transfer after native retirement");
+        }
+    }
     return finish ? rescue_transfer.finished : rescue_transfer.inspected;
 }
 
@@ -1360,6 +1368,14 @@ int main(int argc, char** argv)
     {
         udp_closed(kernel);
     }
+    else if (mode == "display-late" || mode == "display-seal")
+    {
+        rescue_transfer.busy_at = mode == "display-late" ? 1 : 2;
+        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        advance(kernel);
+        CHECK(native::shutdown_retirement_completed && rescue_transfer.after_retirement == rescue_transfer.busy_at);
+        CHECK(boundary_status.code() == StatusCode::busy && !storage_seals);
+    }
     else if (mode == "display-refused" || mode == "display-stuck")
     {
         // An unfinished transfer refuses PREPARE and, after COMMIT, the seal.
@@ -1369,9 +1385,15 @@ int main(int argc, char** argv)
         rescue_transfer.inspected = {};
         const bool stuck = mode == "display-stuck";
         rescue_transfer.finished = stuck ? Status::busy("hosted transfer") : Status::io_error("hosted refusal");
-        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        auto& seat = display::seat();
+        CHECK(seat.acquire(1, [](display::SeatPid) { return true; }));
+        CHECK(prepare(kernel) == 1 && commit(kernel) == -16);
+        CHECK(seat.holds(1) && !native_shutdown_pending() && !rescue_transfer.waits);
+        CHECK(seat.release(1) && commit(kernel) == 0);
         advance(kernel);
-        CHECK(rescue_transfer.waits == 1 && rescue_transfer.inspections == 2 && network.stops == 1);
+        CHECK(rescue_transfer.waits == 1 && network.stops == 1);
+        CHECK(rescue_transfer.after_retirement == (stuck ? 0u : 2u));
+        CHECK(rescue_transfer.inspections == 2 + rescue_transfer.after_retirement);
         CHECK(boundary_status.ok() != stuck && storage_seals == !stuck && boundary_action == SystemPowerAction::halt);
     }
     else if (mode == "udp-gate")

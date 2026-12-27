@@ -1,5 +1,6 @@
 // Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
+#include "ok/display/seat.hpp"
 #include "runtime/private.hpp"
 
 namespace ok::user::native
@@ -644,6 +645,11 @@ Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
     if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
     {
         return status;
+    }
+    // Releasing a lease during native retirement could restart scanout DMA.
+    if (display::seat().holder())
+    {
+        return Status::busy("native shutdown requires release of the display seat");
     }
     // Only the single init leader remains. A live service could be changing
     // its backend frame or wait records without the kernel lock.
