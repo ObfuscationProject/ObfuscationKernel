@@ -423,6 +423,9 @@ the previous action back to the caller fails.
   queued (orphan_runnable), or is blocked without a pending wait
   (stuck_completed), is made runnable and queued; each repair counts
   `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
+  The signal audit checks pending signals with timeout selection disabled.
+  A parked timed wait behind the expiry budget remains for the deadline
+  service and does not count as a repair.
 - The poll audit (spec 4.10): every fourth queue audit, `probe_poll_waiters()`
   probes and queues every parked poll. At its pick, `audit_probed_poll`
   (src/user/runtime/wait.cpp) first resolves the owner's poll object, then

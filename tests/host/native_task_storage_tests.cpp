@@ -6,6 +6,55 @@
 #include "native_clock_model.hpp"
 
 #if defined(OK_ARCH_TARGET_X86_64)
+static void audit_backlog(Kernel& kernel, const std::array<sched::ProcessId, sched::max_processes>& owners)
+{
+    auto& scheduler = kernel.scheduler();
+    constexpr usize waiters = 513;
+    mock::memory[128] = std::byte{2};
+    mock::memory[160] = std::byte{1};
+    for (usize i = 0; i < waiters; ++i)
+    {
+        const auto pid = owners[i];
+        auto& p = *scheduler.find(pid);
+        auto& t = p.leader();
+        p.resources().personality = sched::UserPersonality::linux;
+        p.resources().native_space = {0x100000 + pid * 4096, static_cast<u32>(pid % 16), 1};
+        t.native_frame.pc = hw::user_begin + 256;
+        t.native_active = t.syscall_pending = true;
+        CHECK(scheduler.set_runnable(pid) && scheduler.activate_thread(pid, pid));
+        auto& r = t.native_frame.registers;
+        r[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(lu::Operation::rt_sigtimedwait);
+        r[9] = hw::user_begin + 128;
+        r[10] = 0;
+        r[11] = hw::user_begin + 160;
+        r[5] = 8;
+        bool complete = true;
+        i64 result{};
+        CHECK(native::private_signal_call(kernel, p, t, complete, result));
+        CHECK(!complete);
+        scheduler.settle_park(0, sched::WaitClass::interruptible, false);
+        scheduler.put_prev(0);
+    }
+    mock::now += 1000000000;
+    scheduler.expire_wait_deadlines(mock::now);
+    std::array<u16, sched::max_processes> due{};
+    CHECK(!scheduler.expire_deadlines(mock::now, due));
+    auto& last = scheduler.find(owners[waiters - 1])->leader();
+    CHECK(!last.probe && scheduler.earliest_deadline() == mock::now);
+    CHECK(native::audit_signal_probes(kernel) == 0);
+    CHECK(!last.probe);
+    scheduler.expire_wait_deadlines(mock::now);
+    CHECK(last.probe && scheduler.earliest_deadline() == ~u64{0});
+    for (usize i = 0; i < waiters; ++i)
+    {
+        auto& t = scheduler.find(owners[i])->leader();
+        CHECK(t.probe && scheduler.complete_wait(t.wait_registration.ticket(), sched::WaitCompletion::cancelled));
+        native::signal_waits.restore(t);
+        scheduler.find(owners[i])->resources().native_space = {};
+        t.native_active = t.syscall_pending = false;
+    }
+}
+
 static void blocking_receives(Kernel& kernel, usize count)
 {
     auto& scheduler = kernel.scheduler();
@@ -152,7 +201,8 @@ int main()
         CHECK(native::file_io::requests.rows.present(slot) && !native::file_io::requests.block(slot)[0].caller.pid);
         const auto lease = pcb->leader().entry_stack.slot;
         CHECK(native::private_signal_queues.present(lease) && native::futex_waits.present(lease));
-        native::private_signal_actions[slot].pid = pcb->pid();
+        const native::SignalHold signals;
+        CHECK(native::private_signal_process(kernel, pcb->pid()));
         owners[admitted++] = pcb->pid();
     }
     CHECK(admitted > 64 && admitted < owners.size() && frames.free_frames() >= 32);
@@ -213,6 +263,10 @@ int main()
     native::private_jobctl_settle(kernel);
     CHECK(native::settle_slots.indices() == native::settle_slots.indices().end());
     last->leader().native_active = false;
+#if defined(OK_ARCH_TARGET_X86_64)
+    CHECK(admitted >= 513);
+    audit_backlog(kernel, owners);
+#endif
     auto release = [&](sched::ProcessId pid)
     {
         auto* pcb = scheduler.find(pid);

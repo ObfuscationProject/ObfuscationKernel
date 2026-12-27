@@ -2162,7 +2162,7 @@ InterruptedWait resume_interrupted_wait(
 // looks for a parked, unprobed thread whose wait a pending signal would
 // interrupt: a missed probe, repaired (probed and queued) and counted in
 // audit_repairs. Returns the repairs.
-usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 now)
+usize audit_signal_probes([[maybe_unused]] Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     usize repairs = 0;
@@ -2188,7 +2188,7 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
             sched::SignalAction action{};
             const bool ready = pipe ? wait.wait_class == sched::WaitClass::interruptible
                                           && private_signal_interrupting(kernel, candidate, thread, signal, action)
-                                    : private_wait_signal_ready(kernel, candidate, thread, wait, now);
+                                    : private_wait_signal_ready(kernel, candidate, thread, wait, 0);
             if (ready && kernel.scheduler().probe_wait(wait.ticket))
             {
                 smp::count_check(smp::KernelCheck::audit_repairs, "audit: interrupted wait without a probe");
@@ -2371,7 +2371,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         audit_countdown = 0;
         smp::detail::owner_add(smp::evidence_cpus[0].audit_passes);
         static_cast<void>(kernel.scheduler().audit_queues());
-        static_cast<void>(audit_signal_probes(kernel, now));
+        static_cast<void>(audit_signal_probes(kernel));
         // Every 4th audit probes the parked polls (spec 4.10): a ready one
         // that no wake completed is a missing wake site (poll_audit_ready).
         if (++poll_audit_countdown == 4)
