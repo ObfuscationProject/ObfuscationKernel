@@ -504,17 +504,9 @@ public:
     // fields. The codecs validate IP and mandatory TCP checksums before any state.
     Result<Ingress> receive(Bytes packet, u64 now)
     {
-        if (plan_.active)
+        if (auto status = check_ingress(packet, now); !status)
         {
-            return Status::busy("complete prepared TCP packet before ingress");
-        }
-        if (aliases_self(packet))
-        {
-            return Status::invalid_argument("TCP ingress aliases control-block storage");
-        }
-        if (now < last_now_)
-        {
-            return Status::invalid_argument("TCP clock moved backward");
+            return status;
         }
         if (wire::ip_version(packet) == 6)
         {
@@ -544,6 +536,26 @@ public:
     }
 
 private:
+    template <usize, usize, usize, usize, usize, usize, usize>
+    friend class EndpointTable;
+
+    Status check_ingress(Bytes packet, u64 now) const
+    {
+        if (plan_.active)
+        {
+            return Status::busy("complete prepared TCP packet before ingress");
+        }
+        if (aliases_self(packet))
+        {
+            return Status::invalid_argument("TCP ingress aliases control-block storage");
+        }
+        if (now < last_now_)
+        {
+            return Status::invalid_argument("TCP clock moved backward");
+        }
+        return {};
+    }
+
     void consume(usize count)
     {
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;

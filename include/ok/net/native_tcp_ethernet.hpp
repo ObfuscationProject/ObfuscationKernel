@@ -174,14 +174,16 @@ public:
                 // Errors sent to a broadcast or multicast address are ignored (Linux icmp_rcv).
                 const bool taken =
                     !packet.multicast
-                    && (packet.family == Delivery::ipv4 ? icmp_error<wire::Ipv4Family>(tcp, udp, packet.packet, now)
-                                                        : icmp_error<wire::Ipv6Family>(tcp, udp, packet.packet, now));
+                    && (packet.family == Delivery::ipv4 ? icmp_error<wire::Ipv4Family>(tcp, udp, packet.message, now)
+                                                        : icmp_error<wire::Ipv6Family>(tcp, udp, packet.message, now));
                 add(taken ? icmp_errors_ : dropped_);
                 continue;
             }
             if (packet.protocol == wire::protocol_tcp)
             {
-                auto accepted = tcp.endpoints().ingest(packet.packet, now, iss);
+                auto accepted = packet.family == Delivery::ipv4
+                                    ? tcp.endpoints().ingest_ip<wire::Ipv4Family>(packet.packet, packet.v4, now, iss)
+                                    : tcp.endpoints().ingest_ip<wire::Ipv6Family>(packet.packet, packet.v6, now, iss);
                 if (!accepted || accepted.value().dropped)
                 {
                     add(dropped_);
@@ -197,7 +199,8 @@ public:
                 add(dropped_);
                 continue;
             }
-            auto accepted = udp.deliver(packet.packet);
+            auto accepted = packet.family == Delivery::ipv4 ? udp.deliver_ip<wire::Ipv4Family>(packet.v4)
+                                                            : udp.deliver_ip<wire::Ipv6Family>(packet.v6);
             if (!accepted)
             {
                 if (!udp.status())
@@ -215,7 +218,7 @@ public:
             {
                 if (accepted.value().kind == NativeUdpFrameKind::unbound)
                 {
-                    nic->unreachable(packet);
+                    nic->unreachable_checked(packet);
                 }
                 add(dropped_);
             }
@@ -333,20 +336,14 @@ private:
 
     // Routes an ICMP error to the transport endpoint of the packet it quotes.
     template <wire::AddressFamily Family>
-    static bool icmp_error(NativeTcpStreamService& tcp, NativeUdpService& udp, wire::Bytes packet, u64 now)
+    static bool icmp_error(NativeTcpStreamService& tcp, NativeUdpService& udp, const wire::Icmp& message, u64 now)
     {
-        auto ip = Family::parse(packet);
-        if (!ip)
+        if (message.message.empty() || !wire::icmp_error<Family>(message.type))
         {
             return false;
         }
-        auto message = wire::icmp<Family>(ip.value());
-        if (!message || !wire::icmp_error<Family>(message.value().type))
-        {
-            return false;
-        }
-        const auto error = wire::classify_icmp_error<Family>(message.value());
-        auto quote = wire::icmp_quote<Family>(message.value());
+        const auto error = wire::classify_icmp_error<Family>(message);
+        auto quote = wire::icmp_quote<Family>(message);
         if (error.kind == wire::IcmpErrorKind::none || !quote)
         {
             return false;

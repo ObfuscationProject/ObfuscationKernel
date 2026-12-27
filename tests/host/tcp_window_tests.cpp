@@ -416,6 +416,11 @@ void ipv6_endpoints()
         }
     } iss;
 
+    auto corrupt = syn;
+    corrupt.bytes[56] ^= std::byte{1};
+    CHECK(!table.ingest(corrupt.view(), 1, iss));
+    CHECK(!table.ingest(syn.view().first(syn.length - 1), 1, iss));
+    CHECK(!table.pools().connections);
     auto ingested = table.ingest(syn.view(), 1, iss);
     CHECK(ingested && ingested.value().allocated && !ingested.value().dropped);
     // An IPv4 SYN for the same port does not reach the IPv6 listener.
@@ -441,6 +446,10 @@ void ipv6_endpoints()
     input(client, reply, 4);
     CHECK(client.snapshot().state == State::established);
     auto final = take(client, 4);
+    corrupt = final;
+    corrupt.bytes[56] ^= std::byte{1};
+    CHECK(!table.ingest(corrupt.view(), 5, iss));
+    CHECK(!table.accept(listener.value()));
     CHECK(table.ingest(final.view(), 5, iss));
     auto child = table.accept(listener.value());
     CHECK(child);

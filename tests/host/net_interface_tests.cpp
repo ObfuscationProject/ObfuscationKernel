@@ -374,6 +374,7 @@ void ipv4_delivery_and_errors()
     const auto datagram = udp4(self_mac, self4, 7);
     auto received = nic.receive(datagram, 0);
     CHECK(received.family == net::Delivery::ipv4 && received.protocol == wire::protocol_udp && !received.multicast);
+    CHECK(received.v4.source == remote4 && wire::udp<V4>(received.v4));
     auto ip = wire::ipv4(received.packet);
     CHECK(ip && wire::udp<V4>(ip.value()));
     // Not for us: another host's address, another MAC.
@@ -504,6 +505,7 @@ void ipv6_router_and_slaac()
             [&](std::span<std::byte> o) { return wire::build_udp<V6>(o, remote6, global6, 5353, 9, 0, 60, payload); });
     auto received = nic.receive(datagram, 3300);
     CHECK(received.family == net::Delivery::ipv6 && received.protocol == wire::protocol_udp);
+    CHECK(received.v6.source == remote6 && wire::udp<V6>(received.v6));
     nic.unreachable(received);
     auto error = icmp6(take(nic));
     CHECK(error.message.type == wire::icmpv6::unreachable && error.message.code == wire::icmpv6::port_unreachable);

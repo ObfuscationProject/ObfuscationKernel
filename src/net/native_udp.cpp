@@ -812,46 +812,13 @@ Result<NativeUdpFrame> NativeUdpService::deliver(wire::Bytes packet)
     {
         return Status::not_initialized("UDP interface is not configured");
     }
-    IpAddress source{}, destination{};
-    Result<wire::Udp> udp{Status::invalid_argument()};
-    wire::Bytes transport{};
     if (wire::ip_version(packet) == 6)
     {
         const auto ip = wire::ipv6(packet);
-        if (!ip || !ip.value().hop_limit)
-        {
-            return drop();
-        }
-        source = ip.value().source;
-        destination = ip.value().destination;
-        transport = ip.value().payload;
-        udp = wire::udp<wire::Ipv6Family>(ip.value());
+        return ip ? deliver_ip<wire::Ipv6Family>(ip.value()) : drop();
     }
-    else
-    {
-        const auto ip = wire::ipv4(packet);
-        if (!ip || !ip.value().ttl)
-        {
-            return drop();
-        }
-        source = ip.value().source;
-        destination = ip.value().destination;
-        transport = ip.value().payload;
-        udp = wire::udp(ip.value());
-    }
-    // The receive queue keeps the static profile's requirements: a checksum
-    // and no trailing bytes after the datagram.
-    if (!udp || !udp.value().checksum_present || udp.value().payload.size() > datagram_capacity
-        || wire::be16(transport, 4) != transport.size())
-    {
-        return drop();
-    }
-    auto queued = queue(source, destination, udp.value());
-    if (queued && queued.value().kind == NativeUdpFrameKind::unbound && dropped_frames_ != ~u64{0})
-    {
-        ++dropped_frames_;
-    }
-    return queued;
+    const auto ip = wire::ipv4(packet);
+    return ip ? deliver_ip<wire::Ipv4Family>(ip.value()) : drop();
 }
 
 Result<NativeUdpFrame> NativeUdpService::queue(

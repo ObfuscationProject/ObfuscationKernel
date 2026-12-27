@@ -5,6 +5,11 @@
 #include <concepts>
 #include <new>
 
+namespace ok::net
+{
+class NativeTcpEthernetExecutor;
+} // namespace ok::net
+
 namespace ok::net::tcp
 {
 struct TableIdentity
@@ -933,40 +938,53 @@ public:
         {
             return Status::invalid_argument("TCP endpoint ingress aliases owner table");
         }
-        IpAddress from{}, to{};
-        TcpFields fields{};
         if (wire::ip_version(packet) == 6)
         {
             auto ip = wire::ipv6(packet);
-            if (!ip)
-            {
-                return ip.status();
-            }
-            auto parsed = wire::tcp<wire::Ipv6Family>(ip.value());
-            if (!parsed)
-            {
-                return parsed.status();
-            }
-            from = ip.value().source;
-            to = ip.value().destination;
-            fields = parsed.value().fields;
+            return ip ? ingest_ip<wire::Ipv6Family>(packet, ip.value(), now, source)
+                      : Result<IngressResult>{ip.status()};
         }
-        else
+        auto ip = wire::ipv4(packet);
+        return ip ? ingest_ip<wire::Ipv4Family>(packet, ip.value(), now, source) : Result<IngressResult>{ip.status()};
+    }
+
+private:
+    friend class ::ok::net::NativeTcpEthernetExecutor;
+
+    template <wire::AddressFamily Family, IssSource Source>
+    Result<IngressResult> ingest_ip(Bytes packet, const typename Family::Packet& ip, u64 now, Source& source)
+    {
+        if (auto status = command_time(now); !status)
         {
-            auto ip = wire::ipv4(packet);
-            if (!ip)
-            {
-                return ip.status();
-            }
-            auto parsed = wire::tcp(ip.value());
-            if (!parsed)
-            {
-                return parsed.status();
-            }
-            from = ip.value().source;
-            to = ip.value().destination;
-            fields = parsed.value().fields;
+            return status;
         }
+        const auto parsed = wire::tcp<Family>(ip);
+        if (!parsed)
+        {
+            return parsed.status();
+        }
+        return ingest_tcp(packet, ip.source, ip.destination, parsed.value(), now, source);
+    }
+
+    template <IssSource Source>
+    Result<IngressResult> ingest_tcp(
+        Bytes packet,
+        IpAddress from,
+        IpAddress to,
+        const wire::Tcp& segment,
+        u64 now,
+        Source& source
+    )
+    {
+        const auto& fields = segment.fields;
+        const auto receive = [&](Core& core) -> Result<Ingress>
+        {
+            if (auto status = core.check_ingress(packet, now); !status)
+            {
+                return status;
+            }
+            return core.ingress(from, to, segment, now);
+        };
         const Endpoint local{to, fields.destination_port}, peer{from, fields.source_port};
         if (!valid(local) || !valid(peer) || local.address.loopback() != peer.address.loopback())
         {
@@ -981,7 +999,7 @@ public:
             }
             const auto before = slot->core->snapshot();
             now_ = now;
-            auto received = slot->core->receive(packet, now);
+            auto received = receive(*slot->core);
             if (!received)
             {
                 return received.status();
@@ -1040,7 +1058,7 @@ public:
             release_core(slot);
             return opened;
         }
-        auto received = slot.core->receive(packet, now);
+        auto received = receive(*slot.core);
         if (!received || slot.core->snapshot().state != State::syn_received)
         {
             static_cast<void>(slot.core->abort());
@@ -1058,6 +1076,7 @@ public:
         return IngressResult{true, true, false};
     }
 
+public:
     Status tick(u64 now)
     {
         if (auto s = command_time(now); !s)
@@ -1122,7 +1141,17 @@ public:
                 return status;
             }
             const auto bytes = Bytes{packet.data(), sent.length};
-            auto delivered = ingest(bytes, now, iss);
+            auto ip = wire::ipv4(bytes);
+            if (!ip)
+            {
+                return ip.status();
+            }
+            auto segment = wire::tcp(ip.value());
+            if (!segment)
+            {
+                return segment.status();
+            }
+            auto delivered = ingest_tcp(bytes, ip.value().source, ip.value().destination, segment.value(), now, iss);
             if (!delivered)
             {
                 return delivered.status();
@@ -1139,16 +1168,6 @@ public:
 
             // The orphan may already have expired or yielded its slot.
             // A full backlog matched its listener and still retransmits.
-            auto ip = wire::ipv4(bytes);
-            if (!ip)
-            {
-                return ip.status();
-            }
-            auto segment = wire::tcp(ip.value());
-            if (!segment)
-            {
-                return segment.status();
-            }
             const auto fields = segment.value().fields;
             if (fields.flags & tcp_rst)
             {

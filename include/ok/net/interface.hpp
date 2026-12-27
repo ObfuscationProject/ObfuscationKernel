@@ -61,6 +61,10 @@ struct Received
     u8 protocol{};
     wire::Bytes packet{};
     bool multicast{};
+    // Only the matching family is populated. Views borrow the same frame.
+    wire::Ipv4Packet v4{};
+    wire::Ipv6Packet v6{};
+    wire::Icmp message{};
 };
 
 struct EchoReply
@@ -518,38 +522,59 @@ public:
             {
                 return;
             }
-            if (ip.value().protocol == wire::protocol_icmp || !unicast(ip.value().source)
-                || !local(ip.value().destination))
-            {
-                return;
-            }
-            send_error<wire::Ipv4Family>(
-                ip.value().destination,
-                ip.value().source,
-                wire::icmpv4::unreachable,
-                wire::icmpv4::port_unreachable,
-                received.packet
-            );
-            return;
+            auto checked = received;
+            checked.v4 = ip.value();
+            return unreachable_checked(checked);
         }
         auto ip = wire::ipv6(received.packet);
         if (!ip)
         {
             return;
         }
-        if (ip.value().protocol == wire::protocol_icmpv6 || wire::unspecified(ip.value().source))
+        auto checked = received;
+        checked.v6 = ip.value();
+        unreachable_checked(checked);
+    }
+
+private:
+    friend class NativeTcpEthernetExecutor;
+
+    void unreachable_checked(const Received& received)
+    {
+        if (received.multicast)
+        {
+            return;
+        }
+        if (received.family == Delivery::ipv4)
+        {
+            if (received.v4.protocol == wire::protocol_icmp || !unicast(received.v4.source)
+                || !local(received.v4.destination))
+            {
+                return;
+            }
+            send_error<wire::Ipv4Family>(
+                received.v4.destination,
+                received.v4.source,
+                wire::icmpv4::unreachable,
+                wire::icmpv4::port_unreachable,
+                received.packet
+            );
+            return;
+        }
+        if (received.v6.protocol == wire::protocol_icmpv6 || wire::unspecified(received.v6.source))
         {
             return;
         }
         send_error<wire::Ipv6Family>(
-            ip.value().destination,
-            ip.value().source,
+            received.v6.destination,
+            received.v6.source,
             wire::icmpv6::unreachable,
             wire::icmpv6::port_unreachable,
             received.packet
         );
     }
 
+public:
     // `frame` holds a network-layer packet of `length` bytes at offset 14.
     // Returns the frame length ready to transmit, or 0 when the packet is
     // held for neighbour resolution (or dropped by it, which is counted).
@@ -1128,6 +1153,8 @@ private:
             return dropped();
         }
         const wire::Bytes packet = payload.first(wire::be16(payload, 2));
+        Received received{Delivery::ipv4, ip.protocol, packet, group || broadcast};
+        received.v4 = ip;
         if (ip.protocol == wire::protocol_icmp)
         {
             auto message = wire::icmp<wire::Ipv4Family>(ip);
@@ -1135,6 +1162,7 @@ private:
             {
                 return dropped();
             }
+            received.message = message.value();
             const auto& m = message.value();
             if (m.type == wire::icmpv4::echo_request)
             {
@@ -1154,7 +1182,7 @@ private:
             }
         }
         add(stats_.delivered);
-        return {Delivery::ipv4, ip.protocol, packet, group || broadcast};
+        return received;
     }
 
     Received receive_ipv6(wire::Bytes payload, bool group)
@@ -1183,6 +1211,8 @@ private:
             return dropped();
         }
         const wire::Bytes packet = payload.first(40 + wire::be16(payload, 4));
+        Received received{Delivery::ipv6, ip.protocol, packet, multicast || group};
+        received.v6 = ip;
         if (ip.protocol == wire::protocol_icmpv6)
         {
             auto message = wire::icmp<wire::Ipv6Family>(ip);
@@ -1190,6 +1220,7 @@ private:
             {
                 return dropped();
             }
+            received.message = message.value();
             const auto& m = message.value();
             if (m.type >= wire::icmpv6::router_solicitation && m.type <= wire::icmpv6::neighbor_advertisement)
             {
@@ -1226,7 +1257,7 @@ private:
             return dropped();
         }
         add(stats_.delivered);
-        return {Delivery::ipv6, ip.protocol, packet, multicast || group};
+        return received;
     }
 
     void receive_nd(const wire::Ipv6Packet& ip, const wire::NdMessage& nd)

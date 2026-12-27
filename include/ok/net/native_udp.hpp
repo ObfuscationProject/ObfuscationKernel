@@ -253,6 +253,42 @@ public:
     }
 
 private:
+    friend class NativeTcpEthernetExecutor;
+
+    template <wire::AddressFamily Family>
+    Result<NativeUdpFrame> deliver_ip(const typename Family::Packet& ip)
+    {
+        if (auto state = status(); !state)
+        {
+            return state;
+        }
+        if constexpr (Family::version == 4)
+        {
+            if (!ip.ttl)
+            {
+                return drop();
+            }
+        }
+        else if (!ip.hop_limit)
+        {
+            return drop();
+        }
+        const auto udp = wire::udp<Family>(ip);
+        // The receive queue keeps the static profile's requirements: a checksum
+        // and no trailing bytes after the datagram.
+        if (!udp || !udp.value().checksum_present || udp.value().payload.size() > datagram_capacity
+            || wire::be16(ip.payload, 4) != ip.payload.size())
+        {
+            return drop();
+        }
+        auto queued = queue(ip.source, ip.destination, udp.value());
+        if (queued && queued.value().kind == NativeUdpFrameKind::unbound && dropped_frames_ != ~u64{0})
+        {
+            ++dropped_frames_;
+        }
+        return queued;
+    }
+
     struct Datagram
     {
         IpAddress source{};

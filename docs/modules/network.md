@@ -26,6 +26,9 @@ Layers:
 - Transports: `NativeUdpService` (datagram sockets of either family) and the
   TCP endpoint table (`tcp_transport.hpp`, `tcp_endpoints.hpp`);
   `NativeTcpEthernetExecutor` runs both over the interface from the kernel loop.
+  The executor passes borrowed IP and ICMP views down the receive path.
+  Endpoint lookup and the selected connection share a validated TCP view.
+  Independent raw packet calls still validate their input.
 - Sockets: `AF_INET` and `AF_INET6` datagram and stream sockets in the native
   and Linux personalities. A socket keeps its `socket()` family; IPv6 sockets
   are v6-only. Linux records go through `ok/abi/linux_udp_address.hpp`
