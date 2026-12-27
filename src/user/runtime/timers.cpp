@@ -457,6 +457,11 @@ constexpr u64 default_value(i32 id)
     return TimerCodec::Abi::profile.big_endian && TimerCodec::word == 8 ? value << 32 : value;
 }
 
+constexpr i32 next_timer_id(i32 id)
+{
+    return static_cast<i32>((static_cast<u32>(id) + 1u) & 0x7fffffffu);
+}
+
 i64 create_timer(Kernel& kernel, sched::ProcessControlBlock& process, const std::array<u64, 6>& a)
 {
     auto& space = process.resources().native_space;
@@ -498,9 +503,9 @@ i64 create_timer(Kernel& kernel, sched::ProcessControlBlock& process, const std:
     i32 id = timers->next_id;
     while (find_posix(timers, id))
     {
-        id = (id + 1) & 0x7fffffff;
+        id = next_timer_id(id);
     }
-    timers->next_id = (id + 1) & 0x7fffffff;
+    timers->next_id = next_timer_id(id);
     if (!a[1])
     {
         event.value = default_value(id);

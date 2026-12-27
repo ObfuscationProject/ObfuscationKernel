@@ -28,7 +28,8 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   (process-directed, as the kernel sees it) and `SIGEV_THREAD_ID` with a live
   thread of the caller. A NULL `sigevent` is `SIGALRM` with the timer id as
   `sival_int`. `timer_create` returns 0 and writes the id through its third
-  argument. Ids count up per process from 0 and wrap at `INT_MAX`; an id is
+  argument. Ids count up per process from 0. Allocation and collision
+  checks both advance from `INT_MAX` to 0, skipping live ids. An id is
   consumed even when the `sigevent` is then refused or the id cannot be copied
   out. `alarm` returns the old remainder, rounded, as an `unsigned int`.
   Eight POSIX timers per process; the next `timer_create` fails `EAGAIN`.

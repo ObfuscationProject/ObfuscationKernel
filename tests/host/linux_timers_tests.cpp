@@ -738,6 +738,22 @@ void cancel_shared_alarm(Kernel& kernel)
     retire(kernel, g);
 }
 
+void timer_id_wrap(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto* timers = native::acquire_timers(g.pid);
+    CHECK(timers);
+    constexpr i32 last = 0x7fffffff;
+    static_assert(native::next_timer_id(last) == 0);
+    timers->next_id = last;
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0);
+    expect(get(id_out, 4) == last && timers->next_id == 0);
+    timers->next_id = last; // Collide with the still-live last id.
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0);
+    expect(get(id_out, 4) == 0 && timers->next_id == 1);
+    retire(kernel, g);
+}
+
 void job_timer_dequeue(Kernel& kernel, bool flush)
 {
     const auto g = create(kernel);
@@ -1033,6 +1049,7 @@ int main()
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     itimer_real(kernel);
     posix_timers(kernel);
+    timer_id_wrap(kernel);
     secondary_dequeue(kernel);
     secondary_retry(kernel);
     stop_before_interrupt(kernel, false);
