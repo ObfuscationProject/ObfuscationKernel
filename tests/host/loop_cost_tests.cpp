@@ -45,7 +45,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         CHECK(++calls <= 128);
         f.pc = site + 2;
         f.registers[14] = number;
-        f.registers[9] = number == 35 ? info_address : 1;
+        f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
     }
     if (post)
@@ -360,6 +360,28 @@ void display_turn()
     release(kernel, pid);
 }
 
+void uptime()
+{
+    const auto pid = create(kernel);
+    calls = 0;
+    mock::now = 10'000'000'000 - quantum;
+    post = [] { number = 99; }; // sysinfo after clock_gettime
+    pass();
+    post = nullptr;
+    number = 228;
+    u64 seconds{};
+    std::memcpy(&seconds, mock::memory.data() + info_address - hw::user_begin, sizeof(seconds));
+    CHECK(calls == 2 && seconds == 10);
+    activate(kernel, pid, pid);
+    mock::now = 11'000'000'000;
+    bool complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_SYSINFO, {info_address}}, complete) == 0 && complete);
+    posix::SystemInfo info{};
+    std::memcpy(&info, mock::memory.data() + info_address - hw::user_begin, sizeof(info));
+    CHECK(info.uptime == 11);
+    release(kernel, pid);
+}
+
 void proc_snapshot()
 {
     const auto source = kernel_proc_source(kernel);
@@ -419,6 +441,7 @@ int main(int argc, char** argv)
         interrupt_return();
         proc_snapshot();
         display_turn();
+        uptime();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");
