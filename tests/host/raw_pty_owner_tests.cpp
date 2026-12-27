@@ -1021,6 +1021,22 @@ void multiplexed_terminal_semantics()
     CHECK(read.value().change.wakes & wake_master_read && !terminal->ldisc.echo_pending());
     CHECK(table.flush(slave, false, true).value().changed && !table.input_pending(master).value());
     CHECK(table.flush(master, false, true).value().changed && !terminal->ldisc.buffered());
+    // A write without room for its CR LF leaves a tab its exact erase.
+    static_cast<void>(table.write(slave, text("\r")));
+    static_cast<void>(drain(table, master));
+    CHECK(table.write(slave, std::span<const std::byte>{fill}.first(62)).value().bytes == 62);
+    CHECK(table.write(master, text("\t")).value().bytes == 1);
+    CHECK(table.write(slave, text("\n")).status().code() == StatusCode::would_block);
+    static_cast<void>(drain(table, master));
+    CHECK(table.write(master, text("\x7f")).value().bytes == 1 && drain(table, master) == "\b\b");
+    // A tab discarded unread moved nothing, so its erase takes back nothing.
+    for (const bool from_master : {false, true})
+    {
+        CHECK(table.write(master, text("\t")).value().bytes == 1);
+        CHECK(table.flush(from_master ? master : slave, from_master, !from_master).value().changed);
+        CHECK(table.write(master, text("\x7f")).value().bytes == 1 && !table.input_pending(master).value());
+        CHECK(!terminal->ldisc.buffered());
+    }
     // Last slave close: master drains then EIO with HUP; input and session stay (R18).
     CHECK(table.write(master, text("kept\n")) && table.write(slave, text("s")));
     static_cast<void>(drain(table, master));

@@ -632,6 +632,7 @@ struct PipeBuffer
     bool used{false};
     u16 readers{0};
     u16 writers{0};
+    u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
     bool shut{};
 
     struct Writer

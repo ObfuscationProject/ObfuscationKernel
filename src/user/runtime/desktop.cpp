@@ -30,8 +30,8 @@ DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& p
     {
         return {};
     }
-    const auto* description = kernel.scheduler().open_description(slot->description);
-    if (!description || !description->used || !description->references)
+    const auto* description = kernel.scheduler().referenced_description(slot->description);
+    if (!description)
     {
         return {};
     }
@@ -50,8 +50,8 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // epoll instance is wait.cpp's (nested_epoll_events).
 bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->desktop)
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->desktop)
     {
         return false;
     }
@@ -315,8 +315,7 @@ void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
     cancel_file_requests(kernel, pid);
     cancel_lock_waits(kernel, pid);
-    cancel_pipe_read(kernel, pid);
-    cancel_pipe_write(kernel, pid);
+    cancel_pipe_waits(kernel, pid);
     cancel_pty_waits(kernel, pid);
 }
 

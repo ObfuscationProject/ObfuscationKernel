@@ -239,6 +239,70 @@ struct Fixture
     }
 };
 
+// Hold the first completion until the owner of another detached entry
+// reuses its slot. A second batch must still cover every original ticket.
+void wake_cutoff()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto owner = f.scheduler.pin(pid);
+    f.run(pid);
+    CHECK(f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 7));
+    auto& hash = f.scheduler.wait_channels();
+    std::vector<u16> entries;
+    for (usize i = 1; i < WaitChannels::capacity(); ++i)
+    {
+        const auto slot = hash.insert(pipe_read, 7, ticket(i));
+        CHECK(slot != none);
+        entries.push_back(slot);
+    }
+    std::atomic<bool> held{}, resume{}, done{};
+    std::thread blocker(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{2};
+            TaskGuard guard{*owner.slot()};
+            held.store(true);
+            while (!resume.load())
+            {
+                std::this_thread::yield();
+            }
+        }
+    );
+    while (!held.load())
+    {
+        std::this_thread::yield();
+    }
+    std::thread waker(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 7);
+            done.store(true);
+        }
+    );
+    while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done.load())
+    {
+        std::this_thread::yield();
+    }
+    CHECK(f.linked(7) == WaitChannels::capacity() - WaitChannels::wake_batch);
+    CHECK(!hash.release(entries.front()));
+    CHECK(hash.insert(pipe_read, 7, ticket(1, 2)) == entries.front());
+    resume.store(true);
+    blocker.join();
+    waker.join();
+    CHECK(f.linked(7) == 1);
+    CHECK(hash.release(entries.front()));
+    for (usize i = 1; i < entries.size(); ++i)
+    {
+        CHECK(!hash.release(entries[i]));
+    }
+    f.scheduler.settle_wait_links(0);
+    CHECK(hash.claimed() == 0);
+    expect_clean_checks();
+}
+
 // A1 arms link the wait on its own channel; A2 completes and unlinks it. A
 // wait completed some other way (a timeout here) leaves its entry linked
 // until its owner runs: settle_wait_links at the dispatch, or the owner's
@@ -639,6 +703,7 @@ int main()
     hash_basics();
     hash_exhaustion();
     hash_batches();
+    wake_cutoff();
     scheduler_owner_unlink();
     scheduler_exhaustion();
     scheduler_poll_audit();

@@ -623,11 +623,10 @@ void clear_child_tid(Kernel& kernel, sched::ProcessControlBlock& process, sched:
 
 void clear_group_tids(Kernel& kernel, sched::ProcessControlBlock& process)
 {
-    usize live = 0;
-    live += process.live_count();
+    usize live = process.live_count();
     for (auto& thread : process.thread_records())
     {
-        if (thread.state != sched::ProcessState::exited)
+        if (kernel.scheduler().wait_snapshot(process, thread).live())
         {
             static_cast<void>(retire_robust(kernel, process, thread.tls, thread.tid));
             clear_child_tid(kernel, process, thread.tls, live-- > 1);

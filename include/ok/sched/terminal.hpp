@@ -58,6 +58,7 @@ struct TerminalJobFacts
 {
     bool is_ctty{}, has_foreground{}, in_foreground{};
     ProcessId pgrp{};
+    bool tostop{};
 };
 
 struct TerminalOutboxEntry

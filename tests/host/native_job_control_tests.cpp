@@ -758,16 +758,25 @@ void unpublished_indexes(Kernel& kernel)
         expect(other.object == object.value());
         other = {};
     };
-    check(
-        native::pipe_read_objects,
-        native::pipe_read_waits,
-        [&](auto object) { native::cancel_pipe_read(kernel, object); }
-    );
-    check(
-        native::pipe_write_objects,
-        native::pipe_write_waits,
-        [&](auto object) { native::cancel_pipe_write(kernel, object); }
-    );
+    // A pipe wait names its own slot. Another slot stays opaque even with its object.
+    const auto check_pipe = [&](auto& objects, auto cancel)
+    {
+        const auto object = objects.create();
+        CHECK(object);
+        auto& wait = *objects.resolve(object.value()).value();
+        wait.pid = pid;
+        wait.tid = pid;
+        wait.slot = thread.entry_stack.slot;
+        wait.ticket = {.owner = pid, .thread = pid, .generation = 1};
+        auto& other = native::pipe_slots[(thread.entry_stack.slot + 1) % native::pipe_slots.size()];
+        CHECK(!other.pid);
+        other.call.object = object.value();
+        cancel(object.value());
+        expect(other.call.object == object.value());
+        other.call = {};
+    };
+    check_pipe(native::pipe_read_objects, [&](auto object) { native::cancel_pipe_read(kernel, object); });
+    check_pipe(native::pipe_write_objects, [&](auto object) { native::cancel_pipe_write(kernel, object); });
     check(native::pty_wait_objects, native::pty_waits, [&](auto object) { native::cancel_pty_wait(kernel, object); });
     check(
         native::child_wait_objects,

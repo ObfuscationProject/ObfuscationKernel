@@ -110,6 +110,10 @@ public:
     constexpr Output process_output(const Termios& termios, std::span<const std::byte> in, std::span<std::byte> out)
     {
         Output result{};
+        // Echo still pending is written after this output, so the output starts
+        // where the written bytes left the cursor.
+        column_ = written_column_;
+        canon_column_ = written_canon_column_;
         while (result.consumed < in.size())
         {
             const int produced = output_char(
@@ -124,12 +128,12 @@ public:
             }
             ++result.consumed;
         }
-        // The owner flushes echo before program output (as n_tty_write does),
-        // so with no echo pending the output moved the written cursor too.
-        if (!echo_size_)
+        if (result.produced)
         {
-            sync_written_columns();
+            disturb_line();
         }
+        sync_written_columns();
+        rebase_columns();
         return result;
     }
 
@@ -172,6 +176,12 @@ public:
             settle_echo();
         }
         return total;
+    }
+
+    // Bytes that left here, echo perhaps among them, were discarded unread.
+    constexpr void output_discarded()
+    {
+        disturb_line();
     }
 
     [[nodiscard]] constexpr usize echo_pending() const
@@ -632,6 +642,7 @@ private:
         }
         if (used == ReadCapacity)
         {
+            disturb_line(); // Its echo stays.
             --read_head_;
             erase(read_[mask(read_head_)]);
             set_line_end(read_head_, false);
@@ -658,7 +669,8 @@ private:
     // the bytes the owner takes; echo that is discarded (ISIG flush) or
     // dropped (ring overflow) never moves the cursor. Each echo byte records
     // how it moves the columns so a partial take stays exact.
-    static constexpr u8 echo_plain = 0, echo_inert = 1, echo_home = 2, echo_set_canon = 4;
+    static constexpr u8 echo_plain = 0, echo_inert = 1, echo_home = 2, echo_tab_erase = 3, echo_move = 3,
+                        echo_set_canon = 4;
 
     // The column effect of one written echo byte (do_output_char, replayed).
     static constexpr void advance(u32& column, u32& canon, u8 value, u8 effect)
@@ -667,11 +679,11 @@ private:
         {
             canon = column;
         }
-        if ((effect & 3) == echo_inert)
+        if ((effect & echo_move) == echo_inert)
         {
             return;
         }
-        if ((effect & 3) == echo_home)
+        if ((effect & echo_move) == echo_home)
         {
             column = canon = 0;
             return;
@@ -717,12 +729,57 @@ private:
             --echo_size_;
             ++echo_discarded_;
             echo_rebase_ = true;
+            disturb_line();
+            if ((effect & echo_move) == echo_tab_erase)
+            {
+                return;
+            }
         }
         const usize slot = (echo_head_ + echo_size_) % EchoCapacity;
         echo_[slot] = std::byte{value};
         echo_effect_[slot] = effect;
         ++echo_size_;
         ++echo_written_;
+    }
+
+    // Called when the line's input no longer tells what its cells show:
+    // program output, lost echo, echo of a byte that is not in the input, or a
+    // control sent as itself. How far a tab moved is then unknown. The erase of
+    // a tab then takes back nothing: it must never reach cells that the tab
+    // did not move over. Erases still pending were computed before and go too.
+    constexpr void disturb_line()
+    {
+        if (line_disturbed_)
+        {
+            return; // No tab erase was queued since.
+        }
+        line_disturbed_ = true;
+        usize kept = 0;
+        for (usize index = 0; index < echo_size_; ++index)
+        {
+            const usize from = (echo_head_ + index) % EchoCapacity, to = (echo_head_ + kept) % EchoCapacity;
+            const auto byte = echo_[from];
+            const u8 effect = echo_effect_[from];
+            erase(echo_[from]);
+            echo_effect_[from] = 0;
+            if ((effect & echo_move) != echo_tab_erase)
+            {
+                echo_[to] = byte;
+                echo_effect_[to] = effect;
+                ++kept;
+            }
+        }
+        echo_size_ = kept;
+    }
+
+    // The line starts, or is echoed afresh, where the cursor is known.
+    constexpr void settle_line()
+    {
+        if (echo_rebase_)
+        {
+            rebase_columns();
+        }
+        line_disturbed_ = false;
     }
 
     // The owner took the oldest pending byte: it is written.
@@ -747,7 +804,7 @@ private:
         written_canon_column_ = canon_column_;
     }
 
-    // After dropped echo: the cursor once the remaining echo is written.
+    // The cursor once the pending echo is written after the written bytes.
     constexpr void rebase_columns()
     {
         column_ = written_column_;
@@ -810,6 +867,10 @@ private:
             push_echo(static_cast<u8>(value ^ 0x40));
             column_ += 2;
             return;
+        }
+        if (control(value) && value != '\t')
+        {
+            disturb_line(); // The terminal may move its cursor.
         }
         echo_raw(termios, value);
     }
@@ -926,9 +987,9 @@ private:
         {
             columns += canon_column_;
         }
-        for (u32 count = 8 - (columns & 7); count; --count)
+        for (u32 count = 8 - (columns & 7); count && !line_disturbed_; --count)
         {
-            push_echo('\b');
+            push_echo('\b', echo_tab_erase);
             if (column_)
             {
                 --column_;
@@ -1007,6 +1068,7 @@ private:
             {
                 if (kind == Kind::erase && !(local & lflag::echoe))
                 {
+                    disturb_line();
                     echo_char(termios, termios[Cc::erase]);
                 }
                 else if (last == '\t')
@@ -1075,6 +1137,10 @@ private:
         if (read_head_ - read_tail_ >= ReadCapacity)
         {
             return full(drop_when_full, result);
+        }
+        if (read_head_ == canon_head_)
+        {
+            settle_line();
         }
         const u32 local = termios.lflag;
         if (mode == Echo::line ? (local & (lflag::echo | lflag::echonl)) : mode != Echo::none && (local & lflag::echo))
@@ -1149,6 +1215,7 @@ private:
                 }
                 if (local & lflag::echo)
                 {
+                    disturb_line();
                     echo_char(termios, value);
                 }
                 return true;
@@ -1192,6 +1259,7 @@ private:
             {
                 echo_char(termios, value);
                 echo_raw(termios, '\n');
+                settle_line();
                 for (usize index = canon_head_; index != read_head_; ++index)
                 {
                     echo_char(termios, at(index));
@@ -1221,7 +1289,7 @@ private:
     usize echo_head_{}, echo_size_{};
     std::array<u8, EchoCapacity> echo_effect_{};
     u32 column_{}, canon_column_{}, written_column_{}, written_canon_column_{};
-    bool lnext_{}, output_stopped_{}, canon_mark_{}, echo_rebase_{};
+    bool lnext_{}, output_stopped_{}, canon_mark_{}, echo_rebase_{}, line_disturbed_{};
     u64 revision_{}, received_{}, echo_written_{};
     u32 echo_discarded_{}, overruns_{};
 };

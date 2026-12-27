@@ -2736,7 +2736,7 @@ private:
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->readable
-            || description->pipe != binding.pipe || !description->references)
+            || description->pipe != binding.pipe)
         {
             return false;
         }
@@ -2759,8 +2759,7 @@ private:
         if (!thread || !thread->syscall_pending || !description || !description->writable
             || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
                                                                            : description->pipe)
-                   != binding.pipe
-            || !description->references)
+                   != binding.pipe)
         {
             return false;
         }

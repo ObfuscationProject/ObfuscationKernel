@@ -1,4 +1,4 @@
-// Included in descriptions.cpp inside ok::sched. All operations are serialized.
+// Included in descriptions.cpp inside ok::sched. Endpoint ownership is under ofd_table.
 UnixAccept::UnixAccept(UnixAccept&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr))
     , resources_(std::exchange(other.resources_, nullptr))
@@ -110,6 +110,7 @@ Result<UnixEndpointHandle> SchedulerState::reserve_unix_endpoint()
 
 usize SchedulerState::unix_endpoint_count() const
 {
+    const OfdGuard table(ofd_table_);
     usize count{};
     for (const auto& endpoint : unix_endpoints_)
     {
@@ -161,7 +162,7 @@ Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool
         static_cast<void>(release_unix_endpoint(endpoint.value()));
         return description.status();
     }
-    const auto installed = install_reserved_descriptor(resources, slot, description.value(), close_on_exec);
+    const auto installed = install_endpoints(resources, {&slot, 1}, std::array{description.value()}, close_on_exec);
     if (!installed)
     {
         cancel_descriptor_slot(resources, slot);

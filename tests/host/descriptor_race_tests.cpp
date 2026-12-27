@@ -13,6 +13,7 @@
 // attempt keeping its input on a bad destination.
 #include "ok/fs/vfs.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/kernel_lock.hpp"
 #include "ok/user/unix_pathname_wait.hpp"
 #include "race_coverage.hpp"
 
@@ -28,6 +29,27 @@
 #if !defined(OK_HOSTED_LOCK_MODEL)
 #error "the descriptor races need the real spin locks"
 #endif
+
+namespace ok::sched
+{
+struct SchedulerIdentityTestAccess
+{
+    static OfdTableLock& table(SchedulerState& scheduler)
+    {
+        return scheduler.ofd_table_;
+    }
+
+    static PipeLock& pipe(SchedulerState& scheduler, u16 index)
+    {
+        return scheduler.pipe_locks_[index];
+    }
+
+    static void clear(SchedulerState& scheduler, ProcessControlBlock& process)
+    {
+        scheduler.clear_current(process);
+    }
+};
+} // namespace ok::sched
 
 using namespace ok;
 using namespace ok::sched;
@@ -231,6 +253,315 @@ struct Fixture
         return owned.files.entry(fd)->description;
     }
 };
+
+void shared_observers()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.process();
+    auto& files = f.resources(pid);
+    const auto pair = s.create_unix_socketpair(files);
+    CHECK(pair);
+    const auto [a, b] = pair.value();
+    const auto id = f.description(files, a);
+    auto* open = s.open_description(id);
+    const auto locked = [](smp::LockStat stat, auto work)
+    {
+        const auto before = smp::lock_stat_total(stat, false);
+        work();
+        CHECK(smp::lock_stat_total(stat, false) > before);
+    };
+    locked(smp::LockStat::ofd_table, [&] { CHECK(s.open_description_count() == f.baseline + 2); });
+    locked(smp::LockStat::ofd_table, [&] { CHECK(s.unix_endpoint_count() == 0); });
+    // Fork fails in preflight, before duplication can mask a missing lock.
+    open->references = ~usize{0};
+    locked(
+        smp::LockStat::ofd_table,
+        [&]
+        { locked(smp::LockStat::files, [&] { CHECK(s.fork_process(pid).status().code() == StatusCode::overflow); }); }
+    );
+    open->references = 1;
+
+    // A send waiting to retain its rights must still exclude fd replacement.
+    std::atomic<bool> done{};
+    std::thread sender;
+    {
+        const OfdTableLock::Guard guard(SchedulerIdentityTestAccess::table(s));
+        sender = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                const std::byte byte{42};
+                CHECK(s.send_unix_rights(files, b, {&byte, 1}, {&a, 1}));
+                done.store(true);
+            }
+        );
+        while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done.load())
+        {
+            std::this_thread::yield();
+        }
+        CHECK(!done.load() && !files.files_lock.lock().try_lock());
+    }
+    sender.join();
+    CHECK(s.close_descriptor(files, a));
+    CHECK(s.close_descriptor(files, b));
+    const auto other = f.process();
+    CHECK(s.activate_thread(other, other, 1));
+    locked(smp::LockStat::task, [&] { SchedulerIdentityTestAccess::clear(s, *s.find(pid)); });
+    CHECK(s.current_pid(1) == other);
+    s.put_prev(1);
+    expect_clean_checks();
+}
+
+// Stop a pin drop after detachment, inside the wake's first ticket lookup.
+// The peer's locked close must not make either channel available for reuse.
+void closing_channels(bool stream)
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& resources = f.resources(pid);
+    auto& scheduler = f.scheduler;
+    const auto create = [&]
+    { return stream ? scheduler.create_unix_socketpair(resources) : scheduler.create_pipe(resources); };
+    const auto files = smp::lock_stat_total(smp::LockStat::files, false);
+    auto pair = create();
+    CHECK(pair);
+    // Two reservations and a single publication of both slots.
+    CHECK(smp::lock_stat_total(smp::LockStat::files, false) - files == 3);
+    const auto fds = pair.value();
+    auto pin = scheduler.pin_descriptor(resources, fds[0], true);
+    const auto first = pin.get()->pipe;
+    const auto second = pin.get()->unix_write_pipe;
+    CHECK(scheduler.close_descriptor(resources, fds[0]));
+    f.run(pid);
+    auto wait = scheduler.register_current_wait(ThreadWaitReason::pipe_read, first);
+    CHECK(wait);
+    auto owner = scheduler.pin(pid);
+    std::atomic<bool> held{}, resume{}, done{};
+    std::thread blocker(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{2};
+            TaskGuard guard{*owner.slot()};
+            held.store(true);
+            while (!resume.load())
+            {
+                std::this_thread::yield();
+            }
+        }
+    );
+    while (!held.load())
+    {
+        std::this_thread::yield();
+    }
+    const FreePaths free_paths;
+    std::thread release(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            CHECK(pin.reset());
+            done.store(true);
+        }
+    );
+    while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done.load())
+    {
+        std::this_thread::yield();
+    }
+    CHECK(!done.load());
+    {
+        const smp::BklGuard guard;
+        CHECK(scheduler.close_descriptor(resources, fds[1]));
+    }
+    auto next = create();
+    CHECK(next);
+    const auto* fresh = scheduler.open_description(f.description(resources, next.value()[0]));
+    CHECK(
+        fresh->pipe != first
+        && (!stream || (fresh->pipe != second && fresh->unix_write_pipe != second && fresh->unix_write_pipe != first))
+    );
+    resume.store(true);
+    blocker.join();
+    release.join();
+    CHECK(!scheduler.pipe_readiness(first) && (!stream || !scheduler.pipe_readiness(second)));
+    CHECK(scheduler.pipe_readiness(fresh->pipe).value().writers);
+    CHECK(!scheduler.wait_pending(wait.value()));
+    auto reused = create();
+    CHECK(reused);
+    CHECK(scheduler.open_description(f.description(resources, reused.value()[0]))->pipe == first);
+    for (const auto pair : {next.value(), reused.value()})
+    {
+        for (const auto fd : pair)
+        {
+            CHECK(scheduler.close_descriptor(resources, fd));
+        }
+    }
+    CHECK(scheduler.open_description_count() == f.baseline);
+    expect_clean_checks();
+}
+
+// The last external root of a self-reference can be a continuation pin.
+// Each round stops the collector inside its scan, once it counted the pin,
+// and drops the pin as the scan ends.
+void collect_last_root()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    auto& resources = f.resources(f.process());
+    const FreePaths free_paths;
+    constexpr usize rounds = 2000;
+    const auto spins = [](smp::CpuId cpu)
+    {
+        while (!(smp::cpu_mode(cpu) & smp::cpu_mode_spinning))
+        {
+            std::this_thread::yield();
+        }
+    };
+    std::optional<PinnedDescription> pin;
+    Barrier phase{3};
+    std::thread collector(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                phase.arrive_and_wait();
+                CHECK(scheduler.collect_unix_rights());
+                phase.arrive_and_wait();
+            }
+        }
+    );
+    std::thread owner(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{2};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                phase.arrive_and_wait();
+                spins(1);
+                CHECK(pin->reset());
+                phase.arrive_and_wait();
+            }
+        }
+    );
+    for (usize i = 0; i < rounds; ++i)
+    {
+        const auto pair = scheduler.create_unix_socketpair(resources);
+        CHECK(pair);
+        const auto [a, b] = pair.value();
+        pin.emplace(scheduler.pin_descriptor(resources, a, true));
+        const auto rights = pin->get()->pipe;
+        const auto outgoing = pin->get()->unix_write_pipe;
+        const std::byte byte{1};
+        CHECK(scheduler.send_unix_rights(resources, b, {&byte, 1}, {&a, 1}));
+        CHECK(scheduler.close_descriptor(resources, a));
+        if (!i)
+        {
+            // Claim and final scan. No third hold to turn collection off.
+            const auto before = smp::lock_stat_total(smp::LockStat::ofd_table, false);
+            CHECK(scheduler.collect_unix_rights());
+            CHECK(smp::lock_stat_total(smp::LockStat::ofd_table, false) - before <= 2);
+            CHECK(!pin->release_unless_last());
+        }
+        {
+            const PipeLock::Guard scan(SchedulerIdentityTestAccess::pipe(scheduler, rights));
+            phase.arrive_and_wait();
+            spins(1);
+            spins(2);
+        }
+        phase.arrive_and_wait();
+        std::byte out{};
+        const auto eof = scheduler.read_pipe(outgoing, {&out, 1}, true);
+        CHECK(eof && !eof.value());
+        CHECK(scheduler.close_descriptor(resources, b));
+        CHECK(scheduler.open_description_count() == f.baseline);
+    }
+    collector.join();
+    owner.join();
+    expect_clean_checks();
+}
+
+// While the parent changes the group, the job check must wait with tty
+// held. Revocation must consult even an unrelated wait under its task lock.
+void console_observation()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    auto init = s.create_init_process(arch::configured_arch_operations().make_user_context({0x400000, 0x800000}));
+    CHECK(init);
+    f.thread(1).native_active = true;
+    CHECK(s.set_runnable(1));
+    CHECK(s.activate_thread(1, 1));
+    const auto login = s.fork_process(1);
+    CHECK(login);
+    auto epoch = s.claim_console(login.value());
+    CHECK(epoch);
+    CHECK(s.create_session(login.value()));
+    CHECK(s.acquire_terminal(console_terminal_ref, *s.find(login.value()), true, AcquireMode::ioctl));
+    auto child = s.fork_process(login.value());
+    CHECK(child);
+    auto id = child.value();
+    s.console_terminal().termios.lflag |= tty::lflag::tostop;
+    CHECK(s.terminal_job_facts(id, console_terminal_ref).in_foreground);
+    std::atomic<bool> done{};
+    TerminalJobFacts facts{};
+    std::thread observer;
+    {
+        const TaskTableLock::Guard table(s.task_table_lock());
+        observer = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                facts = s.terminal_job_facts(id, console_terminal_ref);
+                done.store(true);
+            }
+        );
+        while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done.load())
+        {
+            std::this_thread::yield();
+        }
+        CHECK(!done.load());
+        CHECK(s.set_process_group(login.value(), id, id));
+    }
+    observer.join();
+    CHECK(facts.is_ctty && facts.tostop && !facts.in_foreground && facts.pgrp == id);
+
+    const auto unrelated = f.process();
+    CHECK(s.activate_thread(unrelated, unrelated));
+    auto pipe = s.register_current_wait(ThreadWaitReason::pipe_write, epoch.value());
+    CHECK(pipe);
+    s.put_prev(0);
+    f.thread(id).native_active = true;
+    CHECK(s.activate_thread(id, id));
+    auto wait = s.register_current_wait(ThreadWaitReason::console_read, epoch.value());
+    CHECK(wait);
+    s.put_prev(0);
+    auto owner = s.pin(unrelated);
+    done.store(false);
+    {
+        TaskGuard guard{*owner.slot()};
+        observer = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                s.abort_console_input();
+                done.store(true);
+            }
+        );
+        while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done.load())
+        {
+            std::this_thread::yield();
+        }
+        CHECK(!done.load());
+    }
+    observer.join();
+    CHECK(s.wait_pending(pipe.value()));
+    CHECK(f.thread(id).wait_registration.completion() == WaitCompletion::cancelled);
+    expect_clean_checks();
+}
 
 // close vs pinned read (spec 3.6): one CPU pins the read end of a pipe (as a
 // thread of a multi-threaded process does) and reads it, another closes that
@@ -1563,6 +1894,11 @@ int main()
     detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();
+    shared_observers();
+    console_observation();
+    closing_channels(false);
+    closing_channels(true);
+    collect_last_root();
     close_versus_pinned_read();
     close_versus_pin_drop();
     two_thread_openat();

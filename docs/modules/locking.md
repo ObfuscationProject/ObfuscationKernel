@@ -68,6 +68,7 @@ has them all.
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
+| 19 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and the echo around it. Input only tries it, and no user page is resolved inside it (`tty.md`) |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
@@ -87,7 +88,7 @@ has them all.
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
-| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -146,10 +147,12 @@ ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
-state, placement, class, ticket, channel and result. A completed ticket
-retains its channel for descriptor binding. Pruning uses the stored process
-lifecycle and the owner's slot and state. UDP scans keep `net_service` for
-socket ownership and take this snapshot for scheduler state.
+identity, state, placement, class, ticket, channel and result. A completed
+ticket retains its channel for descriptor binding. Console revocation
+completes only the sampled ticket. Thread timers check the sampled TID and
+liveness. Pruning checks the stored process lifecycle and the owner's slot,
+TID and state. UDP scans keep `net_service` for socket ownership and take
+this snapshot for scheduler state.
 
 `observe_wait` asks the same snapshot about one ticket and channel. Fields
 read one by one can show a wait that was completed in between as a
@@ -161,6 +164,21 @@ under construction and records its class at park. `probe_wait` checks the
 ticket and chooses the current placement under the same task lock. It queues
 a parked waiter or leaves the probe for the armed owner's `put_prev` and
 kicks a remote owner after unlocking.
+
+**Pipe and UNIX stream waits.** Each entry stack slot publishes a handle,
+direction, channel and ticket together. The atomic pid is a scan hint.
+Only the owner or its quiescer uses the mutable request, original description
+pin and restart binding. A waker needs only the scheduler ticket. The signal
+audit uses the recorded class. The owner checks readiness and the origin
+under the signal gate before interrupting a call.
+
+CPU 0 prunes before taking the BKL. It takes `task_table`, the publication
+lock and one `task` snapshot in that order. A live owner on another CPU may
+be rearming and keeps its record. A replacement thread in the same slot
+cannot keep a departed owner's pin alive. Exit and exec detach quiesced
+owners by identity. The publication lock never nests with a wait bucket.
+Detach precedes ticket completion, dropping the pin and freeing the object,
+all outside the scan locks.
 
 **Signal interruption.** Generation uses signal state and a wait snapshot
 to probe a ticket. Parent notification can hold `task_table` here, so
@@ -374,7 +392,9 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a descriptor that is not a concurrent-I/O regular file for `file_io`;
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;
-   - a call in progress or a console descriptor;
+   - a call in progress outside the retained pipe and UNIX stream path,
+     console operations other than ordinary write and writev, or a
+     background terminal call requiring job control;
    - a display, input or seat descriptor (seat0's lease, buffers, present
      and input queues are BKL state; `docs/modules/display-input.md`);
      a module file never bails out (`module-files.md`);
@@ -440,5 +460,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
-| `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
+| `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, singleton checks against a held task lock, two writers on the console, a key during a write and at its end, and a writer waiting for a page |
+| `scripts/test_wait_hash.py` | Wait channels: insert against wake, owner release, and the cutoff of a wake |
+| `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls, pipe retirement during a wake, and the rights collector against the last pin |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

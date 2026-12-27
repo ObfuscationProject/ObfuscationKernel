@@ -305,8 +305,8 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     auto& channels = scan.channels;
     auto& count = scan.count;
     auto& unwatched = scan.unwatched;
-    const auto* description = scheduler.open_description(id);
-    if (!description || !description->references)
+    const auto* description = scheduler.referenced_description(id);
+    if (!description)
     {
         return;
     }
@@ -461,8 +461,8 @@ usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
 u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 {
     const auto id = wait.descriptions[index];
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description)
     {
         return u64{1} << 32;
     }
@@ -597,8 +597,8 @@ Result<usize> arm_poll(
 template <posix::ReadinessPolicy Policy>
 Result<posix::DescriptorReadiness> retained_description_readiness(Kernel& kernel, u16 id, posix::ReadyEvents requested)
 {
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description)
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
     }
@@ -624,8 +624,8 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id);
 // (nested_epoll_events), the others by desktop.cpp.
 bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references || !description->desktop)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description || !description->desktop)
     {
         return false;
     }
@@ -2309,8 +2309,14 @@ bool poll_wake_owed(Kernel& kernel, const PollWait& wait)
 void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
 {
     auto* thread = kernel.scheduler().current_thread();
-    auto* process = kernel.scheduler().find(chosen.pid);
-    if (!thread || !process || thread->tid != chosen.tid || thread->owner != chosen.pid)
+    const auto* process = kernel.scheduler().find(chosen.pid);
+    if (!thread || !process)
+    {
+        return;
+    }
+    const auto observed = kernel.scheduler().wait_snapshot(*process, *thread);
+    if (observed.tid != chosen.tid || observed.state != sched::ProcessState::blocked
+        || observed.reason != sched::ThreadWaitReason::poll || !observed.active)
     {
         return;
     }
@@ -2321,9 +2327,7 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
     }
     auto resolved = poll_objects.resolve(object);
     if (!resolved
-        || kernel.scheduler()
-                   .observe_wait(*process, *thread, resolved.value()->ticket, sched::ThreadWaitReason::poll, 0)
-               != sched::WaitCompletion::none)
+        || observed.observe(resolved.value()->ticket, sched::ThreadWaitReason::poll, 0) != sched::WaitCompletion::none)
     {
         return;
     }

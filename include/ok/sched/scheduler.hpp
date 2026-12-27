@@ -589,6 +589,7 @@ public:
 
     [[nodiscard]] usize live_count() const
     {
+        const auto hold = observe_threads();
         return live_threads().size();
     }
 
@@ -707,6 +708,18 @@ private:
     u64 accounted_cpu_time_ticks_{0};
     smp::CpuId last_cpu_{0};
     ProcessCpuAccounting cpu_accounting_{ProcessCpuAccounting::accounted};
+    // Table PCBs keep their slot for life. Standalone models have no slot.
+    TaskLock* task_lock_{};
+
+    [[nodiscard]] std::optional<TaskLock::Guard> observe_threads() const
+    {
+        if (task_lock_ && !task_lock_->owned_by_current_cpu())
+        {
+            return std::optional<TaskLock::Guard>{std::in_place, *task_lock_};
+        }
+        return std::nullopt;
+    }
+
     u16 process_slot_{invalid_thread_index};
     std::array<ThreadControlBlock, max_threads_per_process> threads_{};
 };
@@ -926,10 +939,7 @@ public:
 
     // Drops the pin now; its release status (for a last release) is returned.
     Status reset();
-    // Drops the pin unless its reference is the description's last (a sibling
-    // closed the slot meanwhile): true when the pin is gone, false when it
-    // still holds that reference, for a reset(). (Since WP7a a reset() may
-    // run the last release without the kernel lock.)
+    // The last external reference needs reset() for teardown or rights collection.
     [[nodiscard]] bool release_unless_last();
 
 private:
@@ -995,7 +1005,7 @@ public:
         {
             return Status::not_found("process not found");
         }
-        if (process->state() == ProcessState::exited || process->state() == ProcessState::zombie)
+        if (process->departed())
         {
             return Status::invalid_argument("cannot create a thread for an exited process");
         }
@@ -1099,6 +1109,8 @@ public:
 
     [[nodiscard]] OpenFileDescription* open_description(u16 id);
     [[nodiscard]] const OpenFileDescription* open_description(u16 id) const;
+    // Callers retain the descriptor or a pin. Other owners change the count.
+    [[nodiscard]] const OpenFileDescription* referenced_description(u16 id) const;
     // The position lock of a description in this table; null for any other.
     [[nodiscard]] DescriptionPositionLock* position_lock(const OpenFileDescription* description);
     // The process whose resources these are; 0 for the boot resources.
@@ -1380,9 +1392,8 @@ public:
     Status release_description(u16 id);
     // Drops one reference of `id` only when it is not the last one (the
     // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would be the last, which the caller then runs through
-    // the pin's reset() (WP6 left that release to the kernel lock; since WP7a
-    // it needs none).
+    // when a release would drop the last external root. The caller then uses
+    // the pin's reset() so queued rights can be collected.
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
@@ -1978,6 +1989,7 @@ public:
         bool active{};
         bool probed{};
         u32 continue_generation{};
+        ThreadId tid{};
 
         [[nodiscard]] bool runnable() const
         {
@@ -2375,7 +2387,7 @@ private:
     void release_resources(ProcessResources& resources);
     Status consume_resources(ProcessResources& resources);
     void record_resource_failure(Status status, i32 fd, u16 description, usize mount_id, bool cwd);
-    void clear_current(ProcessId pid);
+    void clear_current(ProcessControlBlock& process);
     Status reparent_children_on_exit(ProcessId pid);
     Status finish_process(ProcessId pid, i32 code, u8 signal);
     void wake_job_waiters(const ProcessControlBlock& process);
@@ -2420,13 +2432,19 @@ private:
     [[nodiscard]] bool canonical_unix_description(u16 id) const;
     [[nodiscard]] usize unix_read_count(u16 pipe, usize requested, u16& record) const;
     Status release_unix_record(UnixRightsRecord record);
-    Status retire_pipe(u16 pipe);
+    Status finish_pipe_close(u16 pipe);
     void consume_unix_bytes(u16 pipe, usize count, u16 record);
     // Under the pipe lock: consumes the bytes and returns the rights record
     // they completed, detached, for release after the lock is dropped.
     UnixRightsRecord consume_unix_bytes_locked(u16 pipe, usize count, u16 record);
     // Claims unused pipe buffers (under ofd_table, each reset under its lock).
     Status claim_pipes(std::span<u16> claimed);
+    Status install_endpoints(
+        ProcessResources& resources,
+        std::span<DescriptorSlot> slots,
+        std::span<const u16> descriptions,
+        bool close_on_exec
+    );
     // Gives back a claimed buffer no description counts yet.
     void unclaim_pipe(u16 pipe);
     Result<usize> commit_unix_receive(UnixReceive& receive);
@@ -2557,7 +2575,7 @@ private:
     SchedulingMode mode_{SchedulingMode::round_robin};
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
-    TaskTableLock task_table_{};
+    mutable TaskTableLock task_table_{};
     std::array<ProcessSlot, max_processes> slots_{};
     usize next_slot_{};
     friend struct SchedulerIdentityTestAccess;

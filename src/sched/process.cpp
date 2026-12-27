@@ -337,6 +337,7 @@ ThreadControlBlock* ProcessControlBlock::main_thread()
 
 ProcessState ProcessControlBlock::derived_state() const
 {
+    const auto hold = observe_threads();
     if (state_ == TaskState::created || state_ == TaskState::zombie || state_ == TaskState::exited)
     {
         return state_;

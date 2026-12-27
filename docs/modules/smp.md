@@ -441,22 +441,31 @@ and never took the lock. The family lines count every dispatched syscall,
 and every copy-on-write fault, as free, held or a bail-out (a call of an
 unlocked row that a runtime check sent to the lock: a descriptor that is not
 an ext4 file, a caller with sibling threads for an address-space change,
-another thread's affinity); `bail_outs` is their total. Since WP7a the I/O
-families (`fd vfs pipe unix tty net poll`) and getrandom are unlocked rows
-too: a newly trapped call of them runs free when its caller has no sibling
-thread, no call in progress and no console descriptor (otherwise a
-bail-out), and a free handler that reaches work still under the lock before
-any side effect (signal generation of a background terminal call, another
-process's terminal association, a module's syscall handler, a namespace
-held by a mount) asks for the whole call to run again under it
-(`smp::request_locked_retry`, a bail-out). A continuation of such a call (a
-pipe or PTY wait's resume) runs under the lock and counts as a bail-out of
-its family. Cancellation looks up the owner's entry-stack lease and checks
-the published PID and TID before reading the indexed wait object. Origin
-retirement checks the binding in that lease alone. Exec revokes only the
-leases saved from the old image before the scheduler collapsed the group.
+another thread's affinity). `bail_outs` is their total. A fresh I/O trap
+normally runs free for a single-threaded caller with no outstanding call.
+A free handler that needs serialized state before any side effect asks for
+a locked retry (`smp::request_locked_retry`). Examples include background
+terminal signals, another process's terminal association and a namespace
+held by a mount.
 
-Socket calls, their waits, the UDP and TCP services and the link
+Previously the step took the lock to classify a blocking pipe wait and
+sent its pending frame through locked dispatch on every resume. The latter
+counted as a bail-out even after a normal readiness wake. The owner now
+parks, resumes and rearms from the retained description without the kernel
+lock. This includes UNIX stream transfers and caught signals. Scalar
+socketpair transfers and stream resumes count as `unix` even when the
+description uses two pipe rings. Fresh vectored transfers count as `fd`.
+Console write and writev also run free. PTY wait resumes, other console
+operations and process-wide signal actions can still take the lock.
+
+Cancellation of a PTY, poll or child wait looks up the owner's entry-stack
+lease and checks the published PID and TID before reading the indexed wait
+object. A pipe wait is cancelled through its slot under the publication lock
+([locking](locking.md)). Origin retirement checks the binding in the owner's
+lease alone. Exec revokes only the leases saved from the old image before the
+scheduler collapsed the group.
+
+UDP and TCP calls, their waits, the network services and the link
 poller hold the network service gate (`include/ok/net/service_gate.hpp`,
 class B rank `net_service` 13) instead of the lock; bottom halves run
 without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
@@ -639,8 +648,8 @@ The step and most syscalls run without the kernel lock
   - the timer family and `clock_settime`;
   - module, mount, reboot and power calls;
   - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
-    mapping, a call in progress, a console descriptor, a signal mask for
-    ppoll or pselect6.
+    mapping, continuations outside the free paths, console operations other
+    than ordinary output, a signal mask for ppoll or pselect6.
 - **Under one global gate or lock:**
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with
