@@ -390,10 +390,12 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     }
     // A thread names its process's limits by its own number.
     auto& scheduler = kernel.scheduler();
-    auto sibling = scheduler.create_thread(pid, {});
+    auto sibling = scheduler.create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 8192}));
     CHECK(sibling && sibling.value() != pid);
     CHECK(raw(O::prlimit64, {sibling.value(), files, 0, out}) == 0 && got(8, false) == 64);
     CHECK(raw(O::prlimit64, {~u64{0}, files, 0, out}) == -3);
+    CHECK(scheduler.exit_thread(pid, sibling.value(), 0));
+    CHECK(raw(O::prlimit64, {sibling.value() + 1, files, 0, out}) == -3);
     CHECK(set(3, 8u << 20, most) == 0);
     std::printf("PASS Linux resource limits %s: numbers, layouts, rules, open files, fork\n", Codec::profile.name);
 }

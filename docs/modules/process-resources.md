@@ -100,8 +100,9 @@ The main stack starts with the 16 pages exec gives it and grows down when a
 thread, or a kernel copy for one, touches an address below it. One step adds 16
 pages, or only what the touch needs where a limit has no room for more. The stack may reach `RLIMIT_STACK` below its end, and at most an
 eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free
-between it and the next mapping below. `mmap` without a fixed address and the
-program break stay out of that room. A touch the stack cannot grow to is the
+between it and the next mapping below. `mmap` without an address and the
+program break stay out of that room; an address `mmap` may choose to ignore is
+taken unless it lies in the stack or that gap. A touch the stack cannot grow to is the
 ordinary fault (`SIGSEGV`, or `EFAULT` from a system call), and so is one below
 a stack whose lowest page lost its access. The stack never shrinks. Stacks a
 program maps for its own threads do not grow. As on Linux, exec takes argument

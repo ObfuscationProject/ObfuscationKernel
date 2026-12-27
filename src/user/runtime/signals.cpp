@@ -1046,6 +1046,8 @@ bool private_signal_can_enter(const sched::ProcessControlBlock& process, const h
         return false;
     }
 #endif
+    // A sibling's fault may grow the stack, which replaces the records.
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
     for (const auto& page : process.resources().native_pages)
     {
         if (frame.pc >= page.virtual_address && frame.pc - page.virtual_address < hw::page_size)
@@ -1063,6 +1065,7 @@ bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& add
     // Validate the complete code extent and its retained ownership. User VM
     // mutation cannot replace/unmap/protect this reserved page in the fixture.
     const hw::PageMapping* mapping = nullptr;
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
     for (const auto& page : process.resources().native_pages)
     {
         if (page.virtual_address == private_signal_code_address)
@@ -1386,6 +1389,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 #if defined(__arm__)
                 const u64 restorer_pc = staged.registers[14] & ~u64{1};
                 bool executable = false;
+                const sched::AddressSpaceGate::Hold hold(process.resources().mm);
                 for (const auto& page : process.resources().native_pages)
                     if (restorer_pc >= page.virtual_address && restorer_pc - page.virtual_address < hw::page_size)
                         executable = (page.flags & hw::page_execute) != 0;

@@ -1490,6 +1490,12 @@ Status retire_then_install(
         runtime_failure = retired;
         return retired;
     }
+    // The old image's module file mappings close (module-files.md row 15) while
+    // no space is published: closing clears their translations by address.
+    if (auto status = module_mappings.detach(&resources); !status && runtime_failure)
+    {
+        runtime_failure = status;
+    }
     const auto installed = install_image();
     if (!installed)
     {
@@ -2183,11 +2189,6 @@ i64 exec_image(
     }
     std::array<char, sched::max_command_line> command_line;
     process->set_command(command.view(), arguments.command_line(command_line));
-    // The old image's module file mappings close (module-files.md row 15).
-    if (auto status = module_mappings.detach(&process->resources()); !status && runtime_failure)
-    {
-        runtime_failure = status;
-    }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))

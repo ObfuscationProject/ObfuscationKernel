@@ -726,6 +726,14 @@ void check_stack_growth()
     CHECK(native::native_munmap(r, neighbour, hw::page_size));
     CHECK(native::native_mprotect(r, r.stack_begin, hw::page_size, 0) && !touch(r.stack_begin - 1));
     CHECK(native::native_mprotect(r, r.stack_begin, hw::page_size, 3));
+    // A hint into the stack or its gap is not taken; below the gap it is.
+    const uptr guarded = r.stack_begin - native::stack_gap;
+    const auto moved = fixture.map(2 * hw::page_size, guarded - hw::page_size);
+    CHECK(
+        moved && moved.value() < guarded - hw::page_size && native::native_munmap(r, moved.value(), 2 * hw::page_size)
+    );
+    CHECK(fixture.map(hw::page_size, guarded - hw::page_size).value() == guarded - hw::page_size);
+    CHECK(native::native_munmap(r, guarded - hw::page_size, hw::page_size));
     // Mappings without an address stay out of the room it may grow into.
     r.limits.stack.current = 0x1000000;
     const uptr room = native::stack_floor(r) - native::stack_gap, lowest = hw::user_begin + 0x1000000;
@@ -2198,6 +2206,7 @@ namespace mock
 {
 usize remaps{};
 usize protects{};
+uptr device_clear_root{};
 bool fail_remap{};
 } // namespace mock
 
@@ -2244,11 +2253,52 @@ Status insert_device_page(const AddressSpace&, const PageMapping&)
     return Status::unsupported("driver-backed pages are not modeled by the VM mock");
 }
 
-Result<usize> clear_device_pages(const AddressSpace&, uptr, usize)
+Result<usize> clear_device_pages(const AddressSpace& space, uptr, usize)
 {
+    mock::device_clear_root = space.root;
     return usize{0};
 }
 } // namespace ok::arch::execution
+
+// Exec closes the old image's module file mappings before the new space is
+// published: clearing their pages by address must not meet the new image's.
+void check_exec_closes_module_mappings()
+{
+    Fixture fixture;
+
+    struct Operations final : ModuleFileOperations
+    {
+        void release(ModuleFile&) override
+        {
+        }
+    } operations;
+
+    ModuleFile file{};
+    file.operations = &operations;
+    const uptr address = hw::user_begin + 0x2000000;
+    CHECK(native::module_mappings.add(&fixture.resources, address, 2, &file, &file, 0, hw::page_read));
+    auto old = native::ImageRetirementReservation::reserve();
+    CHECK(old);
+    auto image = modeled_image();
+    mock::device_clear_root = ~uptr{0};
+    usize areas = 1;
+    // The file is no open one of the table: only its reference is refused.
+    CHECK(
+        native::retire_then_install(
+            fixture.resources,
+            image,
+            old.value(),
+            [&]
+            {
+                areas = native::module_mappings.statistics().areas;
+                return Status::fault("modeled end");
+            }
+        ).code()
+        == StatusCode::fault
+    );
+    CHECK(!areas && !mock::device_clear_root);
+    native::runtime_failure = Status::success();
+}
 
 struct ForkOwner
 {
@@ -2763,6 +2813,7 @@ int main(int argc, char**)
     check_mremap_anonymous();
     check_resizable_unsealed_shared_file();
 #ifdef OK_NATIVE_COW_FORK
+    check_exec_closes_module_mappings();
     check_copy_on_write_fork();
     check_withheld_range_is_bounded();
     check_fault_resume_after_change();

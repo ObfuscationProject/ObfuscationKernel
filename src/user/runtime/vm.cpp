@@ -1172,6 +1172,13 @@ uptr first_fit(const sched::ProcessResources& resources, usize size)
     return 0;
 }
 
+// Whether a mapping there would stand in the main stack or the gap below it. A
+// hint into them is not taken, as on Linux; MAP_FIXED is.
+bool meets_stack(const sched::ProcessResources& resources, uptr address, usize size)
+{
+    return address < resources.stack_end && address + size > resources.stack_begin - stack_gap;
+}
+
 usize area_permissions(const Pages& pages, const hw::PageMapping& page)
 {
     return memory::page_user | intended_access(page)
@@ -1712,7 +1719,7 @@ Result<uptr> native_mmap(
         {
             return Status::denied("private signal return page is reserved");
         }
-        if (!fixed && (hint == 0 || !available(address)))
+        if (!fixed && (hint == 0 || !available(address) || meets_stack(resources, address, size)))
         {
             // Keep ordinary allocations away from the conventional ELF base. A
             // hint remains optional: occupied/invalid hints use the same first fit.
@@ -2029,7 +2036,7 @@ Result<uptr> native_mmap_module(
             return Status::busy("the fixed range was mapped again meanwhile");
         }
     }
-    else if (hint == 0 || !available(address))
+    else if (hint == 0 || !available(address) || meets_stack(resources, address, size))
     {
         address = first_fit(resources, size);
         if (!address || !available(address))
