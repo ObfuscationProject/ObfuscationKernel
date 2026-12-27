@@ -11,7 +11,7 @@
  * Event and array strides are fixed for this interface.
  *
  * Short sizes in bytes: CONNECT 16, CREATE_WINDOW 32 or 40, SET_SCREEN 28,
- * FRAME_DONE 12, GET_BUDGET 8 or 12, GET_OUTPUT 20 or 36, GET_TOPLEVEL
+ * FRAME_DONE 12, GET_BUDGET 8, 12 or 16, GET_OUTPUT 20 or 36, GET_TOPLEVEL
  * 24 or 280, GET_DESKTOPS 8 plus whole entries (ENOSPC if too few).
  * All other requests require at least the declared record.
  *
@@ -230,14 +230,19 @@ struct ok_window_set
 
 /* GET_BUDGET: four-byte pixels per picture, before edge and slot limits.
  * A snapshot, no reservation. CREATE_BUFFER returns EOVERFLOW
- * above max_pixels. ENOSPC reports competing charges or occupied slots. */
+ * above max_pixels for ordinary pictures. ENOSPC reports competing charges or occupied slots. */
 struct ok_window_budget
 {
     uint32_t size;
     uint32_t max_pixels;       /* permanent ceiling for two equal pictures */
     uint32_t available_pixels; /* one more picture now */
     uint32_t pair_pixels;      /* each of two more equal pictures now */
+    uint32_t service_pixels;   /* separate one-picture allowance, zero if unavailable */
 };
+
+/* Shell layer or input-method candidate only. One protected picture per
+ * service instance, up to the current output extent. */
+#define OK_WINDOW_BUFFER_SERVICE 1U
 
 struct ok_window_buffer
 {
@@ -246,7 +251,7 @@ struct ok_window_buffer
     uint32_t width;
     uint32_t height;
     uint32_t format; /* OK_WINDOW_FORMAT_* */
-    uint32_t source; /* reserved for GPU buffers, must be 0 */
+    uint32_t flags;  /* OK_WINDOW_BUFFER_* */
     uint32_t buffer; /* out: its number in this connection, never 0 */
     uint32_t pitch;  /* out: bytes per row */
     uint64_t length; /* out: mmap length in bytes, whole pages */

@@ -253,7 +253,7 @@ constexpr bool known_size(u32 size)
            || (std::is_same_v<Record, ok_window_screen> && size == 28)
            || (std::is_same_v<Record, ok_window_frame> && size == 12)
            || (std::is_same_v<Record, ok_window_output> && (size == 20 || size == 36))
-           || (std::is_same_v<Record, ok_window_budget> && (size == 8 || size == 12))
+           || (std::is_same_v<Record, ok_window_budget> && (size == 8 || size == 12 || size == 16))
            || (std::is_same_v<Record, ok_window_toplevel> && (size == 24 || size == 280));
 }
 

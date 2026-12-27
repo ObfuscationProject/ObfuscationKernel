@@ -831,6 +831,10 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::no_space("the desktop's connections");
     }
+    if (request.role != OK_WINDOW_ROLE_PROGRAM && last_instance_ == ~u64{0})
+    {
+        return Status::no_space("service instances");
+    }
     if (request.role == OK_WINDOW_ROLE_SHELL)
     {
         if (desktop->shell)
@@ -866,6 +870,10 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         desktops_changed();
     }
     connection.role = request.role;
+    if (connection.service_role())
+    {
+        connection.service_instance = ++last_instance_;
+    }
     connection.desktop = desktop;
     ++desktop->connections;
     return Status::success();
@@ -919,6 +927,11 @@ Status Service::reserve_desktop(const Connection& manager, ok_window_desktop& re
     slot->reserved = request.desktop = ++last_desktop_;
     slot->uid = request.uid;
     slot->greeter = greeter;
+    if (!space(screen_).fits)
+    {
+        *slot = {};
+        return Status::no_space("desktop service pictures");
+    }
     return Status::success();
 }
 
@@ -1435,7 +1448,54 @@ usize smaller(usize a, usize b)
 {
     return a < b ? a : b;
 }
+
+Buffer** service_slot(const Connection& connection)
+{
+    if (!connection.service_instance)
+    {
+        return nullptr;
+    }
+    auto* pair = connection.desktop->protected_pictures.data() + (connection.role == OK_WINDOW_ROLE_SHELL ? 0 : 2);
+    for (usize i = 0; i < 2; ++i)
+    {
+        if (pair[i] && pair[i]->service_instance == connection.service_instance)
+        {
+            return nullptr;
+        }
+    }
+    return !pair[0] ? pair : !pair[1] ? pair + 1 : nullptr;
+}
 } // namespace
+
+Service::Space Service::space(const ok_window_screen& screen) const
+{
+    const usize cost = storage_pages((usize{screen.width} * screen.height + 1023) / 1024);
+    usize total = 0, ordinary = 0;
+    for (const auto& desktop : desktops_)
+    {
+        if (!desktop.number && !desktop.reserved)
+        {
+            continue;
+        }
+        for (usize i = 0; i < (desktop.greeter ? 2U : 4U); ++i)
+        {
+            const auto* picture = desktop.protected_pictures[i];
+            // A held picture already pays for its part of this slot.
+            const auto used = picture ? storage_pages(picture->pages) : 0;
+            const auto keep = cost - smaller(cost, used);
+            total += keep;
+            if (!desktop.greeter)
+            {
+                ordinary += keep;
+            }
+        }
+    }
+    if (total > limits_.total - pages_ || ordinary > limits_.total - limits_.reserve - ordinary_pages_)
+    {
+        return {};
+    }
+    return {limits_.total - pages_ - total, limits_.total - limits_.reserve - ordinary_pages_ - ordinary, true};
+}
 
 Status Service::get_budget(const Connection& connection, ok_window_budget& request) const
 {
@@ -1447,17 +1507,19 @@ Status Service::get_budget(const Connection& connection, ok_window_budget& reque
     const auto process = limits_.desktop / 2;
     const auto ordinary = limits_.total - limits_.reserve;
     const auto limit = smaller(process, desktop.greeter ? limits_.total : ordinary);
-    auto free = smaller(limits_.desktop - desktop.pages, limits_.total - pages_);
+    const auto available = space(screen_);
+    auto free = smaller(limits_.desktop - desktop.pages, available.total);
     if (!desktop.greeter)
     {
-        free = smaller(free, ordinary - ordinary_pages_);
+        free = smaller(free, available.ordinary);
     }
     free = smaller(free, process - (connection.account ? connection.account->pages : 0));
     request = {
         sizeof(request),
         picture_pixels(limit / 2),
         picture_pixels(smaller(free, limit / 2)),
-        picture_pixels(free / 2)
+        picture_pixels(free / 2),
+        service_slot(connection) ? screen_.width * screen_.height : 0
     };
     return Status::success();
 }
@@ -1468,7 +1530,7 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     {
         return status;
     }
-    if (!edge(request.width) || !edge(request.height) || request.source
+    if (!edge(request.width) || !edge(request.height) || (request.flags & ~OK_WINDOW_BUFFER_SERVICE)
         || (request.format != OK_WINDOW_FORMAT_XRGB8888 && request.format != OK_WINDOW_FORMAT_ARGB8888))
     {
         return Status::invalid_argument("buffer record");
@@ -1491,26 +1553,56 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     {
         return status;
     }
-    if (bytes / 4 > budget.max_pixels)
+    if (request.flags
+        && (!connection.service_instance
+            || (window->kind != OK_WINDOW_KIND_LAYER && window->kind != OK_WINDOW_KIND_CANDIDATE)))
     {
-        return Status::overflow("picture exceeds repaint budget");
+        return Status::permission("no protected picture");
+    }
+    if (request.flags ? (request.width > screen_.width || request.height > screen_.height)
+                      : bytes / 4 > budget.max_pixels)
+    {
+        return Status::overflow("picture exceeds budget");
     }
     if (!room)
     {
         return Status::no_space("the window's buffers");
     }
-    if (connection.account && connection.account->pages + storage_pages(pages) > limits_.desktop / 2)
+    if (request.flags)
     {
-        return Status::no_space("the process's buffer memory");
+        auto** slot = service_slot(connection);
+        const usize storage = storage_pages(pages);
+        if (!slot || storage > limits_.total - pages_
+            || (!desktop.greeter && storage > limits_.total - limits_.reserve - ordinary_pages_))
+        {
+            return Status::no_space("service picture in use");
+        }
+        *slot = &record;
+        record.service_instance = connection.service_instance;
+        record.pages = pages;
+        record.desktop = desktop.number;
+        record.greeter = desktop.greeter;
+        pages_ += storage;
+        if (!record.greeter)
+        {
+            ordinary_pages_ += storage;
+        }
     }
-    if (auto status = charge(desktop, pages, record); !status)
+    else
     {
-        return status;
-    }
-    record.account = connection.account;
-    if (record.account)
-    {
-        record.account->pages += storage_pages(pages);
+        if (bytes / 4 > budget.available_pixels)
+        {
+            return Status::no_space("the process's buffer memory");
+        }
+        if (auto status = charge(desktop, pages, record); !status)
+        {
+            return status;
+        }
+        record.account = connection.account;
+        if (record.account)
+        {
+            record.account->pages += storage_pages(pages);
+        }
     }
     record.width = request.width;
     record.height = request.height;
@@ -1522,8 +1614,9 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
 Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
 {
     const usize storage = storage_pages(pages);
-    if (desktop.pages + storage > limits_.desktop || pages_ + storage > limits_.total
-        || (!desktop.greeter && ordinary_pages_ + storage > limits_.total - limits_.reserve))
+    const auto available = space(screen_);
+    if (desktop.pages + storage > limits_.desktop || storage > available.total
+        || (!desktop.greeter && storage > available.ordinary))
     {
         return Status::no_space("the desktop's memory");
     }
@@ -2311,6 +2404,10 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
         || request.title + 2 * request.border >= request.height || 2 * request.border >= request.width)
     {
         return Status::invalid_argument("screen record");
+    }
+    if (!space(request).fits)
+    {
+        return Status::no_space("screen service pictures");
     }
     const bool resized = screen_.width != request.width || screen_.height != request.height;
     const bool first = !screen_.width;
@@ -4083,7 +4180,20 @@ void Service::cancel_buffer(Buffer& buffer, Retired& retired)
     }
     if (auto* desktop = find_desktop(buffer.desktop))
     {
-        desktop->pages -= storage;
+        if (buffer.service_instance)
+        {
+            for (auto& slot : desktop->protected_pictures)
+            {
+                if (slot == &buffer)
+                {
+                    slot = nullptr;
+                }
+            }
+        }
+        else
+        {
+            desktop->pages -= storage;
+        }
     }
     retired.pages += storage;
     if (!buffer.greeter)

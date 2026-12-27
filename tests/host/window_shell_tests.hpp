@@ -1407,6 +1407,32 @@ void one_popup_fit()
     desk.finish();
 }
 
+void protected_pictures()
+{
+    Typing desk;
+    auto& s = desk.service;
+    CHECK(s.set_screen(desk.compositor, Desk::screen(1024, 768)));
+    auto budget = sized<ok_window_budget>();
+    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels == 1024 * 768);
+    CHECK(s.get_budget(desk.program, budget) && !budget.service_pixels);
+    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(s.set_layer(desk.shell, panel));
+    auto picture1 = picture(panel.window, 1024, 768);
+    picture1.flags = OK_WINDOW_BUFFER_SERVICE;
+    auto bad = picture1;
+    bad.window = desk.field.window;
+    CHECK(code(desk.buffer(desk.program, bad).status()) == StatusCode::permission);
+    const auto before = s.pages();
+    const auto first = desk.buffer(desk.shell, picture1).value();
+    CHECK(s.pages() == before + 768 + buffer_tables(768));
+    CHECK(!desk.buffer(desk.shell, picture1) && s.get_budget(desk.shell, budget) && !budget.service_pixels);
+    CHECK(code(s.set_screen(desk.compositor, Desk::screen(8192, 8192))) == StatusCode::no_space);
+    CHECK(desk.output().width == 1024);
+    CHECK(desk.destroy_buffer(desk.shell, first.buffer));
+    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels && s.pages() == before);
+    desk.finish_typing();
+}
+
 void repaint_budget()
 {
     Typing desk;
@@ -1453,6 +1479,7 @@ void close_during_offer()
 void shell_tests()
 {
     close_during_offer();
+    protected_pictures();
     repaint_budget();
     passive_chain();
     one_popup_fit();

@@ -688,7 +688,7 @@ void buffers()
         CHECK(code(model.buffer(program, wrong).status()) == StatusCode::invalid_argument);
     }
     auto wrong = picture(window);
-    wrong.source = 1;
+    wrong.flags = 2;
     CHECK(code(model.buffer(program, wrong).status()) == StatusCode::invalid_argument);
     wrong = picture(window);
     wrong.format = 3;
@@ -2521,7 +2521,8 @@ void known_orders(u32 seed)
     {
         Desk desk;
         auto& state = desk.service;
-        state.limit({12, 16, 4});
+        const usize spare = 6 * (469 + buffer_tables(469));
+        state.limit({12 + spare, 16, 4 + spare / 3});
         Connection login{};
         CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
         const auto form = desk.window(login, toplevel()).value();
@@ -2794,6 +2795,7 @@ void random_requests(u32 seed)
     Connection compositor;
     CHECK(service.open(compositor, 71, nullptr));
     CHECK(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+    service.limit({20000, 400, 1000});
     auto screen = Desk::screen(400, 300);
     CHECK(service.set_screen(compositor, screen));
     static_cast<void>(model.desktop(manager, 0, OK_WINDOW_DESKTOP_GREETER));
@@ -3611,7 +3613,7 @@ void random_requests(u32 seed)
         {
             pages += buffer->pages + buffer_tables(buffer->pages);
         }
-        CHECK(pages == service.pages() && pages <= 900);
+        CHECK(pages == service.pages() && pages <= 19000);
         check_places();
         // Whoever has something new to read is woken.
         everybody([&](const Connection& connection)

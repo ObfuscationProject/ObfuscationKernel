@@ -92,6 +92,7 @@ struct Account
 struct Buffer
 {
     Account* account{};
+    u64 service_instance{};
     Buffer* next{}; // Held picture bucket or Retired list.
     u32 number{};
     u32 width{};
@@ -276,6 +277,7 @@ struct Desktop
     Connection* shell{};
     u64 shell_generation{};
     Designation shell_grant{}, method_grant{};
+    std::array<Buffer*, 4> protected_pictures{}; // Two shells, then two engines.
     Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
@@ -338,6 +340,7 @@ struct Connection
     u32 last_buffer{};
     u32 reserved_role{};
     u32 reserved_desktop{};
+    u64 service_instance{};
 
     [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
     {
@@ -761,6 +764,15 @@ private:
     void hang_up(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
     void release_account(Account& account, Retired& retired);
+
+    struct Space
+    {
+        usize total{};
+        usize ordinary{};
+        bool fits{};
+    };
+
+    Space space(const ok_window_screen& screen) const;
     Status charge(Desktop& desktop, usize pages, Buffer& record);
     [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;
     // Tells the program with the focus about an item it does not know.
@@ -799,6 +811,7 @@ private:
     Connection* wakes_{}; // Each once, newest first.
     usize pages_{};
     usize ordinary_pages_{};
+    u64 last_instance_{};
     PageLimits limits_{};
 
     enum class ScenePhase : u8

@@ -728,7 +728,7 @@ whole number and the connection. Picture and buffer numbers use values
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
 | Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
-GET_BUDGET returns a 16-byte snapshot. Compare width times height to
+GET_BUDGET returns a 20-byte snapshot. Compare width times height to
 max_pixels, the permanent limit per picture for two equal pictures with
 empty accounts. CREATE_BUFFER refuses larger buffers with EOVERFLOW before
 charging. available_pixels
@@ -739,6 +739,39 @@ global quotas. They reserve nothing. Edge and slot limits still apply.
 On ENOSPC release idle buffers and check the budget before retrying.
 Budget all surfaces of one PID together. For a mode requiring a full
 background, leave room for the panel, overlay and other desktop clients.
+
+### Protected service pictures
+
+CREATE_DESKTOP (including an unpublished reservation) and SET_SCREEN
+must leave space for two shell pictures per desktop and two engine
+pictures per ordinary desktop. One covers the running service and one
+its replacement. Managers own no windows. Each picture can cover the
+whole current output, so a panel of any depth and the greeter lock
+fit. An unaffordable creation or mode change returns ENOSPC without
+publishing it. Before SET_SCREEN the picture allowance is zero.
+
+Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer
+or a candidate to claim one picture per connection. Use service_pixels
+and the current output dimensions. A second protected picture for that
+connection fails with ENOSPC. Use flags zero for ordinary double
+buffering. Protected charges are separate from ordinary PID and desktop
+allowances. Both consume global storage. Each protected slot accounts
+for the larger of its held storage and the current output requirement.
+Mappings survive retirement and stay charged. Reclaim the first generation
+before depending on a second replacement. Temporary allocations and
+copy failures return their slots on rollback.
+
+At 1024 × 768, a protected slot needs 768 data pages plus two tables
+on a 64-bit profile, one on a 32-bit profile. For a greeter and one
+ordinary desktop the six slots require 4,620 or 4,614 pages. Of 8,191
+global storage pages that leaves 3,571 or 3,577. Four ordinary-desktop
+slots count against 6,143, leaving 3,063 or 3,067 ordinary pages.
+At 800 × 600 a slot costs 469 + 1 = 470 pages on either word size.
+Three ordinary desktops and a greeter require 14 × 470 = 6,580,
+including 5,640 ordinary pages. With no other charges a fourth ordinary
+desktop would exceed both limits. For other modes multiply
+ceil(width × height / 1024) plus its table count by two per shell
+and two per eligible engine. Count retained old slots after teardown too.
 
 At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
 pair is too large. Each of two pictures may use 1,022 data pages on

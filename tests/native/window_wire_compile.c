@@ -17,7 +17,7 @@ WINDOW_RECORD(designate, 16);
 WINDOW_RECORD(reposition, 28);
 _Static_assert(offsetof(struct ok_window_event, token) == 44, "reposition token");
 WINDOW_RECORD(output, 40);
-WINDOW_RECORD(budget, 16);
+WINDOW_RECORD(budget, 20);
 WINDOW_RECORD(layer, 56);
 WINDOW_RECORD(task, 16);
 WINDOW_RECORD(toplevel, 536);
