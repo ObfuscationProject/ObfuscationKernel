@@ -359,6 +359,24 @@ void accounting()
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );
+    // The sampled CPU closes its slice while the reader is taking the clock.
+    static sched::Scheduler* closing;
+    closing = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept
+        {
+            if (auto* owner = closing)
+            {
+                closing = nullptr;
+                clock_now = 1810;
+                owner->put_prev(0);
+                clock_now = 2050;
+            }
+            return clock_now;
+        }
+    );
+    CHECK(scheduler->cpu_busy_ns(0) == 610);
+    CHECK(scheduler->cpu_busy_ns(0) == 610);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');

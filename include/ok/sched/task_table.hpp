@@ -625,9 +625,16 @@ public:
 
     void write(Sample value) noexcept
     {
+        publish([&] { return value; });
+    }
+
+    // A closing clock read belongs to the same update as the folded slice.
+    void publish(auto sample) noexcept
+    {
         const auto start = __atomic_load_n(&sequence_, __ATOMIC_RELAXED);
         __atomic_store_n(&sequence_, start + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
+        const Sample value = sample();
         const u32 words[4]{
             static_cast<u32>(value.since_ns),
             static_cast<u32>(value.since_ns >> 32),
@@ -641,23 +648,34 @@ public:
         __atomic_store_n(&sequence_, start + 2, __ATOMIC_RELEASE);
     }
 
-    [[nodiscard]] Sample read() const noexcept
+    [[nodiscard]] auto observe(auto measure) const noexcept
     {
         for (;;)
         {
             const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
+            if (before & 1)
+            {
+                arch::ArchOperations::spin_pause();
+                continue;
+            }
             u32 words[4];
             for (usize i = 0; i < 4; ++i)
             {
                 words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
             }
+            const auto value = measure(Sample{words[0] | u64{words[1]} << 32, words[2] | u64{words[3]} << 32});
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
+            if (__atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
             {
-                return {words[0] | u64{words[1]} << 32, words[2] | u64{words[3]} << 32};
+                return value;
             }
             arch::ArchOperations::spin_pause();
         }
+    }
+
+    [[nodiscard]] Sample read() const noexcept
+    {
+        return observe([](Sample sample) { return sample; });
     }
 
 private:

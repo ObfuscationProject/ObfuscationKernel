@@ -1723,10 +1723,16 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     {
         TaskHold hold{slot};
         const auto times = current.times.read();
-        const auto now = accounting_now();
-        const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
+        u64 now{}, ran{};
+        current.times.publish(
+            [&]
+            {
+                now = accounting_now();
+                ran = now > times.since_ns ? now - times.since_ns : 0;
+                return CpuTimes::Sample{.busy_ns = times.busy_ns + ran};
+            }
+        );
         slot.pcb.cpu_ns_ += ran;
-        current.times.write({.since_ns = 0, .busy_ns = times.busy_ns + ran});
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running)
@@ -1773,9 +1779,13 @@ u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
     {
         return 0;
     }
-    const auto times = cpu_slots_[cpu].times.read();
-    const auto now = accounting_now();
-    return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
+    return cpu_slots_[cpu].times.observe(
+        [&](CpuTimes::Sample times)
+        {
+            const auto now = times.since_ns ? accounting_now() : 0;
+            return now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
+        }
+    );
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, ThreadControlBlock& thread)

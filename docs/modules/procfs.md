@@ -66,7 +66,11 @@ when the CPU slot is occupied and is added to its process and to the CPU when
 it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
 (`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
+32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics.
+A read adds the running stretch using a clock sample inside the validated
+sequence. Closing a slice takes
+its timestamp inside the write sequence, so a reader that overlaps the
+close retries with the folded total. The runtime also samples the clock
 around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs
