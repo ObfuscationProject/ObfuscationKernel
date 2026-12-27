@@ -85,7 +85,9 @@ Ordinary program files without private input retain their usual lifetime.
   An overlay outside CLOSE still precedes its click.
   Each pass first visits the engine field, output and task list once.
   A program reset waits for all earlier decisions, even if they joined
-  a previous pass late. New input cannot defer it beyond that pass.
+  a previous pass late. It precedes later direct input in the same
+  read. At a shared boundary CLOSE comes first. A terminal SYNC_LOST
+  precedes the reset after a lost queue.
   Manager reads rotate through lock slots and desktop notifications.
   A refilled field waits for the next pass. Each pass preserves focus before
   press, dismissal before its click and queued history before `SYNC_LOST`.
@@ -404,7 +406,9 @@ unless a successful new activation already superseded it.
 
 - Tab, including Shift+Tab, resolves older keys first and is itself direct.
   A button delivered to the owner also resolves older keys before the
-  button. Wheel input to the owner ends interception. In all three cases
+  button, even if another toplevel of that same connection takes focus.
+  A focus transfer to another connection still cancels unanswered offers.
+  Wheel input to the owner ends interception. In all three cases
   the old field ends immediately. Following input stays direct. Finish
   the entire read batch and update widget focus before trying BEGIN again.
   Ignore a reset belonging to a batch already superseded by a new binding.

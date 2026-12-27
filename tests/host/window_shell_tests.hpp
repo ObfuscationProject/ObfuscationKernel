@@ -682,13 +682,43 @@ void widget_boundaries()
         CHECK(
             events[0].type == OK_WINDOW_EVENT_KEY && events[0].field == offer.field && events[0].serial == offer.serial
         );
-        CHECK(events[1].type == (tab ? OK_WINDOW_EVENT_KEY : OK_WINDOW_EVENT_BUTTON) && !events[1].field);
-        CHECK(events[2].type == OK_WINDOW_EVENT_KEY && events[2].values[0] == 31 && !events[2].field);
-        CHECK(events[3].type == OK_WINDOW_EVENT_TEXT_FIELD && !events[3].field);
+        CHECK(events[1].type == OK_WINDOW_EVENT_TEXT_FIELD && !events[1].field);
+        CHECK(events[2].type == (tab ? OK_WINDOW_EVENT_KEY : OK_WINDOW_EVENT_BUTTON) && !events[2].field);
+        CHECK(events[3].type == OK_WINDOW_EVENT_KEY && events[3].values[0] == 31 && !events[3].field);
         desk.release(30);
         desk.release(tab ? 15 : left_button);
         desk.release(31);
         CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).size() == (tab ? 3 : 2));
+        desk.finish_typing();
+    }
+    for (bool same : {false, true})
+    {
+        Typing desk;
+        auto& owner = desk.program;
+        desk.shown(same ? owner : desk.other, 410, 100);
+        desk.click(70, 80);
+        desk.drain();
+        desk.enable();
+        desk.press(30);
+        desk.click(430, 120);
+        const auto events = desk.events(owner);
+        CHECK(events.size() >= 2);
+        if (same)
+        {
+            CHECK(events.front().type == OK_WINDOW_EVENT_KEY && events.front().field == desk.field.field);
+            CHECK(events.front().window == desk.field.window && !events.front().values[2]);
+        }
+        CHECK(events[same].type == OK_WINDOW_EVENT_TEXT_FIELD && events[same + 1].type == OK_WINDOW_EVENT_FOCUS);
+        desk.finish_typing();
+    }
+    {
+        Typing desk;
+        desk.enable();
+        desk.press(15);
+        desk.press(31);
+        ok_window_event batch[4]{};
+        CHECK(desk.service.read(desk.program, batch).value() == 3);
+        CHECK(batch[0].type == OK_WINDOW_EVENT_TEXT_FIELD && batch[1].values[0] == 15 && batch[2].values[0] == 31);
         desk.finish_typing();
     }
     Typing next;

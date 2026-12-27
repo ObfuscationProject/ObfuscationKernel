@@ -2477,6 +2477,11 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         }
         auto& toplevel = root_of(*target.window);
         pressed.window = target.window->number;
+        if (target.part == Part::content && field_ && target.window->connection == field_->connection)
+        {
+            // Recover for the owner before focus moves to its other window.
+            end_field(true);
+        }
         activate(toplevel);
         settle(); // The focus is told before the press.
         if (pressed.window != target.window->number || target.window->connection->queue_lost)
@@ -3651,6 +3656,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
                     }
                 }
             }
+            if (connection.role == OK_WINDOW_ROLE_PROGRAM && !connection.reset_after && connection.queue_count)
+            {
+                put(connection.field_unread, event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0));
+            }
             if (!pass.queued || count == out.size())
             {
                 break;
@@ -3719,10 +3728,6 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         }
         if (connection.queue_count)
         {
-            if (connection.role == OK_WINDOW_ROLE_PROGRAM && !connection.reset_after)
-            {
-                put(connection.field_unread, event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0));
-            }
             pass = {}; // News of the windows may belong before what was queued since.
             continue;
         }
