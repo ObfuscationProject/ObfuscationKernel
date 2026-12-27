@@ -1246,26 +1246,34 @@ static void check_network_binding()
     smp::arm_bkl_checks();
     auto& violations = smp::kernel_cpus[0].bkl_asserts;
     const auto before = violations.load();
-    const auto handler = +[](void*, interrupt::IrqLine) {};
+    using namespace interrupt;
+    int nic{}, rng{}, disk{};
+    const auto handler = +[](void* context, IrqLine) { ++*static_cast<int*>(context); };
+    DeviceIrq<DeviceWait::transmit> network(nic, handler);
+    DeviceIrq<DeviceWait::entropy> entropy(rng, handler);
+    DeviceIrq<DeviceWait::block> block(disk, handler);
     {
         const net::ServiceScope poller;
         CHECK(net::service_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
-        CHECK(interrupt::bind_network_irq(7, interrupt::IrqTrigger::level, handler, nullptr));
+        CHECK(bind_device_irq(network, 7, IrqTrigger::level));
+        CHECK(!bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(block.request_gate().enter());
+        CHECK(!bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(!platform_irq_bound(8));
+        block.request_gate().leave();
+        CHECK(entropy.request_gate().enter());
+        CHECK(bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(!bind_device_irq(entropy, 9, IrqTrigger::level));
+        ok_interrupt_top_half(8);
+        CHECK(drain_platform_irqs() == 1 && rng == 1 && !disk && !nic);
+        CHECK(unbind_device_irq(entropy));
+        entropy.request_gate().leave();
         CHECK(violations.load() == before);
-        // A nested getrandom cannot borrow the NIC's admission.
-        smp::ServingGate<smp::LockRank::block_request> request;
-        CHECK(!interrupt::bind_request_irq(request, 8, interrupt::IrqTrigger::level, handler, nullptr));
-        CHECK(request.enter());
-        CHECK(interrupt::bind_request_irq(request, 8, interrupt::IrqTrigger::level, handler, nullptr));
-        request.leave();
-        CHECK(interrupt::unbind_platform_irq(8, handler, nullptr));
-        CHECK(violations.load() == before);
-        CHECK(interrupt::bind_platform_irq(8, interrupt::IrqTrigger::level, handler, nullptr));
-        CHECK(interrupt::unbind_platform_irq(8, handler, nullptr));
-        CHECK(violations.load() == before + 1);
+        CHECK(bind_platform_irq(8, IrqTrigger::level, handler, &rng).code() == StatusCode::denied);
+        CHECK(!platform_irq_bound(8) && violations.load() == before + 1);
+        CHECK(unbind_device_irq(network));
     }
-    CHECK(interrupt::unbind_platform_irq(7, handler, nullptr));
-    CHECK(!interrupt::bind_network_irq(7, interrupt::IrqTrigger::level, handler, nullptr));
+    CHECK(!bind_device_irq(network, 7, IrqTrigger::level));
     // A caller without either hold still trips the annotation.
     static_cast<void>(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nullptr, nullptr));
     CHECK(violations.load() == before + 2);

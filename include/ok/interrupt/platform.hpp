@@ -44,15 +44,6 @@ Status start_platform_irqs();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
-// Delayed attachment under the NIC service gate or the device's request gate.
-Status bind_network_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
-Status bind_request_irq(
-    const smp::ServingGate<smp::LockRank::block_request>& gate,
-    IrqLine line,
-    IrqTrigger trigger,
-    IrqHandler handler,
-    void* context
-);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
 // A seat driver's bottom half reports only records it just staged for poll().
 void post_input_records(IrqLine line, const display::InputDevice& device, usize added);
@@ -178,6 +169,71 @@ enum class DeviceWait : u8
     transmit,
 };
 inline constexpr usize device_wait_count = 3;
+
+class DeviceBinding;
+Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger);
+Status unbind_device_irq(DeviceBinding& binding);
+
+// Keep the request gate, device and completion kind together across delayed attachment.
+class DeviceBinding
+{
+public:
+    using RequestGate = smp::ServingGate<smp::LockRank::block_request>;
+
+    [[nodiscard]] bool bound() const
+    {
+        return bound_;
+    }
+
+    [[nodiscard]] IrqLine line() const
+    {
+        return line_;
+    }
+
+    [[nodiscard]] DeviceWait kind() const
+    {
+        return kind_;
+    }
+
+private:
+    template <DeviceWait>
+    friend class DeviceIrq;
+    friend Status bind_device_irq(DeviceBinding&, IrqLine, IrqTrigger);
+    friend Status unbind_device_irq(DeviceBinding&);
+
+    constexpr DeviceBinding(DeviceWait kind, void* device, IrqHandler handler)
+        : kind_(kind)
+        , device_(device)
+        , handler_(handler)
+    {
+    }
+
+    const DeviceWait kind_;
+    void* const device_;
+    const IrqHandler handler_;
+    RequestGate gate_{};
+    IrqLine line_{};
+    bool bound_{};
+};
+
+template <DeviceWait Kind>
+class DeviceIrq final : public DeviceBinding
+{
+    static_assert(Kind == DeviceWait::block || Kind == DeviceWait::entropy || Kind == DeviceWait::transmit);
+
+public:
+    template <class Owner>
+    constexpr DeviceIrq(Owner& device, IrqHandler handler)
+        : DeviceBinding(Kind, &device, handler)
+    {
+    }
+
+    RequestGate& request_gate()
+    requires(Kind != DeviceWait::transmit)
+    {
+        return gate_;
+    }
+};
 
 struct DeviceWaitStatistics
 {

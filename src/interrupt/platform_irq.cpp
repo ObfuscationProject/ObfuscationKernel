@@ -527,32 +527,49 @@ Status bind_line(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* con
 
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
 {
-    static_cast<void>(smp::require_bkl("bind_platform_irq"));
-    return bind_line(line, trigger, handler, context);
-}
-
-Status bind_network_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
-{
-    if (!net::service_gate.owned_by_current_cpu())
+    if (!smp::require_bkl("bind_platform_irq"))
     {
-        return Status::denied("NIC attachment requires the network service gate");
+        return Status::denied("IRQ attachment requires the kernel lock");
     }
     return bind_line(line, trigger, handler, context);
 }
 
-Status bind_request_irq(
-    const smp::ServingGate<smp::LockRank::block_request>& gate,
-    IrqLine line,
-    IrqTrigger trigger,
-    IrqHandler handler,
-    void* context
-)
+Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
 {
-    if (!gate.owned_by_current_cpu())
+    const bool held = binding.kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu()
+                                                            : binding.gate_.owned_by_current_cpu();
+    if (!held)
     {
-        return Status::denied("device attachment requires its request gate");
+        return Status::denied("IRQ attachment requires the device gate");
     }
-    return bind_line(line, trigger, handler, context);
+    if (binding.bound_)
+    {
+        return Status::already_exists("device already has an IRQ");
+    }
+    binding.line_ = line;
+    auto status = bind_line(line, trigger, binding.handler_, binding.device_);
+    binding.bound_ = status.ok();
+    return status;
+}
+
+Status unbind_device_irq(DeviceBinding& binding)
+{
+    const bool held = binding.kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu()
+                                                            : binding.gate_.owned_by_current_cpu();
+    if (!held)
+    {
+        return Status::denied("IRQ removal requires the device gate");
+    }
+    if (!binding.bound_)
+    {
+        return Status::not_found("device has no IRQ");
+    }
+    auto status = router.unbind(binding.line_, binding.handler_, binding.device_);
+    if (status)
+    {
+        binding.bound_ = false;
+    }
+    return status;
 }
 
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)

@@ -393,9 +393,9 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   above, the syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`.
 - `require_bkl(site)` is the same check in every build. `bind_platform_irq`
-  always checks it, even inside network service. `bind_network_irq` checks
-  `net_service` ownership. `bind_request_irq` checks the supplied request
-  gate. All paths take `irq_router` to publish the handler.
+  returns denied on failure, even inside network service. `bind_device_irq`
+  checks `net_service` for transmit and the binding's own request gate
+  for block or entropy. All paths take `irq_router` to publish the handler.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.
