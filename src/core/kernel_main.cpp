@@ -326,10 +326,6 @@ extern "C" [[noreturn]] void kernel_main()
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {
-        if (auto playback = ok::audio::start_service(); !playback)
-        {
-            platform_write("OK_AUDIO unavailable\n");
-        }
         auto native = ok::ok_start_userland(ok_boot_archive());
         if (!native.ok())
         {

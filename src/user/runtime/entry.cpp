@@ -1,6 +1,7 @@
 // Native start/step loop, user entry and syscall dispatch.
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "private.hpp"
@@ -1782,6 +1783,11 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     if (auto status = start_boot_services(kernel); !status)
     {
         return status;
+    }
+    // The distribution preloads optional drivers while selecting the root.
+    if (auto playback = audio::start_service(); !playback)
+    {
+        emit("OK_AUDIO unavailable\n");
     }
     // Root selection can cover the directory retained by early diagnostics.
     // Kernel GUI/services must start in the selected root as well as /init.

@@ -112,9 +112,12 @@ lifetimes.
 
 ## Runtime
 
-The optional node starts after window service registration and before native
-userland. An absent device costs no file-table slot. Registration failure
-leaves the desktop bootable and the device pinned. CPU 0 attempts one
+The window service starts first. Native startup mounts the archive and runs
+the distribution filesystem and entropy hooks. The filesystem hook can
+preload and attach the driver. Playback registration follows these hooks,
+before init installation and secondary dispatch. An absent device costs no
+file-table slot. Registration failure leaves the desktop bootable and the
+device pinned with its shutdown callback installed. CPU 0 attempts one
 completion batch per outer pass after draining interrupts and before network
 and storage work when polled or posted. A busy gate retains a retry and
 keeps CPU 0 from entering idle. File wakes use normal scheduler channels.

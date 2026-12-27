@@ -43,8 +43,16 @@ namespace mock
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
 bool fail_copy{};
+audio::model::Fake output;
 sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
+
+// Distribution modules/boot preloads drivers while selecting the root.
+extern "C" Status ok_boot_filesystem(fs::VirtualFileSystem& vfs)
+{
+    CHECK(vfs.stat("/dev/windows") && !vfs.stat("/dev/audio0") && !audio::lifecycle);
+    return audio::playback().attach(mock::output, "fake");
+}
 
 namespace ok::arch
 {
@@ -68,7 +76,7 @@ namespace ok::arch::execution
 {
 bool supported() noexcept
 {
-    return false;
+    return true;
 }
 
 OwnershipReport ownership_report() noexcept
@@ -83,7 +91,7 @@ Status release_idle_tables() noexcept
 
 Status initialize()
 {
-    return Status::unsupported();
+    return {};
 }
 
 Result<AddressSpace> create_space(MappingView)
@@ -692,8 +700,7 @@ void display_exit(Kernel& kernel)
     std::puts("PASS hosted display exit with deferred blank and deactivation");
 }
 
-// Exercise real window files in a nonzero task slot, including last close at exit.
-void window_waits(Kernel& kernel)
+void boot_services(Kernel& kernel)
 {
     constexpr usize pages = 512;
     alignas(65536) static std::byte ram[pages * 4096];
@@ -705,6 +712,17 @@ void window_waits(Kernel& kernel)
     CHECK(native_module_loader().module_memory().bind(frames, &slab, 0));
     CHECK(window::start_service());
 
+    // Empty archive. Reach init lookup without executing a user image.
+    static constexpr unsigned char archive[16]{'O', 'K', 'A', 'R', 1};
+    auto status = native::start(kernel, {reinterpret_cast<const std::byte*>(archive), sizeof(archive), "/init"});
+    CHECK(status.code() == StatusCode::not_found && !native::secondary_admission.load());
+    CHECK(audio::lifecycle && kernel.vfs().stat("/dev/audio0"));
+    std::puts("PASS hosted audio boot: window, filesystem driver preload, playback and init lookup");
+}
+
+// Exercise real window files in a nonzero task slot, including last close at exit.
+void window_waits(Kernel& kernel)
+{
     auto& scheduler = kernel.scheduler();
     auto& posix = kernel.posix();
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
@@ -796,8 +814,7 @@ void window_waits(Kernel& kernel)
 void audio_waits(Kernel& kernel)
 {
     using N = syscall::Number;
-    static audio::model::Fake output;
-    CHECK(audio::playback().attach(output, "fake") && audio::start_service());
+    auto& output = mock::output;
     auto& scheduler = kernel.scheduler();
     auto& posix = kernel.posix();
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
@@ -962,6 +979,7 @@ int main()
     CHECK(kernel.boot({}));
     static fs::DeviceFileSystem devfs;
     CHECK(kernel.vfs().mount("/dev", devfs.root()));
+    boot_services(kernel);
     auto created = kernel.scheduler().create_user_process(
         "module-files",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
@@ -972,9 +990,6 @@ int main()
     auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
     process->resources().personality = sched::UserPersonality::linux;
-    CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
-    CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
-    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     check_mapping_fork(kernel, *process);
     auto& table = fs::kernel_module_files;
 
@@ -1003,7 +1018,7 @@ int main()
     auto listing = kernel.vfs().list("/dev/dri");
     CHECK(listing && listing.value().count == 3);
     auto root = kernel.vfs().list("/dev");
-    CHECK(root && root.value().count == fs::DeviceFileSystem::root_entry_count + 1);
+    CHECK(root && root.value().count == fs::DeviceFileSystem::root_entry_count + 3); // windows, audio0 and dri.
     std::puts("PASS hosted module character devices: majors, ranges, nodes and paths under /dev/dri");
 
     // Open in the Linux personality.
@@ -1258,7 +1273,7 @@ int main()
     table.end_unload(0);
     CHECK(table.unregister_region(0, region.value()));
     CHECK(!kernel.vfs().stat("/dev/dri/renderD128"));
-    CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count);
+    CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count + 2);
     CHECK(!kernel.vfs().stat("/sys/dev/char/226:128") && kernel.vfs().list("/sys").value().count == 1);
     std::puts(
         "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
