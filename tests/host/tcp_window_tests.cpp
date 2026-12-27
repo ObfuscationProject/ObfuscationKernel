@@ -513,6 +513,20 @@ void persist_deadlines()
     CHECK(f.tick(now) && f.snapshot().failure == Failure::timed_out);
 }
 
+void fin_window()
+{
+    Big c;
+    establish(c, 1);
+    CHECK(c.write(pattern(1)) && c.shutdown_write());
+    CHECK(seen(take(c, 101)).payload.size() == 1);
+    CHECK(!next(c, 102));
+    input(c, ack(iss + 2, 0), 103);
+    CHECK(!next(c, 103));
+    CHECK(seen(take(c, 1103)).fields.flags == tcp_ack);
+    input(c, ack(iss + 2, 1), 1104);
+    CHECK(seen(take(c, 1104)).fields.flags == (tcp_fin | tcp_ack));
+}
+
 void fin_persist()
 {
     Big c;
@@ -1049,6 +1063,7 @@ int main()
     simultaneous_probes();
     persist_shrink();
     persist_deadlines();
+    fin_window();
     fin_persist();
     responsive_zero_window();
     zero_window_probe();

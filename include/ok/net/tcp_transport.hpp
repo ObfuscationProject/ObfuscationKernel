@@ -1437,7 +1437,7 @@ private:
             next.payload = 1;
             return true;
         }
-        if (fin_pending && peer_window_)
+        if (fin_pending && usable)
         {
             next.kind = Kind::fin;
             next.fields.flags = tcp_fin | tcp_ack;

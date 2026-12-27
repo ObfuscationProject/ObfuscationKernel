@@ -159,7 +159,8 @@ Layers:
   and leaves both directions open.
 - TCP `SHUT_RD` wakes readers and returns EOF on an empty queue. The owner
   can still read queued bytes and later arrivals. `SHUT_WR` sends FIN after
-  queued output and leaves reads open. If a zero window blocks only FIN,
+  queued output when a window slot remains and leaves reads open. If a
+  zero window blocks only FIN,
   TCP probes with an empty ACK one sequence number back and sends FIN
   when a reply reopens the window. Last close with unread data queues
   a reset immediately. Otherwise the connection finishes sending, but new
