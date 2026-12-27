@@ -549,5 +549,5 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, singleton checks against a held task lock, two writers on the console, a key during a write and at its end, and a writer waiting for a page |
 | `scripts/test_wait_hash.py` | Wait channels: insert against wake, owner release, and the cutoff of a wake |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls, pipe retirement during a wake, and the rights collector against the last pin |
-| `scripts/test_ram_name_races.py` | Creation, removal, rename and enumeration in the RAM file systems, each stopped where another CPU's change matters, and random operations compared with a serial model; `--controls` takes each fix out |
+| `scripts/test_ram_name_races.py` | Creation, removal, rename and enumeration in the RAM file systems, each stopped where another CPU's change matters, and random concurrent operations compared with a serial model. Hard links and nested paths can interleave after the first lookup. Relative symlinks resolve from their containing directory. `--controls` takes each safeguard out |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

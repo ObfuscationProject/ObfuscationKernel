@@ -647,13 +647,15 @@ enum class Kind : u8
     rmdir,
     rename,
     link,
+    symlink,
     lookup,
+    nested,
+    follow,
     list,
     links
 };
 
-// One operation and what it returned. Directories are held handles and names
-// have one component, so each operation is one step, link excepted.
+// A hard link or a nested path can keep the first lookup across a rename.
 struct Operation
 {
     Kind kind{};
@@ -671,6 +673,7 @@ struct ModelNode
     u32 links{};
     u64 parent{};
     std::vector<Entry> entries{};
+    bool symlink{};
 };
 
 struct Model
@@ -752,8 +755,7 @@ struct Model
         return StatusCode::ok;
     }
 
-    // Runs `op` here and compares. `source` is what the first step of a hard
-    // link found; `more`: the second step is still to come.
+    // Keep the first result in source while another step can interleave.
     bool step(const Operation& op, u64& source, bool& more)
     {
         const auto& directory = nodes.at(op.from);
@@ -762,6 +764,7 @@ struct Model
         {
             case Kind::create:
             case Kind::mkdir:
+            case Kind::symlink:
                 if (!directory.links || found)
                 {
                     return op.code == (found ? StatusCode::already_exists : StatusCode::not_found);
@@ -770,7 +773,8 @@ struct Model
                 {
                     return false;
                 }
-                nodes[op.result] = {op.kind == Kind::mkdir, op.kind == Kind::mkdir ? 2u : 1u, 0, {}};
+                nodes[op.result] =
+                    {op.kind == Kind::mkdir, op.kind == Kind::mkdir ? 2u : 1u, 0, {}, op.kind == Kind::symlink};
                 add(op.from, op.name, op.result);
                 return true;
             case Kind::unlink:
@@ -817,8 +821,35 @@ struct Model
                     add(op.to, op.new_name, source);
                     return op.code == StatusCode::ok;
                 }
+            case Kind::nested:
+                if (!source)
+                {
+                    if (!found)
+                    {
+                        return op.code == StatusCode::not_found;
+                    }
+                    const auto& first = nodes.at(found);
+                    if (!first.directory && !first.symlink)
+                    {
+                        return op.code == StatusCode::not_directory;
+                    }
+                    // All symlinks point to "." in the directory of the lookup.
+                    source = first.symlink ? op.from : found;
+                    more = true;
+                    return true;
+                }
+                {
+                    const auto child = find(source, op.new_name);
+                    return child ? op.code == StatusCode::ok && op.result == child : op.code == StatusCode::not_found;
+                }
             case Kind::lookup:
-                return found ? op.code == StatusCode::ok && op.result == found : op.code == StatusCode::not_found;
+            case Kind::follow:
+                if (!found)
+                {
+                    return op.code == StatusCode::not_found;
+                }
+                return op.code == StatusCode::ok
+                       && op.result == (op.kind == Kind::follow && nodes.at(found).symlink ? op.from : found);
             case Kind::list:
                 return op.code == StatusCode::ok && op.entries == directory.entries;
             case Kind::links:
@@ -858,6 +889,9 @@ struct Search
         for (const auto& [inode, node] : state.model.nodes)
         {
             put(inode);
+            put(node.directory);
+            put(node.symlink);
+            put(node.parent);
             put(node.links);
             put(node.entries.size());
             for (const auto& entry : node.entries)
@@ -960,11 +994,15 @@ struct RandomRun
         {
             case Kind::create:
             case Kind::mkdir:
+            case Kind::symlink:
             {
-                const auto type = op.kind == Kind::mkdir ? NodeType::directory : NodeType::regular;
+                const auto type = op.kind == Kind::mkdir     ? NodeType::directory
+                                  : op.kind == Kind::symlink ? NodeType::symlink
+                                                             : NodeType::regular;
                 VirtualFileSystem::OperationGuard operation(vfs);
                 CHECK(operation);
-                auto made = vfs.create_unlocked(in(from), name, type, 0755, 0, 0, {}, false);
+                auto made =
+                    vfs.create_unlocked(in(from), name, type, 0755, 0, 0, type == NodeType::symlink ? "." : "", false);
                 op.code = made.status().code();
                 op.result = made ? made.value().node()->metadata().attributes.inode : 0;
                 break;
@@ -980,8 +1018,16 @@ struct RandomRun
                 op.code = vfs.link(in(from), name, in(to), new_name).code();
                 break;
             case Kind::lookup:
+            case Kind::follow:
+            case Kind::nested:
             {
-                auto found = vfs.resolve(in(from), name, FinalComponent::no_follow);
+                const char nested[]{op.name, '/', '/', '.', '/', op.new_name};
+                const auto path = op.kind == Kind::nested ? std::string_view{nested, sizeof(nested)} : name;
+                auto found = vfs.resolve(
+                    in(from),
+                    path,
+                    op.kind == Kind::follow ? FinalComponent::follow : FinalComponent::no_follow
+                );
                 op.code = found.status().code();
                 op.result = found ? found.value().node()->metadata().attributes.inode : 0;
                 break;
@@ -1057,7 +1103,7 @@ void random_names_match_a_serial_order(std::string_view base, usize rounds, u64 
                     {
                         auto& op = history[cpu].emplace_back();
                         // Mostly changes, and few names, so that they meet.
-                        op.kind = static_cast<Kind>(random(4) ? random(6) : random(9));
+                        op.kind = static_cast<Kind>(random(2) ? random(7) : random(12));
                         op.name = static_cast<char>('a' + random(2));
                         op.new_name = static_cast<char>('a' + random(2));
                         run.perform(op, random(3), random(3));
