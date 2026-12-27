@@ -59,6 +59,17 @@ static void exercise_once(std::span<const u8> code, usize number_slot, uptr numb
     {
         expected.fp_state[280] |= 0x10;
     }
+    using O = abi::linux_user::Operation;
+    for (auto op : {O::fork, O::vfork, O::clone})
+    {
+        if (auto syscall = A::Codec::syscall_number(op))
+        {
+            auto call = original, restarted = expected;
+            call.registers[number_slot] = restarted.registers[number_slot] = *syscall;
+            const auto plan = A::prepare(call, trap, code, begin, end);
+            CHECK(plan && plan.value().family == A::Family::fork_process && equal(plan.value().frame, restarted));
+        }
+    }
     CHECK(A::family(original) == (writing ? A::Family::pipe_write : A::Family::pipe_read));
     const auto prepared = A::prepare(original, trap, code, begin, end);
     CHECK(prepared);

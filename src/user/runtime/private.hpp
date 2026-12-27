@@ -2028,6 +2028,12 @@ JobSignalOutcome private_generate_signal(
 // the group's pending exit (spec 4.12; Linux copy_process with a signal
 // pending).
 void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+bool private_fork_stop(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
 void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_jobctl_admit_blocked(
     Kernel& kernel,

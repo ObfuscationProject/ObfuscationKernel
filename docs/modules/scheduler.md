@@ -303,6 +303,9 @@ A group stop that wins the signal gate before native fork dispatch leaves
 the call pending without building a child. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
+An unblocked queued default stop also prevents child creation. The caller
+returns to normal signal delivery in queue order with a restart at the
+captured syscall instruction, or EINTR without a qualified instruction.
 A thread clone stays in the same process and shares its stop flag.
 
 Fork builds an embryo outside the visible slot index. Only the builder under

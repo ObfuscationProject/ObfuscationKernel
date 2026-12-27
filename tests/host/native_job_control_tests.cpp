@@ -1157,7 +1157,14 @@ void same_step_fatal(Kernel& kernel)
 }
 
 // A group stop wins the signal gate before the trapped fork gets the kernel lock.
-void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags = 0, uptr stack = 0)
+void stopped_fork(
+    Kernel& kernel,
+    lu::Operation operation,
+    u32 signal,
+    u32 flags = 0,
+    uptr stack = 0,
+    bool queued = false
+)
 {
     const auto shell = create(kernel), pid = fork(kernel, shell);
     grouped(kernel, shell, pid);
@@ -1168,6 +1175,9 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
     registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(operation);
     registers[9] = flags;
     registers[10] = stack;
+    caller.native_frame.pc = site + 2;
+    mock::memory[site - hw::user_begin] = std::byte{0x0f};
+    mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
     static u64 group;
     static u32 stop;
     group = pid;
@@ -1180,7 +1190,7 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
         }
     };
     const auto spaces = mock::space_generation;
-    mock::entry_trap = hw::Trap{hw::TrapKind::syscall};
+    mock::entry_trap = hw::Trap{hw::TrapKind::syscall, 256};
     for (unsigned i = 0; i < 12 && !job(kernel, pid).stopped; ++i)
     {
         CHECK(native::step(kernel));
@@ -1196,10 +1206,45 @@ void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags
         CHECK(native::step(kernel));
     }
     expect(caller.dispatch_count == picks && caller.syscall_pending && process.children().empty());
+    if (queued)
+    {
+        handle(kernel, pid, 10);
+        expect(linux_kill(kernel, shell, pid, 10) == 0);
+        expect(linux_kill(kernel, shell, pid, 18) == 0);
+        expect(linux_kill(kernel, shell, negative(pid), 19) == 0);
+        expect(!job(kernel, pid).stopped && shared(pid).pending_mask().contains(19));
+        CHECK(kernel.posix().activate(0));
+        for (unsigned i = 0; i < 12 && !job(kernel, pid).stopped; ++i)
+        {
+            CHECK(native::step(kernel));
+            expect(process.children().empty() && mock::space_generation == spaces);
+        }
+        expect(job(kernel, pid).stopped && !caller.syscall_pending && caller.native_frame.pc == handler);
+        expect(!shared(pid).pending_mask().contains(10) && !shared(pid).pending_mask().contains(19));
+    }
     expect(native::send_kernel_group_signal(kernel, pid, OK_SIGCONT).matched == 1);
+    if (queued)
+    {
+        caller.native_frame.sp += 8;
+        registers[14] = 15;
+        bool complete = true;
+        i64 result = -1;
+        expect(native::private_signal_call(kernel, process, caller, complete, result) && !complete && !result);
+        expect(
+            caller.native_frame.pc == site
+            && registers[14] == *lu::Codec<lu::Profile::x86_64>::syscall_number(operation)
+        );
+        expect(registers[9] == flags && registers[10] == stack);
+        caller.native_frame.pc += 2;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+    }
     for (unsigned i = 0; i < 12; ++i)
     {
         CHECK(native::step(kernel));
+        if (!process.children().empty())
+        {
+            mock::entry_trap = {hw::TrapKind::timer};
+        }
     }
     expect(!caller.syscall_pending && process.children().size() == 1 && mock::space_generation == spaces + 1);
     const auto child = process.children()[0];
@@ -1320,6 +1365,7 @@ int main()
     stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, sigchld);
     stopped_fork(kernel, lu::Operation::vfork, OK_SIGSTOP);
     stopped_fork(kernel, lu::Operation::clone, OK_SIGTSTP, 0x4100 | sigchld, hw::user_begin + 4096);
+    stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, 0x4100 | sigchld, hw::user_begin + 4096, true);
     fork_with_pending_fatal(kernel);
     shutdown_stopped(kernel);
     expect(native::runtime_status().ok() && kernel.scheduler().stopped_processes() == 0);

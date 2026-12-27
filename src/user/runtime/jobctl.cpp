@@ -1642,6 +1642,46 @@ using JobControlSignalFamily = TerminalSignalFamily<JobControlAccess>;
 using ModuleCallSignalFamily = TerminalSignalFamily<ModuleCallAccess>;
 } // namespace
 
+bool private_fork_stop(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+)
+{
+    const SignalHold signal_hold;
+    auto* state = private_signal_find(process.pid());
+    if (!state || state->group_kill || state->deferred_fatal)
+    {
+        return false;
+    }
+    const auto pending = JobPendingView{private_signal_queue(thread), &state->shared}.pending_mask();
+    const auto& n = jobctl_numbering(process);
+    for (const auto signal : {n.stop, n.tstp, n.ttin, n.ttou})
+    {
+        if (!pending.contains(signal) || thread.native_signal_mask.contains(signal))
+        {
+            continue;
+        }
+        const auto* action = state->table.find(signal);
+        if (!action || action->handler != sched::SignalAction::default_handler
+            || private_jobctl_discard_stop(kernel, process, signal))
+        {
+            continue;
+        }
+        // Leave both queues intact. Normal delivery must run earlier handlers first.
+        const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+        const auto origin = syscall_origins.identity(process, thread);
+        if (origin.capture && jobctl_publish_restart(process, thread, origin, SyscallOrigins::ForkBinding{}))
+        {
+            thread.syscall_pending = false;
+            complete = false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool publish_tcp_restart(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,

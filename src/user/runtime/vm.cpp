@@ -3013,6 +3013,16 @@ i64 fork_process(
         complete = false;
         return 0;
     }
+#ifdef OK_PRIVATE_POLL_MASK
+    if (process->resources().personality == Personality::linux)
+    {
+        if (auto* caller = kernel.scheduler().find_thread(pid, calling_tid);
+            caller && private_fork_stop(kernel, *process, *caller, complete))
+        {
+            return complete ? -4 : 0; // EINTR without a qualified restart site.
+        }
+    }
+#endif
     auto result = kernel.posix().fork(pid, false);
     if (!result)
     {

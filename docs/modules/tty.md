@@ -444,7 +444,8 @@ handler runs under it after the continue.
   gate (`enqueue_thread`, stealing and `mark_on_cpu` refuse a stopped process;
   `dequeue_thread` discards an entry queued before the stop), and the stop
   kicks a thread of it running on another CPU out of user mode; that thread
-  finishes a syscall it already trapped. The stop is reported to the parent
+  finishes a syscall it already trapped, except that process creation
+  waits for continue (see scheduler.md). The stop is reported to the parent
   when it is generated, before that thread has left user mode or finished
   its syscall (deviation 25 in section 14). The scan after SIGCONT queues it
   again.
