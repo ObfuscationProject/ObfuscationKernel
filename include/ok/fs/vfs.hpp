@@ -1346,6 +1346,8 @@ private:
         usize socket_references{};
     };
 
+    void set_mount_phase(Mount& entry, MountPhase phase);
+
     FilesystemIdentities<9> identities_{};
     TerminalNamespace* terminals_{};
     IdentitySequence<> inode_sequence_{};
@@ -1367,10 +1369,13 @@ private:
     mutable smp::SpinLock ram_pool_{};
     Status mount_cleanup_failure_{};
     mutable std::array<OperationWait, operation_wait_capacity> operation_waits_{};
+    mutable u32 waiting_{};
     mutable smp::SpinLock lock_{};
     // Mount fallbacks run while RAM nodes, provider-facing locks and admission
     // bookkeeping still exist. External provider storage must outlive the VFS.
     std::array<Mount, 8> mounts_{};
+    u32 attached_{};
+    usize root_mount_id_{};
     VfsMountHandle shm_mount_{};
     user::native::ShmStorage storage_{};
 };

@@ -1,5 +1,6 @@
 #include "ok/fs/vfs.hpp"
 
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -1393,16 +1394,16 @@ void VirtualFileSystem::leave_operation(u64) const
     }
     // The last holder makes the deferred operations ready.
     smp::ScopedSpinLock guard(lock_);
-    if (operation_active())
+    static_assert(operation_wait_capacity <= 32);
+    if (!waiting_ || operation_active())
     {
         return;
     }
-    for (auto& wait : operation_waits_)
+    while (waiting_)
     {
-        if (wait.phase == OperationWaitPhase::waiting)
-        {
-            wait.phase = OperationWaitPhase::ready;
-        }
+        OK_PATH_COUNT(wait_slots);
+        operation_waits_[lowest_bit(waiting_)].phase = OperationWaitPhase::ready;
+        waiting_ &= waiting_ - 1;
     }
 }
 
@@ -1437,6 +1438,7 @@ Result<bool> VirtualFileSystem::queue_operation_wait(sched::WaitTicket ticket)
     {
         return Status::no_memory("VFS operation wait capacity");
     }
+    waiting_ |= 1u << (available - operation_waits_.data());
     *available = {ticket, OperationWaitPhase::waiting};
     return true;
 }
@@ -1463,6 +1465,7 @@ Status VirtualFileSystem::cancel_operation_wait(sched::WaitTicket ticket)
     {
         if (wait.phase != OperationWaitPhase::unused && wait.ticket == ticket && !wait.consumer)
         {
+            waiting_ &= ~(1u << (&wait - operation_waits_.data()));
             wait = {};
             return {};
         }
@@ -1508,6 +1511,7 @@ Result<bool> VirtualFileSystem::queue_certified_operation_wait(
     {
         return Status::no_memory("VFS operation wait capacity");
     }
+    waiting_ |= 1u << (available - operation_waits_.data());
     *available = {ticket, OperationWaitPhase::waiting, consumer};
     return true;
 }
@@ -1542,6 +1546,7 @@ Status VirtualFileSystem::cancel_certified_operation_wait(sched::WaitTicket tick
     {
         if (wait.phase != OperationWaitPhase::unused && wait.ticket == ticket && wait.consumer == consumer)
         {
+            waiting_ &= ~(1u << (&wait - operation_waits_.data()));
             wait = {};
             return {};
         }
@@ -1617,7 +1622,7 @@ VirtualFileSystem::~VirtualFileSystem()
         {
             if (entry.attached())
             {
-                entry.phase = MountPhase::detached;
+                set_mount_phase(entry, MountPhase::detached);
             }
             entry.root = entry.covered = nullptr;
         }
@@ -1757,7 +1762,7 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
                         entry.root = &root;
                         entry.covered = covered;
                         entry.covered_mount_id = covered_mount_id;
-                        entry.phase = MountPhase::borrowed;
+                        set_mount_phase(entry, MountPhase::borrowed);
                     }
                     return Status::success();
                 }
@@ -1870,7 +1875,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
             entry.covered_mount_id = resolved.value().object.mount_id;
             entry.root_reference.emplace(std::move(root));
             entry.covered_reference.emplace(std::move(*resolved.value().retained));
-            entry.phase = MountPhase::owned;
+            set_mount_phase(entry, MountPhase::owned);
         }
         return VfsMountHandle(*this, index + 1);
     };
@@ -2088,7 +2093,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_unlocked(std::string_view pa
                 entry.covered_mount_id = resolved.value().object.mount_id;
                 entry.ram_root_reference.emplace(std::move(root_hold));
                 entry.covered_reference.emplace(std::move(*resolved.value().retained));
-                entry.phase = MountPhase::owned_ram;
+                set_mount_phase(entry, MountPhase::owned_ram);
                 ++ram_mounts_;
             }
             return VfsMountHandle(*this, index + 1);
@@ -2396,7 +2401,7 @@ Status VirtualFileSystem::detach(VfsMountHandle mount)
         entry.root_reference.reset();
         entry.ram_root_reference.reset();
         entry.covered_reference.reset();
-        entry.phase = MountPhase::detached;
+        set_mount_phase(entry, MountPhase::detached);
         entry.root = entry.covered = nullptr;
         if (ram)
         {
@@ -3684,16 +3689,34 @@ Result<FixedString<96>> VirtualFileSystem::directory_path(Node& directory, usize
                : result;
 }
 
-PathHandle VirtualFileSystem::root_handle() const
+// The namespace gate keeps these summaries stable for a whole walk.
+void VirtualFileSystem::set_mount_phase(Mount& entry, MountPhase phase)
 {
-    for (usize i = 0; i < mounts_.size(); ++i)
+    static_assert(std::tuple_size_v<decltype(mounts_)> <= 32);
+    const usize index = &entry - mounts_.data();
+    const auto bit = 1u << index;
+    entry.phase = phase;
+    if (entry.attached())
     {
-        if (mounts_[i].attached() && mounts_[i].path.view() == "/")
+        attached_ |= bit;
+        if (entry.path.view() == "/")
         {
-            return {mounts_[i].root, i + 1};
+            root_mount_id_ = index + 1;
         }
     }
-    return {root_, 0};
+    else
+    {
+        attached_ &= ~bit;
+        if (root_mount_id_ == index + 1)
+        {
+            root_mount_id_ = 0;
+        }
+    }
+}
+
+PathHandle VirtualFileSystem::root_handle() const
+{
+    return {root_mount_id_ ? mounts_[root_mount_id_ - 1].root : root_, root_mount_id_};
 }
 
 Status VirtualFileSystem::validate_mount_id(usize mount_id) const
@@ -3978,10 +4001,11 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             return status;
         }
         current.node = node;
-        for (usize i = 0; i < mounts_.size(); ++i)
+        for (auto mask = attached_; mask; mask &= mask - 1)
         {
-            if (mounts_[i].attached() && mounts_[i].covered == current.node
-                && mounts_[i].covered_mount_id == current.mount_id)
+            OK_PATH_COUNT(mount_slots);
+            const usize i = lowest_bit(mask);
+            if (mounts_[i].covered == current.node && mounts_[i].covered_mount_id == current.mount_id)
             {
                 if (auto status = mounts_[i].root->retain(); !status)
                 {
@@ -4089,6 +4113,10 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
 
 Result<bool> VirtualFileSystem::protects_mount(Node& node)
 {
+    if (!attached_)
+    {
+        return false;
+    }
     // Mount roots, covered nodes and their ancestors are directories.
     if (auto* ram = ram_node(&node))
     {

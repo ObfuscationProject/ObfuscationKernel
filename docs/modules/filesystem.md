@@ -8,7 +8,11 @@ drivers, disk-image creation and root-selection policy.
 
 ## VFS and file semantics
 
-The mount table holds eight roots. Lookup normalizes `.` and `..` before
+The mount table holds eight roots. The namespace gate protects the root
+mount ID and a bitmap of attached slots. Walks visit only attached slots.
+The last operation to leave wakes only queued waiters, tracked separately
+from ready tickets under the VFS bookkeeping lock.
+Lookup normalizes `.` and `..` before
 selecting the longest matching mount path, so `/mount/../tmp` resolves through
 the parent namespace. Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.

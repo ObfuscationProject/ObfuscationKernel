@@ -75,14 +75,32 @@ void walk_cost()
             auto stat = service->stat(path);
             assert(stat && path_metrics.ram_metadata == depth + 1);
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 1);
+            assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             path_metrics = {};
             auto opened = service->open(path, posix::o_RDONLY);
             assert(opened && path_metrics.ram_metadata == depth + 1);
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
+            assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             assert(service->close(opened.value()));
         }
         std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);
     }
+    {
+        VirtualFileSystem::OperationGuard operation(*fs);
+        assert(operation);
+        assert(fs->queue_operation_wait({1, 1, 1}).value());
+        assert(fs->queue_operation_wait({1, 2, 1}).value());
+        assert(fs->cancel_operation_wait({1, 1, 1}));
+        path_metrics = {};
+    }
+    assert(path_metrics.wait_slots == 1 && fs->take_ready_operation_wait().value().thread == 2);
+    auto mount = fs->mount_ram_owned("/a");
+    assert(mount && !service->stat("/a/b/f") && path_metrics.crossings == 1);
+    assert(fs->detach(mount.value()));
+    auto root = fs->mount_ram_owned("/");
+    assert(root && !service->stat("/f") && fs->detach(root.value()));
+    path_metrics = {};
+    assert(service->stat("/a/b/f") && !path_metrics.mount_slots && !path_metrics.wait_slots);
     assert(fs->create({}, "/alias", NodeType::symlink, 0777, 0, 0, "a/b"));
     assert(
         service->stat("/alias/f")
