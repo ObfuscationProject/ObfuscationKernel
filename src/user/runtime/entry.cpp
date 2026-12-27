@@ -3508,7 +3508,8 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 bool idle()
 {
     const auto cpu = smp::current_cpu();
-    if (!runtime_kernel || smp::return_work[cpu].pending() || (cpu == 0 && display_service_due()))
+    // A held display lease does not count: the halt limit paces its service.
+    if (!runtime_kernel || smp::return_work[cpu].pending())
     {
         return false;
     }

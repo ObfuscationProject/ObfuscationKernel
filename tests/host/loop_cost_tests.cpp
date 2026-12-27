@@ -393,7 +393,7 @@ void display_turn()
     CHECK(kernel.scheduler().block_process(pid));
     pass();
     CHECK(kernel.scheduler().cpu_idle(0) && !smp::return_work[0].pending());
-    CHECK(!native::idle());
+    CHECK(native::idle());
     smp::bkl_lock();
     CHECK(display::seat().release(pid));
     smp::bkl_unlock();

@@ -242,7 +242,8 @@ Layers:
   sender can take it before a waiter resumes. TCP and interface control
   frames use only NIC credit. A queued send posts the
   network source. A nonempty FIFO vetoes idle and another syscall entry
-  even at zero NIC credit. Without a post the next pass samples TX
+  while the NIC has credit. Without credit the next pass is due after 10 ms,
+  because the completion interrupt can be lost. That pass samples TX
   completions and retries a blocked FIFO without consuming RX. A waiter
   woken by that recovery receives poll credit even on an IRQ-driven link.
   The driver must allow `network_poll_transmit` without an IRQ and report
@@ -304,7 +305,7 @@ Linux receive and send timeouts, poll and nested epoll timers use the
 scheduler heap. DNS resolution runs outside this stack. A resolver waiting
 on a socket uses the same receive or poll deadline as any other caller.
 
-A nonempty UDP FIFO, TCP output with credit, loopback work, deferred
+A nonempty UDP FIFO or TCP output with credit, loopback work, deferred
 closes and undelivered readiness changes require another pass. CPU 0 also checks the network
 deadline before repeating a syscall and keeps it as a limit for the turn.
 A socket update on any CPU posts CPU 0 and cancels its published idle

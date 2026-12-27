@@ -847,7 +847,8 @@ u64 Kernel::network_deadline()
     {
         return ~u64{0};
     }
-    if (native_tcp_.pending_closes() || link.receive_backlog || transmit_backlog().pending)
+    const bool queued = transmit_backlog().pending;
+    if (native_tcp_.pending_closes() || link.receive_backlog || (queued && link.credit))
     {
         return 0;
     }
@@ -863,6 +864,11 @@ u64 Kernel::network_deadline()
             next = due;
         }
     };
+    if (queued)
+    {
+        // A full ring: look again soon, its interrupt may be lost.
+        take(now + 10);
+    }
     if (attached)
     {
         if (!network_sampled_)
