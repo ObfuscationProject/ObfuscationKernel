@@ -208,6 +208,12 @@ def ls7a(*reg):
     return ('rtc', [('compatible', text('loongson,ls7a-rtc')), ('reg', cells(*reg))], [])
 
 
+def narrow_identity(high, low):
+    # A wider outer bus could otherwise translate the out-of-bounds address.
+    inner = bus(ls7a(high, low, 0x100), (), address=2)
+    return root(bus(bus(inner, ()), (high, low, 0, 0x100d0100, 0x100), address=2))
+
+
 TOY = NO_POWER + ' ls7a=0x100d0100'
 CASES.update({
     'ds1338-reg-wrap32': (root(e500_rtc(offset=0xfffffff0, ranges=(0xfffffff0, 0xf, 0xe0003000, 0x100))), NO_POWER),
@@ -221,10 +227,9 @@ CASES.update({
                                    (0xffffff00, 0, 0x100d0100, 0x100))), NO_POWER),
     'toy-parent-end32': (root(bus(bus(ls7a(0, 0x100), (0, 0xffffff00, 0x100)),
                                   (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
-    'toy-identity-narrow': (root(bus(bus(ls7a(1, 0, 0x100), (), address=2),
-                                     (0, 0, 0x100d0100, 1, 0x100), size=2)), NO_POWER),
-    'toy-identity-end32': (root(bus(bus(ls7a(0, 0xffffff00, 0x100), (), address=2),
-                                    (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
+    'toy-identity-narrow': (narrow_identity(1, 0), NO_POWER),
+    'toy-identity-wrap32': (narrow_identity(0, 0xffffff01), NO_POWER),
+    'toy-identity-end32': (narrow_identity(0, 0xffffff00), TOY),
 })
 
 
