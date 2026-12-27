@@ -600,7 +600,7 @@ void lookup_cases(Kernel& kernel, sched::ProcessId pid, uptr scratch)
     CHECK(kernel.scheduler().activate_thread(pid, peer));
     CHECK(query(kernel, pid, other.value(), scratch, scratch + 8) == -3);
     // Fork resets registration while the original value remains unchanged.
-    auto child = kernel.scheduler().fork_process(pid, false);
+    auto child = kernel.scheduler().fork_process(pid);
     CHECK(child);
     CHECK(kernel.scheduler().find(child.value())->leader().tls.robust_list == 0);
     CHECK(kernel.scheduler().find(child.value())->leader().tls.robust_list_length == 0);

@@ -168,7 +168,7 @@ def main():
         run(['e2fsck', '-V'], 'e2fsck-version')
         snapshot = output / 'sources'
         files = [*sorted((root / 'include').rglob('*')),
-                 root / 'src/fs/ext4_fs.cpp', root / 'src/fs/ext4_journal.cpp', root / 'src/fs/ext4_extent_tree.cpp', root / 'src/fs/ext4_htree.cpp', root / 'src/fs/ext4_page_cache.cpp', root / 'src/fs/ext4_inline.cpp', root / 'src/fs/page_cache.cpp', root / 'src/memory/memory.cpp', root / 'src/memory/slab.cpp', root / 'src/memory/physical_map.cpp', *sorted((root / 'src/fs/ext4').glob('*.hpp')),
+                 root / 'src/fs/ext4_fs.cpp', root / 'src/fs/ext4_journal.cpp', root / 'src/fs/ext4_extent_tree.cpp', root / 'src/fs/ext4_htree.cpp', root / 'src/fs/ext4_page_cache.cpp', root / 'src/fs/ext4_inline.cpp', root / 'src/fs/page_cache.cpp', root / 'src/fs/split_sync.hpp', root / 'src/fs/path_metrics.hpp', root / 'src/memory/memory.cpp', root / 'src/memory/slab.cpp', root / 'src/memory/physical_map.cpp', *sorted((root / 'src/fs/ext4').glob('*.hpp')),
                  root / 'tests/host/ext4_maintained_times_tests.cpp',
                  root / 'tests/host/ext4_realtime_model.cpp', root / 'tests/host/ext4_realtime_model.hpp',
                  root / 'scripts/test_ext4_maintained_times.py']

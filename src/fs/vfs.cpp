@@ -866,6 +866,32 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
     return out;
 }
 
+Status RamNode::read_image(usize offset, ImageBuffers buffers) const
+{
+    if (backing())
+    {
+        return Node::read_image(offset, buffers);
+    }
+    smp::ScopedSpinLock guard(lock_);
+    if (metadata_.type != NodeType::regular || (!readonly_ && !data_))
+    {
+        return Status::invalid_argument("no executable storage");
+    }
+    const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
+    for (auto buffer : buffers)
+    {
+        if (offset > metadata_.size || buffer.size() > metadata_.size - offset)
+        {
+            return Status::invalid_argument("truncated executable");
+        }
+        for (auto& byte : buffer)
+        {
+            byte = bytes[offset++];
+        }
+    }
+    return {};
+}
+
 Status RamNode::write(usize offset, std::span<const std::byte> data)
 {
     if (const auto handle = backing())

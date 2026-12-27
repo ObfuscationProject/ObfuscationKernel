@@ -147,6 +147,12 @@ checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
+**Lineage lookup.** With `task_table` (46) held, a PID miss in getpgid
+or getsid tests live TIDs under each candidate's `task` (52), one at a
+time. The table protects lineage while the task lock protects retirement.
+Affinity lookup by TID also holds one task lock at a time. The kernel
+lock keeps the returned thread record in place.
+
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 identity, state, placement, class, ticket, channel and result. A completed
 ticket retains its channel for descriptor binding. Console revocation
@@ -409,9 +415,10 @@ are released before device I/O. Neither the allocator nor the identity
 lock calls back into the metadata cache. Readers cannot pass a pending
 checkpoint to inspect old home blocks.
 
-With no staging, dirty pages or undo work, an empty detached-node scan
-under `identity_lock_` can open the provider gate immediately. A last
-release therefore either precedes that scan or finds the gate open.
+With no staging, dirty pages or undo work, an empty set of ready detached
+nodes, counted under `identity_lock_`, can open the provider gate
+immediately. A last release therefore either precedes that check or finds
+the gate open.
 Operations that drain or commit still recheck under the lock.
 
 At the end of each operation or checkpoint step the gate holder copies
@@ -458,7 +465,7 @@ So does every syscall whose `bkl_required` row is `unlocked`
    hotplug turn alone (WP7b).
 7. **Syscalls still marked `bkl_required`.**
    - The process lifetime calls: fork, clone, vfork, execve, exit,
-     exit_group, wait4 and waitid. Their bodies reach scheduler entry points
+     exit_group, wait4, waitid and child_events. They reach scheduler entry points
      that require the BKL: `fork_process`, `replace_image`,
      `finish_process`, `create_*`, `exit_thread` and `reap_process`.
    - setpgid, setsid, the credential setters, getresuid and getresgid.
@@ -472,8 +479,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;
    - a call in progress outside the retained pipe and UNIX stream path,
-     console operations other than ordinary write and writev, or a
-     background terminal call requiring job control;
+     console operations other than ordinary write and writev, a poll of
+     child events, or a background terminal call requiring job control;
    - a display, input or seat descriptor (seat0's lease, buffers, present
      and input queues are BKL state; `docs/modules/display-input.md`);
      a module file never bails out (`module-files.md`);

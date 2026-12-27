@@ -819,24 +819,9 @@ PrivateSignalActions* private_signal_find(sched::ProcessId pid)
     return nullptr;
 }
 
-PrivateSignalActions* private_signal_process(Kernel& kernel, sched::ProcessId pid)
+static PrivateSignalActions* claim_signal_owner(Kernel& kernel, const sched::ProcessControlBlock& process)
 {
-    check_signal_held("private_signal_process");
-    // Lock-free slot tests (spec 3.2): the signal gate, not the kernel lock,
-    // keeps the entries; a process whose slot is not visible has none.
-    const auto lifecycle = kernel.scheduler().lifecycle_of(pid);
-    if (!pid || (lifecycle != sched::ProcessLifecycle::live && lifecycle != sched::ProcessLifecycle::exiting))
-    {
-        return nullptr;
-    }
-    if (const auto* process = kernel.scheduler().visible_process(pid); !process || process->departed())
-    {
-        return nullptr;
-    }
-    if (auto* entry = private_signal_find(pid))
-    {
-        return entry;
-    }
+    const auto pid = process.pid();
     const auto claim = [&](PrivateSignalActions& entry) -> PrivateSignalActions*
     {
         if (!entry.shared.reset({pid, pid, ++entry.epoch}))
@@ -851,12 +836,11 @@ PrivateSignalActions* private_signal_process(Kernel& kernel, sched::ProcessId pi
         return &entry;
     };
     // The process's own slot; its previous owner's process is gone.
-    const auto slot = kernel.scheduler().slot_of(pid);
-    if (slot && private_signal_actions[*slot].epoch != ~u64{0}
-        && (!private_signal_actions[*slot].pid
-            || !kernel.scheduler().visible_process(private_signal_actions[*slot].pid)))
+    const auto slot = process.process_slot();
+    if (slot < private_signal_actions.size() && private_signal_actions[slot].epoch != ~u64{0}
+        && (!private_signal_actions[slot].pid || !kernel.scheduler().visible_process(private_signal_actions[slot].pid)))
     {
-        return claim(private_signal_actions[*slot]);
+        return claim(private_signal_actions[slot]);
     }
     for (auto& entry : private_signal_actions)
     {
@@ -866,6 +850,28 @@ PrivateSignalActions* private_signal_process(Kernel& kernel, sched::ProcessId pi
         }
     }
     return nullptr;
+}
+
+PrivateSignalActions* private_signal_process(Kernel& kernel, sched::ProcessId pid)
+{
+    check_signal_held("private_signal_process");
+    // Lock-free slot tests (spec 3.2): the signal gate, not the kernel lock,
+    // keeps the entries; a process whose slot is not visible has none.
+    const auto lifecycle = kernel.scheduler().lifecycle_of(pid);
+    if (!pid || (lifecycle != sched::ProcessLifecycle::live && lifecycle != sched::ProcessLifecycle::exiting))
+    {
+        return nullptr;
+    }
+    const auto* process = kernel.scheduler().visible_process(pid);
+    if (!process || process->departed())
+    {
+        return nullptr;
+    }
+    if (auto* entry = private_signal_find(pid))
+    {
+        return entry;
+    }
+    return claim_signal_owner(kernel, *process);
 }
 
 namespace
@@ -1107,14 +1113,14 @@ Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::Threa
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto* parent_thread = kernel.scheduler().find_thread(parent, caller);
-    auto* child_process = kernel.scheduler().find(child);
+    auto* child_process = kernel.scheduler().staged_fork(parent, child);
     if (!parent_thread || !child_process || child_process->record_count() == 0)
     {
         return Status::fault("private signal fork thread owner");
     }
     auto& child_thread = child_process->leader();
     auto* from = private_signal_table(kernel, parent);
-    auto* to = private_signal_table(kernel, child);
+    auto* to = claim_signal_owner(kernel, *child_process);
     if (!from || !to)
     {
         return Status::fault("private signal action owner capacity");
@@ -1148,10 +1154,16 @@ Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::Threa
         return Status::fault("private MIPS fork signal context inheritance failed");
     }
 #endif
-    *to = from->fork_copy();
+    to->table = from->fork_copy();
     *child_stack = *parent_stack;
     private_timer_retire(child); // Neither itimers nor POSIX timers are inherited.
-    return PrivateChildExit::inherit(kernel.scheduler(), parent, caller, child, private_signal_find);
+    return PrivateChildExit::inherit(
+        kernel.scheduler(),
+        parent,
+        caller,
+        child,
+        [&](sched::ProcessId id) { return id == child ? to : private_signal_find(id); }
+    );
 }
 
 void private_signal_exec(

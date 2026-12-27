@@ -1141,9 +1141,28 @@ private:
     return failure;
 }
 
-UdpWaitCounters udp_wait_statistics()
+constinit Kernel* network_kernel{};
+
+NetworkReport network_report()
 {
-    return udp_wait_counters;
+    // Keep the wait counters stable across the net_stack snapshot. Claim
+    // changes here too so another reporter cannot announce them again.
+    const net::ServiceScope service;
+    static u64 last_tcp{}, last_udp{}, last_refused{}, last_dropped{};
+    NetworkReport report{};
+    if (network_kernel)
+    {
+        report.tcp = network_kernel->native_tcp_waits().stats();
+        report.tx = network_kernel->transmit_backlog();
+    }
+    report.udp = udp_wait_counters;
+    report.waits_changed = report.tcp.unqueued != last_tcp || report.udp.unqueued != last_udp;
+    report.tx_changed = report.tx.refused != last_refused || report.tx.dropped != last_dropped;
+    last_tcp = report.tcp.unqueued;
+    last_udp = report.udp.unqueued;
+    last_refused = report.tx.refused;
+    last_dropped = report.tx.dropped;
+    return report;
 }
 
 [[maybe_unused]] Status retire_linux_udp_receives_for_exec(Kernel& kernel, sched::ProcessId pid)

@@ -1,5 +1,6 @@
 #pragma once
 #include <ok/net/native_tcp_stream.hpp>
+#include <ok/net/service_gate.hpp>
 #include <ok/sched/scheduler.hpp>
 #include <ok/sched/wait_queue.hpp>
 
@@ -59,8 +60,9 @@ public:
         return status_;
     }
 
-    [[nodiscard]] const TcpWaitStats& stats() const
+    [[nodiscard]] TcpWaitStats stats() const
     {
+        const ServiceScope service;
         return stats_;
     }
 

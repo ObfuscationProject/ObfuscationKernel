@@ -185,12 +185,12 @@ Status prepare_native_thread(sched::ThreadControlBlock& thread)
     return status;
 }
 
-void emit_entry_stack_stats()
+bool emit_entry_stack_stats()
 {
     const auto stats = entry_stacks.accounting();
     if (!stats.backing_bytes)
     {
-        return; // Early scheduler diagnostics precede arena activation.
+        return false; // Early scheduler diagnostics precede arena activation.
     }
     static memory::KernelEntryStackAccounting previous{};
     static bool emitted{};
@@ -198,7 +198,7 @@ void emit_entry_stack_stats()
         && stats.activations == previous.activations && stats.quarantined_slots == previous.quarantined_slots
         && stats.active_slots == previous.active_slots)
     {
-        return;
+        return false;
     }
     previous = stats;
     emitted = true;
@@ -232,6 +232,7 @@ void emit_entry_stack_stats()
     emit_number(entry_total(&EntryCpu::rejections));
     emit(" guards=mapped-canaries smp=0\n");
     report_interrupts();
+    return true;
 }
 
 namespace
@@ -440,8 +441,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         release_process_memory(*process);
         if (!runtime_failure)
             return runtime_failure;
-        emit_pool_stats();
-        emit_entry_stack_stats();
+        report_exit();
         for (auto& thread : process->thread_records())
         {
             thread.native_deadline.cancel();

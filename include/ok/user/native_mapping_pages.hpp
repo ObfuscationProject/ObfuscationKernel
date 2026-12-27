@@ -136,8 +136,8 @@ public:
         usize target = reserved_;
         if (records > reserved_)
         {
-            // Whole pages for each run; with exact tokens the frame run, whose
-            // entries are larger, decides how many records the pages hold.
+            // Whole pages for each run. With exact tokens the tighter run
+            // decides how many records the pages hold.
             const usize wanted = records > reserved_ * 2 ? (records < capacity ? records : capacity)
                                                          : (reserved_ * 2 < capacity ? reserved_ * 2 : capacity);
             auto fitting = [&](usize bytes)
@@ -429,6 +429,29 @@ private:
 #if defined(OK_ENABLE_TEST_POINTS)
     friend struct MappingPagesFaultProbe;
 #endif
+    // ELF segments and stack pages usually arrive in address order.
+    static usize insertion_index(const auto& records, usize size, uptr address)
+    {
+        if (!size || records[size - 1].virtual_address < address)
+        {
+            return size;
+        }
+        usize low = 0, high = size;
+        while (low < high)
+        {
+            const usize middle = low + (high - low) / 2;
+            if (records[middle].virtual_address < address)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
     Status insert(Mapping mapping, memory::PhysicalFrame frame)
     {
         if (!pool_)
@@ -439,21 +462,7 @@ private:
         {
             return Status::busy("published mapping metadata cannot gain records");
         }
-        // Ordered records let backends search by address and make memory-area
-        // coalescing a bounded scan without a process-sized stack copy.
-        usize low = 0, high = size_;
-        while (low < high)
-        {
-            const usize middle = low + (high - low) / 2;
-            if (records_[middle].virtual_address < mapping.virtual_address)
-            {
-                low = middle + 1;
-            }
-            else
-            {
-                high = middle;
-            }
-        }
+        const usize low = insertion_index(records_, size_, mapping.virtual_address);
         if (low < size_ && records_[low].virtual_address == mapping.virtual_address)
         {
             return Status::already_exists("duplicate native mapping record");

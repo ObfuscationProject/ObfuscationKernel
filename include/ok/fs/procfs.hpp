@@ -140,6 +140,7 @@ private:
             usize start,
             DirectoryReadIntent = DirectoryReadIntent::access
         ) const override;
+        usize next_directory_cookie(usize current, const DirectoryEntry& entry) const override;
 
         const void* filesystem_identity() const override
         {

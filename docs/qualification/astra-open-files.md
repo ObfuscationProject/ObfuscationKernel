@@ -46,9 +46,11 @@ loads no leaf pointer at fd 1 and 10,000 at fd 63 or 1023. Lock acquisition
 stays at one files lock per pin plus the description lock for shared pins.
 These counts measure lookup work. They do not measure latency or contention.
 
-A dense fork including child stdio setup used 149 slot lookups and 85
-description probes at 64 descriptors, 2118 and 1045 at 1024. The test bounds
-both totals and injects page refusal and reference overflow before publication.
+Fork inherits stdio directly into the hidden child. A dense fork used 132
+slot lookups and 64 description probes at 64 descriptors, 2108 and 1024 at
+1024. The model checks that a leaf holding only a child event alias needs
+no child frame. It injects page refusal and reference overflow and checks
+that a retry can reuse the frame before any process slot is recycled.
 
 The hosted x86_64 Linux select translation unit at 1024 descriptors with
 GCC `-O1 -fstack-usage` reported these individual frames in bytes.

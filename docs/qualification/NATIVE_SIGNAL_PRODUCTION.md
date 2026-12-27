@@ -59,9 +59,9 @@ leader notification cause remain distinct from the final group wait cause.
 
 Failure during retirement stops native service before transition, event or
 subsequent entry. Failure is returned to the administrative caller; it does not
-fall through to unconditional scheduler reaping. Non-Linux tasks and unpublished
-rollback retain their old cleanup policy, with a checked runtime-status barrier
-before immediate scheduler cleanup. Low-level direct scheduler deletion remains
+fall through to unconditional scheduler reaping. Non-Linux tasks retain
+the runtime-status check before immediate scheduler cleanup. A fork that
+fails before publication releases the hidden child's resources directly. Low-level direct scheduler deletion remains
 an infrastructure operation, not a published native-user termination API.
 
 Existing UI/extension callbacks run after committed administrative completion.

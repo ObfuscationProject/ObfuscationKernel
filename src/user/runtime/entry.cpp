@@ -307,6 +307,19 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     auto& space = process->resources().native_space;
     const auto number = static_cast<N>(call.number);
     const auto& a = call.arguments;
+    if (number == N::child_events)
+    {
+        if (process->resources().personality != Personality::native)
+        {
+            return -38;
+        }
+        if (a[0] || a[1] || a[2] || a[3] || a[4] || a[5])
+        {
+            return -22;
+        }
+        auto fd = kernel.scheduler().create_child_events(pid);
+        return fd ? static_cast<i64>(fd.value()) : error(fd.status());
+    }
     if (number == N::pty_pair)
     {
         if (process->resources().personality != Personality::native)
@@ -1797,8 +1810,7 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     }
     shared_capture.set_entry(enter_unlocked);
     emit_pool_stats();
-    tcp_wait_stats = &kernel.native_tcp_waits().stats();
-    transmit_backlog_stats = &kernel.transmit_backlog();
+    network_kernel = &kernel;
     emit_entry_stack_stats();
 #ifdef OK_ENABLE_TEST_POINTS
     if (auto status = check_runtime_objects(); !status)

@@ -333,7 +333,7 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             CHECK(!m.duplicate_slots && m.description_slots == 1);
-            CHECK(m.detached_slots == 128 * m.operations);
+            CHECK(!m.detached_slots); // An empty ready set needs no walk of the node table.
             CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;
             std::printf(

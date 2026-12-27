@@ -174,7 +174,8 @@ struct OpenFileDescription
     bool writable{false};
     bool console{false};
     bool input_console{false};
-    bool large_file{false}; // Size policy admitted when opening the description.
+    bool large_file{false};   // Size policy admitted when opening the description.
+    bool child_events{false}; // Process-local poll of waitable exits.
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
@@ -344,7 +345,28 @@ public:
         return count_;
     }
 
-    [[nodiscard]] FileDescriptor* entry(i32 fd)
+    Status set_close_on_exec(FdLike fd, bool enabled)
+    {
+        const auto* slot = entry(fd);
+        if (!slot || !slot->used)
+        {
+            return Status::bad_descriptor("bad file descriptor");
+        }
+        auto changed = *slot;
+        changed.close_on_exec = enabled;
+        assign(fd, changed);
+        return {};
+    }
+
+    [[nodiscard]] const FileDescriptor* entry(i32 fd) const
+    {
+        return const_cast<FileDescriptorTable&>(*this).mutable_entry(fd);
+    }
+
+private:
+    friend class SchedulerState;
+
+    [[nodiscard]] FileDescriptor* mutable_entry(i32 fd)
     {
 #if defined(OK_HOSTED_LOCK_MODEL)
         ++lookup_counts.slots;
@@ -365,11 +387,6 @@ public:
         return page ? &(*page)[(n - local) % width] : nullptr;
     }
 
-    [[nodiscard]] const FileDescriptor* entry(i32 fd) const
-    {
-        return const_cast<FileDescriptorTable&>(*this).entry(fd);
-    }
-
     // Under files, or for a private snapshot. The slot and all maps change together.
     void assign(i32 fd, FileDescriptor value)
     {
@@ -377,15 +394,17 @@ public:
         const auto bit = 1u << (fd % 32);
         count_ -= !!(used_[word] & bit);
         count_ += value.used;
-        *entry(fd) = value;
+        *mutable_entry(fd) = value;
         set(used_[word], bit, value.used);
         set(reserved_[word], bit, value.reservation != 0);
-        set(exec_[word], bit, value.used && value.close_on_exec);
+        // Child events close even after dup or F_SETFD clears the flag.
+        set(exec_[word], bit, value.used && (value.close_on_exec || (value.open && value.open->child_events)));
         set(occupied_words_, 1u << word, used_[word] != 0);
         set(exec_words_, 1u << word, exec_[word] != 0);
         set(full_words_, 1u << word, (used_[word] | reserved_[word]) == ~u32{0});
     }
 
+public:
     [[nodiscard]] i32 lowest_free(i32 start, i32 limit) const
     {
         return next(start, limit, ~full_words_, [&](usize word) { return ~(used_[word] | reserved_[word]); });
@@ -407,14 +426,14 @@ public:
         {
             if (!entry(start))
             {
-                const auto fd = source.next_open(start);
-                if (fd < 0)
+                for (auto fd = source.next_open(start); fd >= 0 && static_cast<usize>(fd) < start + width;
+                     fd = source.next_open(fd + 1))
                 {
-                    break;
-                }
-                if (static_cast<usize>(fd) < start + width)
-                {
-                    return fd;
+                    const auto* open = source.entry(fd)->open;
+                    if (!open || !open->child_events)
+                    {
+                        return fd;
+                    }
                 }
             }
         }

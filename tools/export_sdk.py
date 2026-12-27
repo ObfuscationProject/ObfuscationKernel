@@ -24,7 +24,7 @@ NATIVE_CONSOLE_INPUT_HEADERS = (
     "ok/sched/scheduler.hpp", "ok/uapi/syscall.h", "ok/core/types.hpp",
 )
 NATIVE_CONSOLE_INPUT_DEFINES = {
-    "OK_UAPI_VERSION_MAJOR": "0", "OK_UAPI_VERSION_MINOR": "20", "OK_UAPI_VERSION_PATCH": "0",
+    "OK_UAPI_VERSION_MAJOR": "0", "OK_UAPI_VERSION_MINOR": "21", "OK_UAPI_VERSION_PATCH": "0",
     "OK_NATIVE_CONSOLE_LEASE_VERSION": "1", "OK_CONSOLE_EPOCH_MAX": "0x3fffffffU",
     "OK_SYS_CONSOLE_CLAIM": "1028ULL", "OK_SYS_CONSOLE_REVOKE": "1029ULL",
     "OK_SYS_CONSOLE_FLUSH": "1030ULL",
@@ -1443,11 +1443,11 @@ def validate_uapi_version(header: Path) -> None:
     if any(token in source for token in ('/*', '*/', '"', "'")):
         raise ValueError("kernel SDK UAPI version has unsupported syntax")
     directives = [" ".join(line.split()) for line in source.split("\n") if line.lstrip().startswith("#")]
-    for component, expected in (("MAJOR", "0"), ("MINOR", "20"), ("PATCH", "0")):
+    for component, expected in (("MAJOR", "0"), ("MINOR", "21"), ("PATCH", "0")):
         name = "OK_UAPI_VERSION_" + component
         definitions = [line for line in directives if re.match(r"#define " + name + r"(?:\s|\(|$)", line)]
         if definitions != ["#define " + name + " " + expected]:
-            raise ValueError(f"kernel SDK UAPI version requires UAPI 0.20.0: invalid {component.lower()} version")
+            raise ValueError(f"kernel SDK UAPI version requires UAPI 0.21.0: invalid {component.lower()} version")
 
 
 NATIVE_MODULE_PROFILE = "okmod-elf-rel-v1"
@@ -1663,6 +1663,10 @@ def export(args: argparse.Namespace) -> None:
     validate_native_job_control_profile(args.headers)
     validate_boot_archive_directory_profile(args.headers)
     validate_native_termination_profile(args.headers)
+    _, directives = uapi_contract_directives(args.headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
+                                             ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "child events")
+    require_uapi_defines(directives, {"OK_SYS_CHILD_EVENTS": "1036ULL", "OK_NATIVE_CHILD_EVENTS_VERSION": "1U"},
+                         "child events")
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".kernel-sdk-", dir=output.parent) as tmp:

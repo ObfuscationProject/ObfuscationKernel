@@ -243,14 +243,15 @@ void many()
         CHECK(page);
         for (usize i = 0; i < page.value().count; ++i)
         {
-            if (const auto name = page.value().entries[i].name.view(); name[0] >= '1' && name[0] <= '9')
+            const auto& entry = page.value().entries[i];
+            start = proc.root().next_directory_cookie(start, entry);
+            if (const auto name = entry.name.view(); name[0] >= '1' && name[0] <= '9')
             {
                 const u64 pid = std::stoull(std::string(name));
                 CHECK(pid > last);
                 last = pid, ++seen;
             }
         }
-        start += page.value().count;
         if (page.value().count < fs::directory_listing_capacity)
         {
             break;
@@ -286,16 +287,69 @@ struct Fixture
     fs::VirtualFileSystem vfs;
     driver::ConsoleDriver console;
     posix::PosixService posix;
+
+    explicit Fixture(Model& model)
+    {
+        CHECK(console.start() && posix.initialize(vfs, console, scheduler));
+        CHECK(vfs.create({.credentials = {}}, "/proc", fs::NodeType::directory, 0555, 0, 0));
+        proc.attach(model.source());
+        CHECK(vfs.mount("/proc", proc.root()));
+    }
 };
+
+template <posix::DirectoryPolicy Policy>
+void listing_after_reap()
+{
+    Model model;
+    for (u64 i = 0; i < 40; ++i)
+    {
+        model.add(1000 + 3 * i, "p", 0);
+    }
+    auto f = std::make_unique<Fixture>(model);
+    auto pid = f->scheduler.create_process("reader", {});
+    CHECK(pid && f->posix.activate(pid.value()));
+    const auto fd = f->posix.open("/proc", posix::o_DIRECTORY);
+    CHECK(fd);
+
+    constexpr usize dots = Policy == posix::DirectoryPolicy::linux ? 2 : 0;
+    constexpr usize fixed = 1 + fs::ProcFileSystem::system_file_count;
+    usize seen = 0;
+    auto read = [&](usize limit)
+    {
+        const auto result = f->posix.enumerate_directory<Policy>(
+            fd.value(),
+            [&](const fs::DirectoryEntry& entry, u64) -> Result<usize>
+            {
+                if (seen == limit)
+                {
+                    return usize{0};
+                }
+                if (seen >= dots + fixed)
+                {
+                    CHECK(entry.name.view() == std::to_string(1000 + 3 * (seen - dots - fixed)));
+                }
+                if (++seen == dots + fs::directory_listing_capacity)
+                {
+                    model.remove(1000); // Between provider pages of the same read.
+                }
+                return usize{1};
+            }
+        );
+        CHECK(result);
+        return result.value();
+    };
+    constexpr usize first = dots + fixed + 30;
+    CHECK(read(first) == first);
+    model.remove(1000 + 3 * 29); // The last PID returned by the short read.
+    CHECK(read(~usize{0}) == 10);
+    CHECK(read(~usize{0}) == 0);
+    CHECK(f->posix.close(fd.value()));
+}
 
 usize opens()
 {
     Model model;
-    auto f = std::make_unique<Fixture>();
-    CHECK(f->console.start() && f->posix.initialize(f->vfs, f->console, f->scheduler));
-    CHECK(f->vfs.create({.credentials = {}}, "/proc", fs::NodeType::directory, 0555, 0, 0));
-    f->proc.attach(model.source());
-    CHECK(f->vfs.mount("/proc", f->proc.root()));
+    auto f = std::make_unique<Fixture>(model);
     const auto root = f->scheduler.create_process("root", {}), user = f->scheduler.create_process("user", {});
     CHECK(root && user);
     f->scheduler.find(user.value())->set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
@@ -371,6 +425,8 @@ int main()
 {
     tree();
     many();
+    listing_after_reap<posix::DirectoryPolicy::native>();
+    listing_after_reap<posix::DirectoryPolicy::linux>();
     const usize refused = opens();
     accounting();
     std::printf("PROCFS_MODEL_PASS checks=%zu refused_opens=%zu listed=64 constinit=1 guest=0\n", checks, refused);

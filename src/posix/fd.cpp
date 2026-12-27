@@ -1974,19 +1974,17 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             // been closed since the pin).
             auto& owned = resources();
             const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
-            auto* slot = owned.files.entry(fd);
+            if (command == f_SETFD)
+            {
+                auto status = owned.files.set_close_on_exec(fd, (argument & fd_CLOEXEC) != 0);
+                return status ? Result<i64>{0} : Result<i64>{status};
+            }
+            const auto* slot = owned.files.entry(fd);
             if (!slot || !slot->used)
             {
                 return Status::bad_descriptor("bad file descriptor");
             }
-            if (command == f_GETFD)
-            {
-                return slot->close_on_exec ? fd_CLOEXEC : 0;
-            }
-            auto changed = *slot;
-            changed.close_on_exec = (argument & fd_CLOEXEC) != 0;
-            owned.files.assign(fd, changed);
-            return 0;
+            return slot->close_on_exec ? fd_CLOEXEC : 0;
         }
         case f_GETFL:
         {

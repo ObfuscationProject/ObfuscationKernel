@@ -226,12 +226,11 @@ void inherited_masks(Kernel& kernel)
     CHECK(child > 0 && complete && kernel.scheduler().find_thread(pid, child)->native_signal_mask == peer_mask);
     auto forked = kernel.scheduler().fork_process(pid, false);
     CHECK(forked);
-    auto* fork = kernel.scheduler().find(forked.value());
+    auto* fork = kernel.scheduler().staged_fork(pid, forked.value());
     CHECK(fork->leader().native_signal_mask == peer_mask);
     fork->leader().native_signal_mask.set(12, false);
     CHECK(caller->native_signal_mask == peer_mask);
-    native::finish(kernel, forked.value(), 0);
-    CHECK(kernel.posix().wait(pid, forked.value()));
+    CHECK(kernel.scheduler().discard_fork(pid, forked.value()));
     // Exercise the mask-preserving install mechanism; actual exec argument/load
     // and old-MM ownership use a separate executed-dispatch regression.
     const auto saved = caller->native_signal_mask;

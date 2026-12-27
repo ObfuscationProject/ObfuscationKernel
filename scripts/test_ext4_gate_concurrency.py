@@ -61,7 +61,7 @@ def main():
                 binary = directory / f"{name}-{label}"
                 subprocess.run([
                     *shlex.split(args.cxx), "-std=c++23", "-O2", "-g", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                    "-fno-exceptions", "-pthread", "-DOK_ARCH_TARGET_X86_64", *flags, *defines,
+                    "-fno-exceptions", "-pthread", "-DOK_ARCH_TARGET_X86_64", "-DOK_EXT4_GATE_MODEL", *flags, *defines,
                     *(["-DOK_HOSTED_LOCK_MODEL"] if replacement else []),
                     f"-I{root / 'include'}", str(root / test), *(str(root / source) for source in SOURCES),
                     "-o", str(binary)], check=True)

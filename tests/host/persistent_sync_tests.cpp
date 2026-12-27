@@ -1,8 +1,10 @@
 // Actual mounted provider/POSIX/native dispatch over hosted model transport.
+// clang-format off
+#include "native_clock_model.hpp" // Includes <thread> before the fixtures bring ok::syscall into scope.
+// clang-format on
 #include "ext4_mounted_retention_support.hpp"
 #include "ext4_mounted_support.hpp"
 #include "ext4_realtime_model.hpp"
-#include "native_clock_model.hpp"
 
 #include <memory>
 
@@ -320,7 +322,7 @@ int main(int argc, char** argv)
     {
         return 2;
     }
-    static_assert(OK_NATIVE_PERSISTENT_SYNC_VERSION == 1 && OK_UAPI_VERSION_MINOR == 20);
+    static_assert(OK_NATIVE_PERSISTENT_SYNC_VERSION == 1 && OK_UAPI_VERSION_MINOR == 21);
     static_assert(OK_SYS_SYNC_PERSISTENT == static_cast<u64>(N::sync_persistent));
     std::ifstream input(argv[1], std::ios::binary);
     CHECK(input);

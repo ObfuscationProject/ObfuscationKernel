@@ -410,7 +410,7 @@ void lifecycle(Kernel& kernel, sched::ProcessId pid)
     auto* parent = kernel.scheduler().find(pid);
     const Credentials ids{.uid = 17, .gid = 27, .euid = 18, .egid = 28, .suid = 19, .sgid = 29};
     parent->set_credentials(ids);
-    const auto child = kernel.scheduler().fork_process(pid, false);
+    const auto child = kernel.scheduler().fork_process(pid);
     CHECK(child);
     auto* copy = kernel.scheduler().find(child.value());
     CHECK(copy && same(copy->credentials(), ids));

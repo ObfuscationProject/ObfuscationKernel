@@ -33,6 +33,10 @@ Implemented baseline syscall groups:
   `exit`, `exit_group`, `umask`.
 - Kernel debug: `ok_debug`.
 
+Native parents can poll [child events](process-resources.md#native-child-events)
+alongside other descriptors with `OK_SYS_CHILD_EVENTS` and `OK_SYS_POLL`.
+Collection remains with `OK_SYS_WAIT4`.
+
 Terminal ioctls, `/dev/ptmx` and `/dev/pts` opens, `OK_O_NOCTTY`, job-control
 waits and native SIG_DFL/SIG_IGN dispositions (UAPI 0.17, `ok/uapi/termios.h`
 and `ok/uapi/job_control.h`) are described in the [terminal contract](tty.md).

@@ -43,11 +43,6 @@ struct SchedulerIdentityTestAccess
     {
         return scheduler.pipe_locks_[index];
     }
-
-    static void clear(SchedulerState& scheduler, ProcessControlBlock& process)
-    {
-        scheduler.clear_current(process);
-    }
 };
 } // namespace ok::sched
 
@@ -274,7 +269,7 @@ void shared_observers()
     };
     locked(smp::LockStat::ofd_table, [&] { CHECK(s.open_description_count() == f.baseline + 2); });
     locked(smp::LockStat::ofd_table, [&] { CHECK(s.unix_endpoint_count() == 0); });
-    // Fork fails in preflight, before duplication can mask a missing lock.
+    // Overflow must unwind the snapshot under the same locks.
     open->references = ~usize{0};
     locked(
         smp::LockStat::ofd_table,
@@ -307,10 +302,18 @@ void shared_observers()
     CHECK(s.close_descriptor(files, a));
     CHECK(s.close_descriptor(files, b));
     const auto other = f.process();
-    CHECK(s.activate_thread(other, other, 1));
-    locked(smp::LockStat::task, [&] { SchedulerIdentityTestAccess::clear(s, *s.find(pid)); });
-    CHECK(s.current_pid(1) == other);
-    s.put_prev(1);
+    {
+        const smp::ScopedHostedCpu owner{1};
+        CHECK(s.activate_thread(other, other, 1));
+    }
+    // An exit takes its own task lock and leaves the other CPU's slot alone.
+    locked(smp::LockStat::task, [&] { CHECK(s.exit_process(pid, 0)); });
+    CHECK(s.exit_process(other, 0).code() == StatusCode::busy);
+    CHECK(s.current_pid(1) == other && f.resources(other).files.open_count() == 3);
+    {
+        const smp::ScopedHostedCpu owner{1};
+        s.put_prev(1);
+    }
     expect_clean_checks();
 }
 
@@ -2041,6 +2044,20 @@ void descriptor_leaves()
     CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
     s.bind_pipe_pages(pool);
     CHECK(!r.files.entry(last));
+    // A leaf containing only a process-local alias must cost the child no frame.
+    const auto events = s.create_child_events(pid);
+    CHECK(events);
+    const auto id = f.description(r, events.value());
+    CHECK(s.install_descriptor(r, last, id, false));
+    CHECK(r.files.set_close_on_exec(events.value(), false));
+    CHECK(!r.files.entry(last)->close_on_exec && !r.files.entry(events.value())->close_on_exec);
+    const auto staged = s.fork_process(pid, false);
+    CHECK(staged && !s.find(staged.value()) && s.find(pid)->children().empty());
+    auto* embryo = s.staged_fork(pid, staged.value());
+    CHECK(embryo && !embryo->fd_table().entry(last) && !embryo->fd_table().contains(events.value()));
+    CHECK(s.open_description(id)->references == 2 && pool.object_count() == 1);
+    CHECK(s.discard_fork(pid, staged.value()));
+    CHECK(s.close_on_exec_descriptors(r) && !s.open_description(id) && r.files.open_count() == 3);
     CHECK(s.install_descriptor(r, last, 1, true));
     auto* open = s.open_description(1);
     const auto refs = open->references;
@@ -2076,6 +2093,23 @@ void descriptor_leaves()
     CHECK(s.close_on_exec_descriptors(r));
     CHECK(!r.files.contains(last) && pool.object_count() == 1);
     CHECK(s.drain_all_resources() && !pool.object_count());
+
+    // Only the embryo draws from this pool. A failed snapshot must return its leaf immediately.
+    Fixture retry;
+    auto& scheduler = retry.scheduler;
+    const auto parent = retry.process();
+    CHECK(scheduler.install_descriptor(retry.resources(parent), last, 1));
+    scheduler.bind_pipe_pages(pool);
+    auto* shared = scheduler.open_description(1);
+    const auto saved = shared->references;
+    shared->references = ~usize{0} - 1;
+    CHECK(scheduler.fork_process(parent).status().code() == StatusCode::overflow);
+    CHECK(shared->references == ~usize{0} - 1 && !pool.object_count());
+    shared->references = saved;
+    const auto child = scheduler.fork_process(parent, false);
+    CHECK(child && pool.object_count() == 1 && shared->references == saved + 2);
+    CHECK(scheduler.discard_fork(parent, child.value()) && !pool.object_count() && shared->references == saved);
+    CHECK(scheduler.drain_all_resources());
     expect_clean_checks();
 }
 
@@ -2117,7 +2151,7 @@ void descriptor_snapshot()
     lookup_counts = {};
     auto dense = s.fork_process(pid);
     const auto probes = lookup_counts;
-    // Include child stdio setup and the private leaf rechecks.
+    // Include the private leaf rechecks.
     CHECK(probes.slots <= 4 * max_process_fds + 32);
     CHECK(probes.descriptions <= max_process_fds + 32);
     std::printf("fork_fds=%zu slots=%zu ofd_probes=%zu\n", max_process_fds, probes.slots, probes.descriptions);

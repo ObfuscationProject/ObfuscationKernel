@@ -17,6 +17,12 @@ namespace ok::sched
 {
 namespace
 {
+// The selector uses bits 0..32. The TCB keeps it unchanged for restarts.
+constexpr u64 child_channel(ProcessId parent, u64 selector)
+{
+    static_assert(max_task_id < (u64{1} << 31));
+    return (parent << 33) | selector;
+}
 
 bool process_has_runnable_thread(const ProcessControlBlock& process)
 {
@@ -45,6 +51,45 @@ bool process_allowed_on(const ProcessControlBlock& process, smp::CpuId cpu, Proc
         return process.pid() == current || process_has_runnable_thread(process);
     }
     return false;
+}
+
+const ProcessControlBlock* next_runnable(
+    ConstProcessRange processes,
+    ProcessId current,
+    smp::CpuId cpu,
+    bool kernel_only
+)
+{
+    const auto indices = processes.indices();
+    usize start = 0;
+    for (auto i : indices)
+    {
+        if (const auto* process = processes.at(i); process && process->pid() == current)
+        {
+            start = i + 1;
+            break;
+        }
+    }
+
+    // Highest priority first, with ties in slot order after the current process.
+    const ProcessControlBlock* best = nullptr;
+    for (auto part : {indices.from(start), indices.before(start)})
+    {
+        for (auto i : part)
+        {
+            const auto* process = processes.at(i);
+            if (!process || (kernel_only && process->execution() != ProcessExecution::kernel_thread)
+                || !process_allowed_on(*process, cpu, current))
+            {
+                continue;
+            }
+            if (!best || process->priority() > best->priority())
+            {
+                best = process;
+            }
+        }
+    }
+    return best;
 }
 
 // A detached ticket can outlive its process. Embryos build the PCB outside the task lock.
@@ -131,28 +176,6 @@ bool process_counts_as_cpu_work(const ProcessControlBlock& process)
 {
     return process.cpu_accounting() == ProcessCpuAccounting::accounted && !is_idle_process(process);
 }
-
-// Linux getters accept a live nonleader TID as well as a PID. Completed
-// nonleaders are no longer addressable, while a leader remains until reap.
-const ProcessControlBlock* session_process(const SchedulerState& scheduler, ProcessId task)
-{
-    if (const auto* process = scheduler.find(task))
-    {
-        return process;
-    }
-    for (const auto& process : scheduler.processes())
-    {
-        for (const auto& thread : process.live_threads())
-        {
-            if (thread.tid == task && thread.owner == process.pid())
-            {
-                return &process;
-            }
-        }
-    }
-    return nullptr;
-}
-
 } // namespace
 
 ProcessControlBlock::ProcessControlBlock(ProcessId pid, std::string_view name, bool background)
@@ -171,48 +194,10 @@ Result<ProcessId> RoundRobinPolicy::pick_next(ConstProcessRange processes, Proce
         return Status::not_found("no processes available");
     }
 
-    // Slot order; the search starts after the current process's slot.
-    constexpr usize count = ConstProcessRange::capacity();
-    usize start = 0;
-    for (usize i = 0; i < count; ++i)
+    if (const auto* best = next_runnable(processes, current, cpu, false))
     {
-        if (const auto* process = processes.at(i); process && process->pid() == current)
-        {
-            start = (i + 1) % count;
-            break;
-        }
+        return best->pid();
     }
-
-    u8 best_priority = scheduler_min_priority;
-    bool found = false;
-    for (usize offset = 0; offset < count; ++offset)
-    {
-        const auto* process = processes.at((start + offset) % count);
-        if (!process || !process_allowed_on(*process, cpu, current))
-        {
-            continue;
-        }
-        if (!found || process->priority() > best_priority)
-        {
-            best_priority = process->priority();
-            found = true;
-        }
-    }
-
-    if (!found)
-    {
-        return Status::would_block("no runnable process");
-    }
-
-    for (usize offset = 0; offset < count; ++offset)
-    {
-        const auto* process = processes.at((start + offset) % count);
-        if (process && process_allowed_on(*process, cpu, current) && process->priority() == best_priority)
-        {
-            return process->pid();
-        }
-    }
-
     return Status::would_block("no runnable process");
 }
 
@@ -237,7 +222,25 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     arch::CpuContext initial_context
 )
 {
-    smp::check_bkl("SchedulerState::create_process_with_pid");
+    auto slot = prepare_process(pid, name, initial_context);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    const TableHold table{task_table_};
+    publish_slot(*slot.value(), pid);
+    ++created_processes_;
+    return pid;
+}
+
+Result<ProcessSlot*> SchedulerState::prepare_process(
+    ProcessId pid,
+    std::string_view name,
+    arch::CpuContext initial_context,
+    ProcessResources* parent
+)
+{
+    smp::check_bkl("SchedulerState::prepare_process");
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission is closed");
@@ -262,7 +265,6 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     process.task_lock_ = &slot->task;
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
     process.start_ns_ = accounting_now();
-    ++created_processes_;
     process.threads_[0] = ThreadControlBlock{
         .tid = process.pid(),
         .owner = process.pid(),
@@ -288,13 +290,20 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     slot->transition = GroupTransition::none;
     slot->transition_tid = 0;
     slot->exit_request = {};
-    initialize_resources(process.resources());
+    if (parent)
     {
-        // Published last: lookups see the slot only once the PCB is complete.
-        const TableHold table{task_table_};
-        publish_slot(*slot, pid);
+        if (auto status = inherit_descriptors(*parent, process.resources().files); !status)
+        {
+            process.resources().files.clear();
+            release_process_slot(*slot);
+            return status;
+        }
     }
-    return pid;
+    else
+    {
+        initialize_resources(process.resources());
+    }
+    return slot;
 }
 
 Result<ProcessId> SchedulerState::create_init_process(arch::CpuContext initial_context)
@@ -542,7 +551,7 @@ Status SchedulerState::kill_process(ProcessId pid)
     {
         return Status::not_found("process not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         if (auto status = exit_process(pid, -1); !status.ok())
         {
@@ -571,8 +580,9 @@ Status SchedulerState::configure_cpus(usize cpu_count)
         }
     }
     cpu_count_ = cpu_count;
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
             continue;
@@ -633,8 +643,9 @@ Status SchedulerState::offline_cpu(smp::CpuId cpu)
     const u32 remaining = online_cpus() & ~(1u << cpu);
     {
         const TableHold table{task_table_};
-        for (const auto& slot : slots_)
+        for (auto slot_index : occupied_slots())
         {
+            const auto& slot = slots_[slot_index];
             if (!slot.visible() || slot.state() == ProcessLifecycle::zombie)
             {
                 continue;
@@ -961,7 +972,8 @@ ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
     }
     for (auto& process : process_range())
     {
-        if (process.state() == ProcessState::zombie || process.state() == ProcessState::exited)
+        TaskHold hold{task_slot(process)};
+        if (process.departed())
         {
             continue;
         }
@@ -1007,32 +1019,7 @@ Result<ProcessId> SchedulerState::schedule_kernel_thread_on_cpu(smp::CpuId cpu)
     {
         return Status::invalid_argument("scheduler cpu id out of range");
     }
-    const auto current = current_pid(cpu);
-    const auto range = process_range();
-    constexpr usize count = ProcessRange::capacity();
-    usize start = 0;
-    for (usize i = 0; i < count; ++i)
-    {
-        if (const auto* process = range.at(i); process && process->pid() == current)
-        {
-            start = (i + 1) % count;
-        }
-    }
-    // Highest priority first, then round robin after the current record.
-    const ProcessControlBlock* best = nullptr;
-    for (usize offset = 0; offset < count; ++offset)
-    {
-        const auto* process = range.at((start + offset) % count);
-        if (!process || process->execution() != ProcessExecution::kernel_thread
-            || !process_allowed_on(*process, cpu, current))
-        {
-            continue;
-        }
-        if (!best || process->priority() > best->priority())
-        {
-            best = process;
-        }
-    }
+    const auto* best = next_runnable(process_range(), current_pid(cpu), cpu, true);
     if (!best)
     {
         return Status::would_block("no runnable kernel thread");
@@ -1419,6 +1406,21 @@ void SchedulerState::settle_park(smp::CpuId cpu, WaitClass wait_class, bool prob
     }
 }
 
+ThreadId SchedulerState::live_native_tid(const ProcessControlBlock& process, ThreadId requested)
+{
+    TaskHold hold{task_slot(process)};
+    ThreadId selected{};
+    for (const auto& thread : process.live_threads())
+    {
+        if (thread.native_active && thread.state != ProcessState::exited && (!requested || thread.tid == requested)
+            && (!selected || thread.tid < selected))
+        {
+            selected = thread.tid;
+        }
+    }
+    return selected;
+}
+
 SchedulerState::WaitSnapshot SchedulerState::wait_snapshot(
     const ProcessControlBlock& process,
     const ThreadControlBlock& thread
@@ -1490,8 +1492,9 @@ usize SchedulerState::audit_queues()
 {
     usize repairs = 0;
     const TableHold table{task_table_};
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (slot.state() != ProcessLifecycle::live)
         {
             continue;
@@ -1923,6 +1926,10 @@ Status SchedulerState::block_process(ProcessId pid)
     {
         auto& slot = task_slot(*process);
         TaskHold hold{slot};
+        if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+        {
+            return Status::busy("process is still selected on another CPU");
+        }
         for (auto& thread : process->live_threads())
         {
             thread.state = ProcessState::blocked;
@@ -1930,7 +1937,10 @@ Status SchedulerState::block_process(ProcessId pid)
             forget_queued_locked(slot, thread);
         }
     }
-    clear_current(*process);
+    if (own_slot(pid))
+    {
+        put_prev(smp::current_cpu());
+    }
     return Status::success();
 }
 
@@ -2080,8 +2090,9 @@ const ProcessControlBlock* SchedulerState::find(ProcessId pid) const
 
 ProcessSlot* SchedulerState::visible_slot(ProcessId pid)
 {
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (slot.names(pid))
         {
             return &slot;
@@ -2092,8 +2103,9 @@ ProcessSlot* SchedulerState::visible_slot(ProcessId pid)
 
 const ProcessSlot* SchedulerState::visible_slot(ProcessId pid) const
 {
-    for (const auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        const auto& slot = slots_[slot_index];
         if (slot.names(pid))
         {
             return &slot;
@@ -2108,7 +2120,7 @@ std::optional<usize> SchedulerState::slot_of(ProcessId pid) const
     {
         return std::nullopt;
     }
-    for (usize i = 0; i < slots_.size(); ++i)
+    for (auto i : occupied_slots())
     {
         if (slots_[i].pid.load(std::memory_order_acquire) == pid)
         {
@@ -2127,7 +2139,14 @@ ProcessPin SchedulerState::pin(ProcessId pid)
 ProcessSlot* SchedulerState::claim_process_slot()
 {
     const TableHold table{task_table_};
-    return claim_free_slot(slots_.data(), slots_.size(), next_slot_);
+    auto* slot = claim_free_slot(slots_.data(), slots_.size(), next_slot_);
+    if (slot)
+    {
+        const auto index = static_cast<usize>(slot - slots_.data());
+        slot->occupied_word = &occupied_[index / 32];
+        slot->occupied_bit = u32{1} << (index % 32);
+    }
+    return slot;
 }
 
 void SchedulerState::release_process_slot(ProcessSlot& slot)
@@ -2198,8 +2217,9 @@ ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
     }
     auto& slot = slots_[handle.index / max_threads_per_process];
     auto& thread = slot.pcb.threads_[handle.index % max_threads_per_process];
-    return slot.state() != ProcessLifecycle::free && thread.slot_state != ThreadSlotState::free
-                   && thread.tid == handle.tid
+    const auto state = slot.state();
+    return state != ProcessLifecycle::free && state != ProcessLifecycle::embryo
+                   && thread.slot_state != ThreadSlotState::free && thread.tid == handle.tid
                ? &thread
                : nullptr;
 }
@@ -2519,19 +2539,6 @@ usize SchedulerState::open_description_count() const
     return count;
 }
 
-void SchedulerState::clear_current(ProcessControlBlock& process)
-{
-    // Only this group is quiesced. Other CPUs change their slots without the BKL.
-    TaskHold hold{task_slot(process)};
-    for (const auto& thread : process.thread_records())
-    {
-        if (thread.on_cpu < cpu_slots_.size())
-        {
-            vacate_cpu_slot(thread.on_cpu);
-        }
-    }
-}
-
 Status SchedulerState::activate(ProcessId pid, smp::CpuId cpu)
 {
     if (cpu >= cpu_count_)
@@ -2578,6 +2585,58 @@ Status SchedulerState::activate_thread(ProcessId pid, ThreadId tid, smp::CpuId c
     return selected ? Status::success() : selected.status();
 }
 
+Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescriptorTable& child)
+{
+    for (;;)
+    {
+        i32 missing;
+        {
+            const FilesLock::Lock::Guard files(parent.files_lock.lock());
+            if (parent.unix_receive_operations || parent.prepared_descriptor_operations)
+            {
+                return Status::busy("prepared descriptor operation cannot be cloned by fork");
+            }
+            missing = child.missing_leaf(parent.files);
+            if (missing < 0)
+            {
+                // Parent references keep every rollback local to this hold.
+                const OfdTableLock::Guard table(ofd_table_);
+                Status result{};
+                for (auto fd = parent.files.next_open(0); fd >= 0; fd = parent.files.next_open(fd + 1))
+                {
+                    const auto& slot = *parent.files.entry(fd);
+                    auto* open = open_description(slot.description);
+                    if (!open || open != slot.open || !open->references)
+                    {
+                        result = Status::bad_descriptor("fork found a stale open description");
+                        break;
+                    }
+                    if (open->child_events)
+                    {
+                        continue;
+                    }
+                    if (open->references == ~usize{0})
+                    {
+                        result = Status::overflow("fork open description references would overflow");
+                        break;
+                    }
+                    ++open->references;
+                    child.assign(fd, slot);
+                }
+                if (!result)
+                {
+                    child.visit([](i32, const FileDescriptor& slot) { --slot.open->references; });
+                }
+                return result;
+            }
+        }
+        if (auto status = child.ensure(missing, pipe_pages_); !status)
+        {
+            return status;
+        }
+    }
+}
+
 Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 {
     smp::check_bkl("SchedulerState::fork_process");
@@ -2594,8 +2653,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         return Status::busy("prepared descriptor operation cannot be cloned by fork");
     }
-    if (source->state() == ProcessState::zombie || source->state() == ProcessState::exited
-        || source->record_count() == 0)
+    if (source->departed() || source->record_count() == 0)
     {
         return Status::invalid_argument("parent process is not alive");
     }
@@ -2605,66 +2663,14 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     // Fork capacity is a retryable process-resource limit (EAGAIN), not an
     // arithmetic overflow. Check before retaining cwd or descriptor ownership.
-    if (source->children().full() || process_range().size() == max_processes)
+    if (source->children().full() || occupied_slots().full())
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
-    // Validate and take the entire snapshot in one hold of both locks. Leaves
-    // are grown outside them. Unpublished reservations stay with the parent.
-    FileDescriptorTable inherited;
-    for (;;)
+    if (next_task_id_ > max_task_id)
     {
-        i32 missing;
-        {
-            const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
-            const auto& parent_files = source->fd_table();
-            if (source->resources().unix_receive_operations || source->resources().prepared_descriptor_operations)
-            {
-                return Status::busy("prepared descriptor operation cannot be cloned by fork");
-            }
-            missing = inherited.missing_leaf(parent_files);
-            if (missing < 0)
-            {
-                // The parent still holds each edge, so rollback cannot run a provider.
-                const OfdTableLock::Guard table(ofd_table_);
-                Status result{};
-                for (i32 fd = parent_files.next_open(0); fd >= 0; fd = parent_files.next_open(fd + 1))
-                {
-                    const auto& slot = *parent_files.entry(fd);
-                    auto* open = open_description(slot.description);
-                    if (!open || open != slot.open || !open->references)
-                    {
-                        result = Status::bad_descriptor("fork found a stale open description");
-                        break;
-                    }
-                    if (open->references == ~usize{0})
-                    {
-                        result = Status::overflow("fork open description references would overflow");
-                        break;
-                    }
-                    ++open->references;
-                    inherited.assign(fd, slot);
-                }
-                if (!result)
-                {
-                    inherited.visit([](i32, const FileDescriptor& slot) { --slot.open->references; });
-                    return result;
-                }
-                break;
-            }
-        }
-        if (auto status = inherited.ensure(missing, pipe_pages_); !status)
-        {
-            return status;
-        }
+        return Status::overflow("process or thread identity exhausted");
     }
-    auto rollback = [&]
-    {
-        inherited.visit(
-            [&](i32 fd, const FileDescriptor& slot)
-            { record_resource_failure(release_description(slot.description), fd, slot.description, 0, false); }
-        );
-    };
     const ThreadControlBlock* calling_thread = &source->leader();
     for (const auto& thread : source->thread_records())
     {
@@ -2677,31 +2683,28 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         if (auto status = source->resources().cwd_node->retain(); !status.ok())
         {
-            rollback();
             return status;
         }
     }
-    auto child_pid = create_process(source->name(), calling_thread->context);
-    if (!child_pid)
+    auto slot = prepare_process(next_task_id_, source->name(), calling_thread->context, &source->resources());
+    if (!slot)
     {
-        rollback();
         if (source->resources().cwd_node)
         {
             static_cast<void>(source->resources().cwd_node->release());
         }
-        return child_pid.status();
+        return slot.status();
     }
-    auto* child = find(child_pid.value());
+    ++next_task_id_;
+    auto* child = &slot.value()->pcb;
     child->command_name_ = source->command_name_;
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
-    release_resources(child->resources());
     // Native runtime materializes distinct mappings and tables before it makes
     // the child runnable. Copy only the scalar and retained scheduler resources.
     const auto& parent_resources = source->resources();
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
-    child_resources.files = std::move(inherited);
     child_resources.memory = parent_resources.memory;
     child_resources.mappings = parent_resources.mappings;
     child_resources.cwd = parent_resources.cwd;
@@ -2713,9 +2716,6 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_resources.next_mapping_address = parent_resources.next_mapping_address;
     child_resources.file_mode_mask = parent_resources.file_mode_mask;
     child_resources.limits = parent_resources.limits;
-    child->set_parent(parent);
-    child->group_ = source->group_;
-    child->session_ = source->session_;
     child->has_execed_ = false;
     child->console_epoch_ = console_input_.inherit(source->console_epoch_);
     child->ctty_detached_ = source->ctty_detached_;
@@ -2742,17 +2742,121 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_thread.tls.robust_list = 0;
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
-    {
-        // Lineage changes under the task table (spec 4.12), which lineage
-        // readers without the kernel lock hold (getppid, getpgid, getsid).
-        const TableHold table{task_table_};
-        static_cast<void>(source->add_child(child_pid.value()));
-    }
+    child->set_parent(parent);
+    staged_forks_ |= u64{1} << child->process_slot();
+    const auto id = child->pid();
     if (publish)
     {
-        static_cast<void>(set_runnable(child_pid.value()));
+        if (auto status = publish_fork(parent, id); !status)
+        {
+            if (auto discarded = discard_fork(parent, id); !discarded)
+            {
+                return discarded;
+            }
+            return status;
+        }
     }
-    return child_pid;
+    return id;
+}
+
+ProcessControlBlock* SchedulerState::staged_fork(ProcessId parent, ProcessId child)
+{
+    smp::check_bkl("SchedulerState::staged_fork");
+    for (auto index : SlotIndices{staged_forks_})
+    {
+        auto& slot = slots_[index];
+        if (slot.state() == ProcessLifecycle::embryo && slot.pcb.pid() == child && slot.pcb.parent_pid() == parent)
+        {
+            return &slot.pcb;
+        }
+    }
+    return nullptr;
+}
+
+Status SchedulerState::discard_fork(ProcessId parent, ProcessId child)
+{
+    auto* process = staged_fork(parent, child);
+    if (!process)
+    {
+        return Status::not_found("fork embryo not found");
+    }
+    if (process->leader().entry_stack.pool || process->leader().kernel_stack_top
+        || process->resources().native_space.root || !process->resources().native_pages.empty())
+    {
+        return Status::busy("fork still owns native resources");
+    }
+    staged_forks_ &= ~(u64{1} << process->process_slot());
+    release_resources(process->resources());
+    release_process_slot(task_slot(*process));
+    return {};
+}
+
+Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
+{
+    auto* process = staged_fork(parent, child);
+    if (!process)
+    {
+        return Status::not_found("fork embryo not found");
+    }
+    smp::CpuId placed = no_cpu;
+    {
+        // A group kill either sees the child or condemns the parent first.
+        const TableHold table{task_table_};
+        auto* source = visible_slot(parent);
+        if (!source || source->pcb.departed())
+        {
+            return Status::not_found("fork parent departed");
+        }
+        if (shutdown_admission_closed_)
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        {
+            TaskGuard guard{*source};
+            if (source->flagged(RunFlag::pending_exit) || source->transition == GroupTransition::exit)
+            {
+                return Status::interrupted("fork parent has a pending exit");
+            }
+        }
+        if (auto status = source->pcb.add_child(child); !status)
+        {
+            return status;
+        }
+        process->group_ = source->pcb.group_;
+        process->session_ = source->pcb.session_;
+        process->set_state(ProcessState::runnable);
+        process->leader().state = ProcessState::runnable;
+        staged_forks_ &= ~(u64{1} << process->process_slot());
+        auto& slot = task_slot(*process);
+        publish_slot(slot, child);
+        ++created_processes_;
+        TaskGuard guard{slot};
+        placed = enqueue_locked(slot, process->leader());
+    }
+    notify_cpu(placed);
+    return {};
+}
+
+// Linux getters accept a live nonleader TID as well as a PID. Completed
+// nonleaders are no longer addressable, while a leader remains until reap.
+const ProcessControlBlock* SchedulerState::session_process(ProcessId task) const
+{
+    if (const auto* process = find(task))
+    {
+        return process;
+    }
+    for (const auto& process : processes())
+    {
+        TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
+        for (const auto& thread : process.live_threads())
+        {
+            if (thread.tid == task && thread.owner == process.pid())
+            {
+                return &process;
+            }
+        }
+    }
+    return nullptr;
 }
 
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
@@ -2765,7 +2869,7 @@ Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
     {
         return Status::no_process("process identity is negative");
     }
-    const auto* process = session_process(*this, pid == 0 ? caller : static_cast<ProcessId>(pid));
+    const auto* process = session_process(pid == 0 ? caller : static_cast<ProcessId>(pid));
     if (!process)
     {
         return Status::no_process("process group target not found");
@@ -2783,12 +2887,38 @@ Result<ProcessId> SchedulerState::session_id(ProcessId caller, i32 pid) const
     {
         return Status::no_process("process identity is negative");
     }
-    const auto* process = session_process(*this, pid == 0 ? caller : static_cast<ProcessId>(pid));
+    const auto* process = session_process(pid == 0 ? caller : static_cast<ProcessId>(pid));
     if (!process)
     {
         return Status::no_process("session target not found");
     }
     return process->session_id();
+}
+
+// Under the task table, a move can remove the last match or bring a report.
+void SchedulerState::change_process_group(ProcessControlBlock& process, ProcessId group)
+{
+    const auto previous = process.process_group_id();
+    if (previous == group)
+    {
+        return;
+    }
+    process.group_.id = group;
+    const auto parent = process.parent_pid();
+    if (!parent)
+    {
+        return;
+    }
+    bool pending;
+    {
+        TaskHold hold{task_slot(process)};
+        pending = process.departed() || process.job_.stop_report || process.job_.continue_report;
+    }
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(previous)));
+    if (pending)
+    {
+        wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(group)));
+    }
 }
 
 Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
@@ -2818,7 +2948,7 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
     auto* process = find(static_cast<ProcessId>(pid));
     if (!process)
     {
-        return session_process(*this, static_cast<ProcessId>(pid))
+        return session_process(static_cast<ProcessId>(pid))
                    ? Status::invalid_argument("only a thread group leader may change process groups")
                    : Status::no_process("process group target not found");
     }
@@ -2859,7 +2989,7 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
     }
     {
         const TableHold table{task_table_};
-        process->group_.id = static_cast<ProcessId>(pgid);
+        change_process_group(*process, static_cast<ProcessId>(pgid));
     }
     {
         // A lost console authority's wake, owed until cancel_console_epoch
@@ -2897,7 +3027,7 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
     {
         const TableHold table{task_table_};
         process->session_.id = caller;
-        process->group_.id = caller;
+        change_process_group(*process, caller);
     }
     process->ctty_detached_ = false;
     {
@@ -2933,6 +3063,10 @@ Status SchedulerState::preflight_replace_image(ProcessId pid, const arch::CpuCon
     if (process->departed())
     {
         return Status::invalid_argument("cannot exec an exited process");
+    }
+    if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+    {
+        return Status::busy("cannot exec while another CPU runs the process");
     }
     if (process->record_count() == 0)
     {
@@ -3000,10 +3134,6 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         set_on_cpu_locked(slot, thread, cpu);
         current.tid = thread.tid;
         current.thread = &thread;
-    }
-    if (!on_this_cpu)
-    {
-        clear_current(*process);
     }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
@@ -3109,7 +3239,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         }
     }
     // Adoption is validated before the completion becomes observable.
-    if (auto status = reparent_children_on_exit(pid); !status)
+    if (auto status = begin_process_exit(pid); !status)
     {
         return status;
     }
@@ -3155,14 +3285,15 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         set_process_deadline(index, DeadlineHeap<deadline_keys>::never);
     }
     release_resources(process->resources());
-    clear_current(*process);
-    wake_waiters(ThreadWaitReason::child, pid);
-    wake_waiters(ThreadWaitReason::child, 0);
-    wake_waiters(ThreadWaitReason::child, child_group_wait_key(process->process_group_id()));
+    if (own_slot(pid))
+    {
+        put_prev(smp::current_cpu());
+    }
+    wake_job_waiters(*process);
     return Status::success();
 }
 
-Status SchedulerState::reparent_children_on_exit(ProcessId pid)
+Status SchedulerState::begin_process_exit(ProcessId pid)
 {
     auto* source = find(pid);
     if (!source)
@@ -3204,6 +3335,16 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
         return Status::overflow("init child table full");
     }
     const TableHold table{task_table_};
+    {
+        // Administrative exit has no native claim. Exclude a pick after the placement check.
+        auto& slot = task_slot(*source);
+        TaskGuard guard{slot};
+        if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+        {
+            return Status::busy("process is still selected on another CPU");
+        }
+        slot.set_flag(RunFlag::frozen, true);
+    }
     for (const auto child_pid : source->children())
     {
         auto* child = find(child_pid);
@@ -3212,6 +3353,10 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
         if (to_init)
         {
             static_cast<void>(init->add_child(child_pid));
+            if (child->departed() || child->job_.stop_report || child->job_.continue_report)
+            {
+                wake_job_waiters(*child);
+            }
         }
     }
     source->children().clear();
@@ -3223,9 +3368,8 @@ ProcessId SchedulerState::user_adoption_target(ProcessId departing) const
     const auto* source = find(departing);
     const auto* init = find(user_init_pid);
     if (!source || departing == user_init_pid || source->execution() != ProcessExecution::user_process || !init
-        || init->execution() != ProcessExecution::user_process || source->state() == ProcessState::created
-        || init->state() == ProcessState::created || init->state() == ProcessState::zombie
-        || init->state() == ProcessState::exited)
+        || init->execution() != ProcessExecution::user_process || source->created() || init->created()
+        || init->departed())
     {
         return 0;
     }
@@ -3240,7 +3384,7 @@ Result<i32> SchedulerState::wait_process(ProcessId parent, ProcessId child)
     {
         return Status::not_found("wait child not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         if (current_pid() == parent)
         {
@@ -3268,17 +3412,26 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
     {
         return Status::invalid_argument("cannot reparent to the same process");
     }
+    const TableHold table{task_table_};
     auto* target = find(to);
     auto* source = find(from);
     if (source == nullptr || (to != 0 && target == nullptr))
     {
         return Status::not_found("reparent process not found");
     }
+    // Reject descendants before waking any waiter or moving the first child.
+    usize depth = 0;
+    for (const auto* ancestor = target; ancestor; ancestor = find(ancestor->parent_pid()))
+    {
+        if (ancestor == source || ++depth > max_processes)
+        {
+            return Status::invalid_argument("reparent would cycle the process tree");
+        }
+    }
     if (target != nullptr && target->children().size() + source->children().size() > max_process_children)
     {
         return Status::overflow("reparent child table full");
     }
-    const TableHold table{task_table_};
     for (const auto child : source->children())
     {
         auto* process = find(child);
@@ -3286,10 +3439,16 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
         {
             continue;
         }
+        // The old parent's selectors may no longer match any child.
+        wake_job_waiters(*process);
         process->set_parent(to);
         if (target != nullptr)
         {
             static_cast<void>(target->add_child(child));
+            if (process->departed() || process->job_.stop_report || process->job_.continue_report)
+            {
+                wake_job_waiters(*process);
+            }
         }
     }
     source->children().clear();
@@ -3309,9 +3468,13 @@ Status SchedulerState::reap_process(ProcessId pid)
     {
         return Status::not_found("process not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         return Status::invalid_argument("process is not a zombie");
+    }
+    if (!group_quiesced(pid, 0))
+    {
+        return Status::busy("process is still selected on a CPU");
     }
     for (const auto& thread : process->thread_records())
     {
@@ -3341,7 +3504,6 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     static_cast<void>(reparent_children(pid, 0));
     release_resources(process->resources());
-    clear_current(*process);
     for (auto& thread : process->thread_records())
     {
         forget_queued(*process, thread);
@@ -3369,7 +3531,7 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
     {
         return Status::not_found("completed child relationship not found");
     }
-    if (owner->state() == ProcessState::zombie || owner->state() == ProcessState::exited)
+    if (owner->departed())
     {
         return Status::invalid_argument("completed child parent has exited");
     }
@@ -3399,7 +3561,7 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
             }
         }
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         return Status::invalid_argument("child completion has not been published");
     }
@@ -3417,11 +3579,11 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
             {
                 return Status::busy("completed child threads must be retired first");
             }
-            if (thread.on_cpu != no_cpu)
-            {
-                return Status::busy("completed child is still selected on a CPU");
-            }
         }
+    }
+    if (!group_quiesced(child, 0))
+    {
+        return Status::busy("completed child is still selected on a CPU");
     }
     const auto& resources = process->resources();
     if (resources.native_space.root || !resources.native_pages.empty() || resources.files.open_count()
@@ -3450,15 +3612,15 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
 Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 {
     progress = {};
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
             continue;
         }
         const auto& process = slot.pcb;
-        if (process.pid() == user_init_pid || process.parent_pid() != 0
-            || (process.state() != ProcessState::zombie && process.state() != ProcessState::exited))
+        if (process.pid() == user_init_pid || process.parent_pid() != 0 || !process.departed())
         {
             continue;
         }
@@ -3478,15 +3640,15 @@ Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 usize SchedulerState::reap_orphans()
 {
     usize reaped = 0;
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
             continue;
         }
         const auto& process = slot.pcb;
-        if (process.pid() != user_init_pid && process.parent_pid() == 0
-            && (process.state() == ProcessState::zombie || process.state() == ProcessState::exited)
+        if (process.pid() != user_init_pid && process.parent_pid() == 0 && process.departed()
             && reap_process(process.pid()).ok())
         {
             ++reaped;
@@ -3597,6 +3759,10 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     if (ticket.index >= max_thread_slots)
     {
         return false;
+    }
+    if (reason == ThreadWaitReason::child)
+    {
+        key = child_channel(ticket.owner, key);
     }
     auto& links = wait_links_[ticket.index];
     u16 entry = WaitChannels::none;
@@ -4166,8 +4332,9 @@ usize SchedulerState::probe_poll_waiters()
 {
     usize probed = 0;
     const TableHold table{task_table_};
-    for (auto& slot : slots_)
+    for (auto slot_index : occupied_slots())
     {
+        auto& slot = slots_[slot_index];
         if (slot.state() != ProcessLifecycle::live)
         {
             continue;

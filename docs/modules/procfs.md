@@ -58,14 +58,42 @@ PIDs are not reused, so a node is bound to a PID. The provider keeps 80
 process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
 and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false), so each call's text is one
-moment's; two reads of one file are two moments. Path walks, `stat` and
-directory listings run without the kernel lock: the process records are read
-under the task table, and which PID a node names under the provider's gate
-(rank `fs_provider`).
+the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
+directory listings run without it. The provider's gate (rank `fs_provider`)
+protects the PID a node names.
 
-A directory read continues by position. A process that ends between two
-`getdents64` calls of one listing can hide another from that listing.
+A process description pins the slot before taking `mm` for the page count.
+It then rechecks visibility under the task table, which protects lineage.
+The process's task lock protects the thread count, scheduling state and
+CPU accounting. The system running count also takes each process's task
+lock in turn. Separate reads may see different values.
+
+Native and Linux `getdents64` list the fixed names first, then PIDs in
+ascending order. Each provider page holds up to 32 entries. After a PID,
+the next page or call resumes strictly above the last PID returned, even
+if it has since been reaped. Removing an earlier entry cannot hide a live
+process. Treat the directory offset as an opaque continuation cookie.
+
+## Native shutdown enumeration
+
+With procfs mounted, PID 1 can enumerate shutdown targets without forking or
+scanning up to the highest PID ever issued.
+
+1. Open `/proc` with `OK_SYS_OPEN` and `OK_O_RDONLY | OK_O_DIRECTORY`.
+   Call `OK_SYS_GETDENTS64` (217) with the fd, a 4096-byte buffer and its
+   size until it returns zero. Each positive result is a byte count. Advance
+   by the native-endian uint16 length at offset 16 of each record. The
+   NUL-terminated name starts at offset 19. Check both fit in the returned
+   bytes. Parse only all-decimal names as positive PIDs and skip PID 1.
+2. Open and read `/proc/PID/status`. Use the first letter after `State:`
+   and whitespace. R, S and T are live targets, including stopped processes.
+   Skip I (kernel) and Z (already exited). `PPid:` identifies direct and
+   adopted children if needed. Close each file and the directory after use.
+3. A sweep is not a snapshot. A listed PID can disappear before the status
+   read or signal, and a fork after the last scan can escape the sweep.
+   Drain wait4 separately and repeat from a fresh directory open as needed.
+   Check the absolute shutdown deadline during each sweep. An enumeration
+   error does not establish an empty system.
 
 ## CPU time
 
@@ -88,6 +116,8 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
 - `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
 - `scripts/test_linux_clock_set.py` checks the kernel procfs source with a
   fractional boot anchor, epoch zero, a clock setting and unavailable realtime.
+- `scripts/test_native_job_control.py` exercises the kernel source with
+  hosted mappings and task lock contention.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
 - ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on

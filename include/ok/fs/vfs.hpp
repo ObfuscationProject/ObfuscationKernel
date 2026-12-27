@@ -253,6 +253,9 @@ enum class DirectoryReadIntent : u8
     inspection
 };
 
+// Private destinations of one bounded executable read. Discard all on error.
+using ImageBuffers = std::span<const std::span<std::byte>>;
+
 class Node
 {
 public:
@@ -260,6 +263,34 @@ public:
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
+
+    virtual Status read_image(usize offset, ImageBuffers buffers) const
+    {
+        for (auto buffer : buffers)
+        {
+            while (!buffer.empty())
+            {
+                auto part = read(offset, buffer.size());
+                if (!part)
+                {
+                    return part.status();
+                }
+                const auto count = part.value().size;
+                if (!count || count > part.value().data.size() || count > buffer.size() || count > ~usize{} - offset)
+                {
+                    return Status::invalid_argument("truncated executable");
+                }
+                for (usize i = 0; i < count; ++i)
+                {
+                    buffer[i] = part.value().data[i];
+                }
+                offset += count;
+                buffer = buffer.subspan(count);
+            }
+        }
+        return {};
+    }
+
     virtual Status write(usize offset, std::span<const std::byte> data) = 0;
 
     // O_APPEND (spec 4.13): writes `data` at the end of the file as one step
@@ -334,9 +365,8 @@ public:
         return Status::unsupported("directory listing unavailable");
     }
 
-    // At most one listing of entries from position `start` in directory
-    // order; a full listing may be followed by more. Providers whose
-    // directories can exceed one listing override this; the default slices list().
+    // Start at zero and resume with next_directory_cookie after each entry.
+    // A full page may be followed by more. The default slices list().
     virtual Result<DirectoryListing> list_from(
         usize start,
         DirectoryReadIntent intent = DirectoryReadIntent::access
@@ -572,6 +602,12 @@ public:
     [[nodiscard]] virtual bool concurrent_io() const
     {
         return false;
+    }
+
+    // A changing directory can resume by a stable key instead of an index.
+    [[nodiscard]] virtual usize next_directory_cookie(usize current, const DirectoryEntry&) const
+    {
+        return current + 1;
     }
 };
 
@@ -809,6 +845,7 @@ public:
 
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;

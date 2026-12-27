@@ -760,7 +760,7 @@ void append_batch(const char* path)
         disk.writes() - writes,
         disk.flushes() - flushes
     );
-    CHECK(disk.reads() - reads == 5);
+    CHECK(disk.reads() - reads == 4); // The clean metadata cache saves one.
     CHECK(disk.writes() - writes == 7);
     CHECK(disk.flushes() - flushes == 4);
     save(path, disk.image());

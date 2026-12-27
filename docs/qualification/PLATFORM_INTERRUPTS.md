@@ -422,6 +422,10 @@ and the host's scheduling of QEMU's threads.
 
 ### Clock drift
 
+Build and export the kernel SDK with `--native_exit_reports=y` and relink
+the guest. The probe requires a fresh `OK_TIMER_LATENCY` line after the
+busy phase, along with `CLOCK_DONE` and the shell prompt.
+
 ObfuscationOS `tests/musl/clock_drift.c` and `scripts/test_clock_drift.py`
 sample the guest's `CLOCK_MONOTONIC` and `CLOCK_REALTIME` on request, 13
 times over 120 s, and bracket each sample with the host's monotonic and wall
