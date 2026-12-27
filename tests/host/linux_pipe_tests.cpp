@@ -675,7 +675,7 @@ int main()
             CHECK(service.close(ends.value()[1]));
             CHECK(scheduler.pipe_size(pipe_id(readers[i])).value() == (i == 32 ? 4096 : 65536));
         }
-        CHECK(native::page_pool.object_count() == baseline);
+        CHECK(native::page_pool.object_count() == baseline + 4);
         CHECK(scheduler.pipe_size(pipe_id(readers.back()), 8192).status().code() == StatusCode::permission);
         CHECK(service.close(readers[0]));
         CHECK(scheduler.pipe_size(pipe_id(readers.back()), 65536).value() == 65536);

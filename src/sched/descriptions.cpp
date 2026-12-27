@@ -37,7 +37,7 @@ SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
         return usage;
     };
     return {
-        .descriptions = use(descriptions_, description_use_),
+        .descriptions = {descriptions_.used(), description_use_.peak, description_use_.refused},
         .unix_endpoints = use(unix_endpoints_, endpoint_use_),
         .pipes = use(pipes_, pipe_use_)
     };
@@ -127,37 +127,21 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
             return Status::bad_descriptor("pathname UNIX description has no reserved endpoint");
         }
     }
-    for (const auto& existing : descriptions_)
+    auto id = descriptions_.claim(pipe_pages_, user::is_system_uid(caller_uid()), description);
+    if (!id)
     {
-        if (description.native_shared_file && existing.used
-            && existing.native_shared_file == description.native_shared_file)
+        if (id.status().code() != StatusCode::already_exists)
         {
-            return Status::already_exists("shared file owner already belongs to an open description");
+            ++description_use_.refused;
         }
-        if (description.native_tcp_handle && existing.used
-            && existing.native_tcp_handle == description.native_tcp_handle)
-        {
-            return Status::already_exists("TCP owner already belongs to an open description");
-        }
+        return id.status();
     }
-    const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-    for (usize i = 3; i < limit; ++i)
+    description_use_.claimed(descriptions_.used() - 1);
+    if (description.unix_endpoint)
     {
-        if (!descriptions_[i].used)
-        {
-            description_use_.claimed(i);
-            description.used = true;
-            description.references = 0;
-            descriptions_[i] = description;
-            if (description.unix_endpoint)
-            {
-                unix_endpoints_[description.unix_endpoint.slot].description = static_cast<u16>(i);
-            }
-            return static_cast<u16>(i);
-        }
+        unix_endpoints_[description.unix_endpoint.slot].description = id.value();
     }
-    ++description_use_.refused;
-    return Status::system_file_limit("open file description table full");
+    return id;
 }
 
 namespace
@@ -441,7 +425,7 @@ Status SchedulerState::release_description(u16 id)
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
             retired = *open;
             last = true;
-            *open = {};
+            descriptions_.retire(id);
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
             unlocked = desktop_objects_.purge_description(id, unlocked_keys);
@@ -1009,19 +993,21 @@ Status SchedulerState::drain_resources(ProcessResources& resources)
 
 bool SchedulerState::pipe_endpoint_audit(u16 pipe, bool writable) const
 {
-    for (const auto& description : descriptions_)
-    {
-        if (description.used && description.references != 0
-            && (writable ? (description.unix_write_pipe != invalid_description ? description.unix_write_pipe
-                                                                               : description.pipe)
-                         : description.pipe)
-                   == pipe
-            && (writable ? description.writable : description.readable))
+    bool found{};
+    descriptions_.visit(
+        [&](const auto& description)
         {
-            return true;
+            if (description.references != 0
+                && (writable && description.unix_write_pipe != invalid_description ? description.unix_write_pipe
+                                                                                   : description.pipe)
+                       == pipe
+                && (writable ? description.writable : description.readable))
+            {
+                found = true;
+            }
         }
-    }
-    return false;
+    );
+    return found;
 }
 
 // The caller holds the pipe lock, or reads under the kernel lock.
@@ -1114,9 +1100,9 @@ void SchedulerState::unclaim_pipe(u16 pipe)
 void SchedulerState::discard_description(u16 id)
 {
     const OfdGuard table(ofd_table_);
-    if (auto* open = open_description(id); open && !open->references)
+    if (auto* open = open_description(id); id >= 3 && open && !open->references && !open->reservation)
     {
-        *open = {};
+        descriptions_.retire(id);
     }
 }
 
@@ -1257,16 +1243,7 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
     // published until every bounded capacity check succeeds.
     {
         const OfdGuard table(ofd_table_);
-        usize count = 0;
-        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-        for (usize i = 3; i < limit; ++i)
-        {
-            if (!descriptions_[i].used)
-            {
-                ++count;
-            }
-        }
-        if (count < 2)
+        if (descriptions_.available(user::is_system_uid(caller_uid())) < 2)
         {
             return Status::system_file_limit("pipe needs two open descriptions");
         }
@@ -1348,16 +1325,7 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     }
     {
         const OfdGuard table(ofd_table_);
-        usize free_descriptions = 0;
-        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-        for (usize i = 3; i < limit; ++i)
-        {
-            if (!descriptions_[i].used)
-            {
-                ++free_descriptions;
-            }
-        }
-        if (free_descriptions < 2)
+        if (descriptions_.available(user::is_system_uid(caller_uid())) < 2)
         {
             return Status::system_file_limit("socket pair needs two open descriptions");
         }

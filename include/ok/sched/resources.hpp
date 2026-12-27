@@ -166,6 +166,7 @@ private:
 struct OpenFileDescription
 {
     bool used{false};
+    u16 slot_id{invalid_description};
     u64 reservation{0}; // Unpublished canonical description, owned by one prepared operation.
     bool readable{false};
     bool writable{false};

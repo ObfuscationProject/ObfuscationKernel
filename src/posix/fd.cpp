@@ -150,7 +150,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     auto* reserved = scheduler_->open_description(description.value());
     if (auto status = scheduler_->retain_description(description.value()); !status.ok())
     {
-        *reserved = {};
+        scheduler_->discard_description(description.value());
         return status;
     }
     PendingDescription pending(*scheduler_, description.value());
@@ -345,6 +345,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     entry.module_file = module_file;
     // Diagnostic only: identity is carried by the retained node and mount.
     static_cast<void>(entry.path.assign(path));
+    entry.slot_id = description.value();
     *reserved = entry;
     const auto number = fd.fd();
     if (auto status = fd.publish(description.value(), (flags & o_CLOEXEC) != 0); !status.ok())

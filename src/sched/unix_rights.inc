@@ -608,16 +608,16 @@ Status SchedulerState::collect_unix_rights()
             const OfdGuard table(ofd_table_);
             std::array<bool, max_open_descriptions> marked{};
             std::array<bool, max_process_pipes> reachable{};
-            for (usize id = 0; id < descriptions_.size(); ++id)
+            for (usize id = 0; id < max_open_descriptions; ++id)
             {
-                marked[id] =
-                    descriptions_[id].used && descriptions_[id].references > descriptions_[id].unix_queue_references;
+                const auto* open = open_description(id);
+                marked[id] = open && open->references > open->unix_queue_references;
             }
             bool changed{};
             do
             {
                 changed = false;
-                for (usize id = 0; id < descriptions_.size(); ++id)
+                for (usize id = 0; id < max_open_descriptions; ++id)
                 {
                     if (marked[id])
                     {
@@ -636,7 +636,7 @@ Status SchedulerState::collect_unix_rights()
                     }
                     if (marked[id] && canonical_unix_description(static_cast<u16>(id)))
                     {
-                        const auto pipe = descriptions_[id].pipe;
+                        const auto pipe = open_description(id)->pipe;
                         reachable[pipe] = true;
                         const PipeGuard guard(pipe_locks_[pipe]);
                         for (const auto& record : pipes_[pipe].rights)
@@ -658,7 +658,7 @@ Status SchedulerState::collect_unix_rights()
             } while (changed);
             // An unreachable listener owns its pending endpoints through queue edges,
             // just as an unreachable stream owns rights. Detach one before callbacks.
-            for (usize id = 0; id < descriptions_.size() && pending_child == invalid_description; ++id)
+            for (usize id = 0; id < max_open_descriptions && pending_child == invalid_description; ++id)
             {
                 if (!marked[id])
                 {

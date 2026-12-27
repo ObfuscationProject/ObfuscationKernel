@@ -2342,22 +2342,31 @@ u16 SchedulerState::configured_cpu_mask() const
 
 SchedulerState::SchedulerState()
 {
-    descriptions_[0] =
-        OpenFileDescription{.used = true, .readable = true, .input_console = true, .path = FixedString<96>{"stdin"}};
-    descriptions_[1] = OpenFileDescription{
-        .used = true,
-        .writable = true,
-        .console = true,
-        .flags = 1u,
-        .path = FixedString<96>{"stdout"}
-    };
-    descriptions_[2] = OpenFileDescription{
-        .used = true,
-        .writable = true,
-        .console = true,
-        .flags = 1u,
-        .path = FixedString<96>{"stderr"}
-    };
+    descriptions_.publish(
+        0,
+        OpenFileDescription{.used = true, .readable = true, .input_console = true, .path = FixedString<96>{"stdin"}}
+    );
+    descriptions_.publish(
+        1,
+        OpenFileDescription{
+            .used = true,
+            .writable = true,
+            .console = true,
+            .flags = 1u,
+            .path = FixedString<96>{"stdout"}
+        }
+    );
+    descriptions_.publish(
+        2,
+        OpenFileDescription{
+            .used = true,
+            .writable = true,
+            .console = true,
+            .flags = 1u,
+            .path = FixedString<96>{"stderr"}
+        }
+    );
+    description_use_.peak = 3;
     initialize_resources(boot_resources_);
     reset_console_terminal();
 }
@@ -2373,23 +2382,17 @@ void SchedulerState::initialize_resources(ProcessResources& resources)
 
 OpenFileDescription* SchedulerState::open_description(u16 id)
 {
-    return id < descriptions_.size() && descriptions_[id].used ? &descriptions_[id] : nullptr;
+    return descriptions_.get(id);
 }
 
 const OpenFileDescription* SchedulerState::open_description(u16 id) const
 {
-    return id < descriptions_.size() && descriptions_[id].used ? &descriptions_[id] : nullptr;
+    return descriptions_.get(id);
 }
 
 DescriptionPositionLock* SchedulerState::position_lock(const OpenFileDescription* description)
 {
-    const auto base = reinterpret_cast<uptr>(descriptions_.data());
-    const auto address = reinterpret_cast<uptr>(description);
-    if (address < base || address - base >= sizeof(descriptions_) || (address - base) % sizeof(OpenFileDescription))
-    {
-        return nullptr;
-    }
-    return &positions_[(address - base) / sizeof(OpenFileDescription)];
+    return descriptions_.position(description);
 }
 
 ProcessId SchedulerState::resources_owner(const ProcessResources& resources) const
@@ -2410,11 +2413,13 @@ Status SchedulerState::set_native_udp_service(net::NativeUdpService& service)
     {
         return Status::success();
     }
-    for (const auto& description : descriptions_)
     {
-        if (description.used && description.native_udp_handle)
+        const OfdTableLock::Guard table(ofd_table_);
+        bool owned{};
+        descriptions_.visit([&](const auto& open) { owned |= static_cast<bool>(open.native_udp_handle); });
+        if (owned)
         {
-            return Status::busy("native UDP descriptions still own the endpoint service");
+            return Status::busy("open descriptions still own the service");
         }
     }
     native_udp_service_ = &service;
@@ -2427,11 +2432,13 @@ Status SchedulerState::set_native_tcp_service(net::NativeTcpStreamService& servi
     {
         return {};
     }
-    for (const auto& description : descriptions_)
     {
-        if (description.used && description.native_tcp_handle)
+        const OfdTableLock::Guard table(ofd_table_);
+        bool owned{};
+        descriptions_.visit([&](const auto& open) { owned |= static_cast<bool>(open.native_tcp_handle); });
+        if (owned)
         {
-            return Status::busy("TCP descriptions still own their stream service");
+            return Status::busy("open descriptions still own the service");
         }
     }
     if (native_tcp_service_ && native_tcp_service_->active_streams())
@@ -2464,11 +2471,13 @@ Status SchedulerState::set_shared_memory_files(user::native::SharedMemoryFiles& 
     {
         return Status::not_initialized("shared memory file service is unavailable");
     }
-    for (const auto& description : descriptions_)
     {
-        if (description.used && description.native_shared_file)
+        const OfdTableLock::Guard table(ofd_table_);
+        bool owned{};
+        descriptions_.visit([&](const auto& open) { owned |= static_cast<bool>(open.native_shared_file); });
+        if (owned)
         {
-            return Status::busy("shared memory descriptions still own their file service");
+            return Status::busy("open descriptions still own the service");
         }
     }
     if (shared_memory_files_)
@@ -2513,19 +2522,21 @@ Status SchedulerState::drain_all_resources()
     }
     resource_drain_report_.descriptions_remaining = 0;
     resource_drain_report_.reservations_remaining = 0;
-    for (usize id = 0; id < descriptions_.size(); ++id)
     {
-        if (descriptions_[id].used)
-        {
-            if (descriptions_[id].references)
+        const OfdTableLock::Guard table(ofd_table_);
+        descriptions_.visit(
+            [&](const auto& open)
             {
-                ++resource_drain_report_.descriptions_remaining;
+                if (open.references)
+                {
+                    ++resource_drain_report_.descriptions_remaining;
+                }
+                else if (open.slot_id >= 3)
+                {
+                    ++resource_drain_report_.reservations_remaining;
+                }
             }
-            else if (id >= 3)
-            {
-                ++resource_drain_report_.reservations_remaining;
-            }
-        }
+        );
     }
     if (!resource_drain_report_.first_failure)
     {
@@ -2541,13 +2552,8 @@ Status SchedulerState::drain_all_resources()
 usize SchedulerState::open_description_count() const
 {
     usize count = 0;
-    for (const auto& open : descriptions_)
-    {
-        if (open.used && open.references != 0)
-        {
-            ++count;
-        }
-    }
+    const OfdTableLock::Guard table(ofd_table_);
+    descriptions_.visit([&](const auto& open) { count += open.references != 0; });
     return count;
 }
 

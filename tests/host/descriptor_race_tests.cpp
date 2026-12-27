@@ -1542,8 +1542,47 @@ void connect_channels()
     expect_clean_checks();
 }
 
+void description_pages()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    alignas(4096) static std::array<std::byte, 8192> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<8> metadata;
+    static FilePages pool;
+    memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
+    scheduler.bind_pipe_pages(pool);
+    for (u16 id = 3; id < 16; ++id)
+    {
+        auto made = scheduler.allocate_description({});
+        CHECK(made && made.value() == id);
+    }
+    CHECK(pool.object_count() == 1);
+    CHECK(scheduler.allocate_description({}).status().code() == StatusCode::no_memory);
+    auto* held = scheduler.open_description(8);
+    auto* lock = scheduler.position_lock(held);
+    CHECK(lock && scheduler.retain_description(8));
+    for (u16 id = 9; id < 16; ++id)
+    {
+        scheduler.discard_description(id);
+    }
+    CHECK(scheduler.position_lock(held) == lock && pool.object_count() == 1);
+    CHECK(scheduler.release_description(8));
+    CHECK(!scheduler.open_description(8) && !pool.object_count());
+    auto next = scheduler.allocate_description({});
+    CHECK(next && next.value() == 8 && !scheduler.open_description(8)->references);
+    for (u16 id = 3; id <= 8; ++id)
+    {
+        scheduler.discard_description(id);
+    }
+    CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
+}
+
 int main()
 {
+    description_pages();
     detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();

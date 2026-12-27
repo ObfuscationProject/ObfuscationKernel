@@ -545,7 +545,7 @@ void capacity_and_shared_tokens()
             {
                 if (auto* open = f.scheduler.open_description(id); open && !open->references)
                 {
-                    *open = {};
+                    f.scheduler.discard_description(id);
                 }
             }
         }

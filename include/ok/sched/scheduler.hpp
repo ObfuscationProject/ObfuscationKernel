@@ -8,6 +8,7 @@
 #include "ok/sched/console_control.hpp"
 #include "ok/sched/console_input.hpp"
 #include "ok/sched/deadline.hpp"
+#include "ok/sched/description_store.hpp"
 #include "ok/sched/descriptor_reservation.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
@@ -806,7 +807,6 @@ struct DeadlineWord
 // with the provider call that depends on them (ok/smp/lock.hpp rank
 // ofd_position). Taken with and without the kernel lock (a free syscall,
 // ok/smp/kernel_work.hpp). No path holds two of them.
-using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
 
 // Holds a description's position lock for a scope; a null lock holds nothing.
 class DescriptionPositionGuard final
@@ -2508,8 +2508,7 @@ private:
     void trim_pipe_pages(PipeBuffer& buffer);
     std::array<PipeBuffer, max_process_pipes> pipes_{};
     mutable std::array<PipeLock, max_process_pipes> pipe_locks_{};
-    std::array<OpenFileDescription, max_open_descriptions> descriptions_{};
-    std::array<DescriptionPositionLock, max_open_descriptions> positions_{};
+    DescriptionStore descriptions_{};
     mutable OfdTableLock ofd_table_{};
     RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.

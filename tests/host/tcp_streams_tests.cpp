@@ -363,7 +363,7 @@ void capacity_and_publication()
     {
         if (auto* open = f.scheduler.open_description(id); open && !open->references)
         {
-            *open = {};
+            f.scheduler.discard_description(id);
         }
     }
 }
