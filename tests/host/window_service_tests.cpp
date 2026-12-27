@@ -2811,10 +2811,22 @@ void through_the_seat(Machine& machine)
     ok_window_event events[8]{};
     CHECK(program.read(events, sizeof(events)) == 2 * sizeof(events[0]) && program.poll() == 0);
 
+    // Unplug after the driver has handed off Shift up and its SYN.
     std::array<ok_input_event, 4> raw{};
-    keyboard.type(30, 1);
-    static_cast<void>(seat.service(1));
+    keyboard.type(key_shift, 1);
+    CHECK(!seat.service(1));
     CHECK(seat.input_readable(7, index) && seat.read_input(7, index, 1, raw).value() == 2 && program.poll() == 0);
+    CHECK(raw[0].code == key_shift && raw[0].value == 1);
+    keyboard.type(key_shift, 0);
+    CHECK(!seat.service(2));
+    const auto before_loss = seat.input_info(index).value();
+    CHECK(before_loss.queued == 2 && !before_loss.dropped);
+    keyboard.lost = true;
+    CHECK(!seat.service(3));
+    const auto after_loss = seat.input_info(index).value();
+    CHECK(!after_loss.queued && after_loss.dropped == before_loss.queued);
+    CHECK(code(seat.read_input(7, index, 4, raw).status()) == StatusCode::would_block);
+    CHECK(!seat.input_dropped(1));
 
     // Before CONNECT, Shift surrounds A across two queues. Device 0 wins a tie.
     second_keyboard.type(key_shift, 1);
@@ -2847,6 +2859,7 @@ void through_the_seat(Machine& machine)
     keyboard.type(key_shift, 1);
     second_keyboard.lost = true;
     CHECK(!seat.service(420'000));
+    CHECK(!seat.input_dropped(1));
     CHECK(program.read(events, sizeof(events)) == sizeof(events[0]) && events[0].values[1]);
     keyboard.type(key_shift, 0);
     CHECK(!seat.service(430'000));
@@ -3015,6 +3028,21 @@ void through_the_seat(Machine& machine)
     CHECK(program.read(events, sizeof(events)) == 2 * sizeof(events[0]));
     CHECK(events[0].type == OK_WINDOW_EVENT_BUFFER_RELEASED && events[1].type == OK_WINDOW_EVENT_FRAME);
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && seen.damage_count);
+
+    // Loss cancels the close grab before the driver's later release.
+    const auto close_x = seen.x + static_cast<i32>(seen.width) - 1;
+    keyboard.pending.push_back({OK_INPUT_TYPE_REL, OK_INPUT_REL_X, close_x - scene.pointer_x});
+    keyboard.pending.push_back({OK_INPUT_TYPE_REL, OK_INPUT_REL_Y, seen.y - 1 - scene.pointer_y});
+    keyboard.type(left_button, 1);
+    CHECK(!seat.service(3'000'000));
+    keyboard.lost = true;
+    CHECK(!seat.service(4'000'000));
+    keyboard.type(left_button, 0);
+    CHECK(!seat.service(5'000'000) && !program.poll());
+    keyboard.type(left_button, 1);
+    keyboard.type(left_button, 0);
+    CHECK(!seat.service(6'000'000));
+    CHECK(program.read(events, sizeof(events)) == sizeof(events[0]) && events[0].type == OK_WINDOW_EVENT_CLOSE);
 
     // A compositor that hangs while its desktop is locked: the kernel blanks the
     // screen, and shows nothing that was composed before.
