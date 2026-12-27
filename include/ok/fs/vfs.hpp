@@ -17,6 +17,7 @@
 #include "ok/user/user.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -40,7 +41,7 @@ inline constexpr usize name_capacity = max_name_length + 1;
 // 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
 inline constexpr usize directory_listing_capacity = 32;
 // The RAM namespace's pools, shared by every RAM filesystem of one VFS.
-// Exhaustion is ENOSPC, as on tmpfs. A node takes 320 bytes on LP64: its
+// Exhaustion is ENOSPC, as on tmpfs. A node takes 336 bytes on LP64: its
 // directory entry is embedded, and only a further hard link takes one of
 // max_ram_link_entries.
 inline constexpr usize max_ram_nodes = 512;
@@ -628,6 +629,8 @@ struct OwnedMountExpectation
     VfsMountHandle covered_mount{};
 };
 
+struct RamDirectoryIndex;
+
 class RamNode final : public Node
 {
 public:
@@ -699,6 +702,8 @@ public:
 
 private:
     friend class VirtualFileSystem;
+    friend struct RamDirectoryIndex;
+    Status retain_locked();
     [[nodiscard]] bool reusable() const;
     Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
@@ -739,6 +744,8 @@ private:
     Child* last_child_{nullptr};
     usize child_count_{0};
     mutable smp::SpinLock lock_{};
+    u8 index_hits_{};
+    std::atomic<RamDirectoryIndex*> index_{};
 };
 
 class VirtualFileSystem final
@@ -1135,8 +1142,8 @@ private:
     // The vfs_namespace gate: mounts_ and mount crossing (spec 2, rank 14).
     mutable smp::SharedGate<smp::LockRank::vfs_namespace> namespace_{};
     // The RAM filesystems' topology (RamNode parent_ and entry lists;
-    // create, unlink, rename and link), taken by every lookup step that
-    // retains a child. One lock for every RAM tree of this VFS.
+    // create, unlink, rename and link) and locked lookup fallback.
+    // One lock for every RAM tree of this VFS.
     mutable smp::RankedSpinLock<smp::LockRank::ram_topology> ram_topology_{};
     // The RAM node and file-buffer pools (an unranked leaf).
     mutable smp::SpinLock ram_pool_{};

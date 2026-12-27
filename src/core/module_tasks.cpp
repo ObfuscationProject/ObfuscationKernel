@@ -404,6 +404,19 @@ void smp::call_rcu(RcuHead& head, void (*function)(RcuHead*))
     rcu.call_rcu(head, function);
 }
 
+#if defined(OK_RAM_DIRECTORY_INDEX)
+namespace smp
+{
+bool rcu_reader_available()
+{
+    const auto& cpu = rcu_state.local();
+    const auto id = RcuPlatform::cpu();
+    return !cpu.callback && (id == 0 || cpu.joined) && rcu_state.active() && !(cpu_mode(id) & cpu_mode_top_half)
+           && cpu.nesting.load(std::memory_order_relaxed) != ~u32{0};
+}
+} // namespace smp
+#endif
+
 smp::CpuId smp::rcu_guard_enter(const char* site)
 {
     if (!rcu.read_lock(diagnostic_site(site, __func__)))

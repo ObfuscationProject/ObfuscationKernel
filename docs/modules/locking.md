@@ -75,7 +75,7 @@ has them all.
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
-| 39 | `ram_topology` | A | per RAM filesystem | Parent links, entry lists and the hard link entry pool; create, unlink, rename and link |
+| 39 | `ram_topology` | A | per VFS | RAM entry changes, parent links, hard link pool, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it only a file reference (`module_files`) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |

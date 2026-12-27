@@ -3,6 +3,7 @@
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ram_directory.hpp"
 
 #include <utility>
 
@@ -135,11 +136,13 @@ Status SocketPathReference::release()
 
 Status RamNode::configure(std::string_view name, NodeType type, FileBuffer* data)
 {
+    RamDirectoryIndex::Retirement retired;
     smp::ScopedSpinLock guard(lock_);
     if (borrowed_identity_exposed_ || references_ || (used_ && metadata_.link_count))
     {
         return Status::busy("RAM node identity remains linked, exposed or held");
     }
+    retired.invalidate(*this);
     return configure_locked(name, type, data);
 }
 
@@ -223,8 +226,8 @@ Status ram_component(std::string_view name, const char* invalid)
 namespace
 {
 // The owning VFS's ram_topology lock for a scope (spec 4.13): taken before
-// any RAM node lock by every entry change and by every lookup step that
-// retains a child. A node no VFS configured (a hosted fixture's) has none.
+// any RAM node lock for entry changes and locked lookup. A node no VFS
+// configured (a hosted fixture's) has none.
 class TopologyGuard final
 {
 public:
@@ -319,6 +322,11 @@ bool RamNode::reusable() const
 Status RamNode::retain()
 {
     smp::ScopedSpinLock guard(lock_);
+    return retain_locked();
+}
+
+Status RamNode::retain_locked()
+{
     if (!used_ || (!metadata_.link_count && !references_))
     {
         return Status::not_found("RAM node is unlinked and closed");
@@ -356,6 +364,7 @@ Status RamNode::expose_borrowed_identity()
 
 Status RamNode::attach_child(RamNode& child, std::string_view name)
 {
+    RamDirectoryIndex::Retirement retired;
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -387,6 +396,7 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
     {
         return Status::no_space("RAM hard link entry pool exhausted");
     }
+    retired.invalidate(*this);
     append_child(*entry, name, child);
     if (child.metadata_.type == NodeType::directory)
     {
@@ -398,6 +408,7 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
 
 Status RamNode::detach_child(std::string_view name)
 {
+    RamDirectoryIndex::Retirement retired;
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -412,12 +423,13 @@ Status RamNode::detach_child(std::string_view name)
     auto& child = *entry->node;
     {
         smp::ScopedSpinLock child_guard(child.lock_);
+        if (child.metadata_.type == NodeType::directory && child.child_count_)
+        {
+            return Status::not_empty("directory is not empty");
+        }
+        retired.invalidate(*this);
         if (child.metadata_.type == NodeType::directory)
         {
-            if (child.child_count_)
-            {
-                return Status::not_empty("directory is not empty");
-            }
             --metadata_.link_count;
             child.metadata_.link_count = 0;
             child.parent_ = nullptr;
@@ -446,6 +458,7 @@ Status RamNode::link(std::string_view name, Node& target)
     {
         return status;
     }
+    RamDirectoryIndex::Retirement retired;
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     smp::ScopedSpinLock inode_guard(inode.lock_);
@@ -474,6 +487,7 @@ Status RamNode::link(std::string_view name, Node& target)
     {
         return Status::no_space("RAM hard link entry pool exhausted");
     }
+    retired.invalidate(*this);
     append_child(*entry, name, inode);
     ++inode.metadata_.link_count;
     return Status::success();
@@ -494,9 +508,9 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
         return status;
     }
     auto& new_parent = static_cast<RamNode&>(destination);
-    // One ram_topology hold makes the rename atomic against every lookup and
-    // entry change of this filesystem. Keep both directory locks ordered for
-    // readers while the directory entries change together.
+    // Keep both directory locks through invalidation and the whole move.
+    RamDirectoryIndex::Retirement retired;
+    RamDirectoryIndex::Retirement replaced;
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     RamNode* first = reinterpret_cast<uptr>(this) < reinterpret_cast<uptr>(&new_parent) ? this : &new_parent;
     RamNode* second = first == this ? &new_parent : this;
@@ -569,6 +583,11 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
     else if (&new_parent != this && new_parent.child_count_ == max_child_nodes)
     {
         return Status::no_space("destination directory is full");
+    }
+    retired.invalidate(*this);
+    if (&new_parent != this)
+    {
+        replaced.invalidate(new_parent);
     }
     if (target)
     {
@@ -872,19 +891,34 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
     {
         return Status::name_too_long("RAM name exceeds 31 bytes");
     }
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    const bool eligible = owner_ && child != "." && child != "..";
+    if (eligible && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
+    {
+        smp::RcuReadGuard guard;
+        if (auto* index = guard.load(index_))
+        {
+            if (auto* found = index->try_retain(*this, child))
+            {
+                return found;
+            }
+        }
+    }
+#endif
     return with_child_identity(
         child,
-        [](RamNode& node) -> Result<Node*>
+        [&](RamNode& node) -> Result<Node*>
         {
-            if (!node.used_ || (!node.metadata_.link_count && !node.references_))
+            if (auto status = node.retain_locked(); !status)
             {
-                return Status::not_found("RAM node is unlinked and closed");
+                return status;
             }
-            if (node.references_ == ~u32{0})
+#if defined(OK_RAM_DIRECTORY_INDEX)
+            if (eligible && node.metadata_.type != NodeType::symlink)
             {
-                return Status::overflow("RAM node reference count exceeded");
+                RamDirectoryIndex::remember(*this, node);
             }
-            ++node.references_;
+#endif
             return static_cast<Node*>(&node);
         }
     );
@@ -1320,6 +1354,14 @@ VirtualFileSystem::VirtualFileSystem()
 
 VirtualFileSystem::~VirtualFileSystem()
 {
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    // Destruction excludes new walks, including on the uncovered root.
+    for (auto& node : nodes_)
+    {
+        RamDirectoryIndex::Retirement retired;
+        retired.invalidate(node);
+    }
+#endif
     OperationGuard operation(*this);
     if (!operation)
     {
@@ -3782,6 +3824,7 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
             release_file_buffer(buffer);
             return nullptr;
         }
+        smp::ScopedSpinLock guard(node.lock_);
         node.shm_ = shm;
         node.owner_ = this;
         node.metadata_.attributes.inode = identity.value();

@@ -42,7 +42,7 @@ create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
 payload buffers of 4096 bytes, with at most 64 children per directory. A
-directory entry is a list record embedded in its node (320 bytes per
+directory entry is a list record embedded in its node (336 bytes per
 node on LP64); only a further hard link takes one of 64 pooled records.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most
@@ -53,6 +53,37 @@ Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
 are limited to 31 bytes (`max_path_segment`); a longer valid component is
 ENAMETOOLONG there, for lookups as for creations.
+
+## Retained RAM lookup
+
+The built-in RAM tree and owned RAM mounts, including `/dev/shm`, use a
+positive directory index. DeviceFileSystem has its own implementation.
+Namespace admission, parent retention, mount crossing, permissions and
+child references are unchanged. Borrowed lookup, dot components, symlinks,
+misses and failed validation use the locked path.
+
+After eight eligible positive lookups without an entry change, a locked
+walk tries to build an immutable hash table in a reserved slot. It copies
+names and inode numbers under the directory and node locks. A failed
+try-lock, foreign child or full pool leaves the directory uncached. A
+reader searches under [RCU](rcu.md), tries the parent lock, rechecks the
+publication and parent inode, then tries the child lock and validates the
+inode before retaining it. No stale reader can touch a reused slot through
+an invalidated index. The guard ends before fallback or further traversal.
+
+Every entry change clears the publication before editing the list. Rename
+holds both directories across both invalidations and the move. New walks
+rebuild only after the directory warms up again. Reconfiguration drops any
+index on the reused node. Read-only replacement preserves the regular
+file's identity. The old index is queued after releasing the writer locks.
+Callbacks return only global storage, so mount retirement and VFS teardown
+need no callback into dead nodes. One pool of 32 slots covers all VFS
+instances, including construction and pending callbacks. Slots include
+the retirement head and are bounded by 4096 bytes each.
+
+`scripts/test_ram_directory.py` exercises retained lookup with simulated
+CPU identities, forced interleavings, concurrent writers and readers,
+mount retirement and exhaustion with a held reader.
 
 ## Names, directory pages and sockets
 

@@ -350,6 +350,7 @@ target("okernel")
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_ok_kernel_sources(false)
+    add_defines("OK_RAM_DIRECTORY_INDEX")
     add_includedirs("include", {public = true})
     add_cxxflags(
         "-ffreestanding",
