@@ -268,7 +268,7 @@ bool start_answered(CpuId cpu)
     // follow() can place a line here once the lines move away below. A
     // follow() that routed one here before still ran under that lock, ahead
     // of the move.
-    cpu_time[cpu].online.mark_now(false);
+    cpu_time[cpu].transition(CpuTime::Mode::offline);
     detail::online.fetch_and(~(u32{1} << cpu), std::memory_order_seq_cst);
     static_cast<void>(interrupt::retarget_platform_irqs_away(cpu));
     // What reached it before the others saw it leave, then nothing more.
@@ -782,7 +782,7 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         rcu_checkpoint();
         ok::arch::ArchOperations::spin_pause();
     }
-    cpu_time[cpu].online.mark_now(true);
+    cpu_time[cpu].transition(CpuTime::Mode::system);
     for (;;)
     {
         // Hotplug: between steps, so outside user code and holding nothing.

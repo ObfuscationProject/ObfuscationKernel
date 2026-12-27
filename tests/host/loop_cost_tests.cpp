@@ -2,13 +2,25 @@
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
+#include "../../src/smp/cpu_time.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
+#include "ok/fs/procfs.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
 namespace ok::arch
 {
+bool wake_after_uptime{};
+
 Result<time::RealtimeSample> realtime_sample()
 {
+    if (wake_after_uptime)
+    {
+        time::RealtimeSample sample{};
+        sample.monotonic.nanoseconds = mock::now;
+        mock::now += 2'000'000;
+        smp::cpu_time[0].end_idle_wait();
+        return sample;
+    }
     return Status::not_initialized();
 }
 } // namespace ok::arch
@@ -313,6 +325,19 @@ void interrupt_return()
     }
 }
 
+void proc_snapshot()
+{
+    const auto source = kernel_proc_source(kernel);
+    mock::now = 5'000'000'000;
+    smp::cpu_time[0].begin_idle_wait();
+    const auto before = source.system(source.context).times[0];
+    mock::now += 1'000'000;
+    arch::wake_after_uptime = true;
+    const auto after = source.system(source.context).times[0];
+    arch::wake_after_uptime = false;
+    CHECK(after.system == before.system && after.idle == before.idle + 3'000'000);
+}
+
 void signals()
 {
     auto& s = kernel.scheduler();
@@ -357,6 +382,7 @@ int main(int argc, char** argv)
     {
         bounds();
         interrupt_return();
+        proc_snapshot();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");

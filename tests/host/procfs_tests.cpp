@@ -353,29 +353,40 @@ void accounting()
     clock_now = 1100;
     scheduler->account_user_mode(true);
     auto& cpu = smp::cpu_time[0];
-    CHECK(cpu.user.total(1200) == 100);
+    CHECK(cpu.sample([] { return u64{1200}; }).user == 100);
     clock_now = 1400;
     scheduler->account_user_mode(false);
     clock_now = 1500;
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 0 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->clear_on_cpu(a.value(), a.value(), 0));
     // An empty slot still runs system work. Only the actual wait is idle.
-    cpu.idle.mark(true, 1550);
-    fs::ProcSystem::Times sample;
-    sample.sample(1600, cpu.user.total(1600), cpu.idle.total(1600));
+    using Mode = smp::CpuTime::Mode;
+    const auto clock = [] { return clock_now; };
+    clock_now = 1550;
+    cpu.transition(Mode::idle, clock);
+    clock_now = 1600;
+    auto sample = cpu.sample(clock);
     CHECK(sample.user == 300 && sample.system == 1250 && sample.idle == 50);
-    cpu.idle.mark(false, 1650);
-    clock_now = 1700;
-    sample.sample(clock_now, cpu.user.total(clock_now), cpu.idle.total(clock_now));
-    CHECK(sample.user == 300 && sample.system == 1300 && sample.idle == 100);
+    unsigned reads = 0;
+    sample = cpu.sample(
+        [&]
+        {
+            if (++reads == 1)
+            {
+                clock_now = 1650;
+                cpu.transition(Mode::system, clock);
+                clock_now = 1700;
+            }
+            return clock_now;
+        }
+    );
+    CHECK(reads == 2 && sample.user == 300 && sample.system == 1300 && sample.idle == 100);
     CHECK(scheduler->cpu_usage(pa, 0).system == 200);
-    sample.sample(10, 20, 11);
-    CHECK(sample.idle == 10 && sample.system == 0 && sample.user == 0);
-    smp::CpuInterval online;
-    online.mark(true, 100);
-    online.mark(false, 200);
-    online.mark(true, 500);
-    CHECK(online.total(600) == 200);
+    smp::CpuTime secondary;
+    secondary.transition(Mode::system, [] { return u64{100}; });
+    secondary.transition(Mode::offline, [] { return u64{200}; });
+    secondary.transition(Mode::system, [] { return u64{500}; });
+    CHECK(secondary.sample([] { return u64{600}; }).system == 200);
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
     clock_now = 1800;

@@ -173,9 +173,8 @@ fs::ProcSystem describe_system(void* context)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
-            const auto& time = smp::cpu_time[cpu];
-            const auto now = out.uptime_ns;
-            out.times[cpu].sample(cpu == 0 ? now : time.online.total(now), time.user.total(now), time.idle.total(now));
+            const auto time = smp::cpu_time[cpu].sample();
+            out.times[cpu] = {time.user, time.system, time.idle};
             out.switches += scheduler.cpu_stats(cpu).dispatches;
         }
     }

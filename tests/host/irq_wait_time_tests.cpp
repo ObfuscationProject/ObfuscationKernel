@@ -49,19 +49,55 @@ static void check_idle_wake()
     ok_interrupt_tick();
     idle_now = 200;
     cpu.end_idle_wait();
-    CHECK(cpu.idle.total(idle_now) == 50 && idle_reads == 2);
+    CHECK(cpu.sample([] { return idle_now; }).idle == 50 && idle_reads == 2);
     cpu.begin_idle_wait();
     idle_now = 225;
     ok_interrupt_wake();
     idle_now = 250;
     ok_interrupt_top_half(8);
-    CHECK(cpu.idle.total(idle_now) == 75 && idle_reads == 4);
+    CHECK(cpu.sample([] { return idle_now; }).idle == 75 && idle_reads == 4);
     cpu.begin_idle_wait();
     idle_now = 275;
     ok_interrupt_top_half(8);
     idle_now = 300;
     cpu.end_idle_wait();
-    CHECK(cpu.idle.total(idle_now) == 100 && idle_reads == 6);
+    CHECK(cpu.sample([] { return idle_now; }).idle == 100 && idle_reads == 6);
+}
+
+static void check_cpu_snapshots()
+{
+    using Mode = smp::CpuTime::Mode;
+    smp::CpuTime cpu{Mode::system};
+    constexpr u64 stride = (u64{1} << 32) - 1;
+    std::atomic<u64> now{};
+    const auto clock = [&] { return now.load(); };
+    std::atomic<bool> done{};
+    std::thread writer(
+        [&]
+        {
+            for (unsigned i = 0; i < 10000; ++i)
+            {
+                for (const auto mode : {Mode::idle, Mode::system, Mode::user, Mode::system})
+                {
+                    now += stride;
+                    cpu.transition(mode, clock);
+                }
+            }
+            done = true;
+        }
+    );
+    smp::CpuTime::Totals previous{};
+    do
+    {
+        const auto sample = cpu.sample(clock);
+        CHECK(sample.user >= previous.user && sample.system >= previous.system && sample.idle >= previous.idle);
+        CHECK(!(sample.user % stride) && !(sample.system % stride) && !(sample.idle % stride));
+        CHECK(sample.user + sample.system + sample.idle <= clock());
+        previous = sample;
+    } while (!done);
+    writer.join();
+    const auto sample = cpu.sample(clock);
+    CHECK(sample.user == 10000 * stride && sample.idle == sample.user && sample.system == 2 * sample.user);
 }
 
 struct Serviced
@@ -1239,6 +1275,7 @@ static void check_latency_histogram()
 int main()
 {
     check_idle_wake();
+    check_cpu_snapshots();
     check_entry_pic();
     check_irq_router();
     check_irq_routing();

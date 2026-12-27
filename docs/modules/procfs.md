@@ -88,10 +88,13 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
   syscalls, bottom halves, module work and all remaining online time count
   as system. The scheduler's fair clock still measures slot time alone.
 - CPU 0 starts at boot. Secondaries accumulate online intervals across
-  restarts. The aggregate adds the online CPUs before rounding and
-  `/proc/uptime` sums the same idle intervals. A read can straddle a
-  remote transition, so the source bounds each split by the sampled
-  elapsed time. Ending a process does not erase its CPU's history.
+  restarts. Each CPU has one mode (offline, system, user or idle), one
+  timestamp and three totals. The owner opens a single sequence before
+  sampling time and charges the old mode. A reader samples its own clock
+  inside that sequence and retries on change, including across carries
+  between 32-bit words. No CPU total depends on the earlier uptime sample.
+  The aggregate adds the online CPUs before rounding and `/proc/uptime`
+  sums the same idle intervals. Ending a process preserves CPU history.
 
 ## Tests
 

@@ -1326,8 +1326,11 @@ void SchedulerState::account_user_mode(bool entering)
     }
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
-    const auto now = accounting_now();
-    smp::cpu_time[smp::current_cpu()].user.mark(entering, now);
+    using Mode = smp::CpuTime::Mode;
+    const auto now = smp::cpu_time[smp::current_cpu()].transition(
+        entering ? Mode::user : Mode::system,
+        [this] { return accounting_now(); }
+    );
     if (entering)
     {
         thread.user_since_ns = now;
