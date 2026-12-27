@@ -152,6 +152,98 @@ void local_datagrams()
     CHECK(!service.binding(client.value()).value().bound);
 }
 
+void wildcard_reservation()
+{
+    NativeUdpService service;
+    CHECK(service.configure(link));
+    const auto first = service.open().value(), second = service.open().value();
+    const IpAddress alias{127, 0, 0, 2};
+    CHECK(service.bind(first, {}, 8000));
+    CHECK(service.connect(first, alias, 8001));
+    CHECK(service.binding(first).value().address == (IpAddress{127, 0, 0, 1}));
+    CHECK(service.bind(second, alias, 8000).code() == StatusCode::already_exists);
+    CHECK(service.connect(first, link.peer_ip, 8001));
+    CHECK(service.binding(first).value().address == link.local_ip);
+    CHECK(service.bind(second, alias, 8000).code() == StatusCode::already_exists);
+    CHECK(service.disconnect(first));
+    CHECK((service.binding(first).value() == NativeUdpBindingSnapshot{true, {}, 8000}));
+    CHECK(service.bind(second, alias, 8000).code() == StatusCode::already_exists);
+    CHECK(service.close(first));
+    CHECK(service.bind(second, alias, 8000));
+
+    const auto implicit = service.open();
+    CHECK(implicit);
+    CHECK(service.build_datagram(implicit.value(), link.peer_ip, 8001, payload, packet));
+    CHECK(service.binding(implicit.value()).value().address == link.local_ip);
+    CHECK(service.disconnect(implicit.value()));
+    CHECK(service.binding(implicit.value()).value() == NativeUdpBindingSnapshot{});
+}
+
+void shared_port()
+{
+    const IpAddress alias{127, 0, 0, 2};
+    for (bool local_first : {true, false})
+    {
+        EthernetInterface nic;
+        NativeUdpService service;
+        CHECK(service.attach_interface(nic));
+        CHECK(service.configure(link));
+        const auto first = service.open().value(), second = service.open().value();
+        const auto local = local_first ? first : second, external = local_first ? second : first;
+        CHECK(service.bind(first, local_first ? alias : IpAddress{link.local_ip}, 8000));
+        CHECK(service.bind(second, local_first ? IpAddress{link.local_ip} : alias, 8000));
+        const auto v6 = service.open(Family::ipv6).value();
+        CHECK(service.bind(v6, wire::Ipv6{}, 8000));
+        const auto sender = service.open().value();
+        CHECK(!service.bind(sender, {}, 8000));
+        CHECK(!service.bind(sender, link.local_ip, 8000));
+        CHECK(service.build_datagram(sender, alias, 8000, payload, {}));
+        CHECK(service.peek(local) && !service.peek(external));
+        CHECK(ingress(service, 8000, 9000).value().queued_handle == external);
+        CHECK(service.peek(external).value().source == link.peer_ip);
+        CHECK(!service.peek(v6) && !service.dropped_frames());
+    }
+    NativeUdpService service;
+    CHECK(service.configure(link));
+    const auto local = service.open(), external = service.open();
+    CHECK(local && external);
+    CHECK(service.bind(local.value(), alias, 49152));
+    CHECK(service.bind_ephemeral(external.value(), link.local_ip));
+    CHECK(service.binding(external.value()).value().port == 49152);
+}
+
+void writable_changes()
+{
+    NativeUdpService service;
+    CHECK(service.configure(link));
+    const IpAddress local{127, 0, 0, 1};
+    const auto endpoint = service.open().value();
+    auto change = [&](u32 handle, bool writable, u64 sequence)
+    {
+        const auto ready = service.readiness(handle).value();
+        CHECK(ready.local_writable == writable && ready.sequence == sequence);
+        CHECK(service.changed_slot(handle & 255));
+        CHECK(service.take_changed([&](u32 changed) { CHECK(changed == handle); }) == 1);
+        CHECK(!service.changed_slot(handle & 255));
+    };
+    CHECK(service.bind(endpoint, {}, 8000));
+    CHECK(service.connect(endpoint, local, 9000));
+    change(endpoint, true, 1);
+    CHECK(service.connect(endpoint, local, 9001));
+    CHECK(service.readiness(endpoint).value().sequence == 1 && !service.changed_slot(endpoint & 255));
+    CHECK(service.disconnect(endpoint));
+    change(endpoint, false, 2);
+    const auto bound = service.open().value(), ephemeral = service.open().value();
+    CHECK(service.bind(bound, local, 8001));
+    change(bound, true, 3);
+    CHECK(service.bind_ephemeral(ephemeral, local));
+    change(ephemeral, true, 4);
+    CHECK(service.connect(ephemeral, local, 9000));
+    CHECK(service.disconnect(ephemeral));
+    CHECK(service.binding(ephemeral).value().address == local);
+    CHECK(service.readiness(ephemeral).value().sequence == 4);
+}
+
 void queue_and_wire()
 {
     NativeUdpService service;
@@ -260,6 +352,9 @@ int main()
 {
     bindings();
     local_datagrams();
+    wildcard_reservation();
+    shared_port();
+    writable_changes();
     queue_and_wire();
     terminal();
     std::printf("NATIVE_UDP_CONNECTED_MODEL_PASS checks=%zu hosted=1 guest=0 nic=0\n", checks);

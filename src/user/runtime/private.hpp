@@ -2520,6 +2520,18 @@ private:
         return net::IpAddress{source.value()};
     }
 
+    // Once an endpoint owns the port, release_autobind leaves it in place.
+    struct PendingBind
+    {
+        net::NativeTcpStreamService& service;
+        net::TcpStreamHandle handle;
+
+        ~PendingBind()
+        {
+            service.release_autobind(handle);
+        }
+    };
+
     // Binds the next free port of the ephemeral range 49152-65535.
     static Result<net::tcp::Endpoint> autobind(
         net::NativeTcpStreamService& service,
@@ -3879,9 +3891,10 @@ private:
                 {
                     return current.status();
                 }
+                const PendingBind pending{service, handle};
                 if (!current.value().local.port && current.value().family == net::Family::ipv4)
                 {
-                    auto bound = autobind(service, handle, {}, false);
+                    auto bound = autobind(service, handle, {});
                     if (!bound)
                     {
                         return bound.status();
@@ -3979,6 +3992,7 @@ private:
                     semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
                     return Status::fault();
                 }
+                const PendingBind pending{service, handle};
                 if (!local.port)
                 {
                     auto bound = autobind(service, handle, local.address, true, peer.value().port);
@@ -4245,6 +4259,10 @@ private:
             {
                 return stream.status();
             }
+            if (request.operation == Call::shutdown && static_cast<u32>(a[1]) > 2)
+            {
+                return Status::invalid_argument("invalid TCP shutdown direction");
+            }
             if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
             {
                 semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
@@ -4258,7 +4276,7 @@ private:
             const auto& state = protocol.value().transport;
             // The failure is reported once (Linux sock_error); afterwards the
             // closed connection reads EOF and writes EPIPE.
-            if (state.error_pending)
+            if (state.error_pending && request.operation != Call::shutdown)
             {
                 auto taken = service.take_error(handle);
                 if (!taken)
@@ -4269,23 +4287,14 @@ private:
                 return Status::fault();
             }
             const u32 how = static_cast<u32>(a[1]);
-            if (how > 2)
+            if (auto status = service.endpoints().shutdown(*stream.value().endpoint, how != OK_SHUT_WR, how != 0);
+                !status)
             {
-                return Status::invalid_argument("invalid TCP shutdown direction");
-            }
-            if (how != OK_SHUT_WR)
-            {
-                if (auto status = service.endpoints().shutdown(*stream.value().endpoint, true); !status)
+                if (status.code() == StatusCode::not_initialized)
                 {
-                    return status;
+                    semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                 }
-            }
-            if (how && !state.write_shutdown)
-            {
-                if (auto status = service.shutdown_write(handle); !status)
-                {
-                    return status;
-                }
+                return status;
             }
             if (protocol.value().local.address.loopback())
             {

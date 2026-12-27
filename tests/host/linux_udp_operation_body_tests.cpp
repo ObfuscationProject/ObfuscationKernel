@@ -229,14 +229,19 @@ struct Fixture
         return executor;
     }
 
-    Result<net::NativeUdpLink> link()
+    template <class Live>
+    Status activate_network(Live live)
     {
         ++links;
         if (link_hook)
         {
             link_hook(*this);
         }
-        return link_status ? Result<net::NativeUdpLink>{udp_link} : Result<net::NativeUdpLink>{link_status};
+        if (!live())
+        {
+            return Status::denied();
+        }
+        return link_status ? network.configure(udp_link) : link_status;
     }
 
     bool current(sched::ProcessControlBlock& process)

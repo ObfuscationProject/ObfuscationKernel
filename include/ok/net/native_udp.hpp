@@ -76,8 +76,8 @@ struct NativeUdpPeerSnapshot
 
 // Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
 // SO_BINDTODEVICE to the one interface). The runtime applies the receive timeout.
-// Sending or connecting to a broadcast address needs `broadcast`. Ports are never
-// shared, so `reuse_address` is remembered and reported only.
+// Sending or connecting to a broadcast address needs `broadcast`. Overlapping
+// bindings remain exclusive, so `reuse_address` is remembered and reported only.
 struct NativeUdpOptions
 {
     bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
@@ -197,9 +197,8 @@ public:
     Status consume(u32 handle);
     [[nodiscard]] usize active_sockets() const;
 
-    // Visits each socket handle whose receive readiness moved (a datagram was
-    // queued, an ICMP error arrived or the socket closed) since the previous
-    // call, once.
+    // Visits each socket once for queued data, errors, local writability
+    // changes or close since the previous call.
     template <class Visit>
     requires requires(Visit& visit, u32 handle) { visit(handle); }
     usize take_changed(Visit&& visit)
@@ -257,11 +256,11 @@ private:
 
     struct Socket
     {
-        bool used{}, bound{}, retired{}, associated{}, address_locked{}, port_locked{}, changed{}, refused{};
+        bool used{}, bound{}, retired{}, associated{}, port_locked{}, changed{}, refused{};
         Family family{Family::ipv4};
         u32 generation{};
         u16 port{};
-        IpAddress address{};
+        IpAddress bound_address{}, address{};
         IpAddress peer_address{};
         u16 peer_port{};
         NativeUdpOptions options{};
@@ -271,9 +270,11 @@ private:
 
     [[nodiscard]] Socket* find(u32 handle);
     [[nodiscard]] const Socket* find(u32 handle) const;
-    [[nodiscard]] bool port_used(u16 port) const;
-    [[nodiscard]] Result<IpAddress> local_source(const Socket& socket, const IpAddress& destination) const;
-    [[nodiscard]] Result<u16> ephemeral_port();
+    [[nodiscard]] bool port_used(const IpAddress& address, u16 port) const;
+    [[nodiscard]] bool local_writable(const IpAddress& address) const;
+    Status select_address(Socket& socket, const IpAddress& address);
+    [[nodiscard]] Result<IpAddress> local_source(const IpAddress& address, const IpAddress& destination) const;
+    [[nodiscard]] Result<u16> ephemeral_port(const IpAddress& address);
     NativeUdpFrame drop();
     Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
 

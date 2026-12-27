@@ -38,8 +38,7 @@ struct Endpoint
 
     [[nodiscard]] bool overlaps(Endpoint other) const
     {
-        return port == other.port && address.family == other.address.family
-               && (address == other.address || address.unspecified() || other.address.unspecified());
+        return port == other.port && address.overlaps(other.address);
     }
 };
 enum class State : u8
@@ -375,26 +374,32 @@ public:
 
     Status shutdown_read()
     {
-        if (plan_.active)
-        {
-            return Status::busy("complete prepared TCP packet before shutdown");
-        }
-        read_shutdown_ = true;
-        return {};
+        return shutdown(true, false);
     }
 
     Status shutdown_write()
     {
+        return shutdown(false, true);
+    }
+
+    Status shutdown(bool read, bool write)
+    {
+        if (!read && !write)
+        {
+            return Status::invalid_argument("missing TCP shutdown direction");
+        }
+        if (state_ == State::closed || state_ == State::listen || state_ == State::syn_sent
+            || state_ == State::syn_received || state_ == State::time_wait)
+        {
+            return Status::not_initialized("TCP stream is not connected");
+        }
         if (plan_.active)
         {
             return Status::busy("complete prepared TCP packet before shutdown");
         }
-        if (state_ != State::established && state_ != State::close_wait)
-        {
-            return Status::fault("TCP stream is not connected");
-        }
-        write_shutdown_ = true;
-        return Status::success();
+        read_shutdown_ |= read;
+        write_shutdown_ |= write;
+        return {};
     }
 
     // This accepts complete IPv4 or IPv6 bytes, not caller-forged parsed

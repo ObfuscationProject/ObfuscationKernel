@@ -131,6 +131,60 @@ public:
     // Configures the link once: the distribution's interface configuration
     // when it has one, else its static link.
     Status activate_network();
+
+    // Extension callbacks may revoke the socket caller before configuration.
+    template <class Live>
+    requires requires(Live& live) {
+        { live() } -> std::same_as<bool>;
+    }
+    Status activate_network(Live live)
+    {
+        if (native_udp_.configured())
+        {
+            return Status::success();
+        }
+        auto* active = extension();
+        if (!active)
+        {
+            return Status::unsupported("network extension is absent");
+        }
+        auto config = active->network_interface(*this);
+        if (!live())
+        {
+            return Status::denied("network activation lost its caller");
+        }
+        Status configured{};
+        if (config)
+        {
+            configured = native_udp_.configure(config.value());
+        }
+        else if (config.status().code() != StatusCode::unsupported)
+        {
+            return config.status();
+        }
+        else
+        {
+            auto link = active->network_link(*this);
+            if (!live())
+            {
+                return Status::denied("network activation lost its caller");
+            }
+            if (!link)
+            {
+                return link.status();
+            }
+            configured = native_udp_.configure(link.value());
+        }
+        if (!configured)
+        {
+            return configured;
+        }
+        // Neighbour, address and protocol timers run on the network clock from
+        // the first pass on, whichever socket family brought the link up.
+        auto now = native_tcp_now();
+        return now ? Status{} : now.status();
+    }
+
     Result<u64> native_tcp_now();
     Result<u32> native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer);
     Result<sched::ProcessId> create_ui_process(

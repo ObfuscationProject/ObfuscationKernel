@@ -61,6 +61,13 @@ void profile(usize& mips_profiles)
         const auto offset = lu::Codec<P>::profile.big_endian ? size / 2 - 1 : 0;
         CHECK(view[offset] == std::byte{2} && view[offset + size / 2] == std::byte{3});
         CHECK(Timeout::decode(view).value() == 2000003);
+        if (size == 16)
+        {
+            Timeout::encode(view, Timeout::immediate - 1);
+            CHECK(Timeout::decode(view).value() == Timeout::immediate - 1);
+            view[offset + 8] = std::byte{0xff};
+            CHECK(Timeout::decode(view).value() == Timeout::immediate - 1);
+        }
         bytes.fill(std::byte{0xff});
         CHECK(!Timeout::decode(view));
     }

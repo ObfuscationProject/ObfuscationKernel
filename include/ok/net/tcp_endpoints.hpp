@@ -802,6 +802,11 @@ public:
 
     Status shutdown(Handle handle, bool read)
     {
+        return shutdown(handle, read, !read);
+    }
+
+    Status shutdown(Handle handle, bool read, bool write)
+    {
         if (auto s = command(); !s)
         {
             return s;
@@ -816,7 +821,7 @@ public:
             return Status::io_error("TCP endpoint readiness is terminal");
         }
         const auto before = slot->core->snapshot();
-        auto result = read ? slot->core->shutdown_read() : slot->core->shutdown_write();
+        auto result = slot->core->shutdown(read, write);
         if (result && changed(before, slot->core->snapshot()))
         {
             bump(*slot);

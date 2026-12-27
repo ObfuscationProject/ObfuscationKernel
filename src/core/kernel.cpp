@@ -1041,42 +1041,7 @@ Status Kernel::activate_native_tcp()
 
 Status Kernel::activate_network()
 {
-    if (native_udp_.configured())
-    {
-        return Status::success();
-    }
-    auto* active = extension();
-    if (!active)
-    {
-        return Status::unsupported("network extension is absent");
-    }
-    auto config = active->network_interface(*this);
-    Status configured{};
-    if (config)
-    {
-        configured = native_udp_.configure(config.value());
-    }
-    else if (config.status().code() != StatusCode::unsupported)
-    {
-        return config.status();
-    }
-    else
-    {
-        auto link = active->network_link(*this);
-        if (!link)
-        {
-            return link.status();
-        }
-        configured = native_udp_.configure(link.value());
-    }
-    if (!configured)
-    {
-        return configured;
-    }
-    // Neighbour, address and protocol timers run on the network clock from
-    // the first pass on, whichever socket family brought the link up.
-    auto now = native_tcp_now();
-    return now ? Status{} : now.status();
+    return activate_network([] { return true; });
 }
 
 Result<u32> Kernel::native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer)

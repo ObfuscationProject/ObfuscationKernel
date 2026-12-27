@@ -35,7 +35,9 @@ Layers:
   Ports below 1024 are euid 0's. UDP sockets take `SO_BROADCAST` (required
   for limited and directed broadcasts), `SO_REUSEADDR`, `SO_KEEPALIVE` and
   `SO_BINDTODEVICE`, and send from 0.0.0.0 while the interface has no
-  address.
+  address. Linux UDP socket creation retries `Kernel::activate_network`
+  while the link is unconfigured. An interface attached after boot can
+  start the network clock through either extension API.
   Poll and select over TCP streams follow `tcp_poll`, and a poll over
   sockets only sleeps on their wait queues.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
@@ -43,10 +45,17 @@ Layers:
   a free ephemeral port. UDP copies a datagram into the receive queue.
   TCP runs the ordinary handshake, data, reset and FIN state machines
   through a bounded delivery loop. Neither path needs NIC credit.
-- Linux blocking TCP connect waits on the retained socket. A nonzero
-  `SO_SNDTIMEO` limits this wait. Expiry returns `EINPROGRESS` and leaves
-  the attempt observable with poll or epoll and `SO_ERROR`. A caught signal
-  interrupts the wait.
+- UDP reserves the bound address and port within the socket family. A
+  wildcard covers every address in that family even while connected.
+  Distinct specific addresses can share a port. Delivery chooses the most
+  specific matching local address and peer. Changes in local writability
+  wake poll waiters even when the NIC has no transmit credit.
+- Linux blocking TCP connect waits for the retained endpoint's handshake
+  to finish, even if another writer fills the send buffer. A nonzero
+  `SO_SNDTIMEO` limits this wait. The deadline saturates at the maximum
+  clock value. Expiry returns `EINPROGRESS` and leaves the attempt observable
+  with poll or epoll and `SO_ERROR`. A caught signal
+  interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
 - Linux TCP reads, including vector and message receives, wait for bytes,
   EOF or an error. `MSG_WAITALL` asks for the full length. `MSG_PEEK` leaves
   bytes queued and a peek stops at the receive window. Writes wait until
@@ -61,6 +70,10 @@ Layers:
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
+- TCP releases an implicit binding if listen or connect fails before
+  allocating an endpoint. Explicit bindings survive. Shutdown validates the
+  state and directions together. During a handshake it returns `ENOTCONN`
+  and leaves both directions open.
 - TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains

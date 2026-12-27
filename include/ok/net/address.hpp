@@ -74,6 +74,11 @@ struct IpAddress
         return v4() ? wire::unspecified(ipv4()) : wire::unspecified(ipv6());
     }
 
+    [[nodiscard]] constexpr bool overlaps(const IpAddress& other) const
+    {
+        return family == other.family && (*this == other || unspecified() || other.unspecified());
+    }
+
     // A unicast address a transport may use as either end of a connection.
     [[nodiscard]] constexpr bool unicast() const
     {

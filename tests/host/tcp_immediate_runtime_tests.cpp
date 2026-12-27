@@ -2,6 +2,7 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
 #include "native_udp_receive_model.hpp"
+#include "ok/net/native_tcp_sdk_profile.hpp"
 
 #include <algorithm>
 #include <source_location>
@@ -46,14 +47,19 @@ class Link final : public KernelExtension
 public:
     bool offline{};
 
-    Result<net::NativeUdpLink> network_link(Kernel&) override
+    Result<net::InterfaceConfig> network_interface(Kernel&) override
     {
         if (offline)
         {
             return Status::unsupported();
         }
         ++queries;
-        return link;
+        return net::InterfaceConfig{
+            link.local_mac,
+            1500,
+            net::Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac},
+            true
+        };
     }
 
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override
@@ -673,6 +679,13 @@ void exercise(Kernel& kernel, bool linux, u16 port)
     address(link.peer_ip, 7000);
     expect(invoke(kernel, group, 42, {static_cast<uptr>(fd), address_pointer, 16}) == -115);
     expect(invoke(kernel, group, 42, {static_cast<uptr>(fd), address_pointer, 16}) == -114);
+    const auto pending = *kernel.native_tcp().snapshot(handle).value().endpoint;
+    for (uptr how : {2, 0, 1})
+    {
+        expect(invoke(kernel, group, 48, {static_cast<uptr>(fd), how}) == -107);
+        const auto state = kernel.native_tcp().endpoints().state(pending).value().transport;
+        expect(!state.eof && !state.write_shutdown);
+    }
     expect(invoke(kernel, group, 0, {static_cast<uptr>(fd), payload_pointer, 8}) == -11);
     Peer peer;
     CHECK(peer.passive_open({link.peer_ip, 7000}, 4000 + port, mock::now / 1000000));
@@ -834,6 +847,7 @@ void icmp_refusal(Kernel& kernel, bool linux, u16 port, u8 code, i64 expected, R
     expect(kernel.native_ethernet_executor().state().icmp_errors == errors + 1);
     // A refused connect is shut down both ways and failed.
     expect(poll_now(kernel, group, static_cast<i32>(fd), both) == (OK_POLLIN | OK_POLLOUT | OK_POLLERR | OK_POLLHUP));
+    expect(invoke(kernel, group, 48, {static_cast<uptr>(fd), 2}) == -107);
     const auto f = static_cast<i32>(fd);
     // The failure is reported once (Linux sock_error).
     if (report == Report::read)
@@ -1481,6 +1495,43 @@ void server_capacity(Kernel& kernel)
         CHECK(connection);
         pending[i] = connection.value();
     }
+    const auto group = create(kernel, true);
+    const auto uid = kernel.scheduler().find(group.pid)->credentials().euid;
+    std::array<net::tcp::Handle, 16> listeners{};
+    for (usize i = 0; i < listeners.size(); ++i)
+    {
+        auto opened = table.listen({{}, static_cast<u16>(6000 + i)}, 1, uid);
+        CHECK(opened);
+        listeners[i] = opened.value();
+    }
+    for (bool bound : {false, true})
+    {
+        const auto fd = static_cast<uptr>(invoke(kernel, group, 41, {2, OK_SOCK_STREAM | OK_SOCK_NONBLOCK, 6}));
+        expect(fd >= 3 && fd < 64);
+        if (bound)
+        {
+            address({127, 0, 0, 1}, 0);
+            expect(invoke(kernel, group, 49, {fd, address_pointer, 16}) == 0);
+        }
+        const auto handle = stream(kernel, group, fd);
+        const auto original = service.snapshot(handle).value().local;
+        auto unchanged = [&]
+        {
+            const auto state = service.snapshot(handle).value();
+            expect(state.local == original && !state.endpoint && !state.automatic);
+        };
+        expect(invoke(kernel, group, 50, {fd, 1}) == -12);
+        unchanged();
+        address(local.address.ipv4(), local.port);
+        expect(invoke(kernel, group, 42, {fd, address_pointer, 16}) == -12);
+        unchanged();
+        expect(invoke(kernel, group, 3, {fd}) == 0);
+    }
+    for (auto listener : listeners)
+    {
+        CHECK(table.release(listener, service.now()));
+    }
+    retire(kernel, group);
     expect(slab.accounting().large_pages == pages);
     expect(start(pending.size(), 43).status().code() == StatusCode::no_memory);
     expect(table.pools().connections == pending.size());
@@ -1898,10 +1949,47 @@ void blocking_streams(Kernel& kernel)
     CHECK(kernel.poll_network());
 }
 
+void late_interface(Kernel& kernel)
+{
+    const auto group = create(kernel, true);
+    const auto fd = invoke(kernel, group, 41, {2, OK_SOCK_DGRAM, 0});
+    expect(fd >= 3 && extension.queries == 1 && kernel.native_udp().configured());
+    expect(kernel.native_udp().reachable(link.peer_ip));
+
+    // The first NIC pass has not supplied any transmit credit.
+    expect(!kernel.native_udp_executor().state().transmit_credit);
+    CHECK(native::notify_udp_receives(kernel));
+    ok_pollfd watch{static_cast<i32>(fd), OK_POLLOUT, 0};
+    std::memcpy(mock::memory.data() + 896, &watch, sizeof(watch));
+    invoke(kernel, group, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
+    auto* wait = poll_wait(group.pid);
+    CHECK(wait);
+    const auto endpoint = kernel.scheduler().open_description(wait->descriptions[0])->native_udp_handle;
+    CHECK(kernel.native_udp().connect(endpoint, {127, 0, 0, 1}, 9000));
+    expect(!native::udp_executor_wake_owed(kernel));
+    CHECK(native::notify_udp_receives(kernel));
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.pid);
+    expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+    mock::entry_trap = {hw::TrapKind::timer};
+    static_cast<void>(native::step(kernel));
+    std::memcpy(&watch, mock::memory.data() + 896, sizeof(watch));
+    expect(!thread->syscall_pending && watch.revents == OK_POLLOUT);
+    expect(invoke(kernel, group, 3, {static_cast<uptr>(fd)}) == 0);
+    retire(kernel, group);
+}
+
 void blocking_connect(Kernel& kernel)
 {
-    for (bool timed : {true, false})
+    enum class Timeout
     {
+        short_wait,
+        saturated,
+        none
+    };
+    for (auto timeout : {Timeout::short_wait, Timeout::saturated, Timeout::none})
+    {
+        const bool timed = timeout != Timeout::none;
+        const bool expires = timeout == Timeout::short_wait;
         const auto group = create(kernel, true);
         const auto fd = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
         expect(fd >= 3 && fd < 64);
@@ -1911,9 +1999,9 @@ void blocking_connect(Kernel& kernel)
             std::memcpy(mock::memory.data() + 128, invalid, sizeof(invalid));
             expect(invoke(kernel, group, 54, {fd, 1, 21, payload_pointer, 16}) == -33);
             expect(invoke(kernel, group, 54, {fd, 1, 67, payload_pointer, 8}) == -22);
-            const u64 tv[2]{0, 12500};
+            const u64 tv[2]{expires ? 0ULL : 18446744072ULL, expires ? 12500u : 0u};
             std::memcpy(mock::memory.data() + 128, tv, sizeof(tv));
-            expect(invoke(kernel, group, 54, {fd, 1, 21, payload_pointer, 16}) == 0);
+            expect(invoke(kernel, group, 54, {fd, 1, expires ? 21u : 67u, payload_pointer, 16}) == 0);
             u32 length = 16;
             std::memcpy(mock::memory.data() + 1000, &length, sizeof(length));
             expect(invoke(kernel, group, 55, {fd, 1, 67, address_pointer, name_length_pointer}) == 0);
@@ -1923,14 +2011,24 @@ void blocking_connect(Kernel& kernel)
         invoke(kernel, group, 42, {fd, address_pointer, 16}, true);
         auto* wait = poll_wait(group.pid);
         expect(wait && wait->tcp_endpoint.generation && tcp_poll_links(kernel, group, fd) == 1);
+        const auto pending = native::poll_ready(kernel, *wait);
+        CHECK(pending && pending.value() == 0);
+        auto stale = *wait;
+        ++stale.tcp_endpoint.generation;
+        const auto replaced = native::poll_ready(kernel, stale);
+        CHECK(replaced && replaced.value() == 1);
         mock::entry_trap = {hw::TrapKind::timer};
-        if (timed)
+        if (expires)
         {
             expect(wait->timeout.deadline() == mock::now + 12500000);
             mock::now += 12500001;
         }
         else
         {
+            if (timed)
+            {
+                expect(wait->timeout.armed() && wait->timeout.deadline() == ~u64{0});
+            }
             Peer peer;
             CHECK(peer.passive_open({link.peer_ip, 7001}, 1234, mock::now / 1000000));
             CHECK(kernel.poll_network());
@@ -1938,6 +2036,16 @@ void blocking_connect(Kernel& kernel)
             extension.send_peer(peer);
             CHECK(kernel.poll_network());
             extension.receive_peer(peer);
+            // A second writer consumes all space before the connecting thread resumes.
+            const auto handle = stream(kernel, group, fd);
+            auto& service = kernel.native_tcp();
+            static std::array<std::byte, net::native_tcp_send_capacity> data{};
+            const auto written = service.write(handle, data);
+            CHECK(written && written.value() == data.size());
+            const auto events = net::native_tcp_descriptor_readiness(service, handle, posix::ReadyEvents::writable);
+            CHECK(events && events.value().events == posix::ReadyEvents::none);
+            const auto ready = native::poll_ready(kernel, *wait);
+            CHECK(ready && ready.value() == 1);
         }
         for (usize i = 0; i < 4 && poll_wait(group.pid); ++i)
         {
@@ -1945,10 +2053,10 @@ void blocking_connect(Kernel& kernel)
         }
         auto* thread = kernel.scheduler().find_thread(group.pid, group.pid);
         expect(!poll_wait(group.pid) && !thread->syscall_pending);
-        expect(static_cast<i64>(thread->native_frame.registers[14]) == (timed ? -115 : 0));
+        expect(static_cast<i64>(thread->native_frame.registers[14]) == (expires ? -115 : 0));
         expect(
             kernel.native_tcp().snapshot(stream(kernel, group, fd)).value().state
-            == (timed ? net::TcpSocketState::connecting : net::TcpSocketState::connected)
+            == (expires ? net::TcpSocketState::connecting : net::TcpSocketState::connected)
         );
         retire(kernel, group);
     }
@@ -1968,6 +2076,7 @@ int main()
     local_sockets(kernel, true);
     expect(!kernel.native_udp().configured() && !extension.submissions);
     extension.offline = false;
+    late_interface(kernel);
     kernel.posix().set_entropy_source(&entropy);
     original_guard_closes(kernel);
     CHECK(kernel.activate_network());

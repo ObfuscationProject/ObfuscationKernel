@@ -662,6 +662,21 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         // PEEK leaves the prefix queued. Only new bytes can advance WAITALL.
         return usize{t.eof || t.receive_buffered > (io.peek ? io.done : 0)};
     }
+    if (wait.tcp_endpoint.generation)
+    {
+        const net::ServiceScope net;
+        const auto* description = kernel.scheduler().open_description(wait.descriptions[0]);
+        if (!description)
+        {
+            return usize{1};
+        }
+        // A stale attempt must reach complete_connect to report its own error.
+        auto ready = kernel.native_tcp().readiness(description->native_tcp_handle);
+        return usize{
+            !ready || ready.value().handle != wait.tcp_endpoint || ready.value().terminal
+            || ready.value().connect_complete
+        };
+    }
     usize count = 0;
     wait.ready_sets = {};
     // EPOLLET stamps are sampled before any readiness check (edge_stamp).
@@ -1826,8 +1841,17 @@ static i64 begin_readiness_wait(
         {
             return done(error(now.status()));
         }
-        auto armed =
-            wait->timeout.arm(now.value(), request.timeout.seconds, request.timeout.nanoseconds, request.absolute);
+        auto timeout = request.timeout;
+        if (connect.generation && !request.absolute)
+        {
+            const u64 remaining = ~u64{0} - now.value();
+            const i64 seconds = remaining / 1000000000, nanos = remaining % 1000000000;
+            if (timeout.seconds > seconds || (timeout.seconds == seconds && timeout.nanoseconds > nanos))
+            {
+                timeout = {seconds, nanos};
+            }
+        }
+        auto armed = wait->timeout.arm(now.value(), timeout.seconds, timeout.nanoseconds, request.absolute);
         if (!armed)
         {
             return done(error(armed.status()));
@@ -1878,7 +1902,7 @@ Status runtime_detail::begin_tcp_wait(
     const TcpTransfer* transfer
 )
 {
-    const ok_pollfd entry{fd, static_cast<i16>(transfer && !transfer->send ? OK_POLLIN : OK_POLLOUT), 0};
+    const ok_pollfd entry{fd, static_cast<i16>(!transfer ? 0 : transfer->send ? OK_POLLOUT : OK_POLLIN), 0};
     PollRequest request{};
     request.descriptors = {&entry, 1};
     request.linux_events = true;

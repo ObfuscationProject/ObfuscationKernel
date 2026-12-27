@@ -42,7 +42,7 @@ struct TcpSocketOptions
 };
 
 // `family` is the socket() domain; an unbound local endpoint is its
-// unspecified address. `automatic` marks a local endpoint connect chose
+// unspecified address. `automatic` marks a local endpoint listen or connect chose
 // (inet_autobind); a disconnect drops it again.
 struct TcpStreamSnapshot
 {
@@ -371,12 +371,18 @@ public:
         }
         entry->endpoint.reset();
         entry->state = TcpSocketState::unconnected;
-        if (entry->automatic)
+        release_autobind(handle);
+        return {};
+    }
+
+    void release_autobind(TcpStreamHandle handle)
+    {
+        auto* entry = find(handle);
+        if (entry && entry->automatic && !entry->endpoint)
         {
             entry->local = {entry->family == Family::ipv6 ? IpAddress{wire::Ipv6{}} : IpAddress{}, 0};
             entry->automatic = false;
         }
-        return {};
     }
 
     Status set_options(TcpStreamHandle handle, TcpSocketOptions options)

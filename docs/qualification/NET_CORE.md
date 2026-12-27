@@ -92,7 +92,10 @@ also honours the receive timeout.
 - `KernelExtension::network_interface` lets the distribution configure the
   interface (address, prefix, gateway resolved through ARP, IPv6);
   `Kernel::activate_network` prefers it to the static link and starts the
-  network clock. `KernelExtension::network_probe` asks for `LinkProbe`
+  network clock. Linux UDP retries activation on socket creation while
+  unconfigured and checks the captured caller after each extension query.
+  IPv4 loopback remains available without a NIC.
+  `KernelExtension::network_probe` asks for `LinkProbe`
   (`probe.hpp`): at the first network pass the kernel brings the link up,
   pings the IPv4 gateway and the IPv6 router, reports the autoconfigured
   addresses and exchanges bytes with a TCP echo service, printing
@@ -162,8 +165,10 @@ also honours the receive timeout.
   Before this, such a poll failed with ENOSYS.
 - Poll and select register TCP endpoint and UDP socket wait channels,
   then recheck readiness before sleeping. A connected local UDP socket is
-  writable independently of device transmit credit. A failed executor
-  wakes its waiters.
+  writable independently of device transmit credit. Binding, connecting
+  or disconnecting advances the UDP readiness sequence and marks the socket
+  for wakeup whenever local writability changes. A failed executor wakes
+  its waiters.
 - A failure is reported once, as Linux `sock_error` clears `sk_err`.
   - TCP: the next read, write, connect or `getsockopt(SO_ERROR)` takes it.
     Afterwards the closed connection reads EOF, writes EPIPE and polls
@@ -215,7 +220,9 @@ also honours the receive timeout.
     as `__sys_recvfrom` does.
 - connect on an unbound stream binds it first, as `inet_autobind` does. It
   takes the source address the interface selects and the next free port of
-  49152-65535; EADDRNOTAVAIL when none is free. Before, it was EINVAL.
+  49152-65535. No free port gives EADDRNOTAVAIL. If listen or connect fails
+  before acquiring an endpoint, the stream releases its new reservation.
+  An explicit bind, including one to port zero, survives.
 
 ## IPv4 loopback and TCP capacity
 
@@ -224,14 +231,23 @@ also honours the receive timeout.
   individual aliases or the wildcard, with port zero selecting a free
   ephemeral port. Unbound local clients use 127.0.0.1. An accepted child
   names the actual destination address even on a wildcard listener.
+- UDP reservations overlap only within one family on the same port, for
+  equal addresses or a wildcard on either side. A connected socket reports
+  the selected source through getsockname and keeps its original reservation.
+  Disconnect restores the bound address and releases an automatically
+  selected port. Delivery checks every candidate's local address and peer
+  before queuing to the most specific match.
 - A local UDP send queues the datagram directly. A connected sender sees
   a one-shot refusal for an unbound destination. TCP completes the sending
   ticket and feeds the packet into the endpoint table. Each pass handles
   at most 32 sends, including replies. A SYN to an absent listener gets
   RST+ACK. A full backlog leaves the attempt to retransmit.
-- Read and write shutdown are independent. Local TIME_WAIT can retire when
-  the peer has closed or also entered TIME_WAIT, since no local packets
-  remain in flight. Ethernet connections retain ordinary TIME_WAIT.
+- Read and write shutdown are independent. TCP validates both directions
+  before committing SHUT_RDWR in one readiness change. A pending handshake
+  or closed connection gives ENOTCONN and preserves any pending error.
+  Local TIME_WAIT can retire when the peer has closed or also entered
+  TIME_WAIT, since no local packets remain in flight. Ethernet connections
+  retain ordinary TIME_WAIT.
 - The global limits are 192 streams, 160 protocol connections, 32 listeners
   and 64 children per listener. The creating effective UID owns the stream
   and the listener owns its children through acceptance. Each UID can hold
@@ -241,8 +257,8 @@ also honours the receive timeout.
   until reclamation. TCP advertises MSS 1460 for IPv4 and 1440 for IPv6.
   The 64 descriptors per process include the listener, standard
   descriptors and other files.
-- The TCP table, service and wait layouts, UDP readiness, restart family
-  and TCP SDK capacity markers change exported C++ headers. The module ABI
+- The TCP table, service and wait layouts, UDP socket state
+  and readiness, restart family and TCP SDK capacity markers change exported C++ headers. The module ABI
   number stays at 100 in this worktree pending the paired SDK update at
   merge. Rebuild consumers against the matching SDK.
 
@@ -275,10 +291,11 @@ also honours the receive timeout.
   connecting, connected), as Linux `socket.state`, and connect follows
   `__inet_stream_connect`:
   - A listener or a connected stream is EISCONN; a listener used to be EINVAL.
-  - A blocking connect waits on the original open description, rechecking
-    the endpoint generation at completion. A caught signal gives EINTR,
-    with restart possible for an untimed wait under SA_RESTART. A finite
-    send timeout gives EINPROGRESS at expiry. The handshake continues.
+  - A blocking connect waits on the original open description. Every check
+    uses the endpoint generation and `connect_complete`, including signal
+    selection. A full send buffer cannot hide completion. A caught signal
+    gives EINTR, with restart possible for an untimed wait under SA_RESTART.
+    A finite send timeout gives EINPROGRESS at expiry. The handshake continues.
   - A nonblocking connect starts with EINPROGRESS. Poll and epoll report
     completion through writability and errors. SO_ERROR takes a pending
     failure once. Another nonblocking connect during the handshake gives
@@ -313,7 +330,9 @@ also honours the receive timeout.
     and ENOPROTOOPT on IPv6 (`ipv6_getsockopt`). Before, everything except
     `SO_ERROR` and `SO_TYPE` was EOPNOTSUPP.
   - Linux setsockopt accepts legacy and time64 timevals. Zero disables the
-    deadline and out-of-range microseconds give EDOM. The native ABI has
+    deadline and out-of-range microseconds give EDOM. A finite interval
+    saturates at the largest stored duration and its deadline at the last
+    representable nanosecond of the sampled clock. The native ABI has
     no setsockopt. For integer values Linux setsockopt sets
     `SO_REUSEADDR`, `SO_KEEPALIVE` and `TCP_NODELAY` on a TCP stream and
     accepts `SO_SNDBUF` and `SO_RCVBUF` without resizing. At `SOL_SOCKET` and
@@ -386,8 +405,8 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   otherwise, as `udp_sendmsg` and `ip4_datagram_connect`); the datagram
   leaves on the Ethernet broadcast address. With one interface a limited
   broadcast always leaves through it (Linux needs a route or
-  `SO_BINDTODEVICE` when the device has no address). Ports are never shared,
-  so `SO_REUSEADDR` is reported only. The native UAPI gains no option names:
+  `SO_BINDTODEVICE` when the device has no address). `SO_REUSEADDR` is
+  reported only. The native UAPI gains no option names:
   native UDP has no `SO_BROADCAST` (the native ABI has no setsockopt call)
   and its broadcasts stay EACCES.
 - **Source address.** An IPv4 datagram's source is the socket's address,
@@ -445,8 +464,8 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 - An ICMP error is not checked against the packet's original destination
   beyond the quoted endpoints. There is no `IP_RECVERR` error queue.
 - Socket options: no IP-level options, no `SO_LINGER`.
-  `SO_KEEPALIVE` sends no probes and `SO_REUSEADDR` does not relax bind or
-  share a UDP port. Native UDP has no `SO_BROADCAST`. Shutdown of a listener
+  `SO_KEEPALIVE` sends no probes and `SO_REUSEADDR` does not permit
+  overlapping bindings. Native UDP has no `SO_BROADCAST`. Shutdown of a listener
   is ENOTCONN where Linux returns 0.
 - Interface configuration: one IPv4 address per interface (no secondary
   addresses or alias labels), no route listing, no MTU or hardware address
@@ -533,7 +552,10 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 - The hosted `tcp_immediate_runtime_tests` model covers no-link local TCP
   and UDP in one and two process records, refusal, shutdown, crossed closes,
   parked listener and data waits, 48 accepts in one process, slab exhaustion
-  and reclamation, UID limits and blocking connect success and timeout.
+  and reclamation, UID limits, bind rollback, late interface
+  activation, UDP poll wakeup without transmit credit and blocking connect
+  with a full send buffer, timeout and deadline saturation.
+  `native_udp_connected_tests` covers UDP reservations and delivery order.
   It also checks the eight Linux stream calls across wakes, receive and
   send deadlines, peeking, reset ordering,
   accept, descriptor reuse and UDP receive expiry. `native_poll_signal_tests`

@@ -61,10 +61,10 @@ struct TcpTimeout
         {
             return immediate;
         }
-        // Leave headroom for conversion to the scheduler's nanoseconds.
-        if (seconds > (~u64{0} / 1000000000) - 1)
+        // Keep a finite timeout distinct from both zero and the immediate sentinel.
+        if (seconds > (immediate - 1 - micros) / 1000000)
         {
-            return u64{0};
+            return immediate - 1;
         }
         return seconds * 1000000 + micros;
     }
