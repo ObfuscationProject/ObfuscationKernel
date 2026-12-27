@@ -9,6 +9,7 @@
 #include "ok/core/module_loader.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/scheduler.hpp"
 #include "ok/smp/rcu_state.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/module_mappings.hpp"
@@ -31,6 +32,8 @@
 #include <vector>
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
+
+#include <barrier>
 #endif
 
 using namespace ok;
@@ -5121,6 +5124,7 @@ void race(Machine& machine)
     CHECK(machine.free() == free_before && test::lock_violations() == 0);
 }
 #endif
+#include "window_pty_tests.hpp"
 #include "window_shell_random.hpp"
 } // namespace
 
@@ -5165,6 +5169,11 @@ int main()
     greeter_reserve(*machine);
     through_the_seat(*machine);
     shell_node(*machine);
+    pty_fields(*machine);
+    random_pty_fields(*machine);
+#if defined(OK_HOSTED_LOCK_MODEL)
+    race_pty_fields(*machine);
+#endif
     fragmented_scene(*machine);
     picture_exhaustion();
     release_orders(*machine);

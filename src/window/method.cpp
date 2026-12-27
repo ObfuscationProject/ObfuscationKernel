@@ -1,3 +1,4 @@
+#include "ok/sched/terminal.hpp"
 #include "ok/window/service.hpp"
 
 namespace ok::window
@@ -167,6 +168,7 @@ Status Service::finish_field(Connection& connection, const ok_window_text_field&
     field_pending_ = false;
     if (!copied)
     {
+        end_field(false);
         return Status::fault("field reply");
     }
     connection.field_unread = false;
@@ -431,8 +433,27 @@ void Service::check_method()
     }
 }
 
+void Service::revoke_pty(u64 generation)
+{
+    if (pty_ && generation == generation_)
+    {
+        auto* owner = field_ ? field_->connection : nullptr;
+        end_field(true);
+        if (owner)
+        {
+            // Finish the recovered batch and reset before new direct input.
+            owner->pass = {owner->windows, owner->queue_count, 0, true, false};
+        }
+    }
+}
+
 void Service::end_field(bool recover)
 {
+    if (pty_)
+    {
+        pty_->active.store(false, std::memory_order_relaxed);
+        pty_ = nullptr;
+    }
     field_pending_ = false;
     if (!field_)
     {

@@ -30,6 +30,11 @@
 #include <span>
 #include <string_view>
 
+namespace ok::sched
+{
+struct PtyField;
+} // namespace ok::sched
+
 namespace ok::window
 {
 inline constexpr usize buffer_page_size = 4096;
@@ -395,6 +400,13 @@ public:
     Status retire_shell(const Connection& manager, const ok_window_retire_shell& request, Retired& retired);
     Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
+
+    void bind_pty(sched::PtyField& field)
+    {
+        pty_ = &field;
+    }
+
+    void revoke_pty(u64 generation);
     Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& connection, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
@@ -616,6 +628,7 @@ private:
 
     // Only the shown desktop can have an active field.
     Window* field_{};
+    sched::PtyField* pty_{};
     Window* candidate_{};
     void place_candidate();
     void dismiss_candidate();

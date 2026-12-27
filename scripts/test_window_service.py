@@ -14,11 +14,13 @@ import os
 import shlex
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("tests/host/window_service_tests.cpp", *sorted((ROOT / "src/window").glob("*.cpp")),
+           "src/sched/scheduler.cpp", "src/sched/descriptions.cpp", "src/sched/process.cpp",
+           "src/net/native_udp.cpp", "src/fs/vfs.cpp", "src/arch/arch.cpp",
+           "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp",
            "src/memory/module_memory.cpp", "src/memory/slab.cpp", "src/memory/memory.cpp", "src/syscall/linux.cpp")
 
 
@@ -48,8 +50,8 @@ def main():
             launcher = ["setarch", "-R"] if sanitize and sanitizer == "thread" else []
             subprocess.run([*launcher, str(output)], check=True)
 
-        with ThreadPoolExecutor() as pool:
-            list(pool.map(check, builds))
+        for build in builds:
+            check(build)
 
 
 if __name__ == "__main__":

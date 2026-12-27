@@ -36,3 +36,11 @@ _Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 16, "acti
 _Static_assert(offsetof(struct ok_window_toplevel, application) == 24, "application");
 _Static_assert(offsetof(struct ok_window_toplevel, title) == 280, "title");
 _Static_assert(sizeof(struct ok_window_scene_window) == 336, "scene entry");
+
+WINDOW_RECORD(pty_field, 40);
+_Static_assert(OK_WINDOW_PTY_FIELD_VERSION == 1, "PTY field version");
+_Static_assert(OK_WINDOW_IOC_BEGIN_PTY_FIELD == 0x6f57001fU, "PTY activation");
+_Static_assert(offsetof(struct ok_window_pty_field, version) == 4, "PTY field version");
+_Static_assert(offsetof(struct ok_window_pty_field, master_fd) == 12, "PTY master");
+_Static_assert(offsetof(struct ok_window_pty_field, field) == 16, "PTY generation");
+_Static_assert(offsetof(struct ok_window_pty_field, caret) == 24, "PTY caret");

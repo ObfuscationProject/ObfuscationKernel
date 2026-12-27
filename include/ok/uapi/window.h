@@ -308,6 +308,19 @@ struct ok_window_text_field
     struct ok_window_rectangle caret; /* BEGIN and UPDATE only, content coordinates */
 };
 
+/* BEGIN with a guarded recipient. Use SET_TEXT_FIELD for CHECK, UPDATE and END. */
+#define OK_WINDOW_PTY_FIELD_VERSION 1U
+
+struct ok_window_pty_field
+{
+    uint32_t size;
+    uint32_t version; /* OK_WINDOW_PTY_FIELD_VERSION */
+    uint32_t window;
+    int32_t master_fd; /* writable PTY master of the opening process */
+    uint64_t field;    /* zero in, fresh recipient generation out */
+    struct ok_window_rectangle caret;
+};
+
 #define OK_WINDOW_KEY_FORWARD 1U
 #define OK_WINDOW_KEY_CONSUME 2U
 #define OK_WINDOW_KEY_DISPATCHED 3U /* program: handled decision, same widget */
@@ -580,5 +593,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
 #define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
 #define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
+#define OK_WINDOW_IOC_BEGIN_PTY_FIELD 0x6f57001fU
 
 #endif

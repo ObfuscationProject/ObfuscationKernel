@@ -14,6 +14,7 @@
 #include "ok/core/module_loader.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/scheduler.hpp"
 #include "ok/smp/rcu_state.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
@@ -561,6 +562,95 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     return status;
 }
 
+// A transition takes this lock before it changes the recipient. Both
+// interception and a later offer run entirely inside that same lock.
+sched::PtyField::Wake revoke_pty(u64 generation)
+{
+    const Guard guard(lock);
+    service.revoke_pty(generation);
+    return wake;
+}
+
+template <typename Operation>
+Status with_master(Connection& connection, const ModuleCall& call, i32 fd, Operation&& operation)
+{
+    auto* scheduler = module_file_binding.scheduler;
+    const auto* caller = scheduler ? scheduler->own_slot(call.pid) : nullptr;
+    if (!caller)
+    {
+        return Status::permission("no calling terminal process");
+    }
+    auto master = scheduler->pin_descriptor(caller->process->resources(), fd, true);
+    if (!master)
+    {
+        return Status::bad_descriptor("missing PTY descriptor");
+    }
+    if (!master->pty_endpoint || master->pty_endpoint.side != sched::private_pty::Side::master)
+    {
+        return Status::not_terminal("field needs a PTY master");
+    }
+    if (!master->writable)
+    {
+        return Status::bad_descriptor("read-only PTY master");
+    }
+    const sched::TtyLock::Guard tty(scheduler->tty_lock());
+    const Guard guard(lock);
+    if (connection.ended)
+    {
+        return Status::no_device("connection ended");
+    }
+    if (!connection.opened_by(call.pid, call.euid))
+    {
+        return Status::permission("not the terminal opener");
+    }
+    return operation(*scheduler, master->pty_endpoint);
+}
+
+Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_pty_field record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (record.version != OK_WINDOW_PTY_FIELD_VERSION || record.field)
+    {
+        return Status::invalid_argument("PTY field record");
+    }
+    if (!native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("PTY field answer");
+    }
+    ok_window_text_field field{sizeof(field), record.window, 0, OK_WINDOW_FIELD_BEGIN, 0, record.caret};
+    const auto status = with_master(
+        connection,
+        call,
+        record.master_fd,
+        [&](sched::SchedulerState& scheduler, sched::private_pty::Handle master)
+        {
+            if (!scheduler.pty_recipient(master))
+            {
+                return Status::no_device("no eligible PTY recipient");
+            }
+            if (auto reserved = service.set_text_field(connection, field, true); !reserved)
+            {
+                return reserved;
+            }
+            service.bind_pty(scheduler.watch_pty(master, field.field, revoke_pty));
+            return Status::success();
+        }
+    );
+    if (!status)
+    {
+        return status;
+    }
+    wake();
+    record.field = field.field;
+    const auto stored = store(call, argument, record);
+    const auto finished = run([&](Retired&) { return service.finish_field(connection, field, stored.ok()); });
+    return stored ? finished : stored;
+}
+
 Status text_field(Connection& connection, const ModuleCall& call, uptr argument)
 {
     ok_window_text_field record{};
@@ -762,6 +852,8 @@ public:
                     }
                 ));
             }
+            case OK_WINDOW_IOC_BEGIN_PTY_FIELD:
+                return result(begin_pty_field(connection, call, argument));
             case OK_WINDOW_IOC_SET_TEXT_FIELD:
                 return result(text_field(connection, call, argument));
             case OK_WINDOW_IOC_RETURN_KEY:
