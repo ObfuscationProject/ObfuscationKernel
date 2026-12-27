@@ -92,6 +92,11 @@ a checkpoint inside a namespace change.
 | Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
 | Unlink or rmdir | 8 before detached-inode cleanup |
 
+An orphan-file block holds up to 254, 510 or 1022 entries. Recovery
+checkpoints one victim and its cleared, checksummed slot together before
+processing another. Clearing `orphan_present` takes one superblock image
+after all slots are empty.
+
 ## Durable allocation and ordered data
 
 Until the first block free in a batch, a clear allocation bit cannot have

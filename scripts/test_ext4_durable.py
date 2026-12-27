@@ -303,6 +303,48 @@ def crc32c(crc, data):
     return crc
 
 
+def put_orphans(image, block_size, inodes):
+    debugfs(image, 'feature orphan_present', write=True)
+    stat = debugfs(image, 'stat <12>')
+    generation = int(re.search(r'Generation: (\d+)', stat)[1])
+    physical = int(run(['debugfs', '-R', 'bmap <12> 0', image]).stdout.split()[0])
+    size = int(block_size)
+    raw = bytearray(Path(image).read_bytes())
+    super_block = raw[1024:2048]
+    seed = crc32c(0xffffffff, bytes(super_block[0x68:0x78]))
+    seed = crc32c(crc32c(seed, (12).to_bytes(4, 'little')), generation.to_bytes(4, 'little'))
+    block = bytearray(raw[physical * size:(physical + 1) * size])
+    assert int.from_bytes(block[size - 8:size - 4], 'little') == 0x0b10ca04, 'orphan file block magic'
+    for i, ino in enumerate(inodes):
+        block[i * 4:i * 4 + 4] = ino.to_bytes(4, 'little')
+    entries = (size - 8) // 4 * 4
+    checksum = crc32c(crc32c(seed, physical.to_bytes(8, 'little')), bytes(block[:entries]))
+    block[size - 4:size] = checksum.to_bytes(4, 'little')
+    raw[physical * size:(physical + 1) * size] = block
+    Path(image).write_bytes(bytes(raw))
+
+
+def crowded_orphans(app, tmp):
+    # Pick victims in distinct inode table blocks, all in one orphan-file block.
+    image = tmp / 'crowded.img'
+    mkfs(image, '1024', PROFILES['modern'], '16M', 2048)
+    empty = tmp / 'empty'
+    empty.touch()
+    commands = tmp / 'orphans.cmd'
+    commands.write_text(''.join(f'write {empty} item{i}\n' for i in range(400)))
+    created = run(['debugfs', '-w', '-f', commands, image]).stdout
+    victims = [int(ino) for ino in re.findall(r'Allocated inode: (\d+)', created)][::4]
+    assert len(victims) == 100
+    commands.write_text(''.join(f'unlink item{i * 4}\nsif <{ino}> links_count 0\n'
+                                for i, ino in enumerate(victims)))
+    run(['debugfs', '-w', '-f', commands, image])
+    put_orphans(image, '1024', victims)
+    assert 'orphans=100' in run([app, image, 'replay']).stdout
+    fsck_clean(image, 'crowded orphan file')
+    assert 'orphans=0' in run([app, image, 'replay']).stdout
+    print('PASS 100 victims in one orphan-file block, e2fsck -fn clean', flush=True)
+
+
 def orphan_file(app, tmp, block_size):
     # orphan_file (mke2fs 1.47): Linux's orphans live in the orphan file's
     # blocks. A file is unlinked by debugfs with its inode left at link count
@@ -319,23 +361,7 @@ def orphan_file(app, tmp, block_size):
     ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /big.bin'))[1])
     debugfs(image, 'unlink /big.bin', write=True)
     debugfs(image, f'sif <{ino}> links_count 0', write=True)
-    debugfs(image, 'feature orphan_present', write=True)
-    stat = debugfs(image, 'stat <12>')
-    generation = int(re.search(r'Generation: (\d+)', stat)[1])
-    physical = int(run(['debugfs', '-R', 'bmap <12> 0', image]).stdout.split()[0])
-    size = int(block_size)
-    raw = bytearray(Path(image).read_bytes())
-    super_block = raw[1024:2048]
-    seed = crc32c(0xffffffff, bytes(super_block[0x68:0x78]))
-    seed = crc32c(crc32c(seed, (12).to_bytes(4, 'little')), generation.to_bytes(4, 'little'))
-    block = bytearray(raw[physical * size:(physical + 1) * size])
-    assert int.from_bytes(block[size - 8:size - 4], 'little') == 0x0b10ca04, 'orphan file block magic'
-    block[0:4] = ino.to_bytes(4, 'little')
-    entries = (size - 8) // 4 * 4
-    checksum = crc32c(crc32c(seed, physical.to_bytes(8, 'little')), bytes(block[:entries]))
-    block[size - 4:size] = checksum.to_bytes(4, 'little')
-    raw[physical * size:(physical + 1) * size] = block
-    Path(image).write_bytes(bytes(raw))
+    put_orphans(image, block_size, [ino])
     theirs = tmp / f'orphan-file-{block_size}.e2fsck.img'
     shutil.copy(image, theirs)
     result = run(['e2fsck', '-fy', theirs], check=False)
@@ -569,6 +595,7 @@ def main():
             persistent(app, tmp, block_size, mode)
     for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
         attributes(app, tmp, block_size, profile)
+    crowded_orphans(app, tmp)
     for block_size in ('4096', '1024'):
         orphan_file(app, tmp, block_size)
     for profile in ('csum-htree', 'plain-journal'):

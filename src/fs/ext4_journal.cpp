@@ -1858,7 +1858,6 @@ Status Ext4FileSystem::reclaim_orphan_file()
         {
             return io_status(Status::io_error("ext4 orphan file block is corrupt"));
         }
-        bool changed = false;
         for (u32 slot = 0; slot < per; ++slot)
         {
             const u32 ino = le32(data.data() + slot * 4);
@@ -1869,6 +1868,10 @@ Status Ext4FileSystem::reclaim_orphan_file()
             if (ino < first_inode_ || ino > inodes_)
             {
                 return io_status(Status::io_error("ext4 orphan file entry leaves the inode table"));
+            }
+            if (auto status = journal_reserve(operation_reserve); !status)
+            {
+                return status;
             }
             auto victim = inode(ino);
             if (!victim)
@@ -1884,24 +1887,20 @@ Status Ext4FileSystem::reclaim_orphan_file()
                 }
             }
             put_le32(data.data() + slot * 4, 0);
-            changed = true;
+            // Retire this slot atomically with its victim before starting another.
+            if (metadata_csum_)
+            {
+                put_le32(data.data() + block_size_ - 4, checksum());
+            }
+            if (auto status = write_block(physical.value(), data); !status)
+            {
+                return status;
+            }
+            if (auto status = journal_commit(); !status)
+            {
+                return status;
+            }
             ++report_.reclaimed_orphans;
-        }
-        if (!changed)
-        {
-            continue;
-        }
-        if (metadata_csum_)
-        {
-            put_le32(data.data() + block_size_ - 4, checksum());
-        }
-        if (auto status = write_block(physical.value(), data); !status.ok())
-        {
-            return status;
-        }
-        if (auto status = journal_commit(); !status)
-        {
-            return status;
         }
     }
     Block super{};
@@ -1912,6 +1911,10 @@ Status Ext4FileSystem::reclaim_orphan_file()
     auto* s = super.data() + 1024 % block_size_;
     if (le32(s + 100) & ro_orphan_present)
     {
+        if (auto status = journal_reserve(1); !status)
+        {
+            return status;
+        }
         put_le32(s + 100, le32(s + 100) & ~ro_orphan_present);
         if (auto status = write_block(1024 / block_size_, super); !status.ok())
         {
