@@ -53,7 +53,7 @@ has them all.
 | --- | --- | --- | --- | --- |
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
-| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
+| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
 | 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
@@ -309,8 +309,9 @@ So does every syscall whose `bkl_required` row is `unlocked`
 1. **Boot and CPU configuration.** Boot until `secondary_admission` is set,
    `configure_cpus` and `start_secondary_cpus`.
 2. **Modules and extensions.** Module load and unload, driver attach,
-   `bind_platform_irq`, and rebinding of the UDP, TCP and shared-memory
-   services. The native module loader (`NativeModuleLoader`: load, load by
+   and rebinding of the UDP, TCP and shared-memory services.
+   Delayed NIC IRQ binding can run under `net_service` instead.
+   The native module loader (`NativeModuleLoader`: load, load by
    VFS path, unload, device publication, acquisition and release) checks it
    at every entry (`check_bkl("module.*")`); its code publication reaches
    the CPUs that run without the lock through the code generation
@@ -384,7 +385,8 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   above, the syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`.
 - `require_bkl(site)` is the same check in every build. `bind_platform_irq`
-  calls it.
+  checks it unless this CPU owns `net_service`. Both paths take `irq_router`
+  to publish the handler. Binding never acquires the BKL inside the gate.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.

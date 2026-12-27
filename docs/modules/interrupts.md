@@ -40,9 +40,11 @@ index/data register pair) under one
 `irq_router` lock, taken with interrupts masked and never held while a
 handler runs. A drain claims a line's pending flag by atomic exchange, so one
 CPU at a time runs that line's handlers, and the line stays masked from its
-top half until they returned. Bottom halves still run under the kernel lock:
-the boot CPU's loop, a secondary CPU's runtime step and a driver waiting
-inside a syscall drain them. The boot CPU alone consumes the event sources;
+top half until they return. Driver attachment normally holds the kernel
+lock. The link poller can bind its NIC under the network service gate,
+with the router lock inside it. The boot loop, a secondary runtime pass
+and a driver waiting inside a syscall can drain bottom halves without the
+kernel lock. The boot CPU alone consumes the event sources;
 a post made on another CPU that finds its source idle sends CPU 0 an IPI
 (`ipi_device`), so its idle wait ends.
 

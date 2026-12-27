@@ -3,6 +3,7 @@
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
@@ -1196,6 +1197,25 @@ static void check_latency_histogram()
     );
 }
 
+static void check_network_binding()
+{
+    CHECK(interrupt::start_platform_irqs());
+    smp::arm_bkl_checks();
+    auto& violations = smp::kernel_cpus[0].bkl_asserts;
+    const auto before = violations.load();
+    const auto handler = +[](void*, interrupt::IrqLine) {};
+    {
+        const net::ServiceScope poller;
+        CHECK(net::service_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
+        CHECK(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, handler, nullptr));
+        CHECK(violations.load() == before);
+    }
+    CHECK(interrupt::unbind_platform_irq(7, handler, nullptr));
+    // A caller without either hold still trips the annotation.
+    static_cast<void>(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nullptr, nullptr));
+    CHECK(violations.load() == before + 1);
+}
+
 int main()
 {
     check_entry_pic();
@@ -1219,6 +1239,7 @@ int main()
     check_timer_codec();
     check_timer_records();
     check_latency_histogram();
+    check_network_binding();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }

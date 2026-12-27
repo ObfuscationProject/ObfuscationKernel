@@ -1,6 +1,7 @@
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -505,8 +506,12 @@ bool platform_irqs_supported()
 
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
 {
-    // Binding is driver attach work (spec 1.2): it stays under the kernel lock.
-    static_cast<void>(smp::require_bkl("bind_platform_irq"));
+    // The link poller can attach its NIC lazily under net_service.
+    // Taking the BKL here would invert that order.
+    if (!net::service_gate.owned_by_current_cpu())
+    {
+        static_cast<void>(smp::require_bkl("bind_platform_irq"));
+    }
     if (!platform_irqs_started())
     {
         return Status::not_initialized("platform interrupts are not started");
