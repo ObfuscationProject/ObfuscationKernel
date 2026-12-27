@@ -1,3 +1,4 @@
+#include "ok/audio/node.hpp"
 #include "ok/audio/service.hpp"
 #include "ok/core/module_loader.hpp"
 
@@ -22,7 +23,7 @@ Status attach_module_playback(std::string_view device)
     {
         return acquired.status();
     }
-    auto status = output.attach(*static_cast<PlaybackDevice*>(acquired.value().object), device);
+    auto status = attach_playback(*static_cast<PlaybackDevice*>(acquired.value().object), device);
     if (!status)
     {
         if (auto released = loader.release_device(acquired.value()); !released)

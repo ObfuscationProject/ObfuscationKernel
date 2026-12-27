@@ -11,6 +11,10 @@ namespace ok::audio
 // Advisory for one local pick. Tids are never reused.
 OK_KERNEL_STATE std::atomic<u32> refill_tid OK_KERNEL_STATE_INIT({});
 
+class PlaybackDevice;
+// Arm teardown before the next boot hook can fail.
+Status attach_playback(PlaybackDevice& device, std::string_view name);
+
 // Start after optional driver attachment, before the first user program.
 Status start_service();
 // False retains the completion indication across a busy gate.

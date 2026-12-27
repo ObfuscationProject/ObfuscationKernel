@@ -1,5 +1,7 @@
 #include "../kernel/model/audio.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/fs/module_file_table.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -17,6 +19,21 @@ unsigned references{};
 
 namespace ok
 {
+Status native_module_copy_from_user(const ModuleCall&, void*, uptr, usize)
+{
+    return Status::fault();
+}
+
+Status native_module_copy_to_user(const ModuleCall&, uptr, const void*, usize)
+{
+    return Status::fault();
+}
+
+void native_module_file_wake(ModuleFile*)
+{
+    assert(false);
+}
+
 NativeModuleLoader& native_module_loader()
 {
     static NativeModuleLoader loader;
@@ -564,13 +581,17 @@ void random_model()
 int main()
 {
     assert(model::check_playback());
-    assert(!attach_module_playback("missing"));
+    assert(!attach_module_playback("missing") && !lifecycle);
     published.format.rate = 44100;
-    assert(!attach_module_playback("virtio-snd0") && !references);
+    assert(!attach_module_playback("virtio-snd0") && !references && !lifecycle);
     published.format = playback_format;
     assert(attach_module_playback("virtio-snd0"));
     assert(!attach_module_playback("virtio-snd0") && references == 1);
-    assert(playback().shutdown() && references == 1);
+    // Simulate the next boot hook failing before character registration.
+    assert(lifecycle && lifecycle.exit && lifecycle.revoke && lifecycle.last_close);
+    assert(!fs::kernel_module_files.find_node(-1, "audio0"));
+    assert(lifecycle.shutdown() && references == 1 && published.resets == 1);
+    assert(lifecycle.shutdown() && published.resets == 1);
     Progress p{};
     p.completed = ~u64{} - period_frames + 1;
     p.consume();

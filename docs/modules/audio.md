@@ -4,7 +4,9 @@ Distribution boot glue may call `ok::audio::attach_module_playback("virtio-snd0"
 under the kernel lock before userland. A driver publishes a `PlaybackDevice*`
 as `ModuleDeviceClass::audio`, interface `ok.audio.playback.v1`. Attachment
 checks the exact v1 format and keeps one counted reference until power down,
-including on device loss. Rejected attachments give their references back.
+including on device loss. Attachment installs the lifecycle hooks before
+returning, so later boot failures still leave shutdown responsible for
+the device. Rejected attachments give their references back.
 There is no hot detach, recording, kernel mixer or built-in hardware driver.
 
 ## Driver contract
@@ -197,7 +199,7 @@ lifetimes.
 
 The window service starts first. Native startup mounts the archive and runs
 the distribution filesystem and entropy hooks. The filesystem hook can
-preload and attach the driver. Playback registration follows these hooks,
+preload and attach the driver. Character-node publication follows these hooks,
 before init installation and secondary dispatch. An absent device costs no
 file-table slot. Registration failure leaves the desktop bootable and the
 device pinned with its shutdown callback installed. CPU 0 attempts one

@@ -52,7 +52,9 @@ sched::AddressSpaceGate* fork_parent{};
 extern "C" Status ok_boot_filesystem(fs::VirtualFileSystem& vfs)
 {
     CHECK(vfs.stat("/dev/windows") && !vfs.stat("/dev/audio0") && !audio::lifecycle);
-    return audio::playback().attach(mock::output, "fake");
+    CHECK(audio::attach_playback(mock::output, "fake"));
+    CHECK(audio::lifecycle && !vfs.stat("/dev/audio0"));
+    return {};
 }
 
 namespace ok::arch

@@ -555,13 +555,22 @@ void last_close(const void* space, sched::ModuleFileHandle handle)
 }
 } // namespace
 
+Status attach_playback(PlaybackDevice& device, std::string_view name)
+{
+    if (auto status = playback().attach(device, name); !status)
+    {
+        return status;
+    }
+    lifecycle = {retire_process, revoke, shutdown, last_close};
+    return {};
+}
+
 Status start_service()
 {
     if (!playback().present())
     {
         return {};
     }
-    lifecycle = {retire_process, revoke, shutdown, last_close};
     auto& files = fs::kernel_module_files;
     auto region =
         files.register_region(fs::kernel_file_slot, fs::audio_major, fs::audio_minor, 1, "audio", node, nullptr);
