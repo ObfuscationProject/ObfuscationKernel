@@ -3222,6 +3222,7 @@ bool step(Kernel& kernel)
         // no signal interrupts stays parked in resume_interrupted_wait.
         if (picked->probed)
         {
+            kernel.scheduler().begin_probe(cpu);
             audit_probed_poll(kernel, chosen);
         }
         resume_signals.emplace();

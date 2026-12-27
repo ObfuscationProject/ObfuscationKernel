@@ -555,7 +555,9 @@ void test_queue_path_transitions()
     f.scheduler.put_prev(0);
     const auto probed = f.scheduler.pick(0);
     CHECK(probed && probed->ref == (ThreadRef{pid, pid}) && probed->probed);
-    CHECK(f.thread(pid).state == ProcessState::blocked && !f.thread(pid).probe && f.thread(pid).on_cpu == 0);
+    CHECK(f.thread(pid).state == ProcessState::blocked && f.thread(pid).probe && f.thread(pid).on_cpu == 0);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(!f.scheduler.resume_current(0));
     CHECK(f.scheduler.complete_wait(ticket.value(), WaitCompletion::interrupted));
     CHECK(f.scheduler.resume_current(0) && f.thread(pid).state == ProcessState::running);

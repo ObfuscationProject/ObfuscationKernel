@@ -211,7 +211,10 @@ itself idle.
   field alone; one the affinity no longer admits is queued again where it may
   run. A runnable thread becomes running; a probed one stays blocked until its
   resume completes the wait (`resume_current`). Pick fills the `CpuSlot` and
-  takes the slot pin of spec 3.2 (b).
+  takes the slot pin of spec 3.2 (b). The owner consumes a probe only when
+  it starts the recheck. Giving up the pick before then preserves the probe,
+  even when a failed exec thaws a wait whose deadline already expired.
+  Periodic audits are a safety net. Expiry and thaw need no audit pass.
 - `put_prev(cpu)` (and `vacate_cpu_slot`, which `activate(0)`, exit and exec
   use) turns a running thread back to runnable, queues it if
   it may run, drops the CPU-slot pin and releases `on_cpu` last.

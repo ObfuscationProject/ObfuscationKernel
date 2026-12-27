@@ -197,7 +197,7 @@ struct ThreadControlBlock
     ThreadSlotState slot_state{ThreadSlotState::free};
     // A blocked thread whose wait a pending signal may interrupt: the queue
     // admits it so that its resume re-evaluates the wait (spec 4.7). Written
-    // under the task lock; pick clears it.
+    // under the task lock and consumed when the owner starts its check.
     bool probe{false};
     // Whether a signal can interrupt the active wait (spec 4.7), recorded by
     // the owner when it parks, so that generation decides from it without
@@ -1936,6 +1936,8 @@ public:
         vacate_cpu_slot(cpu);
     }
 
+    // The owner consumes the probe only when starting the recheck.
+    void begin_probe(smp::CpuId cpu);
     // After a probed pick: whether the thread on `cpu` is runnable now (its
     // resume completed the wait); it then becomes running.
     bool resume_current(smp::CpuId cpu);

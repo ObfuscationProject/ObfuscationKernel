@@ -945,12 +945,19 @@ void remote_timeout(Kernel& kernel)
         expect(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
     }
     expect(kernel.scheduler().earliest_deadline() == ~u64{0});
+    const auto abandoned = kernel.scheduler().pick(0);
+    expect(abandoned && abandoned->probed && abandoned->ref.tid == g.peer);
+    const auto claim = kernel.scheduler().claim_transition(g.pid, g.pid, sched::GroupTransition::exec);
+    expect(claim.outcome == sched::SchedulerState::ClaimOutcome::claimed);
+    kernel.scheduler().put_prev(0);
+    kernel.scheduler().unfreeze(g.pid, g.pid);
     const auto picked = kernel.scheduler().pick(0);
     expect(picked && picked->probed && picked->ref.tid == g.peer);
     {
         native::StepLock lock;
         lock.take();
         const native::SignalHold signals;
+        kernel.scheduler().begin_probe(0);
         expect(native::resume_interrupted_wait(kernel, picked->ref, stale) == native::InterruptedWait::proceed);
     }
     expect(!t.syscall_pending && !native::signal_waits.find(t));

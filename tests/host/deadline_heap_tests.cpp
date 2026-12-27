@@ -371,7 +371,9 @@ void scheduler_actions()
     CHECK(thread.probe && thread.queued_cpu != no_cpu);
     // The probed pick admits it blocked; its owner then settles the wait.
     const auto picked = f.scheduler.pick(0);
-    CHECK(picked && picked->probed && !f.thread(pid).probe);
+    CHECK(picked && picked->probed && f.thread(pid).probe);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(f.scheduler.complete_wait(wait, WaitCompletion::timeout));
     CHECK(f.scheduler.resume_current(0));
     f.scheduler.put_prev(0);

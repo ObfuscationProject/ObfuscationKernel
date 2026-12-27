@@ -1366,6 +1366,18 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     return {user, total > user ? total - user : 0};
 }
 
+void SchedulerState::begin_probe(smp::CpuId cpu)
+{
+    if (cpu >= cpu_slots_.size() || !cpu_slots_[cpu].occupied())
+    {
+        return;
+    }
+    auto& current = cpu_slots_[cpu];
+    TaskHold hold{task_slot(*current.process)};
+    // A probe arriving during the check must survive the next park.
+    current.thread->probe = false;
+}
+
 bool SchedulerState::resume_current(smp::CpuId cpu)
 {
     if (cpu >= smp::max_cpus)
@@ -1816,7 +1828,6 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
         smp::count_check(smp::KernelCheck::pin, "occupied CPU slot dispatched again");
     }
     forget_queued_locked(slot, thread);
-    thread.probe = false;
     if (thread.state != ProcessState::blocked)
     {
         thread.state = ProcessState::running;
