@@ -1025,18 +1025,24 @@ public:
         const Plan sent = plan_;
         plan_ = {};
         last_now_ = now;
-        // Ordinary sequence space has its own loss recovery. ACKs and probes do not.
-        if (!accepted && (!route_failed || sent.kind == Kind::ack || sent.kind == Kind::probe))
+        if (!accepted && !route_failed)
         {
             return Status::success();
         }
+        // A reset is best effort and may address a different peer.
         if (sent.kind == Kind::reset)
         {
             reset_pending_ = false;
             return Status::success();
         }
+        if (!accepted)
+        {
+            route_failure(now);
+            return Status::success();
+        }
+        route_ = {};
         // Even a probe commits the advertised edge, but cannot retire an ACK.
-        if (accepted && (sent.fields.flags & tcp_ack))
+        if (sent.fields.flags & tcp_ack)
         {
             advertised_ = sent.fields.window;
         }
@@ -1050,7 +1056,7 @@ public:
             persist(PersistEvent::submitted, now);
             return Status::success();
         }
-        if (accepted && (sent.fields.flags & tcp_ack))
+        if (sent.fields.flags & tcp_ack)
         {
             correction_.reset();
             pending_ack_ = false;
@@ -1167,6 +1173,12 @@ private:
         bool due{};
         Persist persist{};
         u64 interval{};
+    };
+
+    struct RouteRetry
+    {
+        u64 deadline{};
+        u8 failures{};
     };
 
     struct Plan
@@ -1378,8 +1390,40 @@ private:
         return false;
     }
 
+    // A missing route spends no sequence space or wire retry budget.
+    void route_failure(u64 now)
+    {
+        if (route_.failures == max_retransmissions)
+        {
+            if (state_ == State::syn_received && passive_)
+            {
+                return_to_listen();
+            }
+            else if (state_ == State::time_wait)
+            {
+                // Keep the tuple reserved for the rest of 2MSL.
+                pending_ack_ = false;
+                ack_deadline_ = 0;
+                route_ = {};
+            }
+            else
+            {
+                terminate(Failure::network_unreachable);
+            }
+            return;
+        }
+        // Allow a link transition to recover on the next clock tick.
+        const u64 delay = route_.failures ? min64(1000ull << (route_.failures - 1), max_rto_ms) : 1;
+        route_.deadline = deadline(now, delay);
+        ++route_.failures;
+    }
+
     bool select_output(Plan& next, u64 now)
     {
+        if (now < route_.deadline)
+        {
+            return false;
+        }
         const bool syn_outstanding = state_ == State::syn_sent || state_ == State::syn_received;
         const u8 syn_flags = static_cast<u8>(tcp_syn | (state_ == State::syn_received ? tcp_ack : 0));
         if (reset_pending_)
@@ -1857,6 +1901,7 @@ private:
 
     void reset_fields()
     {
+        route_ = {};
         advertised_ = 0;
         receive_consumed_ = 0;
         timed_.reset();
@@ -1901,6 +1946,7 @@ private:
         rtt_sequence_{};
     u16 peer_window_{}, peer_mss_{536};
     Timer rtx_{};
+    RouteRetry route_{};
     Plan plan_{};
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};

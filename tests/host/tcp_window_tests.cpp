@@ -1161,10 +1161,89 @@ void probe_window()
     }
 }
 
+void route_failure()
+{
+    auto fail = [](auto& c, u64 now)
+    {
+        Packet packet;
+        auto plan = c.prepare(packet.bytes, now);
+        CHECK(plan && plan.value());
+        CHECK(c.complete_transmit(plan.value()->token, false, now, true));
+        CHECK(!next(c, now));
+    };
+    auto exhaust = [&](auto& c, u64 now)
+    {
+        fail(c, now);
+        for (u64 delay : {1, 1000, 2000, 4000, 8000, 16000, 32000, 60000})
+        {
+            now += delay;
+            CHECK(!next(c, now - 1));
+            fail(c, now);
+            CHECK(!c.snapshot().retransmissions);
+        }
+    };
+    for (bool fin : {false, true})
+    {
+        Big c;
+        establish(c, 0);
+        if (fin)
+        {
+            CHECK(c.shutdown_write());
+        }
+        else
+        {
+            CHECK(c.write(pattern(3)));
+        }
+        CHECK(!next(c, 101));
+        exhaust(c, 1101);
+        CHECK(c.snapshot().failure == Failure::network_unreachable && c.snapshot().error_pending);
+    }
+    Big a, b;
+    CHECK(a.active_open(left, right, iss, 0) && b.passive_open(right, irs, 0));
+    fail(a, 0);
+    CHECK(!a.snapshot().flight && a.snapshot().send_next == iss);
+    input(b, take(a, 1), 1);
+    exhaust(b, 2);
+    CHECK(b.snapshot().state == State::listen && !b.snapshot().listener_armed);
+
+    Big active, listener;
+    CHECK(active.active_open(left, right, iss, 0));
+    exhaust(active, 0);
+    CHECK(active.snapshot().failure == Failure::network_unreachable);
+    CHECK(listener.passive_open(left, iss, 0));
+    input(listener, ack(irs), 1);
+    fail(listener, 1);
+    CHECK(!next(listener, 60001) && listener.snapshot().listener_armed);
+
+    Big closing;
+    establish(closing);
+    CHECK(closing.shutdown_write());
+    CHECK(seen(take(closing, 101)).fields.flags & tcp_fin);
+    input(closing, peer({0, 0, irs + 1, iss + 2, tcp_ack | tcp_fin, 60000}), 102);
+    const auto until = closing.snapshot().time_wait_deadline;
+    CHECK(until == 102 + 2 * Big::msl_ms);
+    exhaust(closing, 102);
+    CHECK(!next(closing, until - 1) && closing.snapshot().state == State::time_wait);
+    CHECK(closing.tick(until) && closing.snapshot().state == State::closed);
+
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(3)));
+    fail(c, 101);
+    CHECK(!c.snapshot().flight && c.snapshot().send_next == iss + 1);
+    fail(c, 102);
+    CHECK(!next(c, 103));
+    CHECK(seen(take(c, 1102)).payload.size() == 3);
+    input(c, peer({0, 0, irs + 1, iss + 4, tcp_ack, 4096}, pattern(1)), 1103);
+    fail(c, 1103);
+    CHECK(seen(take(c, 1104)).fields.acknowledgment == irs + 2);
+}
+
 int main()
 {
     persist_recovery();
     probe_window();
+    route_failure();
     acknowledgments();
     wrapped_copy();
     slow_start_and_peer_window();

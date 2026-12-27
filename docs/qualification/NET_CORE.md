@@ -55,8 +55,9 @@ also honours the receive timeout.
   and permanent neighbour, and IPv6 autoconfiguration. The shared Ethernet
   executor passes every received frame to the interface, delivers IPv4 and
   IPv6 TCP and UDP packets to their services, and transmits control frames, released
-  packets and TCP segments in that order within its credit. A held or
-  unroutable TCP segment counts as sent; retransmission recovers it. UDP and
+  packets and TCP segments in that order within its credit. Neighbour
+  retention counts as submission. A definite local routing failure has
+  its own bounded retries and consumes no TCP sequence space. UDP and
   TCP bind/connect ask the interface for local addresses and routes, so any
   routable IPv4 peer is admitted, not only the static one.
 - Without an attached interface `NativeUdpService` keeps the static peer
@@ -511,6 +512,11 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   endpoint and stream suites (`tests/host/tcp_streams_xmake.lua`) pass; the
   out-of-order case of `tcp_transport_tests` now expects the kept segment to
   join.
+- The hosted `tcp_duplex_tests` model runs for 20 seconds by default.
+  Pass the reported seed as its only argument to replay a single run.
+  Both peers send through loss, duplication, reordering, receiver stalls
+  and route outages. It checks byte delivery, retry reasons and progress
+  after the faults stop, and bounds consecutive empty ACKs.
 - Sockets (scope=model, hosted): `linux_udp_address_tests` (sockaddr_in6
   vectors and name records on all ten profiles), `linux_udp_receive_order_tests`
   and `linux_udp_operation_body_tests` (family rules, lengths, truncation and

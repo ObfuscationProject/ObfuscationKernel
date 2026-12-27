@@ -148,9 +148,14 @@ Layers:
   small or half a buffer has opened. Every successfully submitted ACK,
   including a probe, commits its window. Only a non-probe ACK cancels
   the delay.
-  A neighbour queue can accept a packet for later transmission. A
-  definite routing failure leaves ACKs and probes pending for the next
-  pass. Ordinary data continues through loss recovery.
+  A neighbour queue can accept a packet for later transmission.
+  A driver refusal keeps all work pending. A definite local routing
+  failure also keeps it pending, with a separate retry after 1 ms,
+  then exponential backoff from 1 s to 60 s. The connection spends no
+  sequence space or wire retries. A successful submission clears
+  this backoff. After eight failed retries the stream reports network
+  unreachable. A passive handshake returns to listen and TIME_WAIT
+  retains its normal deadline. Unroutable resets are discarded.
   In a receive batch, targeted replies leave the last credit and packet
   attempt for interface controls, resolved frames and round-robin TCP.
   Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
