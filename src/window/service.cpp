@@ -1464,11 +1464,6 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::invalid_argument("set the layer first");
     }
-    if (connection.extended && (window->parent || window == candidate_)
-        && (selected->width > window->width || selected->height > window->height))
-    {
-        return Status::invalid_argument("picture exceeds popup");
-    }
     auto& buffer = *selected;
     if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved) || request.serial > window->serial)
     {
@@ -1486,6 +1481,12 @@ Status Service::present(Connection& connection, const ok_window_present& request
     if (buffer.state != BufferState::program)
     {
         return Status::busy("the buffer is in use");
+    }
+    if (connection.extended && (window->parent || window == candidate_)
+        && (buffer.width > window->width || buffer.height > window->height))
+    {
+        return request.serial == window->serial ? Status::invalid_argument("picture exceeds popup")
+                                                : Status::would_block("reconfigure popup");
     }
     const auto* const old = window->content;
     const bool changed = !old || old->width != buffer.width || old->height != buffer.height;

@@ -219,6 +219,8 @@ struct ok_window_rectangle
     uint32_t height;
 };
 
+/* Version 2: oversized popup or candidate with an older or zero serial:
+ * EAGAIN, keep the buffer and repaint for the newest CONFIGURE. */
 struct ok_window_present
 {
     uint32_t size; /* sizeof(struct ok_window_present) */

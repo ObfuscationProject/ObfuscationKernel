@@ -170,7 +170,10 @@ the device that began it is lost, whatever other devices hold.
   `REPOSITION`. `CONFIGURE` values are width, height, resolved x and y. The
   service slides each axis into the work area, reducing an oversized extent.
   A move, new work area or screen can change that answer. The original
-  preference survives. Present pictures no larger than the configured size.
+  preference survives. Serialize REPOSITION requests. Wait for CONFIGURE
+  before drawing, including the first picture. A picture exceeding the
+  current extent returns EAGAIN on an older or zero serial and EINVAL
+  on the current serial. The client keeps the buffer on failure.
   Use GRABBED with the newest press serial received for this root to reject
   delayed openings. A press outside dismisses a grabbed or flagless popup.
   PASSIVE skips this grab. Only GRABBED takes a serial. Ancestor dismissal
@@ -432,7 +435,8 @@ Wait for CONFIGURE. Values[0..3] are resolved width, height and screen
 x and y. Use the resolved extent to lay out rows, hit-test in window
 coordinates and allocate a fitting picture. Use CREATE_BUFFER, shared
 mmap and PRESENT on the engine fd with the configure serial. A larger
-picture fails with EINVAL. On a resize drain new configurations and
+picture follows the same EAGAIN and EINVAL rules as a popup. Drain
+new configurations and
 redraw. An old oversized picture is withdrawn immediately. The original
 preferred extent is retained for later growth.
 

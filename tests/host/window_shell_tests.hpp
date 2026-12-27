@@ -1057,8 +1057,30 @@ void popup_versions()
     client.finish_typing();
 }
 
+void stale_popup()
+{
+    Typing desk;
+    auto& p = desk.program;
+    const auto id = desk.window(p, popup(desk.field.window)).value();
+    const auto old = desk.only(p, OK_WINDOW_EVENT_CONFIGURE).front().serial;
+    const auto pixels = desk.buffer(p, picture(id, 100, 50)).value();
+    CHECK(desk.service.set_screen(desk.compositor, Desk::screen(80, 90)));
+    auto present = show(id, pixels.buffer);
+    CHECK(code(desk.service.present(p, present)) == StatusCode::would_block);
+    present.serial = old;
+    CHECK(code(desk.service.present(p, present)) == StatusCode::would_block);
+    present.damage_count = 1;
+    CHECK(code(desk.service.present(p, present)) == StatusCode::invalid_argument);
+    present.damage_count = 0;
+    present.serial = desk.only(p, OK_WINDOW_EVENT_CONFIGURE).front().serial;
+    CHECK(code(desk.service.present(p, present)) == StatusCode::invalid_argument);
+    CHECK(desk.destroy_buffer(p, pixels.buffer));
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    stale_popup();
     popup_versions();
     private_retirement();
     candidate_barrier();
