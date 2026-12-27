@@ -1311,7 +1311,47 @@ usize storage_pages(usize pages)
 {
     return pages + buffer_tables(pages);
 }
+
+u32 picture_pixels(usize storage)
+{
+    // Each full group contains one table. A partial group needs one too.
+    constexpr usize group = table_entries + 1;
+    const usize pages = storage - storage / group - (storage % group != 0);
+    constexpr usize pixels = buffer_page_size / 4;
+    constexpr u32 largest = OK_WINDOW_MAX_EDGE * OK_WINDOW_MAX_EDGE;
+    return pages >= largest / pixels ? largest : static_cast<u32>(pages * pixels);
+}
+
+usize smaller(usize a, usize b)
+{
+    return a < b ? a : b;
+}
 } // namespace
+
+Status Service::get_budget(const Connection& connection, ok_window_budget& request) const
+{
+    if (auto status = usable(connection); !status)
+    {
+        return status;
+    }
+    const auto& desktop = *connection.desktop;
+    const auto process = limits_.desktop / 2;
+    const auto ordinary = limits_.total - limits_.reserve;
+    const auto limit = smaller(process, desktop.greeter ? limits_.total : ordinary);
+    auto free = smaller(limits_.desktop - desktop.pages, limits_.total - pages_);
+    if (!desktop.greeter)
+    {
+        free = smaller(free, ordinary - ordinary_pages_);
+    }
+    free = smaller(free, process - (connection.account ? connection.account->pages : 0));
+    request = {
+        sizeof(request),
+        picture_pixels(limit / 2),
+        picture_pixels(smaller(free, limit / 2)),
+        picture_pixels(free / 2)
+    };
+    return Status::success();
+}
 
 Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record)
 {
@@ -1337,6 +1377,18 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     auto& desktop = *connection.desktop;
     const usize bytes = usize{request.width} * 4 * request.height;
     const usize pages = (bytes + buffer_page_size - 1) / buffer_page_size;
+    if (connection.extended)
+    {
+        ok_window_budget budget{};
+        if (auto status = get_budget(connection, budget); !status)
+        {
+            return status;
+        }
+        if (bytes / 4 > budget.max_pixels)
+        {
+            return Status::overflow("picture exceeds repaint budget");
+        }
+    }
     if (!room)
     {
         return Status::no_space("the window's buffers");

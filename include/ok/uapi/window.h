@@ -208,6 +208,17 @@ struct ok_window_set
 #define OK_WINDOW_FORMAT_XRGB8888 1U
 #define OK_WINDOW_FORMAT_ARGB8888 2U /* premultiplied */
 
+/* GET_BUDGET: four-byte pixels per picture, before edge and slot limits.
+ * A snapshot, no reservation. Version 2 CREATE_BUFFER returns EOVERFLOW
+ * above max_pixels. ENOSPC reports competing charges or occupied slots. */
+struct ok_window_budget
+{
+    uint32_t size;
+    uint32_t max_pixels;       /* permanent ceiling for two equal pictures */
+    uint32_t available_pixels; /* one more picture now */
+    uint32_t pair_pixels;      /* each of two more equal pictures now */
+};
+
 struct ok_window_buffer
 {
     uint32_t size; /* sizeof(struct ok_window_buffer) */
@@ -567,5 +578,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_RETURN_KEY 0x6f57001bU
 #define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
 #define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
+#define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
 
 #endif

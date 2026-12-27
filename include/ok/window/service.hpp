@@ -420,6 +420,7 @@ public:
 
     // Reserve charges the pages before allocation. A failed attach needs cancel.
     // After attach, finish_buffer publishes or drops the pending buffer.
+    Status get_budget(const Connection& connection, ok_window_budget& request) const;
     Status reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status attach_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired);

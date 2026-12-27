@@ -1236,8 +1236,35 @@ void one_popup_fit()
     desk.finish();
 }
 
+void repaint_budget()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    s.limit({8191, 4096, 2048});
+    const auto id = desk.window(p, toplevel()).value();
+    Buffer record{};
+    auto large = picture(id, 1280, 1024);
+    const auto before = p.account->pages;
+    CHECK(code(s.reserve_buffer(p, large, record)) == StatusCode::overflow);
+    CHECK(!record.pages && p.account->pages == before);
+    ok_window_budget budget{};
+    CHECK(s.get_budget(p, budget));
+    CHECK(budget.max_pixels == (sizeof(uptr) == 8 ? 1022U : 1023U) * 1024);
+    CHECK(budget.pair_pixels && budget.pair_pixels < budget.max_pixels);
+    const auto safe = picture(id, 1024, budget.pair_pixels / 1024);
+    const auto first = desk.buffer(p, safe).value();
+    CHECK(s.present(p, show(id, first.buffer)));
+    const auto next = desk.buffer(p, safe).value();
+    CHECK(s.present(p, show(id, next.buffer)));
+    CHECK(s.get_budget(p, budget) && !budget.pair_pixels);
+    CHECK(code(desk.buffer(p, safe).status()) == StatusCode::no_space);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    repaint_budget();
     one_popup_fit();
     exclusive_retirement();
     short_state_reads();

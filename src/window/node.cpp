@@ -795,6 +795,13 @@ public:
                     ok_window_layer{},
                     [&](const auto& record) { return service.set_layer(connection, record); }
                 );
+            case OK_WINDOW_IOC_GET_BUDGET:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_budget{},
+                    [&](auto& record) { return service.get_budget(connection, record); }
+                );
             case OK_WINDOW_IOC_GET_OUTPUT:
                 return answer(
                     call,

@@ -15,6 +15,7 @@ _Static_assert(offsetof(struct ok_window_desktop_info, shell) == 24, "shell gene
 WINDOW_RECORD(input_method, 16);
 WINDOW_RECORD(reposition, 24);
 WINDOW_RECORD(output, 40);
+WINDOW_RECORD(budget, 16);
 WINDOW_RECORD(layer, 56);
 WINDOW_RECORD(task, 16);
 WINDOW_RECORD(toplevel, 536);

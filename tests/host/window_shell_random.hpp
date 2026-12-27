@@ -450,6 +450,11 @@ void shell_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_GET_DESKTOPS, info) == -OK_EPERM);
     auto root = toplevel();
     CHECK(!program(OK_WINDOW_IOC_CREATE_WINDOW, root));
+    auto budget = sized<ok_window_budget>();
+    CHECK(!program(OK_WINDOW_IOC_GET_BUDGET, budget) && budget.max_pixels == 1022U * 1024);
+    CHECK(budget.pair_pixels == budget.max_pixels);
+    auto large = picture(root.window, 1280, 1024);
+    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, large) == -OK_EOVERFLOW);
     auto buffer = picture(root.window);
     CHECK(!program(OK_WINDOW_IOC_CREATE_BUFFER, buffer));
     auto present = show(root.window, buffer.buffer);

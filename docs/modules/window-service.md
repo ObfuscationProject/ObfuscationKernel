@@ -674,6 +674,23 @@ whole number and the connection. Picture and buffer numbers use values
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
 | Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
+GET_BUDGET returns a 16-byte snapshot. Compare width times height to
+max_pixels, the permanent limit per picture for two equal pictures with
+empty accounts. Version 2 refuses larger buffers with EOVERFLOW before
+charging. Version 1 retains single-picture admission. available_pixels
+and pair_pixels give the current maximum for one additional picture or
+each of two additional equal pictures within that safe limit. The counts
+include rounding and table charges, available PID, desktop, ordinary and
+global quotas. They reserve nothing. Edge and slot limits still apply.
+On ENOSPC release idle buffers and check the budget before retrying.
+Budget all surfaces of one PID together. For a mode requiring a full
+background, leave room for the panel, overlay and other desktop clients.
+
+At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
+pair is too large. Each of two pictures may use 1,022 data pages on
+64-bit profiles or 1,023 on 32-bit profiles. Two 1024 × 768 pictures
+and two 1024 × 40 panels cost 1,622 pages on 64-bit profiles.
+
 With 64 MiB of managed RAM, the module page allowance is 8,192 pages.
 The shared revocation page leaves 8,191 for storage. Ordinary desktops
 can use at most 6,143, leaving 2,048 for the greeter. The global limit
