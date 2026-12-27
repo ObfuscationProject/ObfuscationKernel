@@ -37,7 +37,9 @@ Layers:
   `SO_BINDTODEVICE`, and send from 0.0.0.0 while the interface has no
   address. Linux UDP socket creation retries `Kernel::activate_network`
   while the link is unconfigured. An interface attached after boot can
-  start the network clock through either extension API.
+  start the network clock through either extension API. The poller also
+  samples time on directly configured links, even with no TCP sockets or
+  transmit credit.
   Poll and select over TCP streams follow `tcp_poll`, and a poll over
   sockets only sleeps on their wait queues.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener

@@ -855,7 +855,7 @@ Status Kernel::poll_network()
         }
     }
     u64 now = native_tcp_.now();
-    if (native_tcp_clock_generation_)
+    if (native_tcp_clock_generation_ || native_udp_.configured())
     {
         auto sampled = native_tcp_now();
         if (!sampled)

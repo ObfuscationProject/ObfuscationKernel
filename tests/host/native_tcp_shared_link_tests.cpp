@@ -41,8 +41,14 @@ public:
         return Status::would_block();
     }
 
-    Status network_try_transmit(Kernel&, std::span<const std::byte>) override
+    Status network_try_transmit(Kernel&, std::span<const std::byte> frame) override
     {
+        auto eth = net::wire::ethernet(frame);
+        CHECK(eth);
+        if (eth.value().type == net::wire::ethertype_arp)
+        {
+            ++arp;
+        }
         ++submissions;
         return {};
     }
@@ -52,7 +58,7 @@ public:
         return reaps + receives + submissions;
     }
 
-    usize credit{8}, reaps{}, receives{}, submissions{};
+    usize arp{}, credit{8}, reaps{}, receives{}, submissions{};
     StatusCode failure{StatusCode::ok};
 };
 
@@ -230,6 +236,47 @@ void existing_observer_failure(Kernel& kernel, Link& extension)
     repeat_failure(kernel, extension, StatusCode::denied);
 }
 
+void udp_clock(Kernel& kernel, Link& extension)
+{
+    KernelConfig config{};
+    config.extension = &extension;
+    CHECK(kernel.boot(config));
+    mock::now = 0;
+    auto& udp = kernel.native_udp();
+    CHECK(udp.configure(link));
+    auto socket = udp.open();
+    CHECK(socket);
+    CHECK(kernel.poll_network());
+    std::array<std::byte, net::NativeUdpService::frame_capacity> frame{};
+    auto sent = udp.build_datagram(socket.value(), net::wire::Ipv4{192, 0, 2, 9}, 9000, {}, frame);
+    expect(sent && !sent.value());
+    CHECK(kernel.poll_network());
+    const auto address = net::wire::link_local_from_mac(link.local_mac);
+    expect(extension.arp == 1 && !udp.interface()->local(address));
+    // No answer to the first request. Hold the retry until credit returns.
+    extension.credit = 0;
+    mock::now = 1000000000;
+    CHECK(kernel.poll_network());
+    expect(extension.arp == 1 && udp.interface()->local(address));
+    extension.credit = 8;
+    CHECK(kernel.poll_network());
+    expect(extension.arp == 2);
+    const auto reads = mock::clock_reads;
+    std::array<std::byte, net::NativeUdpService::datagram_capacity> payload{};
+    for (usize left = 65536; left;)
+    {
+        const auto size = left < payload.size() ? left : payload.size();
+        auto built = udp.build_datagram(socket.value(), link.peer_ip, 9000, std::span{payload}.first(size), frame);
+        expect(built && built.value() == size + 42);
+        ++mock::now;
+        CHECK(kernel.poll_network());
+        left -= size;
+    }
+    expect(mock::clock_reads - reads == 45);
+    CHECK(udp.close(socket.value()));
+    mock::now = 0;
+}
+
 void driver_failure(Kernel& kernel, Link& extension)
 {
     KernelConfig config{};
@@ -247,6 +294,9 @@ void driver_failure(Kernel& kernel, Link& extension)
 
 int main()
 {
+    static Kernel datagram;
+    Link datagram_link;
+    udp_clock(datagram, datagram_link);
     static Kernel exhausted, observed, driver;
     Link exhausted_link, observed_link, driver_link;
     readiness_exhaustion_wakes_both(exhausted, exhausted_link);
