@@ -38,8 +38,9 @@ struct File final : fs::Node
     {
         if (fork_source)
         {
-            // cwd retention can run a provider between validation and publication.
-            CHECK(fork_source->references == 4);
+            // cwd retention can run a provider. Fork checks and takes the
+            // descriptor references in one hold after it.
+            CHECK(fork_source->references == 2);
             return Status::no_space();
         }
         return {};
