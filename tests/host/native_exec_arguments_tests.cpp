@@ -396,6 +396,16 @@ void image_reads(Kernel& kernel)
     CHECK(!std::memcmp(input.prefix.data(), program.data(), file_bytes));
     input.prefix.release();
     CHECK(file.release());
+    {
+        native::Pages pages;
+        CHECK(native::allocate(pages, hw::user_begin + hw::page_size, hw::page_read));
+        CHECK(native::allocate(pages, hw::user_begin, hw::page_read));
+        CHECK(native::allocate(pages, hw::user_begin, hw::page_read).code() == StatusCode::invalid_argument);
+        CHECK(pages.size() == 2 && native::page_pool.user_count() == 2);
+        hw::AddressSpace empty{};
+        native::release(empty, pages);
+        CHECK(!native::page_pool.user_count());
+    }
     file.fail = true;
     auto rejected = native::load(kernel, path.view(), arguments);
     CHECK(!rejected && rejected.status().code() == StatusCode::io_error && !file.pins);

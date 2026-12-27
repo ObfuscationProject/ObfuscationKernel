@@ -1040,13 +1040,6 @@ void release_process_memory(sched::ProcessControlBlock& process)
 
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std::byte>* unpublished)
 {
-    for (const auto& page : pages)
-    {
-        if (page.virtual_address == address)
-        {
-            return Status::invalid_argument("ELF pages overlap");
-        }
-    }
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status)
     {
@@ -1082,6 +1075,10 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std
     if (!status)
     {
         static_cast<void>(page_pool.release_reference(frame.value()));
+        if (status.code() == StatusCode::already_exists)
+        {
+            return Status::invalid_argument("ELF pages overlap");
+        }
     }
     else if (unpublished)
     {

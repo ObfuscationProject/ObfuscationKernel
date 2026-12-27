@@ -38,3 +38,7 @@ segment page has its leading gap, BSS and final padding cleared. File bytes
 come directly from the prefix or the provider. A failed transfer discards
 the image before creating a user address space. A retained identity does
 not freeze concurrent file contents.
+
+The ordered mapping directory checks page overlap on insertion. An ascending
+page needs one comparison with the last record. Other insertions use binary
+search and keep the frame tokens and retirement bytes in the same order.
