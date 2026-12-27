@@ -4,6 +4,7 @@
 #define OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
+#define OK_TIMER_SIGNAL_MODEL 1
 #include "native_clock_model.hpp"
 
 #include <source_location>
@@ -712,6 +713,62 @@ void secondary_retry(Kernel& kernel)
     retire(kernel, g);
 }
 
+void interrupted_sleep(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    mock::now = 17000 * ms;
+    action(kernel, g, 40);
+    auto& peer = thread(kernel, g.pid, g.pid);
+    peer.native_signal_mask.set(40);
+    sigevent(0, 40, 0);
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+    itimerspec(spec, ms, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+
+    auto& sleeper = thread(kernel, g.pid, g.peer);
+    expect(kernel.scheduler().activate_thread(g.pid, g.peer).ok());
+    sleeper.native_frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(Op::nanosleep);
+    sleeper.syscall_pending = true;
+    bool complete = true;
+    expect(native::begin_sleep(kernel, g.pid, mock::now, {1, 0}, false, complete).ok() && !complete);
+    peer.native_active = false;
+    expect(native::step(kernel));
+    expect(sleeper.syscall_pending);
+    service(kernel, 17001 * ms);
+    expect(pending(kernel, g, 40));
+    peer.native_active = true;
+    put(scratch, u64{1} << 39);
+    native::before_signal_delivery = [](Kernel& k, sched::ThreadControlBlock& t)
+    {
+        expect(t.native_frame.registers[14] == static_cast<u64>(-4));
+        native::before_signal_delivery = nullptr;
+        const smp::ScopedHostedCpu other{1};
+        if (native::signal_gate.try_enter())
+        {
+            auto& sibling = thread(k, t.owner, t.owner);
+            auto& f = sibling.native_frame;
+            f.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(Op::rt_sigtimedwait);
+            f.registers[9] = scratch;
+            f.registers[10] = f.registers[11] = 0;
+            f.registers[5] = 8;
+            bool done = true;
+            i64 result{};
+            expect(native::private_signal_call(k, *k.scheduler().find(t.owner), sibling, done, result));
+            native::signal_gate.leave();
+            expect(done && result == 40);
+        }
+    };
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&)
+    { expect(!native::signal_gate.held()); };
+    const auto entries = mock::entries;
+    expect(native::step(kernel));
+    mock::owned_hook = nullptr;
+    expect(!native::before_signal_delivery && mock::entries == entries + 1);
+    expect(mock::last_frame.pc == handler && mock::last_frame.registers[9] == 40);
+    expect(!pending(kernel, g, 40) && kernel.scheduler().earliest_deadline() == 17002 * ms);
+    retire(kernel, g);
+}
+
 void realtime_timers(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -808,6 +865,7 @@ int main()
     posix_timers(kernel);
     secondary_dequeue(kernel);
     secondary_retry(kernel);
+    interrupted_sleep(kernel);
     realtime_timers(kernel);
     lifecycle(kernel);
     const auto counters = native::private_timer_counters();

@@ -3075,6 +3075,10 @@ static void finish_file_fault(
     finish(kernel, pid, 0, fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11);
 }
 
+#ifdef OK_TIMER_SIGNAL_MODEL
+void (*before_signal_delivery)(Kernel&, sched::ThreadControlBlock&){};
+#endif
+
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
 // then the next thread from the run queues: its resume, its user entry, its
 // trap and its syscall, then put_prev. It runs without the big kernel lock
@@ -3210,6 +3214,7 @@ bool step(Kernel& kernel)
         put_prev();
         return runtime_failure.ok();
     }
+    std::optional<SignalHold> resume_signals;
     if (lock.held())
     {
         // A probed poll (the audit's or a signal's): readiness no wake
@@ -3219,14 +3224,26 @@ bool step(Kernel& kernel)
         {
             audit_probed_poll(kernel, chosen);
         }
-        const SignalHold signals;
+        resume_signals.emplace();
         if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value());
             settled != InterruptedWait::proceed)
         {
             put_prev();
             return settled == InterruptedWait::stay ? runtime_failure.ok() : false;
         }
+        // Keep a committed interruption and its delivery under one hold.
+        // Unfinished calls may still need to poll a module without the gate.
+        if (running->syscall_pending)
+        {
+            resume_signals.reset();
+        }
     }
+#ifdef OK_TIMER_SIGNAL_MODEL
+    if (before_signal_delivery)
+    {
+        before_signal_delivery(kernel, *running);
+    }
+#endif
     // Owner unlink (spec 4.3): what a finished wait left on its channels goes.
     kernel.scheduler().settle_wait_links(cpu);
     // A probed thread runs only once its resume completed the wait.
@@ -3295,15 +3312,20 @@ bool step(Kernel& kernel)
     {
         running->unix_connect = {};
 #if defined(OK_STEP_SIGNALS)
-        if (lock.held() && ![&] {
-                const SignalHold signals;
-                return private_signal_deliver(kernel, *process, *running);
-            }())
+        if (lock.held())
         {
-            put_prev();
-            return true;
+            if (!resume_signals)
+            {
+                resume_signals.emplace();
+            }
+            if (!private_signal_deliver(kernel, *process, *running))
+            {
+                put_prev();
+                return true;
+            }
         }
 #endif
+        resume_signals.reset();
         if (running->tls.set_tid_address)
         {
             const uptr destination = running->tls.set_tid_address;

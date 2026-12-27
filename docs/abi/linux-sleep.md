@@ -22,18 +22,20 @@ arithmetic saturates at KTIME_MAX, including Linux's whole-second saturation
 threshold. Native sleep retains its original invalid/overflow behavior.
 
 Both native and Linux calls use native::begin_sleep with a copied typed request,
-explicit owner and current monotonic time. It arms the process leader's existing
+explicit owner and current monotonic time. It arms the calling thread's
 generation-bearing DeadlineWait, completes an expired deadline immediately, or
 blocks the owner. Failed blocking cancels admission. A runtime step completes the
 saved frame through its actual personality once; it does not redispatch the call
 or recopy a changed request. Exec/exit/teardown cancel the registration. Success
 leaves remainder memory unchanged, including an invalid remainder address.
 
-This is still a single native leader per process on the serialized boot CPU.
-Signals, EINTR/restart, cancellation, CPU clocks, generic event wait queues,
-SMP synchronization and an interrupt-driven idle loop remain unimplemented.
-The existing outer runtime scan can run other processes and GUI services while
-sleepers wait; it is not the workstation no-idle-polling exit gate.
+The scheduler tracks the thread's deadline while it sleeps. On a signal
+probe, the owner checks the deadline before committing an interruption.
+An elapsed sleep succeeds. For a caught signal that interrupts a relative
+sleep, the owner copies out the requested remainder and returns `EINTR`
+(`EFAULT` on copy failure). The owner keeps the signal gate through
+handler delivery so a sibling cannot consume the same occurrence.
+See [locking](../modules/locking.md) and [idle timers](../modules/interrupts.md).
 
 Hosted tests exercise all ten ABI codecs against the common runtime mechanism,
 clock/copy failures, frozen request/generation behavior, saturation and resolution.
