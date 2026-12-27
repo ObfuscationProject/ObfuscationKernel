@@ -11,6 +11,7 @@
 
 #include "ok/sched/kernel_tasks.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -216,7 +217,9 @@ void lifecycle()
 {
     auto& returns = spawn([](void*) { return 7; }, nullptr, "returns");
     CHECK(tasks.known(&returns) && returns.state == KernelTaskState::created);
+    smp::return_work[0].begin();
     CHECK(tasks.wake(returns) && returns.state == KernelTaskState::ready);
+    CHECK(smp::return_work[0].pending());
     drive([&] { return returns.state == KernelTaskState::exited; });
     CHECK(finish(returns) == 7);
     // A task stopped before it ran never runs.
@@ -558,8 +561,11 @@ void timers()
     }
     const u64 base = now();
     CHECK(!tasks.arm_timer(timer[0], base + 6 * ms, 2));
+    smp::return_work[0].begin();
     CHECK(!tasks.arm_timer(timer[1], base + 2 * ms, 2));
+    CHECK(smp::return_work[0].pending());
     CHECK(!tasks.arm_timer(timer[2], base + 4 * ms, 2));
+    CHECK(tasks.next_timer_deadline() == base + 2 * ms);
     CHECK(tasks.armed_timers(2) == 3);
     CHECK(tasks.arm_timer(timer[2], base + 3 * ms, 2)); // Re-armed.
     CHECK(tasks.cancel_timer(timer[0]) && !tasks.cancel_timer(timer[0]));
@@ -708,7 +714,9 @@ void rcu()
     static std::atomic<int> callbacks{0};
     static RcuHead head{};
     const u64 periods = domain.grace_periods();
+    smp::return_work[0].begin();
     domain.call_rcu(head, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
+    CHECK(smp::return_work[0].pending());
     CHECK(domain.pending_callbacks(4) == 1);
     CHECK(tasks.rcu_barrier(0).code() == StatusCode::would_block);
     CHECK(callbacks.load() == 0);

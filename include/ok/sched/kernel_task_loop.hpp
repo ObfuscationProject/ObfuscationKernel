@@ -14,6 +14,7 @@ namespace ok::sched
 bool run_kernel_tasks();
 // Ready tasks, due timers or outstanding RCU work: the loop should not idle.
 [[nodiscard]] bool kernel_tasks_pending();
+[[nodiscard]] u64 kernel_timer_deadline();
 // Open the slot before init. Zero closes submissions before destruction.
 void set_task_owner_generation(usize slot, u32 generation);
 // No producer, registered task, timer or RCU callback for this slot.

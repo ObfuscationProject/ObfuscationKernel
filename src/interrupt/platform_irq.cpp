@@ -5,6 +5,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/return_work.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
@@ -1002,7 +1003,9 @@ void post_event(EventSource source)
     {
         ++events[index].posted;
     }
-    if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+    const bool wake = !posted[index].exchange(true, std::memory_order_acq_rel);
+    smp::return_work[event_consumer].post();
+    if (wake && smp::current_cpu() != event_consumer)
     {
         smp::send_ipi(event_consumer, smp::ipi_device);
     }
@@ -1157,6 +1160,7 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
     self.woken.store(true, std::memory_order_relaxed);
     if (pending)
     {
+        ok::smp::return_work[0].post();
         wake_waiters(ok::smp::current_cpu(), line);
     }
 }
@@ -1165,6 +1169,7 @@ extern "C" void ok_interrupt_tick()
 {
     auto& self = ok::interrupt::local_interrupts();
     ok::interrupt::bump(self.ticks);
+    ok::smp::return_work[0].post();
     self.woken.store(true, std::memory_order_relaxed);
 }
 

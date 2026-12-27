@@ -6,6 +6,7 @@
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/clocksource.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "ok/time/latency_histogram.hpp"
@@ -787,7 +788,12 @@ static void check_event_sources()
     using interrupt::EventSource;
     // Undriven: served on every pass; a repost is not counted but keeps the
     // loop from idling until the next pass takes it.
+    smp::return_work[0].begin();
     interrupt::post_event(EventSource::network);
+    CHECK(smp::return_work[0].pending());
+    smp::return_work[0].begin();
+    ok_interrupt_tick();
+    CHECK(smp::return_work[0].pending());
     CHECK(interrupt::events_posted());
     CHECK(interrupt::take_event(EventSource::network) && !interrupt::events_posted());
     CHECK(interrupt::take_event(EventSource::network));

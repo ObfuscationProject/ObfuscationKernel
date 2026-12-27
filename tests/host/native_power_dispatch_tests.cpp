@@ -364,7 +364,9 @@ void pending(Kernel& kernel)
     thread.syscall_pending = true;
     thread.native_frame.registers[14] = OK_SYS_POWER_COMMIT;
     thread.native_frame.registers[9] = 1;
+    smp::return_work[0].begin();
     CHECK(!native::step(kernel));
+    CHECK(smp::return_work[0].pending());
     CHECK(!thread.syscall_pending && thread.native_frame.registers[0] == 0);
     CHECK(native_shutdown_pending() && !native::any_step_active());
     CHECK(native::shutdown_outer_boundary(kernel));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 namespace ok::sched
 {
@@ -429,6 +430,7 @@ private:
         if (rcu_requested_ < target)
         {
             rcu_requested_ = target;
+            return_work[0].post();
         }
         return target;
     }

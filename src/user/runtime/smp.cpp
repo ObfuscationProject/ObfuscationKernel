@@ -253,6 +253,7 @@ void wait_other_steps(Kernel& kernel)
     // before its check (both sequentially consistent): a step either sees
     // the close and leaves, or is seen active here and waited for.
     steps_closed.store(true, std::memory_order_seq_cst);
+    smp::return_work[0].post();
     const auto self = smp::current_cpu();
     auto busy = [&]
     {

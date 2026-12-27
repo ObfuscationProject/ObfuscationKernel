@@ -191,7 +191,12 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
         return Status::denied("shutdown kernel instance differs");
     }
     auto caller = user::native::shutdown_caller(kernel);
-    return caller ? coordinator.commit(caller.value(), ticket) : caller.status();
+    auto status = caller ? coordinator.commit(caller.value(), ticket) : caller.status();
+    if (coordinator.must_hold())
+    {
+        smp::return_work[0].post();
+    }
+    return status;
 }
 
 Result<u32> prepare_native_power(Kernel& kernel, u32 action)

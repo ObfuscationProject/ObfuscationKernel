@@ -20,6 +20,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/smp/rcu.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -563,6 +564,7 @@ public:
             TaskGuard guard(tasks_lock_);
             task->state = KernelTaskState::ready;
             policy_.push(task);
+            smp::return_work[task_cpu].post();
         }
         switch_out(*task);
     }
@@ -832,6 +834,12 @@ public:
 
     // ---- Timers ------------------------------------------------------------------------------
 
+    [[nodiscard]] u64 next_timer_deadline() const
+    {
+        TimerGuard guard(timers_lock_);
+        return timers_ ? timers_->deadline : ~u64{0};
+    }
+
     // Arms (or re-arms) `timer` for `deadline`. True when it was armed before.
     bool arm_timer(KernelTimer& timer, u64 deadline, u8 owner)
     {
@@ -847,6 +855,10 @@ public:
         }
         timer.next = *link;
         *link = &timer;
+        if (timers_ == &timer)
+        {
+            smp::return_work[task_cpu].post();
+        }
         return was;
     }
 
@@ -1477,6 +1489,7 @@ private:
             {
                 task.state = KernelTaskState::ready;
                 policy_.push(&task);
+                smp::return_work[task_cpu].post();
                 kick = Platform::cpu() != task_cpu;
             }
             else if (task.state == KernelTaskState::running || task.state == KernelTaskState::ready)

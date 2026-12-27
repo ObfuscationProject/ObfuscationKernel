@@ -6,6 +6,7 @@
 // (built with OK_HOSTED_LOCK_MODEL) host threads filing and abandoning
 // requests while another serves them. Model scope: no CPU stops or starts.
 #include "ok/smp/hotplug.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -203,7 +204,9 @@ void lifecycle()
     auto service = std::make_unique<Service>();
     const auto first = request(1, false, 21, 1);
     model.waiting.push_back(first.ticket);
+    return_work[0].begin();
     const auto filed = service->submit(backend, 5, first);
+    CHECK(return_work[0].pending());
     CHECK(filed.armed && service->pending() == 1 && service->record(5).state == RecordState::armed);
     CHECK(!service->consume(5, first.ticket) && !service->finished(5));
     CHECK(service->pass(backend) && model.stops == 1 && model.state[1] == CpuState::offline);

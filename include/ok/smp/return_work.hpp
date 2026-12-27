@@ -46,5 +46,5 @@ private:
     std::atomic<u32> word_{};
 };
 
-inline constinit std::array<ReturnWork, max_cpus> return_work{};
+OK_KERNEL_STATE std::array<ReturnWork, max_cpus> return_work OK_KERNEL_STATE_INIT({});
 } // namespace ok::smp
