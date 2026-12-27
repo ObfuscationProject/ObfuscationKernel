@@ -100,6 +100,7 @@ struct EpollObject : private NonCopyable
     bool used{};
     u32 generation{};
     usize count{};
+    u16 description{none}; // The description it belongs to, once it watches something.
     u16 head{none}, tail{none};
     u64 sequence{};
     std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};

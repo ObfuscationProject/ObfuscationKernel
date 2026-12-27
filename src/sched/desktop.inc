@@ -54,9 +54,14 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         {
             return Status::no_space("epoll instance registration table is full");
         }
-        if (watched->desktop.kind == DesktopKind::epoll && epoll_reaches_locked(target, epoll, 0))
+        object->description = epoll;
+        if (watched->desktop.kind == DesktopKind::epoll)
         {
-            return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
+            const auto below = epoll_chain(target, false, epoll);
+            if (below > max_epoll_nesting || epoll_chain(epoll, true, target) + 1 + below > max_epoll_nesting)
+            {
+                return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
+            }
         }
         return object->add(pipe_pages_, descriptions_.watches(target), {target, fd, events, data});
     }
@@ -184,42 +189,67 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
     }
 }
 
-// Under ofd_table: whether `from` is the epoll description `epoll` or one of
-// the instances it watches, transitively, reaches it; past the nesting limit
-// counts as reaching (Linux ep_loop_check and EP_MAX_NESTS).
-bool SchedulerState::epoll_reaches_locked(u16 from, u16 epoll, usize depth) const
+// Under ofd_table: the length of the longest chain of epoll instances from
+// `from`, up through the instances that watch it or down through those it
+// watches; past the nesting limit once the chain meets `stop` (Linux
+// ep_loop_check). It goes level by level and takes an instance once a level,
+// however many registrations lead to it.
+usize SchedulerState::epoll_chain(u16 from, bool up, u16 stop)
 {
-    if (from == epoll)
+    struct Level
     {
-        return true;
-    }
-    if (depth >= max_epoll_nesting)
-    {
-        return true;
-    }
-    const auto* open = open_description(from);
-    auto* object =
-        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
-    if (!object)
-    {
-        return false;
-    }
-    for (auto* found = object->at(object->head); found; found = object->at(found->next))
-    {
-        const auto* watched = open_description(found->entry.description);
-        if (watched && watched->references && watched->desktop.kind == DesktopKind::epoll
-            && epoll_reaches_locked(found->entry.description, epoll, depth + 1))
-        {
-            return true;
-        }
-    }
-    return false;
-}
+        std::array<u16, max_epoll_objects> instances{};
+        usize count{};
 
-bool SchedulerState::epoll_reaches(u16 target, u16 epoll) const
-{
-    const OfdGuard table(ofd_table_);
-    return epoll_reaches_locked(target, epoll, 0);
+        void add(u16 id)
+        {
+            for (usize i = 0; i < count; ++i)
+            {
+                if (instances[i] == id)
+                {
+                    return;
+                }
+            }
+            instances[count++] = id;
+        }
+    };
+
+    Level level{};
+    level.add(from);
+    for (usize depth = 0; depth <= max_epoll_nesting; ++depth)
+    {
+        Level next{};
+        for (usize i = 0; i < level.count; ++i)
+        {
+            const auto id = level.instances[i];
+            if (id == stop)
+            {
+                return max_epoll_nesting + 1;
+            }
+            if (up)
+            {
+                for (const auto* found = descriptions_.watches(id); found; found = found->reverse)
+                {
+                    next.add(found->owner->description);
+                }
+                continue;
+            }
+            const auto* object = desktop_objects_.epoll(open_description(id)->desktop);
+            for (const auto* found = object->at(object->head); found; found = object->at(found->next))
+            {
+                if (open_description(found->entry.description)->desktop.kind == DesktopKind::epoll)
+                {
+                    next.add(found->entry.description);
+                }
+            }
+        }
+        if (!next.count)
+        {
+            return depth;
+        }
+        level = next;
+    }
+    return max_epoll_nesting + 1;
 }
 
 Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 description, u64 now, u64 next, u64 interval)

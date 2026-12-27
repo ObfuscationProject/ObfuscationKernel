@@ -1190,9 +1190,6 @@ public:
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
-    // Whether `target` is, or (four instances deep at most) watches, the
-    // epoll description `epoll`: Linux refuses such an EPOLL_CTL_ADD (ELOOP).
-    [[nodiscard]] bool epoll_reaches(u16 target, u16 epoll) const;
 
     // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
     // nanoseconds, `next` absolute (0 disarms). settime returns the previous
@@ -2560,7 +2557,7 @@ private:
     mutable OfdTableLock ofd_table_{};
     RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.
-    [[nodiscard]] bool epoll_reaches_locked(u16 from, u16 epoll, usize depth) const;
+    [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
 
     [[nodiscard]] static constexpr usize wake_sequence_bucket(ThreadWaitReason reason, u64 key)

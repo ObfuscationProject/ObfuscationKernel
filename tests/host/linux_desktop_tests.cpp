@@ -859,6 +859,25 @@ int main()
         CHECK(linux_call(D::epoll_ctl, chain[1], D::epoll_ctl_add, chain[0], ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, chain[2], D::epoll_ctl_add, chain[1], ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, chain[3], D::epoll_ctl_add, chain[2], ua(0)) == -40); // five deep
+        // Append at the leaf, then join two shorter chains in the middle.
+        CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_add, chain[3], ua(0)) == -40);
+        CHECK(linux_call(D::epoll_ctl, chain[1], D::epoll_ctl_del, chain[0]) == 0);
+        CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_add, chain[3], ua(0)) == 0);
+        CHECK(linux_call(D::epoll_ctl, chain[1], D::epoll_ctl_add, chain[0], ua(0)) == -40);
+        CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_del, chain[3]) == 0);
+        CHECK(linux_call(D::epoll_ctl, chain[1], D::epoll_ctl_add, chain[0], ua(0)) == 0);
+
+        // The root of a four-edge chain works through both wait interfaces.
+        CHECK(linux_call(D::epoll_wait, chain[2], ua(1024), 4, 0) == 1);
+        put<ok_pollfd>(1200, {static_cast<i32>(chain[2]), OK_POLLIN, 0});
+        CHECK(linux_call(7, ua(1200), 1, 0) == 1);
+        CHECK(kernel.posix().read(edge_read, {reinterpret_cast<std::byte*>(sink), sizeof(sink)}).value() == 1);
+        CHECK(linux_call(7, ua(1200), 1, -1) == 0 && !done);
+        CHECK(kernel.scheduler().write_pipe(edge_pipe, {&byte, 1}, true));
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
         for (auto instance : chain)
         {
             CHECK(kernel.posix().close(static_cast<i32>(instance)));

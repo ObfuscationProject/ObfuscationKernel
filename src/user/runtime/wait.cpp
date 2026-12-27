@@ -382,7 +382,7 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
                 }
             }
         }
-        else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
+        else if (handle.kind == sched::DesktopKind::epoll && depth <= sched::max_epoll_nesting)
         {
             sched::EpollWalk walk{scheduler, id};
             for (;;)
@@ -974,10 +974,11 @@ namespace
 // An epoll instance polled as a descriptor (or watched by another instance)
 // is readable while one of its registrations would report: its
 // registrations are evaluated as an epoll_wait of their own, one level
-// deeper (Linux ep_eventpoll_poll). Past max_epoll_nesting it is not ready.
+// deeper (Linux ep_eventpoll_poll). poll of the topmost instance is one level
+// more than its epoll_wait; past that a set is not ready.
 Result<u16> nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
 {
-    if (outer.nesting >= sched::max_epoll_nesting)
+    if (outer.nesting > sched::max_epoll_nesting)
     {
         return 0;
     }
