@@ -67,8 +67,8 @@ the opening PID. Even with the same PID a new image needs a fresh open.
   name different pictures regardless of their lengths.
 - **Events.** Most are kept in the window they are about: the newest size, a
   wish to close, a released buffer, where the pointer is, how far the wheel
-  turned. A newer one updates an unread one in place. Keys, buttons
-  and the focus are a history: they wait in a queue of 256 per connection, in
+  turned. A newer one updates an unread one in place. Keys, buttons,
+  focus and `KEY_CONSUMED` wait in a queue of 256 per connection, in
   their order. When it is full the program reads what is there and then
   `SYNC_LOST`. Overflow cancels the connection's press ownership, grabs and
   permission to act on a press. Physical codes stay down until release so
@@ -193,69 +193,237 @@ Observers are linked per desktop and removed on disconnect or desktop end.
 
 ## Text fields and keys
 
-The engine first opens `/dev/windows` as the desktop UID. Before CONNECT
-the root manager names its PID and desktop with `DESIGNATE_INPUT_METHOD`
-(`ok_window_input_method`, reserved zero). An unconnected open pins the
-identity. The greeter refuses designation and the role. Only that process
-may connect as `ROLE_INPUT_METHOD`, once. Clear with PID zero. Replacement
-or clearing, process retirement and desktop end hang up the old connection
-even with outstanding references. Final release also clears the designation.
+The kernel routes physical keys. The program owns widget focus, the document
+and the choice of which fields can use composition. The designated engine
+owns conversion and the candidate window. Preedit, surrounding text,
+selections, commits, deletion and candidate strings stay on a private Unix
+socket. The window service sees key records, geometry, identities and
+decisions. It never receives a composition string. No client-side key offer,
+50 ms key timer, key replay or injection is part of this contract.
 
-Use `OK_WINDOW_INPUT_METHOD_VERSION == 1`. Only the opening program can
-BEGIN on its own focused toplevel with a live engine. Check both peers
-using `FIELD_CHECK`, the exact window and 64-bit field, and the PID
-from SO_PEERCRED. UPDATE moves the caret. END needs that exact field.
-Secret widgets never BEGIN. TEXT_FIELD reports window, field and caret,
-or zero on reset.
-For a new activation the node reserves the generation before copyout.
-Interception begins only after the reply succeeds and is still current.
-A failed reply leaves direct input. A focus change or a newer activation
-during copyout makes the older call fail. Ignore its returned generation.
-Only BEGIN copies an answer.
-Either endpoint losing queue sync revokes the field before the service
-unlocks. Draining SYNC_LOST cannot restore it. Drain both endpoints before
-retrying. Engine loss recovers pending keys. Owner loss cancels them.
+### Selecting the interface
 
-The engine reads KEY with the generation in field. Answer each press
-once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
-names an offered serial and generation, never an invented key. Releases
-follow the same decision automatically. FORWARD delivers a tagged
-KEY with values[2] = FORWARD. CONSUME delivers a KEY_CONSUMED marker.
-The program finishes dispatch and returns DISPATCHED with the same
-field and serial if the widget has not changed. Otherwise END. Only
-one press at a time reaches the engine. Until a decision, later keys wait.
-One seat holds up to 64 intercepted events. At capacity, after one second
-without an answer to the oldest press, or on final engine release, the
-service forwards undecided keys in order to the still active field and
-restores direct input. Re-enable to resume composition. Changing field,
-focus, desktop or seat cancels unanswered offers. Already forwarded
-presses still receive releases. Reset discards unread offers.
+Use `<ok/uapi/window.h>`. These names omit the `OK_WINDOW_` prefix. Require
+`OK_WINDOW_INPUT_METHOD_VERSION == 1` at build time for this complete
+interface. The base CONNECT version stays `OK_WINDOW_UAPI_VERSION` (1).
+A header with only the earlier SET_TEXT_FIELD definition is insufficient.
+With an older SDK such as ABI 102, or an unsupported ioctl at runtime,
+type directly and leave the engine disabled. Use matching SDK and kernel
+builds on every profile.
 
-Tab (including Shift+Tab) and buttons delivered to the field owner resolve
-pending presses first, then end interception. The transition and subsequent
-keys go directly to the program. Owner wheel input also ends interception.
-A returned or recovered press carries the original field. Dispatch only to
-its original widget. Process the whole batch before a new BEGIN, which can
-return EBUSY for queued input. Program resets follow queued input.
+Open `/dev/windows` with `O_RDWR | O_NONBLOCK | O_CLOEXEC`. Initialize
+each record to zero and set `size = sizeof(record)`. Pass a pointer to
+each of these ioctls. All fields are native-endian. The field number is
+a nonzero uint64_t, distinct from the uint32_t window and press serial.
+Keep all 64 bits, including in socket messages.
 
-Use a user-space channel for preedit, commits, deletion and surrounding
-text. Bind messages to the window and generation, reject obsolete edits
-and never send secret content. The kernel exchanges no text for these
-operations. Keymaps, repetition and engine selection stay in user space.
+| ioctl | Record | Bytes | Use |
+| --- | --- | ---: | --- |
+| `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_input_method` | 16 | Manager sets desktop and pid. Reserved zero. |
+| `IOC_SET_TEXT_FIELD` | `ok_window_text_field` | 40 | Window, field, action, peer_pid, caret rectangle. Only BEGIN writes a reply. |
+| `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
+| `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
+
+Read whole 48-byte `ok_window_event` records. `field` occupies the last
+eight bytes. Poll the window fd alongside the socket. POLLIN is normal,
+including on the engine fd. Drain reads through EAGAIN and dispatch the
+records in order. POLLHUP ends the role even without a readable event.
+DESKTOP_ENDED ends the connection. Stop work, unmap pictures and close
+the descriptors. A later ioctl cannot reclaim the role on this open.
+
+### Admission and revocation
+
+1. After exec, as the desktop UID, the engine opens the node and signals
+   readiness to the session manager. Keep that open unconnected. The
+   manager should use its own child identity and startup channel.
+2. On its own ROLE_MANAGER connection the root manager designates the live
+   opener's positive PID on the ordinary desktop. Wait for success before
+   letting the engine CONNECT. An absent opener fails with ENXIO. A wrong
+   UID or the greeter fails with EPERM. Invalid replacements leave the
+   existing engine alone.
+3. The designated opener calls CONNECT with ROLE_INPUT_METHOD and that
+   desktop number. Only one engine can connect (EBUSY for a second).
+   Passing the file cannot delegate CONNECT as the engine, engine reads,
+   candidate operations, field operations or key decisions to another
+   process. Ordinary programs use ROLE_PROGRAM. The engine has no
+   clipboard, ordinary window, task or scene rights.
+4. PID zero clears the designation. A successful replacement, clearing,
+   engine exit, exec, change of effective UID or desktop end revokes the
+   role and field under the window lock and wakes the old file with
+   POLLHUP. This works even if another descriptor or mapping keeps the
+   file alive. Final engine file release clears the designation too.
+   A restart needs a fresh open and designation. Hiding or locking a
+   desktop ends the field but retains the engine. The greeter can never
+   acquire an engine.
+
+### Field operations and socket authentication
+
+Use the program's own connection and focused KIND_TOPLEVEL on the shown,
+unlocked, non-greeter desktop with a compositor and a connected engine.
+The caller must be the live opener with the same effective UID. A layer,
+popup, shell toplevel or another program's window cannot start a field.
+Keep a local binding from (window, field) to the specific widget and
+document or terminal recipient. Never BEGIN on a password or other
+private recipient. End the old field before a programmatic change of
+recipient, including entering private terminal input. The kernel has no
+visibility into widget or terminal state.
+
+| action | Inputs in addition to window | Result |
+| --- | --- | --- |
+| `FIELD_BEGIN` | field zero, caret | Replace the old activation. Return a new field, never reused during this boot. Exhaustion fails with ENOSPC. |
+| `FIELD_UPDATE` | exact field, caret | Move the caret without changing generation. |
+| `FIELD_END` | exact field | Owner only. End this activation. A stale END cannot affect its successor. |
+| `FIELD_CHECK` | exact field, positive peer_pid | Either endpoint. Verify the opposite live opener, exact connection pair, focus, desktop, window and generation. No state change. |
+
+Unused inputs must be zero. Caret x, y, width and height are unsigned
+content-relative pixels. Each right or bottom edge must be at most
+MAX_EDGE. Send UPDATE on caret movement, scrolling or relayout.
+Malformed records fail with EINVAL, wrong authority or peer with EPERM,
+absent or stale endpoints and generations with ENXIO. Drain queued input
+before BEGIN. EBUSY can mean an earlier dispatch still needs completion.
+BEGIN validates the destination, reserves a generation under the lock,
+copies it out without the lock and publishes only if still current.
+A failed copy never publishes the reservation. A newer BEGIN, input
+transition, focus loss or revocation can invalidate it during the copy.
+Ignore the output on any failure. A competing successful BEGIN survives.
+
+Use a fresh private stream per activation, for example
+`$XDG_RUNTIME_DIR/ime.sock` in a user-owned mode 0700 directory. Both
+ends obtain SO_PEERCRED, require the desktop UID and a positive PID and
+supply that PID to CHECK. The client checks the engine before disclosing
+anything. The engine checks the program before accepting the binding.
+Check again before sending context, acting on requests or accepting
+edits. A packet's PID, a matching UID alone or knowledge of the field
+number proves nothing. Use a bounded, versioned socket protocol with
+window, field, increasing sequence and the relevant press serial. Reject
+malformed, duplicate and obsolete records. Close on mismatch or reset.
+Use nonblocking I/O. Never transfer these streams between processes.
+
+### Ordered decisions
+
+The engine gets coalesced TEXT_FIELD before offers. The event names the
+window and field, with caret x, y, width, height in values[0..3].
+A new pair replaces any earlier binding, even if no intervening zero
+arrived. An update of the same pair only changes geometry. A zero pair
+means reset. The former program gets a zero reset after its ordered input
+unless a successful new activation already superseded it.
+
+1. Only the engine receives an offered KEY press. Use window, field,
+   serial, values[0] (evdev code), values[1] (1 down, 0 up), modifiers
+   and milliseconds. Keymaps and repeats belong to user space. Never
+   return releases or generate synthetic presses. Stop repeat on release,
+   reset, focus loss or lost sync.
+2. For an edit the engine sends a proposal tagged with the press serial.
+   The program verifies the peer and original widget, validates the edit
+   and reserves space before acknowledging it on the socket. Stage it
+   without modifying the document. If it cannot be staged, agree to pass
+   the key without an edit. Never send the physical key back over the
+   socket. A plain pass needs no proposal.
+3. After reading the press and obtaining any required staging acknowledgement,
+   the engine calls RETURN_KEY exactly once with its serial and field.
+   KEY_FORWARD queues a program KEY with the original code, field, serial
+   and values[2] = KEY_FORWARD. KEY_CONSUME queues KEY_CONSUMED with that
+   field and serial and values[2] = KEY_CONSUME. The marker carries no key
+   to dispatch. A stale, duplicate, unread or out-of-order decision fails.
+4. The ordered decision is the commit point for the matching staged edit.
+   Apply it once to the original widget before dispatching a forwarded
+   press. A recovered press has its original field and values[2] zero.
+   Discard its unconfirmed proposal and handle the original key once.
+   Presses that were never offered are direct and carry field zero.
+   Never route a tagged event to a different widget, even when already
+   copied into a user-space batch. Track releases by press serial.
+   Only forwarded or direct keys get program releases.
+5. After processing either decision, if still in that field, the program
+   calls RETURN_KEY with KEY_DISPATCHED and the same field and serial.
+   This acknowledges dispatch, without selecting a different key outcome.
+   If handling the event changed widgets, END instead. The next press
+   cannot reach the engine before this step. Keys waiting behind a decision
+   that changes widgets go directly to the program on END. Never acknowledge
+   a recovery, direct key, release or stale decision.
+
+### Transitions and failure
+
+- Tab, including Shift+Tab, resolves older keys first and is itself direct.
+  A button delivered to the owner also resolves older keys before the
+  button. Wheel input to the owner ends interception. In all three cases
+  the old field ends immediately. Following input stays direct. Finish
+  the entire read batch and update widget focus before trying BEGIN again.
+  Ignore a reset belonging to a batch already superseded by a new binding.
+- The seat holds at most 64 intercepted presses and releases. On capacity
+  pressure, one second of waiting for the oldest pending press, engine
+  queue loss or engine disappearance, the kernel forwards undecided input
+  in order and returns to direct typing. Already decided presses are never
+  replayed. An unread offer is withdrawn. A release may arrive before
+  the decision or be delayed behind a later press. The service matches it
+  automatically. A stalled socket does not grant the client a key timeout.
+  On socket failure discard unconfirmed edits and let the kernel resolve
+  the press. The engine can pass a pending press or release its role.
+- Explicit field replacement, END with an unanswered offer, owner exit,
+  window destruction, loss of focus or seat, desktop switch, lock or end
+  cancels unanswered offers. Returning to the same window never revives
+  them. Neither endpoint can validate the retired generation.
+- Either endpoint overflowing its ordered queue revokes the field before
+  the service unlocks. The owner's overflow cancels pending input.
+  SYNC_LOST follows surviving queued events. Clear press and repeat state,
+  reset preedit and discard pending proposals on loss. Drain the affected
+  queues before retrying. A reset alone is never an instruction to commit
+  spelling or re-send a key. Resume with a fresh BEGIN and socket only
+  after checking eligibility again.
 
 ### Candidates
 
-Only the engine can create a `KIND_CANDIDATE`, with the active generation
-in `field`, no parent or offsets and the desired extent. One can be live.
-It uses the ordinary buffer protocol. Wait for candidate
-CONFIGURE (width, height, screen x and y) and draw within that size.
-The service retires an oversized picture on a shrink. Repaint on the
-new configuration. Wait for BUFFER_RELEASED before reuse. It follows the caret below or above,
-fits the work rectangle, stacks above overlays and below lock, takes
-pointer input and never takes focus. The engine cannot create application
-windows or use candidate presses to set the clipboard. The field ending
-hides the candidate and releases its picture. Destroy it on `DISMISSED`.
-The engine never acquires a reference to an application buffer.
+Only the engine creates KIND_CANDIDATE. Set field to the exact live
+generation and supply desired width and height. Leave parent, offsets,
+flags and serial zero. At most one candidate is live. It follows the
+caret below or above, slides into the output work area and shrinks to fit.
+It stacks above overlays and below lock, receives pointer input on the
+engine connection and never takes keyboard focus. It has no access to
+the program's buffers.
+
+Wait for CONFIGURE. Values[0..3] are resolved width, height and screen
+x and y. Use the resolved extent to lay out rows, hit-test in window
+coordinates and allocate a fitting picture. Use CREATE_BUFFER, shared
+mmap and PRESENT on the engine fd with the configure serial. A larger
+picture fails with EINVAL. On a resize drain new configurations and
+redraw. An old oversized picture is withdrawn immediately. The original
+preferred extent is retained for later growth.
+
+Bind pointer actions to the current candidate window and field. Sequence
+candidate edits on the same authenticated socket after earlier key
+decisions. Field end withdraws the candidate and sends DISMISSED to the
+connected engine. Ignore obsolete clicks and configurations. Dismissal
+alone never commits text. A held picture is released when the compositor
+lets go. Wait for BUFFER_RELEASED before reuse, then unmap and destroy
+unused buffers and the dismissed window. Destroy the window directly to
+withdraw a page while retaining the field. On hangup the kernel removes
+the windows, and the engine drops mappings and closes the file.
+
+### Example
+
+The following numbers illustrate one session.
+
+1. Engine PID 19 opens the node. Manager PID 1 designates PID 19 on
+   desktop 3. The engine connects and listens. Program PID 17 has focus
+   on window 42 and begins field 81 with caret (12, 15, 1, 16).
+2. The engine reads TEXT_FIELD(42, 81). The program opens a stream and
+   CHECKs (42, 81, 19). The engine CHECKs (42, 81, 17). They exchange
+   context on that stream.
+3. The engine reads a press with serial 90. It proposes preedit, waits for
+   staging, then returns CONSUME(81, 90). The program reads KEY_CONSUMED,
+   applies the preedit, updates the caret and returns DISPATCHED(81, 90).
+   The engine creates a candidate for 81. If it requests 320 × 160 and
+   CONFIGURE gives 240 × 120, it draws within 240 × 120.
+4. The engine stages a commit for serial 91 and returns FORWARD. The program
+   applies the commit, handles KEY 91 and acknowledges dispatch if the
+   widget is unchanged. Its release follows automatically.
+5. Press 92 is unanswered when the user clicks a password entry in window
+   42. The program reads recovered KEY(81, 92) before BUTTON. It handles
+   92 in the original entry, changes focus on BUTTON and types locally.
+   The next character never reaches PID 19. A late return for 81 fails.
+   The candidate disappears. The engine handles the reset and dismissal.
+6. The manager replaces PID 19 with a fresh opener. PID 19 observes
+   POLLHUP. Returning to the first entry requires a new generation and
+   reciprocal checks on a new stream.
 
 ## Task list
 
@@ -403,7 +571,10 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-Existing v1 record sizes, request numbers and offsets are unchanged.
+Base v1 record sizes and request numbers are unchanged. The new input
+method extension supersedes the draft field and key layouts. Recompile
+both endpoints. The final eight bytes of CREATE_WINDOW and event records
+now hold a field number where applicable.
 `OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
 per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
@@ -450,15 +621,15 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
-Together, the service and empty mapping table occupy 22,320 B in this model.
+Together, the service and empty mapping table occupy 22,400 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 20,536 B resident, formerly 12,712. Includes nine 792 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
+| Service | 20,616 B resident, formerly 12,712. Includes nine 800 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
 | Connection and account | One 7,552 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
-| Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
+| Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 32 B = 256 B. |
 | Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
 | Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 32 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
@@ -471,7 +642,7 @@ The desktop index and mapping pages are extra only while allocated.
 | Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
-| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,680 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
+| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,696 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
 | Optional descriptor events (`ok/sched/desktop_objects.hpp`) | 16 epolls × 2,064 B including 64 registrations each, 32 eventfds × 24 B, 64 timerfds × 48 B and 16 signalfds × 24 B. Native windows require none of these. |
 | Seat (`ok/display/seat.hpp`) | Eight input queues of 512 × 16 B = 65,536 B total. Four displays each have 16 flips × 16 B and 16 events × 32 B. The 16 display buffers use 72 B each plus up to 8,294,400 B of pixels each. These are scanout buffers. The 64 revocation records use 24 B each. Input drains in batches of 16, up to 16 batches per device per pass. |
 | ObfuscationOS window compositor | 256 scene answers × 336 B, two scenes of 256 × 336 B items, 256 × 40 B picture entries and 256 × 40 B title entries plus masks. Damage merges at 24 rectangles (408 B including bounds and count). |
@@ -542,8 +713,14 @@ report RCU checkpoints for each data page outside the service lock.
   recovery and ordered engine return. `window_shell_random.hpp` adds 20
   sequences of 600 steps mixing panel zones, modes, tasks, keys, candidates,
   engine restarts and switches. It checks resolved geometry, task membership,
-  pressure on the queues and release pairing. A node pass goes through
-  ioctl, poll, read and the modeled seat, including opening PID and activity.
+  pressure on the queues and release pairing. Each seed also runs 96
+  field scenarios varying press and release timing, peer checks, staging,
+  delayed decisions, replacement and retirement, click and Tab into private
+  input, queue loss, candidate geometry and lock. A node pass goes through
+  ioctl, poll, read and the modeled seat, including opening PID, activity,
+  descriptor passing, competing activation replies and copy faults. The
+  scheduler wait model checks retirement on exec, exit and UID change.
+  These models supply identities. They do not run a session or a socket.
 - Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
   in the module-files gate. Exercise both personalities and the window
   compositor on all ten profiles. Check the locked scene, engine fallback,

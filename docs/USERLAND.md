@@ -24,10 +24,14 @@ This header is C-compatible and exposes:
 The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
 Its version 1 requests on `/dev/windows` include `GET_SCENE`, `FRAME_DONE`
 and `GET_TITLE`. Desktop clients can query the output, place popups and opt
-out of frames. The shell owns layers and task requests. The input method
-decides keys by field generation and press serial. The manager can recover
-desktops and sample readiness and activity with `GET_DESKTOPS`. The child
-event syscall is separate from these ioctls.
+out of frames. The shell owns layers and task requests. With
+`OK_WINDOW_INPUT_METHOD_VERSION == 1`, the manager designates a live
+engine opener. The program and engine authenticate their private socket
+peers against a 64-bit field. The kernel offers one press at a time and
+orders engine decisions and program dispatch by serial. See the
+[field contract and example](modules/window-service.md#text-fields-and-keys).
+The manager can recover desktops and sample readiness and activity with
+`GET_DESKTOPS`. The child event syscall is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that
 the constants and native struct layouts match the C++ kernel implementation.

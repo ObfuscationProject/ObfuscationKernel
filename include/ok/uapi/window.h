@@ -26,11 +26,11 @@
  * page-aligned byte offsets that fit in 32 bits. Start each mapping exactly
  * at the returned offset. From presentation the buffer belongs to the
  * service until OK_WINDOW_EVENT_BUFFER_RELEASED names it. A mapping keeps the
- * descriptor's connection, and so its windows, alive until it is unmapped.
+ * descriptor's connection alive until unmap. Revocation still ends roles.
  *
  * read() returns whole events: with O_NONBLOCK EAGAIN when none is due,
- * otherwise it blocks. KEY, BUTTON and FOCUS come in the order they happened,
- * from a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
+ * otherwise it blocks. KEY, KEY_CONSUMED, BUTTON and FOCUS are ordered
+ * in a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
  * state and are updated in place until taken. For read() and GET_SCENE the
  * node checks the destinations first, then takes the events or scene once.
  * If a thread withdraws a destination during the copy, EFAULT can lose
@@ -305,7 +305,7 @@ struct ok_window_event
     uint32_t size; /* sizeof(struct ok_window_event) */
     uint32_t type; /* OK_WINDOW_EVENT_* */
     uint32_t window;
-    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON, DISMISSED: of the press */
+    uint32_t serial; /* CONFIGURE: its own. Keys, decisions and buttons: press serial. */
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
