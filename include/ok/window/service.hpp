@@ -83,7 +83,6 @@ struct Account
 {
     Account* next{};
     u32 pid{};
-    bool retired{};
     u32 connections{};
     u32 windows{};
     usize pages{};
@@ -299,9 +298,10 @@ struct Connection
 
     [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
     {
-        return pid && account && !account->retired && account->pid == pid && owner == uid;
+        return pid && account && !opener_retired && account->pid == pid && owner == uid;
     }
 
+    bool opener_retired{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
     bool watch_desktops{};

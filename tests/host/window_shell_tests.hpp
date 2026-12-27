@@ -526,9 +526,10 @@ void opening_identity()
     CHECK(desk.service.open(passed, 1000, nullptr, &old));
     Retired retired{};
     desk.service.retire_process(9, retired);
-    CHECK(old.retired);
+    CHECK(!passed.opened_by(9, 1000));
     CHECK(desk.service.open(fresh, 1000, nullptr, &next));
-    CHECK(fresh.account == &next && !fresh.account->retired);
+    CHECK(fresh.account == &old && old.connections == 2);
+    CHECK(fresh.opened_by(9, 1000) && !passed.opened_by(9, 1000));
     desk.close(passed);
     desk.close(fresh);
 }

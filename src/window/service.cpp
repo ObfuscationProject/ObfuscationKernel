@@ -486,7 +486,7 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
     if (candidate)
     {
         auto* account = accounts_;
-        while (account && (account->retired || account->pid != candidate->pid))
+        while (account && account->pid != candidate->pid)
         {
             account = account->next;
         }
@@ -512,23 +512,23 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
 
 void Service::retire_process(u32 pid, Retired& retired)
 {
-    for (auto* account = accounts_; account; account = account->next)
+    // Quotas stay with the opening PID. Authority ends with the process image.
+    for (auto* at = connections_; at; at = at->next)
     {
-        if (account->pid == pid && !account->retired)
+        if (at->account && at->account->pid == pid)
         {
-            account->retired = true;
-            if (focused_ && focused_->connection->account == account)
-            {
-                end_field(false);
-            }
-            for (auto& desktop : desktops_)
-            {
-                if (desktop.designated == account)
-                {
-                    revoke_method(desktop, retired);
-                }
-            }
-            return;
+            at->opener_retired = true;
+        }
+    }
+    if (focused_ && focused_->connection->opener_retired)
+    {
+        end_field(false);
+    }
+    for (auto& desktop : desktops_)
+    {
+        if (desktop.designated && desktop.designated->pid == pid)
+        {
+            revoke_method(desktop, retired);
         }
     }
 }
@@ -683,7 +683,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
             return Status::busy("the desktop has an input method");
         }
         if (desktop->greeter || !desktop->designated || desktop->designated != connection.account
-            || connection.owner != uid || connection.account->retired)
+            || connection.owner != uid || connection.opener_retired)
         {
             return Status::permission("not the designated engine");
         }

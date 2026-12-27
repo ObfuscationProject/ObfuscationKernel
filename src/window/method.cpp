@@ -26,7 +26,7 @@ Status Service::designate(const Connection& manager, const ok_window_input_metho
     {
         for (auto* at = connections_; at; at = at->next)
         {
-            if (!at->role && at->account && at->account->pid == request.pid && !at->account->retired)
+            if (!at->role && at->account && at->account->pid == request.pid && !at->opener_retired)
             {
                 if (at->owner != desktop->uid)
                 {
@@ -97,7 +97,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         return Status::invalid_argument("field record");
     }
     auto* desktop = connection.desktop;
-    if (!desktop || desktop->greeter || !connection.account || connection.account->retired
+    if (!desktop || desktop->greeter || !connection.account || connection.opener_retired
         || connection.owner != desktop->uid
         || (connection.role != OK_WINDOW_ROLE_PROGRAM && !(check && desktop->method == &connection)))
     {
