@@ -78,7 +78,10 @@ closes request admission and performs a checked one-shot reset. Static DMA
 storage remains retained even after a failed reset. Entropy is revoked and its
 original singleton reset during producer retirement.
 ObfuscationOS must implement `KernelExtension::shutdown_capability` for
-PREPARE. Check the producer inventory and original entropy source without
+PREPARE. Use `static_assert(ok::ShutdownExtension<DistributionRuntime>)`
+in the distribution build to catch inherited refusal stubs. This checks
+overrides only. Exercise both storage and extension hooks together with
+live requests and again after they drain. Check the producer inventory and original entropy source without
 requiring an idle RNG. The network gate protects the NIC only. Use the RNG
 request gate for any mutable entropy state. Repeat the checks and require
 idle queues in `shutdown_preflight` after the native step drain.

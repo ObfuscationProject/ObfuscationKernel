@@ -131,4 +131,12 @@ public:
         return Status::unsupported("distribution has no native UDP TX reaper");
     }
 };
+
+// SDK consumers can reject inherited refusal stubs at build time.
+template <class T>
+concept ShutdownExtension =
+    std::derived_from<T, KernelExtension>
+    && !std::same_as<decltype(&T::shutdown_capability), decltype(&KernelExtension::shutdown_capability)>
+    && !std::same_as<decltype(&T::shutdown_preflight), decltype(&KernelExtension::shutdown_preflight)>
+    && !std::same_as<decltype(&T::shutdown_stop_producers), decltype(&KernelExtension::shutdown_stop_producers)>;
 } // namespace ok

@@ -131,6 +131,22 @@ public:
     bool probe_during_poll{};
 };
 
+class LegacyExtension final : public KernelExtension
+{
+public:
+    Status shutdown_preflight(Kernel&) override
+    {
+        return {};
+    }
+
+    Status shutdown_stop_producers(Kernel&) override
+    {
+        return {};
+    }
+};
+
+static_assert(!ShutdownExtension<LegacyExtension>);
+static_assert(ShutdownExtension<NetworkExtension>);
 NetworkExtension network;
 
 bool entropy_called{};
@@ -963,6 +979,8 @@ void network_halt(Kernel& kernel)
 // closed it. The configured link alone must not refuse the halt.
 void udp_closed(Kernel& kernel)
 {
+    LegacyExtension legacy;
+    CHECK(legacy.shutdown_capability(kernel).code() == StatusCode::unsupported);
     const auto fd = udp_socket(kernel);
     CHECK(kernel.native_udp().active_sockets() == 1);
     CHECK(kernel.posix().close(fd) && kernel.native_udp().active_sockets() == 0);
