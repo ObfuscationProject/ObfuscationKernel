@@ -1012,7 +1012,8 @@ public:
 
     // The lease holder switches the display to one of its modes. Buffers keep
     // their size (present clips to the mode); the holder reads
-    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index.
+    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index and no VBLANK of
+    // an earlier present.
     Status set_mode(SeatPid pid, u32 display, u64 mode, u64 now_ns)
     {
         if (!has_scanout(display))
@@ -1051,19 +1052,18 @@ public:
         {
             slot.mode.refresh_mhz = default_refresh_mhz;
         }
+        // It ends every flip before it, told or not, so the queue has room for it.
         slot.pending_count = 0;
-        if (slot.event_count < slot.events.size())
-        {
-            push_event(
-                slot,
-                {sizeof(ok_display_event),
-                 OK_DISPLAY_EVENT_MODE_CHANGED,
-                 sequence_at(display, now_ns),
-                 now_ns,
-                 static_cast<u32>(mode),
-                 0}
-            );
-        }
+        slot.event_head = slot.event_count = 0;
+        push_event(
+            slot,
+            {sizeof(ok_display_event),
+             OK_DISPLAY_EVENT_MODE_CHANGED,
+             sequence_at(display, now_ns),
+             now_ns,
+             static_cast<u32>(mode),
+             0}
+        );
         return Status::success();
     }
 
