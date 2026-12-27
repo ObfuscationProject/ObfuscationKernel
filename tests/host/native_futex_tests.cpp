@@ -356,7 +356,7 @@ void pressure(Kernel& kernel)
         CHECK(made);
         object = made.value();
     }
-    std::array<memory::ObjectHandle, sched::max_processes> polls{};
+    std::array<memory::ObjectHandle, sched::max_thread_slots> polls{};
     for (auto& p : polls)
     {
         auto object = native::poll_objects.create();
@@ -368,6 +368,13 @@ void pressure(Kernel& kernel)
     std::array<memory::ObjectHandle, sched::max_processes> waits{};
     put(128, 4, 7);
     const auto before = native::futex_objects.accounting();
+    std::array<memory::ObjectHandle, sched::max_thread_slots - sched::max_processes> held{};
+    for (auto& object : held)
+    {
+        const auto extra = native::futex_objects.create();
+        CHECK(extra);
+        object = extra.value();
+    }
     usize index = 0;
     for (usize i = 0; i < groups; ++i)
     {
@@ -408,9 +415,14 @@ void pressure(Kernel& kernel)
         native::release_process(kernel, a.pid);
         CHECK(kernel.scheduler().exit_process(a.pid, 0));
     }
+    for (auto handle : held)
+    {
+        CHECK(native::futex_objects.destroy(handle));
+    }
+    CHECK(native::futex_objects.trim_empty_pages());
     CHECK(!native::futex_objects.accounting().live_objects && !native::futex_objects.accounting().backing_pages);
-    CHECK(native::futex_objects.accounting().allocations - before.allocations == sched::max_processes + 1);
-    CHECK(native::futex_objects.accounting().destructions - before.destructions == sched::max_processes + 1);
+    CHECK(native::futex_objects.accounting().allocations - before.allocations == sched::max_thread_slots + 1);
+    CHECK(native::futex_objects.accounting().destructions - before.destructions == sched::max_thread_slots + 1);
     CHECK(native::page_pool.free_count() == native::futex_object_pages);
     for (auto p : polls)
     {
@@ -461,7 +473,7 @@ int main()
     pressure(kernel);
     CHECK(native::runtime_status());
     std::puts(
-        "PASS hosted private futex: profiles=10 registrations=1024 overflow=ENOMEM destructions=1025 guest=0 "
+        "PASS hosted private futex: profiles=10 registrations=1024 overflow=ENOMEM destructions=8193 guest=0 "
         "hardware_isolation=0 smp=0"
     );
 }

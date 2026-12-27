@@ -409,10 +409,18 @@ ObjectHandle wait(Kernel& kernel, const Owner& owner, usize thread_index)
 
 void pressure_and_cleanup(Kernel& kernel)
 {
+    static_assert(native::child_wait_capacity == sched::max_thread_slots);
+    static_assert(native::pipe_read_capacity == sched::max_thread_slots);
+    static_assert(native::pipe_write_capacity == sched::max_thread_slots);
+    static_assert(native::pty_wait_capacity == sched::max_thread_slots);
+    static_assert(native::native_udp_receive_capacity == sched::max_thread_slots);
+    static_assert(native::LinuxUdpReceiveStore::limit == sched::max_thread_slots);
+    static_assert(native::FutexObjects::capacity >= sched::max_thread_slots);
+    static_assert(sizeof(native::PollObjects) < 2 * sizeof(void*) * sched::max_thread_slots);
     constexpr usize owner_count = 8;
     constexpr usize live = owner_count * sched::max_threads_per_process;
-    static_assert(live < sched::max_processes);
-    static_assert(native::PollObjects::capacity >= sched::max_processes);
+    static_assert(live < sched::max_thread_slots);
+    static_assert(native::PollObjects::capacity >= sched::max_thread_slots);
     std::array<uptr, native::hosted_page_count> users{};
     const auto quota = native::page_pool.user_capacity_count();
     for (usize i = 0; i < quota; ++i)
@@ -429,7 +437,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(baseline.live_objects == 0 && baseline.backing_pages == 0);
     std::array<Owner, owner_count + 1> owners{};
     std::array<ObjectHandle, live> handles{};
-    std::array<ObjectHandle, sched::max_processes - live> held{};
+    std::array<ObjectHandle, sched::max_thread_slots - live> held{};
     for (auto& object : held)
     {
         auto reservation = native::poll_objects.create();
@@ -582,8 +590,8 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(
         native::poll_objects.accounting().backing_pages == 0 && native::poll_objects.accounting().quarantined_pages == 0
     );
-    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == sched::max_processes + 1);
-    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == sched::max_processes + 1);
+    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == sched::max_thread_slots + 1);
+    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == sched::max_thread_slots + 1);
     CHECK(native::page_pool.object_count() == 0 && native::page_pool.user_count() == quota);
     CHECK(native::page_pool.free_count() == native::kernel_reserve_pages && !native::page_pool.allocate());
     CHECK(!native::poll_objects.resolve(resumed));
@@ -617,8 +625,8 @@ int main()
     provider_mapping_and_lifetime();
     pressure_and_cleanup(kernel);
     std::printf(
-        "PASS hosted actual-runtime poll objects: registrations=64 pool_capacity=1024 overflow=ENOMEM resumed=1 "
-        "destructions=1025 user_mapping_object_refused=1 backing_pages=%zu guest=0 hardware_isolation=0 smp=0\n",
+        "PASS hosted actual-runtime poll objects: registrations=64 pool_capacity=8192 overflow=ENOMEM resumed=1 "
+        "destructions=8193 user_mapping_object_refused=1 backing_pages=%zu guest=0 hardware_isolation=0 smp=0\n",
         native::poll_object_pages
     );
 }

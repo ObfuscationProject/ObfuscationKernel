@@ -22,7 +22,7 @@ constexpr usize kernel_object_pages = poll_object_pages + futex_object_pages + p
                                       + pipe_write_object_pages + pty_wait_object_pages + child_wait_object_pages
                                       + native_udp_receive_pages + linux_udp_receive_pages;
 // Only hosted fixtures reserve all object quotas simultaneously.
-constexpr usize hosted_page_count = kernel_object_pages + 1024;
+constexpr usize hosted_page_count = kernel_object_pages + kernel_object_pages / 15 + 1024;
 alignas(
     4096
 ) std::array<std::array<std::byte, hw::page_size>, linker_pool_required ? hosted_page_count : 0> physical_pages;
@@ -265,8 +265,13 @@ Status activate_pool([[maybe_unused]] Kernel* kernel)
         {
             return Status::no_memory("discovered RAM cannot hold the native kernel-object reserve");
         }
-        return page_pool
-            .activate(frames, NativePagePool::Source::qualified_firmware, reserve, frames.free_frames() - reserve);
+        return page_pool.activate(
+            frames,
+            NativePagePool::Source::qualified_firmware,
+            reserve,
+            frames.free_frames() - reserve,
+            true
+        );
     }
 #endif
     const memory::MemoryRegion region{
@@ -317,7 +322,7 @@ Status check_runtime_objects()
         record.pid = static_cast<sched::ProcessId>(count + 1);
         record.fds.back().fd = static_cast<i32>(count + 117);
     }
-    if (result && samples == sched::max_processes)
+    if (result && samples == sched::max_thread_slots)
     {
         auto excess = poll_objects.create();
         if (excess)

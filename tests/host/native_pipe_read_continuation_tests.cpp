@@ -397,8 +397,16 @@ void admission_failure(Kernel& kernel)
 
 void capacity(Kernel& kernel)
 {
-    constexpr usize groups = native::pipe_read_capacity / sched::max_threads_per_process;
-    static_assert(groups * sched::max_threads_per_process == native::pipe_read_capacity);
+    constexpr usize live = memory::KernelEntryStackPool::fixture_slots;
+    constexpr usize groups = live / sched::max_threads_per_process;
+    static_assert(live < native::pipe_read_capacity);
+    std::array<memory::ObjectHandle, native::pipe_read_capacity - live> held{};
+    for (auto& handle : held)
+    {
+        const auto object = native::pipe_read_objects.create();
+        CHECK(object);
+        handle = object.value();
+    }
     std::array<Group, groups> owners{};
     std::array<u16, groups> descriptions{};
     for (usize i = 0; i < groups; ++i)
@@ -426,7 +434,7 @@ void capacity(Kernel& kernel)
     expect(native::pipe_read_objects.accounting().live_objects == native::pipe_read_capacity);
     expect(native::pipe_read_objects.accounting().backing_pages == native::pipe_read_object_pages);
     // Quota admission is tested by a hosted control TCB without a native lease:
-    // every real native lease is already occupied by the 128 blocked readers.
+    // every fixture lease belongs to a blocked reader.
     const auto made = kernel.scheduler().create_user_process(
         "pipe-quota-control",
         kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 8192})
@@ -445,6 +453,10 @@ void capacity(Kernel& kernel)
     expect(!kernel.scheduler().find_thread(pid, pid)->wait_registration.active());
     CHECK(kernel.scheduler().exit_process(pid, 0));
     CHECK(kernel.scheduler().reap_orphans());
+    for (auto handle : held)
+    {
+        CHECK(native::pipe_read_objects.destroy(handle));
+    }
     for (usize i = 0; i < groups; ++i)
     {
         native::release_process(kernel, owners[i].pid);

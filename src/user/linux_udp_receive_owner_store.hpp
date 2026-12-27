@@ -15,10 +15,10 @@ public:
     using Access = LinuxUdpImmediateAccess<Selected>;
     using Admission = LinuxUdpReceiveAdmission<Selected>;
     static constexpr usize capacity = memory::KernelEntryStackPool::capacity;
-    using Layout = memory::ObjectPool<Owner, Provider, 1>;
-    static constexpr usize limit = 256;
+    using Layout = memory::ObjectPool<Owner, Provider, 1, true>;
+    static constexpr usize limit = capacity;
     static constexpr usize pages = (limit + Layout::slots_per_page - 1) / Layout::slots_per_page;
-    using Objects = memory::ObjectPool<Owner, Provider, pages>;
+    using Objects = memory::ObjectPool<Owner, Provider, pages, true>;
 
     struct Member
     {

@@ -135,7 +135,10 @@ The native user runtime also provides a [bounded anonymous VM slice](../qualific
 and [copy-on-write fork](../qualification/NATIVE_COW_FORK.md), with eager fork copies
 behind `--native_cow_fork=n`.
 In kernel builds its page pool draws from the kernel allocator; hosted model
-builds keep a host-backed arena. Its hardware mappings and acceptance tests are
+builds keep a host-backed arena. The firmware pool may use free frames
+beyond the object reserve while the user quota stays fixed. Wait objects,
+their leases and generation numbers share demand-allocated pages. Each
+pool keeps only a pointer index and accounting when empty. Its hardware mappings and acceptance tests are
 distinct from the software VM models.
 
 ## Locks and user-access windows

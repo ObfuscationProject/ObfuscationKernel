@@ -110,7 +110,13 @@ public:
 
     // Shared form: explicit object reserve and user-page quota over an
     // allocator other owners also draw from.
-    Status activate(memory::FrameAllocator& frames, Source source, usize kernel_reserve_pages, usize user_limit_pages)
+    Status activate(
+        memory::FrameAllocator& frames,
+        Source source,
+        usize kernel_reserve_pages,
+        usize user_limit_pages,
+        bool share_unused = false
+    )
     {
         const Guard guard(lock_);
         if (frames_)
@@ -126,6 +132,8 @@ public:
         frames_ = &frames;
         source_ = source;
         kernel_reserve_ = kernel_reserve_pages;
+        // The shared allocator can lend unused user capacity to kernel objects.
+        object_limit_ = share_unused ? frames.total_frames() : kernel_reserve_pages;
         user_limit_ = user_limit_pages;
         return Status::success();
     }
@@ -576,7 +584,7 @@ private:
             return Status::not_initialized("native page pool inactive");
         }
         const bool user = kind == memory::PageKind::native_user;
-        if ((user && user_count_ >= user_limit_) || (!user && object_count_ >= kernel_reserve_))
+        if ((user && user_count_ >= user_limit_) || (!user && object_count_ >= object_limit_))
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
@@ -618,7 +626,7 @@ private:
         {
             return Status::not_initialized("native page pool inactive");
         }
-        if (!pages || pages > kernel_reserve_ - object_count_)
+        if (!pages || pages > object_limit_ - object_count_)
         {
             return pages ? Status::no_memory("native page purpose quota exhausted")
                          : Status::invalid_argument("empty kernel-object run");
@@ -800,7 +808,7 @@ private:
     memory::PhysicalFrame refused_unpin_{};
     usize refuse_unpins_{};
 #endif
-    usize kernel_reserve_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
+    usize kernel_reserve_{}, object_limit_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
     usize pinned_count_{}, pending_count_{}, pending_mount_pages_{}, quarantined_count_{};
     u64 allocations_{}, releases_{};
 };

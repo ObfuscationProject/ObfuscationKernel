@@ -796,10 +796,10 @@ struct PollWait
     bool unaudited{};
 };
 
-using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1>;
+using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1, true>;
 constexpr usize poll_object_pages =
-    (sched::max_processes + PollObjectsLayout::slots_per_page - 1) / PollObjectsLayout::slots_per_page;
-using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages>;
+    (sched::max_thread_slots + PollObjectsLayout::slots_per_page - 1) / PollObjectsLayout::slots_per_page;
+using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages, true>;
 extern PollObjects poll_objects;
 
 // One wait index entry (poll, PTY, child and UDP waits): identities
@@ -927,6 +927,7 @@ struct FutexWait
     // the wait; `bucket` (futex_no_bucket when unlisted) is also loaded by
     // the owner without a lock. A waker never retires the record.
     FutexWait *bucket_prev{}, *bucket_next{};
+    FutexWait* transfer_next{}; // Temporary chain under the bucket pair.
     u32 bucket{futex_no_bucket};
     u64 queue_sequence{};
     sched::WaitTicket ticket{};
@@ -937,10 +938,10 @@ struct FutexWait
 };
 
 SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, const FutexWait& wait);
-using FutexObjectsLayout = memory::ObjectPool<FutexWait, NativePagePool, 1>;
+using FutexObjectsLayout = memory::ObjectPool<FutexWait, NativePagePool, 1, true>;
 constexpr usize futex_object_pages =
-    (sched::max_processes + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
-using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages>;
+    (sched::max_thread_slots + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
+using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages, true>;
 extern FutexObjects futex_objects;
 
 // The futex wait index (spec 3.8): one entry per entry-stack lease slot, so
@@ -1034,11 +1035,11 @@ struct PipeReadWait
 };
 
 SyscallOrigins::PipeBinding pipe_origin_binding(memory::ObjectHandle object, const PipeReadWait& wait);
-constexpr usize pipe_read_capacity = 256;
-using PipeReadObjectsLayout = memory::ObjectPool<PipeReadWait, NativePagePool, 1>;
+constexpr usize pipe_read_capacity = sched::max_thread_slots;
+using PipeReadObjectsLayout = memory::ObjectPool<PipeReadWait, NativePagePool, 1, true>;
 constexpr usize pipe_read_object_pages =
     (pipe_read_capacity + PipeReadObjectsLayout::slots_per_page - 1) / PipeReadObjectsLayout::slots_per_page;
-using PipeReadObjects = memory::ObjectPool<PipeReadWait, NativePagePool, pipe_read_object_pages>;
+using PipeReadObjects = memory::ObjectPool<PipeReadWait, NativePagePool, pipe_read_object_pages, true>;
 extern PipeReadObjects pipe_read_objects;
 
 // A waker sees only the scheduler ticket. The running owner or its
@@ -1097,11 +1098,11 @@ struct PipeWriteWait : IoOwner
 };
 
 SyscallOrigins::PipeWriteBinding pipe_write_origin_binding(memory::ObjectHandle object, const PipeWriteWait& wait);
-constexpr usize pipe_write_capacity = 256;
-using PipeWriteObjectsLayout = memory::ObjectPool<PipeWriteWait, NativePagePool, 1>;
+constexpr usize pipe_write_capacity = sched::max_thread_slots;
+using PipeWriteObjectsLayout = memory::ObjectPool<PipeWriteWait, NativePagePool, 1, true>;
 constexpr usize pipe_write_object_pages =
     (pipe_write_capacity + PipeWriteObjectsLayout::slots_per_page - 1) / PipeWriteObjectsLayout::slots_per_page;
-using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages>;
+using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages, true>;
 extern PipeWriteObjects pipe_write_objects;
 static_assert(pipe_write_capacity == pipe_read_capacity);
 
@@ -1150,11 +1151,11 @@ struct PtyWait : IoOwner
 bool pty_write_ready(Kernel& kernel, const PtyWait& wait);
 SyscallOrigins::PtyReadBinding pty_read_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
 SyscallOrigins::PtyWriteBinding pty_write_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
-constexpr usize pty_wait_capacity = 256;
-using PtyWaitObjectsLayout = memory::ObjectPool<PtyWait, NativePagePool, 1>;
+constexpr usize pty_wait_capacity = sched::max_thread_slots;
+using PtyWaitObjectsLayout = memory::ObjectPool<PtyWait, NativePagePool, 1, true>;
 constexpr usize pty_wait_object_pages =
     (pty_wait_capacity + PtyWaitObjectsLayout::slots_per_page - 1) / PtyWaitObjectsLayout::slots_per_page;
-using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages>;
+using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages, true>;
 extern PtyWaitObjects pty_wait_objects;
 extern memory::LeaseTable<PollWaitIndex> pty_waits;
 
@@ -1168,11 +1169,11 @@ struct ChildWait
 };
 
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait& wait);
-constexpr usize child_wait_capacity = 256;
-using ChildWaitObjectsLayout = memory::ObjectPool<ChildWait, NativePagePool, 1>;
+constexpr usize child_wait_capacity = sched::max_thread_slots;
+using ChildWaitObjectsLayout = memory::ObjectPool<ChildWait, NativePagePool, 1, true>;
 constexpr usize child_wait_object_pages =
     (child_wait_capacity + ChildWaitObjectsLayout::slots_per_page - 1) / ChildWaitObjectsLayout::slots_per_page;
-using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages>;
+using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages, true>;
 extern ChildWaitObjects child_wait_objects;
 extern memory::LeaseTable<PollWaitIndex> child_waits;
 enum class NativeUdpOwnerPhase : u8
@@ -1211,11 +1212,12 @@ struct NativeUdpReceiveWait
     }
 };
 
-constexpr usize native_udp_receive_capacity = 256;
-using NativeUdpReceiveLayout = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, 1>;
+constexpr usize native_udp_receive_capacity = sched::max_thread_slots;
+using NativeUdpReceiveLayout = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, 1, true>;
 constexpr usize native_udp_receive_pages =
     (native_udp_receive_capacity + NativeUdpReceiveLayout::slots_per_page - 1) / NativeUdpReceiveLayout::slots_per_page;
-using NativeUdpReceiveObjects = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages>;
+using NativeUdpReceiveObjects =
+    memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages, true>;
 extern NativeUdpReceiveObjects native_udp_receive_objects;
 extern memory::LeaseTable<PollWaitIndex> native_udp_receive_waits;
 using LinuxUdpReceiveWait = LinuxUdpReceiveOwner<lu::configured_native_profile()>;

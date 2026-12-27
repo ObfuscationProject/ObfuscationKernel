@@ -15,7 +15,7 @@ struct ObjectPoolTestAccess
     template <typename Pool>
     static void short_release_lease(Pool& pool, ObjectHandle object)
     {
-        auto& lease = pool.pages_[object.page_slot].lease;
+        auto& lease = pool.page_at(object.page_slot)->lease;
         lease.bytes = {lease.bytes.data(), lease.bytes.size() - 1};
     }
 };

@@ -530,8 +530,10 @@ real UID change moves the charge. A refused fork reports `would_block`.
 Administrative creation and UID changes can cross the configured limit.
 These charges are independent of descriptor and mapping limits.
 
-Poll and futex pools each admit up to 1,024 waiters, subject to available
-pages. The bounded wait hash still sends excess links to timed retry.
+Each pipe direction, child wait, PTY, native and Linux UDP receive, poll
+and futex pool admits 8,192 objects, subject to physical memory. Futex
+requeue chains candidates under the bucket locks, so the exported 1,024
+waiter guarantee does not cap the number of live waits or transfers. The bounded wait hash still sends excess links to timed retry.
 The hosted `test_native_wait_ownership.py --storage` model supplies 64 MiB
 of frame storage and exercises admission, refusal, cleanup and reuse.
 Firmware reservations and other consumers reduce the space available
