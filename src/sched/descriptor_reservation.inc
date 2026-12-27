@@ -42,7 +42,7 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
             if (!resources.files.contains(candidate)) { fd = candidate; break; }
         if (fd >= 0)
         {
-            resources.files.entry(fd)->reservation = token.value();
+            resources.files.replace(fd, {.reservation = token.value()});
             ++resources.prepared_descriptor_operations;
         }
     }
@@ -81,7 +81,7 @@ Status SchedulerState::cancel_descriptor_reservation(DescriptorReservation &oper
     auto &resources = find(operation.pid_)->resources();
     {
         const FilesGuard files(resources.files_lock.lock());
-        *resources.files.entry(operation.fd_) = {};
+        resources.files.replace(operation.fd_, {});
         --resources.prepared_descriptor_operations;
         const OfdGuard table(ofd_table_);
         *open_description(operation.description_) = {};

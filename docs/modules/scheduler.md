@@ -104,10 +104,12 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
   `publish_slot` and `release_slot`, which the task-table model drives as
   well). A free slot that still counts a pin is never claimed; it counts
-  `pin_asserts`. `find(pid)` scans the 64 pid words under the kernel lock
-  or the task table (`check_lookup`); any other caller uses `pin(pid)`. `processes()` is a range over the
-  [live, zombie] slots in slot order, and the `SchedulerPolicy` concept takes
-  that range.
+  `pin_asserts`. Two atomic 32-bit words index occupied slots. Publication
+  sets the bit before exposing the pid. Freeing clears it after the last pin.
+  Lookups and policy walks visit the set bits in slot order and recheck the
+  slot identity or lifecycle. `find(pid)` requires the kernel lock or the
+  task table (`check_lookup`). Other callers use `pin(pid)`. The
+  `SchedulerPolicy` concept takes the [live, zombie] range from `processes()`.
 - `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
   marks the slot reaped and frees it at once when no pin is held; otherwise
   the last unpin frees it. A reaped slot is invisible to lookups but keeps

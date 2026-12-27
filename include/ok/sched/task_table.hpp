@@ -8,6 +8,7 @@
 
 #include "ok/core/types.hpp"
 #include "ok/sched/run_queue.hpp"
+#include "ok/sched/slot_indices.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -123,6 +124,9 @@ struct BasicProcessSlot
     std::atomic<u32> run_flags{0};
     std::atomic<u32> affinity{0xffff};
     u32 pins{};
+    // Bound before publication. A reaped slot stays indexed through its last pin.
+    std::atomic<u32>* occupied_word{};
+    u32 occupied_bit{};
     // Under the task lock: the group transition in progress and the thread
     // that claimed it, and the status of a pending exit (RunFlag::pending_exit).
     GroupTransition transition{GroupTransition::none};
@@ -291,6 +295,10 @@ public:
     {
         slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::free), std::memory_order_release);
         slot.pid.store(0, std::memory_order_release);
+        if (slot.occupied_word)
+        {
+            slot.occupied_word->fetch_and(~slot.occupied_bit, std::memory_order_release);
+        }
     }
 
 private:
@@ -347,6 +355,10 @@ void publish_slot(Slot& slot, u64 id)
     {
         smp::count_check(smp::KernelCheck::pin, "published process slot not an unpinned embryo");
     }
+    if (slot.occupied_word)
+    {
+        slot.occupied_word->fetch_or(slot.occupied_bit, std::memory_order_release);
+    }
     slot.pid.store(static_cast<u32>(id), std::memory_order_release);
     slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live), std::memory_order_release);
 }
@@ -371,8 +383,14 @@ class BasicProcessRange final
 {
 public:
     constexpr BasicProcessRange(Slot* slots, usize count)
+        : BasicProcessRange(slots, count, SlotIndices{count < 64 ? (u64{1} << count) - 1 : ~u64{}})
+    {
+    }
+
+    constexpr BasicProcessRange(Slot* slots, usize count, SlotIndices indices)
         : slots_(slots)
         , count_(count)
+        , indices_(indices)
     {
     }
 
@@ -382,6 +400,7 @@ public:
     constexpr BasicProcessRange(const BasicProcessRange<OtherSlot, OtherPcb>& other)
         : slots_(other.slot_data())
         , count_(other.slot_count())
+        , indices_(other.indices())
     {
     }
 
@@ -395,6 +414,11 @@ public:
         return count_;
     }
 
+    [[nodiscard]] constexpr SlotIndices indices() const
+    {
+        return indices_;
+    }
+
     class Iterator
     {
     public:
@@ -402,26 +426,26 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Slot* slot, Slot* end)
+        Iterator(Slot* slot, SlotIndices indices)
             : slot_(slot)
-            , end_(end)
+            , remaining_(indices)
         {
             skip();
         }
 
         Pcb& operator*() const
         {
-            return slot_->pcb;
+            return slot_[*remaining_].pcb;
         }
 
         Pcb* operator->() const
         {
-            return &slot_->pcb;
+            return &slot_[*remaining_].pcb;
         }
 
         Iterator& operator++()
         {
-            ++slot_;
+            ++remaining_;
             skip();
             return *this;
         }
@@ -435,30 +459,30 @@ public:
 
         bool operator==(const Iterator& other) const
         {
-            return slot_ == other.slot_;
+            return slot_ == other.slot_ && remaining_ == other.remaining_;
         }
 
     private:
         void skip()
         {
-            while (slot_ != end_ && !slot_->visible())
+            while (remaining_ != remaining_.end() && !slot_[*remaining_].visible())
             {
-                ++slot_;
+                ++remaining_;
             }
         }
 
         Slot* slot_{};
-        Slot* end_{};
+        SlotIndices remaining_{};
     };
 
     [[nodiscard]] Iterator begin() const
     {
-        return {slots_, slots_ + count_};
+        return {slots_, indices_};
     }
 
     [[nodiscard]] Iterator end() const
     {
-        return {slots_ + count_, slots_ + count_};
+        return {slots_, SlotIndices{}};
     }
 
     // Slot positions for policies that resume after a given process.
@@ -475,7 +499,7 @@ public:
     [[nodiscard]] usize size() const
     {
         usize visible = 0;
-        for (usize i = 0; i < count_; ++i)
+        for (auto i : indices_)
         {
             visible += slots_[i].visible();
         }
@@ -490,6 +514,7 @@ public:
 private:
     Slot* slots_;
     usize count_;
+    SlotIndices indices_;
 };
 
 // A range over a fixed TCB array that yields the slots whose state passes

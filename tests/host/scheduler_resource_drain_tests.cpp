@@ -192,7 +192,7 @@ void invalid_description_does_not_skip_other_owners()
         [](Fixture& f)
         {
             auto& r = f.scheduler.boot_resources();
-            *r.files.entry(3) = {.used = true, .description = sched::invalid_description};
+            CHECK(r.files.open_slot(3));
             const auto second = f.bind(r, 4, f.second, 82);
             r.cwd_mount_id = 83;
             CHECK(f.scheduler.drain_resources(r).code() == StatusCode::bad_descriptor);

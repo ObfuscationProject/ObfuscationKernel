@@ -93,7 +93,10 @@ bool SchedulerState::process_group_orphaned(ProcessId group, ProcessId ignored) 
 u16 SchedulerState::stopped_processes() const
 {
     u16 stopped = 0;
-    for (const auto &slot : slots_) stopped += slot.visible() && slot.flagged(RunFlag::stopped);
+    for (auto index : occupied_slots())
+    {
+        stopped += slots_[index].visible() && slots_[index].flagged(RunFlag::stopped);
+    }
     return stopped;
 }
 bool SchedulerState::process_group_has_stopped(ProcessId group) const

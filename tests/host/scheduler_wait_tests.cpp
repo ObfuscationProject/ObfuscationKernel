@@ -787,8 +787,94 @@ void test_exiting_slice()
     CHECK(f.scheduler.process_cpu_ns(process) == 90);
 }
 
+usize visits(SlotIndices indices)
+{
+    usize count = 0;
+    for ([[maybe_unused]] auto i : indices)
+    {
+        ++count;
+    }
+    return count;
+}
+
+void test_resource_visits()
+{
+    for (usize n : {3, 16, 64})
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto pid = f.create();
+        auto& r = s.find(pid)->resources();
+        for (usize i = 3; i < n; ++i)
+        {
+            CHECK(s.install_descriptor(r, i, 1));
+        }
+        CHECK(r.files.open_count() == n && visits(r.files.occupied()) == n);
+        auto* open = s.open_description(1);
+        const auto refs = open->references;
+        const auto drains = s.resource_drain_report().operations;
+        if (n > 3)
+        {
+            open->references = ~usize{0} - 1;
+            const auto failed = s.fork_process(pid);
+            CHECK(!failed && failed.status().code() == StatusCode::overflow);
+            CHECK(open->references == ~usize{0} - 1 && s.created_processes() == 1);
+            CHECK(visits(s.processes().indices()) == 1 && s.find(pid)->children().empty());
+            open->references = refs;
+        }
+        const auto child = s.fork_process(pid);
+        CHECK(child && open->references == refs + n - 2);
+        CHECK(s.resource_drain_report().operations == drains);
+        CHECK(visits(s.processes().indices()) == 2);
+        auto& copy = s.find(child.value())->resources();
+        CHECK(visits(copy.files.occupied()) == n);
+        CHECK(s.close_on_exec_descriptors(copy));
+        CHECK(s.exit_process(child.value(), 0));
+        CHECK(visits(copy.files.occupied()) == 0);
+        CHECK(s.wait_process(pid, child.value()) && open->references == refs);
+        CHECK(!s.slot_of(child.value()) && visits(s.processes().indices()) == 1);
+    }
+}
+
+void test_sparse_slots()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    for (usize i = 1; i < max_processes; ++i)
+    {
+        const auto old = f.create();
+        CHECK(s.exit_process(old, 0) && s.reap_process(old));
+    }
+    const auto pid = f.create();
+    CHECK(s.slot_of(pid) == max_processes - 1 && visits(s.processes().indices()) == 1);
+    RoundRobinPolicy policy;
+    const auto pick = policy.pick_next(s.processes(), pid, 0);
+    CHECK(pick && pick.value() == pid);
+    auto& r = s.find(pid)->resources();
+    auto slot = s.reserve_descriptor_slot(r, 63);
+    CHECK(slot && slot.value().fd == 63);
+    CHECK(visits(r.files.occupied()) == 4 && r.files.open_count() == 3);
+    const auto failed = s.fork_process(pid);
+    CHECK(!failed && failed.status().code() == StatusCode::busy);
+    s.cancel_descriptor_slot(r, slot.value());
+    CHECK(visits(r.files.occupied()) == 3);
+    CHECK(s.install_descriptor(r, 63, 1, true));
+    const auto child = s.fork_process(pid);
+    CHECK(child && visits(s.processes().indices()) == 2);
+    auto& copy = s.find(child.value())->resources();
+    CHECK(copy.files.contains(63) && s.close_on_exec_descriptors(copy));
+    CHECK(!copy.files.contains(63) && r.files.contains(63) && visits(copy.files.occupied()) == 3);
+    auto held = s.pin(child.value());
+    CHECK(held && s.exit_process(child.value(), 0) && s.wait_process(pid, child.value()));
+    CHECK(s.process_count() == 1 && visits(s.processes().indices()) == 2);
+    held.release();
+    CHECK(visits(s.processes().indices()) == 1 && s.find(pid));
+}
+
 int main()
 {
+    test_resource_visits();
+    test_sparse_slots();
     test_exiting_slice();
     test_lock_admission();
     test_queue_path_transitions();

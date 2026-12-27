@@ -464,7 +464,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                     break;
                 }
                 ++held->references;
-                target->reservation = operation.token_;
+                resources.files.replace(number, {.reservation = operation.token_});
                 operation.fds_[operation.held_count_] = number;
                 operation.held_[operation.held_count_++] = id;
             }
@@ -487,7 +487,7 @@ void SchedulerState::cancel_unix_receive(UnixReceive& operation)
             auto* slot = resources.files.entry(operation.fds_[index]);
             if (slot && slot->reservation == operation.token_)
             {
-                *slot = {};
+                resources.files.replace(operation.fds_[index], {});
             }
         }
         --resources.unix_receive_operations;

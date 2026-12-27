@@ -785,7 +785,7 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(
     ++listener_open->references;
     ++child_open->references;
     endpoint->accept_token = token;
-    resources.files.entry(fd)->reservation = token;
+    resources.files.replace(fd, {.reservation = token});
     ++resources.unix_receive_operations;
     ++active_unix_receives_;
     return UnixAccept{
@@ -812,7 +812,7 @@ void SchedulerState::cancel_unix_accept(UnixAccept& operation)
         auto* slot = resources.files.entry(operation.fd_);
         if (slot && !slot->used && slot->reservation == operation.token_)
         {
-            *slot = {};
+            resources.files.replace(operation.fd_, {});
         }
         const OfdGuard table(ofd_table_);
         if (auto* endpoint = unix_endpoint(listener);

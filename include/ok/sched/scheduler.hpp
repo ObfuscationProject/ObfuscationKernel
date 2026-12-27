@@ -2215,7 +2215,7 @@ public:
     }
 
     [[nodiscard]] usize background_process_count() const;
-    // The [live, zombie] process `pid`: a scan of the 64 slot pid words.
+    // The [live, zombie] process `pid`: a scan of occupied slot pid words.
     // Kernel lock held; the PCB is unpinned, so a caller without the kernel
     // lock uses pin() instead. The caller's own process (the one this CPU's
     // slot names) needs no lock: its CPU-slot pin keeps it (spec 3.2 (b)), so
@@ -2231,13 +2231,13 @@ public:
     [[nodiscard]] ProcessRange processes()
     {
         check_lookup("SchedulerState::processes");
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     [[nodiscard]] ConstProcessRange processes() const
     {
         check_lookup("SchedulerState::processes");
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     // Lock-free slot tests (spec 3.2): the visible process named `pid`, and
@@ -2299,12 +2299,12 @@ private:
     // processes() without the kernel-lock check, for the scheduler's own walks.
     [[nodiscard]] ProcessRange process_range()
     {
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     [[nodiscard]] ConstProcessRange process_range() const
     {
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     // The [live, zombie] slot holding `pid`; null otherwise. Only a pin or
@@ -2373,7 +2373,13 @@ private:
     }
 
     [[nodiscard]] bool eligible_on(ThreadHandle handle, smp::CpuId queue, smp::CpuId cpu) const;
-    Result<ProcessId> create_process_with_pid(ProcessId pid, std::string_view name, arch::CpuContext initial_context);
+    Result<ProcessId> create_process_with_pid(
+        ProcessId pid,
+        std::string_view name,
+        arch::CpuContext initial_context,
+        ProcessResources* parent = nullptr
+    );
+    Status inherit_descriptors(ProcessResources& parent, FileDescriptorTable& child);
     [[nodiscard]] Result<ThreadId> pick_next_thread(ProcessControlBlock& process, ThreadId current, smp::CpuId cpu);
     [[nodiscard]] u16 configured_cpu_mask() const;
 
@@ -2564,6 +2570,16 @@ private:
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
     TaskTableLock task_table_{};
+    static_assert(max_processes == 64);
+    std::array<std::atomic<u32>, 2> occupied_{};
+
+    [[nodiscard]] SlotIndices occupied_slots() const
+    {
+        return SlotIndices{
+            occupied_[0].load(std::memory_order_acquire) | (u64{occupied_[1].load(std::memory_order_acquire)} << 32)
+        };
+    }
+
     std::array<ProcessSlot, max_processes> slots_{};
     usize next_slot_{};
     friend struct SchedulerIdentityTestAccess;

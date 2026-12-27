@@ -8,6 +8,7 @@
 #include "ok/sched/desktop_objects.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
+#include "ok/sched/slot_indices.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/user/native_mapping_pages.hpp"
 #include "ok/user/native_shared_file_handle.hpp"
@@ -246,6 +247,11 @@ public:
     [[nodiscard]] bool contains(FdLike fd) const;
     [[nodiscard]] usize open_count() const;
 
+    [[nodiscard]] SlotIndices occupied() const
+    {
+        return SlotIndices{occupied_};
+    }
+
     [[nodiscard]] FileDescriptor* entry(FdLike fd)
     {
         return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
@@ -267,6 +273,25 @@ public:
     }
 
 private:
+    friend class SchedulerState;
+
+    // A reservation occupies its number until publication or cancellation.
+    void replace(FdLike fd, FileDescriptor value)
+    {
+        entries_[fd] = value;
+        const auto bit = u64{1} << fd;
+        if (value.used || value.reservation)
+        {
+            occupied_ |= bit;
+        }
+        else
+        {
+            occupied_ &= ~bit;
+        }
+    }
+
+    static_assert(max_process_fds == 64);
+    u64 occupied_{};
     std::array<FileDescriptor, max_process_fds> entries_{};
 };
 
