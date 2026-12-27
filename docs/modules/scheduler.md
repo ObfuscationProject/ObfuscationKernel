@@ -37,7 +37,10 @@ accounting is owned by the scheduler rather than by `top`: idle and passive
 kernel daemon records are sampled for scheduling state but are not counted as
 busy work. `cpu_stats(cpu)`, `cpu_usage_percent(cpu)`, and
 `process_usage_percent(pid)` provide the fixed-capacity accounting used by the
-kernel task manager.
+kernel task manager. `cpu_stats(cpu)` reads the PID, TID and dispatch counters
+from one sequence-protected sample. Leaving a CPU clears both IDs and keeps
+its counters. When a worker execs, the sample switches to the leader's
+TID without counting another dispatch.
 
 Subsystems that need to create schedulable work should enter through
 `Scheduler::spawn(ScheduleRequest)`. The request applies the process name,

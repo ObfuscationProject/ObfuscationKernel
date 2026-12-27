@@ -1722,6 +1722,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     if (!in_table(*process))
     {
         auto times = current.times.read();
+        times.current = {};
         times.since_ns = 0;
         current.times.write(times);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
@@ -1738,6 +1739,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
         const auto now = accounting_now();
         const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
         slot.pcb.cpu_ns_ += ran;
+        times.current = {};
         times.since_ns = 0;
         times.busy_ns += ran;
         current.times.write(times);
@@ -1855,7 +1857,8 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
-    current.times.dispatch(account_cpu, accounting_now());
+    static_assert(max_task_id <= ~u32{0}); // One word per identity in CpuTimes.
+    current.times.dispatch(account_cpu, accounting_now(), {current.pid, current.tid});
 }
 
 void SchedulerState::install_thread(
@@ -2089,7 +2092,8 @@ ProcessId SchedulerState::current_pid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].pid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.pid : slot.times.read().current.pid;
 }
 
 ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
@@ -2098,7 +2102,8 @@ ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].tid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.tid : slot.times.read().current.tid;
 }
 
 // The caller's own process and thread: the ones this CPU's slot names, valid
@@ -2314,7 +2319,7 @@ CpuSchedulingStats SchedulerState::cpu_stats(smp::CpuId cpu) const
     }
     const auto& slot = cpu_slots_[cpu];
     const auto times = slot.times.read();
-    return {times.dispatches, times.busy_dispatches, slot.pid, slot.tid};
+    return {times.dispatches, times.busy_dispatches, times.current.pid, times.current.tid};
 }
 
 u64 SchedulerState::total_dispatches() const
@@ -3158,6 +3163,9 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         set_on_cpu_locked(slot, thread, cpu);
         current.tid = thread.tid;
         current.thread = &thread;
+        auto times = current.times.read();
+        times.current.tid = thread.tid;
+        current.times.write(times);
     }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
