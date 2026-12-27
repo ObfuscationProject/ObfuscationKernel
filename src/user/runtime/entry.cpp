@@ -1648,6 +1648,10 @@ Status start(Kernel& kernel, fs::BootArchive archive)
             return status;
         }
     }
+    if (auto status = kernel.vfs().mount_shm(); !status)
+    {
+        return status;
+    }
     if (ok_boot_entropy != nullptr)
     {
         if (auto status = ok_boot_entropy(kernel.posix()); !status.ok())
@@ -1670,6 +1674,7 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     {
         return status;
     }
+    kernel.scheduler().bind_pipe_pages(page_pool);
     if (auto status = shared_files.bind(page_pool); !status)
     {
         return status;
@@ -2130,15 +2135,18 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
 #endif
 }
 
-// A UNIX socket call parked (unix_pathname_wait.hpp): binds the wait to the
-// call's restart origin, so that a signal ends it with EINTR or restarts it
+// A UNIX socket or file lock wait uses the same restart origin as a module.
+// With a restart origin a signal ends it with EINTR or restarts it
 // under SA_RESTART as it does a module's file call. Without an origin the wait
 // stays uninterruptible; a kill ends it.
-void bind_unix_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
 {
+    const bool lock_wait = thread.wait_reason == sched::ThreadWaitReason::device_read
+                           && ((thread.wait_key >> 56) == 0x46 || (thread.wait_key >> 56) == 0x49);
     if (process.resources().personality != Personality::linux || !thread.wait_registration.active()
-        || linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
-               == lu::UnixPathCall::none)
+        || (!lock_wait
+            && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
+                   == lu::UnixPathCall::none))
     {
         return;
     }
@@ -2959,9 +2967,9 @@ i64 free_call(
     if (linux)
     {
         const auto result = linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
-        if (!complete && route.family == smp::KernelFamily::unix_socket)
+        if (!complete && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd))
         {
-            bind_unix_wait(kernel, process, thread);
+            bind_descriptor_wait(kernel, process, thread);
         }
         return result;
     }
@@ -3754,7 +3762,7 @@ bool step(Kernel& kernel)
                     }
                     if (!complete)
                     {
-                        bind_unix_wait(kernel, *process, *running);
+                        bind_descriptor_wait(kernel, *process, *running);
                     }
                 }
                 else if (syscall_origins.has_tcp_immediate(*running) || tcp_immediate_frame(kernel, *process, *running))
@@ -3933,6 +3941,11 @@ bool step(Kernel& kernel)
         }
 #endif
         auto* resumed = route.free ? running : kernel.scheduler().find_thread(chosen.pid, chosen.tid);
+        if (!route.free && after && resumed && resumed->native_active && !complete
+            && resumed->wait_reason == sched::ThreadWaitReason::device_read)
+        {
+            bind_descriptor_wait(kernel, *after, *resumed);
+        }
         if (after && resumed && resumed->native_active && complete)
         {
             auto& current = *resumed;

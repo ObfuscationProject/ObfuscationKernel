@@ -154,3 +154,19 @@ provide the distribution's mounted writable root.
 validates the superblock and reads raw blocks from an image span or block
 device; inode traversal and writable VFS nodes are implemented by
 `Ext4FileSystem`, not by this older reader.
+
+## Shared memory directory
+
+After the boot filesystem selects the root, the kernel mounts an owned RAM
+filesystem at `/dev/shm`, mode 01777, owned by root. Devfs provides an
+empty mount point. A bare RAM root creates the directory on demand. The
+kernel detaches the mount after draining process resources on shutdown.
+
+The mount can use 16 of the 48 RAM payload buffers, each 4096 bytes.
+Metadata reports a fixed epoch, as devfs does.
+Creation reserves one buffer per regular file even at zero length. Other
+RAM users can exhaust the common pool first. Statfs limits free blocks
+accordingly. Unlink keeps an open file charged until the last reference
+goes away. This provides the namespace for shm_open and shm_unlink.
+[Writable shared mappings](memory.md#linux-file-mappings) of those files
+still need a page-backed provider.

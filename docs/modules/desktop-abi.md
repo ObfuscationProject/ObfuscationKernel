@@ -122,7 +122,7 @@ uses the temporary mask of `epoll_pwait` where supported.
 - A memfd shrink that would drop a page some mapping or pin still holds is
   refused with `EBUSY` (Linux would allow it and deliver SIGBUS later; there is
   no file-fault path).
-- Flagged `sendto`/`recvfrom` move at most a pipe's capacity per call;
+- Flagged `sendto`/`recvfrom` move at most 4096 bytes per call;
   `MSG_WAITALL` returns once some data is there rather than all of it.
 - The legacy `socketcall` forms of `sendto`/`recvfrom` on AF_UNIX sockets.
 
@@ -171,3 +171,23 @@ and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
 grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
 89 had raised it from 16 to 64). No new bump:
 both branches merge as 90. UAPI stays 0.17.0.
+
+## Advisory file locks
+
+A flock conversion drops the old lock before competing for the new one.
+A failed nonblocking upgrade therefore releases its shared lock. Duplicates
+and forked descriptors share the same flock owner.
+
+Linux fcntl record locks use process ownership and a separate table of
+128 byte ranges and 128 wait registrations. F_GETLK returns the first
+conflict with its PID or F_UNLCK. A zero length covers the rest of the file.
+A negative length covers the preceding bytes. F_SETLK reports EAGAIN on
+conflict. F_SETLKW checks the graph of pending requests against all
+conflicting owners for EDEADLK before parking. Exhaustion returns ENOLCK.
+Splits and replacements commit together under `ofd_table`. Closing any
+descriptor for that file releases the process's record locks, including on
+dup replacement, exec close and exit. Fork does not copy record locks.
+
+Both blocking lock calls use the descriptor wait restart binding for EINTR
+and SA_RESTART. The guest must exercise handler delivery and retry. See
+[UNIX streams](../abi/linux-unix-pathname.md) for socket options and shutdown.

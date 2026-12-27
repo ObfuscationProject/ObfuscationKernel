@@ -125,3 +125,18 @@ value and gets `EINVAL` for another one, so no program is told of a bound that
 does not exist. The pid of `prlimit64` is 0, the caller's, or
 one of its threads'; another process's is `ESRCH`.
 
+## CPU accounting
+
+Linux getrusage selects the process, the calling thread or reaped children.
+The process keeps the time of threads that have exited. Successful reap adds
+the child's own time and its reaped descendants once. Wait4 and the RV32
+waitid path can copy that usage to a target rusage. A WNOHANG call without a
+report leaves the usage buffer alone. The record contains two timevals in
+target longs. Non-CPU fields are zero. Times reports user and system ticks
+for self and children at 100 Hz and returns monotonic elapsed ticks.
+
+CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
+in the caller's timespec layout. The [scheduler](scheduler.md) measures
+CPU residency and tracks user entry separately. Parked time is excluded.
+The hosted model advances an injected clock through real scheduler switches.
+Trap timing and concurrent CPU readings need guest checks.

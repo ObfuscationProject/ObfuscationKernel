@@ -208,3 +208,22 @@ qualify user mappings or DMA. The shared freestanding checks are also reached by
 `test_memory` through `kernel_main` in debug builds and `xmake qemu-test`. These
 are allocator bookkeeping checks even when run in QEMU; they do not establish
 real RAM discovery, hardware mappings or process isolation.
+
+## Linux file mappings
+
+The mmap and mmap2 adapters accept MAP_NORESERVE and discard the hint.
+The kernel has no swap reservation to waive. All other flag checks and
+resource limits still apply.
+
+Writable MAP_SHARED on ordinary files remains unsupported. A private
+snapshot cannot propagate changes to other mappings or descriptor reads.
+The provider needs a cache keyed by inode identity and page offset with
+pinnable frames shared by reads, writes and every mapping. The current
+RAM file buffers and ext4 cache do not offer that mapping contract.
+Mappings need references across fork, close and unlink. Write faults or
+hardware dirty tracking must feed writeback and msync. Truncation needs
+reverse mapping, translation invalidation on every CPU using the address
+space, zeroing the last partial page and SIGBUS beyond EOF. Reclaim must
+wait for invalidation and the last pin. Provider I/O must run outside the
+page and translation spin locks. Existing shared memfd mappings retain
+their own backing.

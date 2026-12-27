@@ -46,6 +46,7 @@ inline constexpr usize directory_listing_capacity = 32;
 inline constexpr usize max_ram_nodes = 512;
 inline constexpr usize max_ram_link_entries = 64;
 inline constexpr usize max_ram_file_buffers = 48;
+inline constexpr usize max_shm_buffers = 16;
 // Nodes the boot archive must leave for the running system: sockets, runtime
 // directories, module mounts and boot-time files. A larger archive is refused
 // at boot instead of starving userland later.
@@ -730,6 +731,7 @@ private:
     FixedString<max_path_segment> name_{};
     Metadata metadata_{};
     FileBuffer* data_{nullptr};
+    bool shm_{};
     std::span<const std::byte> readonly_data_{};
     bool readonly_{false};
     Child entry_{};
@@ -778,6 +780,8 @@ public:
         u32 uid = default_uid,
         u32 gid = default_gid
     );
+    Status mount_shm();
+    Status detach_shm();
     // Check the exact attached owner inventory without callbacks or effects.
     // This snapshot grants no admission barrier, owner drain or seal proof;
     // callers must recheck after closing producers and before consuming mounts.
@@ -1074,8 +1078,9 @@ private:
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);
     [[nodiscard]] Node* lookup_unlocked(std::string_view path, usize* mount_id = nullptr);
-    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false);
-    [[nodiscard]] FilesystemStatistics ram_statistics() const;
+    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false, bool shm = false);
+    [[nodiscard]] FilesystemStatistics ram_statistics(bool shm) const;
+    usize shm_buffers() const;
     [[nodiscard]] FileBuffer* allocate_file_buffer(NodeType type);
     void release_file_buffer(FileBuffer* buffer);
     [[nodiscard]] Node* parent_for(std::string_view path, FixedString<name_capacity>& leaf, usize* mount_id = nullptr);
@@ -1134,6 +1139,7 @@ private:
     // Mount fallbacks run while RAM nodes, provider-facing locks and admission
     // bookkeeping still exist. External provider storage must outlive the VFS.
     std::array<Mount, 8> mounts_{};
+    VfsMountHandle shm_mount_{};
 };
 
 } // namespace ok::fs

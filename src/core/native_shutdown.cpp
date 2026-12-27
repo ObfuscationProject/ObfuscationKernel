@@ -108,7 +108,11 @@ public:
         {
             return status;
         }
-        return kernel->vfs().shutdown_reference_status();
+        if (auto status = kernel->vfs().shutdown_reference_status(); !status)
+        {
+            return status;
+        }
+        return kernel->vfs().detach_shm();
     }
 
     Status seal_storage()

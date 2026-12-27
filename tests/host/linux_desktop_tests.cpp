@@ -391,6 +391,20 @@ int main()
         "PASS hosted Linux eventfd: flags, counter sum, overflow, semaphore, epoll readiness, park and wake, close"
     );
 
+    {
+        hw::UserFrame frame{};
+        frame.registers[14] = 9; // mmap
+        frame.registers[10] = 4096;
+        frame.registers[5] = 0x4022;
+        frame.registers[7] = ~uptr{0};
+        bool complete = true;
+        auto mapped = [](hw::Syscall request, bool&) -> i64
+        {
+            CHECK(request.number == OK_SYS_MMAP && request.arguments[3] == (OK_MAP_PRIVATE | OK_MAP_ANONYMOUS));
+            return 4096;
+        };
+        CHECK(user::linux_bootstrap::dispatch<lu::Profile::x86_64>(kernel, pid, frame, complete, mapped) == 4096);
+    }
     // flock over the two ends of one pipe (one file, two open descriptions).
     auto locks = kernel.posix().pipe(posix::o_NONBLOCK);
     CHECK(locks);
@@ -402,6 +416,7 @@ int main()
     CHECK(linux_call(D::flock, end0, D::lock_sh) == 0);              // downgrade
     CHECK(linux_call(D::flock, end1, D::lock_sh | D::lock_nb) == 0); // shared with it
     CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == -11);
+    CHECK(kernel.scheduler().flock_count() == 1);
     CHECK(linux_call(D::flock, end0, D::lock_un) == 0);
     CHECK(linux_call(D::flock, end1, D::lock_ex | D::lock_nb) == 0); // upgrade, alone now
     CHECK(linux_call(D::flock, end0, 3) == -22);
@@ -419,6 +434,54 @@ int main()
     CHECK(kernel.scheduler().flock_count() == 0);
     std::puts("PASS hosted Linux flock: shared, exclusive, conversion, EWOULDBLOCK, park, release on close");
 
+    {
+        static sched::ProcessResources other;
+        auto pipe = kernel.posix().pipe();
+        CHECK(pipe);
+        const auto fd = pipe.value()[1];
+        const auto id = process->fd_table().entry(fd)->description;
+        const auto key = sched::lock_file_key(id, *kernel.scheduler().open_description(id));
+        sched::RecordLock held{key, pid + 1, &other, 0, 99, 1};
+        CHECK(kernel.scheduler().record_lock(held, false, false));
+        put(1600, u16{1});
+        put(1602, u16{0});
+        put(1608, i64{0});
+        put(1616, i64{0});
+        CHECK(linux_call(72, fd, 5, ua(1600)) == 0 && get<i32>(1624) == static_cast<i32>(pid + 1));
+        CHECK(linux_call(72, fd, 6, ua(1600)) == -11 && done);
+        sched::RecordLock own{key, pid, &process->resources(), 100, 199, 1};
+        CHECK(kernel.scheduler().record_lock(own, false, false));
+        CHECK(linux_call(72, fd, 7, ua(1600)) == -11 && !done);
+        sched::RecordLock reverse{key, pid + 1, &other, 100, 199, 1};
+        CHECK(kernel.scheduler().record_lock(reverse, false, true).code() == StatusCode::busy);
+        held.type = 2;
+        CHECK(kernel.scheduler().record_lock(held, false, false));
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        CHECK(linux_call(72, fd, 7, ua(1600)) == 0 && done);
+        own = {key, pid, &process->resources(), 50, 60, 2};
+        CHECK(kernel.scheduler().record_lock(own, false, false));
+        reverse = {key, pid + 1, &other, 51, 59, 1};
+        CHECK(kernel.scheduler().record_lock(reverse, true, false) && reverse.type == 2);
+        reverse = {key, pid + 1, &other, 61, 61, 1};
+        CHECK(kernel.scheduler().record_lock(reverse, true, false) && reverse.first == 61 && reverse.last == 199);
+        own = {key, pid, &process->resources(), 0, __INT64_MAX__, 2};
+        CHECK(kernel.scheduler().record_lock(own, false, false));
+        for (usize index = 0; index < sched::RecordLocks::limit; ++index)
+        {
+            const auto start = static_cast<i64>(index * 4);
+            own = {key, pid, &process->resources(), start, start + 2, 1};
+            CHECK(kernel.scheduler().record_lock(own, false, false));
+        }
+        // A failed split leaves the original exclusive range intact.
+        put(1600, u16{2});
+        put(1608, i64{1});
+        put(1616, i64{1});
+        CHECK(linux_call(72, fd, 6, ua(1600)) == -37);
+        reverse = {key, pid + 1, &other, 1, 1, 0};
+        CHECK(kernel.scheduler().record_lock(reverse, true, false) && reverse.first == 0 && reverse.last == 2);
+        CHECK(kernel.posix().close(fd) && kernel.posix().close(pipe.value()[0]));
+    }
     // AF_UNIX: send/recv with flags, plain send/recv, pathname without its NUL.
     using T = lu::TcpCall;
     const u64 sendto = lu::tcp_sendto_numbers[static_cast<usize>(lu::Profile::x86_64)];
@@ -441,6 +504,19 @@ int main()
     CHECK(linux_call(sendto, right, ua(512), 5, 0, 0, 0) == 5);   // plain: the write path
     CHECK(linux_call(recvfrom, left, ua(540), 16, 0, 0, 0) == 5); // plain: the read path
     CHECK(std::memcmp(mock::memory.data() + 540, "hello", 5) == 0);
+    put<u32>(700, 8192);
+    CHECK(linux_call(54, left, 1, 7, ua(700), 4) == 0);
+    put<u32>(704, 4);
+    CHECK(linux_call(55, left, 1, 7, ua(700), ua(704)) == 0 && get<u32>(700) == 16384);
+    CHECK(linux_call(48, left, 3) == -22);
+    CHECK(linux_call(48, left, 1) == 0);
+    CHECK(linux_call(recvfrom, right, ua(520), 1, 0, 0, 0) == 0);
+    CHECK(linux_call(sendto, left, ua(512), 1, 0x4000, 0, 0) == -32);
+    CHECK(linux_call(sendto, right, ua(512), 1, 0, 0, 0) == 1);
+    CHECK(linux_call(48, left, 0) == 0);
+    CHECK(linux_call(recvfrom, left, ua(520), 1, 0, 0, 0) == 1);
+    CHECK(linux_call(recvfrom, left, ua(520), 1, 0, 0, 0) == 0);
+    CHECK(linux_call(48, right, 2) == 0);
     // bind/connect: the address length may leave the terminator out.
     const auto server = linux_call(41 /* socket */, 1, 1, 0);
     CHECK(server >= 3);
@@ -453,6 +529,11 @@ int main()
     CHECK(linux_call(50 /* listen */, server, 4) == 0);
     const auto client = linux_call(41, 1, 1, 0);
     CHECK(linux_call(42 /* connect */, client, ua(800), 2 + sizeof(path) - 1) == 0);
+    put<u32>(704, 110);
+    CHECK(linux_call(51, server, ua(920), ua(704)) == 0 && get<u32>(704) == 2 + sizeof(path));
+    CHECK(std::memcmp(mock::memory.data() + 922, path, sizeof(path)) == 0);
+    CHECK(linux_call(52, client, ua(920), ua(704)) == 0 && get<u32>(704) == 2 + sizeof(path));
+    CHECK(linux_call(52, server, ua(920), ua(704)) == -107);
     std::puts("PASS hosted Linux AF_UNIX: flagged and plain send/recv, peer address, EISCONN, unterminated pathnames");
 
     // memfd: no MFD_ALLOW_SEALING means F_SEAL_SEAL; ftruncate resizes freely.

@@ -246,6 +246,54 @@ bool bound(Kernel& kernel, u64 pid)
            && thread.wait_reason == sched::ThreadWaitReason::device_read;
 }
 
+// File locks share the descriptor wait binding and its signal decision.
+void parked_lock(Kernel& kernel, bool record, bool restart)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto pipe = kernel.posix().pipe();
+    CHECK(pipe);
+    auto& process = *kernel.scheduler().find(pid);
+    auto& thread = thread_of(kernel, pid, pid);
+    const auto fd = pipe.value()[1];
+    const auto id = process.fd_table().entry(pipe.value()[0])->description;
+    const auto key = sched::lock_file_key(id, *kernel.scheduler().open_description(id));
+    static sched::ProcessResources other;
+    sched::RecordLock blocker{key, pid + 1, &other, 0, 99, 1};
+    if (record)
+    {
+        expect(kernel.scheduler().record_lock(blocker, false, false).ok());
+        std::memset(user(read_at), 0, 32);
+        *user(read_at) = std::byte{1};
+    }
+    else
+    {
+        expect(kernel.scheduler().flock(key, id, 2, false).ok());
+    }
+    caught(kernel, pid, 10, restart);
+    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 1, record ? read_at : 0);
+    expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    if (restart)
+    {
+        resume(kernel, pid, pid);
+        expect(!thread.syscall_pending && thread.native_frame.pc == handler);
+    }
+    else
+    {
+        expect(native::private_terminal_signal_complete(kernel, process, thread));
+        expect(!thread.syscall_pending && thread.native_frame.pc == site + 2 && result_of(kernel, pid, pid) == -4);
+        expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    }
+    if (record)
+    {
+        blocker.type = 2;
+        expect(kernel.scheduler().record_lock(blocker, false, false).ok());
+    }
+    release(kernel, pid);
+}
+
 // A blocking read parks; a caught signal interrupts it. Without SA_RESTART
 // EINTR (completed through the family); with it, end to end through step():
 // the restart publication, then the handler frame, then the restarted read
@@ -452,6 +500,12 @@ usize family_rows(usize number_slot, std::array<int, 3> slots)
         frame.registers[slots[2]] = 0;
         return frame;
     };
+    auto lock = frame_of(lu::Operation::ioctl, 1);
+    lock.registers[number_slot] = lu::DesktopCodec<P>::flock;
+    expect(A::family(lock) == A::Family::module_call);
+    const auto command = native::RecordLockCodec<P>::narrow ? native::RecordLockCodec<P>::get64 + 2 : 7;
+    const auto fcntl = C::syscall_number(lu::Operation::fcntl64) ? lu::Operation::fcntl64 : lu::Operation::fcntl;
+    expect(A::family(frame_of(fcntl, command)) == A::Family::module_call);
     expect(A::family(frame_of(lu::Operation::ioctl, 0xc0106443)) == A::Family::module_call);
     expect(
         A::family(frame_of(
@@ -489,6 +543,11 @@ int main()
         + family_rows<lu::Profile::rv64>(17, {10, 11, 12}) + family_rows<lu::Profile::rv32>(17, {10, 11, 12})
         + family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6})
         + family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
+    for (bool record : {false, true})
+    {
+        parked_lock(kernel, record, false);
+        parked_lock(kernel, record, true);
+    }
     parked_read(kernel, false);
     parked_read(kernel, true);
     wake_and_signal(kernel);

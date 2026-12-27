@@ -91,8 +91,8 @@ once a timer was armed.
 
 - Expiry granularity is the runtime step, so the 100 Hz tick when idle; no
   one-shot hardware deadline is programmed.
-- `ITIMER_VIRTUAL`, `ITIMER_PROF` and the CPU-time clocks return `EINVAL`: no
-  per-thread CPU-time accounting exists. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
+- `ITIMER_VIRTUAL`, `ITIMER_PROF` and timers based on CPU-time clocks
+  remain unsupported. Linux `clock_gettime` can read both CPU-time clocks. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
   alarm clocks are not served, like `clock_gettime`.
 - A legacy-numbered timer signal holds one queue slot: a second timer (or a
   `kill`) with the same number waits until the first is dequeued, where Linux

@@ -45,7 +45,7 @@ public:
         multiplexer
     };
     static constexpr usize device_count = 6;
-    static constexpr usize root_entry_count = device_count + 1; // The devices and pts.
+    static constexpr usize root_entry_count = device_count + 2; // The devices, pts and shm.
     // With every seat0 device attached: displays, seat0 and the input directory.
     // Module nodes and directories add up to ModuleFileTable::root_entry_capacity.
     static constexpr usize max_root_entry_count =
@@ -103,6 +103,7 @@ private:
     )
         : root_(*this)
         , pts_root_(*this)
+        , shm_root_(*this, true)
         , input_root_(*this)
         , devices_{Device{*this, Kind::null}, Device{*this, Kind::zero}, Device{*this, Kind::full}, Device{*this, Kind::controlling}, Device{*this, Kind::console}, Device{*this, Kind::multiplexer}}
         , pts_{PtsDevice{*this, static_cast<u16>(Index)}...}
@@ -229,30 +230,31 @@ private:
         DeviceFileSystem& owner_;
     };
 
-    // /dev/pts: one entry per published PTY pair, locked ones included.
-    class PtsDirectory final : public Node
+    // /dev/pts lists live pairs. /dev/shm is an empty mount point.
+    class Subdirectory final : public Node
     {
     public:
-        constexpr explicit PtsDirectory(DeviceFileSystem& owner)
+        constexpr explicit Subdirectory(DeviceFileSystem& owner, bool shm = false)
             : owner_(owner)
+            , shm_(shm)
         {
         }
 
         std::string_view name() const override
         {
-            return "pts";
+            return shm_ ? "shm" : "pts";
         }
 
         Metadata metadata() const override;
 
         Result<FileBuffer> read(usize, usize) const override
         {
-            return Status::is_directory("pts directory");
+            return Status::is_directory("device subdirectory");
         }
 
         Status write(usize, std::span<const std::byte>) override
         {
-            return Status::is_directory("pts directory");
+            return Status::is_directory("device subdirectory");
         }
 
         Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
@@ -267,21 +269,22 @@ private:
 
         Status create(std::string_view, NodeType) override
         {
-            return Status::permission("pts directory is fixed");
+            return Status::permission("device subdirectory is fixed");
         }
 
         Status chmod(u32) override
         {
-            return Status::permission("pts directory is fixed");
+            return Status::permission("device subdirectory is fixed");
         }
 
         Status chown(u32, u32) override
         {
-            return Status::permission("pts directory is fixed");
+            return Status::permission("device subdirectory is fixed");
         }
 
     private:
         DeviceFileSystem& owner_;
+        bool shm_;
     };
 
     // Mode and ownership live in the scheduler's namespace entry and change
@@ -587,7 +590,7 @@ private:
     };
 
     Directory root_;
-    PtsDirectory pts_root_;
+    Subdirectory pts_root_, shm_root_;
     InputDirectory input_root_;
     std::array<Device, device_count> devices_;
     std::array<PtsDevice, pts_capacity> pts_;

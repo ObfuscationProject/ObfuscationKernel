@@ -69,10 +69,12 @@ i64 unix_message(
         payload_length += static_cast<usize>(vector.value().length < room ? vector.value().length : room);
     }
     std::array<std::byte, sched::pipe_capacity> payload{};
-    std::array<u8, C::max_control_bytes> control{};
+    constexpr usize credential_length = C::cmsg_header_bytes + 12;
+    constexpr usize credential_space = (credential_length + C::word_bytes - 1) & ~(C::word_bytes - 1);
+    std::array<u8, C::max_control_bytes + credential_space> control{};
     if (!receive)
     {
-        if (header.control_length > control.size())
+        if (header.control_length > C::max_control_bytes)
         {
             return -90;
         }
@@ -121,27 +123,52 @@ i64 unix_message(
     {
         return -14;
     }
+    const usize reserved =
+        header.control_length < credential_space ? static_cast<usize>(header.control_length) : credential_space;
     auto prepared = posix.prepare_unix_receive(
         static_cast<i32>(fd),
         {payload.data(), payload_length},
         C::descriptor_capacity(header.control_length),
         (flags & C::peek) != 0,
         (flags & C::cmsg_cloexec) != 0,
-        (flags & C::dontwait) != 0
+        (flags & C::dontwait) != 0,
+        C::descriptor_capacity(header.control_length - reserved)
     );
     if (!prepared)
     {
         return error(prepared.status());
     }
     auto& operation = prepared.value();
-    auto encoded = C::encode_rights(control, operation.descriptors(), header.control_length);
+    usize prefix{};
+    bool truncated = operation.control_truncated();
+    if (auto sender = operation.credentials())
+    {
+        truncated |= reserved < credential_length;
+        if (reserved >= C::cmsg_header_bytes)
+        {
+            prefix = reserved;
+            auto out = std::span<u8>{control};
+            C::store(out.first(C::word_bytes), reserved < credential_length ? reserved : credential_length);
+            C::store(out.subspan(C::word_bytes, 4), C::socket_level);
+            C::store(out.subspan(C::word_bytes + 4, 4), 2);
+            C::store(out.subspan(C::cmsg_header_bytes, 4), sender->pid);
+            C::store(out.subspan(C::cmsg_header_bytes + 4, 4), sender->uid);
+            C::store(out.subspan(C::cmsg_header_bytes + 8, 4), sender->gid);
+        }
+    }
+    auto encoded = C::encode_rights(
+        std::span<u8>{control}.subspan(prefix),
+        operation.descriptors(),
+        header.control_length - prefix
+    );
     if (!encoded)
     {
         return error(encoded.status());
     }
+    const auto output_length = prefix + encoded.value();
     // Unused trailing iovecs and absent ancillary output need no writable
     // mapping. A refusal here cancels every temporary hold and reservation.
-    if (encoded.value() && !writable(header.control, encoded.value()))
+    if (output_length && !writable(header.control, output_length))
     {
         return -14;
     }
@@ -174,14 +201,14 @@ i64 unix_message(
         }
         copied += count;
     }
-    if (encoded.value())
+    if (output_length)
     {
-        if (auto status = copy_out(header.control, std::span<const u8>{control.data(), encoded.value()}); !status)
+        if (auto status = copy_out(header.control, std::span<const u8>{control.data(), output_length}); !status)
         {
             return error(status);
         }
     }
-    C::encode_result(header_bytes, encoded.value(), operation.control_truncated(), (flags & C::cmsg_cloexec) != 0);
+    C::encode_result(header_bytes, output_length, truncated, (flags & C::cmsg_cloexec) != 0);
     if (auto status = copy_out(address, std::span<const u8>{header_bytes}); !status)
     {
         return error(status);

@@ -12,6 +12,7 @@
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/pty_pair.hpp"
+#include "ok/sched/record_locks.hpp"
 #include "ok/sched/resources.hpp"
 #include "ok/sched/run_queue.hpp"
 #include "ok/sched/signal_mask.hpp"
@@ -73,6 +74,8 @@ struct PipeReadiness
     usize available{0};
     bool readers{false};
     bool writers{false};
+    u64 inode{};
+    u32 uid{}, gid{};
 };
 
 struct OrphanReapProgress
@@ -120,6 +123,18 @@ enum class WaitClass : u8
     interruptible,
 };
 
+struct CpuUsage
+{
+    u64 user{}, system{};
+
+    CpuUsage& operator+=(CpuUsage other)
+    {
+        user += other.user;
+        system += other.system;
+        return *this;
+    }
+};
+
 struct ThreadControlBlock
 {
     ThreadId tid{0};
@@ -149,6 +164,7 @@ struct ThreadControlBlock
     u8 priority{scheduler_default_priority};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
+    u64 cpu_ns{}, user_ns{}, user_since_ns{};
     smp::CpuId last_cpu{0};
     // The CPU executing this thread, mirrored by that CPU's current slot.
     smp::CpuId on_cpu{no_cpu};
@@ -663,6 +679,8 @@ private:
     u16 cpu_affinity_mask_{cpu_affinity_any};
     u64 dispatch_count_{0};
     u64 cpu_time_ticks_{0};
+    u64 user_ns_{};
+    CpuUsage children_usage_{};
     u64 accounted_cpu_time_ticks_{0};
     smp::CpuId last_cpu_{0};
     ProcessCpuAccounting cpu_accounting_{ProcessCpuAccounting::accounted};
@@ -1007,6 +1025,8 @@ public:
     Status kill_process(ProcessId pid);
     Status activate(ProcessId pid, smp::CpuId cpu = smp::current_cpu());
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
+    void account_user_mode(bool entering);
+    [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries
     // authenticate the caller before entering these operations.
@@ -1138,6 +1158,7 @@ public:
     [[nodiscard]] Result<EventfdReadiness> eventfd_readiness(u16 description) const;
     // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
     // would_block on a conflict; with `park` the caller waits for its key.
+    Status record_lock(RecordLock& request, bool query, bool park);
     Status flock(u64 key, u16 owner, u32 operation, bool park);
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
@@ -1376,22 +1397,47 @@ public:
     }
 
     [[nodiscard]] usize open_description_count() const;
+
+    void bind_pipe_pages(user::native::NativePagePool& pool)
+    {
+        pipe_pages_ = &pool;
+    }
+
+    Result<usize> pipe_size(u16 pipe, std::optional<u32> requested = {});
     Result<std::array<i32, 2>> create_pipe(
         ProcessResources& resources,
         bool close_on_exec = false,
-        u32 status_flags = 0
+        u32 status_flags = 0,
+        u32 uid = 0,
+        u32 gid = 0
     );
     Result<std::array<i32, 2>> create_unix_socketpair(
         ProcessResources& resources,
         bool close_on_exec = false,
-        u32 status_flags = 0
+        u32 status_flags = 0,
+        UnixPeerCredentials credentials = {}
     );
     // Serialized immediate pathname stream operations; credentials are snapshots
     // supplied by the checked POSIX service, never inferred from a later accept.
     Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
     [[nodiscard]] bool is_unix_socket(u16 description) const;
     [[nodiscard]] Status validate_unix_bind(u16 description) const;
-    Status bind_unix_socket(u16 description, fs::SocketPathReference&& binding);
+    Status bind_unix_socket(u16 description, fs::SocketPathReference&& binding, std::string_view name = {});
+    Status bind_unix_abstract(u16 description, std::string_view name);
+    Result<UnixName> unix_name(u16 description, bool peer) const;
+    Result<UnixOptions> unix_options(
+        u16 description,
+        std::optional<u32> send = {},
+        std::optional<u32> receive = {},
+        std::optional<bool> pass = {}
+    );
+    Status shutdown_unix(u16 description, u32 how);
+    Status connect_unix_socket(
+        u16 description,
+        const fs::SocketPathReference* target,
+        UnixPeerCredentials credentials,
+        std::string_view abstract
+    );
     Status listen_unix_socket(u16 description, usize backlog, UnixPeerCredentials credentials);
     Status connect_unix_socket(u16 description, const fs::SocketPathReference& target, UnixPeerCredentials credentials);
     Result<UnixAccept> prepare_unix_accept(
@@ -1410,7 +1456,8 @@ public:
         i32 fd,
         std::span<const std::byte> payload,
         std::span<const i32> descriptors,
-        bool nonblocking = false
+        bool nonblocking = false,
+        UnixPeerCredentials sender = {}
     );
     Result<UnixReceive> prepare_unix_receive(
         ProcessResources& resources,
@@ -1419,7 +1466,8 @@ public:
         usize descriptor_capacity,
         bool peek = false,
         bool close_on_exec = false,
-        bool nonblocking = false
+        bool nonblocking = false,
+        usize credential_capacity = ~usize{0}
     );
     // Diagnostic collection has the same serialized ownership boundary as fd close.
     Status collect_unix_rights();
@@ -1428,10 +1476,16 @@ public:
         u16 pipe,
         std::span<const std::byte> in,
         bool nonblocking = false,
-        bool atomic_request = true
+        bool atomic_request = true,
+        UnixPeerCredentials sender = {}
     );
     // A continuation preserves atomicity of the original request, not its suffix.
-    Result<usize> write_pipe_fragment(u16 pipe, std::span<const std::byte> in, bool atomic_request);
+    Result<usize> write_pipe_fragment(
+        u16 pipe,
+        std::span<const std::byte> in,
+        bool atomic_request,
+        UnixPeerCredentials sender = {}
+    );
     [[nodiscard]] Result<PipeReadiness> pipe_readiness(u16 pipe) const;
     Status block_current(ThreadWaitReason reason, u64 key);
     // Arms the calling thread's wait (spec 4.2). The caller has checked its
@@ -2238,6 +2292,8 @@ private:
         UnixEndpointState state{UnixEndpointState::unbound};
         std::optional<fs::SocketPathReference> binding{};
         UnixPeerCredentials listen_credentials{}, peer_credentials{};
+        UnixName local_name{}, peer_name{};
+        bool owns_abstract{};
         usize backlog{}, pending_count{};
         std::array<u16, max_unix_backlog> pending{};
         u64 accept_token{};
@@ -2278,12 +2334,20 @@ private:
     TableUse description_use_{}, endpoint_use_{}, pipe_use_{};
     std::atomic<usize> rights_in_flight_{}; // Used rights records of all pipes.
     std::array<UnixEndpoint, max_unix_endpoints> unix_endpoints_{};
+    u32 next_abstract_{};
+    Status autobind_locked(UnixEndpoint& endpoint);
     u64 next_unix_endpoint_generation_{1};
+    user::native::NativePagePool* pipe_pages_{};
+    u64 next_pipe_inode_{1};
+    usize pipe_charge(u32 uid) const;
+    Status prepare_pipe_pages(PipeBuffer& buffer, usize count);
+    void trim_pipe_pages(PipeBuffer& buffer);
     std::array<PipeBuffer, max_process_pipes> pipes_{};
     mutable std::array<PipeLock, max_process_pipes> pipe_locks_{};
     std::array<OpenFileDescription, max_open_descriptions> descriptions_{};
     std::array<DescriptionPositionLock, max_open_descriptions> positions_{};
     mutable OfdTableLock ofd_table_{};
+    RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.
     [[nodiscard]] bool epoll_reaches_locked(u16 from, u16 epoll, usize depth) const;
     static constexpr usize wake_sequence_buckets = 256;

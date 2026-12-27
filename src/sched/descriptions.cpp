@@ -599,8 +599,82 @@ Status SchedulerState::release_description(u16 id)
     return result;
 }
 
+Status SchedulerState::record_lock(RecordLock& request, bool query, bool park)
+{
+    OwedWakeBatch owed{owed_wakes_};
+    const auto channel = record_wait_key(request.key);
+    constexpr auto reason = ThreadWaitReason::device_read;
+    {
+        const OfdGuard table(ofd_table_);
+        if (request.type != 2)
+        {
+            const auto conflict = record_locks_.conflict(request);
+            if (query)
+            {
+                request = conflict;
+                return {};
+            }
+            if (conflict.owner)
+            {
+                if (park)
+                {
+                    if (record_locks_.cycle(request, [&](WaitTicket t) { return wait_pending(t); }))
+                    {
+                        return Status::busy("record lock deadlock");
+                    }
+                    RecordLocks::Wait* slot = nullptr;
+                    for (auto& entry : record_locks_.waits)
+                    {
+                        if (!entry.request.owner)
+                        {
+                            slot = &entry;
+                            break;
+                        }
+                    }
+                    if (!slot)
+                    {
+                        return Status::no_memory("record wait table full");
+                    }
+                    auto ticket = register_current_wait(reason, channel);
+                    if (!ticket)
+                    {
+                        return ticket.status();
+                    }
+                    *slot = {ticket.value(), request};
+                }
+                return Status::would_block("conflicting record lock");
+            }
+        }
+        owed.owe(static_cast<u8>(reason), channel);
+        if (!record_locks_.replace(request))
+        {
+            return Status::no_memory("record lock table full");
+        }
+    }
+    wake_waiters(reason, channel);
+    return {};
+}
+
 Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u16 description)
 {
+    OwedWakeBatch owed{owed_wakes_};
+    u64 released{};
+    {
+        const OfdGuard table(ofd_table_);
+        if (const auto* open = open_description(description))
+        {
+            const auto key = lock_file_key(description, *open);
+            owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
+            if (record_locks_.close(resources, key))
+            {
+                released = record_wait_key(key);
+            }
+        }
+    }
+    if (released)
+    {
+        wake_waiters(ThreadWaitReason::device_read, released);
+    }
     if (native_tcp_service_)
     {
         bool stream{};
@@ -823,10 +897,9 @@ Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pi
         return ticket;
     }
     const auto& buffer = pipes_[pipe];
-    const bool ready =
-        !buffer.used
-        || (reason == ThreadWaitReason::pipe_read ? buffer.size != 0 || !buffer.writers
-                                                  : pipe_capacity - buffer.size >= needed || !buffer.readers);
+    const bool ready = !buffer.used || buffer.shut
+                       || (reason == ThreadWaitReason::pipe_read ? buffer.size != 0 || !buffer.writers
+                                                                 : buffer.available() >= needed || !buffer.readers);
     if (ready)
     {
         static_cast<void>(complete_wait(ticket.value(), WaitCompletion::ready, WakeSource::thread));
@@ -966,9 +1039,12 @@ Result<PipeReadiness> SchedulerState::pipe_readiness(u16 pipe) const
     }
     return PipeReadiness{
         .buffered = pipes_[pipe].size,
-        .available = pipe_capacity - pipes_[pipe].size,
-        .readers = pipe_has_endpoint(pipe, false),
-        .writers = pipe_has_endpoint(pipe, true)
+        .available = pipes_[pipe].available(),
+        .readers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, false),
+        .writers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, true),
+        .inode = pipes_[pipe].inode,
+        .uid = pipes_[pipe].uid,
+        .gid = pipes_[pipe].gid
     };
 }
 
@@ -1021,10 +1097,132 @@ void SchedulerState::discard_description(u16 id)
     }
 }
 
+// Capacity charges move only under ofd_table. A page straddling the
+// circular end can cost one more frame than the nominal byte charge.
+usize SchedulerState::pipe_charge(u32 uid) const
+{
+    usize total{};
+    for (const auto& pipe : pipes_)
+    {
+        if (pipe.used && pipe.uid == uid)
+        {
+            total += pipe.capacity - pipe_capacity;
+        }
+    }
+    return total;
+}
+
+Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
+{
+    if (pipe >= pipes_.size())
+    {
+        return Status::bad_descriptor("invalid pipe");
+    }
+    OwedWakeBatch owed{owed_wakes_};
+    usize capacity = pipe_capacity;
+    {
+        const OfdGuard table(ofd_table_);
+        const PipeGuard guard(pipe_locks_[pipe]);
+        auto& buffer = pipes_[pipe];
+        if (!buffer.used || !buffer.inode)
+        {
+            return Status::bad_descriptor("not an ordinary pipe");
+        }
+        if (!requested)
+        {
+            return buffer.capacity;
+        }
+        if (*requested > 0x80000000u)
+        {
+            return Status::invalid_argument("pipe size overflow");
+        }
+        if (*requested > max_pipe_capacity)
+        {
+            return Status::permission("pipe size limit");
+        }
+        while (capacity < *requested)
+        {
+            capacity *= 2;
+        }
+        if (capacity < buffer.size)
+        {
+            return Status::busy("pipe holds more bytes");
+        }
+        if (capacity > buffer.capacity
+            && (!buffer.paged || pipe_charge(buffer.uid) + capacity - buffer.capacity > pipe_extra_budget))
+        {
+            return Status::permission("pipe page budget");
+        }
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+        buffer.capacity = capacity;
+    }
+    wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    return capacity;
+}
+
+Status SchedulerState::prepare_pipe_pages(PipeBuffer& buffer, usize count)
+{
+    if (!buffer.paged)
+    {
+        return {};
+    }
+    for (usize offset = 0; offset < count;)
+    {
+        const auto index = buffer.position(buffer.size + offset);
+        const auto page = index / pipe_capacity;
+        if (page && !buffer.pages[page - 1])
+        {
+            auto frame = pipe_pages_->allocate_object_run(1, pipe_capacity, false);
+            if (!frame)
+            {
+                trim_pipe_pages(buffer);
+                return frame.status();
+            }
+            buffer.pages[page - 1] = frame.value();
+        }
+        offset += pipe_capacity - index % pipe_capacity;
+    }
+    return {};
+}
+
+void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
+{
+    if (!buffer.paged)
+    {
+        return;
+    }
+    if (!buffer.size)
+    {
+        buffer.head = 0;
+    }
+    for (usize i = 0; i < buffer.pages.size(); ++i)
+    {
+        auto& address = buffer.pages[i];
+        if (!address)
+        {
+            continue;
+        }
+        const auto base = (i + 1) * pipe_capacity;
+        if (buffer.size
+            && (buffer.head / pipe_capacity == i + 1
+                || (base + max_pipe_capacity - buffer.head) % max_pipe_capacity < buffer.size))
+        {
+            continue;
+        }
+        if (auto status = pipe_pages_->release_object_run(address, 1); !status)
+        {
+            static_cast<void>(pipe_pages_->quarantine_object_run(address, 1));
+        }
+        address = 0;
+    }
+}
+
 Result<std::array<i32, 2>> SchedulerState::create_pipe(
     ProcessResources& resources,
     bool close_on_exec,
-    u32 status_flags
+    u32 status_flags,
+    u32 uid,
+    u32 gid
 )
 {
     if (status_flags & 0x3u)
@@ -1054,6 +1252,19 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
     if (auto status = claim_pipes(pipe); !status)
     {
         return status;
+    }
+    {
+        const OfdGuard table(ofd_table_);
+        const PipeGuard guard(pipe_locks_[pipe[0]]);
+        auto& buffer = pipes_[pipe[0]];
+        buffer.inode = next_pipe_inode_++;
+        buffer.uid = uid;
+        buffer.gid = gid;
+        buffer.paged = pipe_pages_ != nullptr;
+        if (buffer.paged && pipe_charge(uid) + max_pipe_capacity - pipe_capacity <= pipe_extra_budget)
+        {
+            buffer.capacity = max_pipe_capacity;
+        }
     }
     std::array<DescriptorSlot, 2> slots{};
     for (auto& slot : slots)
@@ -1104,7 +1315,8 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
 Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     ProcessResources& resources,
     bool close_on_exec,
-    u32 status_flags
+    u32 status_flags,
+    UnixPeerCredentials credentials
 )
 {
     if (status_flags & 0x3u)
@@ -1162,7 +1374,8 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
             .writable = true,
             .flags = 2u | status_flags,
             .pipe = buffers[0],
-            .unix_write_pipe = buffers[1]
+            .unix_write_pipe = buffers[1],
+            .pair_credentials = credentials
         }
     );
     auto second = allocate_description(
@@ -1172,7 +1385,8 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
             .writable = true,
             .flags = 2u | status_flags,
             .pipe = buffers[1],
-            .unix_write_pipe = buffers[0]
+            .unix_write_pipe = buffers[0],
+            .pair_credentials = credentials
         }
     );
     if (!first || !second)
@@ -1238,7 +1452,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         if (buffer.size == 0)
         {
-            if (!pipe_has_endpoint(pipe, true))
+            if (buffer.shut || !pipe_has_endpoint(pipe, true))
             {
                 return usize{0};
             }
@@ -1257,7 +1471,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         count = unix_read_count(pipe, out.size(), record);
         for (usize i = 0; i < count; ++i)
         {
-            out[i] = buffer.data[(buffer.head + i) % pipe_capacity];
+            out[i] = buffer.byte(i);
         }
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
@@ -1270,10 +1484,16 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
     return count;
 }
 
-Result<usize> SchedulerState::write_pipe(u16 pipe, std::span<const std::byte> in, bool nonblocking, bool atomic_request)
+Result<usize> SchedulerState::write_pipe(
+    u16 pipe,
+    std::span<const std::byte> in,
+    bool nonblocking,
+    bool atomic_request,
+    UnixPeerCredentials sender
+)
 {
     const bool atomic = atomic_request && in.size() <= pipe_capacity;
-    auto result = write_pipe_fragment(pipe, in, atomic);
+    auto result = write_pipe_fragment(pipe, in, atomic, sender);
     if (!result && result.status().code() == StatusCode::would_block && !nonblocking)
     {
         static_cast<void>(arm_pipe_wait(ThreadWaitReason::pipe_write, pipe, atomic ? in.size() : 1));
@@ -1281,7 +1501,12 @@ Result<usize> SchedulerState::write_pipe(u16 pipe, std::span<const std::byte> in
     return result;
 }
 
-Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std::byte> in, bool atomic_request)
+Result<usize> SchedulerState::write_pipe_fragment(
+    u16 pipe,
+    std::span<const std::byte> in,
+    bool atomic_request,
+    UnixPeerCredentials sender
+)
 {
     if (pipe >= pipes_.size())
     {
@@ -1300,7 +1525,7 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
         {
             return usize{0};
         }
-        if (!pipe_has_endpoint(pipe, false))
+        if (buffer.shut || !pipe_has_endpoint(pipe, false))
         {
             return Status::broken_pipe("pipe has no readers");
         }
@@ -1308,15 +1533,23 @@ Result<usize> SchedulerState::write_pipe_fragment(u16 pipe, std::span<const std:
         {
             return Status::overflow("stream revision cannot wrap");
         }
-        const auto available = pipe_capacity - buffer.size;
+        const auto available = buffer.available();
         if (available == 0 || (atomic_request && in.size() > available))
         {
             return Status::would_block("pipe buffer is full");
         }
         count = in.size() < available ? in.size() : available;
+        if (auto status = prepare_pipe_pages(buffer, count); !status)
+        {
+            return status;
+        }
+        if (!buffer.mark_writer(sender, count))
+        {
+            return Status::would_block("UNIX sender table full");
+        }
         for (usize i = 0; i < count; ++i)
         {
-            buffer.data[(buffer.head + buffer.size + i) % pipe_capacity] = in[i];
+            buffer.byte(buffer.size + i) = in[i];
         }
         buffer.size += count;
         ++buffer.revision;

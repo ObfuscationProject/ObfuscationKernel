@@ -702,17 +702,23 @@ void prune_pipe_writes(Kernel& kernel)
 namespace
 {
 // Validate only the not-yet-published suffix; consumed mappings may have gone away.
-Status gather_pipe_write(const hw::AddressSpace& space, std::span<std::byte> bytes, const PipeWriteWait& wait)
+Status gather_pipe_write(
+    const hw::AddressSpace& space,
+    std::span<std::byte> bytes,
+    const PipeWriteWait& wait,
+    usize progress
+)
 {
+    const auto committed = wait.committed + progress;
     if (!wait.vectors.count)
     {
-        if (wait.input > ~uptr{0} - wait.committed)
+        if (wait.input > ~uptr{0} - committed)
         {
             return Status::fault("pipe input overflow");
         }
-        return uaccess::copy_from_user(space, bytes.data(), wait.input + wait.committed, bytes.size());
+        return uaccess::copy_from_user(space, bytes.data(), wait.input + committed, bytes.size());
     }
-    usize skip = wait.committed, copied = 0;
+    usize skip = committed, copied = 0;
     for (usize i = 0; i < wait.vectors.count && copied < bytes.size(); ++i)
     {
         const auto& vector = wait.vectors.entries[i];
@@ -783,13 +789,41 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
         }
     }
     std::array<std::byte, sched::pipe_capacity> buffer{};
-    const auto copied = atomic ? pipe_gather(space, {buffer.data(), staged}, wait.input, wait.vectors)
-                               : gather_pipe_write(space, {buffer.data(), staged}, wait);
-    if (!copied)
+    sched::UnixPeerCredentials sender{};
+    if (description && description->unix_write_pipe != sched::invalid_description)
     {
-        return copied;
+        sender = {process.pid(), process.credentials().uid, process.credentials().gid};
     }
-    return kernel.scheduler().write_pipe_fragment(wait.pipe, {buffer.data(), staged}, atomic);
+    usize progress{};
+    do
+    {
+        const auto count = staged - progress < buffer.size() ? staged - progress : buffer.size();
+        const auto copied = atomic ? pipe_gather(space, {buffer.data(), count}, wait.input, wait.vectors)
+                                   : gather_pipe_write(space, {buffer.data(), count}, wait, progress);
+        if (!copied)
+        {
+            if (progress)
+            {
+                return progress;
+            }
+            return copied;
+        }
+        auto written = kernel.scheduler().write_pipe_fragment(wait.pipe, {buffer.data(), count}, atomic, sender);
+        if (!written)
+        {
+            if (progress)
+            {
+                return progress;
+            }
+            return written.status();
+        }
+        progress += written.value();
+        if (written.value() < count)
+        {
+            break;
+        }
+    } while (progress < staged);
+    return progress;
 }
 } // namespace
 

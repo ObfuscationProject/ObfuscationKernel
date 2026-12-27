@@ -112,11 +112,12 @@ and calls `attach_terminals(vfs)` before mounting; nothing is mounted at
 | `/dev/console` | c | 5,1 | 1281 | 0600 | 0:0 |
 | `/dev/ptmx` | c | 5,2 | 1282 | 0666 | 0:0 |
 | `/dev/pts` | dir | — | 2 | 0755 | 0:0 |
+| `/dev/shm` before the [RAM mount](filesystem.md#shared-memory-directory) | dir | — | 4 | 0755 | 0:0 |
 | `/dev/pts/N` (N < 8) | c | 136,N | 34816+N | 0620 | opener euid:egid |
 
 `/dev/pts` lists every allocated index, locked ones included. Lookup accepts
 strict decimal only. An entry disappears when its master's last open closes.
-`/dev` has three links (two plus its `pts` subdirectory) and `/dev/pts` two;
+`/dev` has four links with `pts` and `shm` and `/dev/pts` two;
 `getcwd` inside either reports its path.
 
 Landed (S6): `ok/fs/terminal_node.hpp` defines `TerminalNodeKind`,
@@ -481,7 +482,7 @@ handler runs under it after the continue.
   exit notifications, a native child sends no SIGCHLD; its waits still report.
 - wait4 options are WNOHANG 1, WUNTRACED 2 and WCONTINUED 8; anything else is
   EINVAL. Selectors: pid, −1, 0 (the caller's group at call time) and −pgid;
-  INT_MIN gives ESRCH. `rusage` stays EINVAL.
+  INT_MIN gives ESRCH. See [CPU accounting](process-resources.md#cpu-accounting) for `rusage`.
 - Status: stopped `(sig<<8)|0x7f`; continued `0xffff`; exit and termination
   unchanged, with the termination signal translated to the parent's numbering.
 - RV32 `waitid`: WEXITED 4, WSTOPPED 2, WCONTINUED 8, WNOWAIT 0x01000000;
@@ -895,11 +896,11 @@ S5 extends existing runners (hosted model and runtime evidence only):
 S6 adds two runners (hosted model evidence only) and extends one:
 
 - `python3 -B scripts/test_devfs_terminals.py --output <dir>` prints
-  `DEVFS_TERMINAL_MODEL_PASS nodes=7 pts_capacity=8 locked_listed=1
-  strict_lookup=1 constinit=1 guest=0`: the root's seven entries with their
+  `DEVFS_TERMINAL_MODEL_PASS nodes=8 pts_capacity=8 locked_listed=1
+  strict_lookup=1 constinit=1 guest=0`: the root's eight entries with their
   numbers, inodes and modes, a `constinit` instance, an empty `/dev/pts`
   without a namespace, locked entries listed, strict decimal lookup, stale
-  references (ENOENT), single attachment, link counts (3 and 2), directory
+  references (ENOENT), single attachment, link counts (4 and 2), directory
   paths, and the filesystem mounted in an actual VFS whose POSIX service
   attached the scheduler's namespace.
 - `python3 -B scripts/test_tty_open.py --output <dir>` prints `TTY_OPEN_PASS

@@ -379,7 +379,7 @@ void pending_listener_rights_cycle_and_reuse()
             auto pair = f.posix.unix_socketpair(posix::o_NONBLOCK);
             CHECK(pair);
             CHECK(f.scheduler.is_unix_socket(f.id(pair.value()[0])));
-            CHECK(f.scheduler.unix_peer_credentials(f.id(pair.value()[0])).status().code() == StatusCode::unsupported);
+            CHECK(f.scheduler.unix_peer_credentials(f.id(pair.value()[0])).value().pid == f.posix.getpid());
             CHECK(f.posix.close(pair.value()[0]));
             CHECK(f.posix.close(pair.value()[1]));
         }

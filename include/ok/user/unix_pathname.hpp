@@ -81,9 +81,76 @@ i64 unix_pathname(
         return -9;
     }
     const auto id = original.description();
+    if (operation == Call::shutdown)
+    {
+        auto result = scheduler.shutdown_unix(id, static_cast<u32>(arguments[1]));
+        return result ? 0 : failure(result);
+    }
+    const auto publish_address = [&](u16 socket, bool peer, u64 address, u64 length, u32 capacity) -> i64
+    {
+        auto name = scheduler.unix_name(socket, peer);
+        if (!name)
+        {
+            return name.status().code() == StatusCode::not_found ? -107 : failure(name.status());
+        }
+        if (capacity > 0x7fffffffu)
+        {
+            return -22;
+        }
+        std::array<u8, C::address_capacity + 1> bytes{};
+        C::store(std::span<u8>{bytes}.first(2), 1);
+        const auto path = name.value().view();
+        for (usize i = 0; i < path.size(); ++i)
+        {
+            bytes[2 + i] = static_cast<u8>(path[i]);
+        }
+        const usize size = 2 + path.size() + (!path.empty() && path.front() != 0);
+        const usize count = capacity < size ? capacity : size;
+        if (!writable(length, 4) || (count && (!C::range(address, count) || !writable(address, count))))
+        {
+            return -14;
+        }
+        if (!original.live())
+        {
+            return -9;
+        }
+        if (count && !copy_out(address, std::span<const u8>{bytes.data(), count}))
+        {
+            return -14;
+        }
+        if (!original.live())
+        {
+            return -9;
+        }
+        std::array<u8, 4> full{};
+        C::store(full, size);
+        if (!copy_out(length, std::span<const u8>{full}))
+        {
+            return -14;
+        }
+        return original.live() ? 0 : -9;
+    };
+    if (operation == Call::getsockname || operation == Call::getpeername)
+    {
+        const bool peer = operation == Call::getpeername;
+        if (peer && !scheduler.unix_name(id, true))
+        {
+            return -107;
+        }
+        std::array<u8, 4> capacity{};
+        if (!C::range(arguments[2], 4) || !copy_in(arguments[2], std::span<u8>{capacity}))
+        {
+            return -14;
+        }
+        if (!original.live())
+        {
+            return -9;
+        }
+        return publish_address(id, peer, arguments[1], arguments[2], static_cast<u32>(C::load(capacity)));
+    }
     if (operation == Call::bind || operation == Call::connect)
     {
-        if (arguments[2] < 3 || arguments[2] > C::address_capacity)
+        if (arguments[2] < (operation == Call::bind ? 2u : 3u) || arguments[2] > C::address_capacity)
         {
             return -22;
         }
@@ -100,6 +167,11 @@ i64 unix_pathname(
         if (!original.live())
         {
             return -9;
+        }
+        if (size == 2 && C::load(std::span<const u8>{bytes}.first(2)) == 1)
+        {
+            const auto status = scheduler.bind_unix_abstract(id, {});
+            return status ? 0 : failure(status);
         }
         auto path = C::decode_address({bytes.data(), size});
         if (!path)
@@ -166,31 +238,10 @@ i64 unix_pathname(
         }
         if (arguments[1])
         {
-            // This bounded API reports an unnamed peer. SO_PEERCRED supplies
-            // actual peer identity independently of pathname text.
-            std::array<u8, 2> address{};
-            C::store(address, 1);
-            const usize copied = capacity < address.size() ? capacity : address.size();
-            if (copied)
+            if (auto error =
+                    publish_address(prepared.value().description(), true, arguments[1], arguments[2], capacity))
             {
-                if (auto output = copy_out(arguments[1], std::span<const u8>{address.data(), copied}); !output)
-                {
-                    return failure(output);
-                }
-            }
-            if (!original.live())
-            {
-                return -9;
-            }
-            std::array<u8, 4> length{};
-            C::store(length, address.size());
-            if (auto output = copy_out(arguments[2], std::span<const u8>{length}); !output)
-            {
-                return failure(output);
-            }
-            if (!original.live())
-            {
-                return -9;
+                return error;
             }
         }
         const auto result = prepared.value().commit();
@@ -297,37 +348,52 @@ i64 unix_pathname(
         }
         if (arguments[4] && arguments[5])
         {
-            // An unnamed peer, as accept reports it.
-            std::array<u8, 2> address{};
-            C::store(address, 1);
-            const usize stored = capacity < address.size() ? capacity : address.size();
-            if (stored)
+            if (auto error = publish_address(id, true, arguments[4], arguments[5], capacity))
             {
-                if (auto output = copy_out(arguments[4], std::span<const u8>{address.data(), stored}); !output)
-                {
-                    return failure(output);
-                }
-            }
-            std::array<u8, 4> size{};
-            C::store(size, address.size());
-            if (auto output = copy_out(arguments[5], std::span<const u8>{size}); !output)
-            {
-                return failure(output);
+                return error;
             }
         }
         const auto received = operation_state.commit();
         return received ? static_cast<i64>(received.value()) : failure(received.status());
     }
-    if (operation == Call::getsockopt)
+    if (operation == Call::getsockopt || operation == Call::setsockopt)
     {
-        if (arguments[1] != C::sol_socket)
+        const auto option = static_cast<u32>(arguments[2]);
+        if (static_cast<u32>(arguments[1]) != C::sol_socket)
         {
             return -95;
         }
-        const bool credentials = arguments[2] == C::peercred;
-        if (!credentials && arguments[2] != C::so_type && arguments[2] != C::so_error)
+        const bool credentials = option == C::peercred;
+        const bool send = option == C::sndbuf, receive = option == C::rcvbuf, pass = option == C::passcred;
+        if (operation == Call::setsockopt)
         {
-            return -95;
+            if (static_cast<i32>(arguments[4]) < 4)
+            {
+                return -22;
+            }
+            std::array<u8, 4> input{};
+            if (!C::range(arguments[3], 4) || !copy_in(arguments[3], std::span<u8>{input}))
+            {
+                return -14;
+            }
+            if (!original.live())
+            {
+                return -9;
+            }
+            if (!send && !receive && !pass)
+            {
+                return -92;
+            }
+            const auto value = static_cast<u32>(C::load(input));
+            const u32 doubled = value > 212992 ? 425984 : value * 2;
+            const auto result = pass   ? scheduler.unix_options(id, {}, {}, value != 0)
+                                : send ? scheduler.unix_options(id, doubled < 4608 ? 4608 : doubled)
+                                       : scheduler.unix_options(id, {}, doubled < 2304 ? 2304 : doubled);
+            return result ? 0 : failure(result.status());
+        }
+        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error)
+        {
+            return -92;
         }
         if (!C::range(arguments[4], 4))
         {
@@ -344,6 +410,10 @@ i64 unix_pathname(
         }
         const usize length = credentials ? 12 : 4;
         const u32 capacity = static_cast<u32>(C::load(input));
+        if (capacity > 0x7fffffffu)
+        {
+            return -22;
+        }
         const usize copied = capacity < length ? capacity : length;
         if (!writable(arguments[4], 4)
             || (copied && (!C::range(arguments[3], copied) || !writable(arguments[3], copied))))
@@ -358,9 +428,13 @@ i64 unix_pathname(
         if (credentials)
         {
             auto peer = posix.unix_peer_credentials(id);
+            if (!peer && peer.status().code() == StatusCode::not_found)
+            {
+                peer = sched::UnixPeerCredentials{0, ~u32{0}, ~u32{0}};
+            }
             if (!peer)
             {
-                return peer.status().code() == StatusCode::not_found ? -107 : failure(peer.status());
+                return failure(peer.status());
             }
             if (peer.value().pid > static_cast<u64>(__INT32_MAX__))
             {
@@ -372,7 +446,20 @@ i64 unix_pathname(
         }
         else
         {
-            C::store(std::span<u8>{output}.first(4), arguments[2] == C::so_type ? C::stream : 0);
+            auto options = scheduler.unix_options(id);
+            if (!options)
+            {
+                return failure(options.status());
+            }
+            const auto& values = options.value();
+            C::store(
+                std::span<u8>{output}.first(4),
+                send                   ? values.send_buffer
+                : receive              ? values.receive_buffer
+                : pass                 ? values.pass_credentials
+                : option == C::so_type ? C::stream
+                                       : 0
+            );
         }
         if (copied)
         {

@@ -136,7 +136,8 @@ void live_identity()
     for (auto fd : pipe.value())
     {
         auto value = f->service.fstat(fd);
-        CHECK(value && value.value().attributes.valid == 0);
+        CHECK(value && value.value().attributes.has(fs::Attribute::inode));
+        CHECK(value.value().mode == (fs::mode_fifo | 0600u));
         CHECK(f->service.close(fd));
     }
 }

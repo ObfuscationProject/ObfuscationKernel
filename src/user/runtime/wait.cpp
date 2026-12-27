@@ -1,6 +1,7 @@
 // poll/select readiness waits and wait4 child waits.
 #include <ok/abi/linux_desktop.hpp>
 #include <ok/net/tcp_stream_poll.hpp>
+#include "ok/abi/linux_usage.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
 
@@ -1342,6 +1343,7 @@ i64 complete_child_wait(
     {
         return ready;
     }
+    sched::CpuUsage usage{};
     std::array<u8, 128> bytes{};
     auto field = [&](usize offset, u32 value)
     {
@@ -1358,6 +1360,11 @@ i64 complete_child_wait(
             return -10;
         }
         const auto* waiter = kernel.scheduler().find(pid);
+        if (request.usage)
+        {
+            usage = kernel.scheduler().cpu_usage(*child, 0);
+            usage += kernel.scheduler().cpu_usage(*child, -1);
+        }
         const u32 uid = child->credentials().uid;
         // CLD_EXITED 1, CLD_KILLED 2, CLD_DUMPED 3, CLD_STOPPED 5, CLD_CONTINUED 6.
         u32 status{}, code{}, value{};
@@ -1427,6 +1434,24 @@ i64 complete_child_wait(
                 request.output,
                 bytes.data(),
                 request.siginfo ? 128 : 4
+            ))
+        {
+            return -14;
+        }
+    }
+    if (ready && request.usage)
+    {
+        if (request.word_bytes != 4 && request.word_bytes != 8)
+        {
+            return -22;
+        }
+        abi::linux_user::UsageRecord record{{}, request.word_bytes, request.big_endian};
+        record.usage(usage);
+        if (!uaccess::copy_to_user(
+                parent->resources().native_space,
+                request.usage,
+                record.bytes.data(),
+                18 * record.width
             ))
         {
             return -14;

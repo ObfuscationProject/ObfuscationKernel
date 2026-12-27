@@ -1300,6 +1300,64 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     }
 }
 
+void SchedulerState::account_user_mode(bool entering)
+{
+    const auto& current = cpu_slots_[smp::current_cpu()];
+    if (!current.thread || !current.process)
+    {
+        return;
+    }
+    TaskHold hold{task_slot(*current.process)};
+    auto& thread = *current.thread;
+    const auto now = accounting_now();
+    if (entering)
+    {
+        thread.user_since_ns = now;
+        return;
+    }
+    if (thread.user_since_ns && now > thread.user_since_ns)
+    {
+        const auto elapsed = now - thread.user_since_ns;
+        thread.user_ns += elapsed;
+        current.process->user_ns_ += elapsed;
+    }
+    thread.user_since_ns = 0;
+}
+
+CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
+{
+    TaskHold hold{task_slot(process)};
+    if (who == -1)
+    {
+        return process.children_usage_;
+    }
+    const auto* selected = who == 1 ? cpu_slots_[smp::current_cpu()].thread : nullptr;
+    if (who == 1 && (!selected || selected->owner != process.pid()))
+    {
+        return {};
+    }
+    u64 total = selected ? selected->cpu_ns : process.cpu_ns_;
+    u64 user = selected ? selected->user_ns : process.user_ns_;
+    const auto now = accounting_now();
+    for (const auto& thread : process.live_threads())
+    {
+        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
+        {
+            continue;
+        }
+        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
+        if (since && now > since)
+        {
+            total += now - since;
+        }
+        if (thread.user_since_ns && now > thread.user_since_ns)
+        {
+            user += now - thread.user_since_ns;
+        }
+    }
+    return {user, total > user ? total - user : 0};
+}
+
 bool SchedulerState::resume_current(smp::CpuId cpu)
 {
     if (cpu >= smp::max_cpus)
@@ -1637,6 +1695,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             {
                 thread->state = ProcessState::runnable;
             }
+            thread->cpu_ns += ran;
             thread->fair_lag_ns = lag_after_run(thread->fair_lag_ns, ran);
             placed = enqueue_locked(slot, *thread);
             // Off the queue it sleeps: its lag shrinks until it is queued again.
@@ -1666,24 +1725,8 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
     {
         return process.cpu_ns_;
     }
-    auto& slot = task_slot(process);
-    // Occupying and leaving a CPU hold this lock, so no part counts twice.
-    TaskHold hold{slot};
-    u64 total = process.cpu_ns_;
-    const auto now = accounting_now();
-    for (const auto& thread : process.live_threads())
-    {
-        if (thread.on_cpu >= smp::max_cpus)
-        {
-            continue;
-        }
-        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
-        if (since && now > since)
-        {
-            total += now - since;
-        }
-    }
-    return total;
+    const auto usage = cpu_usage(process, 0);
+    return usage.user + usage.system;
 }
 
 u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
@@ -3170,9 +3213,15 @@ Result<i32> SchedulerState::wait_process(ProcessId parent, ProcessId child)
         return Status::would_block("child has not exited");
     }
     const auto code = process->exit_code();
+    auto usage = cpu_usage(*process, 0);
+    usage += cpu_usage(*process, -1);
     if (auto status = reap_process(child); !status.ok())
     {
         return status;
+    }
+    {
+        TaskHold hold{task_slot(*parent_process)};
+        parent_process->children_usage_ += usage;
     }
     return code;
 }

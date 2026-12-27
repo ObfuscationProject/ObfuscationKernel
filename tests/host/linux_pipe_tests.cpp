@@ -272,6 +272,69 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     CHECK(call(fcntl, {3, 1, 0, 0}) == 1 && call(fcntl, {4, 1, 0, 0}) == 1);
     CHECK(call(fcntl, {3, 3, 0, 0}) == Flags::nonblock && call(fcntl, {4, 3, 0, 0}) == (Flags::nonblock | 1));
     constexpr uptr data = hw::user_begin + 256;
+    using Pipe = lu::PipeCodec<P>;
+    using Lock = user::native::RecordLockCodec<P>;
+    constexpr u32 query = Lock::narrow ? Lock::get64 : Lock::get;
+    constexpr u32 set = Lock::narrow ? Lock::get64 + 1 : 6;
+    constexpr usize start = P == lu::Profile::i386 ? 4 : 8;
+    std::array<u8, 32> flock{};
+    auto lockfield = [&](usize offset, usize width, u64 value)
+    {
+        lu::UnixPathCodec<P>::store(std::span<u8>{flock}.subspan(offset, width), value);
+        std::memcpy(mock::memory.data() + 256, flock.data(), flock.size());
+    };
+    lockfield(0, 2, 1);
+    lockfield(start, 8, 15);
+    lockfield(start + 8, 8, static_cast<u64>(-5));
+    CHECK(call(fcntl, {3, set, data}) == -9);
+    CHECK(call(fcntl, {4, set, data}) == 0);
+    CHECK(call(fcntl, {3, query, data}) == 0);
+    CHECK(lu::UnixPathCodec<P>::load({reinterpret_cast<u8*>(mock::memory.data()) + 256, 2}) == 2);
+    static sched::ProcessResources other;
+    const auto key = sched::lock_file_key(
+        resources.files.entry(3)->description,
+        *kernel.scheduler().open_description(resources.files.entry(3)->description)
+    );
+    sched::RecordLock conflict{key, 123, &other, 0, 20, 1};
+    CHECK(kernel.scheduler().record_lock(conflict, true, false));
+    CHECK(conflict.pid == pid && conflict.first == 10 && conflict.last == 14);
+    auto duplicate = kernel.posix().duplicate(3);
+    CHECK(duplicate && kernel.posix().close(duplicate.value()));
+    conflict = {key, 123, &other, 0, 20, 1};
+    CHECK(kernel.scheduler().record_lock(conflict, true, false) && conflict.type == 2);
+    CHECK(call(fcntl, {4, 1032}) == 65536);
+    CHECK(call(fcntl, {3, 1031, 4097}) == 8192);
+    CHECK(call(fcntl, {4, 1031, 65537}) == -1);
+    CHECK(call(fcntl, {3, 1031, 0xffffffffu}) == -22);
+    CHECK(call(fcntl, {1, 1032}) == -9);
+    CHECK(call(lu::Operation::ioctl, {3, Pipe::fionbio, 0}) == -14);
+    std::memset(mock::memory.data() + 256, 0, 4);
+    CHECK(call(lu::Operation::ioctl, {3, Pipe::fionbio, data}) == 0);
+    CHECK(call(fcntl, {3, 3}) == 0);
+    mock::memory[256] = std::byte{1};
+    CHECK(call(lu::Operation::ioctl, {3, Pipe::fionbio, data}) == 0);
+    const auto info = kernel.posix().fstat(3);
+    CHECK(info && info.value().attributes.inode == kernel.posix().fstat(4).value().attributes.inode);
+    std::array<u8, 256> stat{};
+    CHECK(lu::StatCodec<P>::encode(info.value(), lu::StatLayout::statx, stat));
+    CHECK(lu::UnixPathCodec<P>::load(std::span<u8>{stat}.subspan(28, 2)) == (fs::mode_fifo | 0600u));
+    std::array<std::byte, 8192> block{};
+    for (usize i = 0; i < block.size(); ++i)
+    {
+        block[i] = static_cast<std::byte>(i % 251);
+    }
+    CHECK(kernel.posix().write(4, std::span{block}.first(8191)).value() == 8191);
+    CHECK(kernel.posix().write(4, std::span{block}.first(2)).status().code() == StatusCode::would_block);
+    CHECK(call(fcntl, {3, 1031, 4096}) == -16);
+    CHECK(call(lu::Operation::ioctl, {4, Pipe::fionread, data}) == 0);
+    CHECK(lu::UnixPathCodec<P>::load({reinterpret_cast<u8*>(mock::memory.data()) + 256, 4}) == 8191);
+    std::array<std::byte, 8192> got{};
+    CHECK(kernel.posix().read(3, got).value() == 8191);
+    CHECK(std::memcmp(block.data(), got.data(), 8191) == 0);
+    std::memcpy(mock::memory.data(), block.data(), block.size());
+    CHECK(call(lu::Operation::write, {4, hw::user_begin, block.size(), 0}) == 8192);
+    CHECK(kernel.posix().read(3, got).value() == 8192 && block == got);
+    CHECK(call(fcntl, {3, 1031, 0}) == 4096);
     CHECK(call(lu::Operation::read, {3, data, 1, 0}) == -11);
     mock::memory[256] = std::byte{'p'};
     CHECK(call(lu::Operation::write, {4, data, 1, 0}) == 1);
@@ -547,10 +610,57 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    CHECK(native::activate_pool(&kernel));
+    kernel.scheduler().bind_pipe_pages(native::page_pool);
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
     const auto made = kernel.scheduler().create_user_process("pipe-adapter", context);
     CHECK(made && kernel.posix().activate(made.value()));
     const auto pid = made.value();
+    {
+        auto& scheduler = kernel.scheduler();
+        auto& service = kernel.posix();
+        auto& resources = scheduler.find(pid)->resources();
+        const auto pipe_id = [&](i32 fd)
+        { return scheduler.open_description(resources.files.entry(fd)->description)->pipe; };
+        const auto baseline = native::page_pool.object_count();
+        std::array<i32, 33> readers{};
+        for (usize i = 0; i < readers.size(); ++i)
+        {
+            const auto ends = service.pipe();
+            CHECK(ends);
+            readers[i] = ends.value()[0];
+            CHECK(service.close(ends.value()[1]));
+            CHECK(scheduler.pipe_size(pipe_id(readers[i])).value() == (i == 32 ? 4096 : 65536));
+        }
+        CHECK(native::page_pool.object_count() == baseline);
+        CHECK(scheduler.pipe_size(pipe_id(readers.back()), 8192).status().code() == StatusCode::permission);
+        CHECK(service.close(readers[0]));
+        CHECK(scheduler.pipe_size(pipe_id(readers.back()), 65536).value() == 65536);
+        for (usize i = 1; i < readers.size(); ++i)
+        {
+            CHECK(service.close(readers[i]));
+        }
+        const auto ends = service.pipe();
+        CHECK(ends);
+        const auto reader = ends.value()[0], writer = ends.value()[1];
+        static std::array<std::byte, 65536> in{}, out{};
+        for (usize i = 0; i < in.size(); ++i)
+        {
+            in[i] = static_cast<std::byte>(i % 251);
+        }
+        CHECK(service.write(writer, in).value() == in.size());
+        CHECK(native::page_pool.object_count() == baseline + 15);
+        CHECK(service.read(reader, std::span{out}.first(65000)).value() == 65000);
+        CHECK(scheduler.pipe_size(pipe_id(reader), 4096).value() == 4096);
+        CHECK(service.write(writer, std::span{in}.first(3560)).value() == 3560);
+        CHECK(service.read(reader, out).value() == 4096);
+        CHECK(!std::memcmp(out.data(), in.data() + 65000, 536) && !std::memcmp(out.data() + 536, in.data(), 3560));
+        CHECK(native::page_pool.object_count() == baseline);
+        CHECK(scheduler.pipe_size(pipe_id(reader), 65536).value() == 65536);
+        CHECK(service.write(writer, in).value() == in.size());
+        CHECK(service.close(reader) && service.close(writer));
+        CHECK(native::page_pool.object_count() == baseline);
+    }
     pipes<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1});
     pipes<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5});
     pipes<lu::Profile::aarch64>(kernel, pid, 8, {0, 1, 2, 3});

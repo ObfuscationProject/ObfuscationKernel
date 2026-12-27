@@ -22,7 +22,7 @@ words and signals. Each path has its own locks ([locking](locking.md)):
 | Path | Locks | Without the kernel lock since |
 | --- | --- | --- |
 | Pipes | `files` and `ofd_table` for the descriptors, then the pipe's own `pipe` lock (34) for its ring, counts and revision; readers and writers wait on `wait_hash` channels | WP7a (single-threaded callers; a wait's resume runs under the kernel lock) |
-| AF_UNIX stream, datagram and pathname sockets | `ofd_table` (32) for the endpoints, rights records and the rights collection; the pipe lock for the stream ring | WP7a |
+| AF_UNIX stream sockets, pathname and abstract bindings | `ofd_table` (32) for the endpoints, rights records and the rights collection; the pipe lock for the stream ring | WP7a |
 | PTYs and terminals | `tty` (36), with prepare, copy, commit around user copies | WP7a |
 | UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | WP7a |
 | Futex | 64 bucket locks (42, and 43 for the second bucket of a pair); WAKE_OP and CMP_REQUEUE also hold the caller's `mm` | WP6 |
@@ -34,3 +34,7 @@ to the step; the waker completes the wait by ticket under the waiter's `task`
 lock (`docs/modules/scheduler.md`). `scripts/test_descriptor_races.py` races
 the pipe, AF_UNIX rights and PTY commit paths on host threads with the real
 locks (scope=model).
+
+The [pipe adapter](../abi/linux-pipes.md) describes resizing and atomic
+writes. The [UNIX stream adapter](../abi/linux-unix-pathname.md) describes
+names, half-close, credentials and the fixed transport limits.

@@ -364,7 +364,7 @@ Result<std::array<Fd, 2>> PosixService::pipe(u32 flags)
     {
         return Status::invalid_argument("unsupported pipe flags");
     }
-    return scheduler_->create_pipe(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK);
+    return scheduler_->create_pipe(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK, euid(), egid());
 }
 
 Result<std::array<Fd, 2>> PosixService::unix_socketpair(u32 flags)
@@ -377,7 +377,8 @@ Result<std::array<Fd, 2>> PosixService::unix_socketpair(u32 flags)
     {
         return Status::invalid_argument("unsupported AF_UNIX socket flags");
     }
-    return scheduler_->create_unix_socketpair(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK);
+    return scheduler_
+        ->create_unix_socketpair(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK, {getpid(), euid(), egid()});
 }
 
 Result<Fd> PosixService::unix_socket(u32 flags)
@@ -403,6 +404,10 @@ Status PosixService::bind_unix_description(u16 description, std::string_view pat
     {
         return admitted;
     }
+    if (!path.empty() && !path.front())
+    {
+        return scheduler_->bind_unix_abstract(description, path);
+    }
     auto context = path_context(at_FDCWD, path);
     if (!context)
     {
@@ -415,7 +420,7 @@ Status PosixService::bind_unix_description(u16 description, std::string_view pat
     }
     // RAM creation has no provider callbacks. Admission above guarantees the
     // binding transfer performs no allocation or fallible post-publication work.
-    return scheduler_->bind_unix_socket(description, std::move(node.value()));
+    return scheduler_->bind_unix_socket(description, std::move(node.value()), path);
 }
 
 Status PosixService::listen_unix_description(u16 description, usize backlog)
@@ -432,6 +437,15 @@ Result<bool> PosixService::connect_unix_description(u16 description, std::string
     if (!initialized_ || !scheduler_ || !vfs_)
     {
         return Status::not_initialized("UNIX connect owner is unavailable");
+    }
+    if (!path.empty() && !path.front())
+    {
+        const auto status = scheduler_->connect_unix_socket(description, nullptr, {getpid(), euid(), egid()}, path);
+        if (!status && status.code() != StatusCode::not_found)
+        {
+            return status;
+        }
+        return static_cast<bool>(status);
     }
     auto context = path_context(at_FDCWD, path);
     if (!context)
@@ -488,7 +502,7 @@ Result<usize> PosixService::send_unix_rights(
     {
         return Status::not_initialized("POSIX scheduler is unavailable");
     }
-    return scheduler_->send_unix_rights(resources(), fd, payload, descriptors, nonblocking);
+    return scheduler_->send_unix_rights(resources(), fd, payload, descriptors, nonblocking, {getpid(), uid(), gid()});
 }
 
 Result<sched::UnixReceive> PosixService::prepare_unix_receive(
@@ -497,15 +511,24 @@ Result<sched::UnixReceive> PosixService::prepare_unix_receive(
     usize descriptor_capacity,
     bool peek,
     bool close_on_exec,
-    bool nonblocking
+    bool nonblocking,
+    usize credential_capacity
 )
 {
     if (!scheduler_)
     {
         return Status::not_initialized("POSIX scheduler is unavailable");
     }
-    return scheduler_
-        ->prepare_unix_receive(resources(), fd, preview, descriptor_capacity, peek, close_on_exec, nonblocking);
+    return scheduler_->prepare_unix_receive(
+        resources(),
+        fd,
+        preview,
+        descriptor_capacity,
+        peek,
+        close_on_exec,
+        nonblocking,
+        credential_capacity
+    );
 }
 
 Result<Fd> PosixService::install_native_udp(u32 handle, bool close_on_exec, bool nonblocking)
@@ -813,7 +836,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
             {
                 ready.events |= requested & ReadyEvents::readable;
             }
-            if (!state.writers)
+            if (!state.writers && (!unix_stream || !write_state.readers))
             {
                 ready.events |= ReadyEvents::hangup;
             }
@@ -1110,7 +1133,9 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
             entry->unix_write_pipe != sched::invalid_description ? entry->unix_write_pipe : entry->pipe,
             in,
             (entry->flags & o_NONBLOCK) != 0,
-            entry->unix_write_pipe == sched::invalid_description
+            entry->unix_write_pipe == sched::invalid_description,
+            entry->unix_write_pipe == sched::invalid_description ? sched::UnixPeerCredentials{}
+                                                                 : sched::UnixPeerCredentials{getpid(), uid(), gid()}
         );
     }
     if (entry->console)
@@ -2001,7 +2026,24 @@ Result<FileStatus> PosixService::fstat(Fd fd) const
                 .block_size = fs::metadata_block_size
             };
         }
-        return FileStatus{.type = fs::NodeType::device, .mode = fs::mode_fifo | 0600u};
+        const auto info = scheduler_->pipe_readiness(entry->pipe);
+        if (!info)
+        {
+            return info.status();
+        }
+        fs::FileAttributes attributes{};
+        attributes.inode = info.value().inode;
+        attributes.mark(fs::Attribute::inode);
+        attributes.mark(fs::Attribute::blocks512);
+        return FileStatus{
+            .type = fs::NodeType::device,
+            .mode = fs::mode_fifo | 0600u,
+            .uid = info.value().uid,
+            .gid = info.value().gid,
+            .block_size = sched::pipe_capacity,
+            .attributes = attributes,
+            .provider = FileStatusProvider::anonymous_pipe
+        };
     }
     if (entry->native_udp_handle)
     {

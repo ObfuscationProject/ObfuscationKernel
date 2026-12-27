@@ -83,7 +83,8 @@ enum class FileStatusProvider : u8
 {
     filesystem,
     volatile_shared_file,
-    anonymous_inode
+    anonymous_inode,
+    anonymous_pipe
 };
 
 struct FileStatus
@@ -361,7 +362,8 @@ public:
         usize descriptor_capacity,
         bool peek = false,
         bool close_on_exec = false,
-        bool nonblocking = false
+        bool nonblocking = false,
+        usize credential_capacity = ~usize{0}
     );
     Result<Fd> memfd_create(std::string_view name, u32 flags);
     // The caller owns the endpoint until this successfully publishes its OFD.

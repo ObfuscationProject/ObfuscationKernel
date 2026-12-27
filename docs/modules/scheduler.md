@@ -74,8 +74,11 @@ creating module records. GUI monitor auto-refresh is throttled by the kernel
 tick; user-driven redraws such as open, resize, and scroll still render
 immediately. The GUI monitor samples scheduler counters per refresh, so displayed
 CPU percentages are interval deltas rather than ever-growing boot averages.
-Future work should replace the simulated dispatch counters with timer-derived
-runtime deltas.
+Linux [CPU accounting](process-resources.md#cpu-accounting) uses the
+monotonic clock at CPU slot occupation and release. User entry and trap
+return delimit the user portion. The remainder is system time, including
+work spent in the kernel while the thread still occupies the CPU. A read
+includes running stretches under the process task lock.
 
 `python3 scripts/test_static_dispatch.py` runs host model tests under all ten
 architecture profile macros. It exercises the default policy and an independent

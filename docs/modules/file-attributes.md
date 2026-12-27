@@ -4,7 +4,7 @@
 validity mask. An unavailable field has no asserted value. It is not a successful
 zero inode, device or epoch. SDK/module ABI14 carries the new C++ return layout;
 the native UAPI0.4.0 `ok_stat` record and its copyout size remain unchanged through
-an explicit field projection. Native Linux stat-family wire codecs remain disabled.
+an explicit field projection. Linux wire layouts are selected by the stat codec.
 
 Every VFS assigns nonzero monotonically allocated RAM inode numbers, including
 archive-backed RAM nodes. Hard links, renames and retained unlinked nodes keep the
@@ -34,10 +34,10 @@ identity is attached by checked VFS/POSIX composition, not fabricated by a Node.
 The default writable ext4 policy does not maintain timestamps; its times are unavailable
 from mount time, including before the first mutation. SDK20 adds an explicit
 opt-in [maintained policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md), qualified by separate
-event/fault, native/musl and Linux interoperability gates. RAM and archive-v1 have no
-epoch source and also leave times unavailable. Pipe and console records remain
-explicitly incomplete because they have no qualified identity providers in this
-slice. Since WT2.2 a terminal description (the boot stdio console included)
+event/fault, native/musl and Linux interoperability gates. The /dev/shm RAM mount uses a fixed kernel epoch. Other RAM and
+archive-v1 nodes leave times unavailable. Anonymous pipes have their own provider. Both endpoints
+share a FIFO inode, creator credentials, one link and zero size and blocks.
+Their statx mask excludes timestamps. Since WT2.2 a terminal description (the boot stdio console included)
 reports the device node it was opened from once the attached device filesystem
 is mounted, and device nodes carry their own number in `FileAttributes::special`
 (`Attribute::special_device`, Linux `st_rdev`); see the

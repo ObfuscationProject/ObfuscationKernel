@@ -23,33 +23,55 @@ void SchedulerState::discard_desktop_object(DesktopHandle handle)
 Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(epoll);
-    auto *object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
-    if (!object) return Status::invalid_argument("epoll_ctl descriptor is not an epoll instance");
-    const auto *watched = open_description(target);
-    if (!watched || !watched->references) return Status::bad_descriptor("epoll_ctl target is not open");
+    const auto* open = open_description(epoll);
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+    if (!object)
+    {
+        return Status::invalid_argument("epoll_ctl descriptor is not an epoll instance");
+    }
+    const auto* watched = open_description(target);
+    if (!watched || !watched->references)
+    {
+        return Status::bad_descriptor("epoll_ctl target is not open");
+    }
     usize index = 0;
     while (index < object->count && !(object->entries[index].description == target && object->entries[index].fd == fd))
+    {
         ++index;
+    }
     const bool found = index < object->count;
     if (operation == 2)
     {
-        if (!found) return Status::not_found("epoll_ctl target is not registered");
+        if (!found)
+        {
+            return Status::not_found("epoll_ctl target is not registered");
+        }
         DesktopObjects::remove_entry(*object, index);
         return {};
     }
     if (operation == 1)
     {
-        if (found) return Status::already_exists("epoll_ctl target is already registered");
-        if (object->count == object->entries.size()) return Status::no_space("epoll instance registration table is full");
+        if (found)
+        {
+            return Status::already_exists("epoll_ctl target is already registered");
+        }
+        if (object->count == object->entries.size())
+        {
+            return Status::no_space("epoll instance registration table is full");
+        }
         if (watched->desktop.kind == DesktopKind::epoll && epoll_reaches_locked(target, epoll, 0))
+        {
             return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
+        }
         object->entries[object->count++] = {target, fd, events, data, false, false, 0};
         return {};
     }
     if (operation == 3)
     {
-        if (!found) return Status::not_found("epoll_ctl target is not registered");
+        if (!found)
+        {
+            return Status::not_found("epoll_ctl target is not registered");
+        }
         object->entries[index].events = events;
         object->entries[index].data = data;
         object->entries[index].disabled = false;
@@ -62,32 +84,48 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
 Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output) const
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(epoll);
-    auto *object = open && open->references
-        ? const_cast<DesktopObjects &>(desktop_objects_).epoll(open->desktop) : nullptr;
-    if (!object) return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
+    const auto* open = open_description(epoll);
+    auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    if (!object)
+    {
+        return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
+    }
     usize count = 0;
     for (usize index = 0; index < object->count && count < output.size(); ++index)
-        if (!object->entries[index].disabled) output[count++] = object->entries[index];
+    {
+        if (!object->entries[index].disabled)
+        {
+            output[count++] = object->entries[index];
+        }
+    }
     return count;
 }
 
 void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(epoll);
-    auto *object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
-    if (!object) return;
+    const auto* open = open_description(epoll);
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+    if (!object)
+    {
+        return;
+    }
     for (usize index = 0; index < object->count; ++index)
+    {
         if (object->entries[index].description == target && object->entries[index].fd == fd)
         {
-            if (oneshot) object->entries[index].disabled = true;
+            if (oneshot)
+            {
+                object->entries[index].disabled = true;
+            }
             if (edge)
             {
                 object->entries[index].edge_valid = true;
                 object->entries[index].edge_stamp = stamp;
             }
         }
+    }
 }
 
 // Under ofd_table: whether `from` is the epoll description `epoll` or one of
@@ -95,18 +133,29 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
 // counts as reaching (Linux ep_loop_check and EP_MAX_NESTS).
 bool SchedulerState::epoll_reaches_locked(u16 from, u16 epoll, usize depth) const
 {
-    if (from == epoll) return true;
-    if (depth >= max_epoll_nesting) return true;
-    const auto *open = open_description(from);
-    auto *object = open && open->references
-        ? const_cast<DesktopObjects &>(desktop_objects_).epoll(open->desktop) : nullptr;
-    if (!object) return false;
+    if (from == epoll)
+    {
+        return true;
+    }
+    if (depth >= max_epoll_nesting)
+    {
+        return true;
+    }
+    const auto* open = open_description(from);
+    auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    if (!object)
+    {
+        return false;
+    }
     for (usize index = 0; index < object->count; ++index)
     {
-        const auto *watched = open_description(object->entries[index].description);
-        if (watched && watched->references && watched->desktop.kind == DesktopKind::epoll &&
-            epoll_reaches_locked(object->entries[index].description, epoll, depth + 1))
+        const auto* watched = open_description(object->entries[index].description);
+        if (watched && watched->references && watched->desktop.kind == DesktopKind::epoll
+            && epoll_reaches_locked(object->entries[index].description, epoll, depth + 1))
+        {
             return true;
+        }
     }
     return false;
 }
@@ -124,9 +173,12 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 descrip
     TimerSetting previous{};
     {
         const OfdGuard table(ofd_table_);
-        const auto *open = open_description(description);
-        auto *timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
-        if (!timer) return Status::bad_descriptor("descriptor is not a timerfd");
+        const auto* open = open_description(description);
+        auto* timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
+        if (!timer)
+        {
+            return Status::bad_descriptor("descriptor is not a timerfd");
+        }
         key = timerfd_wait_key(open->desktop);
         timer->expire(now);
         previous = {timer->next ? timer->next - now : 0, timer->interval};
@@ -144,19 +196,25 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 descrip
 Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 description, u64 now)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    auto *timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
-    if (!timer) return Status::bad_descriptor("descriptor is not a timerfd");
+    const auto* open = open_description(description);
+    auto* timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
+    if (!timer)
+    {
+        return Status::bad_descriptor("descriptor is not a timerfd");
+    }
     timer->expire(now);
     return TimerSetting{timer->next ? timer->next - now : 0, timer->interval};
 }
 
-Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u64 &wake_at, WaitTicket &ticket)
+Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u64& wake_at, WaitTicket& ticket)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    auto *timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
-    if (!timer) return Status::bad_descriptor("descriptor is not a timerfd");
+    const auto* open = open_description(description);
+    auto* timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
+    if (!timer)
+    {
+        return Status::bad_descriptor("descriptor is not a timerfd");
+    }
     timer->expire(now);
     wake_at = timer->next;
     if (!timer->expirations)
@@ -164,7 +222,10 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
         if (park)
         {
             auto registered = register_current_wait(desktop_wait, timerfd_wait_key(open->desktop));
-            if (!registered) return registered.status();
+            if (!registered)
+            {
+                return registered.status();
+            }
             ticket = registered.value();
         }
         return Status::would_block("timerfd has not expired");
@@ -177,9 +238,12 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
 Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 description, u64 now)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    auto *timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
-    if (!timer) return Status::bad_descriptor("descriptor is not a timerfd");
+    const auto* open = open_description(description);
+    auto* timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
+    if (!timer)
+    {
+        return Status::bad_descriptor("descriptor is not a timerfd");
+    }
     timer->expire(now);
     return TimerfdReadiness{timer->expirations != 0, timer->next, timer->total};
 }
@@ -187,9 +251,12 @@ Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 d
 Status SchedulerState::signalfd_set_mask(u16 description, SignalMask mask)
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    auto *signals = open && open->references ? desktop_objects_.signalfd(open->desktop) : nullptr;
-    if (!signals) return Status::invalid_argument("descriptor is not a signalfd");
+    const auto* open = open_description(description);
+    auto* signals = open && open->references ? desktop_objects_.signalfd(open->desktop) : nullptr;
+    if (!signals)
+    {
+        return Status::invalid_argument("descriptor is not a signalfd");
+    }
     signals->mask = mask;
     return {};
 }
@@ -197,10 +264,13 @@ Status SchedulerState::signalfd_set_mask(u16 description, SignalMask mask)
 Result<SignalMask> SchedulerState::signalfd_mask(u16 description) const
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    auto *signals = open && open->references
-        ? const_cast<DesktopObjects &>(desktop_objects_).signalfd(open->desktop) : nullptr;
-    if (!signals) return Status::invalid_argument("descriptor is not a signalfd");
+    const auto* open = open_description(description);
+    auto* signals =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).signalfd(open->desktop) : nullptr;
+    if (!signals)
+    {
+        return Status::invalid_argument("descriptor is not a signalfd");
+    }
     return signals->mask;
 }
 
@@ -210,14 +280,22 @@ Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
     u64 key{}, value{};
     {
         const OfdGuard table(ofd_table_);
-        const auto *open = open_description(description);
-        auto *counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
-        if (!counter) return Status::bad_descriptor("descriptor is not an eventfd");
+        const auto* open = open_description(description);
+        auto* counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
+        if (!counter)
+        {
+            return Status::bad_descriptor("descriptor is not an eventfd");
+        }
         key = eventfd_wait_key(open->desktop);
         if (!counter->counter)
         {
             if (park)
-                if (auto ticket = register_current_wait(desktop_wait, key); !ticket) return ticket.status();
+            {
+                if (auto ticket = register_current_wait(desktop_wait, key); !ticket)
+                {
+                    return ticket.status();
+                }
+            }
             return Status::would_block("eventfd counter is zero");
         }
         value = counter->semaphore ? 1 : counter->counter;
@@ -230,22 +308,36 @@ Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
 
 Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
 {
-    if (value == ~u64{0}) return Status::invalid_argument("eventfd cannot add 2^64-1");
+    if (value == ~u64{0})
+    {
+        return Status::invalid_argument("eventfd cannot add 2^64-1");
+    }
     OwedWakeBatch owed{owed_wakes_};
     u64 key{};
     {
         const OfdGuard table(ofd_table_);
-        const auto *open = open_description(description);
-        auto *counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
-        if (!counter) return Status::bad_descriptor("descriptor is not an eventfd");
+        const auto* open = open_description(description);
+        auto* counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
+        if (!counter)
+        {
+            return Status::bad_descriptor("descriptor is not an eventfd");
+        }
         key = eventfd_wait_key(open->desktop);
         if (value > eventfd_counter_max - counter->counter)
         {
             if (park)
-                if (auto ticket = register_current_wait(desktop_wait, key); !ticket) return ticket.status();
+            {
+                if (auto ticket = register_current_wait(desktop_wait, key); !ticket)
+                {
+                    return ticket.status();
+                }
+            }
             return Status::would_block("eventfd counter would overflow");
         }
-        if (!value) return {};
+        if (!value)
+        {
+            return {};
+        }
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
     }
@@ -256,9 +348,12 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
 Result<SchedulerState::EventfdReadiness> SchedulerState::eventfd_readiness(u16 description) const
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    const auto *counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
-    if (!counter) return Status::bad_descriptor("descriptor is not an eventfd");
+    const auto* open = open_description(description);
+    const auto* counter = open && open->references ? desktop_objects_.eventfd(open->desktop) : nullptr;
+    if (!counter)
+    {
+        return Status::bad_descriptor("descriptor is not an eventfd");
+    }
     return EventfdReadiness{counter->counter != 0, counter->counter < eventfd_counter_max};
 }
 
@@ -266,27 +361,38 @@ Status SchedulerState::flock(u64 key, u16 owner, u32 operation, bool park)
 {
     OwedWakeBatch owed{owed_wakes_};
     bool released = false;
+    Status status{};
     {
         const OfdGuard table(ofd_table_);
-        const auto *open = open_description(owner);
-        if (!open || !open->references) return Status::bad_descriptor("flock descriptor is not open");
+        const auto* open = open_description(owner);
+        if (!open || !open->references)
+        {
+            return Status::bad_descriptor("flock descriptor is not open");
+        }
         // Owed before any change a waiter could observe (spec 4.10).
-        if (operation == 8 || operation == 1) owed.owe(static_cast<u8>(desktop_wait), flock_wait_key(key));
-        auto status = desktop_objects_.flock(key, owner, operation, released);
+        owed.owe(static_cast<u8>(desktop_wait), flock_wait_key(key));
+        status = desktop_objects_.flock(key, owner, operation, released);
         if (status.code() == StatusCode::would_block && park)
-            if (auto ticket = register_current_wait(desktop_wait, flock_wait_key(key)); !ticket) return ticket.status();
-        if (!status) return status;
+        {
+            if (auto ticket = register_current_wait(desktop_wait, flock_wait_key(key)); !ticket)
+            {
+                status = ticket.status();
+            }
+        }
     }
-    if (released) wake_waiters(desktop_wait, flock_wait_key(key));
-    return {};
+    if (released)
+    {
+        wake_waiters(desktop_wait, flock_wait_key(key));
+    }
+    return status;
 }
 
 i32 SchedulerState::desktop_timer_clock(u16 description) const
 {
     const OfdGuard table(ofd_table_);
-    const auto *open = open_description(description);
-    const auto *timer = open && open->references
-        ? const_cast<DesktopObjects &>(desktop_objects_).timerfd(open->desktop) : nullptr;
+    const auto* open = open_description(description);
+    const auto* timer =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).timerfd(open->desktop) : nullptr;
     return timer ? timer->clock : -1;
 }
 

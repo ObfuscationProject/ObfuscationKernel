@@ -609,6 +609,19 @@ Metadata RamNode::metadata() const
     smp::ScopedSpinLock guard(lock_);
     auto out = metadata_;
     out.blocks = blocks_for_size(out.size);
+    if (shm_)
+    {
+        // Like devfs, this volatile mount has a fixed epoch.
+        out.block_size = max_file_data;
+        out.attributes.mark(Attribute::blocks512);
+        for (auto* time : {&out.attributes.access, &out.attributes.modification, &out.attributes.change})
+        {
+            time->source = TimestampSource::kernel_fixed;
+        }
+        out.attributes.mark(Attribute::access_time);
+        out.attributes.mark(Attribute::modification_time);
+        out.attributes.mark(Attribute::change_time);
+    }
     return out;
 }
 
@@ -978,17 +991,31 @@ Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent) co
 }
 
 // The pools are shared by every RAM filesystem of the VFS, so each reports the
-// same counts, as `df -i /tmp` shows them.
+// same node counts. The shm mount also has a payload limit.
 Result<FilesystemStatistics> RamNode::filesystem_statistics() const
 {
     if (!owner_)
     {
         return Status::unsupported("RAM node has no owning filesystem");
     }
-    return owner_->ram_statistics();
+    return owner_->ram_statistics(shm_);
 }
 
-FilesystemStatistics VirtualFileSystem::ram_statistics() const
+// Count open, unlinked files until their last reference goes away.
+usize VirtualFileSystem::shm_buffers() const
+{
+    usize used{};
+    for (const auto& node : nodes_)
+    {
+        if (node.shm_ && node.data_ && !node.reusable())
+        {
+            ++used;
+        }
+    }
+    return used;
+}
+
+FilesystemStatistics VirtualFileSystem::ram_statistics(bool shm) const
 {
     smp::ScopedSpinLock pool(ram_pool_);
     FilesystemStatistics out{
@@ -1010,6 +1037,15 @@ FilesystemStatistics VirtualFileSystem::ram_statistics() const
     for (const auto& node : nodes_)
     {
         out.free_blocks += node.data_ && node.reusable();
+    }
+    if (shm)
+    {
+        out.blocks = max_shm_buffers;
+        const auto left = max_shm_buffers - shm_buffers();
+        if (out.free_blocks > left)
+        {
+            out.free_blocks = left;
+        }
     }
     out.available_blocks = out.free_blocks;
     return out;
@@ -1566,6 +1602,49 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
     return finish_root(preserve_operation(std::move(result), cleanup));
 }
 
+// Boot selects the root and covers /dev before installing this mount.
+Status VirtualFileSystem::mount_shm()
+{
+    if (shm_mount_.valid())
+    {
+        return Status::busy("shared memory is already mounted");
+    }
+    auto point = stat("/dev/shm");
+    if (!point)
+    {
+        if (point.status().code() != StatusCode::not_found)
+        {
+            return point.status();
+        }
+        if (auto status = create("/dev/shm", NodeType::directory); !status)
+        {
+            return status;
+        }
+    }
+    auto mounted = mount_ram_owned("/dev/shm", 01777, 0, 0);
+    if (!mounted)
+    {
+        return mounted.status();
+    }
+    shm_mount_ = mounted.value();
+    static_cast<RamNode*>(mounts_[shm_mount_.id() - 1].root)->shm_ = true;
+    return {};
+}
+
+Status VirtualFileSystem::detach_shm()
+{
+    if (!shm_mount_.valid())
+    {
+        return {};
+    }
+    auto status = detach(shm_mount_);
+    if (status)
+    {
+        shm_mount_ = {};
+    }
+    return status;
+}
+
 Result<VfsMountHandle> VirtualFileSystem::mount_ram_owned(std::string_view path, u32 mode, u32 uid, u32 gid)
 {
     OperationGuard operation(*this, nullptr, OperationMode::exclusive);
@@ -1802,7 +1881,10 @@ Status VirtualFileSystem::preflight_owned_mounts(std::span<const OwnedMountExpec
         {
             continue;
         }
-        bool declared = false;
+        // The kernel owns this attachment through the descriptor drain.
+        const auto& entry = mounts_[index];
+        bool declared = shm_mount_.id() == index + 1 && entry.phase == MountPhase::owned_ram
+                        && entry.path.view() == "/dev/shm" && entry.ram_root_reference && entry.covered_reference;
         for (const auto& requirement : expected)
         {
             if (requirement.attachment.id_ == index + 1)
@@ -2338,7 +2420,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 }
                 return held;
             }
-            auto* node = allocate_node(resolved.leaf.view(), type);
+            auto* node = allocate_node(resolved.leaf.view(), type, false, ram_parent->shm_);
             if (!node)
             {
                 return Status::no_space("RAM VFS node pool exhausted");
@@ -3607,10 +3689,14 @@ Result<bool> VirtualFileSystem::protects_mount(Node& node)
     return false;
 }
 
-RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, bool readonly)
+RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, bool readonly, bool shm)
 {
     // The node and file-buffer pools (ram_pool_, a leaf; node locks nest inside).
     smp::ScopedSpinLock pool(ram_pool_);
+    if (shm && type != NodeType::directory && type != NodeType::socket && shm_buffers() >= max_shm_buffers)
+    {
+        return nullptr;
+    }
     for (auto& node : nodes_)
     {
         if (!node.reusable())
@@ -3634,6 +3720,7 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
             release_file_buffer(buffer);
             return nullptr;
         }
+        node.shm_ = shm;
         node.owner_ = this;
         node.metadata_.attributes.inode = identity.value();
         node.metadata_.attributes.mark(Attribute::inode);

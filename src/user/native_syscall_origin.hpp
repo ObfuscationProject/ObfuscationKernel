@@ -1210,7 +1210,8 @@ public:
         {
             const auto& operation = binding.operation;
             const auto call = Adapter::Bridge::decode_call(record->frame, operation.siginfo ? 5 : 4);
-            if (!call || operation.big_endian != Adapter::Codec::profile.big_endian)
+            if (!call || operation.big_endian != Adapter::Codec::profile.big_endian
+                || (operation.usage && operation.word_bytes != Adapter::Codec::profile.word_bytes))
             {
                 return false;
             }
@@ -1221,7 +1222,8 @@ public:
                 if (Selected != abi::linux_user::Profile::rv32 || !number || call.value().number != *number
                     || static_cast<u32>(a[0]) != operation.idtype
                     || (operation.idtype && static_cast<u32>(a[1]) != static_cast<u32>(operation.selector))
-                    || a[2] != operation.output || static_cast<u32>(a[3]) != operation.raw_options || a[4])
+                    || a[2] != operation.output || static_cast<u32>(a[3]) != operation.raw_options
+                    || a[4] != operation.usage)
                 {
                     return false;
                 }
@@ -1230,7 +1232,8 @@ public:
             {
                 const auto number = Adapter::Codec::syscall_number(abi::linux_user::Operation::wait4);
                 if (!number || call.value().number != *number || static_cast<i32>(a[0]) != operation.selector
-                    || a[1] != operation.output || static_cast<u32>(a[2]) != operation.raw_options || a[3])
+                    || a[1] != operation.output || static_cast<u32>(a[2]) != operation.raw_options
+                    || a[3] != operation.usage)
                 {
                     return false;
                 }

@@ -52,3 +52,8 @@ syscall number in `rax`, arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, and
 `Status` values to negative `OK_E*` errno values. Unknown syscalls and reserved
 process/IPC syscalls that are not implemented in the current profile return
 `-OK_ENOSYS`.
+
+The Linux personality serves [getrusage, times, wait4 usage and CPU
+clocks](process-resources.md#cpu-accounting), [pipe controls](../abi/linux-pipes.md),
+[UNIX stream names, options and shutdown](../abi/linux-unix-pathname.md)
+and [advisory file locks](desktop-abi.md#advisory-file-locks).

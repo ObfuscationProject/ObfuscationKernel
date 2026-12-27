@@ -2,6 +2,7 @@
 // (docs/modules/tty.md section 2): names, numbers, modes, listing, strict
 // lookup, stale entries and the namespace attachment, alone and mounted in an
 // actual VFS. Hosted model only; no open path, guest or hardware claim.
+#include "ok/abi/linux_stat.hpp"
 #include "ok/fs/devfs.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -103,7 +104,7 @@ usize root_nodes(fs::DeviceFileSystem& devfs)
     CHECK(!pts.metadata.attributes.has(fs::Attribute::special_device));
     CHECK(devfs.root().lookup("pts") && devfs.root().lookup("pts")->lookup("..") == &devfs.root());
     // Two links plus one per subdirectory (Linux shmem_mkdir), and paths for getcwd.
-    CHECK(devfs.root().metadata().link_count == 3 && pts.metadata.link_count == 2);
+    CHECK(devfs.root().metadata().link_count == 4 && pts.metadata.link_count == 2);
     auto* pts_node = devfs.root().lookup("pts");
     CHECK(devfs.root().directory_path(devfs.root()) && devfs.root().directory_path(devfs.root()).value().empty());
     CHECK(pts_node->directory_path(devfs.root()) && pts_node->directory_path(devfs.root()).value().view() == "/pts");
@@ -131,7 +132,7 @@ usize pts_entries(fs::DeviceFileSystem& devfs, std::string_view expected)
 bool unattached()
 {
     static fs::DeviceFileSystem devfs;
-    CHECK(root_nodes(devfs) == 7);
+    CHECK(root_nodes(devfs) == 8);
     CHECK(!devfs.terminals() && pts_entries(devfs, "") == 0);
     // Without a namespace every pts name is absent.
     for (const auto name : {"0", "1", "7"})
@@ -212,6 +213,9 @@ bool mounted()
     auto f = std::make_unique<Fixture>();
     auto bare = std::make_unique<fs::VirtualFileSystem>();
     CHECK(f->devfs.attach_terminals(*bare).code() == StatusCode::not_initialized);
+    CHECK(bare->mount_shm());
+    CHECK(bare->stat("/dev/shm").value().mode == (fs::mode_directory | 01777u));
+    CHECK(bare->detach_shm());
     CHECK(f->console.start() && f->posix.initialize(f->vfs, f->console, f->scheduler));
     CHECK(f->posix.initialize(f->vfs, f->console, f->scheduler)); // Same namespace again.
     auto stranger = std::make_unique<sched::Scheduler>();
@@ -219,9 +223,35 @@ bool mounted()
     CHECK(f->vfs.terminal_namespace() == &f->scheduler.terminal_namespace());
     CHECK(f->devfs.attach_terminals(f->vfs));
     CHECK(f->vfs.mount("/dev", f->devfs.root()));
+    CHECK(f->vfs.mount_shm());
+    CHECK(f->vfs.stat("/dev/shm").value().mode == (fs::mode_directory | 01777u));
+    std::array<char, 11> file{"/dev/shm/a"};
+    for (usize i = 0; i < fs::max_shm_buffers; ++i)
+    {
+        file[9] = static_cast<char>('a' + i);
+        CHECK(f->vfs.create(file.data(), fs::NodeType::regular));
+    }
+    CHECK(f->vfs.create("/dev/shm/full", fs::NodeType::regular).code() == StatusCode::no_space);
+    auto held = f->posix.open(file.data(), posix::o_RDWR);
+    CHECK(held && f->posix.ftruncate(held.value(), 4096));
+    const auto statistics = f->posix.statfs(held.value(), "");
+    CHECK(
+        statistics && statistics.value().type == 0x01021994 && statistics.value().blocks == fs::max_shm_buffers
+        && !statistics.value().free_blocks
+    );
+    std::array<u8, 256> stat{};
+    using namespace abi::linux_user;
+    CHECK(StatCodec<Profile::x86_64>::encode(f->posix.fstat(held.value()).value(), StatLayout::statx, stat));
+    CHECK(f->posix.unlink(file.data()));
+    CHECK(f->posix.fstat(held.value()).value().size == 4096);
+    CHECK(f->vfs.create("/dev/shm/full", fs::NodeType::regular).code() == StatusCode::no_space);
+    CHECK(f->posix.close(held.value()));
+    CHECK(f->vfs.create("/dev/shm/again", fs::NodeType::regular));
+    CHECK(f->vfs.detach_shm());
+    CHECK(!f->vfs.stat("/dev/shm/again"));
     const auto listing = f->vfs.list("/dev");
-    CHECK(listing && listing.value().count == 7);
-    CHECK(f->vfs.stat("/dev").value().link_count == 3 && f->vfs.stat("/dev/pts").value().link_count == 2);
+    CHECK(listing && listing.value().count == 8);
+    CHECK(f->vfs.stat("/dev").value().link_count == 4 && f->vfs.stat("/dev/pts").value().link_count == 2);
     const auto dev_path = f->vfs.directory_path(f->devfs.root());
     const auto pts_path = f->vfs.directory_path(*f->devfs.root().lookup("pts"));
     CHECK(dev_path && dev_path.value().view() == "/dev" && pts_path && pts_path.value().view() == "/dev/pts");

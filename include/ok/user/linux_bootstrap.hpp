@@ -18,6 +18,7 @@
 #include "ok/abi/linux_stat_call.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/abi/linux_udp_call.hpp"
+#include "ok/abi/linux_usage.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/net/service_gate.hpp"
@@ -33,6 +34,7 @@
 #include "ok/user/linux_desktop.hpp"
 #include "ok/user/linux_file_io.hpp"
 #include "ok/user/linux_interface_ioctl.hpp"
+#include "ok/user/linux_record_lock.hpp"
 #include "ok/user/linux_robust.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_futex.hpp"
@@ -530,7 +532,10 @@ i64 dispatch(
         }
         const bool transfer =
             unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
-        const usize count = unix_operation == lu::UnixPathCall::getsockopt ? 5 : transfer ? 6 : 4;
+        const usize count =
+            (unix_operation == lu::UnixPathCall::getsockopt || unix_operation == lu::UnixPathCall::setsockopt) ? 5
+            : transfer                                                                                         ? 6
+                                                                                                               : 4;
         bool dontwait = false;
         if (transfer)
         {
@@ -618,6 +623,39 @@ i64 dispatch(
         const auto expected = Codec::syscall_number(operation);
         return expected && number == *expected;
     };
+    using Usage = lu::UsageCodec<Profile>;
+    if (number == Usage::getrusage || number == Usage::times)
+    {
+        const bool times = number == Usage::times;
+        const auto call = Bridge::decode_call(frame, times ? 1 : 2);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        const auto address = static_cast<uptr>(args[times ? 0 : 1]);
+        lu::UsageRecord record{{}, Codec::profile.word_bytes, Codec::profile.big_endian};
+        if (!times)
+        {
+            const auto who = static_cast<i32>(args[0]);
+            if (who < -1 || who > 1)
+            {
+                return -22;
+            }
+            record.usage(kernel.scheduler().cpu_usage(*process, who));
+            return uaccess::copy_to_user(space, address, record.bytes.data(), 18 * record.width) ? 0 : -14;
+        }
+        if (address)
+        {
+            record.times(kernel.scheduler().cpu_usage(*process, 0), kernel.scheduler().cpu_usage(*process, -1));
+            if (!uaccess::copy_to_user(space, address, record.bytes.data(), 4 * record.width))
+            {
+                return -14;
+            }
+        }
+        const auto now = arch::monotonic_nanoseconds();
+        return now ? static_cast<i64>(record.ticks(now.value()) & Codec::word_mask) : -5;
+    }
     // The desktop ABI (ok/abi/linux_desktop.hpp, docs/modules/desktop-abi.md).
     {
         using D = lu::DesktopCodec<Profile>;
@@ -1378,6 +1416,46 @@ i64 dispatch(
                      0}
                 };
                 return native(call, complete);
+            }
+        }
+        using Pipe = lu::PipeCodec<Profile>;
+        const auto request_number = static_cast<u32>(a[1]);
+        if (request_number == Pipe::fionbio || request_number == Pipe::fionread)
+        {
+            auto pin = kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true);
+            if (!pin)
+            {
+                return -9;
+            }
+            auto* open = pin.get();
+            if (open->pipe != sched::invalid_description && open->unix_write_pipe == sched::invalid_description)
+            {
+                std::array<u8, 4> bytes{};
+                const auto address = static_cast<uptr>(a[2] & Codec::word_mask);
+                if (request_number == Pipe::fionbio)
+                {
+                    if (!uaccess::copy_from_user(space, bytes.data(), address, 4))
+                    {
+                        return -14;
+                    }
+                    const sched::DescriptionPositionGuard position(kernel.scheduler().position_lock(open));
+                    if (lu::UnixPathCodec<Profile>::load(bytes))
+                    {
+                        open->flags |= posix::o_NONBLOCK;
+                    }
+                    else
+                    {
+                        open->flags &= ~posix::o_NONBLOCK;
+                    }
+                    return 0;
+                }
+                const auto info = kernel.scheduler().pipe_readiness(open->pipe);
+                if (!info)
+                {
+                    return -9;
+                }
+                lu::UnixPathCodec<Profile>::store(bytes, info.value().buffered);
+                return uaccess::copy_to_user(space, address, bytes.data(), 4) ? 0 : -14;
             }
         }
         using Ioctl = lu::TtyIoctlCodec<Profile>;
@@ -2272,6 +2350,22 @@ i64 dispatch(
             ));
         }
         const auto command = static_cast<u32>(a[1]);
+        using Locks = native::RecordLockCodec<Profile>;
+        if (Locks::matches(command, is(Operation::fcntl64)))
+        {
+            const auto address = static_cast<uptr>(a[2] & Codec::word_mask);
+            return Locks::run(
+                kernel.scheduler(),
+                kernel.posix(),
+                *process,
+                fd,
+                command,
+                complete,
+                [&](std::span<u8> data) { return uaccess::copy_from_user(space, data.data(), address, data.size()); },
+                [&](std::span<const u8> data)
+                { return uaccess::copy_to_user(space, address, data.data(), data.size()); }
+            );
+        }
         switch (command)
         {
             case 0:    // F_DUPFD
@@ -2298,6 +2392,16 @@ i64 dispatch(
                                   | ((argument & Flags::nonblock) ? posix::o_NONBLOCK : 0);
                 return result_value(kernel.posix().fcntl(fd, posix::f_SETFL, flags));
             }
+            case 1031: // F_SETPIPE_SZ
+            case 1032: // F_GETPIPE_SZ
+                if (description->unix_write_pipe != sched::invalid_description)
+                {
+                    return -9;
+                }
+                return result_value(kernel.scheduler().pipe_size(
+                    description->pipe,
+                    command == 1031 ? std::optional<u32>{argument} : std::nullopt
+                ));
             case Memfd::f_add_seals:
             {
                 auto seals = Memfd::decode_seals(argument);
@@ -2628,10 +2732,10 @@ i64 dispatch(
     if (is(Operation::wait4))
     {
         // Linux pid_t/options remain 32-bit scalars on LP64. WNOHANG 1,
-        // WUNTRACED 2 and WCONTINUED 8; rusage is not implemented.
+        // WUNTRACED 2 and WCONTINUED 8.
         const u32 options = static_cast<u32>(a[2]);
         const i32 selector = static_cast<i32>(a[0]);
-        if ((options & ~11U) || a[3])
+        if (options & ~11U)
         {
             return -22;
         }
@@ -2653,13 +2757,15 @@ i64 dispatch(
         request.stopped = (options & 2U) != 0;
         request.continued = (options & 8U) != 0;
         request.raw_options = options;
+        request.usage = static_cast<uptr>(a[3]);
+        request.word_bytes = Codec::profile.word_bytes;
         return native::begin_child_wait(kernel, pid, request, complete);
     }
     if (is(Operation::waitid))
     {
         // RV32 musl implements waitpid through waitid: P_ALL, P_PID and
         // P_PGID (0 = the caller's group); WEXITED 4, WSTOPPED 2, WCONTINUED
-        // 8, WNOHANG 1 and WNOWAIT 0x01000000. No rusage.
+        // 8, WNOHANG 1 and WNOWAIT 0x01000000.
         if constexpr (Profile != lu::Profile::rv32)
         {
             return -38;
@@ -2670,7 +2776,7 @@ i64 dispatch(
             const u32 options = static_cast<u32>(a[3]);
             constexpr u32 nowait = 0x01000000U;
             if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
-                || (options & ~(15U | nowait)) || !(options & 14U) || a[4])
+                || (options & ~(15U | nowait)) || !(options & 14U))
             {
                 return -22;
             }
@@ -2691,6 +2797,8 @@ i64 dispatch(
             request.nowait = (options & nowait) != 0;
             request.idtype = static_cast<u8>(kind);
             request.raw_options = options;
+            request.usage = static_cast<uptr>(a[4]);
+            request.word_bytes = Codec::profile.word_bytes;
             return native::begin_child_wait(kernel, pid, request, complete);
         }
     }
@@ -2787,10 +2895,13 @@ i64 dispatch(
     {
         constexpr u64 anonymous = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x800 : 0x20;
         constexpr u64 fixed = 0x10;
+        constexpr u64 noreserve = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x400
+                                  : Profile == lu::Profile::ppc                                  ? 0x40
+                                                                                                 : 0x4000;
         const bool anonymous_mapping = (a[3] & anonymous) != 0;
         const u64 mapping_type = a[3] & 3;
         if ((mapping_type != 1 && mapping_type != 2)
-            || (a[3] & ~fixed) != (mapping_type | (anonymous_mapping ? anonymous : 0))
+            || (a[3] & ~(fixed | noreserve)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
             || (anonymous_mapping && a[5] != 0))
         {
             return -22;
@@ -2847,6 +2958,32 @@ i64 dispatch(
     if (is(Operation::clock_gettime) || is(Operation::clock_gettime32) || is(Operation::clock_gettime64)
         || (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
     {
+        const u32 clock = static_cast<u32>(a[0]);
+        if (clock == 2 || clock == 3)
+        {
+            const bool resolution =
+                is(Operation::clock_getres) || is(Operation::clock_getres_time32) || is(Operation::clock_getres_time64);
+            if (resolution && !a[1])
+            {
+                return 0;
+            }
+            const auto usage = kernel.scheduler().cpu_usage(*process, clock == 3 ? 1 : 0);
+            const auto ns = resolution ? arch::clock_resolution_ns() : usage.user + usage.system;
+            const auto format = is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
+                                    ? lu::TimeFormat::kernel_timespec
+                                    : lu::TimeFormat::legacy_timespec;
+            std::array<u8, 16> bytes{};
+            const auto size = Codec::timespec_size(format);
+            if (!Codec::encode_timespec(
+                    {bytes.data(), size},
+                    format,
+                    {static_cast<i64>(ns / 1000000000), static_cast<i64>(ns % 1000000000)}
+                ))
+            {
+                return -75;
+            }
+            return uaccess::copy_to_user(space, static_cast<uptr>(a[1]), bytes.data(), size) ? 0 : -14;
+        }
         return linux_file_io::linux_clock_record<Profile>(
             space,
             decoded.value(),
@@ -2965,6 +3102,17 @@ Status complete(hw::UserFrame& frame, i64 result)
         return Status::invalid_argument("Linux bootstrap result is outside the errno range");
     }
     u32 error = result < 0 ? static_cast<u32>(-result) : 0;
+    if constexpr (Profile == lu::Profile::mips || Profile == lu::Profile::mips64)
+    {
+        if (error == 35)
+        {
+            error = 45;
+        }
+        else if (error == 37)
+        {
+            error = 46;
+        }
+    }
     if (error == 3)
     {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_srch);
@@ -3002,7 +3150,11 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
     }
-    if (error == 111)
+    if (error == 92)
+    {
+        error = lu::tcp_errno_enoprotoopt[static_cast<usize>(Profile)];
+    }
+    else if (error == 111)
     {
         error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
     }

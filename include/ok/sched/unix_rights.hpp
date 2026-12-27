@@ -96,6 +96,11 @@ public:
         return {fds_.data(), held_count_};
     }
 
+    [[nodiscard]] auto credentials() const
+    {
+        return credentials_;
+    }
+
     [[nodiscard]] bool control_truncated() const
     {
         return truncated_;
@@ -122,6 +127,7 @@ private:
     u64 revision_{}, token_{};
     usize bytes_{}, held_count_{};
     bool peek_{}, close_on_exec_{}, truncated_{};
+    std::optional<UnixPeerCredentials> credentials_{};
     std::array<u16, max_unix_rights> held_{};
     std::array<i32, max_unix_rights> fds_{};
 };

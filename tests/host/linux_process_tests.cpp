@@ -229,8 +229,56 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     bool native_done = true;
     CHECK(native::dispatch(kernel, pid, {OK_SYS_GETTID, {}}, native_done) == static_cast<i64>(kernel.posix().gettid()));
     const auto leader = kernel.scheduler().find(pid)->leader().tid;
+    static u64 cpu_clock;
+    cpu_clock = 1;
+    kernel.scheduler().set_accounting_clock([]() noexcept { return cpu_clock; });
     auto peer = kernel.scheduler().create_thread(pid, kernel.scheduler().find(pid)->leader().context);
     CHECK(peer && peer.value() != pid && kernel.scheduler().activate_thread(pid, peer.value()));
+    kernel.scheduler().account_user_mode(true);
+    cpu_clock += 1200003000;
+    kernel.scheduler().account_user_mode(false);
+    cpu_clock += 35000000;
+    using Usage = lu::UsageCodec<P>;
+    constexpr usize width = lu::Codec<P>::profile.word_bytes;
+    auto raw = [&](u32 number, uptr arg, uptr pointer)
+    {
+        hw::UserFrame frame{};
+        frame.registers[number_slot] = number;
+        frame.registers[slots[0]] = arg;
+        frame.registers[slots[1]] = pointer;
+        bool done = true;
+        return user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [](hw::Syscall, bool&) -> i64 { return -38; }
+        );
+    };
+    const auto read_word = [&](usize index)
+    {
+        return lu::UnixPathCodec<P>::load(
+            {reinterpret_cast<const u8*>(mock::memory.data() + 512 + width * index), width}
+        );
+    };
+    constexpr auto usage_at = hw::user_begin + 512;
+    CHECK(raw(Usage::getrusage, 1, usage_at) == 0);
+    CHECK(read_word(0) == 1 && read_word(1) == 200003 && !read_word(2) && read_word(3) == 35000);
+    CHECK(raw(Usage::getrusage, 2, usage_at) == -22);
+    CHECK(raw(Usage::getrusage, 0, 0) == -14);
+    CHECK(raw(Usage::times, usage_at, 0) == 300 && read_word(0) >= 120 && read_word(1) >= 3);
+    CHECK(raw(Usage::times, 0, 0) == 300);
+    const auto op = lu::Codec<P>::syscall_number(lu::Operation::clock_gettime64) ? lu::Operation::clock_gettime64
+                                                                                 : lu::Operation::clock_gettime;
+    CHECK(std::get<0>(call(op, {3, usage_at})) == 0);
+    constexpr auto format = lu::Codec<P>::syscall_number(lu::Operation::clock_gettime64)
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
+    auto time = lu::Codec<P>::decode_timespec(
+        {reinterpret_cast<const u8*>(mock::memory.data() + 512), lu::Codec<P>::timespec_size(format)},
+        format
+    );
+    CHECK(time && time.value().seconds == 1 && time.value().nanoseconds == 235003000);
     const auto copied = mock::copies;
     CHECK(std::get<0>(call(lu::Operation::getpid, {}, 0, true)) == static_cast<i64>(pid));
     CHECK(std::get<0>(call(lu::Operation::gettid, {}, 0, true)) == static_cast<i64>(peer.value()));
@@ -240,6 +288,9 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(kernel.scheduler().find_thread(pid, leader)->tls.clear_tid_address == hw::user_begin);
     CHECK(kernel.scheduler().exit_thread(pid, peer.value()).value() == 1);
     CHECK(kernel.scheduler().activate_thread(pid, leader));
+    CHECK(raw(Usage::getrusage, 1, usage_at) == 0 && read_word(0) == 0);
+    CHECK(raw(Usage::getrusage, 0, usage_at) == 0 && read_word(0) >= 1);
+    CHECK(std::get<0>(call(op, {2, usage_at})) == 0);
     const auto identity = [&](lu::Operation legacy, lu::Operation wide, uptr expected)
     {
         const auto selected = lu::Codec<P>::syscall_number(wide) ? wide : legacy;
@@ -309,6 +360,21 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(std::get<0>(exec) == -14 && std::get<1>(exec) == 1 && std::get<2>(exec).number == OK_SYS_EXECVE);
     if (lu::Codec<P>::syscall_number(lu::Operation::wait4))
     {
+        const auto before = kernel.scheduler().cpu_usage(*kernel.scheduler().find(pid), -1);
+        const auto measured = kernel.posix().fork(pid);
+        CHECK(measured && kernel.posix().activate(measured.value()));
+        kernel.scheduler().account_user_mode(true);
+        cpu_clock += 2000004000;
+        kernel.scheduler().account_user_mode(false);
+        cpu_clock += 25000000;
+        CHECK(kernel.posix().activate(pid));
+        CHECK(kernel.posix().exit(measured.value(), 12));
+        CHECK(
+            std::get<0>(call(lu::Operation::wait4, {measured.value(), 0, 0, usage_at}))
+            == static_cast<i64>(measured.value())
+        );
+        CHECK(read_word(0) == 2 && read_word(1) == 4 && read_word(3) == 25000);
+        CHECK(raw(Usage::getrusage, 0xffffffffu, usage_at) == 0 && read_word(0) == before.user / 1000000000 + 2);
         auto wait = call(lu::Operation::wait4, {static_cast<uptr>(-1), hw::user_begin, 1, 0}, -10);
         CHECK(std::get<0>(wait) == -10 && std::get<1>(wait) == 0);
         if constexpr (lu::Codec<P>::profile.word_bytes == 8)
@@ -442,7 +508,7 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     CHECK(call(1, child.value(), output, 0x1000000, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x14, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x1000005, 0, done) == 0 && done && callbacks == 0);
-    CHECK(call(1, child.value(), output, 4, output, done) == -22 && callbacks == 0);
+    CHECK(call(1, child.value(), output, 5, output + 128, done) == 0 && callbacks == 0);
     CHECK(call(1, child.value(), output, 4, 0, done) == -11 && !done && callbacks == 0);
     CHECK(kernel.posix().exit(child.value(), 42));
     CHECK(kernel.posix().activate(pid));

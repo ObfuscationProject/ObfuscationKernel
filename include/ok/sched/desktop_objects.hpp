@@ -324,6 +324,12 @@ public:
         {
             if (entry.owner != 0xffffu && entry.key == key && entry.owner != owner && (exclusive || entry.exclusive))
             {
+                // Linux drops the shared lock before a conflicting upgrade.
+                if (own)
+                {
+                    *own = {};
+                    released = true;
+                }
                 return Status::would_block("flock conflicts with another open file's lock");
             }
         }

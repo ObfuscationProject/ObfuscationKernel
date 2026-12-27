@@ -37,25 +37,6 @@ DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& p
     return {slot->description, description};
 }
 
-// The file a flock names (Linux locks the inode): the node, the shared file,
-// the pipe; any other description stands for itself.
-u64 flock_key(u16 id, const sched::OpenFileDescription& description)
-{
-    if (description.node)
-    {
-        return 0x1000000000000000ULL ^ static_cast<u64>(reinterpret_cast<uptr>(description.node));
-    }
-    if (description.native_shared_file)
-    {
-        return 0x2000000000000000ULL | (description.native_shared_file.generation << 16)
-               | description.native_shared_file.slot;
-    }
-    if (description.pipe != sched::invalid_description)
-    {
-        return 0x3000000000000000ULL | description.pipe;
-    }
-    return 0x4000000000000000ULL | id;
-}
 } // namespace
 
 // How soon a parked signalfd read re-checks the pending signals: no wake
@@ -516,7 +497,8 @@ i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, b
         return -22;
     }
     const bool park = !nonblocking && operation != 8;
-    const auto status = kernel.scheduler().flock(flock_key(target.id, *target.description), target.id, operation, park);
+    const auto status =
+        kernel.scheduler().flock(sched::lock_file_key(target.id, *target.description), target.id, operation, park);
     if (status.code() == StatusCode::would_block)
     {
         if (park)
@@ -524,6 +506,10 @@ i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, b
             complete = false; // Re-dispatched when a holder unlocks.
         }
         return -11; // EWOULDBLOCK
+    }
+    if (status.code() == StatusCode::no_memory)
+    {
+        return -37;
     }
     return status ? 0 : error(status);
 }

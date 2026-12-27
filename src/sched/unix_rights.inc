@@ -1,48 +1,84 @@
 // Included in descriptions.cpp inside ok::sched. Queue edges own canonical OFDs.
-UnixReceive::UnixReceive(SchedulerState &owner, ProcessResources &resources, u16 description,
-    u16 pipe, u64 revision, u64 token, bool peek, bool close_on_exec)
-    : owner_(&owner), resources_(&resources), description_(description), pipe_(pipe),
-      revision_(revision), token_(token), peek_(peek), close_on_exec_(close_on_exec)
+UnixReceive::UnixReceive(
+    SchedulerState& owner,
+    ProcessResources& resources,
+    u16 description,
+    u16 pipe,
+    u64 revision,
+    u64 token,
+    bool peek,
+    bool close_on_exec
+)
+    : owner_(&owner)
+    , resources_(&resources)
+    , description_(description)
+    , pipe_(pipe)
+    , revision_(revision)
+    , token_(token)
+    , peek_(peek)
+    , close_on_exec_(close_on_exec)
 {
 }
-UnixReceive::UnixReceive(UnixReceive &&other) noexcept
-    : owner_(std::exchange(other.owner_, nullptr)), resources_(std::exchange(other.resources_, nullptr)),
-      description_(other.description_), pipe_(other.pipe_), record_(other.record_),
-      revision_(other.revision_), token_(other.token_), bytes_(other.bytes_), held_count_(other.held_count_),
-      peek_(other.peek_), close_on_exec_(other.close_on_exec_), truncated_(other.truncated_),
-      held_(other.held_), fds_(other.fds_)
+
+UnixReceive::UnixReceive(UnixReceive&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr))
+    , resources_(std::exchange(other.resources_, nullptr))
+    , description_(other.description_)
+    , pipe_(other.pipe_)
+    , record_(other.record_)
+    , revision_(other.revision_)
+    , token_(other.token_)
+    , bytes_(other.bytes_)
+    , held_count_(other.held_count_)
+    , peek_(other.peek_)
+    , close_on_exec_(other.close_on_exec_)
+    , truncated_(other.truncated_)
+    , credentials_(other.credentials_)
+    , held_(other.held_)
+    , fds_(other.fds_)
 {
     other.held_count_ = 0;
 }
-UnixReceive::~UnixReceive() { cancel(); }
+
+UnixReceive::~UnixReceive()
+{
+    cancel();
+}
+
 Result<usize> UnixReceive::commit()
 {
     return owner_ ? owner_->commit_unix_receive(*this)
                   : Result<usize>{Status::bad_descriptor("UNIX receive has already completed")};
 }
-void UnixReceive::cancel() { if (owner_) owner_->cancel_unix_receive(*this); }
+
+void UnixReceive::cancel()
+{
+    if (owner_)
+    {
+        owner_->cancel_unix_receive(*this);
+    }
+}
 
 bool SchedulerState::canonical_unix_description(u16 id) const
 {
-    const auto *open = open_description(id);
-    return open && open->references && open->readable && open->writable &&
-        open->pipe < pipes_.size() && open->unix_write_pipe < pipes_.size() &&
-        open->pipe != open->unix_write_pipe && pipes_[open->pipe].used &&
-        pipes_[open->unix_write_pipe].used && !open->node && !open->native_udp_handle &&
-        !open->native_tcp_handle && !open->native_shared_file && !open->pty_endpoint && !open->console && !open->input_console &&
-        (!open->unix_endpoint || (unix_endpoint(id) && unix_endpoint(id)->state == UnixEndpointState::connected));
+    const auto* open = open_description(id);
+    return open && open->references && open->readable && open->writable && open->pipe < pipes_.size()
+           && open->unix_write_pipe < pipes_.size() && open->pipe != open->unix_write_pipe && pipes_[open->pipe].used
+           && pipes_[open->unix_write_pipe].used && !open->node && !open->native_udp_handle && !open->native_tcp_handle
+           && !open->native_shared_file && !open->pty_endpoint && !open->console && !open->input_console
+           && (!open->unix_endpoint || (unix_endpoint(id) && unix_endpoint(id)->state == UnixEndpointState::connected));
 }
 
 // The caller holds the pipe lock.
-usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16 &record) const
+usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16& record) const
 {
     record = invalid_description;
-    const auto &buffer = pipes_[pipe];
+    const auto& buffer = pipes_[pipe];
     usize count = requested < buffer.size ? requested : buffer.size;
     usize first = pipe_capacity;
     for (usize index = 0; index < buffer.rights.size(); ++index)
     {
-        const auto &candidate = buffer.rights[index];
+        const auto& candidate = buffer.rights[index];
         if (candidate.used && candidate.start < count && candidate.start < first)
         {
             record = static_cast<u16>(index);
@@ -50,7 +86,9 @@ usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16 &record) co
         }
     }
     if (record != invalid_description && buffer.rights[record].end < count)
+    {
         count = buffer.rights[record].end;
+    }
     return count;
 }
 
@@ -63,10 +101,13 @@ Status SchedulerState::release_unix_record(UnixRightsRecord record)
         const OfdGuard table(ofd_table_);
         for (usize index = 0; index < record.count; ++index)
         {
-            auto *open = open_description(record.descriptions[index]);
+            auto* open = open_description(record.descriptions[index]);
             if (!open || !open->unix_queue_references)
             {
-                if (result) result = Status::bad_descriptor("UNIX queue edge lost its owner");
+                if (result)
+                {
+                    result = Status::bad_descriptor("UNIX queue edge lost its owner");
+                }
                 continue;
             }
             --open->unix_queue_references;
@@ -75,7 +116,10 @@ Status SchedulerState::release_unix_record(UnixRightsRecord record)
     for (usize index = 0; index < record.count; ++index)
     {
         const auto released = release_description(record.descriptions[index]);
-        if (result && !released) result = released;
+        if (result && !released)
+        {
+            result = released;
+        }
     }
     return result;
 }
@@ -84,21 +128,35 @@ Status SchedulerState::release_unix_record(UnixRightsRecord record)
 // records are released after the locks are dropped.
 Status SchedulerState::retire_pipe(u16 pipe)
 {
-    if (pipe >= pipes_.size()) return {};
+    if (pipe >= pipes_.size())
+    {
+        return {};
+    }
     std::array<UnixRightsRecord, max_unix_records> records{};
     {
         const OfdGuard table(ofd_table_);
         const PipeGuard guard(pipe_locks_[pipe]);
-        if (!pipes_[pipe].used || pipe_has_endpoint(pipe, false) || pipe_has_endpoint(pipe, true)) return {};
+        if (!pipes_[pipe].used || pipe_has_endpoint(pipe, false) || pipe_has_endpoint(pipe, true))
+        {
+            return {};
+        }
         records = pipes_[pipe].rights;
         rights_in_flight_.fetch_sub(pipes_[pipe].rights_count, std::memory_order_acq_rel);
+        pipes_[pipe].size = 0;
+        trim_pipe_pages(pipes_[pipe]);
         pipes_[pipe] = {}; // A callback may immediately reuse this slot.
     }
     Status result{};
-    for (const auto &record : records) if (record.used)
+    for (const auto& record : records)
     {
-        const auto released = release_unix_record(record);
-        if (result && !released) result = released;
+        if (record.used)
+        {
+            const auto released = release_unix_record(record);
+            if (result && !released)
+            {
+                result = released;
+            }
+        }
     }
     return result;
 }
@@ -107,8 +165,11 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
 {
     smp::check_held(pipe_locks_[pipe], "SchedulerState::consume_unix_bytes_locked");
     UnixRightsRecord detached{};
-    if (!count) return detached;
-    auto &buffer = pipes_[pipe];
+    if (!count)
+    {
+        return detached;
+    }
+    auto& buffer = pipes_[pipe];
     if (record < buffer.rights.size() && buffer.rights[record].used)
     {
         detached = buffer.rights[record];
@@ -116,20 +177,28 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
         --buffer.rights_count;
         rights_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
     }
-    buffer.head = (buffer.head + count) % pipe_capacity;
+    buffer.head = buffer.position(count);
+    buffer.consume_writers(count);
     buffer.size -= count;
+    trim_pipe_pages(buffer);
     ++buffer.revision;
-    for (auto &remaining : buffer.rights) if (remaining.used)
+    for (auto& remaining : buffer.rights)
     {
-        remaining.start -= count;
-        remaining.end -= count;
+        if (remaining.used)
+        {
+            remaining.start -= count;
+            remaining.end -= count;
+        }
     }
     return detached;
 }
 
 void SchedulerState::consume_unix_bytes(u16 pipe, usize count, u16 record)
 {
-    if (!count || pipe >= pipes_.size()) return;
+    if (!count || pipe >= pipes_.size())
+    {
+        return;
+    }
     UnixRightsRecord detached{};
     OwedWakeBatch owed{owed_wakes_};
     {
@@ -147,23 +216,37 @@ void SchedulerState::consume_unix_bytes(u16 pipe, usize count, u16 record)
 }
 
 // Rights move under ofd_table, then the stream's pipe lock (spec 4.13).
-Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 fd,
-    std::span<const std::byte> payload, std::span<const i32> descriptors, bool nonblocking)
+Result<usize> SchedulerState::send_unix_rights(
+    ProcessResources& resources,
+    i32 fd,
+    std::span<const std::byte> payload,
+    std::span<const i32> descriptors,
+    bool nonblocking,
+    UnixPeerCredentials sender
+)
 {
     static_cast<void>(nonblocking); // This immediate slice never arms an unresumable wait.
-    if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("scheduler shutdown admission is closed");
+    }
     if (descriptors.size() > max_unix_rights)
+    {
         return Status::message_size("UNIX rights bound exceeded");
+    }
     u16 description = invalid_description;
     std::array<u16, max_unix_rights> ids{};
     {
         const FilesGuard files(resources.files_lock.lock());
-        const auto *slot = resources.files.entry(fd);
-        if (!slot || !slot->used) return Status::bad_descriptor("UNIX send needs an open descriptor");
+        const auto* slot = resources.files.entry(fd);
+        if (!slot || !slot->used)
+        {
+            return Status::bad_descriptor("UNIX send needs an open descriptor");
+        }
         description = slot->description;
         for (usize index = 0; index < descriptors.size(); ++index)
         {
-            const auto *passed = resources.files.entry(descriptors[index]);
+            const auto* passed = resources.files.entry(descriptors[index]);
             ids[index] = passed && passed->used ? passed->description : invalid_description;
         }
     }
@@ -173,48 +256,89 @@ Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 
     {
         const OfdGuard table(ofd_table_);
         if (!canonical_unix_description(description))
+        {
             return Status::unsupported("rights transfer needs a canonical UNIX stream");
+        }
         for (usize index = 0; index < descriptors.size(); ++index)
         {
-            const auto *open = open_description(ids[index]);
+            const auto* open = open_description(ids[index]);
             if (!open || !open->references)
+            {
                 return Status::bad_descriptor("UNIX right has no live description");
+            }
             // A description passed n times takes n references in this hold.
             usize taken{};
-            for (usize other = 0; other < descriptors.size(); ++other) taken += ids[other] == ids[index];
+            for (usize other = 0; other < descriptors.size(); ++other)
+            {
+                taken += ids[other] == ids[index];
+            }
             if (open->references > ~usize{0} - taken)
+            {
                 return Status::overflow("open description reference limit exceeded");
+            }
         }
-        if (payload.empty()) return usize{0};
+        if (payload.empty())
+        {
+            return usize{0};
+        }
         pipe = open_description(description)->unix_write_pipe;
         const PipeGuard guard(pipe_locks_[pipe]);
-        if (!pipe_has_endpoint(pipe, false)) return Status::broken_pipe("UNIX peer has closed");
-        auto &buffer = pipes_[pipe];
-        if (buffer.revision == ~u64{0}) return Status::overflow("stream revision cannot wrap");
-        const auto available = pipe_capacity - buffer.size;
-        if (!available) return Status::would_block("UNIX stream is full");
+        if (pipes_[pipe].shut || !pipe_has_endpoint(pipe, false))
+        {
+            return Status::broken_pipe("UNIX peer has closed");
+        }
+        auto& buffer = pipes_[pipe];
+        if (buffer.revision == ~u64{0})
+        {
+            return Status::overflow("stream revision cannot wrap");
+        }
+        const auto available = buffer.available();
+        if (!available)
+        {
+            return Status::would_block("UNIX stream is full");
+        }
         u16 record = invalid_description;
         if (!descriptors.empty())
         {
             for (usize index = 0; index < buffer.rights.size(); ++index)
-                if (!buffer.rights[index].used) { record = static_cast<u16>(index); break; }
-            if (record == invalid_description) return Status::would_block("UNIX rights records are full");
+            {
+                if (!buffer.rights[index].used)
+                {
+                    record = static_cast<u16>(index);
+                    break;
+                }
+            }
+            if (record == invalid_description)
+            {
+                return Status::would_block("UNIX rights records are full");
+            }
+        }
+        count = payload.size() < available ? payload.size() : available;
+        if (!buffer.mark_writer(sender, count))
+        {
+            return Status::would_block("UNIX sender table full");
         }
         // Each right holds one reference of a live description (no first
         // retain, so no provider call) and one queue edge.
         for (usize index = 0; index < descriptors.size(); ++index)
         {
-            auto *open = open_description(ids[index]);
+            auto* open = open_description(ids[index]);
             ++open->references;
             ++open->unix_queue_references;
         }
-        count = payload.size() < available ? payload.size() : available;
         for (usize index = 0; index < count; ++index)
+        {
             buffer.data[(buffer.head + buffer.size + index) % pipe_capacity] = payload[index];
+        }
         if (record != invalid_description)
         {
-            buffer.rights[record] = UnixRightsRecord{.used = true, .start = buffer.size,
-                .end = buffer.size + count, .count = descriptors.size(), .descriptions = ids};
+            buffer.rights[record] = UnixRightsRecord{
+                .used = true,
+                .start = buffer.size,
+                .end = buffer.size + count,
+                .count = descriptors.size(),
+                .descriptions = ids
+            };
             ++buffer.rights_count;
             rights_in_flight_.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -228,71 +352,117 @@ Result<usize> SchedulerState::send_unix_rights(ProcessResources &resources, i32 
 
 // The slot reservations under files, then ofd_table and the stream's pipe
 // lock for the preview and the references (files -> ofd_table -> pipe).
-Result<UnixReceive> SchedulerState::prepare_unix_receive(ProcessResources &resources, i32 fd,
-    std::span<std::byte> preview, usize descriptor_capacity, bool peek, bool close_on_exec, bool nonblocking)
+Result<UnixReceive> SchedulerState::prepare_unix_receive(
+    ProcessResources& resources,
+    i32 fd,
+    std::span<std::byte> preview,
+    usize descriptor_capacity,
+    bool peek,
+    bool close_on_exec,
+    bool nonblocking,
+    usize credential_capacity
+)
 {
     static_cast<void>(nonblocking);
     {
         const FilesGuard files(resources.files_lock.lock());
-        const auto *slot = resources.files.entry(fd);
-        if (!slot || !slot->used) return Status::bad_descriptor("UNIX receive needs an open descriptor");
+        const auto* slot = resources.files.entry(fd);
+        if (!slot || !slot->used)
+        {
+            return Status::bad_descriptor("UNIX receive needs an open descriptor");
+        }
         const auto description = slot->description;
         const OfdGuard table(ofd_table_);
         if (!canonical_unix_description(description))
+        {
             return Status::unsupported("rights receive needs a canonical UNIX stream");
-        auto *open = open_description(description);
+        }
+        auto* open = open_description(description);
         const auto pipe = open->pipe;
         const PipeGuard guard(pipe_locks_[pipe]);
-        const auto &buffer = pipes_[pipe];
-        if (!preview.empty() && !buffer.size && pipe_has_endpoint(pipe, true))
+        const auto& buffer = pipes_[pipe];
+        if (!preview.empty() && !buffer.size && !buffer.shut && pipe_has_endpoint(pipe, true))
+        {
             return Status::would_block("UNIX stream has no buffered data");
-        if (buffer.revision == ~u64{0} || next_unix_receive_token_ == ~u64{0} ||
-            active_unix_receives_ == ~usize{0} || resources.unix_receive_operations == ~usize{0} ||
-            open->references == ~usize{0})
+        }
+        if (buffer.revision == ~u64{0} || next_unix_receive_token_ == ~u64{0} || active_unix_receives_ == ~usize{0}
+            || resources.unix_receive_operations == ~usize{0} || open->references == ~usize{0})
+        {
             return Status::overflow("UNIX prepared operation limit exceeded");
-        if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
+        }
+        if (shutdown_admission_closed_)
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        const bool pass = open->unix_options.pass_credentials;
+        if (pass && credential_capacity < descriptor_capacity)
+        {
+            descriptor_capacity = credential_capacity;
+        }
+        if (pass && buffer.ranges && buffer.writers_by_range[0].end < preview.size())
+        {
+            preview = preview.first(buffer.writers_by_range[0].end);
+        }
         // A right the receive would hold whose description cannot take another
         // reference fails the receive before anything changes.
         u16 pending = invalid_description;
         static_cast<void>(unix_read_count(pipe, preview.size(), pending));
         if (pending != invalid_description)
         {
-            const auto &record = buffer.rights[pending];
+            const auto& record = buffer.rights[pending];
             const auto limit = descriptor_capacity < max_unix_rights ? descriptor_capacity : max_unix_rights;
             const auto held = record.count < limit ? record.count : limit;
             for (usize index = 0; index < held; ++index)
             {
-                const auto *right = open_description(record.descriptions[index]);
+                const auto* right = open_description(record.descriptions[index]);
                 usize taken{};
                 for (usize other = 0; other < held; ++other)
+                {
                     taken += record.descriptions[other] == record.descriptions[index];
+                }
                 if (right && right->references > ~usize{0} - taken)
+                {
                     return Status::overflow("open description reference limit exceeded");
+                }
             }
         }
         ++open->references; // The operation's hold of the stream.
         const auto token = next_unix_receive_token_++;
         std::optional<UnixReceive> prepared;
         prepared.emplace(UnixReceive{*this, resources, description, pipe, buffer.revision, token, peek, close_on_exec});
-        auto &operation = *prepared;
+        auto& operation = *prepared;
         ++active_unix_receives_;
         ++resources.unix_receive_operations;
+        if (pass && buffer.size)
+        {
+            operation.credentials_ =
+                buffer.ranges ? buffer.writers_by_range[0].identity : UnixPeerCredentials{0, 65534, 65534};
+        }
         operation.bytes_ = unix_read_count(pipe, preview.size(), operation.record_);
         for (usize index = 0; index < operation.bytes_; ++index)
+        {
             preview[index] = buffer.data[(buffer.head + index) % pipe_capacity];
+        }
         if (operation.record_ != invalid_description)
         {
-            const auto &record = buffer.rights[operation.record_];
+            const auto& record = buffer.rights[operation.record_];
             const auto limit = descriptor_capacity < max_unix_rights ? descriptor_capacity : max_unix_rights;
-            for (i32 number = 0; number < resources.limits.descriptors() &&
-                operation.held_count_ < record.count && operation.held_count_ < limit; ++number)
+            for (i32 number = 0; number < resources.limits.descriptors() && operation.held_count_ < record.count
+                                 && operation.held_count_ < limit;
+                 ++number)
             {
-                auto *target = resources.files.entry(number);
-                if (target->used || target->reservation) continue;
+                auto* target = resources.files.entry(number);
+                if (target->used || target->reservation)
+                {
+                    continue;
+                }
                 const auto id = record.descriptions[operation.held_count_];
-                auto *held = open_description(id);
+                auto* held = open_description(id);
                 // A right's description is live (its queue edge holds it).
-                if (!held || !held->references || held->references == ~usize{0}) break;
+                if (!held || !held->references || held->references == ~usize{0})
+                {
+                    break;
+                }
                 ++held->references;
                 target->reservation = operation.token_;
                 operation.fds_[operation.held_count_] = number;
@@ -304,18 +474,21 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(ProcessResources &resou
     }
 }
 
-void SchedulerState::cancel_unix_receive(UnixReceive &operation)
+void SchedulerState::cancel_unix_receive(UnixReceive& operation)
 {
     const auto description = operation.description_;
     const auto held = operation.held_;
     const auto count = operation.held_count_;
-    auto &resources = *operation.resources_;
+    auto& resources = *operation.resources_;
     {
         const FilesGuard files(resources.files_lock.lock());
         for (usize index = 0; index < count; ++index)
         {
-            auto *slot = resources.files.entry(operation.fds_[index]);
-            if (slot && slot->reservation == operation.token_) *slot = {};
+            auto* slot = resources.files.entry(operation.fds_[index]);
+            if (slot && slot->reservation == operation.token_)
+            {
+                *slot = {};
+            }
         }
         --resources.unix_receive_operations;
         const OfdGuard table(ofd_table_);
@@ -325,13 +498,15 @@ void SchedulerState::cancel_unix_receive(UnixReceive &operation)
     operation.resources_ = nullptr;
     operation.held_count_ = 0;
     for (usize index = 0; index < count; ++index)
+    {
         record_resource_failure(release_description(held[index]), -1, held[index], 0, false);
+    }
     record_resource_failure(release_description(description), -1, description, 0, false);
 }
 
-Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
+Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
 {
-    auto &resources = *operation.resources_;
+    auto& resources = *operation.resources_;
     const auto description = operation.description_;
     const auto pipe = operation.pipe_;
     const auto record = operation.record_;
@@ -339,7 +514,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
     const auto peek = operation.peek_;
     UnixRightsRecord detached{};
     bool stale{};
-    const char *why{};
+    const char* why{};
     OwedWakeBatch owed{owed_wakes_};
     {
         const FilesGuard files(resources.files_lock.lock());
@@ -359,7 +534,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
             }
             for (usize index = 0; !stale && index < operation.held_count_; ++index)
             {
-                const auto *slot = resources.files.entry(operation.fds_[index]);
+                const auto* slot = resources.files.entry(operation.fds_[index]);
                 if (!slot || slot->used || slot->reservation != operation.token_)
                 {
                     stale = true;
@@ -369,14 +544,25 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
             if (!stale)
             {
                 for (usize index = 0; index < operation.held_count_; ++index)
-                    *resources.files.entry(operation.fds_[index]) = FileDescriptor{.used = true,
-                        .close_on_exec = operation.close_on_exec_, .description = operation.held_[index],
-                        .installation = operation.token_};
+                {
+                    *resources.files.entry(operation.fds_[index]) = FileDescriptor{
+                        .used = true,
+                        .close_on_exec = operation.close_on_exec_,
+                        .description = operation.held_[index],
+                        .installation = operation.token_
+                    };
+                }
                 --resources.unix_receive_operations;
                 --active_unix_receives_;
                 // Held references become descriptor ownership without another fallible retain.
-                if (!peek) detached = consume_unix_bytes_locked(pipe, count, record);
-                if (!peek && count) owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+                if (!peek)
+                {
+                    detached = consume_unix_bytes_locked(pipe, count, record);
+                }
+                if (!peek && count)
+                {
+                    owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+                }
             }
         }
     }
@@ -387,9 +573,14 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive &operation)
     }
     operation.owner_ = nullptr;
     operation.resources_ = nullptr;
-    if (!peek && count) wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    if (!peek && count)
+    {
+        wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    }
     if (detached.used)
+    {
         record_resource_failure(release_unix_record(detached), -1, invalid_description, 0, false);
+    }
     record_resource_failure(release_description(description), -1, description, 0, false);
     return count;
 }
@@ -402,7 +593,10 @@ Status SchedulerState::collect_unix_rights()
     {
         // One collection at a time; the flag is claimed under ofd_table.
         const OfdGuard table(ofd_table_);
-        if (collecting_unix_rights_) return {};
+        if (collecting_unix_rights_)
+        {
+            return {};
+        }
         collecting_unix_rights_ = true;
     }
     Status result{};
@@ -415,8 +609,10 @@ Status SchedulerState::collect_unix_rights()
             std::array<bool, max_open_descriptions> marked{};
             std::array<bool, max_process_pipes> reachable{};
             for (usize id = 0; id < descriptions_.size(); ++id)
-                marked[id] = descriptions_[id].used &&
-                    descriptions_[id].references > descriptions_[id].unix_queue_references;
+            {
+                marked[id] =
+                    descriptions_[id].used && descriptions_[id].references > descriptions_[id].unix_queue_references;
+            }
             bool changed{};
             do
             {
@@ -424,65 +620,102 @@ Status SchedulerState::collect_unix_rights()
                 for (usize id = 0; id < descriptions_.size(); ++id)
                 {
                     if (marked[id])
-                        if (const auto *endpoint = unix_endpoint(static_cast<u16>(id)); endpoint &&
-                            endpoint->state == UnixEndpointState::listening)
+                    {
+                        if (const auto* endpoint = unix_endpoint(static_cast<u16>(id));
+                            endpoint && endpoint->state == UnixEndpointState::listening)
+                        {
                             for (usize index = 0; index < endpoint->pending_count; ++index)
+                            {
                                 if (!marked[endpoint->pending[index]])
                                 {
                                     marked[endpoint->pending[index]] = true;
                                     changed = true;
                                 }
+                            }
+                        }
+                    }
                     if (marked[id] && canonical_unix_description(static_cast<u16>(id)))
                     {
                         const auto pipe = descriptions_[id].pipe;
                         reachable[pipe] = true;
                         const PipeGuard guard(pipe_locks_[pipe]);
-                        for (const auto &record : pipes_[pipe].rights) if (record.used)
-                            for (usize index = 0; index < record.count; ++index)
-                                if (!marked[record.descriptions[index]])
+                        for (const auto& record : pipes_[pipe].rights)
+                        {
+                            if (record.used)
+                            {
+                                for (usize index = 0; index < record.count; ++index)
                                 {
-                                    marked[record.descriptions[index]] = true;
-                                    changed = true;
+                                    if (!marked[record.descriptions[index]])
+                                    {
+                                        marked[record.descriptions[index]] = true;
+                                        changed = true;
+                                    }
                                 }
+                            }
+                        }
                     }
                 }
             } while (changed);
             // An unreachable listener owns its pending endpoints through queue edges,
             // just as an unreachable stream owns rights. Detach one before callbacks.
             for (usize id = 0; id < descriptions_.size() && pending_child == invalid_description; ++id)
+            {
                 if (!marked[id])
-                    if (auto *endpoint = unix_endpoint(static_cast<u16>(id)); endpoint &&
-                        endpoint->state == UnixEndpointState::listening && endpoint->pending_count)
+                {
+                    if (auto* endpoint = unix_endpoint(static_cast<u16>(id));
+                        endpoint && endpoint->state == UnixEndpointState::listening && endpoint->pending_count)
                     {
                         pending_child = endpoint->pending[--endpoint->pending_count];
                         endpoint->pending[endpoint->pending_count] = invalid_description;
                     }
+                }
+            }
             for (usize pipe = 0; pending_child == invalid_description && pipe < pipes_.size() && !detached.used; ++pipe)
             {
-                if (reachable[pipe]) continue;
+                if (reachable[pipe])
+                {
+                    continue;
+                }
                 const PipeGuard guard(pipe_locks_[pipe]);
-                if (!pipes_[pipe].used) continue;
+                if (!pipes_[pipe].used)
+                {
+                    continue;
+                }
                 for (usize record = 0; record < pipes_[pipe].rights.size(); ++record)
+                {
                     if (pipes_[pipe].rights[record].used)
                     {
                         detached = pipes_[pipe].rights[record];
                         pipes_[pipe].rights[record] = {};
                         --pipes_[pipe].rights_count;
                         rights_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
-                        if (pipes_[pipe].revision != ~u64{0}) ++pipes_[pipe].revision;
+                        if (pipes_[pipe].revision != ~u64{0})
+                        {
+                            ++pipes_[pipe].revision;
+                        }
                         break;
                     }
+                }
             }
         }
         if (pending_child != invalid_description)
         {
             const auto released = release_unix_pending(pending_child);
-            if (result && !released) result = released;
+            if (result && !released)
+            {
+                result = released;
+            }
             continue;
         }
-        if (!detached.used) break;
+        if (!detached.used)
+        {
+            break;
+        }
         const auto released = release_unix_record(detached);
-        if (result && !released) result = released;
+        if (result && !released)
+        {
+            result = released;
+        }
         // Callback-driven reuse requires a fresh graph, never a borrowed pointer.
     }
     {

@@ -51,6 +51,11 @@ inline Status check_unix_socketpair_ownership(sched::SchedulerState& scheduler)
     {
         return Status::fault("socketpair model write failed");
     }
+    if (!scheduler.shutdown_unix(left_id, 0)
+        || scheduler.write_pipe(right->unix_write_pipe, input, true, false).status().code() != StatusCode::broken_pipe)
+    {
+        return Status::fault("socketpair read shutdown did not stop peer writes");
+    }
     if (auto status = scheduler.retain_description(left_id); !status)
     {
         return status;

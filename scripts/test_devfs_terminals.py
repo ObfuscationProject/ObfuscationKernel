@@ -16,7 +16,7 @@ SOURCES = ('src/fs/devfs.cpp', 'src/driver/display_seat.cpp', 'src/sched/schedul
            'src/posix/fd.cpp', 'src/posix/path.cpp', 'src/posix/process.cpp', 'src/fs/vfs.cpp',
            'src/driver/driver.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
            'src/syscall/linux.cpp', 'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/arch/x86_64/ops.cpp')
-MARKER = r'^DEVFS_TERMINAL_MODEL_PASS nodes=7 pts_capacity=8 locked_listed=1 strict_lookup=1 constinit=1 guest=0$'
+MARKER = r'^DEVFS_TERMINAL_MODEL_PASS nodes=8 pts_capacity=8 locked_listed=1 strict_lookup=1 constinit=1 guest=0$'
 
 
 def sha(path):

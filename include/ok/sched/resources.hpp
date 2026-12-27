@@ -81,6 +81,14 @@ struct UnixPeerCredentials
     bool operator==(const UnixPeerCredentials&) const = default;
 };
 
+using UnixName = FixedString<109>;
+
+struct UnixOptions
+{
+    u32 send_buffer{212992}, receive_buffer{212992};
+    bool pass_credentials{};
+};
+
 struct UnixSocketReadiness
 {
     bool listening{}, readable{}, writable{}, hangup{}, error{};
@@ -111,6 +119,9 @@ struct OpenFileDescription
     u16 pipe{invalid_description};
     // AF_UNIX stream endpoints receive from pipe and transmit to unix_write_pipe.
     u16 unix_write_pipe{invalid_description};
+    UnixPeerCredentials pair_credentials{};
+    UnixOptions unix_options{};
+    u8 shutdown_mask{};
     private_pty::Handle pty_endpoint{}; // One canonical typed PTY endpoint; never console/pipe/UNIX backing.
     // The device node a path open converted (fstat reports it); none for raw
     // pairs and the boot stdio. Console I/O reads it only to exempt a
@@ -129,6 +140,26 @@ struct OpenFileDescription
     usize mount_id{0};
     FixedString<96> path{};
 };
+
+// The file a flock names (Linux locks the inode): the node, the shared file,
+// the pipe; any other description stands for itself.
+inline u64 lock_file_key(u16 id, const OpenFileDescription& description)
+{
+    if (description.node)
+    {
+        return 0x1000000000000000ULL ^ static_cast<u64>(reinterpret_cast<uptr>(description.node));
+    }
+    if (description.native_shared_file)
+    {
+        return 0x2000000000000000ULL | (description.native_shared_file.generation << 16)
+               | description.native_shared_file.slot;
+    }
+    if (description.pipe != sched::invalid_description)
+    {
+        return 0x3000000000000000ULL | description.pipe;
+    }
+    return 0x4000000000000000ULL | id;
+}
 
 // Diagnostic counters saturate; they never grant or discharge a provider hold.
 struct ResourceDrainReport
@@ -515,7 +546,10 @@ inline constexpr usize system_open_descriptions = 64;
 inline constexpr usize system_unix_endpoints = 32;
 inline constexpr usize system_process_pipes = 32;
 static_assert(system_unix_endpoints == system_process_pipes && system_open_descriptions >= system_unix_endpoints);
+// PIPE_BUF also bounds the per-call staging area and UNIX rings.
 inline constexpr usize pipe_capacity = 4096;
+inline constexpr usize max_pipe_capacity = 16 * pipe_capacity;
+inline constexpr usize pipe_extra_budget = 32 * (max_pipe_capacity - pipe_capacity);
 inline constexpr usize max_unix_rights = 8;
 inline constexpr usize max_unix_records = 8;
 
@@ -536,11 +570,81 @@ struct PipeBuffer
     bool used{false};
     u16 readers{0};
     u16 writers{0};
+    bool shut{};
+
+    struct Writer
+    {
+        UnixPeerCredentials identity{};
+        usize end{};
+    };
+
+    std::array<Writer, 16> writers_by_range{};
+    usize ranges{};
+
+    [[nodiscard]] usize available() const
+    {
+        return ranges == writers_by_range.size() ? 0 : capacity - size;
+    }
+
+    bool mark_writer(UnixPeerCredentials identity, usize count)
+    {
+        if (!count || !identity.pid)
+        {
+            return true;
+        }
+        if (!ranges || writers_by_range[ranges - 1].identity != identity)
+        {
+            if (ranges == writers_by_range.size())
+            {
+                return false;
+            }
+            ++ranges;
+        }
+        writers_by_range[ranges - 1] = {identity, size + count};
+        return true;
+    }
+
+    void consume_writers(usize bytes)
+    {
+        usize kept{};
+        for (usize i = 0; i < ranges; ++i)
+        {
+            const auto& writer = writers_by_range[i];
+            if (writer.end > bytes)
+            {
+                writers_by_range[kept++] = {writer.identity, writer.end - bytes};
+            }
+        }
+        ranges = kept;
+    }
+
     u16 rights_count{0}; // Used rights records.
     u64 revision{1};
     usize head{0};
     usize size{0};
+    usize capacity{pipe_capacity};
+    u64 inode{};
+    u32 uid{}, gid{};
+    bool paged{};
+    std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
     std::array<std::byte, pipe_capacity> data{};
+
+    // The address modulus stays fixed across F_SETPIPE_SZ.
+    [[nodiscard]] usize position(usize offset) const
+    {
+        return (head + offset) % (paged ? max_pipe_capacity : pipe_capacity);
+    }
+
+    std::byte& byte(usize offset)
+    {
+        const auto index = position(offset);
+        if (index < pipe_capacity)
+        {
+            return data[index];
+        }
+        return reinterpret_cast<std::byte*>(pages[index / pipe_capacity - 1])[index % pipe_capacity];
+    }
+
     std::array<UnixRightsRecord, max_unix_records> rights{};
 };
 enum class ThreadWaitReason : u8

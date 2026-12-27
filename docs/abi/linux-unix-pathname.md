@@ -53,14 +53,32 @@ rights. Repeated queue and rights cycles must return ownership to baseline.
 
 Accept reserves a descriptor slot and a queue token. User output is copied while
 the reservation remains uncommitted. Refused output cancels the reservation and
-leaves the same canonical child queued for a later accept. The accepted peer
-address is unnamed: its family is AF_UNIX and its full reported length is two
-bytes. Peer pathname output is outside this profile.
+leaves the same canonical child queued for a later accept. The peer address on accept and recvfrom is the client's
+bound name, or just the two-byte family for an unnamed peer. Getsockname and
+getpeername use the same address codec. Truncation returns the full length
+in the caller's socklen. An unconnected getpeername returns `ENOTCONN`.
 
-Listen and connect snapshot the actual kernel PID, effective UID and effective
-GID. Later credential changes do not change those snapshots. SO_PEERCRED encodes
-the peer snapshot into three target-endian 32-bit fields and rejects a PID outside
-the signed 32-bit range. Legacy socketpair streams do not have these snapshots.
+A pathname ends at the first NUL or at the supplied length. An abstract
+name starts with a NUL and includes all bytes after it, including any further
+NULs, up to 108 name bytes. The scheduler holds the binding until the last
+reference to its owner goes away. Accepted children keep a copy of the name.
+A family-only bind allocates an abstract name with five hexadecimal digits.
+An unnamed client with SO_PASSCRED gets such a name on connect.
+
+Listen, connect and socketpair snapshot the kernel PID and effective UID
+and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
+`(0, -1, -1)` without a peer. SO_TYPE and SO_ERROR report stream type and
+zero pending error. SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
+requests per open description. The transport still has a 4096-byte ring per
+direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
+The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
+per ring. A full table applies backpressure. A receive reporting credentials
+stops at a change of sender. Short control buffers set MSG_CTRUNC.
+
+SHUT_WR stops sends with EPIPE and gives the peer EOF after queued data.
+SHUT_RD does the same in the reverse direction. SHUT_RDWR closes both
+directions. The calls wake parked readers and writers and preserve queued
+rights and endpoint references until consumption or close.
 
 The marshaller retains the original canonical open description before copied
 input or output and rechecks the PID and descriptor installation after callbacks.
@@ -83,10 +101,8 @@ A signal ends the wait with `EINTR`, or restarts the call when its handler has
 `recvfrom`. The wait has no timeout: `SO_SNDTIMEO` and `SO_RCVTIMEO` are
 unsupported on these sockets.
 
-Abstract names, datagrams, seqpacket,
-persistent socket creation, SCM_CREDENTIALS, SO_PASSCRED and legacy pathname
-socketcall are unsupported. Pathnames must include a terminator and may contain
-at most 107 text bytes in a 110-byte sockaddr_un.
+Datagrams, seqpacket, persistent socket creation, explicit user-supplied
+SCM_CREDENTIALS and legacy pathname socketcall are unsupported.
 
 The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an

@@ -12,6 +12,10 @@ class PipeCodec final
 public:
     static constexpr bool register_pair = Selected == Profile::mips || Selected == Profile::mips64;
 
+    static constexpr u32 fionbio = register_pair ? 0x667e : Selected == Profile::ppc ? 0x8004667e : 0x5421;
+    static constexpr u32 fionread =
+        Codec<Selected>::profile.tty_ioctls[static_cast<usize>(TtyIoctlOperation::input_pending)];
+
     static Result<u32> decode_flags(u32 flags)
     {
         using Flags = OpenCodec<Selected>;

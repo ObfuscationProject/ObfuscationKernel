@@ -318,11 +318,13 @@ int main()
     }
     auto pipe = kernel.posix().pipe();
     CHECK(pipe);
+    u64 pipe_inode{};
     for (auto descriptor : pipe.value())
     {
         clear_tail(sizeof(ok_stat_v2));
         CHECK(invoke(syscall::Number::fstat_v2, {static_cast<uptr>(descriptor), v2_output, 0, 0, 0, 0}) == 0);
-        CHECK(v2_inode() == 0);
+        CHECK(v2_inode() != 0 && (!pipe_inode || pipe_inode == v2_inode()));
+        pipe_inode = v2_inode();
         CHECK(kernel.posix().close(descriptor));
     }
     CHECK(kernel.posix().close(file.value()));
