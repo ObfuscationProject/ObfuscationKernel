@@ -459,6 +459,24 @@ void shell_node(Machine& machine)
     CHECK(!program(OK_WINDOW_IOC_CREATE_BUFFER, buffer));
     auto present = show(root.window, buffer.buffer);
     CHECK(!program(OK_WINDOW_IOC_PRESENT, present) && shell.poll() && manager.poll());
+    for (auto* file : {&manager, &compositor, &shell, &original})
+    {
+        const auto pid = file->call.pid;
+        const auto ready = file->poll();
+        ok_window_event_v2 event{};
+        file->call.pid = pid + 100;
+        CHECK(file->poll() == module_poll_err && file->read(&event, sizeof(event)) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_GET_DESKTOPS, 0) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_SET_LAYER, 0) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_SET_SCREEN, 0) == -OK_EPERM);
+        ModuleMapping denied{};
+        CHECK(file->file->operations->mmap(*file->file, file->call, {}, denied) == -OK_EPERM);
+        file->call.pid = pid;
+        CHECK(file->poll() == ready);
+    }
+    program.call.pid = 98;
+    CHECK(program.poll() && !program(OK_WINDOW_IOC_GET_OUTPUT, output));
+    program.call.pid = 5;
     auto task = sized<ok_window_toplevel>();
     CHECK(!shell(OK_WINDOW_IOC_GET_TOPLEVEL, task) && task.window == root.window && task.pid == 5);
     auto close = sized<ok_window_task>();

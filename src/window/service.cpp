@@ -540,7 +540,12 @@ void Service::retire_process(u32 pid, Retired& retired)
         if (at->account && at->account->pid == pid)
         {
             at->opener_retired = true;
-            if (at == manager_)
+            if (at == compositor_)
+            {
+                // The seat retains its views until translation retirement.
+                notify(*at);
+            }
+            else if (at == manager_)
             {
                 manager_ = nullptr;
                 at->ended = true;
@@ -688,7 +693,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::busy("the connection has a role");
     }
-    if ((request.role == OK_WINDOW_ROLE_MANAGER || request.role == OK_WINDOW_ROLE_SHELL) && connection.opener_retired)
+    if (request.role != OK_WINDOW_ROLE_PROGRAM && connection.opener_retired)
     {
         return Status::permission("retired opener");
     }
@@ -1805,7 +1810,8 @@ Status Service::check_compositor(const Connection& connection) const
     {
         return status;
     }
-    return compositor_ == &connection ? Status::success() : Status::permission("not the compositor");
+    return compositor_ == &connection && !connection.opener_retired ? Status::success()
+                                                                    : Status::permission("not the compositor");
 }
 
 Status Service::take_scene(

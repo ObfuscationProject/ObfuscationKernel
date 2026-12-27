@@ -39,8 +39,11 @@ keeps the file and buffer alive until the fault finishes (`module-files.md`).
 Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
 
-For input-method authorization each open identifies one live process
-image. Both the original one-argument `ok_start_userland(archive)` SDK
+Manager, shell, compositor and input method belong to the opening
+process image. A different process cannot take a role on that open,
+issue its requests, read its events or create mappings (EPERM). Poll
+and epoll use the waiting process and return POLLERR without disclosing
+readiness. Revoked roles hang up. Duplicates in the opener still work. Both the original one-argument `ok_start_userland(archive)` SDK
 entry and the standard kernel startup install window identity retirement.
 Exit, successful exec and a change of effective UID retire that identity
 under the window lock. Passed files and mappings retain charges against

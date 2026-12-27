@@ -3726,7 +3726,7 @@ struct Program
 
     u32 poll()
     {
-        return file->operations->poll(*file, nullptr);
+        return file->operations->poll(*file, &call);
     }
 };
 
@@ -4022,7 +4022,7 @@ void through_the_seat(Machine& machine)
     CHECK(seat.add_input(second_keyboard, "second keyboard").value() == 1);
     const auto alive = [](display::SeatPid) { return true; };
     CHECK(seat.acquire(7, alive) && seat.recent_holder() == 7);
-    Program manager(machine, 0), program(machine, 1000), compositor(machine, 71), intruder(machine, 0);
+    Program manager(machine, 0), program(machine, 1000), compositor(machine, 71, 7), intruder(machine, 0, 8);
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 1000;
@@ -4065,8 +4065,6 @@ void through_the_seat(Machine& machine)
     keyboard.type(32, 1);
     keyboard.type(32, 0);
     CHECK(!seat.service(300'000) && seat.input_readable(7, index));
-    intruder.call.pid = 8;
-    compositor.call.pid = 7;
     connect = role(OK_WINDOW_ROLE_COMPOSITOR);
     CHECK(intruder(OK_WINDOW_IOC_CONNECT, connect) == -OK_EPERM && compositor(OK_WINDOW_IOC_CONNECT, connect) == 0);
     auto screen = Desk::screen(800, 600);
@@ -4491,8 +4489,7 @@ void through_the_seat(Machine& machine)
     CHECK(seat.acquire(7, alive));
     for (const bool lock_first : {true, false})
     {
-        Program next(machine, 71);
-        next.call.pid = 7;
+        Program next(machine, 71, 7);
         CHECK(next(OK_WINDOW_IOC_CONNECT, connect) == 0 && next(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
         CHECK(!seat.service(second) && flip(second) && fake_screen.host == picture_of_desktop);
         if (lock_first)
@@ -4515,8 +4512,7 @@ void through_the_seat(Machine& machine)
         CHECK(flip(second) && fake_screen.host == (std::array<u32, 8>{}));
         CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0 && manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, user) == 0);
     }
-    Program exiting(machine, 71);
-    exiting.call.pid = 7;
+    Program exiting(machine, 71, 7);
     CHECK(exiting(OK_WINDOW_IOC_CONNECT, connect) == 0 && exiting(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
     CHECK(flip(second) && manager.number(OK_WINDOW_IOC_LOCK, user) == 0);
     fake_screen.fail = true;
@@ -4594,8 +4590,7 @@ void through_the_seat(Machine& machine)
     static_cast<void>(seat.service(4));
     CHECK(seat.input_readable(8, index) && seat.read_input(8, index, 4, raw).value() == 2);
     // Another program gets the seat between two passes.
-    Program last(machine, 71);
-    last.call.pid = 8;
+    Program last(machine, 71, 8);
     CHECK(last(OK_WINDOW_IOC_CONNECT, connect) == 0);
     CHECK(seat.release(8) && seat.acquire(9, alive) && seat.service(5) == 0 && last.poll() == module_poll_hup);
     last.close();
@@ -4941,8 +4936,7 @@ void fragmented_scene(Machine& machine)
 {
     auto& seat = display::seat();
     CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
-    Program manager(machine, 0), compositor(machine, 71), program(machine, 5);
-    compositor.call.pid = 7;
+    Program manager(machine, 0), compositor(machine, 71, 7), program(machine, 5);
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 5;
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
@@ -5038,8 +5032,7 @@ void race(Machine& machine)
     CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0);
     auto& seat = display::seat();
     CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
-    Program compositor(machine, 71);
-    compositor.call.pid = 7;
+    Program compositor(machine, 71, 7);
     connect = role(OK_WINDOW_ROLE_COMPOSITOR);
     auto screen = Desk::screen(800, 600);
     CHECK(compositor(OK_WINDOW_IOC_CONNECT, connect) == 0 && compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0);

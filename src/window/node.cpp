@@ -709,10 +709,10 @@ public:
             {
                 return -OK_ENXIO;
             }
-            if (command != OK_WINDOW_IOC_CONNECT && (!connection.role || connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
+            if ((connection.service_role() || (!connection.role && command != OK_WINDOW_IOC_CONNECT))
                 && !connection.opened_by(call.pid, call.euid))
             {
-                return connection.ended ? -OK_ENXIO : -OK_EPERM;
+                return -OK_EPERM;
             }
         }
         // A request that only reads its record.
@@ -728,9 +728,7 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
-                        if ((record.role == OK_WINDOW_ROLE_INPUT_METHOD || record.role == OK_WINDOW_ROLE_MANAGER
-                             || record.role == OK_WINDOW_ROLE_SHELL)
-                            && !connection.opened_by(call.pid, call.euid))
+                        if (record.role != OK_WINDOW_ROLE_PROGRAM && !connection.opened_by(call.pid, call.euid))
                         {
                             return Status::permission("not the role opener");
                         }
@@ -745,16 +743,7 @@ public:
                 {
                     return result(status);
                 }
-                return result(run(
-                    [&](Retired& retired)
-                    {
-                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
-                        {
-                            return Status::permission("not the manager process");
-                        }
-                        return service.retire_shell(connection, record, retired);
-                    }
-                ));
+                return result(run([&](Retired& retired) { return service.retire_shell(connection, record, retired); }));
             }
             case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
             {
@@ -763,16 +752,7 @@ public:
                 {
                     return result(status);
                 }
-                return result(run(
-                    [&](Retired& retired)
-                    {
-                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
-                        {
-                            return Status::permission("not the manager process");
-                        }
-                        return service.designate(connection, record, retired);
-                    }
-                ));
+                return result(run([&](Retired& retired) { return service.designate(connection, record, retired); }));
             }
             case OK_WINDOW_IOC_SET_TEXT_FIELD:
                 return result(text_field(connection, call, argument));
@@ -918,7 +898,8 @@ public:
             {
                 return Result<usize>{Status::would_block("connection changed")};
             }
-            if (!connection.ended && service.private_input(connection) && !connection.opened_by(call.pid, call.euid))
+            if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+                && !connection.opened_by(call.pid, call.euid))
             {
                 return Result<usize>{Status::permission("not the input endpoint")};
             }
@@ -947,10 +928,15 @@ public:
         return copied ? static_cast<i64>(bytes) : result(copied);
     }
 
-    u32 poll(ModuleFile& file, const ModuleCall*) override
+    u32 poll(ModuleFile& file, const ModuleCall* call) override
     {
         const auto& connection = *static_cast<const Connection*>(file.private_data);
         const Guard guard(lock);
+        if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+            && (!call || !connection.opened_by(call->pid, call->euid)))
+        {
+            return connection.ended || connection.opener_retired ? module_poll_hup : module_poll_err;
+        }
         return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
@@ -960,13 +946,12 @@ public:
         const bool write = request.protection & OK_PROT_WRITE;
         {
             const Guard guard(lock);
+            if (connection.service_role() && !connection.ended && !connection.opened_by(call.pid, call.euid))
+            {
+                return -OK_EPERM;
+            }
             if (!compositor_file(file))
             {
-                if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.ended
-                    && !connection.opened_by(call.pid, call.euid))
-                {
-                    return -OK_EPERM;
-                }
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (!buffer)
                 {
@@ -988,7 +973,7 @@ public:
         i64 error = -OK_ENXIO;
         {
             const Guard guard(lock);
-            if (!revoking)
+            if (!revoking && connection.opened_by(call.pid, call.euid))
             {
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (buffer)

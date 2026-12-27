@@ -311,6 +311,11 @@ struct Connection
         return pid && account && !opener_retired && account->pid == pid && owner == uid;
     }
 
+    [[nodiscard]] bool service_role() const
+    {
+        return role && role != OK_WINDOW_ROLE_PROGRAM;
+    }
+
     bool extended{};
     bool opener_retired{};
     bool ended{}; // Its desktop is gone.

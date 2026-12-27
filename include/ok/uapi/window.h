@@ -7,7 +7,9 @@
  * prefix; no pointers, no C++ types, the same layout on every profile.
  *
  * Each open of the node is one connection. It takes one role with
- * OK_WINDOW_IOC_CONNECT until close or revocation.
+ * OK_WINDOW_IOC_CONNECT until close or revocation. Only the live opening
+ * image can use a service role (requests, reads, poll and new mappings).
+ * Ordinary program files can be passed. Private input stays with its opener.
  *
  *   manager  effective uid 0, one in the system: creates, ends and shows
  *            desktops. Desktops outlive it, for the next manager.

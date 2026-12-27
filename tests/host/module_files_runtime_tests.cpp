@@ -729,6 +729,15 @@ void window_waits(Kernel& kernel)
         auto window = posix.open("/dev/windows", posix::o_RDWR);
         CHECK(window);
         const auto fd = window.value();
+        // The same open description is a manager only for its live opener.
+        constexpr i32 inherited = 61;
+        const auto id = scheduler.find(manager.value())->fd_table().entry(control.value())->description;
+        CHECK(scheduler.install_descriptor(process.resources(), inherited, id));
+        put(128, ok_pollfd{inherited, OK_POLLIN, 0});
+        CHECK(native_call(syscall::Number::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLERR);
+        CHECK(native_call(syscall::Number::read, inherited, ua(128), sizeof(ok_window_event)) == -OK_EPERM);
+        CHECK(native_call(syscall::Number::ioctl, inherited, OK_WINDOW_IOC_END_DESKTOP, number) == -OK_EPERM);
+        CHECK(posix.close(inherited));
         put(0,
             ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
         CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
