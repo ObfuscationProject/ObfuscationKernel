@@ -559,8 +559,8 @@ NATIVE_PROCESS_JOBS_CALLS = {"job_create": 1037, "job_fork": 1038, "job_signal":
 
 def validate_native_process_jobs_profile(headers: Path) -> None:
     """Keep both syscall tables, the native record and the advertised limits together."""
-    for name in (NATIVE_PROCESS_JOBS_HEADER, "ok/sched/process_jobs.hpp", "ok/syscall/syscall.hpp",
-                 "ok/uapi/syscall.h"):
+    for name in (NATIVE_PROCESS_JOBS_HEADER, "ok/sched/process_jobs.hpp", "ok/sched/task_table.hpp",
+                 "ok/syscall/syscall.hpp", "ok/uapi/syscall.h"):
         if not (headers / name).is_file():
             raise ValueError("kernel SDK process jobs header missing: " + name)
     source = (headers / NATIVE_PROCESS_JOBS_HEADER).read_text()
@@ -578,6 +578,15 @@ def validate_native_process_jobs_profile(headers: Path) -> None:
         '} // namespace ok::user',
     ]:
         raise ValueError("kernel SDK native process jobs profile mismatch")
+    jobs = shared_file_contract_code((headers / "ok/sched/process_jobs.hpp").read_text(), preserve_strings=False)
+    tasks = shared_file_contract_code((headers / "ok/sched/task_table.hpp").read_text(), preserve_strings=False)
+    for code, name, field in ((jobs, "max_process_jobs", "capacity"),
+                              (jobs, "max_job_depth", "depth"),
+                              (jobs, "job_signal_budget", "delivery_budget"),
+                              (tasks, "max_processes", "process_capacity")):
+        values = re.findall(rf"(?m)^\s*inline\s+constexpr\s+usize\s+{name}\s*=\s*([0-9]+)\s*;", code)
+        if len(values) != 1 or f"inline constexpr u32 native_process_jobs_{field} = {values[0]};" not in lines:
+            raise ValueError("kernel SDK process jobs scheduler limit mismatch: " + name)
     code, directives = uapi_contract_directives(headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
                                                 ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "process jobs")
     defines = {"OK_SYS_" + name.upper(): str(value) + "ULL" for name, value in NATIVE_PROCESS_JOBS_CALLS.items()}

@@ -29,9 +29,12 @@ history is recorded at the end of this document.
 
 The pending [process jobs](process-jobs.md) batch adds
 `native_process_jobs_profile` to the SDK manifest and
-`ok/user/native_process_jobs_profile.hpp` to the SDK. It changes scheduler,
-PCB and open description headers. The version bump belongs to the batch
-merge. Rebuild the paired OS consumer against that SDK.
+`ok/user/native_process_jobs_profile.hpp` to the SDK. The exporter checks
+64 jobs, depth one, eight deliveries per pass and 1,024 process slots
+against the scheduler headers. The OS consumer must validate this profile
+separately from POSIX job control. The scheduler, PCB and open description
+changes share the batch version bump at merge. Rebuild the paired OS
+consumer against that SDK.
 
 The manager rejects unsupported ABI versions, duplicate module names, dependency
 cycles, missing required dependencies, missing required services, duplicate

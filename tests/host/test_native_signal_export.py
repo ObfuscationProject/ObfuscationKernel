@@ -117,7 +117,8 @@ UAPI_HEADER = UAPI_HEADER.replace("#endif", JOB_UAPI + "#endif")
 
 
 def write_job_headers(headers):
-    for name in ("ok/user/native_process_jobs_profile.hpp", "ok/sched/process_jobs.hpp", "ok/syscall/syscall.hpp"):
+    for name in ("ok/user/native_process_jobs_profile.hpp", "ok/sched/process_jobs.hpp",
+                 "ok/sched/task_table.hpp", "ok/syscall/syscall.hpp"):
         path = headers / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text((ROOT / "include" / name).read_text())
@@ -700,11 +701,17 @@ class NativeSignalProfile(unittest.TestCase):
                     export_sdk.validate_native_process_jobs_profile(headers)
             uapi.write_text(UAPI_HEADER)
             for name, old, new in (("ok/syscall/syscall.hpp", "job_fork = 1038", "job_fork = 1040"),
-                                   ("ok/user/native_process_jobs_profile.hpp", "depth = 1", "depth = 2")):
+                                   ("ok/user/native_process_jobs_profile.hpp", "depth = 1", "depth = 2"),
+                                   ("ok/sched/process_jobs.hpp", "max_process_jobs = 64", "max_process_jobs = 32"),
+                                   ("ok/sched/process_jobs.hpp", "max_job_depth = 1", "max_job_depth = 8"),
+                                   ("ok/sched/process_jobs.hpp", "job_signal_budget = 8", "job_signal_budget = 9"),
+                                   ("ok/sched/task_table.hpp", "max_processes = 1024", "max_processes = 512"),
+                                   ("ok/sched/process_jobs.hpp", "usize max_job_depth", "u32 max_job_depth")):
                 path = headers / name
                 source = path.read_text()
+                self.assertIn(old, source)
                 path.write_text(source.replace(old, new))
-                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "process jobs"):
+                with self.subTest(name=name, field=old), self.assertRaisesRegex(ValueError, "process jobs"):
                     export_sdk.validate_native_process_jobs_profile(headers)
                 path.write_text(source)
 
