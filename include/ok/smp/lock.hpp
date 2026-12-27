@@ -32,6 +32,7 @@ enum class LockRank : u8
     console_writer = 19, // One console write with its echo; no user page is resolved inside.
     block_request = 20,  // One in-flight block device request (OS drivers).
     mm = 22,             // One process's address space records; held across quiesce_root.
+    audio = 24,          // Playback state and bounded device calls.
     files = 30,          // One process's descriptor table.
     ofd_table = 32,
     pipe = 34,

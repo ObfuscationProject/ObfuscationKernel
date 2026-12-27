@@ -19,6 +19,9 @@ def main():
             subprocess.run([path], check=True)
 
         run("service", "tests/host/audio_tests.cpp", "src/core/audio_attach.cpp")
+        run("node", "tests/host/audio_node_tests.cpp", "src/audio/node.cpp", "src/syscall/linux.cpp",
+            "-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread", "-ffunction-sections",
+            "-fdata-sections", "-Wl,--gc-sections")
 
 
 if __name__ == "__main__":

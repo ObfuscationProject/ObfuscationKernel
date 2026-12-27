@@ -54,3 +54,58 @@ synchronous storage stall.
 `scripts/test_audio.py` runs the hosted fake, accounting and random model.
 The debug `audio/playback-model` point uses a private fake. Neither exercises
 DMA, interrupt delivery or userland.
+
+## Character device
+
+`start_service()` publishes `/dev/audio0` only for an attached output, as
+root:root 0600, misc 10:244. The distribution grants the dedicated system
+mixer access using checked chown. Applications talk to that mixer. Mixing,
+gain, mute, client grants, session authentication and restart policy belong
+in ObfuscationOS. An application UID, POSIX session ID or environment value
+does not identify an active desktop.
+
+The C header is `ok/uapi/audio.h`, version 1. Pass a pointer to the indicated
+record, setting size and version and zeroing reserved fields. The records
+have identical offsets on 32- and 64-bit profiles. All requests return zero
+or a negative errno. Disregard output on failure.
+
+| OK_AUDIO_IOC_ request | Record | Effect |
+| --- | --- | --- |
+| GET_INFO | ok_audio_info | Name, current session, admission and fixed limits |
+| SESSION | ok_audio_session | Root on an O_RDONLY control open advances the generation. Set active to 0 for lock or logout, 1 for a new unlocked session. |
+| ACQUIRE | ok_audio_lease | Writable mixer open for the current active session. Returns the lease generation. Same owner can retry. |
+| CONFIGURE | ok_audio_config | Validate the tuple from GET_INFO and the lease |
+| PREPARE | ok_audio_lease | Configure the driver for empty prefill or XRUN recovery |
+| START | ok_audio_lease | Start the prepared stream |
+| GET_STATUS | ok_audio_status | Snapshot counters, occupancy, device timestamp, latency and error. Acknowledge only that snapshot after successful copy. |
+| DRAIN | ok_audio_lease | Begin asynchronous drain. Watch for configured or error. |
+| DROP | ok_audio_lease | Synchronously stop and discard pending frames |
+| RELEASE | ok_audio_lease | Drop and relinquish ownership |
+
+Each session change hangs up all older writable opens. Open afresh after
+admission. The root controller can read back the generation and retry with
+a newer one. Set inactive **at the beginning of locking**, before waiting
+for the compositor or mixer. Unlock alone cannot resume a stream.
+Process exit invalidates its opens even if another process holds a duplicate.
+The node checks the opener's address space, PID and effective UID on calls.
+Descriptors duplicated within the process share the lease. Last close also
+drops it. A changed session, lease or stream during a PCM copy prevents
+submission to a successor.
+
+Use nonblocking writes of one complete period. The module file dispatcher
+also applies this rule to each nonempty writev vector. A full queue or
+driver backpressure returns EAGAIN. XRUN returns EPIPE until recovery.
+No capture or mapped buffers are provided.
+
+Poll and epoll inspect the open description. POLLOUT indicates room during
+prefill or the refill threshold while running. Once ready, write up to the
+target even though readiness clears above three. POLLIN reports pending
+state changes, POLLERR signals recovery and POLLHUP signals revoked opens
+or device loss. Loss also sets POLLERR. Read status with GET_STATUS.
+The runtime registers channels before rechecking. The node publishes a
+32-bit mask, pins each file gaining readiness, leaves its serving gate and
+wakes the file. No user copy, driver lock or 64-bit atomic is needed in poll.
+The node reserves one record per possible kernel file and a stack period
+per write. The hosted node test includes lock diagnostics, copy faults,
+completion racing registration, last close during a wake and random file
+lifetimes.

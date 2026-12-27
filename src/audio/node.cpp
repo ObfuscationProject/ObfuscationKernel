@@ -1,0 +1,562 @@
+#include "ok/audio/node.hpp"
+
+#include "ok/audio/service.hpp"
+#include "ok/fs/module_file_table.hpp"
+#include "ok/smp/gate.hpp"
+#include "ok/syscall/linux.hpp"
+#include "ok/uapi/audio.h"
+#include "ok/uapi/syscall.h"
+
+#include <type_traits>
+
+namespace ok::audio
+{
+namespace
+{
+static_assert(sizeof(ok_audio_info) == 104 && sizeof(ok_audio_session) == 24 && sizeof(ok_audio_lease) == 32);
+static_assert(sizeof(ok_audio_config) == 48 && sizeof(ok_audio_status) == 104);
+static_assert(
+    playback_format
+    == Format{OK_AUDIO_S16LE, OK_AUDIO_RATE, OK_AUDIO_CHANNELS, OK_AUDIO_PERIOD_FRAMES, OK_AUDIO_PERIODS}
+);
+static_assert(period_bytes == OK_AUDIO_PERIOD_BYTES && target == OK_AUDIO_TARGET && refill == OK_AUDIO_REFILL);
+static_assert(
+    static_cast<u32>(State::acquired) == OK_AUDIO_ACQUIRED && static_cast<u32>(State::configured) == OK_AUDIO_CONFIGURED
+    && static_cast<u32>(State::prepared) == OK_AUDIO_PREPARED && static_cast<u32>(State::running) == OK_AUDIO_RUNNING
+    && static_cast<u32>(State::draining) == OK_AUDIO_DRAINING && static_cast<u32>(State::xrun) == OK_AUDIO_XRUN
+);
+
+using Gate = smp::ServingGate<smp::LockRank::audio>;
+constinit Gate gate{};
+
+struct Open
+{
+    ModuleFile* file{};
+    Open* next{};
+    const void* space{};
+    u32 pid{}, euid{};
+    u64 session{}, acknowledged{};
+    bool exited{};
+    std::atomic<u32> ready{};
+
+    [[nodiscard]] bool caller(const ModuleCall& call) const
+    {
+        return pid == call.pid && space == call.space && euid == call.euid;
+    }
+
+    [[nodiscard]] bool writable() const
+    {
+        return file->flags & (OK_O_WRONLY | OK_O_RDWR);
+    }
+
+    [[nodiscard]] bool hung_up() const
+    {
+        return exited || !playback().present() || (writable() && session != playback().session());
+    }
+
+    [[nodiscard]] u32 mask() const
+    {
+        const auto& s = playback();
+        if (hung_up())
+        {
+            return module_poll_hup | (s.state() == State::lost ? module_poll_err : 0U);
+        }
+        if (s.owner().file != file)
+        {
+            return 0;
+        }
+        return (s.changes() != acknowledged ? module_poll_in : 0U) | (s.writable() ? module_poll_out : 0U)
+               | (s.state() == State::xrun ? module_poll_err : 0U);
+    }
+};
+
+// Each live kernel file can consume at most one record. Last put unlinks it.
+constinit std::array<Open, fs::ModuleFileTable::kernel_file_capacity> records{};
+constinit Open* opens{};
+
+Open& opened(ModuleFile& file)
+{
+    return *static_cast<Open*>(file.private_data);
+}
+
+// Poll never waits for driver control. Publish before waking, with a file
+// reference spanning the unlocked wake even if the last descriptor closes.
+void publish_and_leave()
+{
+    std::array<ModuleFile*, records.size()> wakes;
+    usize count = 0;
+    for (auto* entry = opens; entry; entry = entry->next)
+    {
+        const auto mask = entry->mask();
+        const auto old = entry->ready.load(std::memory_order_relaxed);
+        if (mask != old)
+        {
+            entry->ready.store(mask, std::memory_order_release);
+            if ((mask & ~old) && fs::kernel_module_files.reference(entry->file))
+            {
+                wakes[count++] = entry->file;
+            }
+        }
+    }
+    gate.leave();
+    for (usize i = 0; i < count; ++i)
+    {
+        native_module_file_wake(wakes[i]);
+        static_cast<void>(fs::kernel_module_files.put(wakes[i]));
+    }
+}
+
+template <typename Operation>
+Status run(Operation operation, bool polling = false)
+{
+    if (polling)
+    {
+        if (!gate.try_enter())
+        {
+            return Status::would_block();
+        }
+    }
+    else if (auto status = gate.enter(); !status)
+    {
+        return status;
+    }
+    const auto status = operation();
+    publish_and_leave();
+    return status;
+}
+
+i64 result(Status status)
+{
+    return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+}
+
+template <typename Record>
+Status load(const ModuleCall& call, uptr argument, Record& record)
+{
+    if (auto status = native_module_copy_from_user(call, &record, argument, sizeof(record)); !status)
+    {
+        return status;
+    }
+    if (record.size != sizeof(record) || record.version != OK_AUDIO_UAPI_VERSION)
+    {
+        return Status::invalid_argument();
+    }
+    if constexpr (std::is_array_v<decltype(record.reserved)>)
+    {
+        if (record.reserved[0] || record.reserved[1])
+        {
+            return Status::invalid_argument();
+        }
+    }
+    else if (record.reserved)
+    {
+        return Status::invalid_argument();
+    }
+    return {};
+}
+
+Status info(Open& open, const ModuleCall& call, uptr address)
+{
+    ok_audio_info record{};
+    if (auto status = load(call, address, record); !status)
+    {
+        return status;
+    }
+    {
+        Gate::Guard guard(gate);
+        if (!guard.status())
+        {
+            return guard.status();
+        }
+        if (open.hung_up())
+        {
+            return Status::no_device();
+        }
+        record.session = playback().session();
+        record.active = playback().admitted();
+        record.format = s16le;
+        record.rate = playback_format.rate;
+        record.channels = playback_format.channels;
+        record.period_frames = period_frames;
+        record.periods = periods;
+        record.target = target;
+        record.refill = refill;
+        const auto name = playback().name();
+        for (usize i = 0; i < sizeof(record.name); ++i)
+        {
+            record.name[i] = i < name.size() ? name[i] : 0;
+        }
+    }
+    return native_module_copy_to_user(call, address, &record, sizeof(record));
+}
+
+Status acquire(Open& open, const ModuleCall& call, uptr address, ok_audio_lease& lease)
+{
+    auto& s = playback();
+    Owner candidate{};
+    {
+        Gate::Guard guard(gate);
+        if (!guard.status())
+        {
+            return guard.status();
+        }
+        if (open.hung_up())
+        {
+            return Status::no_device();
+        }
+        auto offered = s.offer(open.file, open.pid, lease.session);
+        if (!offered)
+        {
+            return offered.status();
+        }
+        candidate = offered.value();
+    }
+    lease.generation = candidate.generation;
+    if (auto status = native_module_copy_to_user(call, address, &lease, sizeof(lease)); !status)
+    {
+        return status;
+    }
+    return run([&] { return open.hung_up() ? Status::no_device() : s.acquire(candidate, lease.session); });
+}
+
+Status snapshot(Open& open, const ModuleCall& call, uptr address)
+{
+    auto& s = playback();
+    ok_audio_status record{};
+    if (auto status = load(call, address, record); !status)
+    {
+        return status;
+    }
+    u64 changes{};
+    {
+        Gate::Guard guard(gate);
+        if (!guard.status())
+        {
+            return guard.status();
+        }
+        if (open.hung_up())
+        {
+            return Status::no_device();
+        }
+        if (record.session != open.session || !s.check({open.file, open.pid, record.generation}))
+        {
+            return Status::denied();
+        }
+        const auto progress = s.progress();
+        const auto position = s.position();
+        changes = s.changes();
+        record.epoch = s.epoch();
+        record.submitted_frames = progress.submitted;
+        record.completed_frames = progress.completed;
+        record.discarded_frames = progress.discarded;
+        record.underruns = progress.underruns;
+        record.missed_refills = progress.missed_refills;
+        record.timestamp_ns = position.timestamp_ns;
+        record.state = static_cast<u32>(s.state());
+        record.queued_periods = s.queued();
+        record.available_periods =
+            position.available < periods - s.queued() ? position.available : periods - s.queued();
+        record.latency_frames = position.latency_frames;
+        record.error = s.state() == State::xrun ? OK_EPIPE : 0;
+    }
+    if (auto status = native_module_copy_to_user(call, address, &record, sizeof(record)); !status)
+    {
+        return status;
+    }
+    return run(
+        [&]
+        {
+            if (changes == s.changes())
+            {
+                open.acknowledged = changes;
+            }
+            return Status::success();
+        }
+    );
+}
+
+Status control(Open& open, const ModuleCall& call, u32 command, uptr address)
+{
+    auto& s = playback();
+    if (!open.caller(call))
+    {
+        return Status::denied();
+    }
+    if (command == OK_AUDIO_IOC_GET_INFO)
+    {
+        return info(open, call, address);
+    }
+    if (command == OK_AUDIO_IOC_SESSION)
+    {
+        if (call.euid || open.writable())
+        {
+            return Status::permission();
+        }
+        ok_audio_session session{};
+        if (auto status = load(call, address, session); !status)
+        {
+            return status;
+        }
+        if (session.active > 1)
+        {
+            return Status::invalid_argument();
+        }
+        return run(
+            [&]
+            { return open.hung_up() ? Status::no_device() : s.change_session(session.generation, session.active != 0); }
+        );
+    }
+    if (command < OK_AUDIO_IOC_ACQUIRE || command > OK_AUDIO_IOC_RELEASE)
+    {
+        return Status::not_terminal();
+    }
+    if (!open.writable())
+    {
+        return Status::bad_descriptor();
+    }
+    if (command == OK_AUDIO_IOC_GET_STATUS)
+    {
+        return snapshot(open, call, address);
+    }
+    if (command == OK_AUDIO_IOC_CONFIGURE)
+    {
+        ok_audio_config config{};
+        if (auto status = load(call, address, config); !status)
+        {
+            return status;
+        }
+        return run(
+            [&]
+            {
+                if (open.hung_up())
+                {
+                    return Status::no_device();
+                }
+                if (config.session != open.session)
+                {
+                    return Status::denied();
+                }
+                return s.configure(
+                    {open.file, open.pid, config.generation},
+                    {config.format, config.rate, config.channels, config.period_frames, config.periods}
+                );
+            }
+        );
+    }
+    ok_audio_lease lease{};
+    if (auto status = load(call, address, lease); !status)
+    {
+        return status;
+    }
+    if (command == OK_AUDIO_IOC_ACQUIRE)
+    {
+        return acquire(open, call, address, lease);
+    }
+    return run(
+        [&]
+        {
+            if (open.hung_up())
+            {
+                return Status::no_device();
+            }
+            if (lease.session != open.session)
+            {
+                return Status::denied();
+            }
+            const Owner owner{open.file, open.pid, lease.generation};
+            switch (command)
+            {
+                case OK_AUDIO_IOC_PREPARE:
+                    return s.prepare(owner);
+                case OK_AUDIO_IOC_START:
+                    return s.start(owner);
+                case OK_AUDIO_IOC_DRAIN:
+                    return s.drain(owner);
+                case OK_AUDIO_IOC_DROP:
+                    return s.drop(owner);
+                case OK_AUDIO_IOC_RELEASE:
+                    return s.release(owner);
+                default:
+                    return Status::not_terminal();
+            }
+        }
+    );
+}
+
+class Node final : public ModuleFileOperations
+{
+public:
+    Status open(ModuleFile& file, const ModuleCall& call) override
+    {
+        if (!call.pid || !call.space)
+        {
+            return Status::denied();
+        }
+        Gate::Guard guard(gate);
+        if (!guard.status())
+        {
+            return guard.status();
+        }
+        if (!playback().present())
+        {
+            return Status::no_device();
+        }
+        for (auto& entry : records)
+        {
+            if (!entry.file)
+            {
+                entry.file = &file;
+                entry.space = call.space;
+                entry.pid = call.pid;
+                entry.euid = call.euid;
+                entry.exited = false;
+                entry.session = playback().session();
+                entry.acknowledged = playback().changes();
+                entry.ready.store(0, std::memory_order_relaxed);
+                entry.next = opens;
+                opens = &entry;
+                file.private_data = &entry;
+                return {};
+            }
+        }
+        return Status::system_file_limit();
+    }
+
+    void release(ModuleFile& file) override
+    {
+        auto& entry = opened(file);
+        static_cast<void>(run(
+            [&]
+            {
+                auto** link = &opens;
+                while (*link != &entry)
+                {
+                    link = &(*link)->next;
+                }
+                *link = entry.next;
+                entry.file = nullptr;
+                auto& s = playback();
+                return s.owner().file == &file ? s.release(s.owner()) : Status::success();
+            }
+        ));
+    }
+
+    i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument) override
+    {
+        return result(control(opened(file), call, command, argument));
+    }
+
+    i64 write(ModuleFile& file, const ModuleCall& call, uptr address, usize count, u64&) override
+    {
+        if (count != period_bytes)
+        {
+            return -OK_EINVAL;
+        }
+        auto& open = opened(file);
+        if (!open.caller(call) || !open.writable())
+        {
+            return -OK_EACCES;
+        }
+        auto& s = playback();
+        Owner owner{};
+        u64 epoch{};
+        {
+            Gate::Guard guard(gate);
+            if (!guard.status())
+            {
+                return result(guard.status());
+            }
+            if (open.hung_up())
+            {
+                return -OK_ENXIO;
+            }
+            owner = s.owner();
+            if (owner.file != &file)
+            {
+                return -OK_EACCES;
+            }
+            epoch = s.epoch();
+        }
+        std::array<std::byte, period_bytes> pcm;
+        if (auto status = native_module_copy_from_user(call, pcm.data(), address, count); !status)
+        {
+            return result(status);
+        }
+        const auto status = run([&] { return s.write(owner, epoch, pcm); });
+        return status ? static_cast<i64>(count) : result(status);
+    }
+
+    u32 poll(ModuleFile& file, const ModuleCall* call) override
+    {
+        const auto& open = opened(file);
+        if (call && !open.caller(*call))
+        {
+            return module_poll_hup;
+        }
+        return open.ready.load(std::memory_order_acquire);
+    }
+};
+
+constinit Node node{};
+} // namespace
+
+Status start_service()
+{
+    if (!playback().present())
+    {
+        return {};
+    }
+    auto& files = fs::kernel_module_files;
+    auto region =
+        files.register_region(fs::kernel_file_slot, fs::audio_major, fs::audio_minor, 1, "audio", node, nullptr);
+    if (!region)
+    {
+        return region.status();
+    }
+    auto status = files.add_node(fs::kernel_file_slot, region.value(), fs::audio_minor, "audio0", 0600);
+    if (!status)
+    {
+        static_cast<void>(files.unregister_region(fs::kernel_file_slot, region.value()));
+    }
+    return status;
+}
+
+void poll_device()
+{
+    static_cast<void>(run([] { return playback().service(); }, true));
+}
+
+void retire_process(u32 pid)
+{
+    static_cast<void>(run(
+        [&]
+        {
+            for (auto* entry = opens; entry; entry = entry->next)
+            {
+                if (entry->pid == pid)
+                {
+                    entry->exited = true;
+                }
+            }
+            auto& s = playback();
+            return s.owner().pid == pid ? s.release(s.owner()) : Status::success();
+        }
+    ));
+}
+
+void revoke()
+{
+    static_cast<void>(run(
+        []
+        {
+            auto& s = playback();
+            return s.admitted() ? s.change_session(s.session() + 1, false) : Status::success();
+        }
+    ));
+}
+
+Status shutdown()
+{
+    return run([] { return playback().shutdown(); });
+}
+} // namespace ok::audio
