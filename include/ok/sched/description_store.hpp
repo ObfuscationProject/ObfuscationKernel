@@ -37,7 +37,10 @@ class DescriptionStore final : private NonCopyable
     Page boot_{};
     std::array<Page*, max_open_descriptions / width> pages_{};
     std::array<u16, max_open_descriptions / width> next_{};
-    List normal_{0, 1, ordinary - 3}, reserve_{none, ordinary / width, system_open_descriptions};
+    // The system callers' entries are always backed: ordinary callers may hold
+    // every frame an open description page could come from.
+    std::array<Page, system_open_descriptions / width> kept_{};
+    List normal_{0, 1, ordinary - 3}, reserve_{ordinary / width, none, system_open_descriptions};
     std::array<u16, 64> providers_{};
 
     static usize bucket(const OpenFileDescription& open)
@@ -77,11 +80,18 @@ public:
         {
             next_[i] = (i + 1u == ordinary / width || i + 1u == pages_.size()) ? none : i + 1;
         }
+        for (u16 i = 0; i < kept_.size(); ++i)
+        {
+            const u16 index = ordinary / width + i;
+            pages_[index] = &kept_[i];
+            kept_[i].previous = i ? index - 1 : none;
+            kept_[i].next = next_[index];
+        }
     }
 
     ~DescriptionStore()
     {
-        for (usize i = 1; i < pages_.size(); ++i)
+        for (usize i = 1; i < ordinary / width; ++i)
         {
             if (auto* page = pages_[i])
             {
@@ -225,19 +235,21 @@ public:
         {
             return Status::system_file_limit("open file description table full");
         }
-        auto& list = normal_.available ? normal_ : reserve_;
-        if (list.partial == none)
+        if (normal_.available && normal_.partial == none)
         {
-            auto* page = acquire_file_page<Page>(pool);
-            if (!page)
+            if (auto* page = acquire_file_page<Page>(pool))
+            {
+                page->pool = pool;
+                normal_.partial = normal_.empty;
+                normal_.empty = next_[normal_.empty];
+                pages_[normal_.partial] = page;
+            }
+            else if (!system || !reserve_.available)
             {
                 return Status::no_memory("open description page unavailable");
             }
-            page->pool = pool;
-            list.partial = list.empty;
-            list.empty = next_[list.empty];
-            pages_[list.partial] = page;
         }
+        auto& list = normal_.partial != none ? normal_ : reserve_;
         const auto index = list.partial;
         auto& page = *pages_[index];
         const u16 id = index * width + lowest_bit(page.free);
@@ -287,7 +299,7 @@ public:
             list.partial = index;
         }
         page.free |= 1u << (id % width);
-        if (page.free == 0xff)
+        if (page.free == 0xff && id < ordinary)
         {
             unlink(list, page);
             pages_[index] = nullptr;

@@ -1560,7 +1560,9 @@ void description_pages()
         CHECK(made && made.value() == id);
     }
     CHECK(pool.object_count() == 1);
-    CHECK(scheduler.allocate_description({}).status().code() == StatusCode::no_memory);
+    // No frame is left: the kernel's own caller gets a system entry.
+    CHECK(scheduler.allocate_description({}).value() == 4032 && pool.object_count() == 1);
+    scheduler.discard_description(4032);
     auto* held = scheduler.open_description(8);
     auto* lock = scheduler.position_lock(held);
     CHECK(lock && scheduler.retain_description(8));
@@ -1578,6 +1580,27 @@ void description_pages()
         scheduler.discard_description(id);
     }
     CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
+    // An ordinary caller has the last frame: the system entries need none.
+    DescriptionStore store;
+    for (u16 id = 3; id < 16; ++id)
+    {
+        CHECK(store.claim(&pool, false, {}).value() == id);
+    }
+    CHECK(store.claim(&pool, false, {}).status().code() == StatusCode::no_memory);
+    for (u16 id = 4032; id < 4096; ++id)
+    {
+        const auto made = store.claim(&pool, true, {});
+        CHECK(made && made.value() == id);
+    }
+    CHECK(store.claim(&pool, true, {}).status().code() == StatusCode::no_memory);
+    store.retire(4050);
+    CHECK(store.claim(&pool, true, {}).value() == 4050);
+    // A frame comes back: ordinary entries serve everybody again.
+    for (u16 id = 8; id < 16; ++id)
+    {
+        store.retire(id);
+    }
+    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == 8);
 }
 
 void description_capacity()

@@ -29,7 +29,10 @@ still holds those references. Pending installations stay with the parent.
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
 A bootstrap page holds stdio. Further groups of eight descriptions and their
 position locks use native object frames, returned when the last slot retires.
-Of 4096 slots, 64 are reserved for system callers. Each class has a free list.
+Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
+a system caller that finds no frame for an ordinary page takes a reserved slot, so
+ordinary users who hold every object frame cannot refuse it one. Each class has a
+free list.
 UNIX rights tracing keeps marks and a worklist on the description pages. A provider index checks
 exclusive TCP and shared-file ownership under `ofd_table`.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
