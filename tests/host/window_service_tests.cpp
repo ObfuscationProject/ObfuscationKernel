@@ -2918,6 +2918,7 @@ void random_requests(u32 seed)
             for (u32 i = 0; i < record.count; ++i)
             {
                 const auto& window = scene[i];
+                CHECK(window.size == sizeof(window));
                 CHECK(window.window == seen.windows[i][0] && window.x == seen.windows[i][1]);
                 CHECK(window.y == seen.windows[i][2] && window.picture == seen.windows[i][3]);
                 CHECK(pictures.insert(window.picture).second && window.damage_count <= OK_WINDOW_MAX_DAMAGE);
@@ -3764,7 +3765,36 @@ void through_the_node(Machine& machine)
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+    connect.size = 16;
+    connect.reserved[0] = 42;
     CHECK(program(OK_WINDOW_IOC_CONNECT, connect) == 0 && program.poll() == 0);
+    auto budget = sized<ok_window_budget>();
+    budget.size = 8;
+    budget.available_pixels = 123;
+    CHECK(
+        !program(OK_WINDOW_IOC_GET_BUDGET, budget) && budget.size == 8 && budget.max_pixels
+        && budget.available_pixels == 123
+    );
+    budget.size = 9;
+    CHECK(program(OK_WINDOW_IOC_GET_BUDGET, budget) == -OK_EINVAL);
+
+    struct Extended
+    {
+        ok_window_desktops list;
+        u8 tail[128];
+    } extended{};
+
+    extended.list.size = sizeof(extended);
+    extended.tail[127] = 1;
+    CHECK(manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) == -OK_EINVAL);
+    extended.tail[127] = 0;
+    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.size == sizeof(extended));
+    CHECK(extended.list.count == 1 && extended.list.entries[0].size == sizeof(ok_window_desktop_info));
+    extended.list.size = 8;
+    CHECK(manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) == -OK_ENOSPC);
+    extended.list.size = 48;
+    extended.list.entries[1].size = 123;
+    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.entries[1].size == 123);
 
     ok_window_event events[4]{};
     CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 55) == -OK_EINVAL);
@@ -5180,7 +5210,7 @@ int main()
     static_assert(
         sizeof(ok_window_scene) == 48 && sizeof(ok_window_scene_window) == 336 && sizeof(ok_window_frame) == 16
         && sizeof(ok_window_title) == 272 && offsetof(ok_window_scene, windows) == 8
-        && offsetof(ok_window_scene_window, length) == 48
+        && offsetof(ok_window_scene_window, length) == 56
     );
     shell_tests();
     roles_and_desktops();

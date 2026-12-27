@@ -3,8 +3,17 @@
 
 /*
  * Window service UAPI (docs/modules/window-service.md): desktops,
- * windows and their buffers on /dev/windows. Fixed-width records with a size
- * prefix; no pointers, no C++ types, the same layout on every profile.
+ * windows and their buffers on /dev/windows. Native-endian, fixed-width
+ * fields have the same layout on every profile. Initialize to zero and
+ * set size to sizeof the record. Omitted fields of a known shorter prefix
+ * are zero. Larger records through OK_WINDOW_MAX_RECORD require a zero
+ * tail. Replies preserve size and write only the known portion that fits.
+ * Event and array strides are fixed for this interface.
+ *
+ * Short sizes in bytes: CONNECT 16, CREATE_WINDOW 32 or 40, SET_SCREEN 28,
+ * FRAME_DONE 12, GET_BUDGET 8 or 12, GET_OUTPUT 20 or 36, GET_TOPLEVEL
+ * 24 or 280, GET_DESKTOPS 8 plus whole entries (ENOSPC if too few).
+ * All other requests require at least the declared record.
  *
  * Each open of the node is one connection. It takes one role with
  * OK_WINDOW_IOC_CONNECT until close or revocation. Only the live opening
@@ -57,6 +66,7 @@
 /* CONNECT rejects any other version with EOPNOTSUPP. */
 #define OK_WINDOW_UAPI_VERSION 3U
 
+#define OK_WINDOW_MAX_RECORD 4096U
 #define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
 #define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
 #define OK_WINDOW_MAX_WINDOWS 64U      /* per connection */
@@ -123,10 +133,12 @@ struct ok_window_retire_shell
 
 struct ok_window_desktop_info
 {
+    uint32_t size;
     uint32_t desktop;
     uint32_t uid;
     uint32_t flags; /* OK_WINDOW_DESKTOP_* */
     uint32_t shell_pid;
+    uint32_t reserved;
     uint64_t activity_ns; /* monotonic, 0 until input */
     uint64_t shell;       /* connection generation, zero when absent */
 };
@@ -472,6 +484,7 @@ struct ok_window_clipboard
 
 struct ok_window_scene_window
 {
+    uint32_t size;
     uint32_t window;
     uint32_t kind;  /* OK_WINDOW_KIND_*: only decorated toplevels have frames */
     uint32_t state; /* OK_WINDOW_STATE_* */
@@ -484,10 +497,11 @@ struct ok_window_scene_window
     uint32_t pitch;
     uint32_t picture; /* its number, not used for another as long as it is mapped */
     uint32_t title;   /* another number whenever the title changed */
-    uint64_t length;  /* to map it, read only, at `offset` of this descriptor */
+    uint32_t reserved;
+    uint64_t length; /* to map it, read only, at `offset` of this descriptor */
     uint64_t offset;
     uint32_t damage_count; /* what changed in the picture since the scene before; 0: nothing */
-    uint32_t reserved[3];
+    uint32_t padding;
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE];
 };
 

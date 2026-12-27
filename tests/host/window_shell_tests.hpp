@@ -34,7 +34,7 @@ void client_frame()
 
 void manager_state()
 {
-    static_assert(sizeof(ok_window_desktops) == 296 && offsetof(ok_window_desktop_info, activity_ns) == 16);
+    static_assert(sizeof(ok_window_desktops) == 368 && offsetof(ok_window_desktop_info, activity_ns) == 24);
     Desk desk;
     auto& service = desk.service;
     auto list = sized<ok_window_desktops>();

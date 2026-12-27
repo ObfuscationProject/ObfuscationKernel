@@ -1858,6 +1858,7 @@ Status Service::take_scene(
         const auto area = content_area(*window);
         auto& entry = windows[count++];
         entry = {};
+        entry.size = sizeof(entry);
         entry.window = window->number;
         entry.kind = window->kind;
         entry.state = window->state;

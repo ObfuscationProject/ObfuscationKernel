@@ -8,9 +8,11 @@
 
 WINDOW_RECORD(create, 48);
 WINDOW_RECORD(event, 56);
-WINDOW_RECORD(desktops, 296);
+WINDOW_RECORD(desktops, 368);
+WINDOW_RECORD(desktop_info, 40);
+WINDOW_RECORD(scene_window, 336);
 WINDOW_RECORD(retire_shell, 16);
-_Static_assert(offsetof(struct ok_window_desktop_info, shell) == 24, "shell generation");
+_Static_assert(offsetof(struct ok_window_desktop_info, shell) == 32, "shell generation");
 WINDOW_RECORD(input_method, 16);
 WINDOW_RECORD(reposition, 28);
 _Static_assert(offsetof(struct ok_window_event, token) == 44, "reposition token");
@@ -31,7 +33,7 @@ _Static_assert(offsetof(struct ok_window_event, flags) == 40, "cancellation");
 _Static_assert(offsetof(struct ok_window_event, field) == 48, "event generation");
 
 _Static_assert(offsetof(struct ok_window_create, flags) == 32, "creation flags");
-_Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 16, "activity alignment");
+_Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 24, "activity alignment");
 _Static_assert(offsetof(struct ok_window_toplevel, application) == 24, "application");
 _Static_assert(offsetof(struct ok_window_toplevel, title) == 280, "title");
 _Static_assert(sizeof(struct ok_window_scene_window) == 336, "scene entry");
