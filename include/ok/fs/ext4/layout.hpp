@@ -308,6 +308,12 @@ public:
 
     Status link(std::string_view name, Node& target) override;
     Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck& check
+    ) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Status create(std::string_view name, NodeType type) override;
@@ -347,7 +353,12 @@ private:
     Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
     Status create_symlink_active(std::string_view name, std::string_view target, u32 uid, u32 gid);
     Status link_active(std::string_view name, Node& target);
-    Status rename_active(std::string_view old_name, Node& new_parent, std::string_view new_name);
+    Status rename_active(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck* check = nullptr
+    );
     Result<FixedString<96>> directory_path_active(const Node& root) const;
     Status remove_active(std::string_view name, bool directory);
     Status chmod_active(u32 mode);

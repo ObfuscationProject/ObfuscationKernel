@@ -391,6 +391,9 @@ void namespace_errors()
     auto linked = f->vfs.link("/file", "/missing");
     CHECK(!linked && linked.message() == "directory read failed" && f->root.mutations == 0);
     f->root.fail_lookup_name = {};
+    // A provider with only a name-based rename cannot verify the entries.
+    renamed = f->vfs.rename("/file", "/missing");
+    CHECK(renamed.code() == StatusCode::unsupported && f->root.mutations == 0);
     linked = f->vfs.link("/file", "/file");
     CHECK(!linked && linked.code() == StatusCode::already_exists && f->root.mutations == 0);
     linked = f->vfs.link("/file", "/missing");

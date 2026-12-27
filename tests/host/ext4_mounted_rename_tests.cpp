@@ -54,6 +54,26 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     const usize original_writes = disk.writes, original_flushes = disk.flushes;
     const Bytes same_name_before = disk.live;
+    const ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
+    auto directory = root->lookup_child_retained("lost+found");
+    CHECK(directory);
+    CHECK(
+        root->rename_checked("seed", *directory.value(), "note", {*root, nullptr, {}, {}}).status().code()
+        == StatusCode::busy
+    );
+    CHECK(
+        root->rename_checked("seed", *directory.value(), "note", {*retained, nullptr, {}, user}).status().code()
+        == StatusCode::denied
+    );
+    CHECK(directory.value()->release());
+    CHECK(root->rename_checked("seed", *root, "note", {*root, nullptr, {}, {}}).status().code() == StatusCode::busy);
+    CHECK(
+        root->rename_checked("seed", *root, "seed", {*retained, nullptr, {}, {}}).status().code() == StatusCode::busy
+    );
+    CHECK(
+        root->rename_checked("seed", *root, "note", {*retained, nullptr, user, {}}).status().code()
+        == StatusCode::denied
+    );
     CHECK(vfs->rename("/mnt/seed", "/mnt/seed"));
     CHECK(vfs->rename("/mnt/missing", "/mnt/missing").code() == StatusCode::not_found);
     CHECK(disk.live == same_name_before && disk.durable == same_name_before);

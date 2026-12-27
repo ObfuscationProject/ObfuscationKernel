@@ -201,6 +201,18 @@ void namespace_mutations(fs::Node& root)
     auto* victim = right->lookup("victim");
     CHECK(victim && victim->retain());
     CHECK(victim->write(0, bytes("victim")));
+    const fs::ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
+    CHECK(
+        left->rename_checked("source", *right, "victim", {*victim, victim, {}, {}}).status().code() == StatusCode::busy
+    );
+    CHECK(
+        left->rename_checked("source", *right, "victim", {*source, nullptr, {}, {}}).status().code() == StatusCode::busy
+    );
+    CHECK(
+        left->rename_checked("source", *right, "victim", {*source, victim, {}, user}).status().code()
+        == StatusCode::denied
+    );
+    CHECK(left->lookup("source") == source && right->lookup("victim") == victim);
     CHECK(left->rename("source", *right, "victim"));
     CHECK(!left->lookup("source") && right->lookup("victim") == source);
     CHECK(victim->metadata().link_count == 0 && source->metadata().link_count == 3);

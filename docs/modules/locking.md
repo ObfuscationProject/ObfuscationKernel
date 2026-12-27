@@ -67,7 +67,7 @@ has them all.
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
-| 39 | `ram_topology` | A | per RAM filesystem | Parent links, entry lists and the hard link entry pool; create, unlink, rename and link |
+| 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees |
 | 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it only a file reference (`module_files`) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
@@ -180,13 +180,23 @@ Under `ram_topology` and the locks of the directories being changed:
   the names (or none, for a free rename target). A name that has another node
   now changes nothing, and `VirtualFileSystem` resolves and checks again. Each
   repetition means that another CPU's change succeeded.
-- `link` is given the inode. As on Linux, the source name may change after it
-  was resolved.
+- `link_checked` is given the inode. As on Linux, the source name may change
+  after it was resolved.
+- The directory locks cover a fresh check of write and search permission
+  for creation, hard link, removal and rename. Removal also locks the victim.
+  Rename holds both parents and the source and replacement, taking each
+  distinct lock once. Sticky checks see the current owners under those locks.
 - A failed creation gives its node up with `discard()`, under the node lock:
   statistics and allocation on other CPUs read the same link count.
-- Two RAM node locks are held together only under `ram_topology`, so their own
-  order does not matter. Enumeration takes `ram_topology` and no directory
-  lock, since it takes the lock of each child.
+- Only a holder of `ram_topology` can hold multiple RAM node locks together.
+  Enumeration takes `ram_topology` and no directory lock, since it takes the
+  lock of each child.
+
+A VFS rename calls `rename_checked` with the retained source, the retained
+target or its absence, and the callers' access contexts. A mounted RAM tree
+uses its owner's topology lock and reports a conflict to the outer VFS.
+Only RAM can request that retry. Other providers verify the entries and
+permissions under their own serialization or refuse the operation.
 
 `openat` applies the same rule to device nodes whose slot is used again (ptys
 and module nodes): it takes the node's generation before the access check, and

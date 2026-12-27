@@ -406,6 +406,21 @@ Status Ext4Node::rename(std::string_view old_name, Node& target, std::string_vie
     return fs_->operation(this, [&] { return rename_active(old_name, target, new_name); });
 }
 
+Result<bool> Ext4Node::rename_checked(
+    std::string_view old_name,
+    Node& target,
+    std::string_view new_name,
+    const RenameCheck& check
+)
+{
+    if (!fs_)
+    {
+        return Status::not_found("ext4 node has no owner");
+    }
+    auto status = fs_->operation(this, [&] { return rename_active(old_name, target, new_name, &check); });
+    return status ? Result<bool>{true} : Result<bool>{status};
+}
+
 Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
 {
     if (!fs_)
@@ -4460,7 +4475,12 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     return Status::success();
 }
 
-Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std::string_view new_name)
+Status Ext4Node::rename_active(
+    std::string_view old_name,
+    Node& destination,
+    std::string_view new_name,
+    const RenameCheck* check
+)
 {
     if (!fs_ || !ino_)
     {
@@ -4539,13 +4559,25 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
     {
         return target_number.status();
     }
-    if (target_number && target_number.value() == source_number.value())
-    {
-        return Status::success();
-    }
+    const bool same = target_number && target_number.value() == source_number.value();
     Ext4FileSystem::Inode target{};
-    Ext4Node* victim = nullptr;
-    if (target_number)
+    if (check)
+    {
+        const auto matches = [&](const Node& node, u32 number)
+        { return fs_->owns(node) && static_cast<const Ext4Node&>(node).ino_ == number; };
+        if (!matches(check->source, source_number.value())
+            || (target_number ? !check->target || !matches(*check->target, target_number.value())
+                              : check->target != nullptr))
+        {
+            return Status::busy("ext4 rename entry changed");
+        }
+        const auto file = fs_->metadata(source.value());
+        if (auto status = entry_access(check->from, fs_->metadata(from.value()), &file); !status)
+        {
+            return status;
+        }
+    }
+    if (target_number && !same)
     {
         auto found = fs_->inode(target_number.value());
         if (!found)
@@ -4553,6 +4585,22 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
             return found.status();
         }
         target = found.value();
+    }
+    if (check)
+    {
+        const auto file = fs_->metadata(same ? source.value() : target);
+        if (auto status = entry_access(check->to, fs_->metadata(to.value()), target_number ? &file : nullptr); !status)
+        {
+            return status;
+        }
+    }
+    if (same)
+    {
+        return Status::success();
+    }
+    Ext4Node* victim = nullptr;
+    if (target_number)
+    {
         const bool target_directory = (r16(target.data()) & mode_type_mask) == mode_directory;
         if (directory && !target_directory)
         {

@@ -86,35 +86,6 @@ Status transfer_retained(std::optional<PathReference>& current, PathReference in
 }
 } // namespace
 
-bool has_access(const Metadata& metadata, Credentials credentials, u32 access)
-{
-    if ((access & ~(access_read | access_write | access_execute)) != 0)
-    {
-        return false;
-    }
-    if (access == 0)
-    {
-        return true;
-    }
-    if (credentials.uid == 0)
-    {
-        return true;
-    }
-
-    u32 shift = 0;
-    if (credentials.uid == metadata.uid)
-    {
-        shift = 6;
-    }
-    else if (credentials.gid == metadata.gid)
-    {
-        shift = 3;
-    }
-
-    const auto permissions = (metadata.mode >> shift) & 07u;
-    return (permissions & access) == access;
-}
-
 Status require_access(const Metadata& metadata, Credentials credentials, u32 access)
 {
     return has_access(metadata, credentials, access) ? Status::success()
@@ -445,7 +416,7 @@ Status RamNode::expose_borrowed_identity()
     return {};
 }
 
-Status RamNode::attach_child(RamNode& child, std::string_view name)
+Status RamNode::attach_child(RamNode& child, std::string_view name, const ResolveContext& context)
 {
     const NameCommit commit;
     if (!commit.status)
@@ -458,9 +429,9 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
     {
         return Status::not_directory("parent is not a directory");
     }
-    if (!metadata_.link_count)
+    if (auto status = entry_access(context, metadata_); !status)
     {
-        return Status::not_found("parent directory was removed");
+        return status;
     }
     if (name.empty())
     {
@@ -496,7 +467,7 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
     return Status::success();
 }
 
-Result<bool> RamNode::detach_child(std::string_view name, const Node& expected)
+Result<bool> RamNode::detach_child(std::string_view name, const Node& expected, const ResolveContext& context)
 {
     UnlinkedFile removed{owner_ ? &owner_->storage_ : nullptr};
     const NameCommit commit;
@@ -518,6 +489,10 @@ Result<bool> RamNode::detach_child(std::string_view name, const Node& expected)
     auto& child = *entry->node;
     {
         smp::ScopedSpinLock child_guard(child.lock_);
+        if (auto status = entry_access(context, metadata_, &child.metadata_); !status)
+        {
+            return status;
+        }
         if (child.metadata_.type == NodeType::directory)
         {
             if (child.child_count_)
@@ -540,11 +515,17 @@ Result<bool> RamNode::detach_child(std::string_view name, const Node& expected)
 
 Status RamNode::link(std::string_view name, Node& target)
 {
-    if (!owner_ || target.filesystem_identity() != owner_)
+    return link_checked(name, target, {});
+}
+
+Status RamNode::link_checked(std::string_view name, Node& target, const ResolveContext& context)
+{
+    auto* node = owner_ ? owner_->ram_node(&target) : nullptr;
+    if (!node)
     {
         return Status::cross_device("hard link crosses filesystems");
     }
-    auto& inode = static_cast<RamNode&>(target);
+    auto& inode = *node;
     if (&inode == this || inode.type() == NodeType::directory)
     {
         return Status::permission("directories cannot be hard linked");
@@ -568,6 +549,10 @@ Status RamNode::link(std::string_view name, Node& target)
     if (!metadata_.link_count || !inode.metadata_.link_count)
     {
         return Status::not_found("hard link references an unlinked node");
+    }
+    if (auto status = entry_access(context, metadata_); !status)
+    {
+        return status;
     }
     if (child_entry(name))
     {
@@ -596,7 +581,9 @@ Result<bool> RamNode::move_child(
     const Node& expected,
     RamNode& new_parent,
     std::string_view new_name,
-    const Node* expected_target
+    const Node* expected_target,
+    const ResolveContext& from,
+    const ResolveContext& to
 )
 {
     if (!owner_ || new_parent.owner_ != owner_)
@@ -659,6 +646,24 @@ Result<bool> RamNode::move_child(
     {
         return false;
     }
+    // A directory being moved can itself be one of the locked parents.
+    std::optional<smp::ScopedSpinLock> source_guard, target_guard;
+    if (source != this && source != &new_parent)
+    {
+        source_guard.emplace(source->lock_);
+    }
+    if (target && target != source && target != this && target != &new_parent)
+    {
+        target_guard.emplace(target->lock_);
+    }
+    if (auto status = entry_access(from, metadata_, &source->metadata_); !status)
+    {
+        return status;
+    }
+    if (auto status = entry_access(to, new_parent.metadata_, target ? &target->metadata_ : nullptr); !status)
+    {
+        return status;
+    }
     if (source == target)
     {
         return true; // POSIX leaves both names when they name one inode.
@@ -695,7 +700,6 @@ Result<bool> RamNode::move_child(
     }
     if (target)
     {
-        smp::ScopedSpinLock target_guard(target->lock_);
         if (directory)
         {
             target->metadata_.link_count = 0;
@@ -728,9 +732,25 @@ Result<bool> RamNode::move_child(
     return true;
 }
 
+Result<bool> RamNode::rename_checked(
+    std::string_view old_name,
+    Node& destination,
+    std::string_view new_name,
+    const RenameCheck& check
+)
+{
+    auto* parent = owner_ ? owner_->ram_node(&destination) : nullptr;
+    if (!parent)
+    {
+        return Status::cross_device("rename crosses filesystems");
+    }
+    return move_child(old_name, check.source, *parent, new_name, check.target, check.from, check.to);
+}
+
 Status RamNode::rename(std::string_view old_name, Node& destination, std::string_view new_name)
 {
-    if (!owner_ || destination.filesystem_identity() != owner_)
+    auto* parent = owner_ ? owner_->ram_node(&destination) : nullptr;
+    if (!parent)
     {
         return Status::cross_device("rename crosses filesystems");
     }
@@ -746,13 +766,7 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
             Result<bool> moved{target.status()};
             if (target || target.status().code() == StatusCode::not_found)
             {
-                moved = move_child(
-                    old_name,
-                    *source.value(),
-                    static_cast<RamNode&>(destination),
-                    new_name,
-                    target ? target.value() : nullptr
-                );
+                moved = move_child(old_name, *source.value(), *parent, new_name, target ? target.value() : nullptr);
             }
             const auto target_cleanup = target ? target.value()->release() : Status::success();
             const auto cleanup = preserve_operation(target_cleanup, source.value()->release());
@@ -2741,7 +2755,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                     smp::ScopedSpinLock guard(node->lock_);
                     node->backing_ = published.value();
                 }
-                return ram_parent->attach_child(*node);
+                return ram_parent->attach_child(*node, {}, context);
             };
             if (auto status = publish(); !status)
             {
@@ -3019,7 +3033,8 @@ Status VirtualFileSystem::link(
                     {
                         return existing.status();
                     }
-                    return destination.node->link(target.value().leaf.view(), *source.value().object.node);
+                    return destination.node
+                        ->link_checked(target.value().leaf.view(), *source.value().object.node, target_context);
                 }
             );
         }
@@ -3142,20 +3157,14 @@ Status VirtualFileSystem::rename_unlocked(
                                         return Status::busy("rename of a mount point or its ancestor is unavailable");
                                     }
                                 }
-                                if (auto* ram_parent = ram_node(old_parent.node))
-                                {
-                                    auto moved = ram_parent->move_child(
-                                        from.value().leaf.view(),
-                                        *source,
-                                        *ram_node(new_parent.node),
-                                        to.value().leaf.view(),
-                                        target
-                                    );
-                                    changed = moved && !moved.value();
-                                    return moved.status();
-                                }
-                                return old_parent.node
-                                    ->rename(from.value().leaf.view(), *new_parent.node, to.value().leaf.view());
+                                auto moved = old_parent.node->rename_checked(
+                                    from.value().leaf.view(),
+                                    *new_parent.node,
+                                    to.value().leaf.view(),
+                                    {*source, target, source_context, target_context}
+                                );
+                                changed = moved && !moved.value();
+                                return moved.status();
                             };
                             auto status = operation();
                             if (target_hold)
@@ -3249,7 +3258,7 @@ Status VirtualFileSystem::remove_unlocked(
                     }
                     if (auto* ram_parent = ram_node(parent))
                     {
-                        auto detached = ram_parent->detach_child(resolved.leaf.view(), *node);
+                        auto detached = ram_parent->detach_child(resolved.leaf.view(), *node, context);
                         changed = detached && !detached.value();
                         return detached.status();
                     }
@@ -3933,30 +3942,16 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
     {
         return queried.status();
     }
-    const auto metadata = queried.value();
-    if (!metadata.link_count)
-    {
-        return Status::not_found("parent directory was removed");
-    }
-    if (!context.check_search)
-    {
-        return Status::success();
-    }
-    if (auto status = require_access(metadata, context.credentials, access_write | access_execute); !status.ok())
+    const auto& metadata = queried.value();
+    if (auto status = entry_access(context, metadata); !status)
     {
         return status;
     }
-    if (victim && (metadata.mode & 01000u) && context.credentials.uid && context.credentials.uid != metadata.uid)
+    if (context.check_search && victim && (metadata.mode & 01000u) && context.credentials.uid
+        && context.credentials.uid != metadata.uid)
     {
         auto victim_metadata = victim->query_metadata();
-        if (!victim_metadata)
-        {
-            return victim_metadata.status();
-        }
-        if (context.credentials.uid != victim_metadata.value().uid)
-        {
-            return Status::permission("sticky directory protects another owner's file");
-        }
+        return victim_metadata ? entry_access(context, metadata, &victim_metadata.value()) : victim_metadata.status();
     }
     return Status::success();
 }

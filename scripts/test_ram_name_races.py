@@ -33,13 +33,21 @@ CONTROLS = (
          'if (static_cast<void>(expected), static_cast<void>(expected_target), !source)'),)),
     ('retries', (
         ('for (usize i = 0; i < 4; ++i)', 'for (usize i = 0; i < 5; ++i)'),)),
+    ('provider', (
+        ('    return move_child(old_name, check.source, *parent, new_name, check.target, check.from, check.to);',
+         '    static_cast<void>(check); auto status = rename(old_name, destination, new_name);\n'
+         '    return status ? Result<bool>{true} : Result<bool>{status};'),)),
+    ('access', (
+        ('entry_access(context, metadata_, &child.metadata_)',
+         'entry_access((static_cast<void>(context), ResolveContext{}), metadata_, &child.metadata_)'),)),
     ('enumeration', (
         ('const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);\n'
          '    std::optional<smp::ScopedSpinLock> guard;\n    if (!owner_)',
          'const TopologyGuard topology(shm_ ? &owner_->ram_topology_ : nullptr);\n'
          '    std::optional<smp::ScopedSpinLock> guard;\n    if (!shm_)'),)),
     ('parent', (
-        ('    if (!metadata_.link_count)\n    {\n        return Status::not_found("parent directory was removed");\n    }\n', ''),)),
+        ('if (auto status = entry_access(context, metadata_); !status)\n    {\n        return status;\n    }\n    if (name.empty())',
+         'static_cast<void>(context);\n    if (name.empty())'),)),
     ('rollback', (
         ('void RamNode::discard()\n{\n    smp::ScopedSpinLock guard(lock_);\n', 'void RamNode::discard()\n{\n'),)),
 )

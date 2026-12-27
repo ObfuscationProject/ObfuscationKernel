@@ -6797,6 +6797,17 @@ class Ext4MountedMetadata final
             return mount_->rename_dispatch(*this, old_name, destination, new_name);
         }
 
+        Result<bool> rename_checked(
+            std::string_view old_name,
+            Node& destination,
+            std::string_view new_name,
+            const RenameCheck& check
+        ) override
+        {
+            auto status = mount_->rename_dispatch(*this, old_name, destination, new_name, &check);
+            return status ? Result<bool>{true} : Result<bool>{status};
+        }
+
         Status create_symlink(std::string_view, std::string_view, u32, u32) override
         {
             return mount_->unsupported();
@@ -7462,7 +7473,8 @@ private:
         std::string_view old_name,
         std::string_view new_name,
         bool directory,
-        bool replace
+        bool replace,
+        const RenameCheck* check = nullptr
     )
     {
         if (!reclaim_workspace_)
@@ -7529,6 +7541,13 @@ private:
             if (!target)
             {
                 return reject(target.status());
+            }
+            if (check)
+            {
+                if (auto status = verify_rename(*check, parent, parent, source.value(), target.value()); !status)
+                {
+                    return reject(status);
+                }
             }
             if (target.value() == source.value())
             {
@@ -8859,11 +8878,64 @@ private:
 
 #include "ok/fs/ext4/detail/mounted_regular_move.inc"
 
+    // The update owns the namespace. Only slot identity needs the mount lock.
+    [[nodiscard]] Status verify_rename(
+        const RenameCheck& check,
+        MountedNode& from,
+        MountedNode& to,
+        u32 source,
+        u32 target
+    )
+    {
+        {
+            smp::ScopedSpinLock guard(lock_);
+            const auto matches = [&](const Node* expected, u32 inode)
+            {
+                for (const auto& slot : nodes_)
+                {
+                    if (&slot == expected && slot.inode_ == inode)
+                    {
+                        return authentic_node_locked(slot).ok();
+                    }
+                }
+                return !expected && !inode;
+            };
+            if (!matches(&check.source, source) || !matches(check.target, target))
+            {
+                return Status::busy("mounted rename entry changed");
+            }
+        }
+        const auto access = [&](MountedNode& parent, u32 inode, const ResolveContext& context) -> Status
+        {
+            if (!context.check_search)
+            {
+                return {};
+            }
+            auto directory = metadata(parent.inode_);
+            if (!directory)
+            {
+                return directory.status();
+            }
+            if (!inode || !(directory.value().mode & 01000u))
+            {
+                return entry_access(context, directory.value());
+            }
+            auto file = metadata(inode);
+            return file ? entry_access(context, directory.value(), &file.value()) : file.status();
+        };
+        if (auto status = access(from, source, check.from); !status)
+        {
+            return status;
+        }
+        return access(to, target, check.to);
+    }
+
     [[nodiscard]] Status rename_same_parent(
         MountedNode& parent,
         std::string_view old_name,
         Node& destination,
-        std::string_view new_name
+        std::string_view new_name,
+        const RenameCheck* check
     )
     {
         if (&parent != &destination || parent.mount_ != this)
@@ -8882,7 +8954,7 @@ private:
                 {
                     return released;
                 }
-                return namespace_regular(parent, old_name, new_name, false, true);
+                return namespace_regular(parent, old_name, new_name, false, true, check);
             }
             if (found.status().code() != StatusCode::not_found)
             {
@@ -8920,6 +8992,14 @@ private:
         if (!target && target.status().code() != StatusCode::not_found)
         {
             return reject(target.status());
+        }
+        if (check)
+        {
+            if (auto status = verify_rename(*check, parent, parent, source.value(), target ? target.value() : 0);
+                !status)
+            {
+                return reject(status);
+            }
         }
         if (target && target.value() == source.value())
         {

@@ -164,10 +164,19 @@ struct RegularMoveParents final
     }
     return status;
 }
-[[nodiscard]] Status rename_dispatch(MountedNode &parent, std::string_view old_name,
-                                    Node &destination, std::string_view new_name)
+
+[[nodiscard]] Status rename_dispatch(
+    MountedNode& parent,
+    std::string_view old_name,
+    Node& destination,
+    std::string_view new_name,
+    const RenameCheck* check = nullptr
+)
 {
-    if (&parent == &destination) return rename_same_parent(parent, old_name, destination, new_name);
+    if (&parent == &destination)
+    {
+        return rename_same_parent(parent, old_name, destination, new_name, check);
+    }
     FixedString<max_path_segment> original_name, replacement;
     if (old_name.empty() || new_name.empty() || old_name.size() > 31 || new_name.size() > 31 ||
         old_name == "." || old_name == ".." || new_name == "." || new_name == "..")
@@ -190,14 +199,40 @@ struct RegularMoveParents final
     }
     auto retained = parent.lookup_child_retained(original_name.view());
     if (!retained) return retained.status();
+    // Reject an aliased parent before claiming the file's mutation lease.
+    if (retained.value() == target)
+    {
+        const auto released = retained.value()->release();
+        return released ? Status::unsupported("mounted move destination is the source") : fail(released);
+    }
     MountedNode *file{};
     {
         smp::ScopedSpinLock guard(lock_);
-        for (auto &node : nodes_) if (&node == retained.value()) file = &node;
+        for (auto& node : nodes_)
+        {
+            if (&node == retained.value())
+            {
+                file = &node;
+            }
+        }
     }
-    auto status = file ? node_mutation_operation<MutationTerminalVerification::operation>(*file, [&](const NodeMutationContext &source) {
-        return regular_move_admitted(source, parent, *target, original_name.view(), replacement);
-    }) : Status::fault("mounted regular move retained source is not an original Node");
+    auto status =
+        file ? node_mutation_operation<MutationTerminalVerification::operation>(
+                   *file,
+                   [&](const NodeMutationContext& source)
+                   {
+                       // The move itself requires this source and an absent destination.
+                       if (check)
+                       {
+                           if (auto verified = verify_rename(*check, parent, *target, source.key.inode, 0); !verified)
+                           {
+                               return reject_unprepared(verified, source.epoch, &source);
+                           }
+                       }
+                       return regular_move_admitted(source, parent, *target, original_name.view(), replacement);
+                   }
+               )
+             : Status::fault("mounted regular move retained source is not an original Node");
     const auto released = retained.value()->release();
     return released ? status : fail(released);
 }

@@ -89,10 +89,14 @@ gate is free; otherwise the current owner drains it when it finishes.
 `Ext4Node::concurrent_io()` reports this self-serialization; journalled mounted
 metadata, RAM, devfs, simplefs and FAT nodes do not claim it.
 
-Namespace mutation is serialized by the VFS lock. If a multi-write rename/link
-fails after changing metadata, the mount is quarantined and cannot be marked
-clean by a later sync. This preserves failure detection, not rollback or power-loss
-atomicity.
+The filesystem operation gate serializes namespace mutation. A VFS rename
+compares the retained source and destination with the directory entries
+under this gate, including an absent destination, and checks parent access
+and sticky ownership again. The mounted metadata provider does this under
+update admission. A changed entry can cause refusal before any write.
+If a multi-write rename or link fails after changing metadata, the mount is
+quarantined and a later sync cannot mark it clean. Quarantine detects failure
+without providing rollback or power-loss atomicity.
 
 Symlink creation initializes its target and inode before directory publication.
 Ordinary pre-publication allocation/capacity failures reclaim its own block and

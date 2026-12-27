@@ -76,15 +76,22 @@ directory fails with overflow. `VirtualFileSystem::list(path)` returns the
 first page: the rescue shell, the rescue file manager and the OS system GUI
 show at most 32 entries of a directory.
 
-Each operation on a name in a RAM file system takes effect at one point, also
-when several CPUs work in one directory: an unlink, rmdir or rename acts on
-the file it checked or starts again, a creation returns its own file even if
-the name is gone already, and nothing is created in a removed directory. A
-page of a directory is one consistent state. After four conflicts a RAM
-removal or rename excludes other name changes for its fifth attempt.
-`locking.md` has the rules. ext4
-and FAT still find the names again when they commit an unlink or a rename;
-only the kind of the file (unlink or rmdir) is checked there a second time.
+RAM unlink, rmdir and rename act on the entries the VFS checked or start
+again. After four conflicts the fifth attempt excludes other RAM name
+changes. This includes rename on a RAM tree mounted through another VFS.
+Creation returns its own file even if its name is gone already. Nothing is
+created in a removed directory. A page of a directory is one consistent
+state. RAM creation, hard link, removal and rename check parent write and
+search access again at commit for callers subject to permission checks.
+Removal and rename also use the current owners and sticky bits. See
+[locking](locking.md).
+
+The VFS passes both retained entries (including an absent destination) and
+both resolution contexts to `Node::rename_checked`. Providers must verify
+the entries and permissions while committing. A provider with only the
+direct, name-based `rename` returns EOPNOTSUPP through the VFS. Both ext4
+providers verify the inodes and parent access under their own serialization.
+The provider unlink interface still passes only a name and directory flag.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory

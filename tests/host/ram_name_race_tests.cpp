@@ -314,10 +314,89 @@ void rename_changes_the_checked_nodes()
     CHECK(f.vfs.unlink("/tmp/c"));
     f.make("/tmp/c", user.uid);
     at(move, false, [&] { CHECK(f.vfs.unlink("/tmp/c")); });
+    at(move, false, [] {}); // The now absent target must have been checked again.
     CHECK(rename("/tmp/b", "/tmp/c"));
+    CHECK(stops.empty());
     CHECK(f.inode("/tmp/c") == own && !f.inode("/tmp/b"));
     at(move, false, [&] { CHECK(f.vfs.unlink("/tmp/c")); });
     CHECK(rename("/tmp/c", "/tmp/d").code() == StatusCode::not_found);
+}
+
+void mounted_rename_checks_both_entries()
+{
+    Fixture f;
+    auto parent = f.vfs.resolve({}, "/tmp");
+    auto outer = std::make_unique<VirtualFileSystem>();
+    CHECK(parent && outer->mount("/tmp", *parent.value().node()));
+    const auto rename = [&] { return outer->rename(as_user(), "/tmp/a", as_user(), "/tmp/b"); };
+    // Stop after the outer VFS's sticky checks, before the provider commits.
+    auto* checked = ADDRESS(VirtualFileSystem::protects_mount);
+    f.make("/tmp/a", user.uid);
+    u64 foreign{};
+    at(checked,
+       true,
+       [&]
+       {
+           CHECK(f.vfs.unlink("/tmp/a"));
+           foreign = f.make("/tmp/a");
+       });
+    CHECK(rename().code() == StatusCode::permission);
+    CHECK(foreign && f.inode("/tmp/a") == foreign && !f.inode("/tmp/b"));
+    CHECK(f.vfs.unlink("/tmp/a"));
+    const auto own = f.make("/tmp/a", user.uid);
+    at(checked, true, [&] { foreign = f.make("/tmp/b"); });
+    CHECK(rename().code() == StatusCode::permission);
+    CHECK(f.inode("/tmp/a") == own && f.inode("/tmp/b") == foreign);
+    CHECK(f.vfs.unlink("/tmp/b"));
+    f.make("/tmp/b", user.uid);
+    at(checked, true, [] {});
+    at(checked,
+       true,
+       [&]
+       {
+           CHECK(f.vfs.unlink("/tmp/b"));
+           foreign = f.make("/tmp/b");
+       });
+    CHECK(rename().code() == StatusCode::permission);
+    CHECK(f.inode("/tmp/a") == own && f.inode("/tmp/b") == foreign);
+    CHECK(f.vfs.unlink("/tmp/b"));
+    at(checked, true, [&] { CHECK(f.vfs.chmod("/tmp", 0755)); });
+    CHECK(rename().code() == StatusCode::denied);
+    CHECK(f.vfs.chmod("/tmp", 01777) && rename());
+    CHECK(!f.inode("/tmp/a") && f.inode("/tmp/b") == own && f.vfs.unlink("/tmp/b"));
+}
+
+void parent_access_at_commit()
+{
+    Fixture f;
+    auto& vfs = f.vfs;
+    CHECK(vfs.create({}, "/tmp/d", NodeType::directory, 0777, 0, 0));
+    const auto file = f.make("/tmp/d/a");
+    const auto revoke = [&] { CHECK(vfs.chmod("/tmp/d", 0755)); };
+    const auto restore = [&] { CHECK(vfs.chmod("/tmp/d", 0777)); };
+    at(ADDRESS(RamNode::detach_child), false, revoke);
+    CHECK(vfs.remove(as_user(), "/tmp/d/a", false).code() == StatusCode::denied);
+    restore();
+    at(ADDRESS(RamNode::attach_child), false, revoke);
+    CHECK(vfs.create(as_user(), "/tmp/d/b", NodeType::regular, 0644, user.uid, user.gid).code() == StatusCode::denied);
+    restore();
+    at(ADDRESS(RamNode::link_checked), false, revoke);
+    CHECK(vfs.link(as_user(), "/tmp/d/a", as_user(), "/tmp/d/b").code() == StatusCode::denied);
+    restore();
+    at(ADDRESS(RamNode::move_child), false, revoke);
+    CHECK(vfs.rename(as_user(), "/tmp/d/a", as_user(), "/tmp/b").code() == StatusCode::denied);
+    restore();
+    const auto own = f.make("/tmp/c", user.uid);
+    at(ADDRESS(RamNode::move_child), false, revoke);
+    CHECK(vfs.rename(as_user(), "/tmp/c", as_user(), "/tmp/d/b").code() == StatusCode::denied);
+    restore();
+    at(ADDRESS(RamNode::move_child), false, [&] { CHECK(vfs.chmod("/tmp/d", 01777)); });
+    CHECK(vfs.rename(as_user(), "/tmp/c", as_user(), "/tmp/d/a").code() == StatusCode::permission);
+    at(ADDRESS(RamNode::move_child), false, [&] { CHECK(vfs.chown("/tmp/c", 0, 0)); });
+    CHECK(vfs.rename(as_user(), "/tmp/c", as_user(), "/tmp/b").code() == StatusCode::permission);
+    CHECK(f.inode("/tmp/d/a") == file && f.inode("/tmp/c") == own);
+    CHECK(!f.inode("/tmp/b") && !f.inode("/tmp/d/b"));
+    CHECK(vfs.unlink("/tmp/c") && vfs.unlink("/tmp/d/a") && vfs.rmdir("/tmp/d"));
 }
 
 void fifth_attempt_excludes_changes()
@@ -326,14 +405,21 @@ void fifth_attempt_excludes_changes()
     {
         remove,
         rename,
+        mounted,
         direct
     };
-    for (auto call : {Call::remove, Call::rename, Call::direct})
+    for (auto call : {Call::remove, Call::rename, Call::mounted, Call::direct})
     {
         Fixture f;
         auto parent = f.vfs.resolve({}, "/tmp");
         CHECK(parent);
         auto& directory = *parent.value().node();
+        std::unique_ptr<VirtualFileSystem> outer;
+        if (call == Call::mounted)
+        {
+            outer = std::make_unique<VirtualFileSystem>();
+            CHECK(outer->mount("/tmp", directory));
+        }
         auto* commit = call == Call::remove ? ADDRESS(RamNode::detach_child) : ADDRESS(RamNode::move_child);
         auto source = f.make("/tmp/a");
         for (usize i = 0; i < 4; ++i)
@@ -374,6 +460,10 @@ void fifth_attempt_excludes_changes()
         else if (call == Call::rename)
         {
             CHECK(f.vfs.rename("/tmp/a", "/tmp/b"));
+        }
+        else if (call == Call::mounted)
+        {
+            CHECK(outer->rename("/tmp/a", "/tmp/b"));
         }
         else
         {
@@ -1070,6 +1160,8 @@ int main(int argc, char** argv)
         {"removal", removal_changes_the_checked_node},
         {"rename", rename_changes_the_checked_nodes},
         {"retries", fifth_attempt_excludes_changes},
+        {"provider", mounted_rename_checks_both_entries},
+        {"access", parent_access_at_commit},
         {"enumeration", enumeration_and_rename_finish},
         {"parent", nothing_is_created_in_a_removed_directory},
         {"rollback", a_failed_creation_takes_the_lock}

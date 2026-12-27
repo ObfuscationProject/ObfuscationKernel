@@ -144,7 +144,35 @@ struct InitialNodeAttributes
     u32 gid{default_gid};
 };
 
-[[nodiscard]] bool has_access(const Metadata& metadata, Credentials credentials, u32 access);
+[[nodiscard]] inline bool has_access(const Metadata& metadata, Credentials credentials, u32 access)
+{
+    if ((access & ~(access_read | access_write | access_execute)) != 0)
+    {
+        return false;
+    }
+    if (access == 0)
+    {
+        return true;
+    }
+    if (credentials.uid == 0)
+    {
+        return true;
+    }
+
+    u32 shift = 0;
+    if (credentials.uid == metadata.uid)
+    {
+        shift = 6;
+    }
+    else if (credentials.gid == metadata.gid)
+    {
+        shift = 3;
+    }
+
+    const auto permissions = (metadata.mode >> shift) & 07u;
+    return (permissions & access) == access;
+}
+
 [[nodiscard]] Status require_access(const Metadata& metadata, Credentials credentials, u32 access);
 
 struct FileBuffer
@@ -189,6 +217,8 @@ struct DirectoryListing
 
 class VirtualFileSystem;
 class FilePageCache;
+struct ResolveContext;
+struct RenameCheck;
 
 // Internal topology checks must not be reported as directory access events.
 enum class DirectoryReadIntent : u8
@@ -354,9 +384,21 @@ public:
         return Status::unsupported("hard links unavailable");
     }
 
+    virtual Status link_checked(std::string_view name, Node& target, const ResolveContext&)
+    {
+        return link(name, target);
+    }
+
     virtual Status rename(std::string_view, Node&, std::string_view)
     {
         return Status::unsupported("rename unavailable");
+    }
+
+    // Verify both entries and parent permissions in the commit. Only RAM
+    // conflicts can ask the VFS to retry under the RAM name gate.
+    virtual Result<bool> rename_checked(std::string_view, Node&, std::string_view, const RenameCheck&)
+    {
+        return Status::unsupported("provider cannot verify rename");
     }
 
     // Path relative to a filesystem directory root, rebuilt from live entries.
@@ -476,6 +518,40 @@ struct ResolveContext
     Credentials credentials{};
     bool check_search{false};
 };
+
+struct RenameCheck
+{
+    const Node& source;
+    const Node* target; // Null means the destination must still be absent.
+    const ResolveContext& from;
+    const ResolveContext& to;
+};
+
+[[nodiscard]] inline Status entry_access(
+    const ResolveContext& context,
+    const Metadata& parent,
+    const Metadata* victim = nullptr
+)
+{
+    if (!parent.link_count)
+    {
+        return Status::not_found("parent directory was removed");
+    }
+    if (!context.check_search)
+    {
+        return {};
+    }
+    if (!has_access(parent, context.credentials, access_write | access_execute))
+    {
+        return Status::denied("filesystem permission denied");
+    }
+    const auto uid = context.credentials.uid;
+    if (victim && (parent.mode & 01000u) && uid && uid != parent.uid && uid != victim->uid)
+    {
+        return Status::permission("sticky directory protects another owner's file");
+    }
+    return {};
+}
 
 enum class FinalComponent : u8
 {
@@ -636,18 +712,20 @@ public:
 
     Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
-    Status attach_child(RamNode& child, std::string_view name = {});
+    Status attach_child(RamNode& child, std::string_view name = {}, const ResolveContext& context = {});
     // Detaching and moving are told which nodes their caller found under the
     // names and checked. False: a name has another node now, nothing changed,
     // and the caller checks again.
-    Result<bool> detach_child(std::string_view name, const Node& expected);
+    Result<bool> detach_child(std::string_view name, const Node& expected, const ResolveContext& context = {});
     // `target` is null when the caller found nothing under the new name.
     Result<bool> move_child(
         std::string_view old_name,
         const Node& expected,
         RamNode& new_parent,
         std::string_view new_name,
-        const Node* target
+        const Node* target,
+        const ResolveContext& from = {},
+        const ResolveContext& to = {}
     );
 
     [[nodiscard]] std::string_view name() const override
@@ -678,8 +756,14 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
-    // Only for a tree that another VFS mounted as a provider; see move_child.
+    Status link_checked(std::string_view name, Node& target, const ResolveContext& context) override;
     Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck& check
+    ) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
