@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/syscall/syscall.hpp"
@@ -175,6 +176,10 @@ arch::Architecture different_architecture(arch::Architecture architecture)
 Status verify_scheduler_runs_two(arch::Architecture architecture)
 {
     static sched::Scheduler scheduler;
+    if (auto status = tests::give_task_frames(scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {
         return status;
@@ -866,6 +871,10 @@ Status run_process_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     auto elf = make_test_elf(kernel.arch().architecture());
     static sched::Scheduler process_owner;
+    if (auto status = tests::give_task_frames(process_owner); !status)
+    {
+        return status;
+    }
     sched::ProcessManager processes(process_owner);
 
     if (auto status = verify_scheduler_runs_two(kernel.arch().architecture()); !status.ok())

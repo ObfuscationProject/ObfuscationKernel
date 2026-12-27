@@ -4,6 +4,18 @@
 
 #include <new>
 
+namespace ok::sched
+{
+struct ProcessTestAccess
+{
+    // What the scheduler does after it changed a thread's slot state.
+    static void thread_changed(ProcessControlBlock& process, usize index)
+    {
+        process.update_slot(process.thread_slot(index));
+    }
+};
+} // namespace ok::sched
+
 namespace ok::tests
 {
 // Execute native selection, authorization, PCB publication and copy callbacks.
@@ -70,6 +82,7 @@ inline Status check_native_credentials_model()
         }
         process.thread_slot(1).state = sched::ProcessState::exited;
         process.thread_slot(1).slot_state = sched::ThreadSlotState::exited;
+        sched::ProcessTestAccess::thread_changed(process, 1);
         if (call(N::setgid, {1000}) || call(N::setreuid, {1000, 1000}) || call(N::setuid, {1000})
             || call(N::setuid, {0}) != -1 || call(N::setgid, {0}) != -1 || process.credentials().suid != 1000
             || process.credentials().sgid != 1000)

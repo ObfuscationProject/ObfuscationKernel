@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "../model/vm_model.hpp"
 #include "../points/directory_checks.hpp"
 #include "../points/file_attribute_checks.hpp"
@@ -148,6 +149,10 @@ Status Kernel::run_debug_test_suite()
     if (!booted_)
     {
         return Status::not_initialized("kernel not booted");
+    }
+    if (memory_.objects().initialized())
+    {
+        tests::task_frames = &memory_.frames();
     }
 
     auto frame = memory_.frames().allocate();
