@@ -648,6 +648,7 @@ private:
     Status verify_directory_block(u32 ino, const Inode& owner, u32 logical, const Block& block) const;
     void seal_extent_block(u32 ino, const Inode& owner, Block& block) const;
     Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical);
+    Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position);
     Status extent_truncate(u32 ino, Inode& inode, u32 keep);
     Status orphan_add(u32 ino, Inode& record);
     Status orphan_remove(u32 ino);

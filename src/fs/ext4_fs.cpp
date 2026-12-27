@@ -1718,7 +1718,7 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
     }
     const std::byte* header = node.data() + 40;
     usize available = 60;
-    Block tree{};
+    Block tree; // Descent reads the entire filesystem block before inspecting it.
     int expected_depth = -1;
     for (usize level = 0; level < 5; ++level)
     {

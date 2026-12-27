@@ -51,6 +51,12 @@ The hint conveys no ownership. Frees and undo may leave it stale. Every
 candidate still needs a clear bit, a valid data address and the same
 committed-owner check.
 
+An initialized inline extent can grow in place when the logical and
+physical blocks are contiguous and the resulting length fits the 32,768
+block limit. This path updates the extent length and inode sector count
+without constructing the tree workspace. Mapping reads tree scratch only
+after a successful block read on descent.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:

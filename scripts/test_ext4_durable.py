@@ -472,6 +472,14 @@ def refusals(app, tmp):
     print(run([app, bad, 'reject']).stdout.strip() + ' [corrupt superblock checksum]', flush=True)
 
 
+def check_inline_frame(report):
+    # GCC lists the function and any local lambdas separately.
+    for line in report.read_text().splitlines():
+        name, size, *_ = line.split('\t')
+        if 'Ext4FileSystem::extent_insert(' in name and 'lambda' not in name:
+            assert int(size) < 4096, f'inline append reserves tree scratch: {line}'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
@@ -491,7 +499,11 @@ def main():
              '-DOK_ARCH_TARGET_X86_64', '-I' + str(ROOT / 'include')]
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
-    run([args.cxx, *flags, *(ROOT / s for s in SOURCES), '-o', app])
+    else:
+        flags += ['-fstack-usage']
+    run([args.cxx, *flags, *(ROOT / s for s in SOURCES), '-o', app], cwd=tmp)
+    for report in tmp.glob('*ext4_extent_tree*.su'):
+        check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
     image = tmp / 'append.img'
     mkfs(image, '4096', PROFILES['csum-htree'], '8M')
