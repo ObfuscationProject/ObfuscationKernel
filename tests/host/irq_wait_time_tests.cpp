@@ -1,6 +1,7 @@
 #include "arch/mips_common/compare.hpp"
 #include "arch/ppc/decrementer.hpp"
 #include "arch/x86_common/entry_pic.hpp"
+#include "arch/x86_common/pit.hpp"
 #include "interrupt/console_ring.hpp"
 #include "interrupt/idle_deadline.hpp"
 #include "ok/abi/linux_timer.hpp"
@@ -47,6 +48,91 @@ static void service(void* context, interrupt::IrqLine line)
     ++seen.calls;
     seen.last = line;
     seen.masked_during = seen.chip->masked(line);
+}
+
+static void check_pit()
+{
+    using arch::x86::Pit;
+    // Only channel 0 ports are admissible. Model a latch, the two-byte
+    // count and the mode in effect at the interrupt and on return.
+    u8 mode = 0x34;
+    u16 count = Pit::divisor;
+    bool high = false;
+    usize programs = 0, wakes = 0;
+    const auto write = [&](u16 port, u8 value)
+    {
+        if (port == 0x43)
+        {
+            CHECK(!high);
+            if (value)
+            {
+                CHECK(value == 0x30 || value == 0x34);
+                mode = value;
+                ++programs;
+            }
+            return;
+        }
+        CHECK(port == 0x40);
+        count = high ? static_cast<u16>(count | u16{value} << 8) : value;
+        high = !high;
+    };
+    const auto read = [&](u16 port) -> u8
+    {
+        CHECK(port == 0x40);
+        high = !high;
+        return static_cast<u8>(high ? count : count >> 8);
+    };
+    const auto ready = [] { return true; };
+    const auto periodic = [&] { CHECK(mode == 0x34 && count == Pit::divisor && !high); };
+    const auto tick = [&]
+    {
+        periodic();
+        ++wakes;
+    };
+    constexpr usize baseline = 120 * 1193182ULL / 11932;
+    for (u64 remaining = 120 * Pit::frequency; remaining >= count; remaining -= count)
+    {
+        CHECK(Pit::wait(Pit::divisor, read, write, ready, tick));
+    }
+    const usize empty = wakes;
+    CHECK(programs == 0 && empty == baseline);
+    const auto short_wait = interrupt::IdleDeadline{1000000}.ticks(0, {Pit::frequency, Pit::divisor});
+    CHECK(short_wait == 1194);
+    const auto early = [&]
+    {
+        CHECK(mode == 0x30 && count == short_wait);
+        CHECK(Pit::late(read, write) == 0);
+        ++wakes;
+    };
+    const auto timer = [&]
+    {
+        early();
+        count = 65530;
+        CHECK(Pit::late(read, write) == 6);
+    };
+    for (usize i = 0; i < 100; ++i)
+    {
+        CHECK(Pit::wait(short_wait, read, write, ready, timer));
+        periodic();
+        CHECK(Pit::wait(short_wait, read, write, ready, early));
+        periodic();
+        CHECK(!Pit::wait(short_wait, read, write, [] { return false; }, early));
+        periodic();
+        tick();
+    }
+    CHECK(programs == 600 && wakes == empty + 300);
+    count = 700;
+    CHECK(Pit::wait(short_wait, read, write, ready, [&] { CHECK(mode == 0x34 && count == 700); }));
+    CHECK(!Pit::wait(0, read, write, ready, tick));
+    CHECK(programs == 600 && Pit::late(read, write) == Pit::divisor - 700);
+    std::printf(
+        "i386/x86_64 PIT model: empty 120s %zu -> %zu, 1ms ticks %u -> %u, restorations %zu\n",
+        baseline,
+        empty,
+        Pit::divisor,
+        short_wait,
+        programs / 2
+    );
 }
 
 static void check_entry_pic()
@@ -1297,6 +1383,7 @@ static void check_latency_histogram()
 
 int main()
 {
+    check_pit();
     check_entry_pic();
     check_irq_router();
     check_irq_routing();
@@ -1314,6 +1401,8 @@ int main()
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
     check_one_shots();
+    // Start each PC sleep just after reload, the longest periodic wait.
+    check_idle_timer("i386/x86_64 full period", {arch::x86::Pit::frequency, arch::x86::Pit::divisor}, 1194);
     check_calibrated_clock();
     check_interval_timer();
     check_timer_codec();

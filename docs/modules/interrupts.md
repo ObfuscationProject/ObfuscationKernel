@@ -203,3 +203,13 @@ A spurious wake retains the absolute target. A missed Compare write or
 decrementer clear returns idle to normal service. User entry and driver
 waits still retry until the full watchdog is live. Without a clock and
 without a deadline, idle retains the profile's original timer setting.
+
+On i386 and x86_64, CPU 0 normally leaves PIT channel 0 in mode 2 with
+divisor 11,932. For a shorter deadline it first admits pending interrupts,
+then latches the count. If the periodic edge would be later, it borrows
+channel 0 in mode 0 and restores mode 2 before leaving the masked wait,
+including after a device wake, IPI or failed admission. The PIC masks
+and I/O APIC routes stay unchanged. The latency sample uses the mode 0
+count past zero during the loan and the periodic reload phase otherwise.
+A pending edge can wake a pass early. Timeout completion still checks
+monotonic time. Secondary local APIC timers keep their periodic setting.
