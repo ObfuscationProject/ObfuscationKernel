@@ -195,6 +195,8 @@ struct ThreadControlBlock
     // the owner when it parks, so that generation decides from it without
     // reading the wait's objects; unknown from the arm until then.
     WaitClass wait_class{WaitClass::unknown};
+    ThreadWaitReason completed_reason{};
+    u64 completed_key{};
 };
 
 // A thread whose allowed CPUs all went offline (docs/modules/sysfs.md): its
@@ -387,6 +389,16 @@ public:
     }
 
     [[nodiscard]] ProcessState derived_state() const;
+
+    [[nodiscard]] bool created() const
+    {
+        return state_ == ProcessState::created;
+    }
+
+    [[nodiscard]] bool departed() const
+    {
+        return state_ == ProcessState::zombie || state_ == ProcessState::exited;
+    }
 
     // Stores a lifecycle value; running and blocked are derived, never stored.
     void set_state(ProcessState state)
@@ -1599,9 +1611,17 @@ public:
     void notify_cpus(u32 kicks);
     // Whether `ticket` is its thread's pending wait, read under its task lock.
     [[nodiscard]] bool wait_pending(WaitTicket ticket);
+    // Pending, completed, or absent if replaced. Inspect the ticket under its task lock.
+    [[nodiscard]] std::optional<WaitCompletion> observe_wait(
+        const ProcessControlBlock& process,
+        const ThreadControlBlock& thread,
+        WaitTicket ticket,
+        ThreadWaitReason reason,
+        std::optional<u64> key = std::nullopt
+    ) const;
     // Sets the probe of a pending wait (spec 4.7 A5: a timed signal wait
-    // reached its deadline) and queues the thread if it is parked.
-    bool probe_wait(WaitTicket ticket);
+    // reached its deadline) and queues a parked owner. Signal generators also kick an armed owner.
+    bool probe_wait(WaitTicket ticket, bool kick_owner = false);
     [[nodiscard]] ThreadControlBlock* find_thread(ProcessId pid, ThreadId tid);
     [[nodiscard]] ThreadControlBlock* current_thread();
     // Spec 4.3 A2: unlinks the channel's entries a batch at a time under the
@@ -1900,16 +1920,50 @@ public:
 
     struct WaitSnapshot
     {
-        ProcessState state{};
-        WaitView view{};
-        WaitClass classification{};
+        ProcessState state{ProcessState::exited};
+        WaitView view{WaitView::not_waiting};
+        WaitClass wait_class{};
+        WaitTicket ticket{};
         ThreadWaitReason reason{};
         u64 key{};
-        WaitTicket ticket{};
-        bool probe{}, queued{};
+        WaitCompletion completion{};
+        bool active{};
+        bool probed{};
+        u32 continue_generation{};
+
+        [[nodiscard]] bool runnable() const
+        {
+            return state == ProcessState::running || state == ProcessState::runnable;
+        }
+
+        [[nodiscard]] bool live() const
+        {
+            return runnable() || state == ProcessState::blocked;
+        }
+
+        [[nodiscard]] std::optional<WaitCompletion> observe(
+            WaitTicket expected,
+            ThreadWaitReason channel,
+            std::optional<u64> expected_key = std::nullopt
+        ) const
+        {
+            if (!live() || ticket != expected || !ticket.generation)
+            {
+                return std::nullopt;
+            }
+            if (active
+                && (view == WaitView::not_waiting || reason != channel || (expected_key && key != *expected_key)))
+            {
+                return std::nullopt;
+            }
+            return completion;
+        }
     };
 
-    [[nodiscard]] WaitSnapshot wait_snapshot(const ProcessControlBlock& process, const ThreadControlBlock& thread);
+    [[nodiscard]] WaitSnapshot wait_snapshot(
+        const ProcessControlBlock& process,
+        const ThreadControlBlock& thread
+    ) const;
 
     [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
     {

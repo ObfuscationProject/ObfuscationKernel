@@ -1635,7 +1635,8 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 bool private_sleep_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_sleep_signal_complete(
     Kernel& kernel,
@@ -1778,12 +1779,19 @@ bool private_child_reap(Kernel& kernel);
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_settle(Kernel& kernel);
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_terminal_park_settle(Kernel& kernel);
 i64 private_signal_wait_enqueue(
     Kernel& kernel,
     sched::ProcessControlBlock& recipient,
     sched::ThreadControlBlock& target,
     sched::PendingSignalInfo info
+);
+bool private_signal_admit_blocked(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& recipient,
+    const sched::ThreadControlBlock& target,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_signal_admit_blocked(
     Kernel& kernel,
@@ -1805,13 +1813,15 @@ bool private_signal_maybe_pending(
 std::optional<bool> private_free_wait_admitted(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
-// Admission includes deferred file waits. Only interruptible waits get a probe.
-bool private_accepts_signal(
+// Only interruptible waits get a probe.
+bool private_wait_interruptible(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Generation's probe (spec 4.7): after a signal was queued for `process`,
 // every waiting thread whose wait it may interrupt is probed; a parked one
@@ -1824,6 +1834,7 @@ bool private_wait_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait,
     u64 now
 );
 // The first pending signal `thread` would take that interrupts a wait (not

@@ -65,6 +65,50 @@ inline constinit Request* owners{};
 inline constinit std::array<std::atomic<u32>, sched::max_thread_slots> active{};
 inline constinit std::array<std::atomic<u32>, sched::max_processes> stops{};
 
+// Only a quiescer changes admission. Existing owners and contenders can drain.
+inline constinit std::array<bool, sched::max_processes> exec_drain{};
+
+inline u64 exec_channel(const sched::ProcessControlBlock& process)
+{
+    return 0x5400000000000000ULL | process.pid();
+}
+
+inline std::optional<i64> admit(
+    sched::SchedulerState& scheduler,
+    const sched::ProcessControlBlock& process,
+    const Request& request,
+    bool& complete
+)
+{
+    if (request.caller.tid)
+    {
+        return -16;
+    }
+    if (!exec_drain[process.process_slot()])
+    {
+        return std::nullopt;
+    }
+    const auto wait = scheduler.register_current_wait(
+        sched::ThreadWaitReason::device_read,
+        exec_channel(process),
+        sched::WaitClass::deferred
+    );
+    if (!wait)
+    {
+        return error(wait.status());
+    }
+    complete = false;
+    return 0;
+}
+
+inline void end_drain(sched::SchedulerState& scheduler, const sched::ProcessControlBlock& process)
+{
+    if (std::exchange(exec_drain[process.process_slot()], false))
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, exec_channel(process));
+    }
+}
+
 inline auto& stop_signal(const Request& request)
 {
     return stops[(&request - requests.data()) / sched::max_threads_per_process];
@@ -174,12 +218,8 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     return ready;
 }
 
-inline void release(sched::SchedulerState& scheduler, Request& request, bool keep_pin = false)
+inline void drop_claims(sched::SchedulerState& scheduler, Request& request)
 {
-    if (request.sync.mount)
-    {
-        static_cast<void>(request.sync.poll(true));
-    }
     u64 channel{};
     {
         const Lock::Guard guard(lock);
@@ -189,6 +229,21 @@ inline void release(sched::SchedulerState& scheduler, Request& request, bool kee
     {
         scheduler.wake_waiters(sched::ThreadWaitReason::device_read, channel);
     }
+}
+
+inline void unpublish(Request& request)
+{
+    request = {};
+    active[&request - requests.data()].store(0, std::memory_order_release);
+}
+
+inline void release(sched::SchedulerState& scheduler, Request& request)
+{
+    if (request.sync.mount)
+    {
+        static_cast<void>(request.sync.poll(true));
+    }
+    drop_claims(scheduler, request);
     auto& pending = request.truncation;
     if (pending.slot)
     {
@@ -198,12 +253,11 @@ inline void release(sched::SchedulerState& scheduler, Request& request, bool kee
     {
         static_cast<void>(pending.node->release());
     }
-    if (!keep_pin && request.description != sched::invalid_description)
+    if (request.description != sched::invalid_description)
     {
         static_cast<void>(scheduler.release_description(request.description));
     }
-    request = {};
-    active[&request - requests.data()].store(0, std::memory_order_release);
+    unpublish(request);
 }
 
 inline void settle_stop([[maybe_unused]] Kernel& kernel, [[maybe_unused]] sched::ProcessControlBlock& process)
@@ -295,9 +349,9 @@ inline i64 sync(
         return sync_result(invoke(), persistent);
     }
     auto& request = requests[process.thread_index(thread)];
-    if (request.caller.tid)
+    if (const auto deferred = admit(scheduler, process, request, complete))
     {
-        return -16;
+        return *deferred;
     }
     if (auto status = scheduler.retain_description(pin.id()); !status)
     {
@@ -388,32 +442,42 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
             base = static_cast<i64>(open->offset);
         }
-        auto pin = sched::PinnedDescription{scheduler, request.description, open, true};
-        const auto captured = call.record;
-        const auto address = call.address;
-        const auto command = call.size;
-        release(scheduler, request, true);
-        return RecordLockCodec<Profile>::run(
-            scheduler,
-            kernel.posix(),
-            process,
-            fd,
-            command,
-            complete,
-            [&](std::span<u8> data)
-            {
-                for (usize i = 0; i < data.size(); ++i)
+        drop_claims(scheduler, request);
+        // Keep the request published until the pin is released or transferred.
+        i64 result;
+        {
+            auto pin = sched::PinnedDescription{scheduler, request.description, open, true};
+            result = RecordLockCodec<Profile>::run(
+                scheduler,
+                kernel.posix(),
+                process,
+                fd,
+                call.size,
+                complete,
+                [&](std::span<u8> data)
                 {
-                    data[i] = captured[i];
-                }
-                return true;
-            },
-            [&](std::span<const u8> data)
-            { return uaccess::copy_to_user(process.resources().native_space, address, data.data(), data.size()); },
-            nullptr,
-            &pin,
-            base
-        );
+                    for (usize i = 0; i < data.size(); ++i)
+                    {
+                        data[i] = call.record[i];
+                    }
+                    return true;
+                },
+                [&](std::span<const u8> data)
+                {
+                    return uaccess::copy_to_user(
+                        process.resources().native_space,
+                        call.address,
+                        data.data(),
+                        data.size()
+                    );
+                },
+                nullptr,
+                &pin,
+                base
+            );
+        }
+        unpublish(request);
+        return result;
     }
     linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, open};
     Slice slice{scheduler, request};
@@ -499,9 +563,9 @@ i64 begin(
         return -9;
     }
     auto& request = requests[process.thread_index(*thread)];
-    if (request.caller.tid)
+    if (const auto deferred = admit(scheduler, process, request, complete))
     {
-        return -16;
+        return *deferred;
     }
     if (auto status = scheduler.retain_description(pin.id()); !status)
     {
@@ -586,9 +650,9 @@ struct FileCalls
             return -9;
         }
         auto& request = requests[process.thread_index(*thread)];
-        if (request.caller.tid)
+        if (const auto deferred = admit(scheduler, process, request, complete))
         {
-            return -16;
+            return *deferred;
         }
         auto& pending = request.truncation;
         const auto result = invoke(pending);
@@ -684,8 +748,12 @@ inline i64 resume(
 {
     if (request.caller != sched::ThreadRef{process.pid(), thread.tid}
         || (request.ticket.thread
-            && (thread.wait_registration.ticket() != request.ticket
-                || thread.wait_registration.completion() != sched::WaitCompletion::ready)))
+            && kernel.scheduler().observe_wait(
+                   process,
+                   thread,
+                   request.ticket,
+                   request.sync.mount ? sched::ThreadWaitReason::vfs_operation : sched::ThreadWaitReason::device_read
+               ) != sched::WaitCompletion::ready))
     {
         release(kernel.scheduler(), request);
         return -125;

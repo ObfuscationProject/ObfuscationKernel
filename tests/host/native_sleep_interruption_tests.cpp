@@ -120,7 +120,13 @@ void arm(Kernel& kernel, sched::ProcessId pid, lu::Operation op, bool absolute =
     );
     expect(value == 0 && !complete);
     expect(thread.state == sched::ProcessState::blocked && thread.native_deadline.armed());
-    expect(Sleep::owns(*kernel.scheduler().find(pid), thread, thread.wait_registration.ticket()));
+    expect(
+        Sleep::owns(
+            *kernel.scheduler().find(pid),
+            thread,
+            kernel.scheduler().wait_snapshot(*kernel.scheduler().find(pid), thread)
+        )
+    );
 }
 
 Sleep::Completion complete(Kernel& kernel, sched::ProcessId pid, sched::WaitTicket ticket)
@@ -241,16 +247,16 @@ void ownership(Kernel& kernel, lu::Operation op)
     ++wrong.thread;
     expect(complete(kernel, pid, wrong).outcome == Sleep::Outcome::lost);
     ++t.wait_key;
-    expect(!Sleep::owns(p, t, ticket));
+    expect(!Sleep::owns(p, t, kernel.scheduler().wait_snapshot(p, t)));
     --t.wait_key;
     arguments(t.native_frame, lu::Operation::getpid, {});
-    expect(!Sleep::owns(p, t, ticket));
+    expect(!Sleep::owns(p, t, kernel.scheduler().wait_snapshot(p, t)));
     t.native_frame = frame;
     t.native_active = false;
-    expect(!Sleep::owns(p, t, ticket));
+    expect(!Sleep::owns(p, t, kernel.scheduler().wait_snapshot(p, t)));
     t.native_active = true;
     t.syscall_pending = false;
-    expect(!Sleep::owns(p, t, ticket));
+    expect(!Sleep::owns(p, t, kernel.scheduler().wait_snapshot(p, t)));
     t.syscall_pending = true;
     mock::write_forbidden = output;
     const auto result = complete(kernel, pid, ticket);
@@ -337,7 +343,7 @@ void selected_runtime(Kernel& kernel, lu::Operation op)
         }
         if (mode == 4)
         {
-            expect(native::private_sleep_signal_ready(kernel, p, t));
+            expect(native::private_sleep_signal_ready(kernel, p, t, kernel.scheduler().wait_snapshot(p, t)));
             native::PrivateSignalQueue::Delivery previous;
             CHECK(queue->peek({}, previous));
             CHECK(queue->consume(previous));

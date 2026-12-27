@@ -1421,16 +1421,24 @@ public:
         return rearm(identity, frame, record->console_binding, binding);
     }
 
-    // The module file call the record currently owns.
-    [[nodiscard]] std::optional<ModuleCallBinding> bound_module_call(const Identity& identity, const Frame& frame) const
+    // During park preparation use the owner's original observation, even if a wake won since.
+    [[nodiscard]] std::optional<ModuleCallBinding> bound_module_call(
+        const Identity& identity,
+        const Frame& frame,
+        const sched::SchedulerState::WaitSnapshot* wait = nullptr
+    ) const
     {
-        const auto* record = resolve(identity);
-        if (!record || record->kind != Kind::linux_restart || !record->bound
-            || record->terminal != Terminal::module_call || !same_frame(record->frame, frame))
+        const auto* record = resolve(identity, !wait);
+        if (!record || !record->bound || record->terminal != Terminal::module_call || !same_frame(record->frame, frame))
         {
             return std::nullopt;
         }
-        return record->module_binding;
+        const auto& binding = record->module_binding;
+        if (wait && wait->observe(binding.ticket, binding.reason, binding.key) != sched::WaitCompletion::none)
+        {
+            return std::nullopt;
+        }
+        return binding;
     }
 
     // A module file call binds every wait it arms: the first one binds, a
@@ -2798,33 +2806,43 @@ private:
                    : thread->wait_registration.completion() == sched::WaitCompletion::ready;
     }
 
+    // Whether `ticket` is `thread`'s wait, parked for `reason` and `key` or
+    // completed ready. One look under the task lock: a waker on another CPU
+    // may complete it at any time.
+    [[nodiscard]] static bool parked_or_ready(
+        const Record& record,
+        const sched::ThreadControlBlock& thread,
+        sched::WaitTicket ticket,
+        sched::ThreadWaitReason reason,
+        u64 key
+    )
+    {
+        const auto* process = record.scheduler->find(record.identity.pid);
+        const auto observed = process ? record.scheduler->observe_wait(*process, thread, ticket, reason, key)
+                                      : std::optional<sched::WaitCompletion>{};
+        return observed && (*observed == sched::WaitCompletion::none || *observed == sched::WaitCompletion::ready);
+    }
+
     [[nodiscard]] static bool current_wait(const Record& record, const TerminalControlBinding& binding)
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket)
+        if (!thread || !thread->syscall_pending)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::job_control
-                         && thread->wait_key == binding.key
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, sched::ThreadWaitReason::job_control, binding.key);
     }
 
     [[nodiscard]] static bool current_wait(const Record& record, const ModuleCallBinding& binding)
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket)
+        if (!thread || !thread->syscall_pending)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked && thread->wait_reason == binding.reason
-                         && thread->wait_key == binding.key
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, binding.reason, binding.key);
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ModuleCallBinding& binding)

@@ -113,7 +113,7 @@ struct DirectedSignalTarget
                 &process,
                 &thread,
                 retired,
-                wait.state == sched::ProcessState::blocked && wait.classification != sched::WaitClass::deferred
+                wait.state == sched::ProcessState::blocked && wait.wait_class != sched::WaitClass::deferred
             };
         }
     }

@@ -270,9 +270,15 @@ void exercise(Kernel& kernel)
     CHECK(submit(first, N::write, shared, input, 2 * page) == 0 && a.progress.done == page);
     CHECK(submit(second, N::execve, 0, 0, 0) == 0 && second.syscall_pending);
     CHECK(!scheduler.frozen(pid) && second.wait_registration.active());
-    CHECK(scheduler.wait_snapshot(process, second).classification == sched::WaitClass::deferred);
+    CHECK(scheduler.wait_snapshot(process, second).wait_class == sched::WaitClass::deferred);
     CHECK(resume(first, a) == 2 * page && !second.wait_registration.active());
+    // The woken exec has not reclaimed the group yet.
+    const auto size = file.size;
+    CHECK(submit(first, N::write, other, input, 2 * page) == 0 && first.syscall_pending);
+    CHECK(first.wait_registration.active() && !a.caller.tid && file.size == size);
     CHECK(submit(second, N::execve, 0, 0, 0) < 0 && !second.syscall_pending);
+    CHECK(!first.wait_registration.active());
+    CHECK(submit(first, N::write, other, input, 1) == 1 && !first.syscall_pending);
 
     // Admission is FIFO even when a younger caller runs first after wake.
     auto& third = *scheduler.find_thread(pid, peer(kernel, pid));
@@ -306,6 +312,27 @@ void exercise(Kernel& kernel)
         frame.registers[9] = shared;
         frame.registers[10] = command;
         frame.registers[11] = info_address;
+        if (command == 7)
+        {
+            frame.pc = site + 2;
+            *user(site) = std::byte{0x0f};
+            *user(site + 1) = std::byte{0x05};
+            const auto active = native::entry_stacks.activate_entry(second.entry_stack, {pid, tid}, 0);
+            CHECK(active);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            CHECK(
+                native::shared_capture.enter(
+                    native::syscall_origins,
+                    native::vfs_continuations,
+                    process,
+                    second,
+                    active.value(),
+                    scheduler
+                )
+            );
+            CHECK(native::entry_stacks.deactivate_entry(second.entry_stack, {pid, tid}, 0));
+            mock::entry_trap = {hw::TrapKind::timer};
+        }
         std::memset(user(info_address), 0, 32);
         user(info_address)[0] = user(info_address)[2] = user(info_address)[16] = std::byte{1};
         user(info_address)[8] = std::byte{offset};
@@ -342,9 +369,20 @@ void exercise(Kernel& kernel)
     relative_lock(7, 1);
     CHECK(resume(first, a) == 2 * page && resume(second, b) == -11);
     CHECK(!io::owners && second.wait_registration.active() && second.syscall_pending);
+    native::bind_descriptor_wait(kernel, process, second);
+    const auto range = scheduler.wait_snapshot(process, second);
+    CHECK(native::private_signal_admit_blocked(kernel, process, second, range));
     CHECK(submit(third, N::lseek, shared, 37, 0) == 37);
     held.type = 2;
     CHECK(scheduler.record_lock(held, false, false) && !second.wait_registration.active());
+    // A wake between observation and classification cannot change that observation.
+    CHECK(native::private_signal_admit_blocked(kernel, process, second, range));
+    CHECK(
+        scheduler.observe_wait(process, second, range.ticket, range.reason, range.key) == sched::WaitCompletion::ready
+    );
+    auto wrong = range;
+    ++wrong.key;
+    CHECK(!native::private_signal_admit_blocked(kernel, process, second, wrong));
     activate(kernel, pid, tid);
     scheduler.settle_wait_links(0);
     bool granted = true;
@@ -542,7 +580,7 @@ void signals_and_stop(Kernel& kernel)
     CHECK(kernel.posix().activate(0));
     start(b, page);
     auto wait = s.wait_snapshot(q, b);
-    CHECK(wait.view == sched::SchedulerState::WaitView::armed && wait.classification == sched::WaitClass::deferred);
+    CHECK(wait.view == sched::SchedulerState::WaitView::armed && wait.wait_class == sched::WaitClass::deferred);
     CHECK(io::owners && io::owners->next && !io::owners->next->owns);
     send(writer, waiter, 19);
     CHECK(q.job_control().stopped && !io::owners->next);
@@ -595,6 +633,70 @@ void signals_and_stop(Kernel& kernel)
     release(kernel, writer);
 }
 
+void masked_writer(Kernel& kernel)
+{
+    enum class Delivery
+    {
+        parked,
+        before_park,
+        timer
+    };
+    for (const auto delivery : {Delivery::parked, Delivery::before_park, Delivery::timer})
+    {
+        File file;
+        auto& s = kernel.scheduler();
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& a = p.leader();
+        auto& b = *s.find_thread(pid, peer(kernel, pid));
+        a.native_signal_mask.set(15);
+        const auto id = s.allocate_description({.writable = true, .node = &file});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        const auto write = [&](auto& thread)
+        {
+            activate(kernel, pid, thread.tid);
+            thread.syscall_pending = true;
+            bool complete = true;
+            CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, 3 * page}}, complete) == 0 && !complete);
+        };
+        write(a);
+        CHECK(native::shutdown_report(kernel).wait_members == 1);
+        if (delivery != Delivery::before_park)
+        {
+            write(b);
+            CHECK(kernel.posix().activate(0));
+        }
+        if (delivery == Delivery::timer)
+        {
+            CHECK(
+                native::private_timer_signal(
+                    kernel,
+                    p,
+                    b.tid,
+                    {15, sched::PendingSignalInfo::timer_code(64), 0, 0, 0, 7},
+                    false
+                )
+                == native::PrivateTimerSend::sent
+            );
+        }
+        else
+        {
+            CHECK(native::private_generate_signal(kernel, p, {{15, 0, 1, 0}}) == native::JobSignalOutcome::accepted);
+        }
+        if (delivery == Delivery::before_park)
+        {
+            CHECK(!s.exit_pending(pid));
+            write(b);
+            native::StepLock lock;
+            native::settle_park(kernel, lock, 0);
+            CHECK(kernel.posix().activate(0));
+        }
+        CHECK(s.exit_pending(pid) && file.size == page);
+        CHECK(native::step(kernel) && file.size == page && !native::file_request_count());
+        release(kernel, pid);
+    }
+}
+
 void fork_and_count(Kernel& kernel)
 {
     File file;
@@ -623,6 +725,28 @@ void fork_and_count(Kernel& kernel)
     complete = true;
     CHECK(io::resume(kernel, p, p.leader(), io::requests[p.thread_index(p.leader())], complete) == 2 * page);
     CHECK(complete && !file.check_release && !native::file_request_count());
+
+    // A close during the position wait leaves the relative call with the last pin.
+    const auto last = s.allocate_description({.writable = true, .node = &file});
+    CHECK(last && s.install_descriptor(p.resources(), 4, last.value()));
+    auto& owner = io::requests[p.thread_index(p.leader())];
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, 2 * page}}, complete) == 0 && !complete);
+    activate(kernel, pid, t.tid);
+    {
+        auto pin = kernel.posix().pin(4);
+        io::Call call{.kind = io::Kind::relative_lock, .size = 6};
+        call.record[0] = call.record[2] = 1;
+        complete = true;
+        CHECK(io::begin(kernel, p, pin, 4, call, complete) == 0 && !complete);
+    }
+    CHECK(kernel.posix().close(4));
+    activate(kernel, pid, pid);
+    complete = true;
+    CHECK(io::resume(kernel, p, p.leader(), owner, complete) == 2 * page && complete);
+    activate(kernel, pid, t.tid);
+    file.check_release = true;
+    CHECK(io::resume(kernel, p, t, io::requests[p.thread_index(t)], complete) == -9);
+    CHECK(!file.check_release && !native::file_request_count());
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
 }
@@ -776,7 +900,8 @@ struct Disk final
     std::vector<u64> trace;
     std::span<const driver::BlockWrite> borrowed{};
     usize submits{}, barriers{}, fail_at{};
-    bool active{}, delayed{}, refuse_writes{};
+    bool active{}, delayed{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{};
+    u64 inode_sector{~u64{0}};
 
     explicit Disk(const std::vector<std::byte>& bytes)
         : image(bytes)
@@ -796,7 +921,19 @@ struct Disk final
     Status read_blocks(u64 first, std::span<std::byte> out) override
     {
         CHECK(!active && first * 512 + out.size() <= image.size());
-        std::memcpy(out.data(), image.data() + first * 512, out.size());
+        const auto* data = image.data() + first * 512;
+        if (fail_inode && inode_sector == ~u64{0})
+        {
+            inode_sector = first;
+        }
+        else if (
+            (fail_inode && first == inode_sector) || (fail_journal && !std::memcmp(data, "\xc0\x3b\x39\x98\0\0\0\4", 8))
+        )
+        {
+            failed_read = true;
+            return Status::io_error("injected metadata read failure");
+        }
+        std::memcpy(out.data(), data, out.size());
         return {};
     }
 
@@ -859,12 +996,18 @@ struct Disk final
     }
 };
 
-void checkpoints(Kernel& kernel, const char* path)
+std::vector<std::byte> read_image(const char* path)
 {
     std::vector<std::byte> image(8 * 1024 * 1024);
     auto* input_file = std::fopen(path, "rb");
     CHECK(input_file && std::fread(image.data(), 1, image.size(), input_file) == image.size());
     std::fclose(input_file);
+    return image;
+}
+
+void checkpoints(Kernel& kernel, const char* path, const char* legacy)
+{
+    const auto image = read_image(path);
     const auto populate = [](fs::Ext4FileSystem& fs)
     {
         CHECK(fs.root()->create("test", fs::NodeType::regular));
@@ -872,6 +1015,36 @@ void checkpoints(Kernel& kernel, const char* path)
         CHECK(node && node->write(0, {user(input), page}));
         return node;
     };
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, fs::Ext4MountOptions{.batch_operations = 1}));
+        auto* node = populate(*volume);
+        CHECK(node->sync());
+        const auto before = disk.image;
+        // Fail the inode table reread for save_inode after mapping an overwrite.
+        disk.fail_inode = true;
+        usize offset{};
+        std::memset(user(output), 'Z', 1024);
+        CHECK(!node->write_some(offset, {user(output), 1024}, false) && disk.failed_read);
+        CHECK(disk.image == before);
+    }
+    {
+        Disk disk(read_image(legacy));
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk));
+        auto* node = populate(*volume);
+        CHECK(node->truncate(page - 1) && node->sync());
+        // Only the first byte was visible through the old inode.
+        usize offset = page - 2;
+        disk.fail_inode = true;
+        std::memset(user(output), 'Y', 2);
+        const auto count = node->write_some(offset, {user(output), 2}, false);
+        CHECK(disk.failed_read && count && count.value() == 1);
+        disk.fail_inode = false;
+        const auto last = node->read(offset, 2);
+        CHECK(last && last.value().size == 1 && last.value().data[0] == std::byte{'Y'});
+    }
     Disk baseline(image);
     {
         auto fs = std::make_unique<fs::Ext4FileSystem>();
@@ -1002,12 +1175,29 @@ void checkpoints(Kernel& kernel, const char* path)
         map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
     );
     CHECK(map.normalize(page) && memory.initialize(map, page) && memory.initialize_objects());
-    for (bool cached : {true, false})
+    enum class Policy
+    {
+        cached,
+        direct,
+        journal_fault,
+        legacy
+    };
+    for (const auto mode : {Policy::cached, Policy::direct, Policy::journal_fault, Policy::legacy})
     {
         // Exactly the last byte of the second unaligned chunk needs a block.
-        Disk full(image);
+        const bool cached = mode == Policy::cached, journal_fault = mode == Policy::journal_fault,
+                   plain = mode == Policy::legacy;
+        const usize block = plain ? page : 1024;
+        Disk full(plain ? read_image(legacy) : image);
         auto mount = std::make_unique<fs::Ext4FileSystem>();
-        CHECK(mount->mount(full, fs::Ext4MountOptions{.page_memory = cached ? &memory : nullptr, .cache_pages = 16}));
+        CHECK(mount->mount(
+            full,
+            fs::Ext4MountOptions{
+                .page_memory = cached ? &memory : nullptr,
+                .cache_pages = 16,
+                .batch_operations = journal_fault ? 1u : 32u
+            }
+        ));
         auto* root = mount->root();
         CHECK(root->create("target", fs::NodeType::regular) && root->create("fill", fs::NodeType::regular));
         auto* target = root->lookup("target");
@@ -1018,13 +1208,13 @@ void checkpoints(Kernel& kernel, const char* path)
         usize at = 0;
         for (;;)
         {
-            const auto status = fill->write(at, {user(input), 1024});
+            const auto status = fill->write(at, {user(input), block});
             if (!status)
             {
-                CHECK(status.code() == StatusCode::no_space);
+                CHECK(status.code() == StatusCode::no_space || (plain && status.code() == StatusCode::no_memory));
                 break;
             }
-            at += 1024;
+            at += block;
         }
         CHECK(fill->sync());
         const auto pid = create(kernel);
@@ -1042,11 +1232,21 @@ void checkpoints(Kernel& kernel, const char* path)
         CHECK(native::dispatch(kernel, pid, {OK_SYS_PWRITE64, {4, input, 2 * page, 1}}, done) == 2 * page - 1 && done);
         CHECK(target->truncate(2 * page - 1) && kernel.posix().fcntl(4, posix::f_SETFL, posix::o_APPEND));
         open->offset = 0;
+        if (journal_fault)
+        {
+            CHECK(target->sync());
+            full.fail_journal = true;
+            CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2}}, done) == -5 && done);
+            CHECK(full.failed_read && open->offset == 0 && target->metadata().size == 2 * page - 1);
+            CHECK(kernel.posix().activate(0));
+            release(kernel, pid);
+            continue;
+        }
         CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2}}, done) == 1 && done);
         CHECK(open->offset == page * 2 && target->metadata().size == page * 2 && target->sync());
         CHECK(kernel.posix().activate(0));
         release(kernel, pid);
-        CHECK(mount->freeze_clean());
+        CHECK(plain ? mount->sync() : mount->freeze_clean());
     }
     Disk disk(image);
     auto volume = std::make_unique<fs::Ext4FileSystem>();
@@ -1102,10 +1302,11 @@ int main(int argc, char** argv)
     partial_exit(kernel);
     path_truncation(kernel);
     signals_and_stop(kernel);
+    masked_writer(kernel);
     fork_and_count(kernel);
     sibling_exec(kernel);
-    CHECK(argc == 2);
-    checkpoints(kernel, argv[1]);
+    CHECK(argc == 3);
+    checkpoints(kernel, argv[1], argv[2]);
     interrupt_service(kernel);
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("PASS split file calls, ownership, copies, signals, exec and exit (hosted)");

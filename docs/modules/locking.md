@@ -132,7 +132,10 @@ checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
-**Signal interruption.** Under the waiter's `task` lock, `signal_wait`
+**Signal interruption.** Generation uses signal state and a wait snapshot
+to probe a ticket. Parent notification can hold `task_table` here, so
+provider readiness checks such as UDP receive run outside generation.
+Under the waiter's `task` lock, `signal_wait`
 checks the ticket and either wins, observes a completed matching ticket,
 or rejects a stale ticket. A competing completion keeps its wake source
 and queues the thread only once. A signal path that already published
@@ -142,7 +145,10 @@ signal frame publication stay outside the task lock.
 
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin
-across waits. Whole-file locks use the pinned description directly.
+across waits. When a relative lock parks on a range, free and locked
+admission use the same task-locked wait snapshot. A competing wake
+can complete the ticket while the owner prepares to park.
+Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 

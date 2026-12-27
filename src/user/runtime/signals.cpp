@@ -819,8 +819,7 @@ PrivateSignalActions* private_signal_process(Kernel& kernel, sched::ProcessId pi
     {
         return nullptr;
     }
-    if (const auto* process = kernel.scheduler().visible_process(pid);
-        !process || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited)
+    if (const auto* process = kernel.scheduler().visible_process(pid); !process || process->departed())
     {
         return nullptr;
     }
@@ -1491,10 +1490,11 @@ using PrivateSleepInterruption = LinuxSleepInterruption<private_signal_profile>;
 bool private_sleep_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
-    if (!PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket()))
+    if (!PrivateSleepInterruption::owns(process, thread, wait))
     {
         return false;
     }
@@ -1517,7 +1517,8 @@ bool private_sleep_signal_complete(
 {
     // No peer execution is permitted between this recipient-side action check
     // and private_signal_deliver. Enqueue never commits EINTR or consumes work.
-    if (!private_sleep_signal_ready(kernel, process, thread))
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    if (!private_sleep_signal_ready(kernel, process, thread, wait))
     {
         return false;
     }
@@ -1528,7 +1529,7 @@ bool private_sleep_signal_complete(
         started = false;
         return false;
     }
-    const auto ticket = thread.wait_registration.ticket();
+    const auto ticket = wait.ticket;
     const auto completion = PrivateSleepInterruption::complete(
         kernel.scheduler(),
         process,
@@ -3357,6 +3358,23 @@ bool private_signal_admit_blocked(
     const sched::ThreadControlBlock& target
 )
 {
+    return private_signal_admit_blocked(kernel, recipient, target, kernel.scheduler().wait_snapshot(recipient, target));
+}
+
+bool private_signal_admit_blocked(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& recipient,
+    const sched::ThreadControlBlock& target,
+    const sched::SchedulerState::WaitSnapshot& wait
+)
+{
+    if (wait.reason == sched::ThreadWaitReason::device_read)
+    {
+        return target.syscall_pending
+               && syscall_origins
+                      .bound_module_call(syscall_origins.identity(recipient, target), target.native_frame, &wait)
+                      .has_value();
+    }
     // Only the captured Linux receive family may admit its pending frame.
     if (linux_udp_receive_object(recipient.pid(), target.tid).pool)
     {
@@ -3368,7 +3386,7 @@ bool private_signal_admit_blocked(
     PrivateFutexSignal futex;
     PrivatePollSignal poll;
     return private_signal_wait_owned(kernel, recipient, target)
-           || PrivateSleepInterruption::owns(recipient, target, target.wait_registration.ticket())
+           || PrivateSleepInterruption::owns(recipient, target, wait)
            || private_pipe_signal_owned(kernel, recipient, target, pipe)
            || private_pipe_write_signal_owned(kernel, recipient, target, pipe_write)
            || private_child_signal_owned(kernel, recipient, target, child)
@@ -3406,87 +3424,83 @@ bool private_signal_maybe_pending(
 std::optional<bool> private_free_wait_admitted(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
     // One wait object at a time: for a futex or sleep waiter every other
     // clause of private_signal_admit_blocked is false.
-    if (futex_object(process.pid(), thread.tid).pool)
+    if (wait.reason == sched::ThreadWaitReason::futex && futex_object(process.pid(), thread.tid).pool)
     {
         PrivateFutexSignal futex;
         return private_futex_signal_owned(kernel, process, thread, futex);
     }
-    if (thread.native_deadline.armed())
+    if (wait.reason == sched::ThreadWaitReason::deadline && thread.native_deadline.armed())
     {
-        return PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket());
+        return PrivateSleepInterruption::owns(process, thread, wait);
     }
     // A cpuN/online write waits uninterruptibly (D); a kill ends it through
     // the pending exit (docs/modules/sysfs.md).
-    if (thread.wait_reason == sched::ThreadWaitReason::cpu_hotplug)
+    if (wait.reason == sched::ThreadWaitReason::cpu_hotplug)
     {
         return false;
     }
     return std::nullopt;
 }
 
-static bool private_wait_interruptible(
-    Kernel& kernel,
-    const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread,
+bool private_wait_interruptible(
+    [[maybe_unused]] Kernel& kernel,
+    [[maybe_unused]] const sched::ProcessControlBlock& process,
+    [[maybe_unused]] const sched::ThreadControlBlock& thread,
     const sched::SchedulerState::WaitSnapshot& wait
 )
 {
-    if (wait.classification != sched::WaitClass::unknown)
+    using View = sched::SchedulerState::WaitView;
+    if (wait.view == View::not_waiting)
     {
-        return wait.classification == sched::WaitClass::interruptible;
+        return false;
     }
-    switch (wait.view)
+    if (wait.wait_class != sched::WaitClass::unknown)
     {
-        case sched::SchedulerState::WaitView::not_waiting:
-            return false;
-        case sched::SchedulerState::WaitView::armed:
-            // Its owner still runs and may change its wait objects: its own
-            // record decides, or for a wait not parked yet the predicate under
-            // the kernel lock (which every locked arm site holds). A generator in
-            // a free syscall (a kill without the kernel lock, WP7b) must not read objects
-            // their owner is still changing: it takes the wait as interruptible,
-            // and the owner's resume re-evaluates it.
-            return smp::in_kernel_free() || private_signal_admit_blocked(kernel, process, thread);
-        case sched::SchedulerState::WaitView::parked:
-            break;
+        return wait.wait_class == sched::WaitClass::interruptible;
     }
-        // Only a hosted direct park may lack a recorded class.
+    // Even a locked generator can see a free caller still building its wait.
+    if (wait.view == View::armed)
+    {
+        return true;
+    }
 #if defined(OK_KERNEL_FREESTANDING)
     smp::count_check(smp::KernelCheck::admit_shadow_mismatch, "parked wait without a recorded class");
+    return false;
+#else
+    // Direct parks in hosted models skip the owner's settle_park.
+    return kernel.scheduler().task_table_lock().owned_by_current_cpu()
+           || private_signal_admit_blocked(kernel, process, thread, wait);
 #endif
-    return private_signal_admit_blocked(kernel, process, thread);
-}
-
-bool private_accepts_signal(
-    Kernel& kernel,
-    const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
-)
-{
-    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
-    return wait.state == sched::ProcessState::running || wait.state == sched::ProcessState::runnable
-           || wait.classification == sched::WaitClass::deferred
-           || private_wait_interruptible(kernel, process, thread, wait);
 }
 
 bool private_wait_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait,
     u64 now
 )
 {
+    if (wait.reason == sched::ThreadWaitReason::device_read)
+    {
+        u32 signal{};
+        sched::SignalAction action{};
+        return wait.wait_class != sched::WaitClass::none
+               && private_signal_interrupting(kernel, process, thread, signal, action);
+    }
     if (linux_udp_receive_object(process.pid(), thread.tid).pool)
     {
         return private_linux_udp_signal_ready(kernel, process, thread);
     }
     return private_signal_wait_ready(kernel, process, thread, now)
-           || private_sleep_signal_ready(kernel, process, thread) || private_pipe_signal_ready(kernel, process, thread)
+           || private_sleep_signal_ready(kernel, process, thread, wait)
+           || private_pipe_signal_ready(kernel, process, thread)
            || private_pipe_write_signal_ready(kernel, process, thread)
            || private_futex_signal_ready(kernel, process, thread) || private_poll_signal_ready(kernel, process, thread)
            || private_child_signal_ready(kernel, process, thread)
@@ -3497,7 +3511,7 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto& scheduler = kernel.scheduler();
-    if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+    if (process.departed())
     {
         return;
     }
@@ -3512,22 +3526,8 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
         {
             continue;
         }
-        // The per-family readiness the resume settles (a pending signal that
-        // interrupts the wait, or an ignored one a signal wait discards). It
-        // reads the waiter's objects and syscall origin records, which only
-        // their owner or a kernel-lock holder may: a generator in a free
-        // syscall (WP7b) decides from signal state alone (spec 4.7): a
-        // signal wait is probed, any other interruptible waiter when a pending
-        // signal it does not block would interrupt it; the resume parks again
-        // what the wait's own readiness does not end.
-        if (!smp::in_kernel_free())
-        {
-            if (!private_wait_signal_ready(kernel, process, thread, 0))
-            {
-                continue;
-            }
-        }
-        else if (!signal_waits.find(thread))
+        // Only the owner may inspect a continuation under construction.
+        if (!signal_waits.find(thread))
         {
             u32 pending{};
             sched::SignalAction action{};
@@ -3538,14 +3538,7 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
         }
         // A parked waiter is queued (a stopped or frozen group keeps the
         // probe for its continue or thaw); an armed one is queued by put_prev.
-        if (wait.view == sched::SchedulerState::WaitView::armed)
-        {
-            static_cast<void>(scheduler.probe_armed(process, thread));
-        }
-        else
-        {
-            static_cast<void>(scheduler.probe_parked(process, thread));
-        }
+        static_cast<void>(scheduler.probe_wait(wait.ticket, true));
     }
 }
 
@@ -3590,7 +3583,7 @@ i64 private_process_kill_one(Kernel& kernel, user::ProcessSignalSender sender, u
         return 0;
     }
     auto& recipient = *target.process;
-    if (recipient.state() == sched::ProcessState::zombie || recipient.state() == sched::ProcessState::exited)
+    if (recipient.departed())
     {
         return 0;
     }
@@ -3646,8 +3639,7 @@ i64 native_process_kill_one(Kernel& kernel, user::ProcessSignalSender sender, u6
     {
         return -95;
     }
-    if (!signal || recipient->state() == sched::ProcessState::zombie
-        || recipient->state() == sched::ProcessState::exited)
+    if (!signal || recipient->departed())
     {
         return 0;
     }
@@ -3731,56 +3723,11 @@ PrivateTimerSend private_timer_signal(
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    using Codec = SignalActionCodec<private_signal_profile>;
-    const auto signal = info.signal;
-    if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited
-        || process.resources().personality != Personality::linux)
+    if (process.departed() || process.resources().personality != Personality::linux)
     {
         return PrivateTimerSend::departed;
     }
-    auto* state = private_signal_process(kernel, process.pid());
-    if (!state)
-    {
-        return PrivateTimerSend::retry;
-    }
-    const auto* action = state->table.find(signal);
-    if (!action)
-    {
-        return PrivateTimerSend::ignored;
-    }
-    if (tid && !Codec::stop_or_continue(signal))
-    {
-        // SIGEV_THREAD_ID follows the tgkill admission of its target.
-        const bool ignored = Codec::ignored(signal, *action);
-        auto* target = kernel.scheduler().find_thread(process.pid(), tid);
-        if (!target || target->slot_state == sched::ThreadSlotState::exited || !target->native_active)
-        {
-            return PrivateTimerSend::departed;
-        }
-        if (!private_accepts_signal(kernel, process, *target))
-        {
-            return PrivateTimerSend::retry;
-        }
-        const auto* real = signal_waits.real_blocked(*target);
-        const bool blocks = target->native_signal_mask.contains(signal) || (real && real->contains(signal));
-        if ((ignored || private_init_drops(process, signal, *action)) && !blocks)
-        {
-            return PrivateTimerSend::ignored;
-        }
-        auto* queue = private_signal_queue(*target);
-        if (!queue)
-        {
-            return PrivateTimerSend::retry;
-        }
-        if (queue->enqueue_timer(signal, info.timer, info.overrun, info.value) != PrivateSignalQueue::Enqueue::queued)
-        {
-            return PrivateTimerSend::retry;
-        }
-        private_signal_probe(kernel, process);
-        return PrivateTimerSend::sent;
-    }
-    // Process-directed timers, and job-control signals of thread timers, go
-    // through the generation core as kernel senders.
+    // SIGEV_THREAD_ID uses the same admission and fatal decision as other directed signals.
     switch (private_generate_signal(kernel, process, {info, tid, tid != 0, true, replay}))
     {
         case JobSignalOutcome::accepted:

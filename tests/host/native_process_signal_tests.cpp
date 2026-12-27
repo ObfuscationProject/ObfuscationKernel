@@ -623,6 +623,7 @@ void blocked_fatal(Kernel& kernel)
         auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::console_read, 0);
         CHECK(ticket);
         thread(kernel, g.pid, tid).syscall_pending = true;
+        kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     }
     expect(kill(kernel, sender, g.pid, 10) == -95);
     // A terminating default no thread can take now is the Linux fatal shortcut.

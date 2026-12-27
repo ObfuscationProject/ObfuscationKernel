@@ -199,6 +199,7 @@ sched::WaitTicket park(Kernel& kernel, u64 pid)
     auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::vfs_operation, 0);
     CHECK(ticket);
     kernel.scheduler().find_thread(pid, pid)->syscall_pending = true;
+    kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     return ticket.value();
 }
 

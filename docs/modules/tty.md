@@ -456,11 +456,14 @@ handler runs under it after the continue.
   [split file calls](scheduler.md#file-syscall-continuations),
   the decision closes admission first. The stop overlay and parent report
   wait until the last owner settles its prefix and drops both claims.
-  SIGCONT cancels an outstanding stop decision.
+  A background terminal call parks as soon as the stop is decided.
+  It retries after continue, including when an early SIGCONT cancels
+  the decision before the overlay takes effect.
 - A terminating default sent to a running Linux process none of whose
   unblocking threads can take a signal now terminates it (Linux
   `complete_signal` fatal shortcut) before any of its threads runs again,
-  also when a timer or an owed kernel signal decided it.
+  also when a timer or an owed kernel signal decided it. Deferred file
+  waiters cannot take the default immediately, even when unmasked.
 - TSTP/TTIN/TTOU in an orphaned group are discarded when they would apply: at
   generation when deliverable, otherwise when dequeued (a blocked one stays
   pending for `rt_sigpending` and `sigtimedwait`). SIGSTOP never is: the
@@ -604,6 +607,8 @@ TIOCNOTTY from another member only detaches that member.
 - A thread waiting for a file claim, a checkpoint or a sibling's file
   request during exec accepts both process and directed signals. Caught
   signals stay queued until the syscall completes. The wait stays armed.
+  Directed timer service follows the target's thread slot lifetime
+  across file wakes.
 - A caught signal sent by a user to a running Linux process whose unblocked
   threads are all in waits that allow neither interruption nor deferred
   delivery returns EOPNOTSUPP and has no effect. SIGCONT and stop signals

@@ -70,14 +70,20 @@ Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessCo
         if (request.caller.pid == process.pid())
         {
             sched::WaitTicket ticket{};
-            auto status = file_io::wait_for(scheduler, request, ticket);
+            const auto status = file_io::wait_for(scheduler, request, ticket);
             if (status)
             {
+                file_io::exec_drain[process.process_slot()] = true;
                 complete = false;
+            }
+            else
+            {
+                file_io::end_drain(scheduler, process);
             }
             return status;
         }
     }
+    file_io::end_drain(scheduler, process);
     return {};
 }
 
@@ -89,6 +95,7 @@ void cancel_file_requests(Kernel& kernel, sched::ProcessId pid)
     {
         return;
     }
+    file_io::end_drain(scheduler, *process);
     file_io::stops[process->process_slot()].store(0, std::memory_order_release);
     for (auto& request :
          std::span{file_io::requests}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
@@ -1999,8 +2006,7 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
 #if defined(OK_STEP_SIGNALS)
     for (auto& candidate : kernel.scheduler().processes())
     {
-        if (candidate.state() == sched::ProcessState::created || candidate.state() == sched::ProcessState::zombie
-            || candidate.state() == sched::ProcessState::exited || candidate.job_control().stopped)
+        if (candidate.created() || candidate.departed() || candidate.job_control().stopped)
         {
             continue;
         }
@@ -2008,12 +2014,12 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
         {
             const auto wait = kernel.scheduler().wait_snapshot(candidate, thread);
             if (!thread.native_active || wait.view != sched::SchedulerState::WaitView::parked
-                || wait.classification == sched::WaitClass::deferred || wait.probe || wait.queued)
+                || wait.wait_class == sched::WaitClass::deferred || wait.probed)
             {
                 continue;
             }
-            if (private_wait_signal_ready(kernel, candidate, thread, now)
-                && kernel.scheduler().probe_parked(candidate, thread))
+            if (private_wait_signal_ready(kernel, candidate, thread, wait, now)
+                && kernel.scheduler().probe_wait(wait.ticket))
             {
                 smp::count_check(smp::KernelCheck::audit_repairs, "audit: interrupted wait without a probe");
                 ++repairs;
@@ -2212,27 +2218,45 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     auto& process = *slot.process;
     auto& thread = *slot.thread;
     const auto wait = kernel.scheduler().wait_snapshot(process, thread);
-    if (!thread.native_active || wait.view == sched::SchedulerState::WaitView::not_waiting
-        || wait.classification == sched::WaitClass::deferred)
+    if (!thread.native_active || wait.view == sched::SchedulerState::WaitView::not_waiting)
     {
+        return;
+    }
+    if (wait.wait_class == sched::WaitClass::deferred)
+    {
+        // A sender may have selected this thread just before it armed.
+        const SignalHold signals;
+        private_park_condemn(kernel, process, thread);
         return;
     }
     if (!lock.held())
     {
-        if (const auto admitted = private_free_wait_admitted(kernel, process, thread);
-            admitted && (!*admitted || !private_signal_maybe_pending(kernel, process, thread)))
+        if (const auto admitted = private_free_wait_admitted(kernel, process, thread, wait))
         {
-            kernel.scheduler()
-                .settle_park(cpu, *admitted ? sched::WaitClass::interruptible : sched::WaitClass::none, false);
-            return;
+            if (!*admitted)
+            {
+                const SignalHold signals;
+                kernel.scheduler().settle_park(cpu, sched::WaitClass::none, false);
+                private_park_condemn(kernel, process, thread);
+                return;
+            }
+            if (!private_signal_maybe_pending(kernel, process, thread))
+            {
+                kernel.scheduler().settle_park(cpu, sched::WaitClass::interruptible, false);
+                return;
+            }
         }
     }
     lock.take();
     const SignalHold signals;
-    const bool interruptible = private_signal_admit_blocked(kernel, process, thread);
-    const bool pending = interruptible && private_wait_signal_ready(kernel, process, thread, 0);
+    const bool interruptible = private_signal_admit_blocked(kernel, process, thread, wait);
+    const bool pending = interruptible && private_wait_signal_ready(kernel, process, thread, wait, 0);
     kernel.scheduler()
         .settle_park(cpu, interruptible ? sched::WaitClass::interruptible : sched::WaitClass::none, pending);
+    if (!interruptible)
+    {
+        private_park_condemn(kernel, process, thread);
+    }
 #endif
 }
 
@@ -2251,8 +2275,7 @@ void bind_descriptor_wait(
     const bool lock_wait =
         wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
     if (process.resources().personality != Personality::linux
-        || wait.view == sched::SchedulerState::WaitView::not_waiting
-        || wait.classification == sched::WaitClass::deferred
+        || wait.view == sched::SchedulerState::WaitView::not_waiting || wait.wait_class == sched::WaitClass::deferred
         || (device_only && wait.reason != sched::ThreadWaitReason::device_read)
         || (!lock_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)

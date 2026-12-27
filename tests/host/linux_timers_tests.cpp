@@ -541,7 +541,10 @@ void posix_timers(Kernel& kernel)
     peer.native_signal_mask.set(41);
     service(kernel, 13082 * ms);
     expect(native::private_signal_queue(peer)->timer_queued(41, 9));
-    peer.state = sched::ProcessState::exited;
+    // Retirement of the slot decides liveness independently of dispatch state.
+    auto& timer = *native::find_posix(native::find_timers(g.pid), 9);
+    peer.slot_state = sched::ThreadSlotState::exited;
+    expect(native::target_gone(kernel, g.pid, timer) && !native::record_queued(kernel, g.pid, timer));
     const auto before_exit = native::private_timer_counters();
     service(kernel, 13083 * ms);
     service(kernel, 13200 * ms);
@@ -549,7 +552,7 @@ void posix_timers(Kernel& kernel)
         native::private_timer_counters().dequeued == before_exit.dequeued
         && native::private_timer_counters().signalled == before_exit.signalled
     );
-    peer.state = sched::ProcessState::runnable;
+    peer.slot_state = sched::ThreadSlotState::live;
     // A target that dequeued its record before exiting: the dequeue rearmed the
     // timer, and timer_getoverrun reports what that record carried.
     itimerspec(spec, 10 * ms, 1 * ms);

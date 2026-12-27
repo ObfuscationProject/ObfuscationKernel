@@ -391,29 +391,35 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         return Status::not_found("ext4 node has no owner");
     }
-    usize accepted{};
-    const auto status = fs_->operation(
-        this,
-        [&]() -> Status
-        {
-            if (at_end)
-            {
-                auto current = query_metadata_active();
-                if (!current)
-                {
-                    return current.status();
-                }
-                offset = current.value().size;
-            }
-            return write_active(offset, input, &accepted);
-        }
-    );
-    // Let the operation roll back the failing page before reporting the prefix.
-    if (!status && accepted < input.size() && accepted)
+    if (auto status = fs_->begin_operation(this); !status)
     {
-        return accepted;
+        return status;
     }
-    return status ? Result<usize>{input.size()} : Result<usize>{status};
+    usize accepted{};
+    const auto action = [&]() -> Status
+    {
+        if (at_end)
+        {
+            auto current = query_metadata_active();
+            if (!current)
+            {
+                return current.status();
+            }
+            offset = current.value().size;
+        }
+        return write_active(offset, input, &accepted);
+    }();
+    // Undo preserves a prefix only within the batch. Its commit can still fail.
+    const bool aborted = fs_->durable() && (fs_->failed_ || fs_->undo_overflow_);
+    if (auto finished = fs_->finish_operation(action.ok()); !finished)
+    {
+        return finished;
+    }
+    if (!action && (!accepted || aborted))
+    {
+        return action;
+    }
+    return action ? input.size() : accepted;
 }
 
 Status Ext4Node::truncate(usize size)
@@ -3375,23 +3381,44 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         {
             buffer[within + i] = input[done + i];
         }
-        if (auto status = fs_->write_data_block(physical, buffer); !status.ok())
+        const auto old_size = file_size(node.data());
+        const auto end = position + length;
+        if (end > old_size)
+        {
+            w32(node.data() + 4, static_cast<u32>(end));
+        }
+        // Stage reversible metadata before an in-place overwrite. Legacy
+        // publishes the inode directly, so its data must still go first.
+        if (fs_->durable())
+        {
+            if (auto status = fs_->save_inode(ino_, node); !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = fs_->write_data_block(physical, buffer); !status)
         {
             return status;
+        }
+        if (!fs_->durable())
+        {
+            if (auto status = fs_->save_inode(ino_, node); !status)
+            {
+                // Only an existing mapping inside the old EOF survived.
+                if (accepted && mapped.value() && position < old_size)
+                {
+                    *accepted = done + (end > old_size ? old_size - position : length);
+                }
+                return status;
+            }
         }
         done += length;
-        if (offset + done > file_size(node.data()))
+        if (accepted)
         {
-            w32(node.data() + 4, static_cast<u32>(offset + done));
-        }
-        if (auto status = fs_->save_inode(ino_, node); !status.ok())
-        {
-            return status;
-        }
-        if (accepted && fs_->durable())
-        {
-            // Write-through overwrites are already visible on the device.
-            fs_->undo_checkpoint();
+            if (fs_->durable())
+            {
+                fs_->undo_checkpoint();
+            }
             *accepted = done;
         }
     }

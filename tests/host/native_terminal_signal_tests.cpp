@@ -853,9 +853,47 @@ void job_control_park(Kernel& kernel)
     CHECK(scheduler.set_process_group(leader, static_cast<i32>(member), static_cast<i32>(member)));
     auto& thread = thread_of(kernel, member, member);
     thread.native_active = true;
-    thread_of(kernel, leader, leader).native_active = false;
     auto& process = *scheduler.find(member);
     expect(!scheduler.process_group_orphaned(member) && scheduler.terminal(ref)->foreground == leader);
+    // A sibling still owns a file when the background read decides SIGTTIN.
+    const auto writer = peer(kernel, member);
+    auto& claim = native::file_io::requests[process.thread_index(thread_of(kernel, member, writer))];
+    for (const bool early : {true, false})
+    {
+        native::file_io::publish(claim, {member, writer});
+        claim.writer = 1;
+        CHECK(native::file_io::acquire(scheduler, claim) && claim.owns);
+        enter(kernel, member, member, linux_read, fds[1], read_at, 1);
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        expect(wait.active && wait.reason == sched::ThreadWaitReason::job_control && !process.job_control().stopped);
+        native::private_jobctl_settle(kernel);
+        expect(scheduler.wait_pending(wait.ticket));
+        if (early)
+        {
+            native::syscall_origins.revoke(thread);
+        }
+        else
+        {
+            native::file_io::release(scheduler, claim);
+            native::file_io::settle_stop(kernel, process);
+            expect(process.job_control().stopped && scheduler.wait_pending(wait.ticket));
+        }
+        scheduler.terminal(ref)->foreground = member;
+        static_cast<void>(native::send_kernel_process_signal(kernel, member, OK_SIGCONT));
+        native::private_jobctl_settle(kernel);
+        expect(!process.job_control().stopped && !scheduler.wait_pending(wait.ticket));
+        if (early)
+        {
+            native::file_io::release(scheduler, claim);
+            native::file_io::settle_stop(kernel, process);
+        }
+        put_master(kernel, leader, fds[0], "r");
+        CHECK(kernel.posix().activate(0));
+        resume(kernel, member, member);
+        expect(!thread.syscall_pending && result_of(kernel, member, member) == 1 && *user(read_at) == std::byte{'r'});
+        scheduler.terminal(ref)->foreground = leader;
+    }
+    thread_of(kernel, leader, leader).native_active = false;
     // The read parks in job control under the slave's key, bound to its origin.
     caught(kernel, member, OK_SIGTTIN, false);
     enter(kernel, member, member, linux_read, fds[1], read_at, 10);

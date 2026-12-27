@@ -191,13 +191,18 @@ all CPU locks before another pick.
 Ownership, checkpoint and exec waits publish their deferred signal
 class under the task lock at arm time. Both process and directed signals
 can queue. Caught signals wait for syscall completion without a restart.
-Before another slice, an unmasked terminating default becomes a group exit
-under the signal gate, subject to init protection. A stop closes admission
+Deferred waiters cannot take a terminating default immediately. If they
+are the only unmasked recipients in a running group, generation requests
+group exit, subject to init protection. The owner rechecks pending defaults
+when parking and before another slice. A stop closes admission
 and removes queued claims. Active transfers settle the completed prefix
 before the stop report. A continued contender rejoins at the tail.
-Group retirement drops claims and references. Exec waits for sibling
-requests before replacing the image. Shutdown counts a published word per
-slot through final reference release.
+Group retirement drops claims and references. While exec drains existing
+requests, fresh sibling calls park before acquiring a claim, even across
+thaws. The quiescer reopens admission on drain completion or cancellation.
+Shutdown counts a published word per slot through final reference release
+or transfer to a range waiter. Detailed wait accounting runs only after
+admission closes and runtime steps have drained.
 [Durable checkpoints](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 use the same thread record. `scripts/test_split_file_io.py` exercises these
 paths in a hosted model.

@@ -194,10 +194,16 @@ synchronous methods, with possible yields between checkpoint steps.
 `Node::write_some` adds a virtual method for counted writes. Its default
 calls `write` or `append` and reports the full successful span. Ext4
 resolves append under the provider gate and returns the actual start and
-accepted byte count. On durable mounts a counted write keeps the
-completed prefix if a later allocation fails. Write-back records the
-prefix after each cache page and write-through after each filesystem
-block, including a partial first page or block.
+accepted byte count. Write-back records the prefix after each cache page.
+Both legacy and journalled write-through record it after each filesystem
+block, including a partial first block. If a legacy inode update fails,
+only overwritten bytes already mapped inside the old file size count.
+Journalled write-through stages the inode before overwriting data in
+place. A later allocation failure can return the completed prefix only
+if the transaction retains it.
+A failed batch commit takes precedence over the allocation error and
+leaves the description position unchanged for that operation. An accepted
+write can still require a later sync for durability.
 The exported mount options and filesystem layout change. Apply the
 worktree's single module ABI bump at merge and rebuild the paired
 ObfuscationOS SDK consumers. The OS virtio-blk module and root mount

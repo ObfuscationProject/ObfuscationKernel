@@ -2,6 +2,26 @@
 
 namespace
 {
+void child_probe(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    arm(kernel, g);
+    caught(kernel, g, OK_SIGCHLD);
+    kernel.scheduler().settle_park(0, sched::WaitClass::interruptible, false);
+    CHECK(kernel.posix().activate(0));
+    const auto violations = smp::lock_violation_count(0);
+    const auto waits = smp::check_total(smp::KernelCheck::class_rule);
+    {
+        // Stop notification publishes SIGCHLD under both locks.
+        const native::SignalHold signals;
+        const native::TaskTableLookup table(kernel.scheduler().task_table_lock());
+        expect(native::send_kernel_process_signal(kernel, g.pid, OK_SIGCHLD) == native::KernelSignalSend::sent);
+    }
+    expect(thread(kernel, g).probe && smp::lock_violation_count(0) == violations);
+    expect(smp::check_total(smp::KernelCheck::class_rule) == waits);
+    release(kernel, g);
+}
+
 void publication(Kernel& kernel, unsigned wake, bool shared, bool reused, bool restart_flag)
 {
     const auto g = create(kernel);
@@ -458,6 +478,7 @@ int main(int argc, char** argv)
             }
         }
     }
+    child_probe(kernel);
     publication(kernel, 0, false, true, false);
     for (unsigned mode = 0; mode < 12; ++mode)
     {

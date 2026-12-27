@@ -536,7 +536,7 @@ Status shutdown_quiesced_groups(Kernel& kernel, ShutdownOwner owner)
         {
             return Status::busy("native shutdown retains an unresolved original-init child");
         }
-        if (process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited)
+        if (!process.departed())
         {
             return Status::busy("native shutdown requires quiesced user child groups");
         }
@@ -739,6 +739,7 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     retain_failure(shutdown_runtime_owner(kernel));
     result.admission_closed = shutdown_admission_closed;
     result.step_active = any_step_active();
+    const bool quiesced = result.admission_closed && !result.step_active;
     result.retirement_started = shutdown_retirement_started;
     result.retirement_completed = shutdown_retirement_completed;
     for (const auto& process : kernel.scheduler().processes())
@@ -747,15 +748,17 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
         {
             continue;
         }
-        result.live_user_groups +=
-            process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited;
+        result.live_user_groups += !process.departed();
         result.address_spaces += process.resources().native_space.root != 0;
         result.mapping_pages += process.resources().native_pages.size();
         for (const auto& thread : process.thread_records())
         {
             result.native_threads += thread.native_active;
-            result.wait_members +=
-                thread.wait_registration.active() || thread.native_deadline.armed() || thread.syscall_pending;
+            if (quiesced)
+            {
+                result.wait_members +=
+                    thread.wait_registration.active() || thread.native_deadline.armed() || thread.syscall_pending;
+            }
         }
     }
     const auto backend = hw::ownership_report();
@@ -785,29 +788,33 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
             }
         }
     }
-    auto members = [&](const auto& waits)
-    {
-        for (const auto& entry : waits)
-        {
-            result.wait_members += entry.pid || entry.tid || entry.object.pool;
-        }
-    };
+    // Preflight can overlap free syscalls. Only their publication words are stable.
     result.wait_members += file_request_count();
-    members(poll_waits);
-    members(futex_waits);
-    for (const auto& wait : lock_waits)
+    if (quiesced)
     {
-        result.wait_members += wait.description != sched::invalid_description;
-    }
-    members(pipe_read_waits);
-    members(pipe_write_waits);
-    members(pty_waits);
-    members(child_waits);
-    members(native_udp_receive_waits);
-    members(linux_udp_receive_waits);
-    for (const auto& entry : linux_udp_receive_waits)
-    {
-        result.wait_members += entry.reservation != 0;
+        auto members = [&](const auto& waits)
+        {
+            for (const auto& entry : waits)
+            {
+                result.wait_members += entry.pid || entry.tid || entry.object.pool;
+            }
+        };
+        members(poll_waits);
+        members(futex_waits);
+        for (const auto& wait : lock_waits)
+        {
+            result.wait_members += wait.description != sched::invalid_description;
+        }
+        members(pipe_read_waits);
+        members(pipe_write_waits);
+        members(pty_waits);
+        members(child_waits);
+        members(native_udp_receive_waits);
+        members(linux_udp_receive_waits);
+        for (const auto& entry : linux_udp_receive_waits)
+        {
+            result.wait_members += entry.reservation != 0;
+        }
     }
     retain_failure(linux_udp_receive_store.failure());
     if (linux_udp_receive_store.contained())
@@ -839,33 +846,36 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     result.vfs_pending = continuations.pending;
     result.vfs_captures = continuations.captured;
 #ifdef OK_PRIVATE_POLL_MASK
-    for (const auto& entry : private_signal_actions)
     {
-        result.signal_owners +=
-            entry.pid || entry.shared.identity().process || entry.group_kill || entry.deferred_fatal;
-        for (auto word : entry.shared.pending_mask().words)
+        const SignalHold signal_hold;
+        for (const auto& entry : private_signal_actions)
         {
-            result.signal_owners += word != 0;
+            result.signal_owners +=
+                entry.pid || entry.shared.identity().process || entry.group_kill || entry.deferred_fatal;
+            for (auto word : entry.shared.pending_mask().words)
+            {
+                result.signal_owners += word != 0;
+            }
         }
-    }
-    for (usize i = 0; i < private_signal_queues.size(); ++i)
-    {
-        const auto& queue = private_signal_queues[i];
-        result.signal_owners += queue.identity().process != 0;
-        for (auto word : queue.pending_mask().words)
+        for (usize i = 0; i < private_signal_queues.size(); ++i)
         {
-            result.signal_owners += word != 0;
+            const auto& queue = private_signal_queues[i];
+            result.signal_owners += queue.identity().process != 0;
+            for (auto word : queue.pending_mask().words)
+            {
+                result.signal_owners += word != 0;
+            }
+            const auto& stack = private_signal_altstacks[i];
+            result.signal_owners += stack.base || stack.size || stack.flags != sched::SignalAltstack::disable;
         }
-        const auto& stack = private_signal_altstacks[i];
-        result.signal_owners += stack.base || stack.size || stack.flags != sched::SignalAltstack::disable;
-    }
-    for (const auto& entry : poll_signal_masks.records())
-    {
-        result.signal_waits += entry.phase != PollSignalMasks::Phase::none;
-    }
-    for (const auto& entry : signal_waits.records())
-    {
-        result.signal_waits += entry.phase != decltype(signal_waits)::Phase::none;
+        for (const auto& entry : poll_signal_masks.records())
+        {
+            result.signal_waits += entry.phase != PollSignalMasks::Phase::none;
+        }
+        for (const auto& entry : signal_waits.records())
+        {
+            result.signal_waits += entry.phase != decltype(signal_waits)::Phase::none;
+        }
     }
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
