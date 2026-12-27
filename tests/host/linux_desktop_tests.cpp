@@ -402,6 +402,33 @@ int main()
         }
     }
 
+    // Empty the first registration page with room still on the second.
+    {
+        sched::EpollObject object;
+        sched::EpollRegistration* watches{};
+        auto add = [&](i32 fd) { return object.add(&native::page_pool, watches, {writer, fd, D::epollout, 0}); };
+        for (i32 fd = 0; fd <= 32; ++fd)
+        {
+            CHECK(add(fd));
+        }
+        for (i32 fd = 0; fd < 32; ++fd)
+        {
+            object.remove(*object.find(writer, fd));
+        }
+        PagePressure pressure{0};
+        for (i32 fd = 33; fd < 64; ++fd)
+        {
+            CHECK(add(fd));
+        }
+        CHECK(add(64).code() == StatusCode::no_memory);
+        CHECK(object.count == 32 && watches->entry.fd == 63);
+        while (watches)
+        {
+            object.remove(*watches);
+        }
+        CHECK(!object.count);
+    }
+
     if constexpr (sched::max_process_fds == 1024)
     {
         const auto refs = kernel.scheduler().open_description(writer)->references;

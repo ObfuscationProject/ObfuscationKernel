@@ -141,64 +141,63 @@ struct EpollObject : private NonCopyable
 
     Status add(FilePages* pool, EpollRegistration*& reverse, EpollEntry entry)
     {
-        for (usize i = 0; i < pages.size(); ++i)
+        usize i = pages.size();
+        for (usize slot = 0; slot < pages.size(); ++slot)
         {
-            auto*& page = pages[i];
+            auto* page = pages[slot];
             if (!page)
             {
-                page = acquire_file_page<Page>(pool);
-                if (!page)
+                if (i == pages.size())
                 {
-                    return Status::no_memory("epoll page unavailable");
+                    i = slot;
                 }
-                page->pool = pool;
             }
-            if (!page->free)
+            else if (page->free && slot * width + std::countr_zero(page->free) < max_epoll_entries)
             {
-                continue;
-            }
-            const usize bit = std::countr_zero(page->free);
-            if (i * width + bit >= max_epoll_entries)
-            {
+                i = slot;
                 break;
             }
-            page->free &= page->free - 1;
-            auto& node = page->nodes[bit];
-            auto& chain = bucket(entry.description, entry.fd);
-            node = {
-                entry,
-                this,
-                reverse,
-                &reverse,
-                chain,
-                &chain,
-                static_cast<u16>(i * width + bit),
-                tail,
-                none,
-                ++sequence
-            };
-            if (chain)
-            {
-                chain->bucket = &node.collision;
-            }
-            if (reverse)
-            {
-                reverse->back = &node.reverse;
-            }
-            chain = reverse = &node;
-            if (tail == none)
-            {
-                head = node.index;
-            }
-            else
-            {
-                at(tail)->next = node.index;
-            }
-            tail = node.index;
-            ++count;
-            return {};
         }
-        return Status::no_space("epoll instance registration table is full");
+        if (i == pages.size())
+        {
+            return Status::no_space("epoll instance registration table is full");
+        }
+        auto*& page = pages[i];
+        if (!page)
+        {
+            page = acquire_file_page<Page>(pool);
+            if (!page)
+            {
+                return Status::no_memory("epoll page unavailable");
+            }
+            page->pool = pool;
+        }
+        const usize bit = std::countr_zero(page->free);
+        page->free &= page->free - 1;
+        auto& node = page->nodes[bit];
+        auto& chain = bucket(entry.description, entry.fd);
+        node =
+            {entry, this, reverse, &reverse, chain, &chain, static_cast<u16>(i * width + bit), tail, none, ++sequence};
+        if (chain)
+        {
+            chain->bucket = &node.collision;
+        }
+        if (reverse)
+        {
+            reverse->back = &node.reverse;
+        }
+        chain = reverse = &node;
+        if (tail == none)
+        {
+            head = node.index;
+        }
+        else
+        {
+            at(tail)->next = node.index;
+        }
+        tail = node.index;
+        ++count;
+        return {};
     }
 
     void remove(EpollRegistration& node)
