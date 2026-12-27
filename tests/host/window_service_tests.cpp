@@ -3958,7 +3958,7 @@ void greeter_reserve(Machine& machine)
         ModuleMapping mapping{};
         auto& operations = *client.file->operations;
         CHECK(operations.mmap(*client.file, client.call, {buffer.offset, buffer.length, 3, 1}, mapping) == 0);
-        CHECK(mapping.greeter == (i == 3) && !mapping.read_only);
+        CHECK(!mapping.service_picture && !mapping.read_only);
         operations.map_close(*client.file, mapping.object);
     }
     for (auto& client : clients)
@@ -4741,6 +4741,21 @@ void full_desktop(Machine& machine)
         CHECK(!support(OK_WINDOW_IOC_CREATE_WINDOW, layer));
     }
     CHECK(support(OK_WINDOW_IOC_CREATE_WINDOW, full) == -OK_ENOSPC);
+    auto* panel = static_cast<Connection*>(support.file->private_data)->windows;
+    auto protected_buffer = picture(panel->number, 800, 40);
+    protected_buffer.flags = OK_WINDOW_BUFFER_SERVICE;
+    CHECK(!support(OK_WINDOW_IOC_CREATE_BUFFER, protected_buffer));
+    ModuleMapping direct{}, duplicate{};
+    auto& ops = *support.file->operations;
+    CHECK(
+        !ops.mmap(*support.file, support.call, {protected_buffer.offset, 4096, 3, 1}, direct) && direct.service_picture
+    );
+    CHECK(
+        !ops.mmap(*support.file, support.call, {protected_buffer.offset, 4096, 3, 1}, duplicate)
+        && !duplicate.service_picture
+    );
+    ops.map_close(*support.file, direct.object);
+    ops.map_close(*support.file, duplicate.object);
     support.close();
 
     // Invisible windows keep their pictures but do not join the delivered frame.

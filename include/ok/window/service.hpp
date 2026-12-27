@@ -107,6 +107,7 @@ struct Buffer
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // Window, pending reply and mappings.
+    u32 mappings{};   // Direct program views and their copies.
     u32 desktop{};    // The number of the desktop it is charged to.
 };
 

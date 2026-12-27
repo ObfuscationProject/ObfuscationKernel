@@ -1207,7 +1207,7 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only = false,
     u32 uid = 0,
-    bool greeter = false
+    bool service_picture = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.

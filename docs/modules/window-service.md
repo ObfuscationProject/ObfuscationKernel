@@ -726,7 +726,7 @@ whole number and the connection. Picture and buffer numbers use values
 | Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | 220 ordinary opens system-wide including the compositor. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
 | Windows | 64 per connection, 128 per opening PID, 247 ordinary per desktop plus eight for its shell and one for its engine | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
-| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
+| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, 34 service picture mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
 GET_BUDGET returns a 20-byte snapshot. Compare width times height to
 max_pixels, the permanent limit per picture for two equal pictures with
@@ -786,10 +786,10 @@ ceiling, in either order. Each charge keeps its original class until refund,
 even after desktop destruction. A 64 × 48 picture
 uses three data pages and one table page. The reserve protects quota.
 Physical allocation, record allocation and the other admission limits
-can still prevent creation. Even when users fill all ordinary mapping slots,
-programs on the greeter desktop share eight slots for direct mappings of
-their own buffers. The node checks the desktop at mmap time, so this also
-works for a non-root greeter. Old mappings occupy their slots until released.
+can still prevent creation. The first direct mapping
+of a protected picture has a service slot even if ordinary mappings are
+full. Other mappings, including fork copies, use ordinary capacity.
+The eight greeter-specific slots are replaced by 34 for service pictures.
 
 NEXT_OPEN protects a service file even at the ordinary PID and UID
 limits. At saturation a root open is restricted to the manager.

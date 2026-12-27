@@ -1004,7 +1004,10 @@ public:
                 {
                     return result(buffer.status());
                 }
-                mapping = {buffer.value(), 0, false, connection.desktop->greeter};
+                auto& picture = *buffer.value();
+                const bool reserved = picture.service_instance && !picture.mappings;
+                ++picture.mappings;
+                mapping = {&picture, 0, false, reserved};
                 return 0;
             }
         }
@@ -1073,7 +1076,9 @@ public:
             ++static_cast<PictureView*>(object)->references;
             return;
         }
-        Service::duplicate_mapping(*static_cast<Buffer*>(object));
+        auto& picture = *static_cast<Buffer*>(object);
+        ++picture.mappings;
+        Service::duplicate_mapping(picture);
     }
 
     void map_close(ModuleFile& file, void* object) override
@@ -1086,7 +1091,9 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
-                service.unmap_buffer(*static_cast<Buffer*>(object), retired);
+                auto& picture = *static_cast<Buffer*>(object);
+                --picture.mappings;
+                service.unmap_buffer(picture, retired);
                 return Status::success();
             }
         ));

@@ -449,9 +449,9 @@ the module keeps a frame it answered until it zapped it or the object's last
   immediately and each removed area stays charged through its last pin.
   Two pools remain available when ordinary slots fill. The kernel window
   node's permanently read-only grants have 256 slots for compositor views,
-  enough for one full scene. The node marks direct mappings of a greeter
-  desktop's own buffers with `ModuleMapping::greeter`. These have eight
-  slots regardless of UID. Both reserves apply to mmap and MAP_FIXED.
+  enough for one full scene. The node marks the first direct mapping of a
+  protected service picture with `ModuleMapping::service_picture`. These
+  have 34 slots regardless of UID, two per shell and engine. Both reserves apply to mmap and MAP_FIXED.
   Further grants, split tails and fork copies use ordinary slots. Retained
   mappings still occupy their slots across restarts. All three pools
   share eight temporary slots for replacing whole areas in the same account.

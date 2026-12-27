@@ -367,7 +367,7 @@ void check_mapping_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     // The reserve follows the node's grant, even for MAP_FIXED.
     static sched::ProcessResources view;
     ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
-    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool greeter = false)
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool service_picture = false)
     {
         return native::native_mmap_module(
             view,
@@ -380,7 +380,7 @@ void check_mapping_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             hw::page_read,
             read_only,
             uid,
-            greeter
+            service_picture
         );
     };
     CHECK(!place(file.value(), true, false) && !place(&window, false, true));
