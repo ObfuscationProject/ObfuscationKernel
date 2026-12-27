@@ -938,7 +938,8 @@ public:
     Result<PathReference> resolve(
         const ResolveContext& context,
         std::string_view path,
-        FinalComponent policy = FinalComponent::follow
+        FinalComponent policy = FinalComponent::follow,
+        ModuleDevice* device = nullptr
     );
     Status create(
         const ResolveContext& context,
@@ -1224,7 +1225,8 @@ private:
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,
-        FinalComponent policy
+        FinalComponent policy,
+        ModuleDevice* device = nullptr
     );
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);

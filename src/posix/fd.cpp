@@ -157,13 +157,14 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     bool created = false;
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
+    fs::ModuleDevice walked{};
     auto open_node = [&]() -> Result<fs::PathReference>
     {
         // Another CPU can create the name after the lookup, and remove it again
         // before the next one. Bounded, should a provider contradict itself.
         for (usize attempt = 0;; ++attempt)
         {
-            auto existing = vfs_->resolve(context.value(), path, policy);
+            auto existing = vfs_->resolve(context.value(), path, policy, &walked);
             if (existing)
             {
                 if (exclusive)
@@ -212,9 +213,28 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
         return queried.status();
     }
     // An empty slot can acquire a module device during the metadata query.
-    if (node->module_device() != device || (device && !device.generation))
+    if (node->module_device() != device || walked != device || (device && !device.generation))
     {
         return Status::no_device("module node changed during open");
+    }
+    if (device)
+    {
+        // The slot could have changed between lookup and the first generation read.
+        auto again = vfs_->resolve(context.value(), path, policy);
+        if (!again)
+        {
+            return again.status().code() == StatusCode::not_found ? Status::no_device("module name withdrawn")
+                                                                  : again.status();
+        }
+        const bool same = again.value().handle() == resolved.value().handle();
+        if (auto status = again.value().release(); !status)
+        {
+            return status;
+        }
+        if (!same)
+        {
+            return Status::no_device("module name changed during open");
+        }
     }
     auto metadata = queried.value();
     if (metadata.type == fs::NodeType::socket)

@@ -203,7 +203,10 @@ I/O and cleanup errors end the operation.
 `openat` applies the same rule to device nodes whose slot is used again (ptys
 and module nodes): it takes the node's generation before the access check, and
 the open is refused when the slot has another one. For module nodes the
-answers on both sides of the metadata query must agree. A withdrawn module
+identity captured during the walk and both answers around the access
+metadata query must agree. A second walk checks the name after the first
+generation read. The table checks the generation under `module_files`
+when it opens the file. A withdrawn module
 slot has generation zero, which cannot be used for a checked open.
 
 **Named shared memory.** A retained RAM node keeps its backing handle

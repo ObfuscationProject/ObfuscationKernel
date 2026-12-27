@@ -3628,7 +3628,8 @@ Result<PathReference> VirtualFileSystem::parent_reference(PathHandle directory, 
 Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     const ResolveContext& context,
     std::string_view path,
-    FinalComponent policy
+    FinalComponent policy,
+    ModuleDevice* device
 )
 {
     if (path.empty())
@@ -3759,6 +3760,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         }
         auto* node = found.value();
         PathReference found_hold({node, current.mount_id});
+        if (final && device)
+        {
+            *device = node->module_device();
+        }
         auto metadata = node->query_metadata();
         if (!metadata)
         {
@@ -3869,7 +3874,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
 Result<PathReference> VirtualFileSystem::resolve(
     const ResolveContext& context,
     std::string_view path,
-    FinalComponent policy
+    FinalComponent policy,
+    ModuleDevice* device
 )
 {
     OperationGuard operation(*this);
@@ -3877,7 +3883,11 @@ Result<PathReference> VirtualFileSystem::resolve(
     {
         return operation.status();
     }
-    auto resolved = resolve_unlocked(context, path, policy);
+    if (device)
+    {
+        *device = {};
+    }
+    auto resolved = resolve_unlocked(context, path, policy, device);
     if (!resolved)
     {
         return resolved.status();

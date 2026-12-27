@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 #include <vector>
 using namespace ok;
 #define CHECK(x)                                                                                                       \
@@ -614,7 +615,9 @@ struct ChangingNode final : fs::Node
 {
     fs::NodeType type{fs::NodeType::directory};
     ChangingNode* child{};
+    ChangingNode* next_child{}; // Takes the name as the next lookup returns.
     bool present{true};
+    void (*after_lookup)(){};
     usize vanish{}, creations{};
     std::optional<u16> device{};
     mutable usize withdrawals_left{};
@@ -663,7 +666,21 @@ struct ChangingNode final : fs::Node
 
     fs::Node* lookup(std::string_view name) override
     {
-        return name == "name" && present ? child : nullptr;
+        if (name != "name" || !present)
+        {
+            return nullptr;
+        }
+        if (after_lookup)
+        {
+            present = false;
+            after_lookup();
+        }
+        auto* found = child;
+        if (next_child)
+        {
+            child = std::exchange(next_child, nullptr);
+        }
+        return found;
     }
 
     // The name appears before each creation, and is gone before the next lookup
@@ -790,6 +807,45 @@ void open_uses_the_checked_name()
     file.identify_withdrawn = true;
     CHECK(service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR).status().code() == StatusCode::no_device);
     CHECK(!file.withdrawals_left && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
+
+    // Reuse after the walk found the slot, before open asks for its identity.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    file.queries_left = 1;
+    file.after_queries = []
+    {
+        withdraw_device();
+        auto& modules = fs::kernel_module_files;
+        other_region = modules.register_region(0, 201, 0, 1, "other", other_device, nullptr).value();
+        CHECK(modules.add_node(0, other_region, 0, "different", 0666));
+    };
+    const auto renamed = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(table.find_node(-1, "different") == slot && !table.find_node(-1, "name"));
+    CHECK(renamed.status().code() == StatusCode::no_device);
+    CHECK(checked_device.opens == 1 && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
+
+    // The lookup itself can return a slot that has already changed hands.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    CHECK(vfs.create({}, "/alias", fs::NodeType::symlink, 0777, 0, 0, "/tmp/name"));
+    fd = service.openat(posix::at_FDCWD, "/alias", posix::o_RDWR);
+    CHECK(fd && checked_device.opens == 2 && service.close(fd.value()));
+    root.after_lookup = file.after_queries;
+    CHECK(service.openat(posix::at_FDCWD, "/alias", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(table.find_node(-1, "different") == slot && !root.present);
+    CHECK(checked_device.opens == 2 && other_device.opens == 0 && table.statistics().files == 0);
+
+    // The name leads to another node after the walk; the slot now answers for its next user.
+    ChangingNode successor;
+    successor.type = fs::NodeType::device;
+    successor.device = slot;
+    root.after_lookup = nullptr;
+    root.present = true;
+    root.next_child = &successor;
+    CHECK(service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(root.child == &successor && other_device.opens == 0 && table.statistics().files == 0);
     CHECK(table.unregister_region(0, other_region));
 }
 
