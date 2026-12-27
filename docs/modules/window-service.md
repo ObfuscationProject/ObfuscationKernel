@@ -774,8 +774,10 @@ process, start the new one. The compositor drops its view with its next
 scene. If CREATE_BUFFER still gives ENOSPC, wait a few milliseconds and try
 again, or start with what service_pixels allows.
 
-CREATE_DESKTOP and SET_SCREEN fail with ENOSPC if the new shares do not fit.
-Before the first SET_SCREEN the shares are empty.
+CREATE_DESKTOP fails with ENOSPC if the new shares do not fit. SET_SCREEN
+describes what the display already shows, so it never fails for memory. If
+larger shares do not fit then, ordinary programs get nothing more until they
+have given enough back. Before the first SET_SCREEN the shares are empty.
 
 At 1024 × 768 an output is 768 data pages plus two tables on 64-bit
 profiles, one on 32-bit profiles. With 64 MiB of managed RAM and 64-bit

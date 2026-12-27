@@ -2415,13 +2415,7 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     }
     const bool resized = screen_.width != request.width || screen_.height != request.height;
     const bool first = !screen_.width;
-    const auto before = screen_;
     screen_ = request;
-    if (!space().fits)
-    {
-        screen_ = before;
-        return Status::no_space("screen service pictures");
-    }
     scene_changed();
     if (first)
     {

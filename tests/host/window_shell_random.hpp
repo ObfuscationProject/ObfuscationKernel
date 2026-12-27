@@ -762,6 +762,9 @@ void random_recovery(Machine& machine, u32 seed)
     auto next = sized<ok_window_desktop>();
     next.uid = 1500;
     CHECK((*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, next) == -OK_ENOSPC);
+    // The screen changes all the same, and changes back.
+    auto larger = Desk::screen(1024, 600);
+    CHECK(!compositor(OK_WINDOW_IOC_SET_SCREEN, larger) && !compositor(OK_WINDOW_IOC_SET_SCREEN, screen));
     std::vector<u32> tickets;
     for (u32 i = 0; i < user::module_mapping_capacity; ++i)
     {

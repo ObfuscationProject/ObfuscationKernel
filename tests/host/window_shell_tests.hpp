@@ -1511,6 +1511,7 @@ void protected_pictures()
         return desk.buffer(connection, request);
     };
     CHECK(code(claim(desk.program, desk.field.window, 1).status()) == StatusCode::permission);
+    const auto held = s.pages();
     desk.fill(desk.other);
     CHECK(!room(shell).available_pixels && s.pages() >= 4095);
 
@@ -1545,6 +1546,13 @@ void protected_pictures()
     desk.unmap(*old);
     CHECK(claim(shell, options.window, 383));
     CHECK(s.pages() == full + cost(768));
+
+    // The screen is what it is. The shares grow as programs give memory back.
+    CHECK(s.set_screen(desk.compositor, Desk::screen(1920, 1080)) && desk.output().width == 1920);
+    CHECK(!room(desk.program).available_pixels);
+    desk.close(desk.other);
+    desk.other = {};
+    CHECK(room(desk.program).available_pixels && s.pages() < full && s.pages() > held);
     desk.finish_typing();
 }
 
