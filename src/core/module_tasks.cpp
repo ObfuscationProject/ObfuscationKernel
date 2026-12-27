@@ -404,6 +404,19 @@ void smp::call_rcu(RcuHead& head, void (*function)(RcuHead*))
     rcu.call_rcu(head, function);
 }
 
+#if defined(OK_RAM_DIRECTORY_INDEX)
+namespace smp
+{
+bool rcu_reader_available()
+{
+    const auto& cpu = rcu_state.local();
+    const auto id = RcuPlatform::cpu();
+    return !cpu.callback && (id == 0 || cpu.joined) && rcu_state.active() && !(cpu_mode(id) & cpu_mode_top_half)
+           && cpu.nesting.load(std::memory_order_relaxed) != ~u32{0};
+}
+} // namespace smp
+#endif
+
 smp::CpuId smp::rcu_guard_enter(const char* site)
 {
     if (!rcu.read_lock(diagnostic_site(site, __func__)))
@@ -952,6 +965,18 @@ void smp_emit_number(u64 value)
     }
 }
 } // namespace
+
+#if defined(OK_LOCK_DEBUG) && defined(OK_ARCH_SMP_START)
+u64 take_longest_period_ns()
+{
+    return rcu.take_longest_period_ns();
+}
+
+Status stress_barrier(u64 timeout_ns)
+{
+    return tasks_instance.rcu_barrier(timeout_ns);
+}
+#endif
 
 // After secondary bring-up (debug SMP boots): a grace period that every
 // online CPU passes (the secondaries idle in their loops, an extended

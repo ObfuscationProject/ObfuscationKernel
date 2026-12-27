@@ -9,7 +9,8 @@ hooks, including for guard checks, checkpoints and the boot idle path.
 Only standalone models and isolated execution probes can omit the service.
 
 RCU protects the lifetime of objects reached through replaceable pointers.
-No kernel lookup table has been converted. A hosted model can give
+[Retained RAM directory lookup](filesystem.md#retained-ram-lookup) uses
+this domain when immutable indexes are enabled. A hosted model can give
 `BasicRcu` its own platform and `RcuState`.
 
 ## Readers
@@ -81,6 +82,23 @@ Retry outside the locked operation after releasing locks needed by other
 participants or callbacks. The task service supplies cooperative waits and
 wakeups. Native modules use the existing
 [context-checked exports](module-services.md#rcu) and the same head layout.
+
+### Bounded kernel storage
+
+`src/smp/rcu_pool.hpp` reserves a fixed slot with an intrusive head and
+charges its full size, including padding, before publication. An abandoned
+reservation rolls back. A published object keeps the charge through removal
+and callback execution until the callback returns its slot. This conservative
+limit covers live and deferred objects together. The pool must outlive its
+callbacks. The writer clears the old root before enqueue and can leave it
+empty on refusal, using the locked lookup. No wait or further reservation
+is needed to discard a cache. Module-owned heads use their existing path.
+
+At 75% of the usable slot capacity (bounded by both slot count and byte
+limit), optional reservations decline without taking the pool lock.
+Builders recheck the charge under the lock. Reclamation and abandoned
+reservations reopen admission below the threshold. This is local pressure
+control. Accelerated grace periods and additional CPU kicks are deferred.
 
 ## How a period ends
 
@@ -203,6 +221,18 @@ checks x86 reset and assembly ordering and exercises the x86 classifier
 and fatal stubs with synthetic frames. Actual trap entry, idle wake, CPU
 parking and restart, the module fixture and the SMP grace period require
 guest qualification.
+
+The debug SMP test point uses a 64-object pool. Every CPU checks the
+published sequence inside a reader. CPU 0 replaces it, checks FIFO callback order,
+poisons each retired sequence with zero and checks a timed barrier before
+reuse. The single-CPU loop runs for 1.6 seconds. On a multi-CPU boot one
+secondary parks and rejoins with work outstanding after 800 ms.
+A fresh 800 ms publication window starts on
+restart, even if hotplug ran past the original 1.6 seconds. All CPUs
+must observe replacements before and after the cycle. The final barrier
+covers removal of the last pointer. `OK_SMP_RCU_STRESS` reports periods,
+callbacks and the maximum time from sampling to completion in microseconds
+(rounded up), including the hotplug interval. Normal barriers remain untimed.
 
 ## What can keep its current ownership
 

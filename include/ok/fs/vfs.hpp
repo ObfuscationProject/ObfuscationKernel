@@ -18,6 +18,7 @@
 #include "ok/user/user.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -494,6 +495,7 @@ struct ResolveContext
     PathHandle start{};
     Credentials credentials{};
     bool check_search{false};
+    bool for_change{false};
 };
 
 enum class FinalComponent : u8
@@ -648,6 +650,8 @@ struct OwnedMountExpectation
     VfsMountHandle covered_mount{};
 };
 
+struct RamDirectoryIndex;
+
 class RamNode final : public Node
 {
 public:
@@ -719,11 +723,15 @@ public:
 
 private:
     friend class VirtualFileSystem;
+    friend struct RamDirectoryIndex;
+    Status retain_locked();
     [[nodiscard]] bool reusable() const;
     Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
+    template <bool Changing>
+    Result<Node*> lookup_retained(std::string_view child, bool final = true);
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
@@ -762,6 +770,10 @@ private:
     Child* last_child_{nullptr};
     usize child_count_{0};
     mutable smp::SpinLock lock_{};
+    static constexpr u8 initial_index_threshold = 8;
+    u8 index_hits_{};
+    u8 index_threshold_{initial_index_threshold};
+    std::atomic<RamDirectoryIndex*> index_{};
 };
 
 class VirtualFileSystem final
@@ -1107,6 +1119,7 @@ private:
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
+    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, bool final = true);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,
@@ -1165,8 +1178,8 @@ private:
     // The vfs_namespace gate: mounts_ and mount crossing (spec 2, rank 14).
     mutable smp::SharedGate<smp::LockRank::vfs_namespace> namespace_{};
     // The RAM filesystems' topology (RamNode parent_ and entry lists;
-    // create, unlink, rename and link), taken by every lookup step that
-    // retains a child. One lock for every RAM tree of this VFS.
+    // create, unlink, rename and link) and locked lookup fallback.
+    // One lock for every RAM tree of this VFS.
     mutable smp::RankedSpinLock<smp::LockRank::ram_topology> ram_topology_{};
     // The RAM node and file-buffer pools (an unranked leaf).
     mutable smp::SpinLock ram_pool_{};

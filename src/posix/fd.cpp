@@ -179,6 +179,7 @@ Result<Fd> PosixService::openat_limited(
     bool created = false;
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
+    context.value().for_change = (flags & o_CREAT) != 0;
     auto open_node = [&]() -> Result<fs::PathReference>
     {
         auto existing = vfs_->resolve(context.value(), path, policy);

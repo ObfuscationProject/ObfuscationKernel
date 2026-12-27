@@ -1,6 +1,7 @@
 // Include the defining unit for counter exhaustion and membership injection.
 #include "../../src/core/module_tasks.cpp"
 #include "../../src/smp/rcu_lifecycle.hpp"
+#include "../kernel/points/rcu_stress.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/resources.hpp"
 #include "rcu_trap.hpp"
@@ -45,6 +46,34 @@ void setup_local(ok::smp::CpuId) noexcept
 
 namespace
 {
+void stress_checks()
+{
+    namespace stress = ok::test::rcu_stress;
+    stress::PublicationWindow single{0, false};
+    assert(!single.restart_due(800'000'000) && !single.finished(1'599'999'999, 64));
+    assert(single.finished(1'600'000'000, 64));
+    stress::PublicationWindow multi{0, true};
+    assert(!multi.restart_due(799'999'999) && multi.restart_due(800'000'000));
+    multi.restarted(1'650'000'000, 64);
+    assert(!multi.restart_due(2'450'000'000));
+    assert(!multi.finished(1'650'000'001, 64) && !multi.finished(2'449'999'999, 127));
+    assert(!multi.finished(2'450'000'000, 64) && multi.finished(2'450'000'000, 127));
+    auto& version = stress::pool.front();
+    version.sequence.store(1);
+    rcu_publish(stress::root, &version);
+    stress::start(1);
+    assert(stress::read(0) && stress::covered(1, 1) && !stress::covered(3, 1));
+    assert(!stress::failed.load());
+    // Deliberately poison a still-published version.
+    stress::poison(&version.head);
+    assert(!stress::failed.load() && stress::read(0) && stress::failed.exchange(false));
+    version.sequence.store(3);
+    stress::poison(&version.head);
+    assert(stress::failed.load() && stress::callbacks == 2);
+    stress::start(0);
+    rcu_publish(stress::root, nullptr);
+}
+
 void check_reader()
 {
     assert(rcu_state.cpus[1].nesting == 1 && !rcu_state.cpus[0].nesting);
@@ -368,6 +397,7 @@ void exhaustion()
 
 int main()
 {
+    stress_checks();
     mixed_clients();
     const BklGuard guard;
     submissions();

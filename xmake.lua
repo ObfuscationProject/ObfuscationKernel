@@ -40,6 +40,12 @@ option("kernel_gui")
     set_description("Enable the normal-mode kernel GUI desktop")
 option_end()
 
+option("ram_directory_index")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use immutable RAM directory indexes for retained lookup")
+option_end()
+
 option("smp_unlocked")
     set_default(true)
     set_showmenu(true)
@@ -350,6 +356,9 @@ target("okernel")
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_ok_kernel_sources(false)
+    if has_config("ram_directory_index") then
+        add_defines("OK_RAM_DIRECTORY_INDEX")
+    end
     add_includedirs("include", {public = true})
     add_cxxflags(
         "-ffreestanding",

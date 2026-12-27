@@ -473,6 +473,27 @@ Status test_filesystem(TestPointRunner& runner)
     {
         return status;
     }
+    // Exercise publication and invalidation on the boot CPU before SMP startup.
+    for (usize i = 0; i < 12; ++i)
+    {
+        auto info = vfs.stat("/tmp/debug.txt");
+        if (!info || info.value().size != text.size())
+        {
+            return Status::fault("warm RAM stat failed");
+        }
+    }
+    if (auto status = runner.check(
+            "fs",
+            "ram-directory-rename",
+            vfs.rename("/tmp/debug.txt", "/tmp/moved")
+                && vfs.stat("/tmp/debug.txt").status().code() == StatusCode::not_found && vfs.stat("/tmp/moved")
+                && vfs.unlink("/tmp/moved"),
+            "RAM lookup after rename failed"
+        );
+        !status)
+    {
+        return status;
+    }
     return runner.check_status(
         "boot-archive-directory",
         "exact-root-metadata-model",

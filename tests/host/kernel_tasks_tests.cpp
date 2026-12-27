@@ -710,6 +710,8 @@ void rcu()
     const u64 periods = domain.grace_periods();
     domain.call_rcu(head, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
     CHECK(domain.pending_callbacks(4) == 1);
+    CHECK(tasks.rcu_barrier(0).code() == StatusCode::would_block);
+    CHECK(callbacks.load() == 0);
     CHECK(tasks.rcu_barrier());
     CHECK(callbacks.load() == 1 && domain.pending_callbacks(4) == 0 && domain.grace_periods() > periods);
     // synchronize_rcu from a task and from outside.

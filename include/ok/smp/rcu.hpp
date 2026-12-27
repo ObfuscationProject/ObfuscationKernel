@@ -267,6 +267,13 @@ public:
             RcuGuard guard(rcu_lock_);
             if (rcu_active_ && period_passed_locked())
             {
+#if defined(OK_LOCK_DEBUG)
+                const auto end = Platform::now_ns();
+                if (end >= started_ && end - started_ > longest_)
+                {
+                    longest_ = end - started_;
+                }
+#endif
                 rcu_active_ = false;
                 ++rcu_completed_;
                 completed = true;
@@ -334,6 +341,16 @@ public:
 #endif
         return completed;
     }
+
+#if defined(OK_LOCK_DEBUG)
+    u64 take_longest_period_ns()
+    {
+        RcuGuard guard(rcu_lock_);
+        const auto result = longest_;
+        longest_ = 0;
+        return result;
+    }
+#endif
 
     [[nodiscard]] u64 grace_periods() const
     {
@@ -471,7 +488,7 @@ private:
     u32 participants_{1};
     u32 waiting_{};
 #if defined(OK_LOCK_DEBUG)
-    u64 started_{}, warning_after_{};
+    u64 started_{}, warning_after_{}, longest_{};
 #endif
     bool rcu_active_{false};
     u64 rcu_completed_{0};
