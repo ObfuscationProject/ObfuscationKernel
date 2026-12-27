@@ -56,7 +56,8 @@ Reap polls for progress even without an IRQ and returns at most six records.
 A consumed record names the exact token and one full period. Tag terminal
 events with the current epoch and zero frames. Check all queues before
 returning. Include pending loss and XRUN in this batch even when full,
-giving loss priority. A transport failure can also fail reap directly.
+giving loss priority. Current-epoch loss retires even an idle output. Fail
+reap directly for transport failure if the current epoch is unknown.
 The service accounts unique consumption across the entire batch before
 resolving loss or malformed records, then XRUN, then queue exhaustion.
 IRQ handlers synchronize with the driver independently, harvest bounded

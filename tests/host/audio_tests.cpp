@@ -297,6 +297,35 @@ void terminal_batches()
     }
 }
 
+void idle_loss()
+{
+    for (unsigned phase = 0; phase < 4; ++phase)
+    {
+        Fixture f;
+        if (phase == 0)
+        {
+            assert(f.s.release(f.owner));
+        }
+        if (phase == 2)
+        {
+            assert(f.s.configure(f.owner, playback_format));
+        }
+        if (phase == 3)
+        {
+            f.run();
+            assert(f.device.post({f.device.tokens[0], 0, Outcome::underrun}) && f.s.service());
+        }
+        const auto epoch = f.s.epoch();
+        assert(f.device.post({{epoch - 1, 0}, 0, Outcome::lost}) && f.s.service() && f.s.present());
+        assert(f.device.post({{epoch, 0}, 0, Outcome::lost}) && !f.s.service());
+        assert(f.s.state() == State::lost && !f.s.admitted() && !f.s.offer(&f, 7, 1) && f.device.resets == 1);
+    }
+    Fake device;
+    Service s;
+    assert(s.attach(device, "idle") && device.post({{}, 0, Outcome::lost}));
+    assert(!s.service() && !s.present() && !s.change_session(1, true));
+}
+
 void failures()
 {
     for (unsigned i = 0; i < 8; ++i)
@@ -551,6 +580,7 @@ int main()
     stop_position();
     terminal_xrun();
     terminal_batches();
+    idle_loss();
     failures();
     publication_boundary();
     random_model();

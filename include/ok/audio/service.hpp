@@ -406,7 +406,16 @@ public:
         for (u32 i = 0; i < count.value(); ++i)
         {
             const auto& record = batch[i];
-            if (record.token.epoch != epoch_ || !streaming())
+            if (record.token.epoch != epoch_)
+            {
+                continue;
+            }
+            if (record.outcome == Outcome::lost)
+            {
+                lost = true;
+                continue;
+            }
+            if (!streaming())
             {
                 continue;
             }
