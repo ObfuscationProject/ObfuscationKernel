@@ -22,6 +22,27 @@ SharedNativeCapture<lu::configured_native_profile()> shared_capture{entry_stacks
 #if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
 memory::TaskRuns stack_runs;
 
+Status trim_wait_pages()
+{
+    Status result{};
+    const auto trim = [&](auto& pool)
+    {
+        if (auto status = pool.trim_empty_pages(); !status && result)
+        {
+            result = status;
+        }
+    };
+    trim(poll_objects);
+    trim(futex_objects);
+    trim(pipe_read_objects);
+    trim(pipe_write_objects);
+    trim(pty_wait_objects);
+    trim(child_wait_objects);
+    trim(native_udp_receive_objects);
+    trim(linux_udp_receive_objects);
+    return result;
+}
+
 void process_columns(auto visit)
 {
     visit(file_io::requests.rows);
@@ -76,6 +97,7 @@ Status start_stacks(Kernel& kernel)
     {
         return status;
     }
+    stack_runs.set_trim(trim_wait_pages);
     lease_fields([](auto& field) { field.bind(entry_stacks.fields()); });
     lease_indexes([](auto& field) { field.bind(entry_stacks.indexes()); });
     return entry_stacks.activate_runs(
@@ -118,7 +140,8 @@ Status bind_process_columns(Kernel& kernel)
             construct_timer_fields(base);
 #endif
             return {};
-        }
+        },
+        trim_wait_pages
     );
     return {};
 }

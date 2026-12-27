@@ -1027,9 +1027,10 @@ public:
 
     using PrepareFields = Status (*)(uptr, usize);
 
-    void set_process_fields(PrepareFields prepare)
+    void set_process_fields(PrepareFields prepare, memory::TaskRuns::Trim trim = nullptr)
     {
         prepare_fields_ = prepare;
+        process_runs_.set_trim(trim);
     }
 
 protected:

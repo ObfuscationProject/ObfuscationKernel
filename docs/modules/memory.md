@@ -138,8 +138,14 @@ In kernel builds its page pool draws from the kernel allocator; hosted model
 builds keep a host-backed arena. The firmware pool may use free frames
 beyond the object reserve while the user quota stays fixed. Wait objects,
 their leases and generation numbers share demand-allocated pages. Each
-pool keeps only a pointer index and accounting when empty. Its hardware mappings and acceptance tests are
-distinct from the software VM models.
+pool keeps only a pointer index and accounting when empty. Hardware
+mappings and acceptance tests are distinct from the software VM models.
+
+Contiguous frame searches start after the previous run and wrap once.
+They can use a freed run across the hint, never across a range boundary.
+On allocation pressure the native process and entry-stack providers drop
+the frame lock, trim empty wait pages and retry once. Live allocations
+stay put. Fragmentation can still prevent a sufficiently long run.
 
 ## Locks and user-access windows
 

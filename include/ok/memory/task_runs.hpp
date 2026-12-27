@@ -8,6 +8,13 @@ namespace ok::memory
 class TaskRuns
 {
 public:
+    using Trim = Status (*)();
+
+    void set_trim(Trim trim)
+    {
+        trim_ = trim;
+    }
+
     Status bind(FrameAllocator& frames, usize limit, usize reserve = 32)
     {
         if (frames_ || frames.page_size() != 4096 || !limit)
@@ -29,7 +36,16 @@ public:
         {
             return Status::not_initialized("task storage unavailable");
         }
-        const auto run = frames_->allocate_contiguous(count, pages_, alignment, reserve_);
+        auto run = frames_->allocate_contiguous(count, pages_, alignment, reserve_);
+        if (!run && run.status().code() == StatusCode::no_memory && trim_)
+        {
+            // Never take an object pool lock under the frame lock.
+            if (auto status = trim_(); !status)
+            {
+                return status;
+            }
+            run = frames_->allocate_contiguous(count, pages_, alignment, reserve_);
+        }
         if (!run)
         {
             return run.status();
@@ -58,6 +74,7 @@ public:
     }
 
 private:
+    Trim trim_{};
     FrameAllocator* frames_{};
     ChargeAccount pages_{};
     usize reserve_{};

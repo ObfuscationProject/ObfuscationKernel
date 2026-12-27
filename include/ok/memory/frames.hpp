@@ -108,7 +108,7 @@ public:
     Status initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata);
     Result<PhysicalFrame> allocate();
     Result<PhysicalFrame> allocate(ChargeAccount& account);
-    // Physically contiguous frames inside one range. Returns the lowest; the
+    // Next-fit contiguous frames inside one range. Returns the run head; the
     // others are the next indices (handle_at). Release them together. A
     // nonzero power-of-two `alignment` also aligns the first frame's address.
     Result<PhysicalFrame> allocate_contiguous(
@@ -183,7 +183,7 @@ private:
     usize page_size_{4096};
     usize frame_count_{0};
     std::atomic<usize> used_count_{0};
-    usize next_free_hint_{0};
+    usize next_free_hint_{0}, next_run_{};
     u64 next_generation_{1};
     std::span<u64> bitmap_{};
     std::span<PageDescriptor> descriptors_{};

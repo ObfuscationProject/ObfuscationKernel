@@ -18,6 +18,19 @@ int main()
     CHECK(native::start_stacks(kernel));
     native::runtime_kernel = &kernel;
     CHECK(frames.free_frames() == count);
+    CHECK(native::page_pool.activate(frames, native::NativePagePool::Source::qualified_firmware, 64, 0, true));
+    std::array<memory::ObjectHandle, 64> empty{};
+    for (auto& handle : empty)
+    {
+        const auto object = native::poll_objects.create();
+        CHECK(object);
+        handle = object.value();
+    }
+    for (auto handle : empty)
+    {
+        CHECK(native::poll_objects.destroy(handle));
+    }
+    CHECK(native::page_pool.object_count());
     std::array<sched::ProcessId, sched::max_processes> owners{};
     usize admitted = 0;
     for (;;)
@@ -47,6 +60,7 @@ int main()
     }
     CHECK(admitted > 64 && admitted < owners.size() && frames.free_frames() >= 32);
     CHECK(scheduler.process_count() == admitted);
+    CHECK(!native::page_pool.object_count());
     auto indexed = [] { return native::scan_table(native::poll_waits, false).size(); };
     CHECK(indexed() == admitted);
     auto* last = scheduler.find(owners[admitted - 1]);
