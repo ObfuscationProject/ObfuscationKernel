@@ -267,6 +267,20 @@ void owner_and_waiter(const Bytes& image)
     wait_for(disk.held);
     CHECK(reentry_busy.load());
     CHECK(owner_depth.load() == (smp::lock_debug_enabled ? 1u : 0u));
+    std::atomic<bool> reported{};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(5);
+            static_cast<void>(fs->durable_report());
+            reported = true;
+        }
+    );
+    while (!(smp::cpu_mode(5) & smp::cpu_mode_spinning))
+    {
+        CHECK(!reported.load());
+        std::this_thread::yield();
+    }
     std::atomic<bool> served{false};
     std::thread waiter(
         [&]
@@ -285,6 +299,8 @@ void owner_and_waiter(const Bytes& image)
     disk.go = true;
     owner.join();
     waiter.join();
+    reader.join();
+    CHECK(reported.load());
     CHECK(served.load() && smp::cpu_mode(3) == 0 && smp::cpu_mode(4) == 0);
     CHECK(smp::lock_debug_depth(3) == 0 && smp::lock_debug_depth(4) == 0);
     CHECK(gate_open(*fs) && !disk.overlap.load());

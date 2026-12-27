@@ -773,7 +773,7 @@ private:
     // The operation gate (rank fs_provider): one operation at a time across
     // CPUs. Opened by its holder with identity_lock_ held, after it drained
     // the detached nodes; a release that finds it held leaves them to it.
-    smp::ServingGate<smp::LockRank::fs_provider> gate_{};
+    mutable smp::ServingGate<smp::LockRank::fs_provider> gate_{};
 };
 
 // Pure candidate qualification for the existing plain, nonjournalled subset.

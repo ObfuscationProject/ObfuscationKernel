@@ -13,6 +13,42 @@
 
 namespace
 {
+// A request owns its queue until completion. Only final preflight may inspect it.
+struct Request
+{
+    smp::ServingGate<smp::LockRank::block_request> gate;
+    usize available{}, used{};
+
+    template <class Probe>
+    void during(Probe probe)
+    {
+        std::atomic<bool> started{}, done{};
+        std::thread writer(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                CHECK(gate.enter());
+                ++available;
+                started.store(true, std::memory_order_relaxed);
+                while (!done.load(std::memory_order_relaxed))
+                {
+                    std::this_thread::yield();
+                }
+                ++used;
+                gate.leave();
+            }
+        );
+        while (!started.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        probe();
+        done = true;
+        writer.join();
+    }
+};
+
+Request block;
 Status storage_status{};
 usize storage_preflights{}, storage_seals{};
 SystemPowerAction sealed_action{};
@@ -293,7 +329,8 @@ void preflight(Kernel& kernel)
         unchanged(kernel, storage_preflights);
     }
     storage_status = {};
-    CHECK(prepare(kernel) == 1 && storage_preflights == 4);
+    block.during([&] { CHECK(prepare(kernel) == 1); });
+    CHECK(storage_preflights == 4);
     CHECK(!native_shutdown_pending());
 }
 
@@ -979,11 +1016,17 @@ extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService& service)
     return {};
 }
 
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
+extern "C" ok::Status ok_shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
     ++storage_preflights;
     return storage_status;
+}
+
+extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem& vfs, ok::SystemPowerAction action)
+{
+    CHECK(block.available == block.used);
+    return ok_shutdown_storage_capability(vfs, action);
 }
 
 extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier& barrier)

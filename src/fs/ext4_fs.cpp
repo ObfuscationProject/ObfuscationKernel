@@ -967,13 +967,33 @@ Status Ext4FileSystem::freeze_clean()
 
 Ext4DurableReport Ext4FileSystem::durable_report() const
 {
-    smp::ScopedSpinLock guard(identity_lock_);
-    auto report = report_;
-    report.next_sequence = journal_.sequence;
-    report.write_back = cache_memory_ != nullptr;
-    report.staged_blocks = static_cast<u32>(transaction_count_);
-    report.cached_pages = static_cast<u32>(cache_account_.used());
-    return report;
+    for (;;)
+    {
+        {
+            // Never let a last release delegate orphan cleanup to a reader.
+            smp::ScopedSpinLock guard(identity_lock_);
+            const bool nested = gate_.owned_by_current_cpu();
+            if (nested || gate_.try_enter())
+            {
+                auto report = report_;
+                report.next_sequence = journal_.sequence;
+                report.write_back = cache_memory_ != nullptr;
+                report.staged_blocks = static_cast<u32>(transaction_count_);
+                report.cached_pages = static_cast<u32>(cache_account_.used());
+                if (!nested)
+                {
+                    gate_.leave();
+                }
+                return report;
+            }
+        }
+        const smp::SpinningScope spinning;
+        while (gate_.held())
+        {
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+    }
 }
 
 Status Ext4FileSystem::commit_due(u64 now_ns)

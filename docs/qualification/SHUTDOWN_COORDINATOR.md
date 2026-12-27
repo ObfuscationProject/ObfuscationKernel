@@ -52,6 +52,14 @@ clean platform action.
 
 ## Mount admission
 
+ObfuscationOS must supply `ok_shutdown_storage_capability` alongside
+`ok_shutdown_storage_preflight` and `ok_shutdown_storage_seal`. Missing
+hooks refuse PREPARE. The capability hook checks stable boot ownership,
+durable-root support and transport capabilities while writes continue.
+Use the filesystem and block request gates for any mutable snapshots.
+Leave namespace and queue idleness to the full preflight after the step
+drain, which must repeat the ownership and capability checks.
+
 `VirtualFileSystem::preflight_owned_mounts` compares the complete attached mount
 inventory against exact issued handles, paths, provider/RAM kinds and covered
 parent handles. It rejects active namespace operations, unknown or borrowed

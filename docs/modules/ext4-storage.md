@@ -86,6 +86,9 @@ waits for the gate, marked SPINNING, and then makes its identity checks. The
 hold is recorded at lock rank `fs_provider`, below the description position
 lock. A last release of an unlinked inode runs the drain inline only when the
 gate is free; otherwise the current owner drains it when it finishes.
+`durable_report()` also waits for this gate to read batch and page counts.
+It holds the identity lock across the snapshot and gate release so a last
+release cannot leave orphan cleanup for the reader.
 `Ext4Node::concurrent_io()` reports this self-serialization; journalled mounted
 metadata, RAM, devfs, simplefs and FAT nodes do not claim it.
 
