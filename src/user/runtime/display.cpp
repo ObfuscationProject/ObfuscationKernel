@@ -370,8 +370,7 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
     {
         return;
     }
-    if (!all && !node_readable(seat.holder(), node, serviced_ns)
-        && !(seat.revoked() && node_readable(seat.revoked(), node, serviced_ns)))
+    if (!all && !node_readable(seat.holder(), node, serviced_ns))
     {
         return;
     }
@@ -384,8 +383,19 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
     scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
 }
 
-void wake_nodes(Kernel& kernel, bool all)
+void wake_nodes(Kernel& kernel)
 {
+    // Retirement and read-side revocation can end a lease between passes.
+    static constinit display::SeatPid last_holder{};
+    static constinit u64 last_generation{};
+    const auto& seat = display::seat();
+    const bool all = last_holder != seat.holder() || last_generation != seat.generation();
+    if (!all && !seat.holder())
+    {
+        return;
+    }
+    last_holder = seat.holder();
+    last_generation = seat.generation();
     for (u32 index = 0; index < display::max_scanouts; ++index)
     {
         wake_node(kernel, {fs::DisplayNodeKind::display, index}, all);
@@ -427,14 +437,14 @@ bool display_service(Kernel& kernel, u64 now)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
-    const auto revoked = seat.service(now);
+    seat.service(now);
     serviced_ns = now;
     report_revocation(seat.take_revocation());
-    wake_nodes(kernel, revoked != 0);
+    wake_nodes(kernel);
     // A lease holder's readers wait for input from polled controllers
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
     // its pass going while one is held.
-    const bool due = seat.holder() != 0 || seat.revoked() != 0;
+    const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
     return due;
 }
@@ -503,12 +513,12 @@ bool display_ioctl(
         case fs::DisplayNodeKind::seat:
             // A lease change makes every node of the former holder ready (POLLERR).
             result = seat_control(kernel, process, a[1], a[2]);
-            wake_nodes(kernel, true);
+            wake_nodes(kernel);
             return true;
         case fs::DisplayNodeKind::display:
             // A mode change queues its event now.
             result = display_control(kernel, process, target.node.index, a[1], a[2], complete);
-            wake_nodes(kernel, false);
+            wake_nodes(kernel);
             return true;
         case fs::DisplayNodeKind::input:
         {

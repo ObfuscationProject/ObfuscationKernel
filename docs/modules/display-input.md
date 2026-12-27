@@ -82,8 +82,13 @@ node; a poll or select of a display or input node watches the same channel.
 Housekeeping runs `display_service` (CPU 0 on every pass, another CPU when a
 deadline is due), which drains seat0's input devices while a lease is held
 (so queues fill from device interrupts and ticks, not only on read), handles
-the rescue chord and wakes the channel of every readable node; a lease
-change or a mode change wakes from its ioctl. A woken read re-dispatches.
+the rescue chord and wakes the channel of every readable node. Lease
+changes wake every attached node from the ioctl or service pass. The next
+pass also detects retirement and read-side revocation by comparing the
+holder and generation with the last sweep. Without a holder and with no
+change, the pass updates the readiness clock and skips node wakes, even
+while a revocation event remains readable. A mode change wakes from its
+ioctl. A woken read re-dispatches.
 Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
 kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
 while a lease is held CPU 0's step keeps its pass going, for polled
