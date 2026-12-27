@@ -669,13 +669,14 @@ public:
 
     // Timers: duplicate address detection, router solicitation, neighbour
     // probes and route/address lifetimes.
-    Status tick(u64 now)
+    Status tick(u64 now, bool receive_drained = true)
     {
         advance(now);
         if (!configured_)
         {
             return Status::success();
         }
+        dad_needs_rx_ = false;
         if (address_count_)
         {
             for (auto& a : addresses_)
@@ -699,6 +700,17 @@ public:
                 }
                 if (a.dad_sent)
                 {
+                    if (a.dad_clock_pending)
+                    {
+                        a.dad_clock_pending = false;
+                        a.dad_deadline = deadline(now_, dad_retransmit_ms);
+                        continue;
+                    }
+                    if (!receive_drained)
+                    {
+                        dad_needs_rx_ = true;
+                        continue;
+                    }
                     a.state = now_ >= a.preferred_until ? Ipv6AddressState::deprecated : Ipv6AddressState::preferred;
                     if (wire::link_local(a.address))
                     {
@@ -815,7 +827,12 @@ public:
         return control_count_;
     }
 
-    void pop_control()
+    [[nodiscard]] bool dad_needs_rx() const
+    {
+        return dad_needs_rx_;
+    }
+
+    void pop_control(bool sample_next_tick = false)
     {
         if (!control_count_)
         {
@@ -828,7 +845,9 @@ public:
             {
                 a.dad_slot = control_capacity;
                 a.dad_sent = true;
-                a.dad_deadline = deadline(now_, dad_retransmit_ms);
+                // The executor sampled time before entering the driver.
+                a.dad_clock_pending = sample_next_tick;
+                a.dad_deadline = sample_next_tick ? now_ : deadline(now_, dad_retransmit_ms);
             }
         }
         control_head_ = (control_head_ + 1) % control_capacity;
@@ -880,7 +899,7 @@ private:
         Ipv6AddressState state{};
         u64 valid_until{}, preferred_until{}, dad_deadline{};
         u8 dad_slot{control_capacity};
-        bool dad_sent{};
+        bool dad_sent{}, dad_clock_pending{};
     };
 
     struct Frame
@@ -1616,7 +1635,7 @@ private:
     }
 
     InterfaceConfig config_{};
-    bool configured_{}, up_{}, router_seen_{};
+    bool configured_{}, up_{}, router_seen_{}, dad_needs_rx_{};
     u16 mtu6_{}, identification_{};
     u64 now_{}, solicit_deadline_{~u64{0}}, icmp_refilled_{};
     u8 solicitations_{}, icmp_tokens_{icmp_burst};

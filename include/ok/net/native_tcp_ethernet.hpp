@@ -115,10 +115,6 @@ public:
         {
             return status;
         }
-        if (auto timed = nic->tick(now); !timed)
-        {
-            return retire(tcp, waits, timed);
-        }
         backlog_ = false;
         if (pass.device)
         {
@@ -278,7 +274,12 @@ public:
                 add(dropped_);
             }
         }
-        backlog_ = pass.device && frames == budget;
+        // A timely conflict can still be behind the last frame in this batch.
+        if (auto timed = nic->tick(now, pass.device && frames < budget); !timed)
+        {
+            return retire(tcp, waits, timed);
+        }
+        backlog_ = (pass.device && frames == budget) || nic->dad_needs_rx();
         if (auto drained = tcp.drain_closes(); !drained)
         {
             return retire(tcp, waits, drained);
@@ -298,7 +299,7 @@ public:
                 }
                 return retire(tcp, waits, copied);
             }
-            nic->pop_control();
+            nic->pop_control(true);
             --credit_;
             add(submitted_);
         }

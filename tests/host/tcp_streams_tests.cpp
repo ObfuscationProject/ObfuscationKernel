@@ -172,14 +172,14 @@ struct Fixture
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     u64 pid{};
 
-    Fixture()
+    explicit Fixture(bool ipv6 = false)
     {
         CHECK(scheduler.set_native_tcp_service(service));
         CHECK(waits.status());
         CHECK(udp.attach_interface(nic));
-        // IPv4 only: IPv6 autoconfiguration frames are covered by net_interface_tests.
+        // Keep autoconfiguration frames out of IPv4 tests.
         CHECK(nic.configure(
-            {link.local_mac, 1500, Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac}, false}
+            {link.local_mac, 1500, Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac}, ipv6}
         ));
         CHECK(udp.configure(link));
         auto created = scheduler.create_process("tcp-owner", context);
@@ -989,6 +989,55 @@ void ethernet_unsent_ack()
     CHECK(f.scheduler.close_descriptor(f.process().resources(), fd));
 }
 
+void dad_receive_backlog()
+{
+    auto owner = std::make_unique<Fixture>(true);
+    auto& f = *owner;
+    Device device;
+    const auto address = wire::link_local_from_mac(link.local_mac);
+    auto poll = [&](u64 now, bool event = true)
+    {
+        CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, now, {event}));
+        CHECK(!f.nic.local(address));
+    };
+    poll(0);
+    CHECK(device.sent == 1);
+    poll(500);
+    poll(1000);
+    poll(1500, false);
+    CHECK(f.executor.state().receive_backlog);
+    for (usize i = 0; i < f.executor.budget; ++i)
+    {
+        device.push(ethernet(packet(peer, local, 0, 0, tcp_ack), true));
+    }
+    poll(1500);
+    CHECK(f.executor.state().receive_backlog);
+    Packet conflict;
+    auto built = wire::build_neighbor_advertisement(
+        std::span{conflict.bytes}.subspan(14),
+        address,
+        wire::all_nodes,
+        address,
+        false,
+        false,
+        true,
+        link.peer_mac
+    );
+    CHECK(built);
+    auto size = wire::build_ethernet(
+        conflict.bytes,
+        wire::multicast_mac(wire::all_nodes),
+        link.peer_mac,
+        wire::ethertype_ipv6,
+        built.value()
+    );
+    CHECK(size);
+    conflict.length = size.value();
+    device.push(conflict);
+    poll(1501);
+    CHECK(f.nic.stats().dad_conflicts == 1 && !f.executor.state().receive_backlog);
+}
+
 void ethernet_ack_batch()
 {
     auto owner = fixture();
@@ -1312,6 +1361,7 @@ int main()
     socket_state_and_options();
     ethernet_reply_fairness();
     ethernet_unsent_ack();
+    dad_receive_backlog();
     ethernet_ack_batch();
     ethernet_integration();
     ethernet_link_passes();
