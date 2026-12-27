@@ -112,8 +112,10 @@ The native calls run under the kernel lock and signal gate. Files and open
 description locks precede the task table. Signal delivery takes a PID from
 the next member under the task table and releases it before operating
 on the target. Housekeeping rotates among ready jobs and handles at most
-eight targets per pass. Pending work keeps the runtime out of idle and a
-post wakes CPU 0. SIGKILL uses the existing group-exit request and CPU kick,
+eight targets per pass. Owed terminal signals have a separate budget of
+eight retries with a cursor over slots and signals. Pending job dispatch
+keeps the runtime out of idle and a post wakes CPU 0. SIGKILL uses the
+existing group-exit request and CPU kick,
 including for parked and stopped groups. The next eligible pick completes
 the exit. The dispatch limit covers member selection and posting. Exit
 can still walk children for adoption and scan processes for orphaned

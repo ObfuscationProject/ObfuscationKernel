@@ -7,6 +7,8 @@
 #include "native_pending_exit.hpp"
 #include "ok/fs/procfs.hpp"
 
+#include <algorithm>
+
 #ifdef OK_NATIVE_COW_FORK
 namespace ok::arch::execution
 {
@@ -1093,6 +1095,67 @@ void signal_during_arm(Kernel& kernel)
     release(kernel, pid);
 }
 
+// A blocked prefix must not consume every retry pass.
+void retry_budget(Kernel& kernel)
+{
+    struct Waiter
+    {
+        u64 pid;
+        sched::WaitTicket ticket;
+    };
+
+    std::array<Waiter, 6> waits{};
+    constexpr std::array<u32, 3> signals{OK_SIGHUP, OK_SIGINT, OK_SIGQUIT};
+    for (auto& waiter : waits)
+    {
+        waiter.pid = create(kernel);
+        waiter.ticket = park(kernel, waiter.pid);
+        for (auto signal : signals)
+        {
+            handle(kernel, waiter.pid, signal);
+            expect(native::send_kernel_process_signal(kernel, waiter.pid, signal) == native::KernelSignalSend::owed);
+        }
+    }
+    std::sort(
+        waits.begin(),
+        waits.end(),
+        [&](auto a, auto b) { return kernel.scheduler().slot_of(a.pid) < kernel.scheduler().slot_of(b.pid); }
+    );
+    auto resume = [&](usize first, usize end)
+    {
+        for (auto i = first; i < end; ++i)
+        {
+            unpark(kernel, waits[i].pid, waits[i].ticket);
+        }
+    };
+    auto pass = [&]
+    {
+        expect(!native::private_jobctl_service(kernel));
+        usize count{};
+        for (const auto& waiter : waits)
+        {
+            for (auto signal : signals)
+            {
+                count += shared(waiter.pid).pending_mask().contains(signal);
+            }
+        }
+        return count;
+    };
+    resume(3, 6);
+    // Nine signals still blocked, nine ready. Split a slot across passes.
+    expect(pass() == 0);
+    expect(pass() == 7);
+    expect(pass() == 9);
+    resume(0, 3);
+    expect(pass() == 17);
+    expect(pass() == 18);
+    for (const auto& waiter : waits)
+    {
+        drain(waiter.pid);
+        release(kernel, waiter.pid);
+    }
+}
+
 // Kernel senders: a caught signal no thread can take is owed and drained once
 // a wait completes; SIG_IGN, CONT, pid-slot reuse and an exec into another
 // personality drop it, a same-personality exec keeps it.
@@ -1727,6 +1790,7 @@ int main()
     udp_membership_gate();
     signal_during_arm(kernel);
     owed(kernel);
+    retry_budget(kernel);
     acted_not_refused(kernel);
     timer_retry(kernel);
     same_step_fatal(kernel);
