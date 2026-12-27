@@ -450,7 +450,7 @@ void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u3
 
 bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
 {
-    if (process.job_control().stopped)
+    if (jobctl_stop_decided(process))
     {
         return true;
     }

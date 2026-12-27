@@ -504,7 +504,9 @@ handler runs under it after the continue.
   the decision closes admission first. The stop overlay and parent report
   wait until the last owner settles its prefix and drops both claims.
   A background terminal call parks as soon as the stop is decided.
-  It retries after continue, including when an early SIGCONT cancels
+  A caught signal can probe the wait during this interval. The owner
+  keeps the probe and leaves the wait armed. The call retries after
+  continue, including when an early SIGCONT cancels
   the decision before the overlay takes effect.
 - A terminating default sent to a running Linux process none of whose
   unblocking threads can take a signal now terminates it (Linux

@@ -132,7 +132,8 @@ When a signal interrupts a wait, the owner keeps the signal gate from
 the interruption decision through handler delivery. Before committing an
 interruption the owner checks queue order again under that gate. A preceding
 default stop preserves the sleep or poll, its original timeout and the probe
-that continue will requeue. A sibling performing
+that continue will requeue. This protection starts when the stop is decided,
+even while a sibling still holds a file claim. A sibling performing
 `rt_sigtimedwait` cannot take the shared occurrence after the owner commits
 `EINTR`. The gate is released before user entry and before resuming a
 still-pending syscall that may poll a module.
