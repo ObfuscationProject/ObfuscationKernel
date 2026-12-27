@@ -1575,7 +1575,6 @@ Result<usize> SchedulerState::write_pipe_fragment(
             buffer.byte(buffer.size + i) = in[i];
         }
         buffer.size += count;
-        ++buffer.revision;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
     // A2: the data is visible under the pipe lock before the channel is woken,

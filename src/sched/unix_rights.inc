@@ -181,6 +181,7 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
     buffer.consume_writers(count);
     buffer.size -= count;
     trim_pipe_pages(buffer);
+    // A preview pins the stream and depends only on its prefix.
     ++buffer.revision;
     for (auto& remaining : buffer.rights)
     {
@@ -343,7 +344,6 @@ Result<usize> SchedulerState::send_unix_rights(
             rights_in_flight_.fetch_add(1, std::memory_order_acq_rel);
         }
         buffer.size += count;
-        ++buffer.revision;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
     wake_waiters(ThreadWaitReason::pipe_read, pipe);

@@ -35,6 +35,11 @@ lock (`docs/modules/scheduler.md`). `scripts/test_descriptor_races.py` races
 the pipe, AF_UNIX rights and PTY commit paths on host threads with the real
 locks (scope=model).
 
+An AF_UNIX receive holds the stream description and reserves descriptor
+slots across user copyout. A plain write or rights send can extend the tail
+during that copy. Commit consumes only the previewed bytes and rights.
+Another reader consuming the head still invalidates the preview.
+
 Pipe and PTY writes, including vectored writes, retain the original frame,
 image and entry stack identity independently of restart authority. If the
 wait or capture becomes invalid after bytes moved, the original caller gets

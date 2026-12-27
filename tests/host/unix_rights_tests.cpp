@@ -200,7 +200,7 @@ void shared_offset_and_sender_close()
     );
 }
 
-void cancellation_move_and_stale_preview()
+void cancellation_move_and_append()
 {
     run_case(
         [](Fixture& f)
@@ -230,14 +230,24 @@ void cancellation_move_and_stale_preview()
             );
             auto receive = f.posix.prepare_unix_receive(pair[1], out, 1);
             CHECK(receive);
-            CHECK(f.posix.write(pair[0], bytes("tail"))); // Invalidates preview without consuming anything.
-            CHECK(receive.value().commit().status().code() == StatusCode::busy);
-            CHECK(!f.resources().files.contains(reserved));
-            auto retry = f.posix.prepare_unix_receive(pair[1], out, 1);
-            CHECK(retry);
-            CHECK(retry.value().bytes() == 3);
-            CHECK(retry.value().commit().value() == 3);
-            CHECK(f.posix.read(pair[1], out).value() == 4 && out[0] == std::byte{'t'});
+            CHECK(f.posix.write(pair[0], bytes("tail")));
+            auto prefix = receive.value().commit();
+            CHECK(prefix && prefix.value() == 3 && f.id(reserved) == id);
+            CHECK(!f.scheduler.open_description(id)->unix_queue_references);
+            CHECK(f.posix.close(reserved));
+
+            auto tail = f.posix.prepare_unix_receive(pair[1], out, 1);
+            CHECK(tail && tail.value().descriptors().empty() && out[0] == std::byte{'t'});
+            CHECK(f.posix.send_unix_rights(pair[0], bytes("next"), rights));
+            auto plain = tail.value().commit();
+            CHECK(plain && plain.value() == 4);
+            CHECK(f.scheduler.open_description(id)->unix_queue_references == 1);
+            auto next = f.posix.prepare_unix_receive(pair[1], out, 1);
+            CHECK(next && next.value().descriptors().size() == 1 && out[0] == std::byte{'n'});
+            const auto received = next.value().descriptors()[0];
+            CHECK(next.value().commit().value() == 4 && f.id(received) == id);
+            CHECK(!f.scheduler.open_description(id)->unix_queue_references);
+            CHECK(f.posix.close(received));
         }
     );
 }
@@ -572,7 +582,7 @@ void multiple_prepares_and_exhausted_counters()
 int main()
 {
     shared_offset_and_sender_close();
-    cancellation_move_and_stale_preview();
+    cancellation_move_and_append();
     peek_and_control_truncation();
     ordinary_read_and_readv_boundaries();
     pressure_and_failed_retention();

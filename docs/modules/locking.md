@@ -63,7 +63,7 @@ has them all.
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
 | 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
-| 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
+| 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, prefix revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per RAM filesystem | Parent links, entry lists and the hard link entry pool; create, unlink, rename and link |
@@ -154,6 +154,11 @@ and queues the thread only once. A signal path that already published
 EINTR or restart state finishes retiring its continuation. A path that
 claims first leaves a competing result to the waiter. User copies and
 signal frame publication stay outside the task lock.
+
+**AF_UNIX receive.** Preview and commit take `files`, `ofd_table` and
+`pipe` in order, dropping all three for copyout. The pipe revision advances
+on consumption or removal of a queued rights record. Tail writes leave the
+prefix intact. Commit still checks the revision and each reserved slot.
 
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin
