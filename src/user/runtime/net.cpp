@@ -803,15 +803,9 @@ public:
             thread.syscall_pending = false;
             return set_linux_udp_result(process, thread.native_frame, value);
         };
-        return linux_udp_operations().dispatch<lu::configured_native_profile()>(
-            kernel,
-            process,
-            thread,
-            access,
-            begin,
-            publish,
-            runtime_failure.net_sink()
-        );
+        NetworkFailure failure;
+        return linux_udp_operations()
+            .dispatch<lu::configured_native_profile()>(kernel, process, thread, access, begin, publish, failure.status);
     }
 };
 
@@ -1836,14 +1830,19 @@ Status notify_udp_receives(Kernel& kernel)
         {
             queue.notify(scheduler, evaluate);
         }
+        const auto executor_source = kernel.native_udp_executor().readiness_source();
         for (u32 slot = 1; slot <= udp_receive_queues.size(); ++slot)
         {
-            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), source);
+            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), executor_source);
         }
     }
     else if (credit)
     {
-        scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_credit_channel, source);
+        scheduler.wake_waiters(
+            sched::ThreadWaitReason::udp_receive,
+            udp_credit_channel,
+            kernel.native_udp_executor().readiness_source()
+        );
     }
     // Tickets can outlive the last receiver. Enlistment prunes them.
     if (!native_receivers && !linux_receivers)

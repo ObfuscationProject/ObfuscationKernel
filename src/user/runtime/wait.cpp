@@ -1861,6 +1861,10 @@ static i64 begin_readiness_wait(
     // set can acquire any of them after this scan. Retry before pinning.
     if (!original && smp::in_kernel_free())
     {
+        if (request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
+        {
+            return 0;
+        }
         for (const auto& descriptor : request.descriptors)
         {
             if (auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true); pin)

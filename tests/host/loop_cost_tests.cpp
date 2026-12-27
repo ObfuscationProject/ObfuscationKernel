@@ -655,7 +655,7 @@ void service_posts()
     CHECK(coordinator.bind_original_init(caller.owner));
     const auto prepared = coordinator.prepare(caller, SystemPowerAction::halt);
     CHECK(prepared);
-    late([&] { CHECK(ok::detail::commit_and_notify(coordinator, caller, prepared.value())); });
+    late([&] { CHECK(ok::detail::commit_and_notify(coordinator, caller, prepared.value(), [] {})); });
     CHECK(coordinator.must_hold());
     late([] { native::wait_other_steps(kernel); });
     CHECK(native::steps_closed.exchange(false));

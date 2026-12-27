@@ -1,10 +1,15 @@
 #include "ok/core/kernel.hpp"
 
+#include "../arch/shutdown_input.hpp"
+#include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/arch/smp.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/core/native_shutdown.hpp"
+#include "ok/display/device.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/native_udp_sdk_profile.hpp"
@@ -770,43 +775,57 @@ bool Kernel::flush_transmit_backlog_locked()
 Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 {
     const net::ServiceScope net_service{net::ServiceScope::Access::update};
+    if (native_shutdown_pending() || shutdown_admission_closed_)
+    {
+        return Status::denied("transmit admission is closed");
+    }
     auto* owner = extension();
     if (!owner)
     {
         return Status::not_initialized("native UDP transmitter is unavailable");
     }
+    Status offered;
+    usize available;
+    bool queued;
     {
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        const bool full = transmit_backlog_.full();
-        const auto offered = transmit_backlog_.offer(
+        offered = transmit_backlog_.offer(
             frame,
             [&](std::span<const std::byte> bytes)
             { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, bytes)); }
         );
-        // Record exhaustion even if the queue drains before the next poll.
-        if (full != transmit_backlog_.full() && native_udp_executor_.state().active)
-        {
-            const auto state = native_ethernet_executor_.state();
-            static_cast<void>(native_udp_executor_.observe_shared_link(
-                state.credit,
-                state.controls,
-                state.dropped_control,
-                state.credit_returns,
-                {},
-                !transmit_backlog_.full()
-            ));
-        }
-        // Sent, refused by the NIC for good, or the backlog full: nothing waits.
-        if (!offered || !transmit_backlog_.size())
-        {
-            return offered;
-        }
+        available = transmit_backlog_.available();
+        queued = !transmit_backlog_.empty();
+    }
+    // An offer can also drain older frames. Retirement cannot undo an accepted send.
+    if (native_udp_.configured())
+    {
+        static_cast<void>(publish_udp_admission(available));
     }
     // The poller offers the backlog again on its next pass.
-    interrupt::post_event(interrupt::EventSource::network);
-    return {};
+    if (offered && queued)
+    {
+        interrupt::post_event(interrupt::EventSource::network);
+    }
+    return offered;
+}
+
+Kernel::NetworkStatistics Kernel::network_statistics()
+{
+    const net::ServiceScope service;
+    const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+    const auto& backlog = transmit_backlog_;
+    return {
+        native_tcp_waits_.stats(),
+        backlog.direct(),
+        backlog.queued(),
+        backlog.flushed(),
+        backlog.refused(),
+        backlog.dropped(),
+        backlog.size()
+    };
 }
 
 // Read inside CPU 0's idle window, after socket calls and the last link pass.
@@ -818,7 +837,7 @@ u64 Kernel::network_deadline()
     {
         return ~u64{0};
     }
-    if (native_tcp_.pending_closes() || link.receive_backlog)
+    if (native_tcp_.pending_closes() || link.receive_backlog || transmit_backlog().pending)
     {
         return 0;
     }
@@ -836,7 +855,7 @@ u64 Kernel::network_deadline()
     };
     if (attached)
     {
-        if (!native_udp_executor_.activated())
+        if (!network_sampled_)
         {
             return 0;
         }
@@ -864,7 +883,7 @@ Status Kernel::poll_network()
     // The link poller is network service work (net/service_gate.hpp): it runs
     // without the kernel lock once native userland started (WP7a).
     const net::ServiceScope net_service;
-    if (shutdown_admission_closed_)
+    if (native_shutdown_pending() || shutdown_admission_closed_)
     {
         return Status::denied("kernel shutdown admission is closed");
     }
@@ -872,11 +891,12 @@ Status Kernel::poll_network()
     {
         return Status::busy("Ethernet poll is not reentrant");
     }
+    bool backlog{};
     {
         // Frames a send could not hand to the NIC go first, in order; what
         // the ring still refuses is offered again after this pass reaped it.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        static_cast<void>(flush_transmit_backlog_locked());
+        backlog = !flush_transmit_backlog_locked();
     }
 
     struct PollScope
@@ -988,27 +1008,31 @@ Status Kernel::poll_network()
         return native_tcp_waits_.poll();
     }
 
-    // Acquire initial credit even if the driver bound its line before activation.
-    // A driven ring then needs a post, including a repost after a full RX batch.
+    // FIFO admission can precede the first device sample on a driven link.
     using interrupt::EventSource;
+    const bool posted = interrupt::take_event(EventSource::network);
     const net::LinkPass pass{
-        interrupt::take_event(EventSource::network) || !observer.active,
-        interrupt::event_wake_source(EventSource::network)
+        posted || !network_sampled_,
+        posted ? interrupt::event_wake_source(EventSource::network) : sched::WakeSource::poll,
+        backlog
     };
     const auto result =
         native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
+    if (result && pass.device)
+    {
+        network_sampled_ = true;
+    }
     if (native_ethernet_executor_.state().receive_backlog)
     {
         interrupt::post_event(EventSource::network);
     }
-    bool backlog_space;
+    usize available;
     {
         // The pass reaped finished transmits: the backlog gets the freed
-        // ring slots now. Frames the ring still refuses wait for the next
-        // pass after a transmit completion or a polled link deadline.
+        // ring slots now. A blocked FIFO forces another pass even without an IRQ.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
-        backlog_space = !transmit_backlog_.full();
+        available = transmit_backlog_.available();
     }
     const auto state = native_ethernet_executor_.state();
     if (network_probe_.armed() && !state.retired)
@@ -1030,13 +1054,21 @@ Status Kernel::poll_network()
             }
         );
     }
+    const auto observed = publish_udp_admission(available, pass.source);
+    return observed ? result : observed;
+}
+
+Status Kernel::publish_udp_admission(usize available, sched::WakeSource source)
+{
+    const auto state = native_ethernet_executor_.state();
     const auto observed = native_udp_executor_.observe_shared_link(
         state.credit,
         state.controls,
         state.dropped_control,
         state.credit_returns,
         state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{},
-        backlog_space
+        available != 0,
+        source
     );
     if (!observed)
     {
@@ -1045,7 +1077,7 @@ Status Kernel::poll_network()
             failure.failed ? Status{failure.failure_cause, "UDP shared link observer is retired"} : observed
         );
     }
-    return result;
+    return {};
 }
 
 Status Kernel::retire_native_link(Status cause)
@@ -2456,7 +2488,79 @@ Status Kernel::register_builtin_interrupts(driver::TimerDriver& timer)
     );
 }
 
-Status Kernel::shutdown_preflight_producers()
+Status Kernel::shutdown_drain_transmit(usize& abandoned)
+{
+    net::check_service_gate("shutdown transmit drain");
+    // The poller has stopped. Packets handed to Ethernet already left these caches.
+    const usize held = network_interface_.arp().pending() + network_interface_.neighbours().pending();
+    auto* active = extension();
+    u64 dropped{};
+    bool empty{};
+    {
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        dropped = transmit_backlog_.dropped();
+        empty = transmit_backlog_.empty();
+    }
+    usize pending{};
+    Status status{};
+    if (active && (native_udp_.configured() || !empty))
+    {
+        Status submission{};
+        constexpr usize samples = 65536;
+        for (usize left = samples; left; --left)
+        {
+            status = active->shutdown_transmit_idle(*this, pending);
+            if (!submission)
+            {
+                // Count owners accepted before the failed submission.
+                status = submission;
+                break;
+            }
+            if (!status && status.code() != StatusCode::would_block)
+            {
+                break;
+            }
+            if (empty && status && !pending)
+            {
+                break;
+            }
+            // Reserve the last sample to account for every submission.
+            if (left == 1)
+            {
+                // The NIC reset retires what the device never took, as it does
+                // the receive buffers. Lost frames say nothing about storage.
+                status = {};
+                break;
+            }
+            {
+                const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+                empty = transmit_backlog_.flush(
+                    [&](std::span<const std::byte> frame)
+                    {
+                        if (!submission)
+                        {
+                            return submission;
+                        }
+                        const auto sent = active->network_try_transmit(*this, frame);
+                        if (!sent && sent.code() != StatusCode::would_block)
+                        {
+                            submission = sent;
+                        }
+                        return sent;
+                    }
+                );
+            }
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+    }
+    const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+    transmit_backlog_.flush([](auto) { return Status::busy("shutdown abandoned queued frame"); });
+    abandoned = held + pending + static_cast<usize>(transmit_backlog_.dropped() - dropped);
+    return status;
+}
+
+Status Kernel::shutdown_preflight_producers(bool revalidating)
 {
     if (!booted_)
     {
@@ -2466,29 +2570,36 @@ Status Kernel::shutdown_preflight_producers()
     {
         return Status::busy("kernel producer boundary is unavailable");
     }
+    // One hold from the owner checks to the extension's answer: no socket can
+    // open between them. PREPARE runs on PID 1's deadline and only tries; the
+    // drained inspection waits.
+    const net::ServiceScope net_service(revalidating ? net::ServiceEntry::wait : net::ServiceEntry::attempt);
+    if (!net_service.held())
     {
-        const net::ServiceScope net_service;
-        if (network_poll_active_)
-        {
-            return Status::busy("kernel producer boundary is unavailable");
-        }
-        // A configured link, an activated observer, the network clock and idle
-        // UDP endpoints are state, not work: closing admission stops the
-        // poller, native retirement and the resource drain close endpoints
-        // (shutdown_verify_producers_stopped), and the extension answers for
-        // its NIC in its own preflight.
-        if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
-        {
-            return Status::unsupported("a retired network link is not shutdown-qualified");
-        }
-        const auto tcp = native_tcp_.endpoints().pools();
-        if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners
-            || tcp.prepared || tcp.retired)
-        {
-            return Status::unsupported("active TCP owners are not shutdown-qualified");
-        }
+        return Status::busy("a network call is still in service");
+    }
+    if (network_poll_active_)
+    {
+        return Status::busy("kernel producer boundary is unavailable");
+    }
+    // A configured link, an activated observer, the network clock and idle
+    // UDP endpoints are state, not work: closing admission stops the
+    // poller, native retirement and the resource drain close endpoints
+    // (shutdown_verify_producers_stopped), and the extension answers for
+    // its NIC in its own preflight.
+    if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
+    {
+        return Status::unsupported("a retired network link is not shutdown-qualified");
+    }
+    const auto tcp = native_tcp_.endpoints().pools();
+    if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners || tcp.prepared
+        || tcp.retired)
+    {
+        return Status::unsupported("active TCP owners are not shutdown-qualified");
+    }
+    {
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        if (!transmit_backlog_.empty())
+        if (!transmit_backlog_.empty() && (revalidating || !native_udp_.configured() || !extension()))
         {
             return Status::busy("accepted datagrams still wait for the NIC");
         }
@@ -2508,6 +2619,18 @@ Status Kernel::shutdown_preflight_producers()
         &usb_keyboard_driver_,
         &usb_mouse_driver_
     };
+    if (auto status = ok_platform_shutdown_input(false); !status)
+    {
+        return status;
+    }
+    if (!revalidating)
+    {
+        // Retirement itself waits for it (shutdown_stop_producers).
+        if (auto status = display::settle_rescue_console(false); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = drivers_.shutdown_preflight(expected); !status)
     {
         return status;
@@ -2516,7 +2639,21 @@ Status Kernel::shutdown_preflight_producers()
     {
         return status;
     }
-    return extension() ? extension()->shutdown_preflight(*this) : Status{};
+    // The extension inspects link state that the unlocked poller can change.
+    if (auto status = native_module_loader().shutdown_preflight(revalidating); !status)
+    {
+        return status;
+    }
+    auto* active = extension();
+    if (!active)
+    {
+        return {};
+    }
+    if (!revalidating)
+    {
+        return active->shutdown_capability(*this);
+    }
+    return active->shutdown_preflight(*this);
 }
 
 Status Kernel::shutdown_close_admission()
@@ -2525,9 +2662,30 @@ Status Kernel::shutdown_close_admission()
     {
         return Status::denied("kernel shutdown admission was already closed");
     }
-    // Qualified execution is serialized on the boot CPU. Stop asynchronous
-    // interrupt delivery before any owner is consumed; polled storage remains.
+    // A secondary can still be in a bottom half outside its runtime step.
+    // Hotplug waits for that pass to finish and acknowledges the park.
+#if defined(OK_ARCH_SMP_START)
+    for (smp::CpuId cpu = 1; cpu < smp::max_cpus; ++cpu)
+    {
+        const auto bit = u32{1} << cpu;
+        if (smp::online_mask() & bit)
+        {
+            if (auto status = smp::stop_secondary_cpu(*this, cpu); !status)
+            {
+                return status;
+            }
+        }
+        else if ((smp::started_mask() & bit) && !arch::smp::parked(cpu, smp::cpu_record(cpu).hardware_id))
+        {
+            return Status::busy("shutdown found an unparked secondary CPU");
+        }
+    }
+#endif
     if (auto status = arch::close_shutdown_interrupt_admission(); !status)
+    {
+        return status;
+    }
+    if (auto status = interrupt::retire_platform_irqs(); !status)
     {
         return status;
     }
@@ -2550,12 +2708,26 @@ Status Kernel::shutdown_stop_producers()
         return Status::denied("kernel producer retirement is not admitted");
     }
     shutdown_stop_started_ = true;
+    if (auto status = ok_platform_shutdown_input(true); !status)
+    {
+        return status;
+    }
     if (auto* active = extension())
     {
         if (auto status = active->shutdown_stop_producers(*this); !status)
         {
             return status;
         }
+    }
+    if (auto status = native_module_loader().shutdown_stop(); !status)
+    {
+        return status;
+    }
+    // Every display module has stopped. A descriptor the device still owns is
+    // an unretired producer; a refused request left none.
+    if (auto status = display::settle_rescue_console(true); status.code() == StatusCode::busy)
+    {
+        return status;
     }
     if (auto status = close_debug_gui(); !status)
     {
@@ -2592,7 +2764,8 @@ Status Kernel::shutdown_verify_producers_stopped() const
     {
         return Status::busy("scheduler admission remains open");
     }
-    return {};
+    // Native owner teardown runs after the last bounded reclaim.
+    return display::settle_rescue_console(false);
 }
 
 } // namespace ok

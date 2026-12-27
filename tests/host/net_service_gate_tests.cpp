@@ -12,6 +12,7 @@
 #include "ok/net/tcp_endpoints.hpp"
 #include "ok/net/transmit_backlog.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -66,6 +67,46 @@ void scope_nesting()
         smp::LockRank::big_kernel < smp::LockRank::net_service
         && smp::LockRank::net_service < smp::LockRank::vfs_namespace && smp::LockRank::net_service < smp::LockRank::mm
     );
+}
+
+// An interrupt on the last retry lets the holder finish the second wait.
+void bounded_wait()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    {
+        const smp::ScopedHostedCpu holder{1};
+        CHECK(net::service_gate.try_enter());
+    }
+    constexpr auto work = smp::mode_bkl_held | smp::mode_kernel_work;
+    smp::set_cpu_mode(0, work);
+    const auto spins = smp::cpu_modes[0].spins.load();
+    const auto waits = smp::lock_stat_total(smp::LockStat::net_stack, true);
+    static usize served{};
+    smp::spin_service = []
+    {
+        CHECK((smp::cpu_mode(0) & smp::mode_spinning) && !smp::productive(0));
+        if (++served == 2 * net::ServiceScope::attempts)
+        {
+            const smp::ScopedHostedCpu holder{1};
+            net::service_gate.leave();
+        }
+    };
+    {
+        const net::ServiceScope refused{net::ServiceEntry::attempt};
+        CHECK(!refused.held() && served == net::ServiceScope::attempts && smp::productive(0));
+    }
+    {
+        const net::ServiceScope acquired{net::ServiceEntry::attempt};
+        CHECK(acquired.held() && smp::productive(0));
+        const net::ServiceScope borrowed{net::ServiceEntry::attempt};
+        CHECK(borrowed.held());
+    }
+    const net::ServiceScope immediate{net::ServiceEntry::attempt};
+    CHECK(immediate.held() && served == 2 * net::ServiceScope::attempts);
+    CHECK(smp::cpu_modes[0].spins.load() == spins + 2);
+    CHECK(smp::lock_stat_total(smp::LockStat::net_stack, true) == waits + 2);
+    smp::spin_service = nullptr;
+    smp::clear_cpu_mode(0, work);
 }
 
 // One frame: its sender (1 or 2) and its number, in its first bytes.
@@ -329,6 +370,7 @@ int main()
         smp::detail::ipi_sender = nullptr;
         sched::idle_window.end();
     }
+    bounded_wait();
     transmit_versus_poller();
     local_pairs();
     std::printf("OK_NET_SERVICE_GATE scope=model checks=%zu model_cpus=8 guest=0 hardware_smp=0\n", checks.load());

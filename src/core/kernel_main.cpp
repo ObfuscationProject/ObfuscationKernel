@@ -86,34 +86,56 @@ namespace ok::detail
     {
         NativeShutdownBoundary boundary;
         auto action = ok_advance_native_shutdown(boundary);
+        if (action && action.value() == SystemPowerAction::none)
+        {
+            return;
+        }
+        const auto loss = native_shutdown_loss();
+        if (loss.frames || loss.stages)
+        {
+            const auto number = [](u64 value)
+            {
+                char digits[20];
+                auto* end = digits + sizeof(digits);
+                auto* begin = end;
+                do
+                {
+                    *--begin = static_cast<char>('0' + value % 10);
+                    value /= 10;
+                } while (value);
+                platform_write({begin, static_cast<std::size_t>(end - begin)});
+            };
+            platform_write("OK_SHUTDOWN abandoned_frames=");
+            number(loss.frames);
+            platform_write(" abandoned_stages=");
+            number(loss.stages);
+            platform_write("\n");
+        }
         if (!action)
         {
-            platform_write("OK_SHUTDOWN failed=");
+            platform_write("OK_SHUTDOWN clean=0 failed=");
             platform_write(action.status().message());
             platform_write("\n");
+            arch::terminal_power_action(consume_failed_shutdown(boundary));
+        }
+        report_interrupts();
+        if (action.value() == SystemPowerAction::halt)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=halt\n");
+        }
+        else if (action.value() == SystemPowerAction::reboot)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
+        }
+        else if (action.value() == SystemPowerAction::poweroff)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
+        }
+        else
+        {
             arch::terminal_power_action(SystemPowerAction::none);
         }
-        if (action.value() != SystemPowerAction::none)
-        {
-            report_interrupts();
-            if (action.value() == SystemPowerAction::halt)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=halt\n");
-            }
-            else if (action.value() == SystemPowerAction::reboot)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
-            }
-            else if (action.value() == SystemPowerAction::poweroff)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
-            }
-            else
-            {
-                arch::terminal_power_action(SystemPowerAction::none);
-            }
-            arch::terminal_power_action(action.value());
-        }
+        arch::terminal_power_action(action.value());
     };
     // Device interrupts and the idle wait need the native backend's trap
     // vectors, so the native runtime starts the interrupt service before it
@@ -138,12 +160,15 @@ namespace ok::detail
         }
         static_cast<void>(ok::interrupt::drain_platform_irqs());
         // Retain link failure in the executor; unrelated tasks keep running.
-        static_cast<void>(ok::ok_poll_network());
+        if (!native_shutdown_pending())
+        {
+            static_cast<void>(ok::ok_poll_network());
+        }
         // Storage housekeeping: the root provider's batch commits by age. The
         // provider serializes itself with its fs_provider gate, and only this
         // CPU's loop touches the hook state, so it runs outside the BKL too
         // (inside it on the forced arm and before native userland starts).
-        if (auto now = ok::arch::monotonic_nanoseconds(); now)
+        if (auto now = ok::arch::monotonic_nanoseconds(); now && !native_shutdown_pending())
         {
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
             {
@@ -155,7 +180,7 @@ namespace ok::detail
         // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
         // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
         // native userland runs, like the bottom halves above.
-        const bool tasks_worked = ok::sched::run_kernel_tasks();
+        const bool tasks_worked = !native_shutdown_pending() && ok::sched::run_kernel_tasks();
         if (unlocked)
         {
             ok::interrupt::lock_kernel_serving_interrupts();
@@ -238,13 +263,14 @@ namespace ok::detail
             const auto timers = scheduler < module ? scheduler : module;
             const auto network = ok::ok_network_deadline();
             const auto target = timers < network ? timers : network;
-            if (target && (!native_userland_started || ok::ok_userland_idle()) && !ok::sched::kernel_tasks_pending()
-                && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending() && ok::sched::idle_window.valid())
+            if (!native_shutdown_pending() && target && (!native_userland_started || ok::ok_userland_idle())
+                && !ok::sched::kernel_tasks_pending() && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending()
+                && ok::sched::idle_window.valid())
             {
                 waited = ok::interrupt::idle_until_interrupt(target);
             }
             ok::sched::idle_window.end();
-            if (!waited)
+            if (!waited && target && !native_shutdown_pending())
             {
                 if (ok::smp::rcu_enter(ok::smp::RcuMode::idle))
                 {

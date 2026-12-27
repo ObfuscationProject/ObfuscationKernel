@@ -367,3 +367,16 @@ needed:
   wait queues, kernel processes) once modules use them.
 - Linux `.ko` images are still refused; adapting them is OS-owned work on top
   of this loader.
+
+## Shutdown inventory
+
+Every live native module registers one `native_module_register_shutdown`
+callback during init to qualify for shutdown. It covers all devices and tasks,
+even an enabled queue without a consumer. Missing callbacks, defunct owners
+and failed checks refuse shutdown. Under the BKL and network gate the loader
+asks for read-only capability during PREPARE and rechecks at final preflight.
+It freezes the inventory on successful final inspection. After IRQ retirement
+and the extension stop, each callback gets one stop in descending slot order.
+No ordering between dependent drivers is guaranteed. Retain references and
+storage, avoid exit or unload, and return reset failures. An owner delegated
+to the distribution checks that delegation and leaves storage usable for seal.

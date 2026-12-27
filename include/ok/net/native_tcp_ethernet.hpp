@@ -17,14 +17,14 @@ struct TcpEthernetState
     u64 credit_returns{};
 };
 
-// What the kernel loop asks of one pass. Without a device event (the link's
-// interrupt has not fired since the last pass) the TX ledger and the RX queue
-// are left alone; closes, protocol timers and queued segments still run.
+// Without a device event, only a blocked backlog needs a TX sample.
+// Closes, protocol timers and queued segments still run on every pass.
 // `source` is credited to TCP waiters the pass's frames made ready.
 struct LinkPass
 {
     bool device{true};
     sched::WakeSource source{sched::WakeSource::poll};
+    bool transmit_backlog{};
 };
 
 // Sole copied RX consumer of the link. Do not run the standalone UDP executor
@@ -137,7 +137,7 @@ public:
             return status;
         }
         backlog_ = false;
-        if (pass.device)
+        if (pass.device || pass.transmit_backlog)
         {
             auto reaped = transport.reap(budget);
             if (!reaped)
@@ -396,7 +396,8 @@ public:
         }
         controls_ = nic->control_pending();
         dropped_control_ = nic->stats().control_dropped;
-        return waits.poll(pass.device ? pass.source : sched::WakeSource::thread);
+        const auto source = pass.transmit_backlog ? sched::WakeSource::poll : sched::WakeSource::thread;
+        return waits.poll(pass.device ? pass.source : source);
     }
 
 private:

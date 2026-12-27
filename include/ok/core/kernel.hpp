@@ -136,6 +136,15 @@ public:
         return {tx.direct(), tx.queued(), tx.flushed(), tx.refused(), tx.dropped(), tx.size()};
     }
 
+    struct NetworkStatistics
+    {
+        net::TcpWaitStats tcp{};
+        u64 direct{}, queued{}, flushed{}, refused{}, dropped{};
+        usize pending{};
+    };
+
+    [[nodiscard]] NetworkStatistics network_statistics();
+
     Status activate_native_tcp();
     // Configures the link once: the distribution's interface configuration
     // when it has one, else its static link.
@@ -197,7 +206,16 @@ public:
         // Neighbour, address and protocol timers run on the network clock from
         // the first pass on, whichever socket family brought the link up.
         auto now = native_tcp_now();
-        return now ? Status{} : now.status();
+        if (!now)
+        {
+            return now.status();
+        }
+        usize available;
+        {
+            const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+            available = transmit_backlog_.available();
+        }
+        return publish_udp_admission(available);
     }
 
     Result<u64> native_tcp_now();
@@ -217,7 +235,7 @@ public:
     Status supervise_daemons();
     Status load_external_kernel_module(std::string_view path);
     Status request_power_action(SystemPowerAction action);
-    Status shutdown_preflight_producers();
+    Status shutdown_preflight_producers(bool revalidating = false);
     Status shutdown_close_admission();
     Status shutdown_stop_producers();
     [[nodiscard]] Status shutdown_verify_producers_stopped() const;
@@ -444,6 +462,8 @@ public:
     }
 
 private:
+    friend Status commit_native_shutdown(Kernel&, ShutdownTicket);
+    Status shutdown_drain_transmit(usize& abandoned);
     Status retire_native_link(Status cause);
     Status refresh_extension(bool focus);
     Status extension_surface_action(gui::SurfaceId surface, ExtensionSurfaceAction action);
@@ -499,6 +519,7 @@ private:
     u64 native_tcp_clock_generation_{};
     u64 native_tcp_last_nanoseconds_{};
     bool network_poll_active_{};
+    bool network_sampled_{};
     bool network_probe_queried_{};
     bool shutdown_admission_closed_{};
     bool shutdown_stop_started_{};
@@ -550,6 +571,7 @@ private:
     net::TransmitBacklog<> transmit_backlog_{};
     // Under net_stack: offers the backlog to the NIC; true when it is empty.
     bool flush_transmit_backlog_locked();
+    Status publish_udp_admission(usize available, sched::WakeSource source = sched::WakeSource::thread);
     net::LinkProbe network_probe_;
     ModuleManager kernel_modules_;
     driver::DriverManager drivers_;

@@ -1,6 +1,7 @@
 // Actual Kernel poll, scheduler waits and captured native UDP continuation.
 // The trap, user mappings, clock and NIC are explicit hosted models.
 #define OK_SYSCALL_ORIGIN_MODEL 1
+#include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
 #include "tcp_test_storage.hpp"
 
@@ -24,9 +25,19 @@ void expect(bool value, std::source_location where = std::source_location::curre
 constexpr net::NativeUdpLink
     link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
 
-class Link final : public KernelExtension
+class Link final : public HostedExtension
 {
 public:
+    Result<net::InterfaceConfig> network_interface(Kernel&) override
+    {
+        return net::InterfaceConfig{
+            link.local_mac,
+            1500,
+            net::Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac},
+            false
+        };
+    }
+
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override
     {
         ++reaps;
@@ -49,7 +60,7 @@ public:
 
     Status network_try_transmit(Kernel&, std::span<const std::byte> frame) override
     {
-        if (limited && !credit)
+        if (!credit)
         {
             return Status::would_block();
         }
@@ -230,6 +241,15 @@ void readiness_exhaustion_wakes_both(Kernel& kernel, Link& extension)
     expect(saved.value()->phase == native::NativeUdpOwnerPhase::published && saved.value()->observed_executor == 1);
     expect(udp_thread->syscall_pending && udp_thread->wait_registration.pending(udp_ticket));
 
+    // A full FIFO becoming writable exhausts the observer's last sequence.
+    extension.credit = 0;
+    std::array<std::byte, 64> datagram{};
+    CHECK(net::wire::build_ethernet(datagram, link.peer_mac, link.local_mac, net::wire::ethertype_ipv4, 50));
+    for (usize i = 0; i < 4; ++i)
+    {
+        CHECK(kernel.transmit_datagram(datagram));
+    }
+    CHECK(kernel.transmit_backlog().pending == 4 && !observer.state().transmit_credit);
     extension.credit = 4;
     expect(!kernel.poll_network());
     terminal(kernel, StatusCode::overflow);
@@ -459,6 +479,44 @@ void idle_deadlines(Kernel& kernel, Link& extension)
     CHECK(table.release(client.value(), mock::now / 1'000'000));
 }
 
+void driven_backlog(Kernel& kernel, Link& extension)
+{
+    KernelConfig config{};
+    config.extension = &extension;
+    CHECK(kernel.boot(config));
+    interrupt::drive_events(interrupt::EventSource::network);
+    interrupt::discard_event(interrupt::EventSource::network);
+    CHECK(kernel.activate_network());
+    expect(kernel.native_udp_executor().state().can_transmit() && !extension.reaps);
+    expect(!kernel.network_deadline());
+    CHECK(kernel.poll_network());
+    expect(extension.reaps == 1 && extension.receives == 1 && kernel.network_deadline() == ~u64{0});
+
+    const auto group = create(kernel);
+    auto& owner = *kernel.scheduler().find(group.pid);
+    extension.limited = true;
+    extension.credit = 0;
+    std::array<std::byte, 64> frame{};
+    CHECK(net::wire::build_ethernet(frame, link.peer_mac, link.local_mac, net::wire::ethertype_ipv4, 50));
+    CHECK(kernel.transmit_datagram(frame));
+    CHECK(kernel.poll_network() && native::notify_udp_receives(kernel));
+    // Only the queued frame remains after consuming the sender's post.
+    CHECK(!interrupt::events_posted() && !native::udp_work_pending(kernel));
+    expect(kernel.transmit_backlog().pending == 1 && !kernel.network_deadline());
+    smp::return_work[0].begin();
+    native::ReturnBudget stalled{mock::now, ~u64{0}};
+    expect(!stalled.available(kernel, owner, owner.leader()));
+
+    extension.returned = 1;
+    CHECK(kernel.poll_network());
+    expect(extension.reaps == 3 && extension.receives == 2 && !kernel.transmit_backlog().pending);
+    expect(kernel.network_deadline() == ~u64{0});
+    smp::return_work[0].begin();
+    native::ReturnBudget drained{mock::now, ~u64{0}};
+    expect(drained.available(kernel, owner, owner.leader()));
+    retire(kernel, group);
+}
+
 void driver_failure(Kernel& kernel, Link& extension)
 {
     KernelConfig config{};
@@ -486,6 +544,9 @@ int main()
     static Kernel tickless;
     Link driven;
     idle_deadlines(tickless, driven);
+    static Kernel stalled;
+    Link stalled_link;
+    driven_backlog(stalled, stalled_link);
     driver_failure(driver, driver_link);
     std::printf(
         "NATIVE_TCP_SHARED_LINK_HOSTED_PASS checks=%zu real_kernel_poll=1 real_scheduler=1 real_udp_capture=1 "

@@ -6,14 +6,101 @@
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
 #include "native_power_backend_model.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/page_cache.hpp"
 
+#include <chrono>
 #include <csetjmp>
 #include <string_view>
 
+namespace ok
+{
+// Populate the real loader without executing an ELF image.
+struct HostedModuleInventory
+{
+    static void seed(NativeModuleLoader& loader, ModuleShutdown callback)
+    {
+        auto& entry = loader.modules_[0];
+        entry.state = NativeModuleState::initializing;
+        entry.generation = 1;
+        NativeModuleContext context{0, 1};
+        if (callback)
+        {
+            CHECK(loader.register_shutdown(context, callback));
+            CHECK(!loader.register_shutdown(context, callback));
+        }
+        entry.state = NativeModuleState::live;
+        static int device;
+        CHECK(loader.publish_device(context, ModuleDeviceClass::input, "keyboard", "model", &device));
+        CHECK(loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
+    }
+};
+} // namespace ok
+
 namespace
 {
+// The platform's rescue scanout transfer: what the device leaves of it.
+struct RescueTransfer
+{
+    Status inspected{}, finished{};
+    usize inspections{}, waits{}, after_retirement{}, busy_at{};
+} rescue_transfer;
+} // namespace
+
+extern "C" Status ok_platform_display_settle(bool finish)
+{
+    ++(finish ? rescue_transfer.waits : rescue_transfer.inspections);
+    if (!finish && native::shutdown_retirement_completed)
+    {
+        ++rescue_transfer.after_retirement;
+        if (rescue_transfer.after_retirement == rescue_transfer.busy_at)
+        {
+            return Status::busy("hosted transfer after native retirement");
+        }
+    }
+    return finish ? rescue_transfer.finished : rescue_transfer.inspected;
+}
+
+namespace
+{
+// A request owns its queue until completion. Only final preflight may inspect it.
+struct Request
+{
+    smp::ServingGate<smp::LockRank::block_request> gate;
+    usize available{}, used{};
+
+    template <class Probe>
+    void during(Probe probe)
+    {
+        std::atomic<bool> started{}, done{};
+        std::thread writer(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                CHECK(gate.enter());
+                ++available;
+                started.store(true, std::memory_order_relaxed);
+                while (!done.load(std::memory_order_relaxed))
+                {
+                    std::this_thread::yield();
+                }
+                ++used;
+                gate.leave();
+            }
+        );
+        while (!started.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        probe();
+        done = true;
+        writer.join();
+    }
+};
+
+Request block, rng;
+smp::CpuId storage_cpu{}, extension_cpu{};
 Status storage_status{};
 bool storage_pending{};
 usize storage_preflights{}, storage_seals{};
@@ -37,6 +124,10 @@ void advance(Kernel& kernel)
 class NetworkExtension final : public KernelExtension
 {
 public:
+    Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) override;
+
     static constexpr net::NativeUdpLink
         link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
 
@@ -54,6 +145,11 @@ public:
 
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize) override
     {
+        ++reaps;
+        if (release_credit)
+        {
+            transmit = {};
+        }
         if (poll_failure != StatusCode::ok)
         {
             return Status{poll_failure, "hosted NIC failure"};
@@ -63,6 +159,7 @@ public:
 
     Result<usize> network_receive(Kernel& kernel, std::span<std::byte>) override
     {
+        ++receives;
         // The poller is active here: its own pass is never shutdown-qualified.
         if (probe_during_poll)
         {
@@ -71,10 +168,37 @@ public:
         return Status::would_block();
     }
 
-    Status shutdown_preflight(Kernel&) override
+    usize tx_samples{}, busy_samples{}, owners{2}, reaps{}, receives{};
+    bool tx_fault{};
+
+    Status shutdown_transmit_idle(Kernel&, usize& pending) override
     {
+        CHECK(native_shutdown_pending() && net::service_gate.owned_by_current_cpu());
+        pending = ++tx_samples <= busy_samples ? owners : 0;
+        if (tx_fault)
+        {
+            return Status::fault("TX ownership fault");
+        }
+        if (!pending && release_credit)
+        {
+            transmit = {};
+        }
+        return pending ? Status::would_block() : Status{};
+    }
+
+    Status shutdown_preflight(Kernel& kernel) override
+    {
+        CHECK(rng.available == rng.used);
+        ++revalidations;
+        return shutdown_capability(kernel);
+    }
+
+    Status shutdown_capability(Kernel&) override
+    {
+        CHECK(net::service_gate.owned_by_current_cpu());
+        extension_cpu = smp::current_cpu();
         ++preflights;
-        return {};
+        return capability;
     }
 
     Status shutdown_stop_producers(Kernel&) override
@@ -83,12 +207,47 @@ public:
         return {};
     }
 
-    usize links{}, submissions{}, preflights{}, stops{};
-    Status transmit{}, during_poll{};
+    usize links{}, submissions{}, preflights{}, revalidations{}, stops{};
+    Status transmit{}, during_poll{}, capability{};
     StatusCode poll_failure{StatusCode::ok};
-    bool probe_during_poll{};
+    bool probe_during_poll{}, release_credit{};
 };
 
+class LegacyExtension final : public KernelExtension
+{
+public:
+    Status shutdown_preflight(Kernel&) override
+    {
+        return {};
+    }
+
+    Status shutdown_stop_producers(Kernel&) override
+    {
+        return {};
+    }
+};
+
+static_assert(std::is_abstract_v<LegacyExtension>);
+static_assert(!ShutdownExtension<LegacyExtension>);
+
+struct MissingDrain : KernelExtension
+{
+    Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) override;
+    Status shutdown_capability(Kernel&) override;
+    Status shutdown_preflight(Kernel&) override;
+    Status shutdown_stop_producers(Kernel&) override;
+};
+
+struct HiddenDrain : MissingDrain
+{
+    using MissingDrain::shutdown_transmit_idle;
+    Status shutdown_transmit_idle(const Kernel&);
+};
+
+static_assert(!ShutdownExtension<MissingDrain> && !ShutdownExtension<HiddenDrain>);
+static_assert(ShutdownExtension<NetworkExtension>);
 NetworkExtension network;
 
 bool entropy_called{};
@@ -305,7 +464,8 @@ void preflight(Kernel& kernel)
         CHECK(passes == storage_preflights);
     }
     storage_status = {};
-    CHECK(prepare(kernel) == 1 && storage_preflights == 4);
+    block.during([&] { CHECK(prepare(kernel) == 1); });
+    CHECK(storage_preflights == 4);
     CHECK(!native_shutdown_pending());
     fs::set_storage_housekeeping(nullptr, nullptr);
 }
@@ -344,7 +504,8 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
     {
         CHECK(boundary_status.code() == StatusCode::io_error);
         CHECK(boundary_status.message() == completion.message());
-        CHECK(storage_preflights == 1 && !storage_seals && boundary_action == SystemPowerAction::none);
+        CHECK(storage_preflights == 1 && !storage_seals && boundary_action == SystemPowerAction::halt);
+        CHECK(native_shutdown_loss().stages && native_shutdown_abandoned());
     }
     else
     {
@@ -357,27 +518,83 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
     CHECK(storage_pending == stalled);
 }
 
+usize irq_calls{};
+
+void queue_irq()
+{
+    CHECK(interrupt::start_platform_irqs());
+    CHECK(
+        interrupt::bind_platform_irq(
+            3,
+            interrupt::IrqTrigger::level,
+            [](void*, interrupt::IrqLine) { ++irq_calls; },
+            nullptr
+        )
+    );
+    ok_interrupt_top_half(3);
+    CHECK(interrupt::platform_irq_pending());
+}
+
 void pending(Kernel& kernel)
 {
     CHECK(prepare(kernel) == 1);
     auto& thread = kernel.scheduler().find(1)->leader();
+    CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(3));
+    CHECK(kernel.scheduler().activate_thread(1, thread.tid));
     thread.syscall_pending = true;
     thread.native_frame.registers[14] = OK_SYS_POWER_COMMIT;
     thread.native_frame.registers[9] = 1;
     smp::return_work[0].begin();
-    CHECK(!native::step(kernel));
+    // CPU 1 samples time after admission. CPU 0 commits and requeues init before the pick.
+    mock::clock_hook = []
+    {
+        CHECK(smp::current_cpu() == 1 && native::runtime_step_active[1]);
+        const smp::ScopedHostedCpu boot{0};
+        CHECK(!native::step(*native::runtime_kernel) && native_shutdown_pending());
+    };
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(!native::step(kernel));
+        CHECK(smp::evidence_cpus[1].steals.load() == 1);
+        CHECK(!kernel.scheduler().cpu_slot(1).occupied() && !mock::entries);
+    }
     CHECK(smp::return_work[0].pending());
     CHECK(!thread.syscall_pending && thread.native_frame.registers[0] == 0);
     CHECK(native_shutdown_pending() && !native::any_step_active());
+    queue_irq();
+    native::secondary_admission.store(true);
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(!ok_smp_secondary_step(1));
+        CHECK(!irq_calls);
+    }
     CHECK(native::shutdown_outer_boundary(kernel));
     // The boundary's wait for other CPUs' steps closed them (spec 1.4): a step
     // publishes itself active and then sees the close, so none can start
     // after the wait looked; the refused step leaves no active flag.
     CHECK(native::steps_closed.load());
+    // CPU 1 passed its first check, then published only after the scan.
+    {
+        const smp::ScopedHostedCpu remote{1};
+        const native::RuntimeStepGuard late;
+        CHECK(native::steps_closed.load() && native::runtime_step_active[1]);
+        const smp::ScopedHostedCpu boot{0};
+        mock::clock_fail = true; // A second drain cannot make progress here.
+        CHECK(native::shutdown_outer_boundary(kernel));
+        mock::clock_fail = false;
+        CHECK(!native::shutdown_report(kernel).step_active);
+        const native::RuntimeStepGuard local;
+        CHECK(!native::shutdown_outer_boundary(kernel));
+    }
     const auto before = native::shutdown_report(kernel);
     CHECK(!before.retirement_started && before.address_spaces == 1 && before.leased_entries == 1);
     CHECK(!native::shutdown_admission_closed && !storage_seals && !mock::entries);
     CHECK(!native::step(kernel) && !mock::entries && !native::any_step_active());
+    // The hosted backend cannot park an online secondary.
+    smp::detail::online.store(3);
+    advance(kernel);
+    CHECK(!boundary_status && boundary_action == SystemPowerAction::halt);
+    CHECK(!native::shutdown_report(kernel).retirement_started && !storage_seals);
 }
 
 void console(Kernel& kernel)
@@ -395,6 +612,7 @@ void console(Kernel& kernel)
     kernel.scheduler().console_input('s');
     CHECK(kernel.scheduler().console_readable(child, epoch.value()));
     CHECK(!kernel.scheduler().shutdown_console_status());
+    mock::shutdown_backend_executing = true;
     CHECK(prepare(kernel) == 1); // PREPARE must precede service and console retirement.
     CHECK(commit(kernel) == -16);
     CHECK(kernel.scheduler().revoke_console(epoch.value()));
@@ -405,13 +623,17 @@ void console(Kernel& kernel)
     CHECK(commit(kernel) == -16); // Console retirement does not replace child reap.
     CHECK(kernel.scheduler().exit_process(child, 0));
     CHECK(kernel.scheduler().wait_process(1, child));
+    CHECK(commit(kernel) == -16 && !native_shutdown_pending());
+    mock::shutdown_backend_executing = false;
     CHECK(kernel.scheduler().shutdown_console_status());
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
 }
 
 void control_references(Kernel& kernel)
 {
+    const auto violations = smp::lock_violation_count(0);
     CHECK(kernel.scheduler().shutdown_endpoint_status());
+    CHECK(smp::lock_violation_count(0) == violations);
     auto opened = kernel.posix().unix_socket(posix::o_NONBLOCK);
     CHECK(opened);
     const auto listener = opened.value();
@@ -482,8 +704,11 @@ void clean_action(Kernel& kernel, u32 action)
     CHECK(prepare(kernel, action) == 1 && prepare(kernel, other) == -16);
     CHECK(storage_preflights == 1 && arch::hosted_power::preflights == 1);
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
+    queue_irq();
     advance(kernel);
     CHECK(boundary_status && boundary_action == selected);
+    CHECK(!interrupt::platform_irqs_started() && !interrupt::start_platform_irqs());
+    CHECK(!interrupt::drain_platform_irqs() && !irq_calls);
     CHECK(storage_preflights == 2 && storage_seals == 1 && sealed_action == selected);
     CHECK(arch::hosted_power::preflights == 2 && arch::hosted_power::interrupt_closures == 1);
     CHECK(native::shutdown_report(kernel).retirement_completed && !mock::entries);
@@ -502,12 +727,12 @@ void reboot_preflight(Kernel& kernel)
     CHECK(prepare(kernel, OK_POWER_REBOOT) == 1 && commit(kernel) == 0);
     arch::hosted_power::reboot_status = Status::busy("controller changed after reservation");
     advance(kernel);
-    CHECK(boundary_status.code() == StatusCode::busy && boundary_action == SystemPowerAction::none);
+    CHECK(boundary_status.code() == StatusCode::busy && boundary_action == SystemPowerAction::reboot);
     CHECK(native_shutdown_pending() && !storage_seals && storage_preflights == 1);
     CHECK(!arch::hosted_power::interrupt_closures && !native::shutdown_report(kernel).retirement_started);
     const auto before = arch::hosted_power::preflights;
     advance(kernel);
-    CHECK(boundary_status.code() == StatusCode::busy && arch::hosted_power::preflights == before);
+    CHECK(!boundary_status && boundary_action == SystemPowerAction::none && arch::hosted_power::preflights == before);
 }
 
 i64 call(Kernel& kernel, syscall::Number number, std::array<uptr, 6> arguments)
@@ -911,6 +1136,9 @@ i32 udp_socket(Kernel& kernel)
 void network_halt(Kernel& kernel)
 {
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
+    CHECK(kernel.poll_network().code() == StatusCode::denied);
+    const std::array<std::byte, 64> frame{};
+    CHECK(kernel.transmit_datagram(frame).code() == StatusCode::denied);
     advance(kernel);
     CHECK(boundary_status && boundary_action == SystemPowerAction::halt);
     CHECK(storage_seals == 1 && sealed_action == SystemPowerAction::halt && network.stops == 1);
@@ -926,8 +1154,11 @@ void udp_closed(Kernel& kernel)
     CHECK(kernel.posix().close(fd) && kernel.native_udp().active_sockets() == 0);
     CHECK(kernel.poll_network() && kernel.native_udp_executor().activated());
     CHECK(kernel.shutdown_preflight_producers());
-    CHECK(prepare(kernel) == 1 && network.preflights == 2);
+    rng.during([&] { CHECK(prepare(kernel) == 1); });
+    CHECK(network.preflights == 2 && !network.revalidations);
+    network.busy_samples = 3;
     network_halt(kernel);
+    CHECK(network.tx_samples == 4 && network.revalidations == 1);
 }
 
 // An idle endpoint of the original init is closed by native retirement and
@@ -940,25 +1171,163 @@ void udp_open(Kernel& kernel)
     network_halt(kernel);
 }
 
-// Accepted frames the NIC has not taken yet, and the poller's own pass, are
-// in-flight work: PREPARE is refused (EBUSY) until the backlog drained.
+// A built-in module's inspection falls between the owner checks and the
+// extension's: no other CPU may open a socket there.
+struct GateWitness final : KernelModule
+{
+    [[nodiscard]] ModuleManifest manifest() const override
+    {
+        return {"gate-witness"};
+    }
+
+    [[nodiscard]] Status shutdown_preflight() const override
+    {
+        CHECK(net::service_gate.owned_by_current_cpu());
+        ++inspected;
+        return {};
+    }
+
+    mutable usize inspected{};
+};
+
+// PREPARE runs on PID 1's deadline. A network call that waits for entropy on
+// another CPU refuses the inspection (EBUSY), which does not wait for it. The
+// request is made past the dispatch, whose own socket lookups do wait.
+void udp_gate(Kernel& kernel)
+{
+    static_cast<void>(udp_socket(kernel));
+    CHECK(kernel.poll_network());
+    std::atomic<bool> holding{}, done{}, released{};
+    std::thread caller(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            const net::ServiceScope service;
+            holding = true;
+            for (usize pass = 0; pass < 3000 && !done; ++pass)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            released = true;
+        }
+    );
+    while (!holding)
+    {
+        std::this_thread::yield();
+    }
+    const auto refused = prepare_native_power(kernel, OK_POWER_HALT);
+    const bool waited = released;
+    done = true;
+    caller.join();
+    CHECK(refused.status().code() == StatusCode::busy && !waited && commit(kernel) == -22);
+    unchanged(kernel, 0);
+    static GateWitness witness;
+    CHECK(kernel.kernel_modules().register_module(witness));
+    CHECK(prepare(kernel) == 1 && witness.inspected == 1);
+    network_halt(kernel);
+    CHECK(witness.inspected > 1);
+}
+
+// Lose the completion interrupt after consuming the sender's post.
 void udp_inflight(Kernel& kernel)
 {
     const auto fd = udp_socket(kernel);
     network.probe_during_poll = true;
     CHECK(kernel.poll_network() && network.during_poll.code() == StatusCode::busy);
     network.probe_during_poll = false;
+    interrupt::drive_events(interrupt::EventSource::network);
     network.transmit = Status::would_block("hosted NIC ring is full");
     const std::array<std::byte, 64> frame{};
     CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().pending == 1);
+    const auto queued = kernel.network_statistics();
+    CHECK(queued.pending == 1 && queued.queued == 1 && !queued.flushed);
     CHECK(kernel.posix().close(fd));
-    CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::busy);
-    CHECK(prepare(kernel) == -16 && commit(kernel) == -22);
+    CHECK(kernel.shutdown_preflight_producers(true).code() == StatusCode::busy);
+    network.capability = Status::unsupported("hosted NIC needs reset");
+    CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
     unchanged(kernel, 0);
-    network.transmit = {};
+    network.capability = {};
+    CHECK(kernel.poll_network() && kernel.transmit_backlog().pending == 1);
+    const auto reaps = network.reaps, receives = network.receives;
+    network.release_credit = true;
     CHECK(kernel.poll_network() && !kernel.transmit_backlog().pending);
+    CHECK(network.reaps == reaps + 1 && network.receives == receives);
+    CHECK(kernel.poll_network() && network.reaps == reaps + 1 && network.receives == receives);
+    const auto drained = kernel.network_statistics();
+    CHECK(!drained.pending && drained.flushed == 1 && queued.pending == 1);
+    CHECK(!net::service_gate.owned_by_current_cpu());
+    std::thread sender(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 1000; ++n)
+            {
+                const net::ServiceScope service;
+                CHECK(kernel.transmit_datagram(frame));
+            }
+        }
+    );
+    u64 previous = drained.direct;
+    for (usize n = 0; n < 1000; ++n)
+    {
+        const auto sample = kernel.network_statistics();
+        CHECK(sample.direct >= previous && sample.direct <= drained.direct + 1000 && !sample.pending);
+        previous = sample.direct;
+    }
+    sender.join();
+    CHECK(kernel.network_statistics().direct == drained.direct + 1000);
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
+}
+
+void udp_neighbours(Kernel& kernel)
+{
+    namespace wire = net::wire;
+    const auto fd = udp_socket(kernel);
+    const auto fd6 = call(kernel, syscall::Number::socket, {OK_AF_INET6, OK_SOCK_DGRAM, 0, 0, 0, 0});
+    CHECK(fd6 >= 3);
+    CHECK(kernel.poll_network());
+    // DAD starts at the first clock sample after driver acceptance.
+    CHECK(kernel.network_deadline() <= mock::now && kernel.poll_network());
+    mock::now += 1'000'000'000;
+    CHECK(kernel.poll_network() && kernel.network_interface().local(wire::link_local_from_mac(network.link.local_mac)));
+
+    const auto send = [&](uptr socket, const auto& address)
+    {
+        std::memcpy(mock::memory.data() + 768, &address, sizeof(address));
+        CHECK(
+            call(
+                kernel,
+                syscall::Number::sendto,
+                {socket, hw::user_begin + 128, 1, 0, hw::user_begin + 768, sizeof(address)}
+            )
+            == 1
+        );
+    };
+    send(fd, ok_sockaddr_in{OK_AF_INET, {0, 53}, {192, 0, 2, 3}, {}});
+    send(fd, ok_sockaddr_in{OK_AF_INET, {0, 53}, {192, 0, 2, 4}, {}});
+    const auto& link = network.link;
+    const auto peer = wire::link_local_from_mac(link.peer_mac);
+    ok_sockaddr_in6 address{OK_AF_INET6, {0, 53}, {}, {}, 0};
+    std::memcpy(address.address, peer.data(), peer.size());
+    send(fd6, address);
+    CHECK(kernel.posix().close(fd) && kernel.posix().close(static_cast<i32>(fd6)));
+    auto& nic = kernel.network_interface();
+    CHECK(nic.arp().pending() == 2 && nic.neighbours().pending() == 1);
+
+    // One held packet reaches Ethernet between PREPARE and COMMIT.
+    CHECK(prepare(kernel) == 1);
+    std::array<std::byte, 60> reply{};
+    auto arp =
+        wire::build_arp(std::span{reply}.subspan(14), 2, link.peer_mac, {192, 0, 2, 3}, link.local_mac, link.local_ip);
+    CHECK(arp && wire::build_ethernet(reply, link.local_mac, link.peer_mac, wire::ethertype_arp, arp.value()));
+    nic.receive(reply, mock::now / 1'000'000);
+    CHECK(kernel.poll_network() && nic.arp().pending() == 1 && nic.neighbours().pending() == 1);
+    CHECK(!kernel.transmit_backlog().pending);
+    CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 2);
+    CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 2);
+    advance(kernel);
+    CHECK(boundary_status && storage_seals == 1 && !native_shutdown_loss().stages);
 }
 
 // TCP owners stay refused; a closed stream leaves only the network clock,
@@ -995,7 +1364,11 @@ namespace ok::detail
     NativeShutdownBoundary boundary;
     auto result = advance_native_shutdown(*boundary_kernel, boundary);
     boundary_status = result ? Status{} : result.status();
-    boundary_action = result ? result.value() : SystemPowerAction::none;
+    boundary_action = result ? result.value() : consume_failed_shutdown(boundary);
+    if (!result)
+    {
+        CHECK(native_shutdown_abandoned() && consume_failed_shutdown(boundary) == SystemPowerAction::none);
+    }
     std::longjmp(boundary_escape, 1);
 }
 } // namespace ok::detail
@@ -1008,14 +1381,24 @@ extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService& service)
     return {};
 }
 
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
+ok::Status NetworkExtension::shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
+    storage_cpu = smp::current_cpu();
     ++storage_preflights;
     return storage_pending ? Status::busy("outstanding storage request") : storage_status;
 }
 
-extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier& barrier)
+ok::Status NetworkExtension::shutdown_storage_preflight(ok::fs::VirtualFileSystem& vfs, ok::SystemPowerAction action)
+{
+    CHECK(block.available == block.used);
+    return shutdown_storage_capability(vfs, action);
+}
+
+ok::Status NetworkExtension::shutdown_storage_seal(
+    ok::fs::VirtualFileSystem&,
+    const ok::ShutdownStorageBarrier& barrier
+)
 {
     ++storage_seals;
     sealed_action = barrier.ticket().action;
@@ -1027,9 +1410,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2);
     static Kernel kernel;
     const std::string_view mode{argv[1]};
-    const bool networked =
-        mode == "revoked" || mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
-    setup(kernel, networked ? &network : nullptr, mode == "halt" || mode == "revoked");
+    setup(kernel, &network, mode == "halt" || mode == "revoked");
     if (mode == "wire")
     {
         wire(kernel);
@@ -1041,6 +1422,45 @@ int main(int argc, char** argv)
     else if (mode == "preflight")
     {
         preflight(kernel);
+    }
+    else if (mode.starts_with("module-"))
+    {
+        auto& loader = native_module_loader();
+        static usize probes{}, checks{}, stops{};
+        static bool fail{};
+        fail = mode == "module-failure";
+        const auto hook = +[](ModuleShutdownPhase phase) -> Status
+        {
+            if (phase == ModuleShutdownPhase::capability)
+            {
+                ++probes;
+                return {};
+            }
+            if (phase == ModuleShutdownPhase::preflight)
+            {
+                ++checks;
+                return {};
+            }
+            ++stops;
+            CHECK(!storage_seals && !interrupt::platform_irqs_started());
+            return fail ? Status::fault("reset failed") : Status{};
+        };
+        HostedModuleInventory::seed(loader, mode == "module-unknown" ? nullptr : hook);
+        CHECK(!loader.shutdown_stop());
+        if (mode == "module-unknown")
+        {
+            CHECK(prepare(kernel) < 0);
+            unchanged(kernel, 0);
+        }
+        else
+        {
+            CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+            CHECK(probes == 1 && !checks && !stops);
+            advance(kernel);
+            CHECK(checks == 1 && stops == 1 && !loader.shutdown_stop());
+            CHECK(!loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
+            CHECK(boundary_status.ok() != fail && storage_seals == (!fail ? 1u : 0u));
+        }
     }
     else if (mode == "pending")
     {
@@ -1083,6 +1503,150 @@ int main(int argc, char** argv)
     else if (mode == "udp-closed")
     {
         udp_closed(kernel);
+    }
+    else if (mode == "display-late" || mode == "display-seal")
+    {
+        rescue_transfer.busy_at = mode == "display-late" ? 1 : 2;
+        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        advance(kernel);
+        CHECK(native::shutdown_retirement_completed && rescue_transfer.after_retirement == rescue_transfer.busy_at);
+        CHECK(boundary_status.code() == StatusCode::busy && !storage_seals);
+    }
+    else if (mode == "display-refused" || mode == "display-stuck")
+    {
+        // An unfinished transfer refuses PREPARE and, after COMMIT, the seal.
+        // A refused one left the device nothing.
+        rescue_transfer.inspected = Status::busy("hosted transfer");
+        CHECK(prepare(kernel) == -16 && commit(kernel) == -22 && !rescue_transfer.waits);
+        rescue_transfer.inspected = {};
+        const bool stuck = mode == "display-stuck";
+        rescue_transfer.finished = stuck ? Status::busy("hosted transfer") : Status::io_error("hosted refusal");
+        auto& seat = display::seat();
+        CHECK(seat.acquire(1, [](display::SeatPid) { return true; }));
+        CHECK(prepare(kernel) == 1 && commit(kernel) == -16);
+        CHECK(seat.holds(1) && !native_shutdown_pending() && !rescue_transfer.waits);
+        CHECK(seat.release(1) && commit(kernel) == 0);
+        advance(kernel);
+        CHECK(rescue_transfer.waits == 1 && network.stops == 1);
+        CHECK(rescue_transfer.after_retirement == (stuck ? 0u : 2u));
+        CHECK(rescue_transfer.inspections == 2 + rescue_transfer.after_retirement);
+        CHECK(boundary_status.ok() != stuck && storage_seals == !stuck && boundary_action == SystemPowerAction::halt);
+    }
+    else if (mode == "udp-neighbours")
+    {
+        udp_neighbours(kernel);
+    }
+    else if (mode == "udp-gate")
+    {
+        udp_gate(kernel);
+    }
+    else if (mode == "udp-fault")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1);
+        network.transmit = Status::would_block();
+        network.busy_samples = 1;
+        network.tx_fault = true;
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame));
+        CHECK(commit(kernel) == 0 && network.tx_samples == 1);
+        CHECK(!kernel.network_statistics().pending && native_shutdown_loss().frames == 3);
+        advance(kernel);
+        CHECK(boundary_status.code() == StatusCode::fault && !storage_seals);
+        CHECK(native_shutdown_loss().stages && boundary_action == SystemPowerAction::halt);
+    }
+    else if (mode == "udp-stuck")
+    {
+        const auto fd = udp_socket(kernel);
+        network.busy_samples = ~usize{};
+        network.owners = 8;
+        const std::array<std::byte, 64> frame{};
+        for (usize i = 0; i < network.owners; ++i)
+        {
+            CHECK(kernel.transmit_datagram(frame));
+        }
+        network.transmit = Status::would_block();
+        for (usize i = 0; i < 4; ++i)
+        {
+            CHECK(kernel.transmit_datagram(frame));
+        }
+        CHECK(kernel.posix().close(fd));
+        CHECK(prepare(kernel) == 1 && kernel.transmit_backlog().pending == 4 && !network.tx_samples);
+        CHECK(commit(kernel) == 0 && !kernel.transmit_backlog().pending);
+        CHECK(kernel.transmit_backlog().dropped == 4);
+        advance(kernel);
+        // A cable nobody listens on costs its frames, not the clean storage.
+        CHECK(boundary_status && network.tx_samples == 65536 && network.revalidations == 1);
+        CHECK(network.stops == 1 && storage_seals == 1 && boundary_action == SystemPowerAction::halt);
+        CHECK(native_shutdown_loss().frames == 12 && !native_shutdown_loss().stages);
+    }
+    else if (mode == "udp-submit-fault")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1);
+        network.transmit = Status::would_block();
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame));
+        network.transmit = Status::fault("hosted submission failure");
+        CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 1);
+        advance(kernel);
+        CHECK(boundary_status.code() == StatusCode::fault && !storage_seals);
+    }
+    else if (mode == "udp-late" || mode == "udp-giveup")
+    {
+        static_cast<void>(udp_socket(kernel));
+        network.transmit = Status::would_block();
+        network.release_credit = mode == "udp-late";
+        network.busy_samples = 2;
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame) && kernel.transmit_datagram(frame));
+        CHECK(prepare(kernel) == 1 && kernel.transmit_backlog().pending == 2);
+        CHECK(commit(kernel) == 0 && !kernel.transmit_datagram(frame));
+        const auto samples = network.tx_samples;
+        CHECK(commit(kernel) == 0 && network.tx_samples == samples);
+        const auto stats = kernel.network_statistics();
+        CHECK(!stats.pending && stats.flushed + stats.dropped == 2);
+        CHECK(stats.dropped == (network.release_credit ? 0u : 2u));
+        CHECK(native_shutdown_loss().frames == stats.dropped && samples <= 65536);
+        advance(kernel);
+        CHECK(boundary_status && storage_seals && boundary_action == SystemPowerAction::halt);
+    }
+    else if (mode == "udp-secondary")
+    {
+        auto& scheduler = kernel.scheduler();
+        CHECK(scheduler.configure_cpus(2) && scheduler.set_online_cpus(3));
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(scheduler.activate_thread(1, scheduler.find(1)->leader().tid, 1));
+        smp::arm_bkl_checks();
+        CHECK(prepare(kernel) == -1 && !storage_preflights && !network.preflights);
+        smp::bkl_lock();
+        CHECK(prepare(kernel) == 1 && extension_cpu == 1 && storage_cpu == 1);
+        static usize wakes{};
+        const auto violations = smp::lock_violation_count(1);
+        smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+        {
+            CHECK(cpu == 0 && native_shutdown_pending() && smp::return_work[0].pending());
+            ++wakes;
+        };
+        {
+            const smp::ScopedHostedCpu boot{0};
+            smp::return_work[0].begin();
+            CHECK(smp::return_work[0].try_idle());
+        }
+        CHECK(commit(kernel) == 0 && native_shutdown_pending());
+        CHECK(wakes == 1 && (smp::cpu_record(0).ipi_pending.load() & smp::ipi_device));
+        CHECK(commit(kernel) == 0 && wakes == 1);
+        {
+            const smp::ScopedHostedCpu boot{0};
+            smp::return_work[0].begin();
+            auto& init = *scheduler.find(1);
+            native::ReturnBudget turn{mock::now, ~u64{0}, 2};
+            CHECK(!turn.available(kernel, init, init.leader()));
+        }
+        CHECK(smp::lock_violation_count(1) == violations);
+        smp::detail::ipi_sender = nullptr;
+        CHECK(native::shutdown_outer_boundary(kernel).code() == StatusCode::denied);
+        smp::bkl_unlock();
     }
     else if (mode == "udp-open")
     {

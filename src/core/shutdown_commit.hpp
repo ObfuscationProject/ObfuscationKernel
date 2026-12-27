@@ -9,13 +9,20 @@ template <ShutdownServices Services>
 Status commit_and_notify(
     ShutdownCoordinator<Services>& coordinator,
     const Result<ShutdownCaller>& caller,
-    ShutdownTicket ticket
+    ShutdownTicket ticket,
+    auto&& publish
 )
 {
-    auto status = caller ? coordinator.commit(caller.value(), ticket) : caller.status();
-    if (coordinator.must_hold())
+    const bool queued = coordinator.must_hold();
+    const auto status = caller ? coordinator.commit(caller.value(), ticket) : caller.status();
+    if (status && !queued)
     {
-        smp::return_work[0].post();
+        publish();
+        smp::return_work[0].post_before_wake();
+        if (smp::current_cpu())
+        {
+            smp::send_ipi(0, smp::ipi_device);
+        }
     }
     return status;
 }

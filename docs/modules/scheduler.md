@@ -235,7 +235,9 @@ it to repeat. CPU 0 resets before step admission, housekeeping and pick.
 Secondaries reset before checking hotplug, bottom halves and run queues.
 The first repeat checks for peers, pending signals, events, bottom halves,
 hotplug, display service, UDP readiness changes, ready tasks and RCU work.
-It samples the module timer and network deadline. Each repeat checks a
+It samples the module timer and network deadline. A nonempty UDP send
+queue makes that deadline immediate, even without NIC credit. A pending
+shutdown stops every repeat. Each repeat checks a
 fresh clock sample against the earliest limit. An active display lease
 requires a pass between entries so poll sees serviced vblank events.
 Subsequent decisions use time and entry bounds and a final word load.

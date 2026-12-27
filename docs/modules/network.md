@@ -230,14 +230,56 @@ Layers:
   Frame overflow spends no routing retries.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
+- A datagram blocked by a full NIC ring waits in a four-frame FIFO.
+  On a live configured link, UDP reports POLLOUT while the FIFO has room,
+  even before the first NIC sample. A send publishes space after offering
+  older frames first. A full FIFO refuses another frame with ENOBUFS.
+  The poller publishes the space left after its last flush. Reopening a
+  full FIFO wakes UDP poll waiters. The space is shared, so a competing
+  sender can take it before a waiter resumes. TCP and interface control
+  frames use only NIC credit. A queued send posts the
+  network source. A nonempty FIFO vetoes idle and another syscall entry
+  even at zero NIC credit. Without a post the next pass samples TX
+  completions and retries a blocked FIFO without consuming RX. A waiter
+  woken by that recovery receives poll credit even on an IRQ-driven link.
+  The driver must allow `network_poll_transmit` without an IRQ and report
+  current credit after reaping at most the requested budget.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an
   activated observer, the network clock and idle UDP sockets, open or closed,
-  do not refuse a halt. Closing admission stops the link poller; native
+  do not refuse a halt. COMMIT stops new link polls under the service gate; native
   retirement and the resource drain close the sockets, and the drained check
-  refuses a UDP endpoint that outlived them. In-flight work refuses PREPARE:
-  the poller's own pass and datagrams still queued for the NIC (EBUSY), any
-  TCP owner and a retired link (EOPNOTSUPP). The distribution answers for its
-  NIC in its own `shutdown_preflight` and stops it in `shutdown_stop_producers`.
+  refuses a UDP endpoint that outlived them. PREPARE admits a backlog on
+  a configured link whose owner passes `shutdown_capability`, even if the
+  hardware queue is full. It leaves the frames in place. The poller's own
+  pass still refuses with EBUSY, TCP owners and retired links with EOPNOTSUPP.
+  Final revalidation requires an empty FIFO and a successful distribution
+  `shutdown_preflight`. One hold of the service gate covers the
+  owner checks and the module and extension inspection. PREPARE only tries the
+  gate for a moment (EBUSY), because a holder may wait for entropy longer than
+  PID 1's deadline. After a failed first try, the bounded wait counts one
+  contention and marks the CPU `SPINNING` while it serves pending interrupts
+  and retries. The drained inspection waits for the gate. COMMIT validates
+  ownership under the BKL before taking `net_service` (see locking.md).
+  The gate covers publication of pending and up to 65536 TX-only samples.
+  On the committing CPU, `shutdown_transmit_idle` reaps TX and reports
+  outstanding owners even on error. Between samples the kernel retries
+  accepted frames oldest first through `network_try_transmit`. The last
+  sample accounts for all submissions. Only `would_block` is transient.
+  A hard error from either call prevents a clean seal.
+  The kernel drops residual FIFO entries and counts them and unconfirmed
+  hardware owners as abandoned. Once COMMIT closes network admission under
+  the service gate, it also counts every IP packet still held by ARP or
+  IPv6 neighbour discovery. Resolution stops with the poller. A packet
+  handed to Ethernet has left its cache and cannot count twice. The
+  `abandoned_frames` total excludes earlier drops, refusals and unsent
+  interface control messages. Repeating COMMIT does not recount losses.
+  Packet loss alone permits a clean seal.
+  Final preflight must validate late completions without releasing DMA
+  storage. During `shutdown_stop_producers` the driver must detach the IRQ,
+  obtain reset acknowledgement, then order and validate the retained used
+  ring against the ownership ledger before clearing the queues. A malformed
+  completion or failed reset must fail producer stop and prevent the seal.
+  A valid late completion leaves the COMMIT count unchanged.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
 labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window
@@ -259,13 +301,14 @@ Linux receive and send timeouts, poll and nested epoll timers use the
 scheduler heap. DNS resolution runs outside this stack. A resolver waiting
 on a socket uses the same receive or poll deadline as any other caller.
 
-Queued output with credit, loopback work, deferred closes and undelivered
-readiness changes require another pass. CPU 0 also checks the network
+A nonempty UDP FIFO, TCP output with credit, loopback work, deferred
+closes and undelivered readiness changes require another pass. CPU 0 also checks the network
 deadline before repeating a syscall and keeps it as a limit for the turn.
 A socket update on any CPU posts CPU 0 and cancels its published idle
 window. The first remote cancellation sends one kick. The first link
-pass obtains initial credit. A driven link then uses device posts for RX
-and TX completions. A full control queue defers new solicitations until
+pass samples the NIC even if activation already published FIFO space.
+A driven link then uses device posts for RX and can retry a blocked FIFO
+without one. A full control queue defers new solicitations until
 space returns, while expiry still runs. A link without a bound line
 requests a poll within 10 ms. RX budget exhaustion reposts the device
 immediately.

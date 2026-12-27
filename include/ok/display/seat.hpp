@@ -154,6 +154,11 @@ public:
         return index < max_inputs && inputs_[index].device;
     }
 
+    [[nodiscard]] const InputDevice* input_device(u32 index) const
+    {
+        return has_input(index) ? inputs_[index].device : nullptr;
+    }
+
     [[nodiscard]] usize scanout_count() const
     {
         usize count = 0;
@@ -216,7 +221,7 @@ public:
             if (slot.device)
             {
                 static_cast<void>(slot.device->activate());
-                std::array<InputRecord, 16> scratch{};
+                std::array<InputSample, 16> scratch{};
                 for (usize round = 0; round < 64 && slot.device->poll(scratch) == scratch.size(); ++round)
                 {
                 }
@@ -362,6 +367,16 @@ public:
             return true;
         }
         return inputs_[index].count != 0;
+    }
+
+    [[nodiscard]] bool input_from_interrupt(u32 index) const
+    {
+        if (!has_input(index))
+        {
+            return false;
+        }
+        const auto& slot = inputs_[index];
+        return slot.count && slot.origins[slot.head] == InputOrigin::interrupt;
     }
 
     // The earliest instant a blocked display read becomes ready, or 0.
@@ -621,6 +636,11 @@ public:
         auto& slot = scanouts_[display];
         if (!slot.active)
         {
+            // A late reclaim could replace the new scanout.
+            if (auto status = settle_rescue_console(false); !status)
+            {
+                return status;
+            }
             if (auto status = slot.device->activate(); !status)
             {
                 return status;
@@ -940,6 +960,7 @@ private:
         InputDevice* device{nullptr};
         FixedString<OK_INPUT_DEVICE_NAME_CAPACITY> name{};
         std::array<ok_input_event, input_queue_capacity> queue{};
+        std::array<InputOrigin, input_queue_capacity> origins{};
         usize head{0};
         usize count{0};
         u32 dropped{0};
@@ -968,14 +989,14 @@ private:
     static bool drain(InputSlot& slot, u64 now_ns)
     {
         bool chord = false;
-        std::array<InputRecord, input_drain_batch> records{};
+        std::array<InputSample, input_drain_batch> records{};
         for (usize round = 0; round < input_drain_rounds; ++round)
         {
             const auto polled = slot.device->poll(records);
             const auto count = polled < records.size() ? polled : records.size();
             for (usize index = 0; index < count; ++index)
             {
-                const auto& record = records[index];
+                const auto& record = records[index].record;
                 if (record.type == OK_INPUT_TYPE_KEY)
                 {
                     const u8 bit = record.code == chord_left_ctrl || record.code == chord_right_ctrl ? 1
@@ -996,11 +1017,13 @@ private:
                     --slot.count;
                     ++slot.dropped;
                 }
-                auto& event = slot.queue[(slot.head + slot.count) % slot.queue.size()];
+                const auto tail = (slot.head + slot.count) % slot.queue.size();
+                slot.origins[tail] = records[index].origin;
+                auto& event = slot.queue[tail];
                 event.timestamp_ns = now_ns;
-                event.type = records[index].type;
-                event.code = records[index].code;
-                event.value = records[index].value;
+                event.type = record.type;
+                event.code = record.code;
+                event.value = record.value;
                 ++slot.count;
             }
             if (count < records.size())
@@ -1069,7 +1092,8 @@ Result<u32> attach_module_scanout(std::string_view device);
 Result<u32> attach_module_input(std::string_view device);
 
 // After a lease ended: let the kernel rescue console show its own image again
-// on the displays the lease holder used (ok_platform_display_reclaim).
+// on the displays the lease holder used (ok_platform_display_reclaim). What
+// did not finish stays recorded for settle_rescue_console (device.hpp).
 void reclaim_rescue_console();
 
 } // namespace ok::display

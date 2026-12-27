@@ -12,12 +12,12 @@ own display and keyboard paths remain only as the text rescue console.
 | Piece | Where |
 | --- | --- |
 | UAPI records, ioctl numbers, versions | `include/ok/uapi/display.h` (version 2), `include/ok/uapi/input.h` (version 1) |
-| Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v1`) |
+| Driver interfaces (virtual: a runtime module boundary) | `include/ok/display/device.hpp`: `ScanoutDevice` (`ok.display.scanout.v1`), `InputDevice` (`ok.input.device.v2`) |
 | seat0 state | `include/ok/display/seat.hpp` (`ok::display::Seat`), instance in `src/driver/display_seat.cpp` |
 | Module device attachment | `src/core/display_attach.cpp` (`attach_module_scanout`, `attach_module_input`) |
 | Device nodes | `include/ok/fs/display_node.hpp`, `src/fs/devfs.cpp` |
 | System calls | `src/user/runtime/display.cpp` (native personality) |
-| Rescue console reclaim | `ok_platform_display_reclaim` in the fw_cfg platforms, `RamFbConsole::reclaim` |
+| Rescue console reclaim | `ok_platform_display_reclaim` and `ok_platform_display_settle` in the fw_cfg platforms, `RamFbConsole`, `FwCfgWrite` |
 
 ## Device attachment
 
@@ -54,7 +54,7 @@ its first kernel access.
 | displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
-| displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
+| displayN | `PRESENT` | Requires the lease. The first present returns `EBUSY` while firmware owns a rescue reclaim. The seat activates the scanout on first use. Each present copies the buffer into the driver's framebuffer and flushes it. Each flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
 | displayN | `WAIT_VBLANK` | Blocks until the given sequence starts (zero selects the next). Returns `EOVERFLOW` before copying out or sleeping if the timestamp exceeds 64 bits. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
@@ -69,8 +69,8 @@ to its output. The record is an addition: `ok_input_device_info`, the event
 layout and `OK_INPUT_UAPI_VERSION` (1) are unchanged, so programs built
 against UAPI 0.18.0 behave as before.
 
-Input queue: each input slot queues 512 records (8 KiB; 64 KiB for the
-eight slots). One service pass takes at most 16 batches of 16 records from a
+Each input slot queues 512 records (8 KiB) and 512 bytes of origin
+tags, for a total of 68 KiB across the eight slots. One service pass takes at most 16 batches of 16 records from a
 device, so the queue holds two full passes, and a burst of 100 key events
 (200 records, each key with its SYN report) reaches a client that reads only
 after the pass that took the burst. A read copies through a 64-record stack
@@ -92,14 +92,56 @@ while a revocation event remains readable. A mode change wakes from its
 ioctl. A woken read re-dispatches. A new lease posts CPU 0. While the
 lease is active CPU 0 runs a full pass between entries and skips the
 tickless halt, including for event-only presents with no sleeping thread.
-Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
-kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
-while a lease is held CPU 0's step keeps its pass going, for polled
-controllers (xHCI) and display events, which are due on the clock.
+
+While a lease is active the kernel publishes the attached input devices
+for IRQ handlers. Construct an `interrupt::InputIrq` with the device and
+callback. Bind and remove it with `bind_input_irq` and `unbind_input_irq`
+under the kernel lock. Supply an InputArm with the handler's queue lock,
+notification enable and harvest functions. After installation the kernel
+takes that lock, enables notifications, fences and harvests once more.
+Repost all consumed descriptors, including lease-start discards.
+Keep it alive through removal. The callback returns
+`InputCount{added}` after publishing records for `poll()`.
+Only the currently executing callback on this CPU can post through its
+own binding. Another handler on that line and a nested drain cannot borrow
+it. The driver still answers for the count actually staged. Zero never
+posts. On the PC, while the
+8042 is lent, the rescue handlers skip their input post. The PS/2 driver
+uses `Ps2Irqs(keyboard, mouse, handler)`. `bind_ps2_irqs` resolves ISA
+1 and 12 through the rescue routing. Both installation and removal
+change the two handler lists under one router lock. A local snapshot of
+either line refuses the operation before mutation.
+Serialize both handlers and polling at the controller. From either handler
+return `InputCount{keys, pointer}` with successful insertions only.
+For Virtio count staged records separately from recycled buffers, which
+include drops when full. Drivers without an IRQ continue to use periodic service.
+
+The PC loan and return run under the BKL with the module pump excluded.
+`lend_rescue_input(true, framing)` writes the boot mouse packet length. The driver
+must preserve the controller settings and consume that length. On return
+the platform resets modifiers and posts rescue work synchronously.
+Each outgoing decoder calls `framing.leave(mouse_index, extended)`.
+Before decoding, consume `discard_mouse()` or `discard_key(byte)` on
+the corresponding port. This discards exactly the old packet tail,
+including an E0 suffix or remaining Pause sequence across short loans,
+even for a quiet loan. No reinitialization reads or flushes pending bytes.
+
+A seat post invalidates CPU 0's current turn even if the top half ran
+before that turn began. The first remote post sends a device IPI.
+CPU 0 checks the mask
+before idling. The CPU servicing the seat takes the mask before polling,
+so a handler racing the poll leaves work for another pass. Drivers return `InputSample`
+records tagged at insertion under the device lock. The oldest readable
+record determines interrupt or poll credit even if the mark and harvest
+land in different passes. Lease changes count as thread wakes.
+The rescue controller mode is independent. Housekeeping samples
+the service clock after taking its turn and keeps the readiness time
+monotonic. The full passes serve polled controllers and software vblank.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel
-lock state. A free ioctl or poll that names a display, input or seat node
+lock state. A free poll of an epoll set (including nested readers), or a free ioctl
+or poll that names a display, input or seat node
 bails out to the lock (the route, and `begin_poll` before any side effect);
 read and file mmap of these nodes bail out as for any provider without
 concurrent I/O; the service pass runs under the lock in housekeeping, and
@@ -154,8 +196,43 @@ keyboard paths (PS/2 on the PC, the first Virtio keyboard and mouse of the
 Arm, RISC-V and LoongArch virt boards). A display module that shares the
 rescue console's device, ramfb, points the firmware at its own framebuffer
 on `activate`; when the lease ends `ok_platform_display_reclaim` points it
-back. Driver modules take only devices nobody has claimed (a Virtio device
-whose status is nonzero belongs to the kernel rescue console).
+back. `FwCfgWrite` remembers an unfinished transfer and waits for the device
+to return its descriptor before reusing it.
+
+DMA barriers order the item and descriptor before notification, notification
+before polling, and terminal completion before reuse. For MMIO, arm32 and
+rv32 write only the low half of the big-endian DMA register at offset 4.
+The 64-bit MMIO boards write the whole register. PC port I/O writes the high
+half then the low half.
+
+`settle_rescue_console(false)` inspects the descriptor once.
+`settle_rescue_console(true)` waits for a bounded time and repeats a failed
+reclaim. Either call can observe a late success. It completes only the
+submitted request. A newer reclaim stays pending. A late refusal cannot
+revive a forgotten request.
+
+Any active scanout can request platform reclaim at lease end, including
+a GPU scanout. A new lease may start while firmware still owns the descriptor.
+Under the kernel lock, the seat calls `settle_rescue_console(false)` before
+each new scanout activation. A busy descriptor returns EBUSY from present
+before calling the device, copying pixels or queuing a flip. The holder
+can retry with the same buffer. Already active scanouts skip this check.
+A platform without a settle hook always succeeds. The driver remains
+responsible for its own activation DMA.
+
+PREPARE refuses an unfinished transfer (EBUSY) but allows a live lease.
+After service groups quiesce, COMMIT and final revalidation refuse any
+remaining seat lease (EBUSY), including PID 1's. Module capability and
+final preflight both check the module's own DMA. Only capability must
+refuse a busy platform descriptor. Final preflight must defer that wait
+to module stop, where `settle_rescue_console(true)` may run without a lease.
+A timeout must fail stop. The kernel also waits for the platform descriptor
+after display modules stop. The kernel inspects it again after native
+retirement and just before sealing storage. A device that still owns it
+prevents a clean seal. A terminal refusal returns the descriptor.
+Display modules import the same call. Driver modules take
+only devices nobody has claimed (a Virtio device whose status is nonzero
+belongs to the kernel rescue console).
 
 ## Evidence
 

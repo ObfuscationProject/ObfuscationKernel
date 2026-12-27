@@ -24,6 +24,10 @@ PROFILES = (
 )
 TERMINAL_INPUTS = (
     "src/arch/terminal_power.cpp",
+    "src/arch/pci_config.cpp",
+    "src/arch/pci_config_port.hpp",
+    "src/arch/x86_64/ops.cpp",
+    "include/ok/arch/pci_config.hpp",
     "tests/host/terminal_power_tests.cpp",
     "include/ok/arch/terminal_power.hpp",
     "include/ok/arch/pc8042_reset.hpp",
@@ -419,7 +423,9 @@ def main():
         ])
         terminal_sources = [kernel / "src/arch/terminal_power.cpp", kernel / "tests/host/terminal_power_tests.cpp"]
         for label, profile, reboot, poweroff in matrix:
-            project, defines = prepare(label, terminal_sources, profile, reboot, poweroff)
+            # Only the PIIX4 policy reads PCI configuration registers.
+            pci = [kernel / "src/arch/pci_config.cpp", kernel / "src/arch/x86_64/ops.cpp"] if poweroff else []
+            project, defines = prepare(label, terminal_sources + pci, profile, reboot, poweroff)
             run([tools["xmake"], "build", "-j" + str(args.jobs), "-v", "control"], project, "build-" + label)
             binary = exact_file(project / "bin/control")
             binary_sha = sha(binary)

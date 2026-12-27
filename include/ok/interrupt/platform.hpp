@@ -2,7 +2,13 @@
 
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/sched/wait_registration.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
+
+namespace ok::display
+{
+class InputDevice;
+} // namespace ok::display
 
 namespace ok::interrupt
 {
@@ -38,8 +44,96 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_started();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
+#if !defined(OK_NATIVE_MODULE_BUILD)
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
+#endif
+class Ps2Irqs;
+class InputIrq;
+
+struct InputArm
+{
+    using Lock = smp::RankedSpinLock<smp::LockRank::device>;
+    Lock& lock;
+    void (&enable)(InputIrq&);
+    void (&harvest)(InputIrq&);
+};
+
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger, InputArm arm);
+Status unbind_input_irq(InputIrq& binding);
+
+struct InputCount
+{
+    usize added{}, auxiliary{};
+};
+
+// The callback reports only new records staged for this device's poll().
+class InputIrq final
+{
+public:
+    using Handler = InputCount (*)(InputIrq&);
+
+    constexpr InputIrq(display::InputDevice& device, Handler handler)
+        : device_(device)
+        , handler_(handler)
+    {
+    }
+
+    InputIrq(const InputIrq&) = delete;
+    InputIrq& operator=(const InputIrq&) = delete;
+
+    display::InputDevice& device() const
+    {
+        return device_;
+    }
+
+private:
+    friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger, InputArm);
+#if defined(__x86_64__) || defined(__i386__)
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
+#endif
+    friend class Ps2Irqs;
+    Status install(IrqLine line, IrqTrigger trigger);
+    friend Status unbind_input_irq(InputIrq&);
+    void post(InputCount count) const;
+
+    constexpr InputIrq(display::InputDevice& keyboard, display::InputDevice& mouse, Handler handler)
+        : device_(keyboard)
+        , handler_(handler)
+        , auxiliary_(&mouse)
+    {
+    }
+
+    static void invoke(void*, IrqLine);
+    display::InputDevice& device_;
+    const Handler handler_;
+    display::InputDevice* const auxiliary_{};
+    IrqLine line_{};
+    bool bound_{};
+};
+
+#if defined(__x86_64__) || defined(__i386__)
+// Either i8042 line can drain both ports.
+class Ps2Irqs final
+{
+public:
+    constexpr Ps2Irqs(display::InputDevice& keyboard, display::InputDevice& mouse, InputIrq::Handler handler)
+        : keyboard_(keyboard, mouse, handler)
+        , mouse_(keyboard, mouse, handler)
+    {
+    }
+
+private:
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
+    InputIrq keyboard_, mouse_;
+};
+
+Status bind_ps2_irqs(Ps2Irqs&);
+Status unbind_ps2_irqs(Ps2Irqs&);
+#endif
+
 // Runs pending bottom halves with the caller's kernel lock state unchanged.
 // Handlers run outside the router lock and take only ranks from device up.
 usize drain_platform_irqs();
@@ -115,9 +209,9 @@ inline constexpr usize event_source_count = 3;
 struct EventStatistics
 {
     bool driven{false};
-    usize posted{0};
-    usize served{0}; // Passes that served a post.
-    usize polled{0}; // Passes that polled the source before it was driven.
+    u64 posted{0};
+    u64 served{0}; // Passes that served a post.
+    u64 polled{0}; // Passes that polled the source before it was driven.
 };
 
 // The CPU whose kernel loop serves the event sources.
@@ -148,7 +242,7 @@ enum class TimerWake : u8
     user,
 };
 void record_timer_latency(TimerWake wake, u64 late, u64 frequency);
-[[nodiscard]] const time::LatencyHistogram& timer_latency(TimerWake wake);
+[[nodiscard]] time::LatencyHistogram timer_latency(TimerWake wake);
 
 // Driver waits for a device (a block or entropy request, a blocking transmit)
 // by how they waited: on the device's bound line, reading the device once and
@@ -163,13 +257,115 @@ enum class DeviceWait : u8
 };
 inline constexpr usize device_wait_count = 3;
 
+class DeviceBinding;
+Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger);
+Status unbind_device_irq(DeviceBinding& binding);
+
+// Keep the request gate, device and completion kind together across delayed attachment.
+class DeviceBinding
+{
+public:
+    using RequestGate = smp::ServingGate<smp::LockRank::block_request>;
+
+    [[nodiscard]] bool bound() const
+    {
+        return bound_;
+    }
+
+    [[nodiscard]] IrqLine line() const
+    {
+        return line_;
+    }
+
+    [[nodiscard]] DeviceWait kind() const
+    {
+        return kind_;
+    }
+
+private:
+    template <DeviceWait>
+    friend class DeviceIrq;
+    friend Status bind_device_irq(DeviceBinding&, IrqLine, IrqTrigger);
+    friend Status unbind_device_irq(DeviceBinding&);
+
+    constexpr DeviceBinding(DeviceWait kind, void* device, IrqHandler handler)
+        : kind_(kind)
+        , device_(device)
+        , handler_(handler)
+    {
+    }
+
+    const DeviceWait kind_;
+    void* const device_;
+    const IrqHandler handler_;
+    RequestGate gate_{};
+    IrqLine line_{};
+    bool bound_{};
+};
+
+template <DeviceWait Kind>
+class DeviceIrq final : public DeviceBinding
+{
+    static_assert(Kind == DeviceWait::block || Kind == DeviceWait::entropy || Kind == DeviceWait::transmit);
+
+public:
+    template <class Owner>
+    constexpr DeviceIrq(Owner& device, IrqHandler handler)
+        : DeviceBinding(Kind, &device, handler)
+    {
+    }
+
+    RequestGate& request_gate()
+    requires(Kind != DeviceWait::transmit)
+    {
+        return gate_;
+    }
+};
+
 struct DeviceWaitStatistics
 {
     usize interrupt{0};
     usize polled{0};
 };
 
-void count_device_wait(DeviceWait device, bool interrupt);
+// One request, under its binding's gate. A refused wait switches this
+// completion to polling even though the binding remains installed.
+class DeviceCompletion final
+{
+public:
+    explicit DeviceCompletion(const DeviceBinding& binding)
+        : binding_(binding)
+        , driven_(binding.bound())
+    {
+    }
+
+    DeviceCompletion(const DeviceCompletion&) = delete;
+    DeviceCompletion& operator=(const DeviceCompletion&) = delete;
+
+    [[nodiscard]] bool interrupt_mode() const
+    {
+        return driven_ && !counted_;
+    }
+
+    [[nodiscard]] bool wait()
+    {
+        if (!interrupt_mode() || !wait_for_line(binding_.line()))
+        {
+            driven_ = false;
+            return false;
+        }
+        static_cast<void>(drain_platform_irqs());
+        return true;
+    }
+
+private:
+    friend void count_device_wait(DeviceCompletion&);
+    const DeviceBinding& binding_;
+    bool driven_;
+    bool counted_{};
+};
+
+void count_device_wait(DeviceCompletion& completion);
 [[nodiscard]] DeviceWaitStatistics device_wait_statistics(DeviceWait device);
 
 // Board routing for device drivers: the platform line a device interrupts on.
@@ -179,6 +375,10 @@ struct PlatformLine
     IrqTrigger trigger{IrqTrigger::level};
 };
 
+#if defined(__x86_64__) || defined(__i386__)
+// Shared PS/2 lines follow the same firmware overrides as the rescue handlers.
+[[nodiscard]] Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger);
+#endif
 // QEMU virt's virtio-mmio transport `slot` (arm32, aarch64, rv64, rv32).
 [[nodiscard]] Result<PlatformLine> virtio_mmio_line(usize slot);
 // PCI bus 0 device `device`, interrupt pin `pin` (1 = INTA .. 4 = INTD).

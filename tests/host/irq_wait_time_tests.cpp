@@ -4,10 +4,14 @@
 #include "arch/x86_common/pit.hpp"
 #include "hosted_race.hpp"
 #include "interrupt/console_ring.hpp"
+#include "interrupt/event_counter.hpp"
 #include "interrupt/idle_deadline.hpp"
+#include "interrupt/shutdown.hpp"
 #include "ok/abi/linux_timer.hpp"
+#include "ok/driver/qemu_virt/virtio_pci_input.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/sched/idle_window.hpp"
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
@@ -162,8 +166,7 @@ static void check_pit()
     for (auto wake : {TimerWake::idle, TimerWake::user, TimerWake::idle, TimerWake::user})
     {
         const auto ticks = interrupt::platform_irq_statistics().ticks;
-        const auto& latency = interrupt::timer_latency(wake);
-        const auto samples = latency.count();
+        const auto samples = interrupt::timer_latency(wake).count();
         unsigned reads{};
         const auto latch = [&](u16 port, u8 value)
         {
@@ -178,6 +181,7 @@ static void check_pit()
         Pit::tick(read, latch, wake);
         CHECK(reads == 2 && writes == 4);
         CHECK(interrupt::platform_irq_statistics().ticks == ticks + 1);
+        const auto latency = interrupt::timer_latency(wake);
         CHECK(latency.count() == samples + 1 && latency.maximum() == time::ticks_to_nanoseconds(100, Pit::frequency));
         writes = 3;
     }
@@ -557,6 +561,7 @@ static void check_irq_follow_against_leave()
         std::thread top_half(
             [&]
             {
+                const smp::ScopedHostedCpu hosted{1};
                 while (!go.load(std::memory_order_acquire))
                     ;
                 for (int attempt = 0; attempt < 8; ++attempt)
@@ -601,6 +606,47 @@ static void concurrent_service(void* context, interrupt::IrqLine line)
     std::this_thread::yield();
     state.calls.fetch_add(1);
     state.running.fetch_sub(1);
+}
+
+static void check_live_binding_report()
+{
+    interrupt::ModelIrqChip chip;
+    interrupt::IrqRouter<interrupt::ModelIrqChip> router(chip);
+    CHECK(chip.initialize());
+    std::atomic<bool> observed{};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 100; ++n)
+            {
+                while (!router.bound(7))
+                {
+                    std::this_thread::yield();
+                }
+                observed.store(true, std::memory_order_relaxed);
+                while (router.bound(7))
+                {
+                    std::this_thread::yield();
+                }
+                observed.store(false, std::memory_order_relaxed);
+            }
+        }
+    );
+    for (usize n = 0; n < 100; ++n)
+    {
+        CHECK(router.bind(7, interrupt::IrqTrigger::level, service, nullptr));
+        while (!observed.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        CHECK(router.unbind(7, service, nullptr));
+        while (observed.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+    }
+    reader.join();
 }
 
 static void check_irq_router_concurrency()
@@ -1143,6 +1189,17 @@ struct ModelUart
 
 static void check_console_ring()
 {
+    usize samples{};
+    CHECK(!interrupt::console_tx_ready(
+        [&]
+        {
+            ++samples;
+            return false;
+        },
+        [] { return true; }
+    ));
+    CHECK(samples == 100000);
+    CHECK(interrupt::console_tx_ready([&] { return ++samples > 200000; }, [] { return false; }));
     using interrupt::EventSource;
     ModelUart uart;
     const auto read = [&] { return uart.read(); };
@@ -1197,6 +1254,49 @@ static void check_console_ring()
     );
     CHECK(interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'F');
     CHECK(!interrupt::take_event(EventSource::console) && quiet_calls == 2);
+
+    // A shared-line handler can be the one to finish a quiet refill.
+    for (int i = 0; i < 5; ++i)
+    {
+        uart.receive(i);
+    }
+    ring.fill(read, set_quiet);
+    CHECK(quiet);
+    for (int i = 0; i < 4; ++i)
+    {
+        CHECK(ring.take(read, set_quiet) == i);
+    }
+    ring.fill(read, set_quiet);
+    CHECK(!quiet && ring.take(read, set_quiet) == 4);
+    interrupt::discard_event(EventSource::console);
+
+    constexpr unsigned count = 12000;
+    unsigned next{};
+    std::atomic<bool> done{};
+    const auto fifo = [&] { return next == count ? -1 : static_cast<int>((next++) % 251); };
+    std::thread handler(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            while (!done.load())
+            {
+                ring.fill(fifo);
+            }
+        }
+    );
+    for (unsigned i = 0; i < count;)
+    {
+        const int value = ring.take(fifo);
+        if (value >= 0)
+        {
+            CHECK(value == static_cast<int>(i % 251));
+            ++i;
+        }
+    }
+    done = true;
+    handler.join();
+    CHECK(ring.take(fifo) == -1 && next == count);
+    interrupt::discard_event(EventSource::console);
 }
 
 // An ideal counter with no intervening service time or external interrupts.
@@ -1598,6 +1698,28 @@ static void check_timer_records()
     );
 }
 
+namespace ok::time
+{
+struct HostedHistogram
+{
+    static void check()
+    {
+        LatencyHistogram samples;
+        samples.record(1);
+        samples.count_ = samples.buckets_[1] = (u64{1} << 32) - 1;
+        samples.record(1);
+        samples.record(2);
+        CHECK(samples.count() == (u64{1} << 32) + 1 && samples.percentile(999) == 1);
+        samples.count_ = ~u64{0};
+        samples.buckets_[1] = samples.count_ / 2;
+        samples.buckets_[2] = samples.count_ - samples.buckets_[1];
+        samples.record(3);
+        CHECK(samples.count() == ~u64{0} && samples.maximum() == 2);
+        CHECK(samples.percentile(499) == 1 && samples.percentile(500) == 2 && samples.percentile(1000) == 2);
+    }
+};
+} // namespace ok::time
+
 static void check_latency_histogram()
 {
     // Counter ticks to nanoseconds: exact on the boards' rates, no wrap.
@@ -1643,10 +1765,53 @@ static void check_latency_histogram()
         && interrupt::timer_latency(interrupt::TimerWake::user).minimum() == 200
         && interrupt::timer_latency(interrupt::TimerWake::user).maximum() == 4000
     );
-    interrupt::count_device_wait(interrupt::DeviceWait::block, true);
-    interrupt::count_device_wait(interrupt::DeviceWait::block, true);
-    interrupt::count_device_wait(interrupt::DeviceWait::block, false);
-    interrupt::count_device_wait(interrupt::DeviceWait::transmit, true);
+    const auto& saved = interrupt::timer_latency(interrupt::TimerWake::idle);
+    std::thread writer(
+        []
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 10000; ++n)
+            {
+                interrupt::record_timer_latency(interrupt::TimerWake::idle, 1, 1000000000);
+            }
+        }
+    );
+    for (usize n = 0; n < 1000; ++n)
+    {
+        const auto snapshot = interrupt::timer_latency(interrupt::TimerWake::idle);
+        CHECK(snapshot.percentile(1000) == snapshot.maximum());
+    }
+    writer.join();
+    CHECK(saved.count() == 1 && interrupt::timer_latency(interrupt::TimerWake::idle).count() == 10001);
+    using namespace interrupt;
+    CHECK(start_platform_irqs());
+    int owner{};
+    const auto handler = +[](void*, IrqLine) {};
+    DeviceIrq<DeviceWait::block> block(owner, handler);
+    DeviceIrq<DeviceWait::transmit> nic(owner, handler);
+    {
+        DeviceBinding::RequestGate::Guard guard(block.request_gate());
+        CHECK(guard.status());
+        DeviceCompletion poll(block);
+        CHECK(!poll.interrupt_mode());
+        count_device_wait(poll);
+        CHECK(bind_device_irq(block, 9, IrqTrigger::level));
+        for (usize n = 0; n < 2; ++n)
+        {
+            DeviceCompletion immediate(block);
+            CHECK(immediate.interrupt_mode());
+            count_device_wait(immediate);
+            count_device_wait(immediate);
+        }
+        CHECK(unbind_device_irq(block));
+    }
+    {
+        const net::ServiceScope service;
+        CHECK(bind_device_irq(nic, 10, IrqTrigger::level));
+        DeviceCompletion immediate(nic);
+        count_device_wait(immediate);
+        CHECK(unbind_device_irq(nic));
+    }
     CHECK(
         interrupt::device_wait_statistics(interrupt::DeviceWait::block).interrupt == 2
         && interrupt::device_wait_statistics(interrupt::DeviceWait::block).polled == 1
@@ -1734,10 +1899,186 @@ static void check_platform_drain()
     CHECK(unbind_platform_irq(3, complete, &device) && test::lock_violations() == violations);
 }
 
+static void check_device_removal()
+{
+    using namespace interrupt;
+    CHECK(start_platform_irqs());
+    int calls{};
+    DeviceIrq<DeviceWait::entropy> target(calls, +[](void* p, IrqLine) { ++*static_cast<int*>(p); });
+    const auto earlier =
+        +[](void* p, IrqLine) { CHECK(unbind_device_irq(*static_cast<DeviceBinding*>(p)).code() == StatusCode::busy); };
+    CHECK(bind_platform_irq(10, IrqTrigger::level, earlier, static_cast<DeviceBinding*>(&target)));
+    CHECK(target.request_gate().enter());
+    CHECK(bind_device_irq(target, 10, IrqTrigger::level));
+    ok_interrupt_top_half(10);
+    CHECK(drain_platform_irqs() == 1 && calls == 1 && target.bound());
+    CHECK(unbind_device_irq(target));
+    CHECK(bind_device_irq(target, 10, IrqTrigger::level) && unbind_device_irq(target));
+    target.request_gate().leave();
+    CHECK(unbind_platform_irq(10, earlier, static_cast<DeviceBinding*>(&target)));
+}
+
+static void check_network_binding()
+{
+    CHECK(interrupt::start_platform_irqs());
+    smp::arm_bkl_checks();
+    auto& violations = smp::kernel_cpus[0].bkl_asserts;
+    const auto before = violations.load();
+    using namespace interrupt;
+    int nic{}, rng{}, disk{};
+    const auto handler = +[](void* context, IrqLine) { ++*static_cast<int*>(context); };
+    DeviceIrq<DeviceWait::transmit> network(nic, handler);
+    DeviceIrq<DeviceWait::entropy> entropy(rng, handler);
+    DeviceIrq<DeviceWait::block> block(disk, handler);
+    {
+        const net::ServiceScope poller;
+        CHECK(net::service_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
+        CHECK(bind_device_irq(network, 7, IrqTrigger::level));
+        CHECK(!bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(block.request_gate().enter());
+        CHECK(!bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(!platform_irq_bound(8));
+        block.request_gate().leave();
+        CHECK(entropy.request_gate().enter());
+        CHECK(bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(!unbind_platform_irq(8, handler, &rng) && entropy.bound() && platform_irq_bound(8));
+        CHECK(!bind_device_irq(entropy, 9, IrqTrigger::level));
+        ok_interrupt_top_half(8);
+        CHECK(drain_platform_irqs() == 1 && rng == 1 && !disk && !nic);
+        CHECK(unbind_device_irq(entropy));
+        entropy.request_gate().leave();
+        CHECK(violations.load() == before);
+        CHECK(bind_platform_irq(8, IrqTrigger::level, handler, &rng).code() == StatusCode::denied);
+        CHECK(!platform_irq_bound(8) && violations.load() == before + 1);
+        CHECK(unbind_device_irq(network));
+    }
+    CHECK(!bind_device_irq(network, 7, IrqTrigger::level));
+    // A caller without either hold still trips the annotation.
+    static_cast<void>(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nullptr, nullptr));
+    CHECK(violations.load() == before + 2);
+}
+
+static void check_concurrent_events()
+{
+    using namespace interrupt;
+    constexpr auto input = EventSource::input, network = EventSource::network;
+    static_assert(
+        std::same_as<decltype(EventStatistics::posted), u64> && std::same_as<decltype(EventStatistics::served), u64>
+        && std::same_as<decltype(EventStatistics::polled), u64>
+    );
+    constexpr u64 carry = u64{1} << 32;
+    SplitEventCounter split{carry - 1000};
+    std::thread writer(
+        [&]
+        {
+            for (usize i = 0; i < 2000; ++i)
+            {
+                split.increment();
+            }
+        }
+    );
+    u64 previous = carry - 1000;
+    for (usize i = 0; i < 2000; ++i)
+    {
+        const auto value = split.read();
+        CHECK(previous <= value && value <= carry + 1000);
+        previous = value;
+    }
+    writer.join();
+    CHECK(split.read() == carry + 1000);
+    constexpr usize rounds = 20000;
+    const auto before = event_statistics(network);
+    CHECK(before.driven && !event_driven(input));
+    const auto produce = [&](smp::CpuId cpu)
+    {
+        const smp::ScopedHostedCpu hosted{cpu};
+        drive_events(input);
+        for (usize n = 0; n < rounds; ++n)
+        {
+            post_event(input);
+            post_event(network);
+        }
+    };
+    std::thread keyboard(produce, 1);
+    std::thread pointer(produce, 2);
+    usize served = 0;
+    for (usize n = 0; n < rounds; ++n)
+    {
+        // The network executor reposts its backlog while handlers post.
+        post_event(network);
+        CHECK(take_event(network));
+        if (event_driven(input))
+        {
+            served += take_event(input);
+        }
+        const auto snapshot = event_statistics(input);
+        CHECK(snapshot.posted <= 2 * rounds && snapshot.served == served);
+    }
+    keyboard.join();
+    pointer.join();
+    served += take_event(input);
+    static_cast<void>(take_event(network));
+    const auto keys = event_statistics(input);
+    const auto frames = event_statistics(network);
+    CHECK(keys.driven && keys.posted == 2 * rounds && keys.served == served);
+    CHECK(frames.posted == before.posted + 3 * rounds && !events_posted());
+}
+
+static void check_final_flush()
+{
+    using namespace interrupt;
+    const auto initial = device_wait_statistics(DeviceWait::block);
+    static int disk{};
+    static DeviceIrq<DeviceWait::block> block(disk, +[](void*, IrqLine) {});
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        DeviceBinding::RequestGate::Guard guard(block.request_gate());
+        CHECK(guard.status() && bind_device_irq(block, 9, IrqTrigger::level));
+        DeviceCompletion fallback(block);
+        CHECK(fallback.interrupt_mode() && !fallback.wait());
+        CHECK(!fallback.interrupt_mode() && block.bound());
+        count_device_wait(fallback);
+    }
+    const auto before = device_wait_statistics(DeviceWait::block);
+    CHECK(before.interrupt == initial.interrupt && before.polled == initial.polled + 1);
+    CHECK(retire_platform_irqs());
+    CHECK(platform_irq_bound(9) && !wait_for_line(9));
+    DeviceBinding::RequestGate::Guard guard(block.request_gate());
+    CHECK(guard.status());
+    DeviceCompletion flush(block);
+    count_device_wait(flush);
+    const auto after = device_wait_statistics(DeviceWait::block);
+    CHECK(after.interrupt == before.interrupt && after.polled == before.polled + 1);
+}
+
+static void check_rescue_reset()
+{
+    using namespace driver::qemu_virt;
+    VirtioInputDevice absent;
+    VirtioPciInputDevice<0> missing;
+    CHECK(absent.shutdown(false) && absent.shutdown(true) && missing.shutdown(true));
+
+    struct Input
+    {
+        usize writes{}, reads{}, acknowledge{};
+
+        Status shutdown(bool stop)
+        {
+            return stop ? reset_input_transport([&] { ++writes; }, [&] { return ++reads != acknowledge; }) : Status{};
+        }
+    };
+
+    Input keys{}, mouse{0, 0, 3};
+    CHECK(shutdown_inputs(keys, mouse, false) && !keys.writes && !mouse.writes);
+    CHECK(!shutdown_inputs(keys, mouse, true));
+    CHECK(keys.writes == 1 && keys.reads == 65536 && mouse.writes == 1 && mouse.reads == 3);
+}
+
 int main()
 {
     check_idle_wake();
     check_cpu_snapshots();
+    check_rescue_reset();
     check_entry_pic();
     check_irq_router();
     check_irq_retirement();
@@ -1745,6 +2086,7 @@ int main()
     check_irq_routing();
     check_irq_retarget_away();
     check_irq_follow_against_leave();
+    check_live_binding_report();
     check_irq_router_concurrency();
     check_irq_unbind_waits_for_running();
     check_irq_self_unbind();
@@ -1762,9 +2104,14 @@ int main()
     check_interval_timer();
     check_timer_codec();
     check_timer_records();
+    time::HostedHistogram::check();
     check_latency_histogram();
     check_pit();
     check_platform_drain();
+    check_device_removal();
+    check_network_binding();
+    check_concurrent_events();
+    check_final_flush();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }

@@ -1545,7 +1545,7 @@ void ethernet_integration()
     CHECK(f.udp.close(udp_socket.value()));
 }
 
-// A pass without a device event leaves the TX ledger and RX queue alone; a
+// A quiet pass leaves the TX ledger and RX queue alone; a
 // device pass credits the waiters its frames made ready with its source and
 // reports a backlog when it stopped at the receive budget.
 void ethernet_link_passes()
@@ -1576,6 +1576,17 @@ void ethernet_link_passes()
     CHECK(f.scheduler.wakes(sched::WakeSource::interrupt) == interrupt_wakes + 1);
     CHECK(f.waits.finish(ticket));
     CHECK(!f.executor.state().receive_backlog);
+
+    // A TX-only pass services a pending edge without reading the RX queue.
+    ticket = f.wait(fd.value());
+    const auto receives = device.receives;
+    const auto reaps = device.reaps;
+    f.ingress(packet(peer, local, 201, 101, tcp_ack, std::array{std::byte{'x'}}), 2);
+    const LinkPass recovery{false, sched::WakeSource::interrupt, true};
+    CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2, recovery));
+    CHECK(device.reaps == reaps + 1 && device.receives == receives);
+    CHECK(f.scheduler.find_thread(ticket.owner, ticket.thread)->wait_registration.source() == sched::WakeSource::poll);
+    CHECK(f.waits.finish(ticket));
     for (usize i = 0; i < NativeTcpEthernetExecutor::budget; ++i)
     {
         device.push(arp_request());

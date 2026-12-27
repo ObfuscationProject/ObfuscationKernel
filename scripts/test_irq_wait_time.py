@@ -19,6 +19,24 @@ def main():
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="ok-irq-wait-time-") as directory:
         output = Path(directory) / "irq-wait-time"
+        # A legacy raw installation must not be visible in a driver build.
+        probe = b"""#include "ok/interrupt/platform.hpp"
+namespace ok::interrupt {
+template<class T> concept Raw = requires(T line, IrqHandler handler) {
+    bind_platform_irq(line, IrqTrigger::level, handler, nullptr);
+};
+template<class T> concept RawRemoval = requires(T line, IrqHandler handler) {
+    unbind_platform_irq(line, handler, nullptr);
+};
+static_assert(!Raw<IrqLine> && !RawRemoval<IrqLine>);
+static_assert(requires(DeviceIrq<DeviceWait::entropy>& irq) {
+    bind_device_irq(irq, 1, IrqTrigger::level);
+});
+}
+"""
+        subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-DOK_NATIVE_MODULE_BUILD",
+                        f"-I{root / 'include'}", "-x", "c++", "-fsyntax-only", "-"],
+                       input=probe, check=True)
         # A sanitizer report must fail the run, not just print.
         flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-fno-omit-frame-pointer"] if args.sanitize else []

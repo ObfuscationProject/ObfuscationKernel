@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/module.hpp"
+#include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/gui/gui.hpp"
 #include "ok/net/native_udp.hpp"
@@ -19,7 +20,10 @@ enum class ExtensionSurfaceAction : u8
 
 // In-process SDK interface for a statically linked distribution component.
 // This is not a stable binary module ABI. Build against the matching exported SDK.
-// Callbacks run synchronously on the boot CPU; the owner outlives Kernel.
+// Calls are synchronous on the caller's CPU. The owner outlives Kernel.
+// PREPARE and COMMIT validation run under the BKL on any CPU. The network
+// gate also covers shutdown_capability. Protect other mutable snapshots
+// with their own gates. Final shutdown callbacks run on CPU 0.
 class KernelExtension
 {
 public:
@@ -70,17 +74,24 @@ public:
         return Status::success();
     }
 
-    // Read-only admission for the exact distribution producer inventory.
-    virtual Status shutdown_preflight(Kernel&)
-    {
-        return Status::unsupported("distribution producer retirement is unqualified");
-    }
+    // Storage stays usable through the final checked seal.
+    virtual Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) = 0;
+    virtual Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) = 0;
+    virtual Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) = 0;
+
+    // PREPARE runs alongside unlocked requests, including getrandom.
+    virtual Status shutdown_capability(Kernel&) = 0;
+
+    // COMMIT, under net_service on any CPU. Reap TX only and report remaining owners even on error.
+    // The kernel gives up what still would_block at its bound. Any other failure prevents a clean seal.
+    virtual Status shutdown_transmit_idle(Kernel&, usize&) = 0;
+
+    // Revalidate the inventory and idle queues after native steps drain. Frames the
+    // drain gave up may still belong to the NIC, whose acknowledged reset retires them.
+    virtual Status shutdown_preflight(Kernel&) = 0;
 
     // Called once after global admission closes; storage/serial stay alive.
-    virtual Status shutdown_stop_producers(Kernel&)
-    {
-        return Status::unsupported("distribution producer retirement is unqualified");
-    }
+    virtual Status shutdown_stop_producers(Kernel&) = 0;
 
     // One call transfers one complete Ethernet frame. These coarse runtime
     // device-service boundaries do not parse protocol bytes in the OS driver.
@@ -125,4 +136,7 @@ public:
         return Status::unsupported("distribution has no native UDP TX reaper");
     }
 };
+
+template <class T>
+concept ShutdownExtension = std::derived_from<T, KernelExtension> && !std::is_abstract_v<T>;
 } // namespace ok
