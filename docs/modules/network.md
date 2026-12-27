@@ -139,6 +139,8 @@ Layers:
   Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
   All transmissions depend on credit. Attempts at the same millisecond
   reuse the connection's timer decisions.
+- An advancing ACK consumes send credit. Only a fresh window report
+  replaces the previously advertised right edge.
 - TCP uses one persist timer for queued data and an unsent FIN (RFC 9293
   §3.8.6.1 and RFC 1122 §4.2.2.17). Each probe carries the current ACK.
   A pending ACK goes first because the peer may reject the probe sequence.

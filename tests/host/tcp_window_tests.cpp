@@ -513,6 +513,19 @@ void persist_deadlines()
     CHECK(f.tick(now) && f.snapshot().failure == Failure::timed_out);
 }
 
+void stale_window()
+{
+    Big c;
+    establish(c, 100);
+    CHECK(c.write(pattern(200)));
+    CHECK(seen(take(c, 101)).payload.size() == 100);
+    input(c, peer({0, 0, irs + 2, iss + 1, tcp_ack, 100}, pattern(1)), 102);
+    take(c, 102);
+    input(c, peer({0, 0, irs + 1, iss + 101, tcp_ack, 0}, pattern(1)), 103);
+    CHECK(c.snapshot().send_unacknowledged == iss + 101 && !c.snapshot().peer_window);
+    CHECK(seen(take(c, 103)).payload.empty() && !next(c, 103));
+}
+
 void fin_window()
 {
     Big c;
@@ -1063,6 +1076,7 @@ int main()
     simultaneous_probes();
     persist_shrink();
     persist_deadlines();
+    stale_window();
     fin_window();
     fin_persist();
     responsive_zero_window();

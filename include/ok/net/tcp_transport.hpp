@@ -1576,6 +1576,11 @@ private:
             sample_rtt(now - rtt_sent_at_);
             rtt_timing_ = false;
         }
+        // A SYN-ACK already supplied the window starting after our SYN.
+        if (!syn)
+        {
+            peer_window_ -= min(peer_window_, ack - snd_una_);
+        }
         snd_una_ = ack;
         if (before(snd_nxt_, snd_una_))
         {
