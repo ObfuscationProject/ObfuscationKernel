@@ -373,14 +373,52 @@ extern "C" [[noreturn]] void kernel_main()
     halt_forever();
 }
 
+namespace
+{
+// Word accesses may alias any object. Volatile stores keep these loops out of libc.
+using Word [[gnu::may_alias]] = ok::uptr;
+constexpr ok::usize width = sizeof(Word);
+
+ok::usize misalignment(const volatile void* p)
+{
+    return reinterpret_cast<ok::uptr>(p) % width;
+}
+
+template <bool backward>
+void copy_bytes(volatile ok::u8* out, const ok::u8* in, ok::usize count)
+{
+    ok::usize done = 0;
+    const auto byte = [&]()
+    {
+        const auto at = backward ? count - 1 : done;
+        out[at] = in[at];
+        ++done;
+        --count;
+    };
+    if (misalignment(out) == misalignment(in))
+    {
+        while (count && misalignment(out + (backward ? count : done)))
+        {
+            byte();
+        }
+        while (count >= width)
+        {
+            const auto at = backward ? count - width : done;
+            *reinterpret_cast<volatile Word*>(out + at) = *reinterpret_cast<const Word*>(in + at);
+            done += width;
+            count -= width;
+        }
+    }
+    while (count)
+    {
+        byte();
+    }
+}
+} // namespace
+
 extern "C" void* memcpy(void* destination, const void* source, ok::usize count)
 {
-    auto* out = static_cast<ok::u8*>(destination);
-    const auto* in = static_cast<const ok::u8*>(source);
-    for (ok::usize i = 0; i < count; ++i)
-    {
-        out[i] = in[i];
-    }
+    copy_bytes<false>(static_cast<ok::u8*>(destination), static_cast<const ok::u8*>(source), count);
     return destination;
 }
 
@@ -388,43 +426,61 @@ extern "C" void* memmove(void* destination, const void* source, ok::usize count)
 {
     auto* out = static_cast<ok::u8*>(destination);
     const auto* in = static_cast<const ok::u8*>(source);
-    if (out < in)
+    if (reinterpret_cast<ok::uptr>(out) > reinterpret_cast<ok::uptr>(in))
     {
-        for (ok::usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        copy_bytes<true>(out, in, count);
     }
     else
     {
-        for (ok::usize i = count; i != 0; --i)
-        {
-            out[i - 1] = in[i - 1];
-        }
+        copy_bytes<false>(out, in, count);
     }
     return destination;
 }
 
 extern "C" void* memset(void* destination, int value, ok::usize count)
 {
-    auto* out = static_cast<ok::u8*>(destination);
-    for (ok::usize i = 0; i < count; ++i)
+    auto* out = static_cast<volatile ok::u8*>(destination);
+    const auto byte = static_cast<ok::u8>(value);
+    const Word word = (~Word{0} / 255) * byte;
+    while (count && misalignment(out))
     {
-        out[i] = static_cast<ok::u8>(value);
+        *out++ = byte;
+        --count;
+    }
+    while (count >= width)
+    {
+        *reinterpret_cast<volatile Word*>(out) = word;
+        out += width;
+        count -= width;
+    }
+    while (count--)
+    {
+        *out++ = byte;
     }
     return destination;
 }
 
 extern "C" int memcmp(const void* lhs, const void* rhs, ok::usize count)
 {
-    const auto* left = static_cast<const ok::u8*>(lhs);
-    const auto* right = static_cast<const ok::u8*>(rhs);
-    for (ok::usize i = 0; i < count; ++i)
+    auto* left = static_cast<const volatile ok::u8*>(lhs);
+    auto* right = static_cast<const volatile ok::u8*>(rhs);
+    while (count)
     {
-        if (left[i] != right[i])
+        // Only equality is independent of byte order.
+        if (count >= width && !misalignment(left) && !misalignment(right)
+            && *reinterpret_cast<const volatile Word*>(left) == *reinterpret_cast<const volatile Word*>(right))
         {
-            return left[i] < right[i] ? -1 : 1;
+            left += width;
+            right += width;
+            count -= width;
+            continue;
         }
+        const int difference = *left++ - *right++;
+        if (difference)
+        {
+            return difference;
+        }
+        --count;
     }
     return 0;
 }
