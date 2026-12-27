@@ -47,7 +47,7 @@ public:
     using Space = arch::execution::AddressSpace;
     using Pool = memory::KernelEntryStackPool;
     using Handle = memory::KernelEntryStackHandle;
-    static constexpr usize capacity = Pool::capacity;
+    static constexpr usize capacity = memory::LeaseTable<u8>{}.size();
 
     struct Identity
     {
@@ -1988,6 +1988,12 @@ public:
         return a.root == b.root && a.slot == b.slot && a.generation == b.generation;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(records_);
+        legacy_capture_.fields(visit);
+    }
+
 private:
     // Bytes of a socketcall's argument array that observe() reads.
     static constexpr usize socketcall_head = 8;
@@ -3159,7 +3165,7 @@ private:
 #endif
     Pool* pool_{};
     BackendCapture legacy_capture_;
-    std::array<Record, capacity> records_{};
+    memory::LeaseTable<Record> records_{};
     // Per-CPU tagged sequences (spec 4.14): the running CPU stages and
     // observes its own thread's records, so no CPU writes another's counter.
     smp::PerCpuSequence image_sequence_{}, capture_sequence_{};

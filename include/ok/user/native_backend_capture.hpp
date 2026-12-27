@@ -286,7 +286,7 @@ public:
     )
     {
         auto* owner = observation.authority_;
-        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= Pool::capacity
+        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= owner->entries_.size()
             || !observation.sequence_ || !canonical(scheduler, process, thread) || !thread.native_active
             || thread.syscall_pending || thread.state != sched::ProcessState::running
             || thread.entry_stack != observation.lease_ || thread.owner != observation.pid_
@@ -318,6 +318,11 @@ public:
         return a.root == b.root && a.slot == b.slot && a.generation == b.generation;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(entries_);
+    }
+
 private:
     static bool canonical(
         sched::SchedulerState& scheduler,
@@ -340,7 +345,7 @@ private:
     Pool* pool_{};
     Entry entry_{};
     // By lease slot: only the CPU the lease is active on touches its record.
-    std::array<Record, Pool::capacity> entries_{};
+    memory::LeaseTable<Record> entries_{};
     // Per CPU (spec 4.14): each CPU tags the sequences of its own entries.
     smp::PerCpuSequence sequence_{};
 };

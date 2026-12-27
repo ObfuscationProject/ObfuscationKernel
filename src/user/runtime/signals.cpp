@@ -20,7 +20,7 @@ static_assert(PrivateSignalCode::code_bytes <= hw::page_size);
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
 namespace private_mips_backend = hw::mips_o32_private;
-std::array<PrivateMipsReadiness, memory::KernelEntryStackPool::capacity> private_mips_states{};
+memory::LeaseTable<PrivateMipsReadiness> private_mips_states{};
 
 namespace
 {
@@ -109,7 +109,7 @@ void private_mips_revoke(const sched::ThreadControlBlock& thread)
 }
 #endif
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-std::array<PrivateN64State, memory::KernelEntryStackPool::capacity> private_n64_states{};
+memory::LeaseTable<PrivateN64State> private_n64_states{};
 
 PrivateN64Readiness::Identity private_n64_identity(
     const sched::ProcessControlBlock& process,
@@ -284,7 +284,7 @@ Status private_n64_completion(const sched::ProcessControlBlock& process, const h
 
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
-std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states{};
+memory::LeaseTable<PrivatePpcState> private_ppc_states{};
 
 PrivatePpcReadiness::Identity private_ppc_identity(
     const sched::ProcessControlBlock& process,
@@ -789,8 +789,8 @@ bool private_signal_decode(const hw::UserFrame& current, Read&& read, PrivateSig
 #endif
 using PrivateSignalView = SignalPendingView<PrivateSignalQueue, PrivateProcessQueue>;
 std::array<PrivateSignalActions, sched::max_processes> private_signal_actions{};
-std::array<PrivateSignalQueue, memory::KernelEntryStackPool::capacity> private_signal_queues{};
-std::array<sched::SignalAltstack, memory::KernelEntryStackPool::capacity> private_signal_altstacks{};
+memory::LeaseTable<PrivateSignalQueue> private_signal_queues{};
+memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks{};
 
 // Indexed by process slot (the scheduler's slots never move) with a stored
 // pid check; an entry made without the runtime kernel is found by its pid.
@@ -1253,8 +1253,7 @@ Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::Threa
     );
 }
 
-void private_signal_exec(
-    Kernel& kernel,
+void private_signal_exec_pending(
     sched::ProcessControlBlock& process,
     PrivateSignalQueue* previous,
     sched::SignalAltstack old_stack
@@ -1288,12 +1287,6 @@ void private_signal_exec(
     *stack = old_stack;
     if (previous == next)
     {
-        if (auto status = PrivateChildExit::exec_committed(kernel.scheduler(), process.pid(), private_signal_find);
-            !status)
-        {
-            runtime_failure = status;
-            started = false;
-        }
         return;
     }
     // Only the actual calling thread survives exec. Old tickets never escape
@@ -1318,6 +1311,12 @@ void private_signal_exec(
             return;
         }
     }
+}
+
+void private_signal_exec_commit(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    // A replacement for an exited leader is live only after image install.
+    const SignalHold signal_hold;
     if (auto status = PrivateChildExit::exec_committed(kernel.scheduler(), process.pid(), private_signal_find); !status)
     {
         runtime_failure = status;

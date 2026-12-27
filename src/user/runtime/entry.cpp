@@ -4,6 +4,8 @@
 #include "file_io.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
+#include "ok/memory/task_runs.hpp"
+#include "ok/smp/hotplug.hpp"
 #include "private.hpp"
 #include "step_lock.hpp"
 
@@ -17,6 +19,66 @@ inline namespace runtime_detail
 namespace
 {
 SharedNativeCapture<lu::configured_native_profile()> shared_capture{entry_stacks};
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+memory::TaskRuns stack_runs;
+
+void lease_fields(auto visit)
+{
+    syscall_origins.fields(visit);
+    vfs_continuations.fields(visit);
+    shared_capture.fields(visit);
+#ifdef OK_PRIVATE_POLL_MASK
+    poll_signal_masks.fields(visit);
+    signal_waits.fields(visit);
+    visit(private_signal_queues);
+    visit(private_signal_altstacks);
+#endif
+#ifdef OK_PRIVATE_MIPS_O32_SIGNAL
+    visit(private_mips_states);
+#endif
+#ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
+    visit(private_n64_states);
+#endif
+#ifdef OK_PRIVATE_PPC32_SIGNAL
+    visit(private_ppc_states);
+#endif
+}
+
+// Publication words remain addressable during concurrent channel sweeps.
+void lease_indexes(auto visit)
+{
+    visit(smp::hotplug::writer_records);
+    visit(stranded_entry_stacks);
+    visit(pipe_slots);
+    visit(futex_waits);
+    visit(poll_waits);
+    visit(pty_waits);
+    visit(child_waits);
+    visit(native_udp_receive_waits);
+    linux_udp_receive_store.fields(visit);
+}
+
+Status start_stacks(Kernel& kernel)
+{
+    auto& frames = kernel.memory().frames();
+    if (auto status = stack_runs.bind(frames, frames.free_frames()); !status)
+    {
+        return status;
+    }
+    lease_fields([](auto& field) { field.bind(entry_stacks.fields()); });
+    lease_indexes([](auto& field) { field.bind(entry_stacks.indexes()); });
+    return entry_stacks.activate_runs(
+        stack_runs,
+        [](uptr base) { lease_fields([&](auto& field) { field.construct(base); }); },
+        [](uptr base) { lease_indexes([&](auto& field) { field.construct(base); }); }
+    );
+}
+#else
+Status start_stacks(Kernel&)
+{
+    return entry_stacks.activate(entry_stack_arena);
+}
+#endif
 } // namespace
 
 constinit std::array<EntryCpu, smp::max_cpus> entry_cpus{};
@@ -1793,7 +1855,7 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     {
         return status;
     }
-    if (auto status = entry_stacks.activate(entry_stack_arena); !status)
+    if (auto status = start_stacks(kernel); !status)
     {
         return status;
     }

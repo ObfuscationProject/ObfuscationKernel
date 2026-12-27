@@ -143,8 +143,10 @@ extern SharedMemoryFiles shared_files;
 using PrivateSignalCode = SignalTrampoline<lu::configured_native_profile()>;
 constexpr uptr private_signal_code_address = hw::user_end - hw::page_size;
 #endif
-// Part of the linker-reserved kernel image, separate from user/object frames.
+// Flat backing for hosted fixtures only.
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
 extern std::array<std::byte, memory::KernelEntryStackPool::arena_bytes> entry_stack_arena;
+#endif
 extern memory::KernelEntryStackPool entry_stacks;
 using SyscallOrigins = SyscallOriginTable<lu::configured_native_profile()>;
 extern SyscallOrigins syscall_origins;
@@ -433,7 +435,7 @@ void report_cpu_hotplug();
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
 // The backend owns capability/capture tokens; this table owns per-lease state.
 using PrivateMipsReadiness = MipsO32SignalReadiness;
-extern std::array<PrivateMipsReadiness, memory::KernelEntryStackPool::capacity> private_mips_states;
+extern memory::LeaseTable<PrivateMipsReadiness> private_mips_states;
 bool private_mips_reset(const sched::ThreadControlBlock& thread);
 bool private_mips_initial(const sched::ThreadControlBlock& thread);
 bool private_mips_inherit(const sched::ThreadControlBlock& parent, const sched::ThreadControlBlock& child);
@@ -451,7 +453,7 @@ struct PrivateN64State
     u64 image_generation{};
 };
 
-extern std::array<PrivateN64State, memory::KernelEntryStackPool::capacity> private_n64_states;
+extern memory::LeaseTable<PrivateN64State> private_n64_states;
 PrivateN64Readiness::Identity private_n64_identity(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
@@ -496,7 +498,7 @@ struct PrivatePpcState
     bool refused{}; // The last entry ran nothing and left no capture.
 };
 
-extern std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states;
+extern memory::LeaseTable<PrivatePpcState> private_ppc_states;
 
 PrivatePpcReadiness::Identity private_ppc_identity(
     const sched::ProcessControlBlock& process,
@@ -541,7 +543,7 @@ struct QuarantinedEntryStack
     memory::KernelEntryStackHandle handle{};
 };
 
-extern std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity> stranded_entry_stacks;
+extern memory::LeaseTable<QuarantinedEntryStack> stranded_entry_stacks;
 // For markers emitted when a preemption interrupted user output: starts a new
 // line first, so the marker never joins a partial user line.
 void emit_line(std::string_view text);
@@ -694,10 +696,10 @@ struct PollWaitIndex
 // The entry `thread` arms in (spec 3.8): its entry-stack lease's slot, or
 // nullptr while that one is in use; a thread without a lease (the hosted
 // models' threads, under the kernel lock) takes the first free entry.
-template <usize N>
-PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched::ThreadControlBlock& thread)
+template <class Table>
+PollWaitIndex* lease_wait_slot(Table& table, const sched::ThreadControlBlock& thread)
 {
-    if (thread.entry_stack.pool && thread.entry_stack.slot < N)
+    if (thread.entry_stack.pool && thread.entry_stack.slot < table.size())
     {
         auto& entry = table[thread.entry_stack.slot];
         return entry.pid.load(std::memory_order_acquire) ? nullptr : &entry;
@@ -713,10 +715,10 @@ PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched:
 }
 
 // Only the owner or its quiescer may read the published object.
-template <usize N, typename Wait>
+template <class Table, typename Wait>
 const sched::ThreadControlBlock* unlink_wait_index(
     Kernel& kernel,
-    std::array<PollWaitIndex, N>& table,
+    Table& table,
     const Wait& wait,
     memory::ObjectHandle object
 )
@@ -733,7 +735,7 @@ const sched::ThreadControlBlock* unlink_wait_index(
             entry = {};
         }
     };
-    if (owner && owner->entry_stack.pool && owner->entry_stack.slot < N)
+    if (owner && owner->entry_stack.pool && owner->entry_stack.slot < table.size())
     {
         clear(table[owner->entry_stack.slot]);
     }
@@ -748,7 +750,7 @@ const sched::ThreadControlBlock* unlink_wait_index(
 }
 
 // This bounded index contains identities only; the records live in owned pages.
-extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
+extern memory::LeaseTable<PollWaitIndex> poll_waits;
 Status activate_pool(Kernel* kernel = nullptr);
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -831,7 +833,7 @@ struct FutexWaitIndex
     }
 };
 
-extern std::array<FutexWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits;
+extern memory::LeaseTable<FutexWaitIndex> futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
@@ -878,7 +880,7 @@ struct PipeReadWait
 };
 
 SyscallOrigins::PipeBinding pipe_origin_binding(memory::ObjectHandle object, const PipeReadWait& wait);
-constexpr usize pipe_read_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize pipe_read_capacity = 256;
 using PipeReadObjectsLayout = memory::ObjectPool<PipeReadWait, NativePagePool, 1>;
 constexpr usize pipe_read_object_pages =
     (pipe_read_capacity + PipeReadObjectsLayout::slots_per_page - 1) / PipeReadObjectsLayout::slots_per_page;
@@ -903,7 +905,7 @@ struct PipeSlot
     PipeContinuation call{};
 };
 
-extern std::array<PipeSlot, pipe_read_capacity> pipe_slots;
+extern memory::LeaseTable<PipeSlot> pipe_slots;
 PipeContinuation pipe_continuation(const sched::ThreadControlBlock& thread);
 
 // Writes retain the copied request and original open description across waits.
@@ -941,7 +943,7 @@ struct PipeWriteWait : IoOwner
 };
 
 SyscallOrigins::PipeWriteBinding pipe_write_origin_binding(memory::ObjectHandle object, const PipeWriteWait& wait);
-constexpr usize pipe_write_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize pipe_write_capacity = 256;
 using PipeWriteObjectsLayout = memory::ObjectPool<PipeWriteWait, NativePagePool, 1>;
 constexpr usize pipe_write_object_pages =
     (pipe_write_capacity + PipeWriteObjectsLayout::slots_per_page - 1) / PipeWriteObjectsLayout::slots_per_page;
@@ -994,13 +996,13 @@ struct PtyWait : IoOwner
 bool pty_write_ready(Kernel& kernel, const PtyWait& wait);
 SyscallOrigins::PtyReadBinding pty_read_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
 SyscallOrigins::PtyWriteBinding pty_write_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
-constexpr usize pty_wait_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize pty_wait_capacity = 256;
 using PtyWaitObjectsLayout = memory::ObjectPool<PtyWait, NativePagePool, 1>;
 constexpr usize pty_wait_object_pages =
     (pty_wait_capacity + PtyWaitObjectsLayout::slots_per_page - 1) / PtyWaitObjectsLayout::slots_per_page;
 using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages>;
 extern PtyWaitObjects pty_wait_objects;
-extern std::array<PollWaitIndex, pty_wait_capacity> pty_waits;
+extern memory::LeaseTable<PollWaitIndex> pty_waits;
 
 struct ChildWait
 {
@@ -1012,13 +1014,13 @@ struct ChildWait
 };
 
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait& wait);
-constexpr usize child_wait_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize child_wait_capacity = 256;
 using ChildWaitObjectsLayout = memory::ObjectPool<ChildWait, NativePagePool, 1>;
 constexpr usize child_wait_object_pages =
     (child_wait_capacity + ChildWaitObjectsLayout::slots_per_page - 1) / ChildWaitObjectsLayout::slots_per_page;
 using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages>;
 extern ChildWaitObjects child_wait_objects;
-extern std::array<PollWaitIndex, child_wait_capacity> child_waits;
+extern memory::LeaseTable<PollWaitIndex> child_waits;
 enum class NativeUdpOwnerPhase : u8
 {
     staged,
@@ -1055,13 +1057,13 @@ struct NativeUdpReceiveWait
     }
 };
 
-constexpr usize native_udp_receive_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize native_udp_receive_capacity = 256;
 using NativeUdpReceiveLayout = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, 1>;
 constexpr usize native_udp_receive_pages =
     (native_udp_receive_capacity + NativeUdpReceiveLayout::slots_per_page - 1) / NativeUdpReceiveLayout::slots_per_page;
 using NativeUdpReceiveObjects = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages>;
 extern NativeUdpReceiveObjects native_udp_receive_objects;
-extern std::array<PollWaitIndex, native_udp_receive_capacity> native_udp_receive_waits;
+extern memory::LeaseTable<PollWaitIndex> native_udp_receive_waits;
 using LinuxUdpReceiveWait = LinuxUdpReceiveOwner<lu::configured_native_profile()>;
 using LinuxUdpReceiveStore = LinuxUdpReceiveOwnerStore<lu::configured_native_profile(), NativePagePool>;
 constexpr usize linux_udp_receive_pages = LinuxUdpReceiveStore::pages;
@@ -1766,8 +1768,8 @@ struct PrivateSignalActions
 };
 
 extern std::array<PrivateSignalActions, sched::max_processes> private_signal_actions;
-extern std::array<PrivateSignalQueue, memory::KernelEntryStackPool::capacity> private_signal_queues;
-extern std::array<sched::SignalAltstack, memory::KernelEntryStackPool::capacity> private_signal_altstacks;
+extern memory::LeaseTable<PrivateSignalQueue> private_signal_queues;
+extern memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks;
 
 using PrivateChildExit = ChildExitLifecycle<private_signal_profile>;
 PrivateSignalActions* private_signal_find(sched::ProcessId pid);
@@ -1778,12 +1780,23 @@ PrivateSignalQueue* private_signal_queue(const sched::ThreadControlBlock& thread
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread);
 Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child);
-void private_signal_exec(
+void private_signal_exec_pending(sched::ProcessControlBlock&, PrivateSignalQueue*, sched::SignalAltstack);
+void private_signal_exec_commit(Kernel&, sched::ProcessControlBlock&);
+
+inline void private_signal_exec(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     PrivateSignalQueue* previous,
     sched::SignalAltstack old_stack
-);
+)
+{
+    private_signal_exec_pending(process, previous, old_stack);
+    if (runtime_failure)
+    {
+        private_signal_exec_commit(kernel, process);
+    }
+}
+
 bool private_signal_deliver(
     Kernel& kernel,
     sched::ProcessControlBlock& process,

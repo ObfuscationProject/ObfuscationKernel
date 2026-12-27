@@ -80,6 +80,11 @@ public:
         return enter(origins, vfs, owner, current, view, scheduler);
     }
 
+    void fields(auto&& visit)
+    {
+        backend_.fields(visit);
+    }
+
 private:
     BackendCapture backend_;
 };

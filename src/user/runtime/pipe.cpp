@@ -1,5 +1,6 @@
 // Blocking pipe read/write continuations, including vectored I/O.
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -21,7 +22,7 @@ SyscallOrigins::PipeBinding pipe_origin_binding(memory::ObjectHandle object, con
 }
 
 constinit PipeReadObjects pipe_read_objects{page_pool, pipe_read_capacity};
-constinit std::array<PipeSlot, pipe_read_capacity> pipe_slots{};
+constinit memory::LeaseTable<PipeSlot> pipe_slots{};
 
 SyscallOrigins::PipeWriteBinding pipe_write_origin_binding(memory::ObjectHandle object, const PipeWriteWait& wait)
 {
@@ -165,6 +166,22 @@ PipeContinuation lookup_pipe(sched::ProcessId pid, sched::ThreadId tid)
         }
     }
     return {};
+}
+
+usize pipe_index(PipeSlot& slot, const sched::ThreadControlBlock& owner)
+{
+    if (owner.entry_stack.pool)
+    {
+        return owner.entry_stack.slot;
+    }
+    for (usize i = memory::table_next(pipe_slots, 0); i < pipe_slots.size(); i = memory::table_next(pipe_slots, i + 1))
+    {
+        if (&pipe_slots[i] == &slot)
+        {
+            return i;
+        }
+    }
+    return pipe_slots.size();
 }
 
 PipeSlot* vacant_pipe_slot(const sched::ThreadControlBlock& thread)
@@ -519,7 +536,7 @@ i64 begin_pipe_read(
     }
     wait.ticket = registration.value();
     wait.request = wait.ticket.generation;
-    wait.slot = static_cast<usize>(slot - pipe_slots.data());
+    wait.slot = pipe_index(*slot, *own);
     if (auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid))
     {
         const auto origin = syscall_origins.identity(process, *thread);
@@ -779,7 +796,7 @@ auto pipe_wait_scan(std::optional<bool> writing)
 {
     const bool empty =
         (writing == true || pipe_read_objects.empty()) && (writing == false || pipe_write_objects.empty());
-    return std::span{pipe_slots.data(), empty ? 0 : pipe_slots.size()};
+    return scan_table(pipe_slots, empty);
 }
 
 void prune_pipes(Kernel& kernel, std::optional<bool> writing)
@@ -1285,7 +1302,7 @@ i64 begin_pipe_write(
     }
     wait.ticket = registration.value();
     wait.request = wait.ticket.generation;
-    wait.slot = static_cast<usize>(slot - pipe_slots.data());
+    wait.slot = pipe_index(*slot, *own);
     if (auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid))
     {
         const auto origin = syscall_origins.identity(process, *thread);

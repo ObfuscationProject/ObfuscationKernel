@@ -419,7 +419,12 @@ Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account)
     return frame;
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAccount& account, usize alignment)
+Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
+    usize count,
+    ChargeAccount& account,
+    usize alignment,
+    usize reserve
+)
 {
     const Guard guard(lock_);
     if (frame_count_ == 0)
@@ -434,7 +439,8 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAcc
     {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
     }
-    if (count > frame_count_ - used_count_.load(std::memory_order_relaxed))
+    if (reserve > frame_count_ || count > frame_count_ - used_count_.load(std::memory_order_relaxed)
+        || frame_count_ - used_count_.load(std::memory_order_relaxed) - count < reserve)
     {
         return Status::no_memory("physical frame allocator exhausted");
     }

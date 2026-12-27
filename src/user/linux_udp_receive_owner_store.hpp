@@ -16,7 +16,8 @@ public:
     using Admission = LinuxUdpReceiveAdmission<Selected>;
     static constexpr usize capacity = memory::KernelEntryStackPool::capacity;
     using Layout = memory::ObjectPool<Owner, Provider, 1>;
-    static constexpr usize pages = (capacity + Layout::slots_per_page - 1) / Layout::slots_per_page;
+    static constexpr usize limit = 256;
+    static constexpr usize pages = (limit + Layout::slots_per_page - 1) / Layout::slots_per_page;
     using Objects = memory::ObjectPool<Owner, Provider, pages>;
 
     struct Member
@@ -41,7 +42,7 @@ public:
 
     constexpr LinuxUdpReceiveOwnerStore(Origins& issuer, Provider& provider)
         : issuer_(issuer)
-        , objects_(provider, capacity)
+        , objects_(provider, limit)
     {
     }
 
@@ -112,9 +113,9 @@ public:
             return {{}, valid, false};
         }
         const usize slot = thread.entry_stack.slot;
-        if (slot >= capacity || members_[slot].pid)
+        if (slot >= members_.size() || members_[slot].pid)
         {
-            if (slot < capacity && members_[slot].pid == process.pid() && members_[slot].tid == thread.tid)
+            if (slot < members_.size() && members_[slot].pid == process.pid() && members_[slot].tid == thread.tid)
             {
                 return {{}, Status::fault("duplicate Linux UDP receive ownership"), false};
             }
@@ -172,6 +173,12 @@ public:
         return {object, {}, false};
     }
 
+    void fields(auto&& visit)
+    {
+        visit(members_);
+        visit(sequences_);
+    }
+
 private:
     struct Reservation
     {
@@ -184,7 +191,7 @@ private:
 
     [[nodiscard]] bool reserved(const Reservation& id, memory::ObjectHandle object) const
     {
-        if (id.store != this || id.slot >= capacity || !id.generation || sequences_[id.slot] != id.generation)
+        if (id.store != this || id.slot >= members_.size() || !id.generation || sequences_[id.slot] != id.generation)
         {
             return false;
         }
@@ -225,8 +232,8 @@ private:
 
     Origins& issuer_;
     Objects objects_;
-    std::array<Member, capacity> members_{};
-    std::array<u64, capacity> sequences_{};
+    memory::LeaseTable<Member> members_{};
+    memory::LeaseTable<u64> sequences_{};
     Status failure_{};
     bool contained_{};
 };

@@ -202,8 +202,14 @@ public:
         return records_;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(records_);
+        visit(epochs_);
+    }
+
 private:
-    std::array<Record, memory::KernelEntryStackPool::capacity> records_{};
-    std::array<u64, memory::KernelEntryStackPool::capacity> epochs_{};
+    memory::LeaseTable<Record> records_{};
+    memory::LeaseTable<u64> epochs_{};
 };
 } // namespace ok::user::native

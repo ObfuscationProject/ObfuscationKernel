@@ -2,6 +2,7 @@
 
 #include "ok/arch/kernel_entry_stack.hpp"
 #include "ok/core/types.hpp"
+#include "ok/memory/owner_rows.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/smp/smp.hpp"
 #include "ok/user/native_signal_config.hpp"
@@ -54,12 +55,46 @@ struct KernelEntryStackAccounting
 class KernelEntryStackPool final : private NonCopyable
 {
 public:
-    static constexpr usize capacity = 128;
+    static constexpr usize capacity = 8192;
+    static constexpr usize fixture_slots = 256;
+    using Rows = OwnerRows<capacity>;
+    using Prepare = void (*)(uptr);
+
+    // The run provider is selected once by the platform. Allocation and
+    // release never run on the trap or scheduling paths.
+    template <class Provider>
+    Status activate_runs(Provider& provider, Prepare prepare = nullptr, Prepare stable = nullptr)
+    {
+        if (initialized_)
+        {
+            return Status::already_exists("entry stack pool is already initialized");
+        }
+        provider_ = &provider;
+        acquire_ = [](void* p, usize pages)
+        { return static_cast<Provider*>(p)->allocate_object_run(pages, 4096, false); };
+        release_ = [](void* p, uptr address, usize pages)
+        { return static_cast<Provider*>(p)->release_object_run(address, pages); };
+        prepare_ = prepare;
+        stable_ = stable;
+        initialized_ = true;
+        return {};
+    }
+
+    Rows& fields()
+    {
+        return rows_;
+    }
+
+    Rows& indexes()
+    {
+        return indexes_;
+    }
+
     static constexpr usize page_size = 4096;
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
     static constexpr usize slot_stride = usable_bytes + 2 * canary_bytes;
-    static constexpr usize arena_bytes = capacity * slot_stride;
+    static constexpr usize arena_bytes = fixture_slots * slot_stride;
 
     Status activate(std::span<std::byte> backing)
     {
@@ -78,6 +113,7 @@ public:
             return Status::invalid_argument("entry stack arena overlaps ownership metadata");
         }
         backing_ = backing;
+        records_.use_fixture();
         for (auto& byte : backing_)
         {
             byte = std::byte{};
@@ -103,28 +139,76 @@ public:
             {
                 return Status::invalid_argument("entry stack owner must name a process and thread");
             }
-            for (const auto& record : records_)
+            const auto hash = bucket(owner);
+            for (auto link = heads_[hash]; link; link = links_[link - 1])
             {
-                if (record.state != State::free && record.pid == owner.pid && record.tid == owner.tid)
+                const auto& record = records_[link - 1];
+                if (record.pid == owner.pid && record.tid == owner.tid)
                 {
                     return Status::already_exists("thread already owns an entry stack lease");
                 }
             }
-            if (generation_ == ~u64{0})
+            if (generation_ == ~u64{})
             {
                 return Status::overflow("entry stack lease generation exhausted");
             }
-            for (usize slot = 0; slot < capacity; ++slot)
+            const usize slot = free_ ? free_ - 1 : next_;
+            if (slot < (provider_ ? capacity : fixture_slots))
             {
-                auto& record = records_[slot];
-                if (record.state != State::free)
+                uptr base{};
+                if (provider_)
                 {
-                    continue;
+                    const auto run = acquire_(provider_, run_pages());
+                    if (!run)
+                    {
+                        return run.status();
+                    }
+                    base = run.value();
+                    if (!records_.present(slot))
+                    {
+                        const auto pages = 1 + (indexes_.bytes() * Records::per_page + 4095) / 4096;
+                        auto page = acquire_(provider_, pages);
+                        if (!page)
+                        {
+                            auto status = release_(provider_, base, run_pages());
+                            if (!status)
+                            {
+                                fault_ = status;
+                                return status;
+                            }
+                            return page.status();
+                        }
+                        records_.attach(slot, page.value());
+                        registry_pages_ += pages;
+                        if (stable_)
+                        {
+                            for (usize i = 0; i < Records::per_page && slot + i < capacity; ++i)
+                            {
+                                const auto storage = page.value() + page_size + i * indexes_.bytes();
+                                stable_(storage);
+                                indexes_.set(slot + i, storage);
+                            }
+                        }
+                    }
                 }
-                const uptr lower = reinterpret_cast<uptr>(backing_.data() + slot * slot_stride + canary_bytes);
+                else
+                {
+                    base = reinterpret_cast<uptr>(backing_.data() + slot * slot_stride);
+                }
+                if (free_)
+                {
+                    free_ = links_[slot];
+                }
+                else
+                {
+                    ++next_;
+                }
+                links_[slot] = heads_[hash];
+                heads_[hash] = static_cast<u32>(slot + 1);
+                auto& record = records_[slot];
                 record = {
-                    .lower = lower,
-                    .top = lower + usable_bytes,
+                    .lower = base + canary_bytes,
+                    .top = base + canary_bytes + usable_bytes,
                     .pid = owner.pid,
                     .tid = owner.tid,
                     .generation = ++generation_,
@@ -142,7 +226,22 @@ public:
         // Only this caller can name the slot until the handle is returned.
         if (reserved)
         {
-            set_canaries(reserved.value().slot, reserved.value().generation);
+            const auto slot = reserved.value().slot;
+            if (provider_)
+            {
+                auto base = records_[slot].lower - canary_bytes;
+                for (auto& byte : std::span{reinterpret_cast<std::byte*>(base), slot_stride})
+                {
+                    byte = {};
+                }
+                if (prepare_)
+                {
+                    prepare_(base + slot_stride);
+                    const Guard guard(lock_);
+                    rows_.set(slot, base + slot_stride);
+                }
+            }
+            set_canaries(slot, reserved.value().generation);
         }
         return reserved;
     }
@@ -232,14 +331,34 @@ public:
             }
             // The record stays taken, with no owner, while its backing clears.
             auto& record = records_[handle.slot];
+            auto* link = &heads_[bucket(owner)];
+            while (*link != handle.slot + 1)
+            {
+                link = &links_[*link - 1];
+            }
+            *link = links_[handle.slot];
             record.pid = record.tid = 0;
+            if (prepare_)
+            {
+                rows_.set(handle.slot, 0);
+            }
         }
-        auto bytes = backing_.subspan(handle.slot * slot_stride, slot_stride);
+        auto* base = reinterpret_cast<std::byte*>(records_[handle.slot].lower - canary_bytes);
+        auto bytes = std::span{base, provider_ ? run_pages() * page_size : slot_stride};
         for (auto& byte : bytes)
         {
             byte = std::byte{};
         }
         const Guard guard(lock_);
+        if (provider_)
+        {
+            if (auto status = release_(provider_, reinterpret_cast<uptr>(base), run_pages()); !status)
+            {
+                return quarantine(records_[handle.slot], status);
+            }
+        }
+        links_[handle.slot] = free_;
+        free_ = handle.slot + 1;
         records_[handle.slot] = {};
         --leased_;
         ++releases_;
@@ -351,7 +470,9 @@ public:
             .active_slots = active,
             .quarantined_slots = quarantined_,
             .peak_slots = peak_,
-            .backing_bytes = initialized_ ? arena_bytes : 0,
+            .backing_bytes = provider_      ? (registry_pages_ + leased_ * run_pages()) * page_size
+                             : initialized_ ? arena_bytes
+                                            : 0,
             .leased_usable_bytes = leased_ * usable_bytes,
             .reservations = generation_,
             .releases = releases_,
@@ -401,7 +522,7 @@ private:
         {
             return Status::not_initialized("entry stack arena is not initialized");
         }
-        if (handle.pool != this || handle.slot >= capacity || handle.generation == 0)
+        if (handle.pool != this || handle.slot >= next_ || handle.generation == 0)
         {
             return Status::invalid_argument("entry stack handle identity is invalid");
         }
@@ -431,7 +552,7 @@ private:
 
     void set_canaries(usize slot, u64 generation)
     {
-        auto* bytes = backing_.data() + slot * slot_stride;
+        auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
         for (usize i = 0; i < canary_bytes; i += sizeof(u64))
         {
             const auto word = canary(slot, generation, i);
@@ -442,7 +563,7 @@ private:
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
-        const auto* bytes = backing_.data() + slot * slot_stride;
+        const auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
         const u64 generation = records_[slot].generation;
         for (usize i = 0; i < canary_bytes; i += sizeof(u64))
         {
@@ -478,12 +599,91 @@ private:
     friend struct KernelEntryStackPoolTestAccess;
     mutable Lock lock_{};
     std::span<std::byte> backing_{};
-    std::array<Record, capacity> records_{};
-    usize leased_{}, peak_{}, quarantined_{};
+
+    // A copied view can outlive retirement. Record pages stay stable even
+    // when every stack on the page has been returned.
+    struct Records
+    {
+        static constexpr usize per_page = page_size / sizeof(Record);
+        std::array<Record*, (capacity + per_page - 1) / per_page> pages{};
+        std::array<Record, fixture_slots> fixture{};
+        bool model{};
+
+        void use_fixture()
+        {
+            model = true;
+        }
+
+        bool present(usize slot) const
+        {
+            return model ? slot < fixture_slots : pages[slot / per_page] != nullptr;
+        }
+
+        void attach(usize slot, uptr base)
+        {
+            auto* p = reinterpret_cast<Record*>(base);
+            for (usize i = 0; i < per_page; ++i)
+            {
+                ::new (p + i) Record{};
+            }
+            pages[slot / per_page] = p;
+        }
+
+        Record& operator[](usize slot)
+        {
+            return model ? fixture[slot] : pages[slot / per_page][slot % per_page];
+        }
+
+        const Record& operator[](usize slot) const
+        {
+            return const_cast<Records&>(*this)[slot];
+        }
+    } records_{};
+
+    usize run_pages() const
+    {
+        return slot_stride / page_size + rows_.pages();
+    }
+
+    static usize bucket(KernelEntryStackOwner owner)
+    {
+        return (static_cast<u32>(owner.tid) * 2654435761u + static_cast<u32>(owner.pid) * 16u) % 2048;
+    }
+
+    Rows rows_{}, indexes_{};
+    void* provider_{};
+    Result<uptr> (*acquire_)(void*, usize){};
+    Status (*release_)(void*, uptr, usize){};
+    Prepare prepare_{}, stable_{};
+    std::array<u32, 2048> heads_{};
+    std::array<u32, capacity> links_{};
+    u32 next_{}, free_{};
+    usize leased_{}, peak_{}, quarantined_{}, registry_pages_{};
     std::array<usize, smp::max_cpus> active_slot_{filled_active_slots()};
     u64 generation_{}, releases_{}, epoch_{};
     Status fault_{};
     bool initialized_{};
 };
 
+// Hosted legacy models supply flat storage, including callers without leases.
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+template <class T>
+using LeaseTable = OwnerColumn<T, KernelEntryStackPool::capacity>;
+#else
+template <class T>
+using LeaseTable = std::array<T, KernelEntryStackPool::fixture_slots>;
+#endif
+
+template <class Table>
+usize table_next(const Table& table, usize first)
+{
+    if constexpr (requires { table.next(first); })
+    {
+        return table.next(first);
+    }
+    else
+    {
+        return first;
+    }
+}
 } // namespace ok::memory

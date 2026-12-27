@@ -521,3 +521,18 @@ Deadline service snapshots the active count and detaches at most 32 records
 per lock hold. All due process keys fit in one service pass before timer
 rearm, including when more than 256 timers remain continuously due. The
 signal gate serializes process timer reviews, indexed by nonempty words.
+
+## Native entry storage
+
+The native runtime acquires a charged supervisor run per lease. It contains
+16 usable stack pages, two mapped canary pages and the owner's runtime
+fields. A separate page charge covers stable registry records and wait
+publication words in batches. Those pages remain at the high-water mark
+because retired views and lock-free scans can still name them. Inactive
+release clears and returns the owner run. A damaged lease stays quarantined.
+
+The registry accepts up to 8,192 leases, subject to available contiguous
+frames. The run allocator leaves 32 frames for kernel progress. Stack
+charges are independent of the user and VM object quotas. Hosted flat
+fixtures remain bounded and exercise synthetic owners without a native
+lease. The charged-run model uses real frame bookkeeping over host RAM.

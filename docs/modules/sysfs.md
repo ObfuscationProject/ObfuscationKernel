@@ -105,7 +105,7 @@ trapped syscall never takes a stored result.
 ## Records and the service
 
 `smp::hotplug::HotplugService<Backend>` (`ok/smp/hotplug.hpp`) holds one
-record per entry-stack lease slot (`KernelEntryStackPool::capacity`, 128). A
+record per allocated entry-stack lease slot. The service takes armed requests from a FIFO list. A
 native thread keeps its lease for its lifetime, so it owns at most one
 request. A record is `{state, sequence, generation, cpu, want, pid, tid,
 ticket, count, result}` under the `hotplug_request` lock (rank 88, a leaf).

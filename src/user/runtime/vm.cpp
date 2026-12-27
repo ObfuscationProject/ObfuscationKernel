@@ -18,8 +18,11 @@ constexpr bool linker_pool_required = true; // Hosted backing, never firmware ev
 #endif
 namespace
 {
-// Hosted models only: a host-backed arena with its own allocator.
-constexpr usize hosted_page_count = 1024;
+constexpr usize kernel_object_pages = poll_object_pages + futex_object_pages + pipe_read_object_pages
+                                      + pipe_write_object_pages + pty_wait_object_pages + child_wait_object_pages
+                                      + native_udp_receive_pages + linux_udp_receive_pages;
+// Only hosted fixtures reserve all object quotas simultaneously.
+constexpr usize hosted_page_count = kernel_object_pages + 1024;
 alignas(
     4096
 ) std::array<std::array<std::byte, hw::page_size>, linker_pool_required ? hosted_page_count : 0> physical_pages;
@@ -127,13 +130,6 @@ bool space_quarantined(const hw::AddressSpace& space)
     return false;
 }
 
-namespace
-{
-constexpr usize kernel_object_pages = poll_object_pages + futex_object_pages + pipe_read_object_pages
-                                      + pipe_write_object_pages + pty_wait_object_pages + child_wait_object_pages
-                                      + native_udp_receive_pages + linux_udp_receive_pages;
-} // namespace
-
 static_assert(kernel_object_pages < hosted_page_count);
 
 namespace
@@ -143,7 +139,12 @@ namespace
 // at activation, at least 256. User pages never take reserved frames.
 constexpr usize object_reserve_pages(usize free)
 {
-    return kernel_object_pages + (free / 16 > 256 ? free / 16 : 256);
+    const auto reserve = free / 16 > 256 ? free / 16 : 256;
+#ifdef OK_KERNEL_FREESTANDING
+    return reserve;
+#else
+    return kernel_object_pages + reserve;
+#endif
 }
 
 constexpr usize kernel_reserve_pages = object_reserve_pages(hosted_page_count);

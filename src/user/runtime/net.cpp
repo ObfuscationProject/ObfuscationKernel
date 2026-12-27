@@ -9,7 +9,7 @@ inline namespace runtime_detail
 static_assert(std::is_nothrow_copy_constructible_v<NativeUdpReceiveWait>);
 static_assert(std::is_nothrow_destructible_v<NativeUdpReceiveWait>);
 constinit NativeUdpReceiveObjects native_udp_receive_objects{page_pool, native_udp_receive_capacity};
-std::array<PollWaitIndex, native_udp_receive_capacity> native_udp_receive_waits{};
+memory::LeaseTable<PollWaitIndex> native_udp_receive_waits{};
 
 namespace
 {
@@ -111,7 +111,7 @@ static_assert(std::is_nothrow_destructible_v<LinuxUdpReceiveWait>);
 
 namespace
 {
-constexpr usize linux_udp_receive_capacity = memory::KernelEntryStackPool::capacity;
+constexpr usize linux_udp_receive_capacity = LinuxUdpReceiveStore::limit;
 } // namespace
 
 using LinuxUdpReceiveLayout = LinuxUdpReceiveStore::Layout;

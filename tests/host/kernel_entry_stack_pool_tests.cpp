@@ -43,8 +43,8 @@ using Handle = KernelEntryStackHandle;
 using View = arch::execution::KernelEntryStackView;
 static_assert(!std::is_copy_constructible_v<Pool> && !std::is_move_constructible_v<Pool>);
 static_assert(std::is_trivially_copyable_v<Handle> && std::is_trivially_copyable_v<View>);
-static_assert(Pool::capacity == 128 && Pool::usable_bytes == 65536 && Pool::slot_stride == 73728);
-static_assert(Pool::arena_bytes == 9 * 1024 * 1024);
+static_assert(Pool::fixture_slots == 256 && Pool::usable_bytes == 65536 && Pool::slot_stride == 73728);
+static_assert(Pool::arena_bytes == 18 * 1024 * 1024);
 alignas(Pool::page_size) std::array<std::byte, Pool::arena_bytes> backing{};
 alignas(Pool::page_size) std::array<std::byte, Pool::arena_bytes> other_backing{};
 // Atomic: the race models check from several host threads.
@@ -123,7 +123,7 @@ void initialization_and_owner_checks()
     status(pool.release(handle, {2, 2}), StatusCode::denied, "wrong PID cannot release lease");
     status(pool.release(handle, {1, 3}), StatusCode::denied, "wrong TID cannot release lease");
     Handle bad = handle;
-    bad.slot = Pool::capacity;
+    bad.slot = Pool::fixture_slots;
     status(pool.release(bad, {1, 2}), StatusCode::invalid_argument, "invalid slot rejected");
     bad = handle;
     ++bad.generation;
@@ -216,13 +216,13 @@ void capacity_and_storage()
 {
     Pool pool;
     check(pool.activate(backing).ok(), "capacity arena initialization");
-    std::array<Handle, Pool::capacity> handles{};
-    std::array<View, Pool::capacity> views{};
-    for (usize i = 0; i < Pool::capacity; ++i)
+    std::array<Handle, Pool::fixture_slots> handles{};
+    std::array<View, Pool::fixture_slots> views{};
+    for (usize i = 0; i < Pool::fixture_slots; ++i)
     {
         const Owner owner{7, i + 1};
         auto handle = pool.reserve(owner);
-        check(handle.ok(), "reserve all 128 leases");
+        check(handle.ok(), "reserve all 256 leases");
         handles[i] = handle.value();
         auto view = pool.activate_entry(handles[i], owner, 0);
         check(view.ok(), "activate each reserved lease");
@@ -243,10 +243,10 @@ void capacity_and_storage()
     }
     status(pool.reserve({9, 9}).status(), StatusCode::no_memory, "capacity exhaustion is explicit");
     check(
-        pool.accounting().leased_slots == 128 && pool.accounting().leased_usable_bytes == 8 * 1024 * 1024,
+        pool.accounting().leased_slots == 256 && pool.accounting().leased_usable_bytes == 16 * 1024 * 1024,
         "canary backing charge distinct from usable stack bytes"
     );
-    for (usize i = 0; i < Pool::capacity; ++i)
+    for (usize i = 0; i < Pool::fixture_slots; ++i)
     {
         check(!views[i].valid(), "saved activation stays inactive");
         auto bytes = std::span(backing).subspan(i * Pool::slot_stride + Pool::canary_bytes, Pool::usable_bytes);
@@ -257,7 +257,7 @@ void capacity_and_storage()
         check(pool.release(handles[i], {7, i + 1}).ok(), "release all leases");
     }
     zero(backing, "full retirement wipes arena");
-    check(pool.accounting().releases == 128 && pool.accounting().peak_slots == 128, "capacity accounting exact");
+    check(pool.accounting().releases == 256 && pool.accounting().peak_slots == 256, "capacity accounting exact");
 }
 
 void guard_coverage()

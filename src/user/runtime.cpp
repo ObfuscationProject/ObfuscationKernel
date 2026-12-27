@@ -16,7 +16,9 @@ void copy_bytes(void* dst, const void* src, usize size)
     }
 }
 
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
 alignas(4096) std::array<std::byte, memory::KernelEntryStackPool::arena_bytes> entry_stack_arena;
+#endif
 memory::KernelEntryStackPool entry_stacks;
 SyscallOrigins syscall_origins{entry_stacks};
 VfsStatContinuation<lu::configured_native_profile()> vfs_continuations{entry_stacks};
@@ -42,7 +44,7 @@ namespace
 Status shutdown_failure{};
 } // namespace
 
-std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity> stranded_entry_stacks{};
+memory::LeaseTable<QuarantinedEntryStack> stranded_entry_stacks{};
 
 Status cancel_native_vfs_thread(const sched::ThreadControlBlock& thread)
 {
@@ -109,14 +111,14 @@ Status retire_native_thread(
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     private_ppc_revoke(thread);
 #endif
-    const auto retired = retire_entry_stack(entry_stacks, thread);
 #ifdef OK_PRIVATE_POLL_MASK
-    if (retired)
+    if (auto status = validate_entry_stack(entry_stacks, thread); !status)
     {
-        private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
+        return status;
     }
+    private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
 #endif
-    return retired;
+    return retire_entry_stack(entry_stacks, thread);
 }
 
 Status prepare_native_thread(sched::ThreadControlBlock& thread)
@@ -873,7 +875,8 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
                 result.signal_owners += word != 0;
             }
         }
-        for (usize i = 0; i < private_signal_queues.size(); ++i)
+        for (usize i = memory::table_next(private_signal_queues, 0); i < private_signal_queues.size();
+             i = memory::table_next(private_signal_queues, i + 1))
         {
             const auto& queue = private_signal_queues[i];
             result.signal_owners += queue.identity().process != 0;

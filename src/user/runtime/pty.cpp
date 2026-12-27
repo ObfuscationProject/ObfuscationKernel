@@ -17,7 +17,7 @@ static_assert(
     "PTY staging uses the separately checked native vector leaf capacity"
 );
 constinit PtyWaitObjects pty_wait_objects{page_pool, pty_wait_capacity};
-std::array<PollWaitIndex, pty_wait_capacity> pty_waits{};
+memory::LeaseTable<PollWaitIndex> pty_waits{};
 
 memory::ObjectHandle pty_wait_object(sched::ProcessId pid, sched::ThreadId tid)
 {

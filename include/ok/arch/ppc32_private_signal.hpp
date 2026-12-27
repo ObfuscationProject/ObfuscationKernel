@@ -24,7 +24,7 @@ struct Ppc32PrivateViewAccess final
     defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__powerpc__) || defined(__PPC__)) && __SIZEOF_POINTER__ == 4         \
     && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__                                                                          \
 ) || defined(OK_PPC32_ADMISSION_MODEL)
-        if (!pool.initialized_ || slot >= Pool::capacity)
+        if (!pool.initialized_ || slot >= Pool::capacity || !pool.records_.present(slot))
         {
             return {};
         }
