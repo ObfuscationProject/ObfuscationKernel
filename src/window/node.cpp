@@ -457,12 +457,13 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
             return read.status();
         }
     );
-    if (!item)
+    if (!status)
     {
-        return status ? store(call, argument, record) : status;
+        return status;
     }
     const usize bytes = record.length < room ? record.length : room;
-    status = names_memory(call, record, bytes, true)
+    status = !item ? Status::success()
+             : names_memory(call, record, bytes, true)
                  ? copy_item(
                        *item,
                        static_cast<uptr>(record.data),
@@ -471,14 +472,24 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
                        { return native_module_copy_to_user(call, address, from, size); }
                    )
                  : Status::fault("clipboard bytes");
-    static_cast<void>(run(
+    if (status)
+    {
+        status = store(call, argument, record);
+    }
+    return run(
         [&](Retired& retired)
         {
-            service.unmap_buffer(*item, retired);
-            return Status::success();
+            if (status)
+            {
+                service.obtained_clipboard(connection, record.item);
+            }
+            if (item)
+            {
+                service.unmap_buffer(*item, retired);
+            }
+            return status;
         }
-    ));
-    return status ? store(call, argument, record) : status;
+    );
 }
 
 Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)

@@ -2003,6 +2003,7 @@ void clipboard()
         auto record = sized<ok_window_clipboard>();
         const auto pages = service.read_clipboard(connection, record);
         CHECK(pages && (record.length != 0) == (pages.value() != nullptr));
+        service.obtained_clipboard(connection, record.item);
         return std::pair{record, pages.value()};
     };
 
@@ -2054,6 +2055,8 @@ void clipboard()
     desk.press(30);
     const u32 next = desk.events(desk.program).back().serial;
     CHECK(set(desk.program, item(1, next)) && service.pages() == before + 5);
+    service.obtained_clipboard(desk.program, first.item);
+    CHECK(desk.program.clipboard_item == 2);
     desk.unmap(*pages);
     CHECK(service.pages() == before + 2);
     CHECK(code(set(desk.program, item(401 * 4096, next))) == StatusCode::invalid_argument);
@@ -2452,7 +2455,14 @@ void known_orders(u32 seed)
         }
         desk.click(110, 110);
         auto got = sized<ok_window_clipboard>();
+        auto* copying = state.read_clipboard(desk.program, got).value();
+        CHECK(desk.program.clipboard_unread && desk.program.clipboard_item != got.item);
+        desk.unmap(*copying); // Failed copyout.
+        desk.click(410, 110);
+        desk.click(110, 110);
+        CHECK(desk.program.clipboard_unread);
         desk.unmap(*state.read_clipboard(desk.program, got).value());
+        state.obtained_clipboard(desk.program, got.item);
         CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
         desk.click(410, 110);
         desk.click(110, 110);
@@ -4131,6 +4141,30 @@ void through_the_seat(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_SET_CLIPBOARD, copied) == -OK_EPERM && machine.free() == before);
     copied.serial = events[0].serial;
     CHECK(program(OK_WINDOW_IOC_SET_CLIPBOARD, copied) == 0 && copied.item == 1);
+    {
+        Program reader(machine, 1000, 37);
+        auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+        auto target = toplevel();
+        CHECK(!reader(OK_WINDOW_IOC_CONNECT, join) && !reader(OK_WINDOW_IOC_CREATE_WINDOW, target));
+        auto pixels = picture(target.window);
+        CHECK(!reader(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
+        auto draw = show(target.window, pixels.buffer);
+        CHECK(!reader(OK_WINDOW_IOC_PRESENT, draw));
+        const auto& recipient = *static_cast<Connection*>(reader.file->private_data);
+        auto get = sized<ok_window_clipboard>();
+        get.data = reinterpret_cast<uptr>(back.data());
+        get.length = 5;
+        for (int store : {0, 1})
+        {
+            stores_until_fault = store; // Data first, then the reply.
+            CHECK(reader(OK_WINDOW_IOC_GET_CLIPBOARD, get) == -OK_EFAULT);
+            CHECK(recipient.clipboard_unread && !recipient.clipboard_item);
+        }
+        CHECK(
+            !reader(OK_WINDOW_IOC_GET_CLIPBOARD, get) && recipient.clipboard_item == 1 && !recipient.clipboard_unread
+        );
+        reader.close();
+    }
     const usize with_item = machine.free();
     for (const u32 length : {0U, 7U})
     {
@@ -4150,7 +4184,6 @@ void through_the_seat(Machine& machine)
     pasted.data = reinterpret_cast<uptr>(twice.data());
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == 0 && pasted.item == 1);
     CHECK(!std::memcmp(twice.data(), text.data(), text.size()));
-    pasted = sized<ok_window_clipboard>();
     pasted = sized<ok_window_clipboard>();
     pasted.length = 5;
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == -OK_EFAULT);

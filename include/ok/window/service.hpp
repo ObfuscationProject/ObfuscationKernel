@@ -452,6 +452,7 @@ public:
     // Describes the item in `request` and refers to its pages until unmap_buffer;
     // null when it is empty.
     Result<Buffer*> read_clipboard(Connection& connection, ok_window_clipboard& request);
+    void obtained_clipboard(Connection& connection, u32 item);
 
     // The compositor's screen, and the input of the seat while it is connected.
     [[nodiscard]] Status check_compositor(const Connection& connection) const;

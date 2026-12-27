@@ -3055,13 +3055,20 @@ Result<Buffer*> Service::read_clipboard(Connection& connection, ok_window_clipbo
     {
         request.type[at] = desktop.clipboard_type[at];
     }
-    connection.clipboard_item = desktop.clipboard_item;
-    connection.clipboard_unread = false;
     if (desktop.clipboard)
     {
         ++desktop.clipboard->references;
     }
     return desktop.clipboard;
+}
+
+void Service::obtained_clipboard(Connection& connection, u32 item)
+{
+    if (connection.desktop && connection.desktop->clipboard_item == item)
+    {
+        connection.clipboard_item = item;
+        connection.clipboard_unread = false;
+    }
 }
 
 void Service::offer_clipboard()

@@ -198,7 +198,9 @@ the device that began it is lost, whatever other devices hold.
   `ACT` does; `GET_CLIPBOARD` is for the program with the focus, which `CLIPBOARD`
   tells of an item it does not know. The offer ends with the focus, read or
   not. Regaining focus offers the current item again until the program has
-  got it with `GET_CLIPBOARD`, unless it set the item itself. The node copies out the proposed number
+  got it with `GET_CLIPBOARD`, unless it set the item itself. A GET counts only
+  after copying both the requested bytes and the reply, and only for the
+  observed item. The node copies out the proposed number
   before replacing or clearing the item. It rechecks the press and the item
   number under the lock. A concurrent replacement wins and the stale writer
   gets `EBUSY`. Content is never written to a log.
