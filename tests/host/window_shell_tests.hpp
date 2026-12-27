@@ -253,7 +253,7 @@ void shell_tasks()
     entry.cursor = 0;
     CHECK(s.get_toplevel(shell, entry) && (entry.flags & OK_WINDOW_SCENE_UNRESPONSIVE));
     CHECK(desk.look().front().flags & OK_WINDOW_SCENE_UNRESPONSIVE);
-    ok_window_event event{};
+    ok_window_event_v2 event{};
     CHECK(s.read(desk.program, {&event, 1}) && event.type == OK_WINDOW_EVENT_KEY);
     CHECK(!desk.program.unresponsive && s.readable(shell));
     set.fields = OK_WINDOW_SET_APPLICATION;
@@ -330,7 +330,9 @@ struct Typing : ShellDesk
         close(program);
         program = {};
         CHECK(service.open(program, 1000, nullptr, &client));
-        CHECK(service.connect(program, 1000, role(OK_WINDOW_ROLE_PROGRAM, desktop_number)));
+        auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
+        join.version = OK_WINDOW_UAPI_VERSION_2;
+        CHECK(service.connect(program, 1000, join));
         field.window = shown(program, 50, 60);
         field.action = OK_WINDOW_FIELD_BEGIN;
         field.caret = {12, 15, 1, 16};
@@ -809,8 +811,56 @@ void field_admission()
     desk.finish_typing();
 }
 
+void publication_and_cancellation()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& e = desk.engine;
+    desk.enable();
+    desk.press(30);
+    s.input_lost(0, 12);
+    auto keys = desk.only(e, OK_WINDOW_EVENT_KEY);
+    CHECK(keys.size() == 2 && keys[1].flags == OK_WINDOW_RELEASE_CANCELLED && keys[1].field == desk.field.field);
+    CHECK(desk.answer(keys[0].serial));
+    auto delivered = desk.only(p, OK_WINDOW_EVENT_KEY);
+    CHECK(delivered.size() == 2 && delivered[1].flags == OK_WINDOW_RELEASE_CANCELLED);
+    CHECK(desk.dispatched(keys[0].serial));
+
+    Window first{};
+    auto candidate = toplevel(70, 50);
+    candidate.kind = OK_WINDOW_KIND_CANDIDATE;
+    candidate.field = desk.field.field;
+    CHECK(s.reserve_window(e, candidate, first) && !first.connection && !s.readable(e));
+    CHECK(desk.operation(p, OK_WINDOW_FIELD_END));
+    desk.enable();
+    CHECK(!s.finish_window(e, candidate, first, true) && !e.windows && !e.window_count);
+    CHECK(desk.operation(p, OK_WINDOW_FIELD_END));
+    desk.press(30);
+    Window second{};
+    auto menu = popup(desk.field.window);
+    menu.flags = OK_WINDOW_CREATE_GRABBED;
+    menu.serial = p.last_serial;
+    CHECK(s.reserve_window(p, menu, second) && !second.connection);
+    desk.release(30);
+    desk.press(31);
+    CHECK(!s.finish_window(p, menu, second, true) && p.window_count == 1);
+    desk.release(31);
+
+    Window pending{};
+    auto layer = desk.surface();
+    CHECK(s.reserve_window(desk.shell, layer, pending));
+    for (u32 i = 0; i < OK_WINDOW_MAX_LAYERS; ++i)
+    {
+        CHECK(desk.window(desk.shell, desk.surface()));
+    }
+    CHECK(!s.finish_window(desk.shell, layer, pending, true) && desk.shell.window_count == OK_WINDOW_MAX_LAYERS);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    publication_and_cancellation();
     field_admission();
     candidate_fit();
     shortcut_transition();

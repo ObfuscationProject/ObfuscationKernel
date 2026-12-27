@@ -34,18 +34,17 @@ using Guard = Lock::Guard;
 constinit Lock lock{};
 constinit Service service{};
 
-// A fork shares its view. Only the current compositor's views are linked.
+// A fork shares its view.
 struct PictureView
 {
-    PictureView* next{};
     Buffer* buffer{};
     usize references{};
-    bool revoked{};
 };
 
 // Reserved for the node's lifetime. Revocation must work without allocating.
 memory::PhysicalFrame zero_page{};
-PictureView* views{};
+// The file that mapped the last view, only compared; its mappings hold it.
+const ModuleFile* viewer{};
 bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
@@ -294,18 +293,19 @@ Status create_window(Connection& connection, const ModuleCall& call, uptr argume
     {
         return Status::no_memory("window record");
     }
-    if (auto status = run([&](Retired&) { return service.create_window(connection, record, *window); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_window(connection, record, *window); }); !status)
     {
         discard(window);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_window(connection, record, *window, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.destroy_window(connection, record.window, retired); }));
+        discard(window);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_buffer(Connection& connection, const ModuleCall& call, uptr argument)
@@ -624,15 +624,6 @@ void close_view(PictureView& view)
         {
             return;
         }
-        if (!view.revoked)
-        {
-            auto** link = &views;
-            while (*link != &view)
-            {
-                link = &(*link)->next;
-            }
-            *link = view.next;
-        }
         service.unmap_buffer(*view.buffer, retired);
     }
     discard(retired);
@@ -685,6 +676,10 @@ public:
                 {
                     decoders = {};
                 }
+                if (viewer == &file)
+                {
+                    viewer = nullptr;
+                }
                 service.close(*connection, retired);
                 return Status::success();
             }
@@ -698,6 +693,10 @@ public:
         auto& connection = *static_cast<Connection*>(file.private_data);
         {
             const Guard guard(lock);
+            if (connection.ended)
+            {
+                return -OK_ENXIO;
+            }
             if (command != OK_WINDOW_IOC_CONNECT && (!connection.role || connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
                 && !connection.opened_by(call.pid, call.euid))
             {
@@ -855,22 +854,31 @@ public:
 
     i64 read(ModuleFile& file, const ModuleCall& call, uptr address, usize size, u64&) override
     {
-        std::array<ok_window_event, read_chunk> events{};
-        const usize room = size / sizeof(ok_window_event);
+        std::array<ok_window_event_v2, read_chunk> events{};
+        auto& connection = *static_cast<Connection*>(file.private_data);
+        const auto stride = [&]
+        {
+            const Guard guard(lock);
+            return connection.extended ? sizeof(ok_window_event_v2) : sizeof(ok_window_event);
+        }();
+        const usize room = size / stride;
         if (!room)
         {
             return -OK_EINVAL;
         }
         // Checked first: an event that was taken cannot be put back.
         const usize wanted = room < events.size() ? room : events.size();
-        if (!native_module_user_range(call, address, wanted * sizeof(ok_window_event), true))
+        if (!native_module_user_range(call, address, wanted * stride, true))
         {
             return -OK_EFAULT;
         }
         const auto count = [&]
         {
             const Guard guard(lock);
-            auto& connection = *static_cast<Connection*>(file.private_data);
+            if (connection.extended != (stride == sizeof(ok_window_event_v2)))
+            {
+                return Result<usize>{Status::would_block("connection changed")};
+            }
             if (!connection.ended && service.private_input(connection) && !connection.opened_by(call.pid, call.euid))
             {
                 return Result<usize>{Status::permission("not the input endpoint")};
@@ -882,7 +890,20 @@ public:
             return result(count.status());
         }
         wake(); // A reader may have caught up with its input.
-        const usize bytes = count.value() * sizeof(ok_window_event);
+        const usize bytes = count.value() * stride;
+        if (stride == sizeof(ok_window_event))
+        {
+            // Pack the v1 prefixes forward in the same staging area.
+            auto data = std::as_writable_bytes(std::span{events});
+            for (usize i = 0; i < count.value(); ++i)
+            {
+                events[i].size = stride;
+                for (usize j = 0; j < stride; ++j)
+                {
+                    data[i * stride + j] = data[i * sizeof(ok_window_event_v2) + j];
+                }
+            }
+        }
         const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
         return copied ? static_cast<i64>(bytes) : result(copied);
     }
@@ -916,7 +937,7 @@ public:
                 return 0;
             }
         }
-        if (!user::native::zap_module_mappings)
+        if (!user::native::zap_module_file_mappings)
         {
             return -OK_ENXIO;
         }
@@ -933,8 +954,8 @@ public:
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (buffer)
                 {
-                    *view = {views, buffer.value(), 1, false};
-                    views = view;
+                    *view = {buffer.value(), 1};
+                    viewer = &file;
                     mapping = {view, 0, true};
                     return 0;
                 }
@@ -953,7 +974,7 @@ public:
             const Guard guard(lock);
             const auto& view = *static_cast<const PictureView*>(object);
             mapped = view.buffer;
-            if (page < mapped->pages && (revoking || view.revoked))
+            if (page < mapped->pages && (revoking || static_cast<const Connection*>(file.private_data)->ended))
             {
                 fault = {zero_page, memory::MappingAttribute::cached};
                 return 0;
@@ -1016,37 +1037,25 @@ public:
     void seat_lost(u32 pending, bool blanked) override
     {
         // Redirect faults first. Keep the scene until every translation is gone.
-        for (;;)
+        const ModuleFile* mapped{};
         {
-            PictureView* view{};
-            {
-                const Guard guard(lock);
-                view = views;
-                if (!view)
-                {
-                    revoking = false;
-                    service.seat_lost(pending, blanked);
-                    decoders = {};
-                    break;
-                }
-                revoking = true;
-                ++view->references;
-            }
-            const auto zapped = user::native::zap_module_mappings(view, 0, 0);
-            if (zapped)
-            {
-                const Guard guard(lock);
-                views = view->next;
-                view->revoked = true;
-            }
-            close_view(*view);
-            if (!zapped)
-            {
-                retry_ = true;
-                pending_ = pending;
-                blanked_ = blanked;
-                return;
-            }
+            const Guard guard(lock);
+            mapped = viewer;
+            revoking = true;
+        }
+        if (mapped && !user::native::zap_module_file_mappings(mapped))
+        {
+            retry_ = true;
+            pending_ = pending;
+            blanked_ = blanked;
+            return;
+        }
+        {
+            const Guard guard(lock);
+            viewer = nullptr;
+            revoking = false;
+            service.seat_lost(pending, blanked); // Its connection ends: its faults stay redirected.
+            decoders = {};
         }
         retry_ = false;
         wake();
@@ -1091,16 +1100,16 @@ public:
         wake();
     }
 
-    bool begin_present(u32 display) override
+    Result<bool> begin_present(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        return !revoking && service.begin_present(display);
+        return revoking ? Result<bool>{false} : service.begin_present(display, serial);
     }
 
-    void presented(u32 display) override
+    void presented(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        service.presented(display);
+        service.presented(display, serial);
     }
 
     void input_lost(u32 device, u64 now_ns) override

@@ -97,7 +97,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         return Status::invalid_argument("field record");
     }
     auto* desktop = connection.desktop;
-    if (!desktop || desktop->greeter || !connection.account || connection.opener_retired
+    if (!connection.extended || !desktop || desktop->greeter || !connection.account || connection.opener_retired
         || connection.owner != desktop->uid
         || (connection.role != OK_WINDOW_ROLE_PROGRAM && !(check && desktop->method == &connection)))
     {
@@ -414,6 +414,7 @@ void Service::end_field(bool recover)
                 method->queue[(method->queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = item;
             }
         }
+        method->pass = {};
         method->queue_count = kept;
         watch_queue(*method);
         field_changed(*method);
@@ -450,6 +451,10 @@ void Service::place_candidate()
             height);
     if (x != window.x || y != window.y || width != window.width || height != window.height)
     {
+        if (window.shown && window.connection->desktop->number == shown_)
+        {
+            scene_changed();
+        }
         // A smaller work area must also constrain the picture already on screen.
         if (window.content && (window.content->width > width || window.content->height > height))
         {
@@ -464,7 +469,6 @@ void Service::place_candidate()
         window.y = y;
         configure(window, width, height);
         index_window(window);
-        scene_changed();
     }
 }
 
@@ -476,6 +480,10 @@ void Service::dismiss_candidate()
     }
     auto& window = *candidate_;
     candidate_ = nullptr;
+    if (window.shown && window.connection->desktop->number == shown_)
+    {
+        scene_changed();
+    }
     window.dismissed = true;
     window.dismissed_unread = true;
     window.dismissed_serial = 0;
@@ -490,7 +498,6 @@ void Service::dismiss_candidate()
     }
     index_window(window);
     notify(*window.connection);
-    scene_changed();
     rehover();
 }
 } // namespace ok::window

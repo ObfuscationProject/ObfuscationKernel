@@ -1470,24 +1470,24 @@ bool module_file_ioctl(
     i64& result
 );
 // read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const std::array<uptr, 6>& arguments,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned = false
 );
 // readv/writev (and the single-vector calls above): one module call per segment.
-bool module_file_vector_io(
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 );
 bool module_file_mmap(

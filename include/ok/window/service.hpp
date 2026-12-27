@@ -100,7 +100,8 @@ struct Buffer
     usize pages{};   // Only data pages are mapped.
     void* storage{}; // The node's: the pages themselves.
     BufferState state{BufferState::program};
-    bool held{}; // Part of the compositor's scene.
+    bool greeter{}; // Charge class survives desktop teardown.
+    bool held{};    // Part of the compositor's scene.
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // Window, pending reply and mappings.
@@ -135,7 +136,9 @@ struct Window
     Text title{};
     Text application{};
     u32 title_serial{};
-    u32 cursor{}; // OK_WINDOW_CURSOR_*
+    // What its place in the index was made of, for the popups on it.
+    i32 shown_x{};
+    i32 shown_y{};
 
     std::array<Buffer*, OK_WINDOW_MAX_BUFFERS> buffers{};
     Buffer* content{}; // Null until the first PRESENT and once dismissed.
@@ -152,15 +155,17 @@ struct Window
         return kind == OK_WINDOW_KIND_TOPLEVEL && !undecorated;
     }
 
-    u32 born{}; // The newest press when it was created.
+    bool shown{}; // With shown_x: it and every parent has a picture and is not hidden.
+    // The edges that stay where they are while the size of its picture changes,
+    // because the user drags the opposite ones: OK_WINDOW_EDGE_LEFT or TOP.
+    u8 moving_edges{};
+    u8 cursor{}; // OK_WINDOW_CURSOR_*
+    u32 born{};  // The newest press when it was created.
     // Its place and size before it was maximized.
     i32 normal_x{};
     i32 normal_y{};
-    u32 normal_width{};
-    u32 normal_height{};
-    // The edges that stay where they are while the size of its picture changes,
-    // because the user drags the opposite ones: OK_WINDOW_EDGE_LEFT or TOP.
-    u32 moving_edges{};
+    u16 normal_width{};
+    u16 normal_height{};
 
     // What the program has not read.
     bool configure_unread{};
@@ -264,7 +269,8 @@ struct QueuedEvent
     i32 y{};
     u32 queued_ms{};
     u16 code{};
-    u8 type : 6 {};
+    u8 type : 5 {};
+    u8 cancelled : 1 {};
     u8 decided : 1 {};
     u8 on : 1 {}; // Pressed, or focused.
     u8 modifiers{};
@@ -301,6 +307,7 @@ struct Connection
         return pid && account && !opener_retired && account->pid == pid && owner == uid;
     }
 
+    bool extended{};
     bool opener_retired{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
@@ -314,15 +321,27 @@ struct Connection
     bool output_unread{};
     Connection* observer_next{};
     Connection** observer_link{};
-    bool wake{}; // Something became readable since the node last looked.
+    bool wake{}; // Something became readable since the node last looked; with:
+    Connection* wake_next{};
     u32 press_root{};
     u32 last_serial{};    // The newest press it was sent.
-    u32 clipboard_item{}; // The newest item it set or was told of.
+    u32 clipboard_item{}; // The newest item it set or read.
     bool clipboard_unread{};
     bool scene_unread{};     // The compositor's.
     SceneWindows snapshot{}; // The node's spare storage.
 
     std::array<QueuedEvent, OK_WINDOW_MAX_QUEUED> queue{};
+
+    struct ReadPass
+    {
+        Window* window{};
+        u32 queued{};
+        u8 field{};
+        bool active{};
+        bool motion{};
+        u8 state{};
+    } pass{};
+
     u32 queue_head{};
     u32 queue_count{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
@@ -340,6 +359,7 @@ struct Retired
     Window* windows{};
     Buffer* buffers{};
     usize pages{}; // Still charged until the node frees the buffers.
+    usize ordinary_pages{};
 };
 
 // Buffer pages: all together, one desktop alone, and the part of the total
@@ -387,6 +407,8 @@ public:
 
     // `record`: value-initialized; the service's from success until it is retired.
     Status create_window(Connection& connection, ok_window_create& request, Window& record);
+    Status reserve_window(Connection& connection, ok_window_create& request, Window& record);
+    Status finish_window(Connection& connection, const ok_window_create& request, Window& record, bool publish);
     Status destroy_window(Connection& connection, uptr number, Retired& retired);
     Status set_window(Connection& connection, const ok_window_set& request);
 
@@ -422,7 +444,7 @@ public:
     );
     // Describes the item in `request` and refers to its pages until unmap_buffer;
     // null when it is empty.
-    Result<Buffer*> read_clipboard(const Connection& connection, ok_window_clipboard& request);
+    Result<Buffer*> read_clipboard(Connection& connection, ok_window_clipboard& request);
 
     // The compositor's screen, and the input of the seat while it is connected.
     [[nodiscard]] Status check_compositor(const Connection& connection) const;
@@ -431,8 +453,8 @@ public:
     void seat_lost(u32 pending = 0, bool blanked = false);
     void retirement_blanked(u32 displays);
     void input_lost(u32 device, u32 milliseconds);
-    bool begin_present(u32 display);
-    void presented(u32 display);
+    Result<bool> begin_present(u32 display, u32 serial);
+    void presented(u32 display, u32 serial);
 
     // The shown desktop in stacking order. Check capacity before releasing
     // the previous scene's pictures.
@@ -472,30 +494,29 @@ public:
     Status dismiss(u32 popup);
 
     // Whole events, as many as fit; would_block when none is due.
-    Result<usize> read(Connection& connection, std::span<ok_window_event> out);
+    Result<usize> read(Connection& connection, std::span<ok_window_event_v2> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
     [[nodiscard]] bool private_input(const Connection& connection) const;
 
-    // A single pass under the lock. Later changes belong to their producers.
+    // A single pass under the lock, over those with news alone: input wakes one
+    // of hundreds. Later changes belong to their producers.
     template <typename Collect>
     void take_wakes(Collect&& collect)
     {
-        if (!wake_)
+        while (auto* connection = wakes_)
         {
-            return;
-        }
-        wake_ = false;
-        for (auto* connection = connections_; connection; connection = connection->next)
-        {
-            if (connection->wake)
-            {
-                connection->wake = false;
-                collect(*connection);
-            }
+            wakes_ = connection->wake_next;
+            connection->wake = false;
+            collect(*connection);
         }
     }
 
     [[nodiscard]] const Desktop* desktop(uptr number) const;
+
+    [[nodiscard]] u32 input_generation() const
+    {
+        return input_generation_;
+    }
 
     [[nodiscard]] u32 shown() const
     {
@@ -523,6 +544,8 @@ public:
     }
 
 private:
+    [[nodiscard]] Status check_manager(const Connection& connection) const;
+
     // What the pointer is on: a window's content or a part of its frame.
     enum class Part : u8
     {
@@ -556,6 +579,7 @@ private:
         u32 width{};
         u32 height{};
         u32 device{}; // The bit of the device whose press began it.
+        u32 origin{}; // A popup can start a drag of its parent.
     };
 
     enum class Route : u8
@@ -621,7 +645,7 @@ private:
     [[nodiscard]] Hit hit() const;
     void press(u32 code, u32 milliseconds, u32 devices);
     void press_button(Pressed& pressed, bool first, u32 milliseconds);
-    void release(Pressed& pressed, u32 milliseconds);
+    void release(Pressed& pressed, u32 milliseconds, bool cancelled = false);
     void release_frame();
     void pointer_moved(u32 milliseconds);
     void drag();
@@ -653,9 +677,9 @@ private:
     static void mark(WindowMask& mask, u32 number, bool present);
     void fill_screen(Window& toplevel);
     void keep_reachable(Window& toplevel) const;
-    void dismiss_others(Desktop& desktop, const Window* kept);
+    void dismiss_others(Desktop& desktop, const Window* kept, u32 serial);
     void dismiss_popup(Window& popup);
-    void dismiss_one(Window& popup);
+    void dismiss_one(Window& popup, u32 serial = 0);
     // After any change: who has the focus and what the pointer is over.
     void settle();
     void rehover();
@@ -698,10 +722,12 @@ private:
     Connection* manager_{};
     Connection* compositor_{};
     u32 shown_{};
+    u32 input_generation_{};
     u32 last_desktop_{};
     u32 last_window_{};
-    bool wake_{};
+    Connection* wakes_{}; // Each once, newest first.
     usize pages_{};
+    usize ordinary_pages_{};
     PageLimits limits_{};
 
     enum class ScenePhase : u8
@@ -717,6 +743,7 @@ private:
         ScenePhase phase{};
         u32 black{}; // Displays still showing a substitute for this scene.
         bool lock_eligible{};
+        u32 cursor{};
     };
 
     Scene scene_{};
@@ -732,7 +759,6 @@ private:
     u64 cover_generation_{1};
     u32 exposed_{};   // Displays that may still show a desktop.
     u32 uncovered_{}; // Those still awaiting a full post-lock present.
-    u32 presenting_scene_{};
     u32 last_picture_{};
     std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 

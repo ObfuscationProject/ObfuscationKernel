@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 
 using namespace ok;
@@ -731,6 +732,45 @@ void window_waits(Kernel& kernel)
         put(0,
             ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
         CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+        std::mt19937 orders(number);
+        for (unsigned trial = 0; trial < 12; ++trial)
+        {
+            const bool replace = trial < 2 ? trial : orders() % 2;
+            const auto original = posix.duplicate(fd);
+            CHECK(original);
+            if (!replace)
+            {
+                CHECK(posix.close(original.value()));
+            }
+            const auto result = epoll ? linux_call(O::read, fd, ua(128), sizeof(ok_window_event))
+                                      : native_call(syscall::Number::read, fd, ua(128), sizeof(ok_window_event));
+            CHECK(result == -OK_EAGAIN && !done && thread.wait_registration.active());
+            if (replace)
+            {
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && posix.duplicate_to(next.value(), fd) && posix.close(next.value()));
+            }
+            else
+            {
+                CHECK(posix.close(fd));
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && next.value() == fd);
+            }
+            CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+            scheduler.settle_wait_links(0);
+            CHECK(scheduler.resume_current(0));
+            native::SyscallRoute retry;
+            CHECK(!native::resume_module_read(kernel, process, thread, retry));
+            thread.module_read = {};
+            if (replace)
+            {
+                CHECK(posix.duplicate_to(original.value(), fd) && posix.close(original.value()));
+            }
+            else
+            {
+                CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+            }
+        }
         if (epoll)
         {
             process.resources().personality = sched::UserPersonality::linux;
@@ -926,6 +966,15 @@ int main()
     const auto anon = linux_call(O::ioctl, fd, make_anon, 1);
     CHECK(anon >= 3 && process->fd_table().entry(static_cast<i32>(anon))->close_on_exec);
     CHECK(linux_call(O::ioctl, anon, 0x4d10, 0) == (anon_token & 0xff));
+    {
+        auto& leader = process->leader();
+        const auto saved = leader.native_frame;
+        leader.native_frame = frame_of(number(O::read), anon, ua(256), 1);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get()->module_file);
+        leader.native_frame = saved;
+    }
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(anon)) == 1);
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);  // Another kind of module file.
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9); // Not a module file.
@@ -973,6 +1022,9 @@ int main()
         const auto threaded = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(threaded.free && !threaded.bail_out && threaded.pinned && threaded.pinned->referenced());
         leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get() == threaded.pinned->get());
         const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(reading.free && reading.pinned && reading.pinned->referenced());
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
@@ -987,6 +1039,8 @@ int main()
             CHECK(linux_call(O::ioctl, fd, echo, ua(128)) == 0 && get<u32>(132) == 22);
             CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
             CHECK(linux_call(O::read, fd, ua(256), 1) == 1);
+            CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
+            CHECK(linux_call(O::read, (u64{1} << 32) | fd, ua(256), 1) == 1);
         }
         CHECK(kernel.posix().duplicate_to(saved_fd.value(), fd) && kernel.posix().close(saved_fd.value()));
         leader.native_frame = saved;

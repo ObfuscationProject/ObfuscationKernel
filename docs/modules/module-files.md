@@ -162,7 +162,9 @@ kernel lock on the paths a process uses (`locking.md`):
   (`pin_descriptor` with a reference when a sibling could close the slot),
   then binds it to the calling CPU with `PosixService::FileBinding`.
   Linux ioctl forwarding and the native handlers borrow this pin even if a
-  sibling closes or replaces the descriptor. A parked poll retains its own
+  sibling closes or replaces the descriptor. Held file routes keep the
+  same pin. Scalar and vector transfers pass the classified description
+  directly to the module handler. A missing description gives `EBADF`. A parked poll retains its own
   references and links the file channels before rechecking readiness.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
@@ -190,6 +192,11 @@ kernel lock on the paths a process uses (`locking.md`):
   slot`) and asks again: a wake between the first `-EAGAIN` and the link is
   seen by the second read (spec 4.3 A3), which either parks the caller or
   cancels the wait and returns. A read that finds data costs no wait.
+  Close and replacement wake the old channel at descriptor retirement,
+  even when a duplicate survives. After linking and again on redispatch
+  the read checks the file slot and generation. A changed file gives
+  `EBADF`. An unchanged file can park again. The thread stores only the
+  identity, so interruption and exit retain no file reference.
   `native_module_file_wake(file)` wakes the channel; it takes the wait hash
   buckets (`wait_hash`, 50) and task locks, so it may be called from any
   context except an interrupt top half, holding no lock ranked at or above
@@ -422,7 +429,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   personality may ask `PROT_EXEC` (not with `PROT_WRITE`). The module's
   `mmap` runs with no table lock held; then the kernel places an area
   (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
-  record and no other area occupies, or the `MAP_FIXED` range after an
+  record and no other area occupies (`past` sorts the 32 nearest areas in each
+  pass, since slots have no order), or the `MAP_FIXED` range after an
   unmap of what was there, under one hold of `mm`. The new area's slot is
   taken before the unmap (`reserve`, `fill`): a few spare slots serve a
   replacement in a full table while a fault keeps the old area's slot.
@@ -502,7 +510,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   a tail behind the cursor. The scan collects distinct roots, at most one
   per process slot. After dropping the lock it runs `quiesce_root` for each
   root. A fault callback runs without `mm` or `module_maps`. A commit
-  after a zap sees the changed count and asks again. A zap may wait, so
+  after a zap sees the changed count and asks again. `zap_file` does the same
+  for everything one file maps, in one traversal. A zap may wait, so
   no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
   area, splits it in two (the tail is a new area: `map_open`) or removes it

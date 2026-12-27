@@ -259,7 +259,8 @@ i64 display_control(
             {
                 return error(now.status());
             }
-            auto result = seat.present(pid, display, present.handle, present.flags, now.value(), storage_page);
+            auto result =
+                seat.present(pid, display, present.handle, present.flags, now.value(), storage_page, present.scene);
             if (!result)
             {
                 return error(result.status());

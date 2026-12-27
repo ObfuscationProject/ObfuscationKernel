@@ -510,7 +510,7 @@ void shell_node(Machine& machine)
     live.action = OK_WINDOW_FIELD_END;
     live.peer_pid = 0;
     CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, live));
-    ok_window_event reset{};
+    ok_window_event_v2 reset{};
     CHECK(
         method.read(&reset, sizeof(reset)) == sizeof(reset) && reset.type == OK_WINDOW_EVENT_TEXT_FIELD && !reset.field
     );
@@ -537,7 +537,7 @@ void shell_node(Machine& machine)
     keyboard.type(30, 1);
     keyboard.type(30, 0);
     CHECK(!seat.service(120'000'000'000ULL));
-    ok_window_event events[8]{};
+    ok_window_event_v2 events[8]{};
     method.call.pid = 8;
     CHECK(method.read(events, sizeof(events)) == -OK_EPERM);
     method.call.pid = grant.pid;

@@ -16,6 +16,26 @@ public:
     // `axes`: the range of the device's absolute x and y; empty when it has none.
     void feed(Service& service, const ok_input_event& event, const std::array<display::InputAxis, 2>& axes, u32 device)
     {
+        // A movement half reported before a desktop switch belongs to neither
+        // desktop. An absolute place is where the device is, so it stays.
+        if (partial_ && generation_ != service.input_generation())
+        {
+            drop_movement();
+            discarding_ = true;
+        }
+        if (discarding_)
+        {
+            discarding_ = event.type != OK_INPUT_TYPE_SYN;
+            if (event.type == OK_INPUT_TYPE_REL)
+            {
+                return;
+            }
+        }
+        if (event.type == OK_INPUT_TYPE_REL || event.type == OK_INPUT_TYPE_ABS)
+        {
+            generation_ = service.input_generation();
+            partial_ = true;
+        }
         const auto milliseconds = static_cast<u32>(event.timestamp_ns / 1'000'000);
         if (event.type == OK_INPUT_TYPE_KEY || event.type == OK_INPUT_TYPE_ABS
             || (event.type == OK_INPUT_TYPE_REL && event.value))
@@ -46,6 +66,7 @@ public:
                 }
                 break;
             case OK_INPUT_TYPE_SYN:
+                partial_ = false;
                 flush(service, milliseconds);
                 break;
             default:
@@ -74,11 +95,16 @@ private:
             service.move_pointer(right_, down_, milliseconds);
         }
         service.wheel(turned_up_, turned_right_, milliseconds);
+        drop_movement();
+        placed_ = false;
+    }
+
+    void drop_movement()
+    {
         for (auto* sum : {&right_, &down_, &turned_up_, &turned_right_, &ignored_})
         {
             *sum = {};
         }
-        placed_ = false;
     }
 
     // Wrapping sums: a device that floods without a SYN only loses its place.
@@ -104,6 +130,9 @@ private:
     Sum turned_right_{};
     Sum ignored_{};
     std::array<u32, 2> place_{}; // The last of each axis: a device reports only what changed.
+    u32 generation_{};
     bool placed_{};
+    bool partial_{};
+    bool discarding_{};
 };
 } // namespace ok::window

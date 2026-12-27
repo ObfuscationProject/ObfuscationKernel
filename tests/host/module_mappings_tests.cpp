@@ -10,12 +10,15 @@
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/user/module_mappings.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <random>
 #include <utility>
 
 #include <sys/mman.h>
@@ -260,6 +263,38 @@ void mappings()
     // Another object's zap touches nothing.
     int unrelated = 0;
     CHECK(table.zap(&unrelated, 0, 0).value() == 0);
+
+    // A file's zap clears all of its objects in every space, waits once for each
+    // space, and leaves another file's mapping of the same object.
+    {
+        ModuleFile second{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+        const uptr far = base + 64 * page;
+        const auto map = [&](const void* owner, uptr address, ModuleFile& by, void* shown)
+        {
+            CHECK(table.backend().reference(&by));
+            CHECK(table.add(owner, address, 1, &by, shown, 0, 1));
+            CHECK(fault(table, owner, address) == user::ModuleCommit::installed);
+        };
+        for (usize i = 0; i < 6; ++i)
+        {
+            map(i % 2 ? child : parent, far + i * page, second, &buffer.frames[i]);
+        }
+        map(parent, far + 6 * page, file, &buffer.frames[0]);
+        recording.quiesced.clear();
+        CHECK(table.zap_file(&second).value() == 6);
+        for (usize i = 0; i < 6; ++i)
+        {
+            CHECK(!installed(i % 2 ? child : parent, far + i * page));
+        }
+        CHECK(installed(parent, far + 6 * page) && installed(parent, base) && installed(child, base));
+        CHECK(recording.quiesced[parent] == 1 && recording.quiesced[child] == 1);
+        for (const auto* owner : {parent, child})
+        {
+            CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                              { return table.remove(owner, far, far + 7 * page, pending, cursor); }));
+        }
+        buffer.closes = 0;
+    }
 
     // A fault racing a zap: the module answered before the zap, the commit
     // sees the zap count moved and the fault asks again.
@@ -619,6 +654,72 @@ void mapping_allowances()
     CHECK(table.detach(parent) && table.detach(child) && !recording.references);
 }
 
+// First fit among areas whose slots say nothing about their order.
+void placement()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr uptr base = 0x40000000;
+    const auto add = [&](const void* owner, uptr address, usize pages)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(owner, address, pages, &file, &buffer, 0, 1));
+    };
+    usize passes = 0;
+    const auto place = [&](const void* owner, uptr from, usize size)
+    {
+        for (;; ++passes)
+        {
+            const uptr next = table.past(owner, from, size);
+            if (next == from)
+            {
+                return from;
+            }
+            CHECK(next > from);
+            from = next;
+        }
+    };
+    // A dense run, filled from its end: one area a pass before.
+    constexpr usize run = 1000;
+    for (usize i = run; i--;)
+    {
+        add(parent, base + i * page, 1);
+    }
+    add(child, base + 2 * run * page, 1); // Another space's areas do not matter.
+    CHECK(place(parent, base, page) == base + run * page && passes <= run / 32 + 1);
+    CHECK(place(parent, base - page, page) == base - page && place(parent, base - page, 2 * page) == base + run * page);
+    CHECK(place(child, base, page) == base);
+    CHECK(table.detach(parent) && table.detach(child));
+
+    std::mt19937 random(9);
+    for (usize round = 0; round < 200; ++round)
+    {
+        std::array<bool, 400> taken{};
+        for (usize tries = 0; tries < 150; ++tries)
+        {
+            const usize at = random() % 390, pages = 1 + random() % 4;
+            if (std::none_of(&taken[at], &taken[at + pages], [](bool used) { return used; }))
+            {
+                std::fill(&taken[at], &taken[at + pages], true);
+                add(parent, base + at * page, pages);
+            }
+        }
+        for (const usize pages : {usize{1}, usize{2}, usize{5}, usize{20}})
+        {
+            const usize from = random() % 100;
+            usize expected = from;
+            for (usize at = from; at < expected + pages && at < taken.size(); ++at)
+            {
+                expected = taken[at] ? at + 1 : expected;
+            }
+            CHECK(place(parent, base + from * page, pages * page) == base + expected * page);
+        }
+        CHECK(table.detach(parent));
+    }
+    CHECK(!recording.references);
+}
+
 void split_during_zap()
 {
     Table table;
@@ -864,6 +965,7 @@ int main()
     shared_slots();
     owner_lookup();
     mapping_allowances();
+    placement();
     split_during_zap();
     fault_pins();
 #if defined(OK_HOSTED_LOCK_MODEL)

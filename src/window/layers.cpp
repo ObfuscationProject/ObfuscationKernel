@@ -110,6 +110,10 @@ Status Service::set_layer(Connection& connection, const ok_window_layer& request
         auto* window = entry.window;
         if (window && window->number == request.window)
         {
+            if (window->shown && desktop.number == shown_)
+            {
+                scene_changed();
+            }
             entry.options = request;
             window->layer = request.layer;
             window->keyboard = request.keyboard;

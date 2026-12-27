@@ -424,13 +424,13 @@ bool module_file_ioctl(
     return true;
 }
 
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const std::array<uptr, 6>& a,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned
 )
 {
@@ -438,11 +438,11 @@ bool module_file_io(
     return module_file_vector_io(
         kernel,
         process,
-        a[0],
+        static_cast<i32>(a[0]),
         {&vector, 1},
         writing,
         complete,
-        result,
+        target,
         positioned ? std::optional<u64>{a[3]} : std::nullopt
     );
 }
@@ -453,38 +453,32 @@ bool module_file_io(
 // for the stream calls) and advances by what the module transferred. Only
 // the first segment of a blocking read parks the caller; a later -EAGAIN or
 // short transfer ends the call with what was transferred.
-bool module_file_vector_io(
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 )
 {
-    auto target = module_target(kernel, fd);
-    if (!target || !target->module_file)
+    i64 result{};
+    if (writing ? !target.writable : !target.readable)
     {
-        return false;
+        return -OK_EBADF;
     }
-    if (writing ? !target->writable : !target->readable)
-    {
-        result = -OK_EBADF;
-        return true;
-    }
-    auto file = fs::kernel_module_files.acquire(target->module_file);
+    auto file = fs::kernel_module_files.acquire(target.module_file);
     if (!file)
     {
-        result = -OK_EBADF;
-        return true;
+        return -OK_EBADF;
     }
-    const auto call = module_call(kernel, process, *target.get());
+    const auto call = module_call(kernel, process, target);
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(target->module_file);
-    const bool park = !writing && !(target->flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(target.module_file);
+    const bool park = !writing && !(target.flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)
@@ -514,6 +508,16 @@ bool module_file_vector_io(
             }
             else if ((moved = transfer(vectors[index])) == eagain)
             {
+                // Link before testing for a close, bypassing the syscall binding.
+                const auto current = kernel.scheduler().pin_descriptor(process.resources(), fd, true);
+                if (!caller || !current || current->module_file != target.module_file)
+                {
+                    kernel.scheduler().cancel_current_wait(ticket.value());
+                    static_cast<void>(fs::kernel_module_files.put(file.value()));
+                    return -OK_EBADF;
+                }
+                caller->module_read = target.module_file;
+                caller->module_fd = fd;
                 // A Linux read binds each wait of its re-dispatched call, so a
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
@@ -534,7 +538,7 @@ bool module_file_vector_io(
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));
-                return true;
+                return result;
             }
             else
             {
@@ -567,7 +571,7 @@ bool module_file_vector_io(
         }
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
-    return true;
+    return result;
 }
 
 // mmap of a module file (row 15): MAP_SHARED only; the module validates the
@@ -688,6 +692,12 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
 ok::Status ok::user::native::zap_module_mappings(const void* object, u64 first_page, u64 pages)
 {
     auto zapped = module_mappings.zap(object, first_page, pages);
+    return zapped ? Status::success() : zapped.status();
+}
+
+ok::Status ok::user::native::zap_module_file_mappings(const ModuleFile* file)
+{
+    auto zapped = module_mappings.zap_file(file);
     return zapped ? Status::success() : zapped.status();
 }
 

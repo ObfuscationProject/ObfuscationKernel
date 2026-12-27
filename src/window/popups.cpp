@@ -59,6 +59,10 @@ void Service::resolve_popup(Window& window, bool force)
     const auto y = axis(parent.y, window.popup_y, work.y, work.height, height);
     if (force || x != window.x || y != window.y || width != window.width || height != window.height)
     {
+        if (window.shown && window.connection->desktop->number == shown_ && (x != window.x || y != window.y))
+        {
+            scene_changed();
+        }
         window.x = x;
         window.y = y;
         configure(window, width, height);

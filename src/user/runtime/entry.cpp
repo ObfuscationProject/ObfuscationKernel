@@ -1087,19 +1087,16 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (description->module_file)
         {
-            i64 result{};
-            const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
-            static_cast<void>(module_file_vector_io(
+            return module_file_vector_io(
                 kernel,
                 *process,
-                a[0],
+                fd,
                 {vectors.data(), a[2]},
                 writing,
                 complete,
-                result,
+                *description,
                 std::nullopt
-            ));
-            return result;
+            );
         }
         if (!total)
         {
@@ -1242,6 +1239,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     const auto fd = static_cast<i32>(a[0]);
     const auto pinned = transfer || number == N::lseek ? kernel.posix().pin(fd) : sched::PinnedDescription{};
     auto* description = pinned.get();
+    if (transfer && !description)
+    {
+        return -OK_EBADF;
+    }
     // A CPU online attribute: the hotplug route, before every node path.
     if ((number == N::write || number == N::pwrite64) && description && description->writable
         && description->control.kind == fs::ControlNodeKind::cpu_online)
@@ -1250,18 +1251,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (transfer && description && description->module_file)
     {
-        i64 result{};
-        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
-        static_cast<void>(module_file_io(
+        return module_file_io(
             kernel,
             *process,
             a,
             number == N::write || number == N::pwrite64,
             complete,
-            result,
+            *description,
             number == N::pread64 || number == N::pwrite64
-        ));
-        return result;
+        );
     }
     // lseek on a module file: Linux's noop_llseek (DRM's), the position stays 0.
     if (number == N::lseek && description && description->module_file)
@@ -2483,6 +2481,20 @@ void drop_route_pin(SyscallRoute& route)
     route.pinned.reset();
 }
 
+// Revalidate once, then bind the checked pin through dispatch.
+bool resume_module_read(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    SyscallRoute& route
+)
+{
+    route.fd = thread.module_fd;
+    route.family = smp::KernelFamily::fd;
+    auto& pin = route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), route.fd, true));
+    return pin && pin->module_file == thread.module_read;
+}
+
 // The single-threaded caller rule of the mm rows: a sibling thread's syscall
 // origin record follows a replaced address space (SMP_SCALING_WP6.md).
 void route_space(const sched::ProcessControlBlock& process, SyscallRoute& route)
@@ -2969,7 +2981,9 @@ void refine_held_route(
         SyscallRoute named;
         route_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(first)), named);
         route.family = named.family;
-        if (named.pinned && *named.pinned && (named.pinned->get()->native_shared_file || named.pinned->get()->node))
+        if (named.pinned && *named.pinned
+            && (named.pinned->get()->native_shared_file || named.pinned->get()->node
+                || named.pinned->get()->module_file))
         {
             route.fd = named.fd;
             route.pinned.emplace(std::move(*named.pinned));
@@ -3548,6 +3562,7 @@ bool step(Kernel& kernel)
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
+        running->module_read = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held() && ![&] {
                 const SignalHold signals;
@@ -3892,7 +3907,9 @@ bool step(Kernel& kernel)
             put_prev();
             return runtime_failure.ok();
         }
-        if (!fresh && !route.free)
+        const bool module_retry = static_cast<bool>(running->module_read);
+        const bool module_closed = module_retry && !resume_module_read(kernel, *process, *running, route);
+        if (!module_retry && !fresh && !route.free)
         {
             refine_held_route(
                 kernel,
@@ -4049,7 +4066,7 @@ bool step(Kernel& kernel)
                     result = *stored;
                 }
                 // A replacement may even route the saved connect to another socket family.
-                else if (unix_connect_replaced(*process, *running))
+                else if (module_closed || unix_connect_replaced(*process, *running))
                 {
                     result = -9;
                 }
