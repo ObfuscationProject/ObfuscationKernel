@@ -1,13 +1,9 @@
 #pragma once
 #include "ok/core/types.hpp"
-
 #include <string_view>
-
 namespace ok::user
 {
-inline constexpr std::string_view native_group_signal_profile =
-    "bootcpu-signed32-current-negative-pgid-probe-all-signals-stop-continue-orphan-hupcont-same-session-cont-partial-"
-    "v3";
+inline constexpr std::string_view native_group_signal_profile = "bootcpu-signed32-current-negative-pgid-probe-all-signals-stop-continue-orphan-hupcont-same-session-cont-partial-v3";
 inline constexpr u32 native_group_signal_version = 3;
 inline constexpr u32 native_group_signal_module_abi = 100;
 inline constexpr u32 native_group_signal_pid_bits = 32;

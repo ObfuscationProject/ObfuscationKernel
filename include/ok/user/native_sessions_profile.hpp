@@ -1,12 +1,9 @@
 #pragma once
 #include "ok/core/types.hpp"
-
 #include <string_view>
-
 namespace ok::user
 {
-inline constexpr std::string_view native_sessions_profile =
-    "bootcpu-serialized-process-group-session-console-pty-jobctl-lifecycle-v4";
+inline constexpr std::string_view native_sessions_profile = "bootcpu-serialized-process-group-session-console-pty-jobctl-lifecycle-v4";
 inline constexpr u32 native_sessions_version = 4;
 inline constexpr u32 native_sessions_module_abi = 100;
 inline constexpr u32 native_sessions_pid_bits = 32;
