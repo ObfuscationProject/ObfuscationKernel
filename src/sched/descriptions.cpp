@@ -786,6 +786,34 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
     );
 }
 
+// Trap capture holds mm. Copy only the provider identity, without entering a service.
+SchedulerState::SocketProvider SchedulerState::socket_provider(const ProcessResources& resources, i32 fd) const
+{
+    const FilesGuard files(resources.files_lock.lock());
+    const auto* slot = resources.files.entry(fd);
+    if (!slot || !slot->used)
+    {
+        return SocketProvider::other;
+    }
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(slot->description);
+    if (!open || !open->references || open->reservation)
+    {
+        return SocketProvider::other;
+    }
+    if (open->native_tcp_handle || open->native_udp_handle)
+    {
+        if ((open->native_tcp_handle && open->native_udp_handle) || open->native_shared_file || open->unix_endpoint
+            || open->node || open->pipe != invalid_description || open->unix_write_pipe != invalid_description
+            || open->console || open->input_console || open->desktop || open->module_file || open->pty_endpoint)
+        {
+            return SocketProvider::other;
+        }
+        return open->native_tcp_handle ? SocketProvider::tcp : SocketProvider::udp;
+    }
+    return unix_socket_locked(slot->description) ? SocketProvider::unix_socket : SocketProvider::other;
+}
+
 const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
 {
     const OfdGuard table(ofd_table_);

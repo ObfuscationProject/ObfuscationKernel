@@ -97,7 +97,10 @@ Layers:
   held-packet, route and address tables. Socket change bits outlive close
   until notification, even if another socket has reused the slot.
 - A fresh TCP trap in a single-threaded process follows the free I/O
-  route. The capture identifies the call, including vectored I/O.
+  route. Trap capture classifies direct and legacy socket calls under the
+  files and description table locks. It copies only the provider identity.
+  TCP checks stream liveness under the network gate after pinning the
+  operation's descriptor.
   The signal gate precedes the network gate for wait setup and SIGPIPE.
   Sibling threads, retained traps and wait resumes keep the kernel lock.
   TCP, UDP, interface ioctls and poll pin shared descriptions under the

@@ -1592,6 +1592,7 @@ void shared_tcp_description()
     auto child = scheduler.fork_process(pid);
     CHECK(child);
     auto& inherited = f.resources(child.value());
+    auto& own = process.resources();
     Status failure{};
     constexpr usize rounds = 256;
     Barrier barrier{2};
@@ -1602,6 +1603,8 @@ void shared_tcp_description()
             for (usize n = 0; n < rounds; ++n)
             {
                 barrier.arrive_and_wait();
+                CHECK(scheduler.install_descriptor(own, 9, id));
+                CHECK(scheduler.close_descriptor(own, 9));
                 CHECK(scheduler.install_descriptor(inherited, 9, id));
                 CHECK(scheduler.close_descriptor(inherited, 9));
             }
@@ -1610,10 +1613,19 @@ void shared_tcp_description()
     for (usize n = 0; n < rounds; ++n)
     {
         barrier.arrive_and_wait();
-        const net::ServiceScope gate;
-        CHECK(user::native::canonical_tcp_fd(scheduler, process, fd.value()));
-        user::native::TcpOriginalDescription original{scheduler, *tcp, failure};
         const auto& files = smp::lock_stat_cpus[0].acquired[static_cast<usize>(smp::LockStat::files)];
+        {
+            const AddressSpaceGate::Hold hold(own.mm);
+            const auto start = files.load();
+            CHECK(user::native::canonical_tcp_fd(scheduler, process, fd.value()));
+            CHECK(files.load() > start);
+            const auto again = files.load();
+            CHECK(!user::native::unix_path_fd(scheduler, process, 9));
+            CHECK(files.load() > again);
+            static_cast<void>(user::native::canonical_tcp_fd(scheduler, process, 9));
+        }
+        const net::ServiceScope gate;
+        user::native::TcpOriginalDescription original{scheduler, *tcp, failure};
         const auto before = files.load();
         CHECK(original.acquire(process, fd.value()).value() == user::native::TcpDescriptionKind::retained_tcp);
         CHECK(files.load() > before);

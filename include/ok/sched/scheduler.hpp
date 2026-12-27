@@ -1476,6 +1476,14 @@ public:
     // Serialized immediate pathname stream operations; credentials are snapshots
     // supplied by the checked POSIX service, never inferred from a later accept.
     Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
+    enum class SocketProvider : u8
+    {
+        other,
+        unix_socket,
+        tcp,
+        udp
+    };
+    [[nodiscard]] SocketProvider socket_provider(const ProcessResources& resources, i32 fd) const;
     [[nodiscard]] bool is_unix_socket(u16 description) const;
     Status reserve_unix_bind(u16 description, std::string_view name);
     void cancel_unix_bind(u16 description);
