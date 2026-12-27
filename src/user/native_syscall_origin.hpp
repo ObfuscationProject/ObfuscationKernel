@@ -415,6 +415,12 @@ public:
         Identity identity_{};
     };
 
+    // A fork interrupted before child creation has no wait ticket.
+    struct ForkBinding
+    {
+        [[nodiscard]] constexpr bool operator==(const ForkBinding&) const = default;
+    };
+
     struct PipeBinding
     {
         memory::ObjectHandle object{};
@@ -550,7 +556,7 @@ public:
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
         || std::same_as<Binding, FutexBinding> || std::same_as<Binding, ChildBinding>
         || std::same_as<Binding, TcpBinding> || std::same_as<Binding, LinuxUdpReceiveBinding>
-        || terminal_binding<Binding>;
+        || terminal_binding<Binding> || std::same_as<Binding, ForkBinding>;
 
     template <typename Binding>
     requires supported_binding<Binding>
@@ -1130,7 +1136,10 @@ public:
     }
 
     template <typename Binding>
-    requires(supported_binding<Binding> && !std::same_as<Binding, LinuxUdpReceiveBinding>)
+    requires(
+        supported_binding<Binding> && !std::same_as<Binding, LinuxUdpReceiveBinding>
+        && !std::same_as<Binding, ForkBinding>
+    )
     bool bind(const Identity& identity, const Frame& frame, const Binding& binding)
     {
         auto* record = resolve(identity);
@@ -1292,6 +1301,13 @@ public:
         record->terminal = terminal_tag<Binding>();
         record->bound = true;
         return true;
+    }
+
+    [[nodiscard]] bool validate_bound(const Identity& identity, const Frame& frame, ForkBinding) const
+    {
+        const auto* record = resolve(identity);
+        return record && !record->bound && record->family == Adapter::Family::fork_process
+               && same_frame(record->frame, frame);
     }
 
     // Timed FUTEX_WAIT owns a captured continuation but cannot acquire a caught
@@ -2181,6 +2197,10 @@ private:
         else if constexpr (std::same_as<Binding, FutexBinding>)
         {
             return Adapter::Family::futex_wait;
+        }
+        else if constexpr (std::same_as<Binding, ForkBinding>)
+        {
+            return Adapter::Family::fork_process;
         }
         else if constexpr (std::same_as<Binding, LinuxUdpReceiveBinding>)
         {

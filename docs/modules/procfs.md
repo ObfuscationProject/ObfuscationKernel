@@ -57,16 +57,20 @@ another process's memory.
 PIDs are not reused, so a node is bound to a PID. The provider keeps 80
 process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
-and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
-directory listings run without it. The provider's gate (rank `fs_provider`)
-protects the PID a node names.
+and its `fstat` is ENOENT; it never shows another process. Scalar and
+vectored reads pin the description and check the node even when a sibling
+is retiring. They run under the kernel lock (`concurrent_io()` is false).
+Path walks, `stat` and directory listings run without it. The provider's
+gate (rank `fs_provider`) protects the PID a node names.
 
-A process description pins the slot before taking `mm` for the page count.
-It then rechecks visibility under the task table, which protects lineage.
+A process description pins the slot before taking `mm` for the page count,
+command name and argument bytes. Exec publishes the command under the same
+gate as the new image. The reader rechecks visibility under the task
+table, which protects lineage.
 The process's task lock protects the thread count, scheduling state and
-CPU accounting. The system running count also takes each process's task
-lock in turn. Separate reads may see different values.
+CPU accounting. The system counts sample process creation under the
+task table and take each process's task lock in turn for the running count.
+Separate reads may see different values.
 
 Native and Linux `getdents64` list the fixed names first, then PIDs in
 ascending order. Each provider page holds up to 32 entries. After a PID,
@@ -101,13 +105,18 @@ The scheduler charges time, not ticks: a thread's stretch on a CPU starts
 when the CPU slot is occupied and is added to its process and to the CPU when
 it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
-around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
+(`set_accounting_clock`). Other CPUs read a CPU's times and dispatch counts
+under a seqcount of 32-bit words (`CpuTimes`), since half of the profiles lack
+64-bit atomics. A busy-time read samples the clock before validating the
+sequence. If the CPU changed its accounting in the meantime, the reader
+retries both samples. The runtime samples the clock around user entry
+for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs
   keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
 - Idle time is uptime minus busy time, so time a CPU was offline counts idle.
+- `ctxt` includes dispatches on every configured CPU, even while it is
+  offline. Only online CPUs contribute to the `cpu` and `cpuN` lines.
 - An ended process's time stays in its CPU's total. `cutime` and `cstime`
   are 0.
 

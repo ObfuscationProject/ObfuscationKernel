@@ -435,6 +435,7 @@ bool module_file_ioctl(
 bool module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& a,
     bool writing,
     bool& complete,
@@ -446,6 +447,7 @@ bool module_file_io(
     return module_file_vector_io(
         kernel,
         process,
+        open,
         a[0],
         {&vector, 1},
         writing,
@@ -464,6 +466,7 @@ bool module_file_io(
 bool module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     uptr fd,
     std::span<const PipeVector> vectors,
     bool writing,
@@ -472,27 +475,22 @@ bool module_file_vector_io(
     std::optional<u64> offset
 )
 {
-    auto target = module_target(kernel, process, fd);
-    if (!target.named())
-    {
-        return false;
-    }
-    if (!target.handle || (writing ? !target.description->writable : !target.description->readable))
+    if (!open.module_file || (writing ? !open.writable : !open.readable))
     {
         result = -OK_EBADF;
         return true;
     }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(open.module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, open);
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(target.handle);
-    const bool park = !writing && !(target.description->flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(open.module_file);
+    const bool park = !writing && !(open.flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)

@@ -571,6 +571,19 @@ int main()
         leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
         const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(reading.free && reading.pinned && reading.pinned->referenced());
+        // A sibling closes the descriptor after routing. The module still gets the write.
+        const auto copy = kernel.posix().duplicate(static_cast<i32>(fd));
+        CHECK(copy);
+        put<posix::IoVector>(1536, {ua(512), 3});
+        leader.native_frame = frame_of(number(O::writev), copy.value(), ua(1536), 1);
+        auto writing = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(writing.free && !writing.bail_out && writing.pinned && writing.pinned->referenced());
+        CHECK(kernel.posix().close(copy.value()));
+        {
+            const posix::PosixService::FileBinding binding(kernel.posix(), writing.fd, &*writing.pinned);
+            CHECK(native::free_call(kernel, *process, leader, writing, done) == 3 && done);
+        }
+        CHECK(linux_call(O::read, fd, ua(256), 3) == 3);
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
         const auto other_kind = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(!other_kind.free && other_kind.bail_out);

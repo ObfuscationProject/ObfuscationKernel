@@ -150,7 +150,9 @@ A losing waiter links a new ticket under the same gates.
 or getsid tests live TIDs under each candidate's `task` (52), one at a
 time. The table protects lineage while the task lock protects retirement.
 Affinity lookup by TID also holds one task lock at a time. The kernel
-lock keeps the returned thread record in place.
+lock keeps the returned thread record in place. The scheduler checks
+placement and the effective mask while holding `task` for the mask change.
+It kicks an excluded remote CPU after releasing `task`.
 
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 identity, state, placement, class, ticket, channel and result. A completed
@@ -292,13 +294,14 @@ across a task switch.
 
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
 `module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
-must not follow `OK_ARCH_SMP_START`, which the SDK does not define); no module operation runs under it and wakes are
-sent after it is dropped. A descriptor call on a module file (ioctl, read,
-write) is a free call even beside sibling threads: the route pins the
-description, the handler takes a file reference and calls the module with
-no kernel lock held, and the module serializes itself with its own mutexes
-and spin locks. The description's last release drops the file's reference
-in its unlocked phase, so a module's `release` runs with no scheduler lock
+must not follow `OK_ARCH_SMP_START`, which the SDK does not define).
+Module operations and wakes run after the lock is dropped. A fresh ioctl,
+scalar or vectored transfer on a module file runs free even beside sibling
+threads. The route pins the description.
+The handler takes a file reference and calls the module with no kernel lock
+held. The module serializes itself with its own mutexes and spin locks.
+The description's last release drops the file's reference in its unlocked
+phase, so a module's `release` runs with no scheduler lock
 (it may run under the BKL at process teardown). An interruptible wait inside
 a module call asks whether its calling thread must take a signal
 (`module-files.md` "Signals"): the pending exit flags and the signal queues'
@@ -410,15 +413,21 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - Every other row not listed as unlocked (family `other`).
 8. **Bail-outs.** An unlocked row is sent to the lock by a runtime check when
    its handler is not lock-safe for this call:
-   - a descriptor that is not a concurrent-I/O regular file for `file_io`;
-   - a caller with sibling threads for the I/O families and for mm changes;
+   - scalar or vectored I/O through a node without `concurrent_io()`.
+     Both routes sample the live thread count once under `task`, release it
+     before pinning the descriptor and inspect the pinned description.
+     A desktop, seat or socket transfer reads its slot again under the
+     lock, because a sibling may have replaced it while the call waited.
+     Module transfers call the module directly and skip the node check.
+   - a caller with sibling threads for mm changes or ordinary I/O, except
+     scalar I/O on concurrent regular files and fresh module calls;
    - a file mapping;
-   - a call in progress outside the retained pipe and UNIX stream path,
-     console operations other than ordinary write and writev, a poll of
-     child events, or a background terminal call requiring job control;
-   - a display, input or seat descriptor (seat0's lease, buffers, present
-     and input queues are BKL state; `docs/modules/display-input.md`);
-     a module file never bails out (`module-files.md`);
+   - a call in progress outside the retained pipe, UNIX stream and free
+     file paths, or a poll of child events;
+   - console operations other than ordinary write and writev to a writable
+     console, or a background terminal call requiring job control;
+   - a desktop, display, input or seat descriptor (seat0's lease, buffers,
+     present and input queues are BKL state, see `display-input.md`);
    - a signal mask for ppoll or pselect6;
    - another thread's affinity.
 

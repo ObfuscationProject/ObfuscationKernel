@@ -1,7 +1,7 @@
 // The kernel's side of procfs (ok/fs/procfs.hpp). Reads hold the kernel lock
 // (Node::concurrent_io is false), but path walks, stat and directory listings
 // run without it. The table protects lineage, task protects thread state
-// and mm protects the mapping count.
+// and mm protects the command and mapping count.
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -161,9 +161,9 @@ fs::ProcSystem describe_system(void* context)
     out.page_size = arch::execution::page_size;
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
     out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
-    out.created_processes = scheduler.created_processes();
     {
         const TaskTableHold table{scheduler};
+        out.created_processes = scheduler.created_processes();
         for (const auto& process : scheduler.processes())
         {
             ++out.processes;
@@ -178,13 +178,13 @@ fs::ProcSystem describe_system(void* context)
             }
         }
     }
+    out.switches = scheduler.total_dispatches();
     out.online_cpus = smp::cpu_view().online;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
             out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
-            out.switches += scheduler.cpu_stats(cpu).dispatches;
         }
     }
     return out;

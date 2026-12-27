@@ -37,7 +37,10 @@ accounting is owned by the scheduler rather than by `top`: idle and passive
 kernel daemon records are sampled for scheduling state but are not counted as
 busy work. `cpu_stats(cpu)`, `cpu_usage_percent(cpu)`, and
 `process_usage_percent(pid)` provide the fixed-capacity accounting used by the
-kernel task manager.
+kernel task manager. `cpu_stats(cpu)` reads the PID, TID and dispatch counters
+from one sequence-protected sample. Leaving a CPU clears both IDs and keeps
+its counters. When a worker execs, the sample switches to the leader's
+TID without counting another dispatch.
 
 Subsystems that need to create schedulable work should enter through
 `Scheduler::spawn(ScheduleRequest)`. The request applies the process name,
@@ -120,7 +123,9 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   place), live or exited. `live_threads()` yields live slots,
   `thread_records()` live and exited ones, `leader()` slot 0 whatever its
   state, `main_thread()` the leader while it lives and else the lowest live
-  slot. Thread exit keeps an exited record; a later clone reuses the first
+  slot. Thread creation and exit check the stored process lifecycle without
+  reading siblings' scheduling states. Exit checks the retiring thread's
+  state and CPU under its task lock. A later clone reuses the first
   exited record that holds nothing, and exec clears every sibling slot.
 - `ThreadHandle{index = slot * 8 + thread, tid}` names a thread while that
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
@@ -144,7 +149,8 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   the serialized timer service, including when the housekeeping turn is
   busy. CPU 0 still takes the kernel lock for the other sweeps.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
-  counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
+  counters. The CPU publishes dispatch counts with its accounting times
+  under the same 32-bit sequence counter. Occupying a CPU takes a
   pin on the process slot that vacating it drops. Exit vacates only the
   calling CPU's binding. Before changing lineage it checks the group's
   placement mirrors and freezes dispatch under the task lock. A remote
@@ -371,9 +377,14 @@ with its status, probes and queues the parked threads and returns the CPUs
 to kick. The group's next picked thread exits it.
 
 A group stop that wins the signal gate before native fork dispatch leaves
-the call pending without building a child. SIGCONT makes the caller
+the call pending without building a child, even while a file writer is
+settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
+For Linux callers, an unblocked queued default stop also prevents child
+creation. The caller returns to normal signal delivery in queue order with
+a restart at the captured syscall instruction, or EINTR without a qualified
+instruction.
 A thread clone stays in the same process and shares its stop flag.
 
 Fork builds an embryo outside the visible slot index. Only the builder under
@@ -441,10 +452,10 @@ matching waiters of that parent. A group change by setpgid or setsid
 wakes the parent's old group channel to recheck eligibility and the new
 one if the child carries an exit, stop or continue report. Unchanged
 membership leaves both channels alone. Explicit reparenting checks the
-destination's ancestry under the task table. A transfer to the source or
-one of its descendants fails before links or waits change. A successful
-transfer wakes the former
-parent's matching waiters to recheck eligibility. Both explicit transfer
+destination's lifecycle and ancestry under the task table. A departed
+destination, the source itself and its descendants are rejected before
+links or waits change. PID zero still detaches children. A successful
+transfer wakes the former parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle
 without scanning live threads. Native adoption and completion use the

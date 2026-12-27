@@ -945,6 +945,16 @@ bool SchedulerState::repair_affinity(ProcessControlBlock& process, ThreadControl
     return true;
 }
 
+bool SchedulerState::single_threaded(const ProcessControlBlock& process)
+{
+    if (!in_table(process))
+    {
+        return process.live_count() == 1;
+    }
+    TaskHold hold{task_slot(process)};
+    return process.live_count() == 1;
+}
+
 Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadControlBlock& thread, u16 mask)
 {
     if ((process.cpu_affinity_mask() & mask & online_cpus()) == 0)
@@ -957,8 +967,20 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadC
         store_thread_affinity(process, thread, mask);
         return {};
     }
-    TaskHold hold{task_slot(process)};
-    store_thread_affinity(process, thread, mask);
+    smp::CpuId kick = no_cpu;
+    {
+        TaskHold hold{task_slot(process)};
+        store_thread_affinity(process, thread, mask);
+        const auto on = thread.on_cpu;
+        if (on < smp::max_cpus && on != smp::current_cpu() && !(effective_affinity(process, thread) & (1u << on)))
+        {
+            kick = on;
+        }
+    }
+    if (kick != no_cpu)
+    {
+        smp::send_ipi(kick, smp::ipi_kick);
+    }
     return {};
 }
 
@@ -1666,7 +1688,10 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     }
     if (!in_table(*process))
     {
-        current.times.write({.since_ns = 0, .busy_ns = current.times.read().busy_ns});
+        auto times = current.times.read();
+        times.current = {};
+        times.since_ns = 0;
+        current.times.write(times);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             thread->on_cpu = no_cpu;
@@ -1677,11 +1702,14 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
-        const auto times = current.times.read();
+        auto times = current.times.read();
         const auto now = accounting_now();
         const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
         slot.pcb.cpu_ns_ += ran;
-        current.times.write({.since_ns = 0, .busy_ns = times.busy_ns + ran});
+        times.current = {};
+        times.since_ns = 0;
+        times.busy_ns += ran;
+        current.times.write(times);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running)
@@ -1728,8 +1756,8 @@ u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
     {
         return 0;
     }
-    const auto times = cpu_slots_[cpu].times.read();
-    const auto now = accounting_now();
+    u64 now{};
+    const auto times = cpu_slots_[cpu].times.read([&] { now = accounting_now(); });
     return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
 }
 
@@ -1754,11 +1782,7 @@ void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, Th
         ++thread.cpu_time_ticks;
         const bool account_cpu = process_counts_as_cpu_work(process);
         process.record_dispatch(cpu, account_cpu);
-        ++current.dispatches;
-        if (account_cpu)
-        {
-            ++current.busy_dispatches;
-        }
+        current.times.dispatch(account_cpu);
         return;
     }
     if (current.occupied() || current.process)
@@ -1800,12 +1824,8 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
-    current.times.write({.since_ns = accounting_now(), .busy_ns = current.times.read().busy_ns});
-    ++current.dispatches;
-    if (account_cpu)
-    {
-        ++current.busy_dispatches;
-    }
+    static_assert(max_task_id <= ~u32{0}); // One word per identity in CpuTimes.
+    current.times.dispatch(account_cpu, accounting_now(), {current.pid, current.tid});
 }
 
 void SchedulerState::install_thread(
@@ -2039,7 +2059,8 @@ ProcessId SchedulerState::current_pid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].pid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.pid : slot.times.read().current.pid;
 }
 
 ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
@@ -2048,7 +2069,8 @@ ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].tid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.tid : slot.times.read().current.tid;
 }
 
 // The caller's own process and thread: the ones this CPU's slot names, valid
@@ -2265,7 +2287,8 @@ CpuSchedulingStats SchedulerState::cpu_stats(smp::CpuId cpu) const
         return {};
     }
     const auto& slot = cpu_slots_[cpu];
-    return {slot.dispatches, slot.busy_dispatches, slot.pid, slot.tid};
+    const auto times = slot.times.read();
+    return {times.dispatches, times.busy_dispatches, times.current.pid, times.current.tid};
 }
 
 u64 SchedulerState::total_dispatches() const
@@ -2273,7 +2296,7 @@ u64 SchedulerState::total_dispatches() const
     u64 total = 0;
     for (usize i = 0; i < cpu_count_; ++i)
     {
-        total += cpu_slots_[i].dispatches;
+        total += cpu_slots_[i].times.read().dispatches;
     }
     return total;
 }
@@ -2283,18 +2306,19 @@ u64 SchedulerState::total_accounted_dispatches() const
     u64 total = 0;
     for (usize i = 0; i < cpu_count_; ++i)
     {
-        total += cpu_slots_[i].busy_dispatches;
+        total += cpu_slots_[i].times.read().busy_dispatches;
     }
     return total;
 }
 
 u8 SchedulerState::cpu_usage_percent(smp::CpuId cpu) const
 {
-    if (cpu >= cpu_count_ || cpu_slots_[cpu].dispatches == 0)
+    if (cpu >= cpu_count_)
     {
         return 0;
     }
-    return static_cast<u8>((cpu_slots_[cpu].busy_dispatches * 100u) / cpu_slots_[cpu].dispatches);
+    const auto times = cpu_slots_[cpu].times.read();
+    return times.dispatches ? static_cast<u8>((times.busy_dispatches * 100u) / times.dispatches) : 0;
 }
 
 u8 SchedulerState::process_usage_percent(ProcessId pid) const
@@ -3115,6 +3139,9 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         set_on_cpu_locked(slot, thread, cpu);
         current.tid = thread.tid;
         current.thread = &thread;
+        auto times = current.times.read();
+        times.current.tid = thread.tid;
+        current.times.write(times);
     }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
@@ -3399,6 +3426,10 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
     if (source == nullptr || (to != 0 && target == nullptr))
     {
         return Status::not_found("reparent process not found");
+    }
+    if (target && target->departed())
+    {
+        return Status::invalid_argument("reparent destination has exited");
     }
     // Reject descendants before waking any waiter or moving the first child.
     usize depth = 0;

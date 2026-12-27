@@ -236,7 +236,8 @@ remains only for a process mask that names no configured CPU.
   zero-filled) and keeps only present CPUs. The caller needs euid 0, or an
   euid equal to the target's euid or uid (Linux `check_same_owner`); else
   EPERM. EINVAL if process & mask & online is empty; otherwise the mask is
-  stored. A target running on a CPU outside its new mask is kicked.
+  stored. The scheduler checks the running CPU under the same task lock
+  and kicks an excluded remote CPU after unlocking.
 - `getcpu(cpu, node, cache)`: the current CPU and node 0.
 - An unknown tid is ESRCH; a bad pointer EFAULT.
 

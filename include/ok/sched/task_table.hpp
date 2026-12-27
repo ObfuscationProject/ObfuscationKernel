@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <concepts>
+#include <optional>
 
 namespace ok::sched
 {
@@ -631,35 +632,55 @@ struct RecordedThreadSlot
     }
 };
 
-// What a CPU runs, written only by that CPU (and by configure/teardown under
-// the kernel lock). The PCB/TCB pointers are the CPU's caller binding (spec
-// 3.5): valid while the thread occupies the CPU, because its slot is never
-// freed while it does.
 // Accounting-clock time of one CPU (SchedulerState::set_accounting_clock):
 // when the running thread was put on it (0: none), and all time threads spent
-// on it. Written by its CPU; a seqcount over 32-bit words, since half of the
-// profiles have no 64-bit atomics.
+// on it, plus dispatch counts and the occupant. Only the owning CPU writes.
+// The seqcount uses 32-bit words for profiles without 64-bit atomics.
 class CpuTimes
 {
+    static constexpr usize word_count = 10;
+
 public:
     struct Sample
     {
         u64 since_ns{};
         u64 busy_ns{};
+        u64 dispatches{};
+        u64 busy_dispatches{};
+        ThreadRef current{};
     };
+
+    void dispatch(bool busy, std::optional<u64> since = {}, ThreadRef current = {}) noexcept
+    {
+        auto sample = read();
+        if (since)
+        {
+            sample.since_ns = *since;
+            sample.current = current;
+        }
+        ++sample.dispatches;
+        sample.busy_dispatches += busy;
+        write(sample);
+    }
 
     void write(Sample value) noexcept
     {
         const auto start = __atomic_load_n(&sequence_, __ATOMIC_RELAXED);
         __atomic_store_n(&sequence_, start + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        const u32 words[4]{
+        const u32 words[word_count]{
             static_cast<u32>(value.since_ns),
             static_cast<u32>(value.since_ns >> 32),
             static_cast<u32>(value.busy_ns),
-            static_cast<u32>(value.busy_ns >> 32)
+            static_cast<u32>(value.busy_ns >> 32),
+            static_cast<u32>(value.dispatches),
+            static_cast<u32>(value.dispatches >> 32),
+            static_cast<u32>(value.busy_dispatches),
+            static_cast<u32>(value.busy_dispatches >> 32),
+            static_cast<u32>(value.current.pid),
+            static_cast<u32>(value.current.tid)
         };
-        for (usize i = 0; i < 4; ++i)
+        for (usize i = 0; i < word_count; ++i)
         {
             __atomic_store_n(&words_[i], words[i], __ATOMIC_RELAXED);
         }
@@ -668,18 +689,33 @@ public:
 
     [[nodiscard]] Sample read() const noexcept
     {
+        return read([] {});
+    }
+
+    // A running slice must cover the clock sample used to extend it.
+    template <typename SampleClock>
+    requires std::invocable<SampleClock&>
+    [[nodiscard]] Sample read(SampleClock&& sample_clock) const noexcept
+    {
         for (;;)
         {
             const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
-            u32 words[4];
-            for (usize i = 0; i < 4; ++i)
+            u32 words[word_count];
+            for (usize i = 0; i < word_count; ++i)
             {
                 words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
             }
+            sample_clock();
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
             {
-                return {words[0] | u64{words[1]} << 32, words[2] | u64{words[3]} << 32};
+                return {
+                    words[0] | u64{words[1]} << 32,
+                    words[2] | u64{words[3]} << 32,
+                    words[4] | u64{words[5]} << 32,
+                    words[6] | u64{words[7]} << 32,
+                    {words[8], words[9]}
+                };
             }
             arch::ArchOperations::spin_pause();
         }
@@ -687,9 +723,13 @@ public:
 
 private:
     u32 sequence_{};
-    u32 words_[4]{};
+    u32 words_[word_count]{};
 };
 
+// What a CPU runs, written only by that CPU (and by configure/teardown under
+// the kernel lock). The PCB/TCB pointers are the CPU's caller binding (spec
+// 3.5): valid while the thread occupies the CPU, because its slot is never
+// freed while it does.
 template <typename Pcb, typename Tcb>
 struct BasicCpuSlot
 {
@@ -697,8 +737,6 @@ struct BasicCpuSlot
     u64 tid{};
     Pcb* process{};
     Tcb* thread{};
-    u64 dispatches{};
-    u64 busy_dispatches{};
     CpuTimes times{};
 
     [[nodiscard]] bool occupied() const

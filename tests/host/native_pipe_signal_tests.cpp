@@ -944,7 +944,14 @@ void task_observation(Kernel& kernel)
     for (const auto syscall : {1, 20, 11})
     {
         thread.native_frame.registers[14] = syscall;
-        serialized([&] { CHECK(native::route_linux<lu::Profile::x86_64>(kernel, p, thread).free); });
+        serialized(
+            [&]
+            {
+                const auto before = smp::lock_stat_total(smp::LockStat::task, false);
+                CHECK(native::route_linux<lu::Profile::x86_64>(kernel, p, thread).free);
+                CHECK(smp::lock_stat_total(smp::LockStat::task, false) == before + 1);
+            }
+        );
     }
     serialized([&] { CHECK(p.state() == sched::ProcessState::running); });
     // The sibling check precedes the refusal to change kernel credentials.
@@ -968,8 +975,9 @@ void task_observation(Kernel& kernel)
         smp::LockStat::files,
         [&]
         {
-            native::SyscallRoute route;
-            CHECK(!native::route_module_file(kernel, p, 1, route));
+            thread.native_frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(lu::Operation::ioctl);
+            const auto route = native::route_linux<lu::Profile::x86_64>(kernel, p, thread);
+            CHECK(!route.free && route.bail_out && !route.pinned);
         }
     );
     observes(smp::LockStat::task, [&] { native::audit_probed_poll(kernel, {group.pid, group.reader}); });

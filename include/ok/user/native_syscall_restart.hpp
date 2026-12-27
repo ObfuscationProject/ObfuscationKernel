@@ -36,7 +36,8 @@ struct RestartAdapter
         linux_udp_receive,
         tcp_connect,
         terminal_control,
-        module_call
+        module_call,
+        fork_process
     };
 
     struct Site
@@ -118,6 +119,12 @@ struct RestartAdapter
         if ((pread && call.value().number == *pread) || (pwrite && call.value().number == *pwrite))
         {
             return Family::module_call;
+        }
+        using Operation = abi::linux_user::Operation;
+        if (Codec::syscall_number(Operation::fork) == number || Codec::syscall_number(Operation::vfork) == number
+            || Codec::syscall_number(Operation::clone) == number)
+        {
+            return Family::fork_process;
         }
         const auto wait4 = Codec::syscall_number(abi::linux_user::Operation::wait4);
         const auto waitid = Codec::syscall_number(abi::linux_user::Operation::waitid);

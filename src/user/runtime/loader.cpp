@@ -2214,11 +2214,20 @@ i64 exec_image(
         complete = false;
         return 0;
     }
+    std::array<char, sched::max_command_line> command_line;
     if (auto status = retire_then_install(
             process->resources(),
             image.value(),
             previous_image_retirement.value(),
-            [&] { return install(*process, image.value(), inherited_mask, inherited_affinity); }
+            [&]
+            {
+                auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
+                if (status)
+                {
+                    process->set_command(command.view(), arguments.command_line(command_line));
+                }
+                return status;
+            }
         );
         !status)
     {
@@ -2227,8 +2236,6 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    std::array<char, sched::max_command_line> command_line;
-    process->set_command(command.view(), arguments.command_line(command_line));
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))

@@ -3023,11 +3023,21 @@ i64 fork_process(
     // failure path so that it never outlives this call.
     const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
     // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
-    if (process->job_control().stopped)
+    if (jobctl_stop_decided(*process))
     {
         complete = false;
         return 0;
     }
+#ifdef OK_PRIVATE_POLL_MASK
+    if (process->resources().personality == Personality::linux)
+    {
+        if (auto* caller = kernel.scheduler().find_thread(pid, calling_tid);
+            caller && private_fork_stop(kernel, *process, *caller, complete))
+        {
+            return complete ? -4 : 0; // EINTR without a qualified restart site.
+        }
+    }
+#endif
     auto result = kernel.posix().fork(pid, false);
     if (!result)
     {

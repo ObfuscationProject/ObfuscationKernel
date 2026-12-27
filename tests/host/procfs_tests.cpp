@@ -409,10 +409,38 @@ void accounting()
     clock_now = 1700; // idle
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
+    CHECK(scheduler->cpu_slot(0).times.read().dispatches == 2);
+    CHECK(scheduler->total_dispatches() == 2 && scheduler->cpu_stats(0).dispatches == 2);
+    sched::CpuTimes counts;
+    counts.write({123, 456, 0xffffffff, 0xfffffffe});
+    counts.dispatch(true, 789);
+    counts.dispatch(true, 999);
+    const auto sample = counts.read();
+    CHECK(sample.since_ns == 999 && sample.busy_ns == 456);
+    CHECK(sample.dispatches == 0x100000001 && sample.busy_dispatches == 0x100000000);
     clock_now = 1800;
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );
+    // The owner vacates while the reader samples the clock.
+    static sched::Scheduler* owner;
+    owner = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept -> u64
+        {
+            if (owner)
+            {
+                auto* running = owner;
+                owner = nullptr;
+                clock_now = 1801;
+                running->put_prev(0);
+                clock_now = 1820;
+            }
+            return clock_now;
+        }
+    );
+    const auto observed = scheduler->cpu_busy_ns(0);
+    CHECK(observed == 601 && scheduler->cpu_busy_ns(0) == observed);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');
