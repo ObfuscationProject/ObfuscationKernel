@@ -73,6 +73,7 @@ enum class LockRank : u8
     console = 90,
     runtime_status = 92, // Leaf: the runtime's failure record.
     driver_abi = 94,     // Leaf: driver ABI wait queue and slab internals.
+    pci_config = 96,     // Leaf: the machine's one PCI configuration address and data pair.
 };
 
 enum class LockClass : u8

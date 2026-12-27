@@ -104,6 +104,7 @@ has them all.
 | 90 | `console` | A | 1 | The runtime's console writer |
 | 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors; whether the runtime failed is an atomic flag |
 | 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
+| 96 | `pci_config` | A, leaf | 1 | The PCI configuration address and data registers, taken with interrupts masked (`ok/arch/pci_config.hpp`) |
 
 Two deviations from the specification's table are in force. The signal state
 is under one global class B gate (`signal`, 12) instead of each process's

@@ -28,6 +28,12 @@ Built-in drivers:
 - `KeyboardDriver`: decodes PS/2 set-1 scancodes into key events and ASCII
   characters in polling or interrupt mode.
 - `Ps2MouseDriver`: queues PS/2 mouse packets for pointer/button input.
+- `ok/arch/pci_config.hpp`: the only way to the PCI configuration registers of
+  bus 0, for the kernel and for native modules (`pci_config_read`,
+  `pci_config_write`, `pci_config_update`). The PC, Malta and e500 boards have
+  one address and data register pair for all CPUs, so the kernel serializes
+  every access (lock rank `pci_config`). `scripts/test_pci_config.py` refuses
+  another user of the pair in the kernel's sources.
 - `PciBusDriver`: records PCIe configuration-space style device identities and
   exposes enumeration to the kernel. The initial model publishes an emulated
   xHCI controller so bus/device probing is testable before real MMIO access is

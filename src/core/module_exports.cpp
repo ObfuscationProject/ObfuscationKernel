@@ -9,6 +9,7 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
+#include "ok/arch/pci_config.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/device.hpp"
@@ -239,6 +240,11 @@ namespace
     OK_MODULE_EXPORT(interrupt::isa_irq_line);
 #endif
     OK_MODULE_EXPORT(interrupt::drive_events);
+
+    // PCI drivers: the one serialized way to the configuration registers.
+    OK_MODULE_EXPORT(arch::pci_config_read);
+    OK_MODULE_EXPORT(arch::pci_config_write);
+    OK_MODULE_EXPORT(arch::pci_config_update);
 
     // Kernel state that header-inline code shares with modules
     // (ok/core/kernel_state.hpp): a module build declares it extern and

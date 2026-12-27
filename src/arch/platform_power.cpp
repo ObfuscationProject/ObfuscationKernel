@@ -6,6 +6,7 @@
 //
 // The PC's CMOS clock is described by the same ACPI table, so its discovery
 // for src/arch/realtime.cpp is here too.
+#include "ok/arch/pci_config.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/boot/acpi.hpp"
@@ -13,7 +14,6 @@
 #include "ok/boot/fdt.hpp"
 #include "ok/boot/qualified_memory.hpp"
 
-#include <bit>
 #include <span>
 #include <string_view>
 
@@ -318,18 +318,6 @@ uptr kseg1(u32 physical)
     return static_cast<uptr>(static_cast<i64>(static_cast<i32>(0xa0000000u | physical)));
 }
 
-u32 config_read(u8 slot, u8 function, u8 offset)
-{
-    u32 address = 0x80000000u | (u32{slot} << 11) | (u32{function} << 8) | (offset & 0xfcu);
-    if constexpr (std::endian::native == std::endian::big)
-    {
-        address = __builtin_bswap32(address);
-    }
-    *reinterpret_cast<volatile u32*>(kseg1(0x1be00cf8)) = address;
-    asm volatile("sync" ::: "memory");
-    return *reinterpret_cast<volatile u32*>(kseg1(0x1be00cfc));
-}
-
 constexpr u16 malta_pm_base = 0x1000;       // an unused port of the ISA/PCI I/O window
 constexpr u32 malta_io_window = 0x18000000; // PCI I/O space as the CPU sees it
 constexpr u32 malta_softres = 0x1f000500;   // FPGA: writing 0x42 resets the board
@@ -342,7 +330,7 @@ void discover(PlatformPowerControls& controls, Report& report)
     report.reboot = "malta-fpga-softres";
     for (u8 slot = 0; slot < 32; ++slot)
     {
-        const u32 identity = config_read(slot, 3, 0);
+        const u32 identity = pci_config_read({slot, 3}, 0);
         if (identity != 0x71138086u) // Intel 82371AB/EB PIIX4 power management
         {
             continue;
