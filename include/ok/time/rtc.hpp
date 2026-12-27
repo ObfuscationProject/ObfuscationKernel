@@ -55,7 +55,18 @@ template <RtcReadBus Bus>
 [[nodiscard]] Result<EpochReading> read_ls7a(Bus& bus)
 {
     constexpr u32 enabled = (1u << 11) | (1u << 8);
-    if ((bus.read(0x40) & enabled) != enabled)
+    const auto running = [](u32 control) { return control != ~u32{0} && (control & enabled) == enabled; };
+    auto control = bus.read(0x40);
+    // Direct kernel boot leaves TOY gated even when QEMU has a UTC base.
+    if constexpr (requires { bus.write(0x40, control); })
+    {
+        if ((control & enabled) != enabled)
+        {
+            bus.write(0x40, control | enabled);
+            control = bus.read(0x40);
+        }
+    }
+    if (!running(control))
     {
         return Status::unsupported("LS7A TOY oscillator is not enabled");
     }
@@ -69,13 +80,17 @@ template <RtcReadBus Bus>
         {
             continue;
         }
-        if ((bus.read(0x40) & enabled) != enabled)
+        if (!running(bus.read(0x40)))
         {
             return Status::io_error("LS7A TOY oscillator stopped during read");
         }
         if (year > 8099)
         {
             return Status::overflow("LS7A calendar year exceeds supported domain");
+        }
+        if (year < 70)
+        {
+            return Status::invalid_argument("LS7A date is before the UNIX epoch");
         }
         auto epoch = calendar_epoch(
             {year + 1900,

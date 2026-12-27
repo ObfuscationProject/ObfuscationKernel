@@ -4,6 +4,10 @@
 #include "ok/smp/lock.hpp"
 #include "ok/time/rtc.hpp"
 
+#if defined(OK_ARCH_TARGET_PPC)
+#include "ppc/rtc.hpp"
+#endif
+
 namespace ok::arch
 {
 namespace
@@ -21,6 +25,15 @@ using RealtimeGuard = smp::RankedSpinLock<smp::LockRank::realtime_clock>::Guard;
 struct DeviceBus
 {
     uptr base;
+
+#if defined(OK_ARCH_TARGET_LOONGARCH64)
+    void write(u32 offset, u32 value)
+    {
+        asm volatile("dbar 0" : : : "memory");
+        *reinterpret_cast<volatile u32*>(base + offset) = value;
+        asm volatile("dbar 0" : : : "memory");
+    }
+#endif
 
     u32 read(u32 offset)
     {
@@ -40,6 +53,27 @@ struct DeviceBus
         asm volatile("dbar 0" : : : "memory");
 #endif
         return value; // Every selected MMIO profile is little-endian.
+    }
+};
+#endif
+
+#if defined(OK_ARCH_TARGET_PPC)
+struct MpcI2c
+{
+    // boot.S maps the CCSR window at 0xe0000000. Registers are byte-wide.
+    static constexpr uptr base = 0xe0003000;
+
+    u8 read(u32 offset)
+    {
+        const auto value = *reinterpret_cast<volatile u8*>(base + offset);
+        asm volatile("eieio" : : : "memory");
+        return value;
+    }
+
+    void write(u32 offset, u8 value)
+    {
+        *reinterpret_cast<volatile u8*>(base + offset) = value;
+        asm volatile("eieio" : : : "memory");
     }
 };
 #endif
@@ -99,7 +133,8 @@ Result<time::EpochReading> read_epoch_source()
     CmosBus bus{};
     return time::read_mc146818(bus, cmos_clock.century_index);
 #elif defined(OK_ARCH_TARGET_PPC)
-    return Status::unsupported("DS1338 full era and MPC I2C transport are not qualified");
+    MpcI2c bus{};
+    return ppc::read_ds1338(bus);
 #else
 #error "An epoch capability decision is required for every retained profile"
 #endif

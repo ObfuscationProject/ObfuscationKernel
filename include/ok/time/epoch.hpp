@@ -77,7 +77,8 @@ enum class EpochSource : u8
     pl031,
     goldfish,
     ls7a,
-    mc146818
+    mc146818,
+    ds1338
 };
 enum class AnchorState : u8
 {
@@ -137,7 +138,7 @@ public:
             return status();
         }
         if (reading.time.nanoseconds >= nanoseconds_per_second || reading.source == EpochSource::unavailable
-            || reading.source > EpochSource::mc146818 || !reading.resolution_ns
+            || reading.source > EpochSource::ds1338 || !reading.resolution_ns
             || reading.resolution_ns > nanoseconds_per_second || !before.generation
             || before.generation != after.generation || after.nanoseconds < before.nanoseconds)
         {
