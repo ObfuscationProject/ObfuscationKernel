@@ -386,6 +386,35 @@ void contracts()
     assert(!d.running && !d.depth);
 }
 
+void lease_timing()
+{
+    Fixture f;
+    File control(root, OK_O_RDONLY);
+    assert(!control.session(1, 1));
+    File a, b;
+    auto lease = a.acquire(1);
+    a.prepare(lease);
+    a.start(lease);
+    assert(f.device.consume() && poll_device());
+    f.device.timestamp = 123;
+    f.device.latency = 42;
+    assert(!a.control(OK_AUDIO_IOC_DROP, lease));
+    assert(a.acquire(1).generation == lease.generation);
+    auto final = a.status(lease);
+    assert(final.timestamp_ns == 123 && final.latency_frames == 42);
+    assert(!a.control(OK_AUDIO_IOC_RELEASE, lease));
+    lease = b.acquire(1);
+    auto fresh = b.status(lease);
+    assert(!fresh.timestamp_ns && fresh.latency_frames == ~0U && !fresh.completed_frames);
+    auto format = b.config(lease);
+    assert(!b.control(OK_AUDIO_IOC_CONFIGURE, format));
+    assert(!b.status(lease).timestamp_ns && b.status(lease).latency_frames == ~0U);
+    assert(!b.control(OK_AUDIO_IOC_PREPARE, lease));
+    f.device.timestamp = 456;
+    f.device.latency = 11;
+    assert(b.status(lease).timestamp_ns == 456 && b.status(lease).latency_frames == 11);
+}
+
 void stop_lower_bound()
 {
     Fixture f;
@@ -645,6 +674,7 @@ int main()
     storage();
     admission_fence();
     contracts();
+    lease_timing();
     stop_lower_bound();
     race();
     random_model();

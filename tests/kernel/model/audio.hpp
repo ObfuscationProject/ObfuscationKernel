@@ -116,7 +116,7 @@ public:
 
     Position position() const override
     {
-        return {submitted, completed, timestamp, blocked ? 0 : periods - depth, ~0U, flags};
+        return {submitted, completed, timestamp, blocked ? 0 : periods - depth, latency, flags};
     }
 
     Status stop(bool discard) override
@@ -173,6 +173,7 @@ public:
     bool xrun_on_stop{}, consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{}, busy_reset{};
     u32 head{}, depth{}, held{}, pending{}, stops{}, resets{}, flags{};
+    u32 latency{~0U};
     u64 timestamp{}, submitted{}, completed{};
     std::array<Token, periods> tokens{};
     std::array<Completion, periods> events{};

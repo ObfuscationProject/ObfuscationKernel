@@ -105,7 +105,9 @@ and an audible tail may remain.
 A session starts closed. Each session change closes admission,
 drops the outgoing lease and opens admission only if requested and safe.
 Acquisition binds one open file, PID and nonzero lease generation. Repeating
-the same acquisition preserves the lease. Configuration admits only the
+the same acquisition preserves the lease. Until its first successful
+PREPARE a fresh lease reports timestamp zero and latency UINT32_MAX.
+The outgoing lease retains its final timing through DROP until release. Configuration admits only the
 fixed tuple before doing arithmetic. Prepare commits it to hardware. Submit
 accepts a full period or nothing. Start requires at least five. Drain closes
 submission and finishes asynchronously at zero with a non-discarding stop.

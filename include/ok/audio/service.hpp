@@ -108,7 +108,13 @@ public:
 
     [[nodiscard]] Position position() const
     {
-        return device_->position();
+        auto position = device_->position();
+        if (!timing_valid_)
+        {
+            position.timestamp_ns = 0;
+            position.latency_frames = ~0U;
+        }
+        return position;
     }
 
     [[nodiscard]] bool present() const
@@ -185,6 +191,7 @@ public:
             owner_ = proposed;
             generation_ = proposed.generation;
             progress_ = {};
+            timing_valid_ = false;
             transition(State::acquired);
         }
         return {};
@@ -235,6 +242,7 @@ public:
         }
         serial_base_ = serial_;
         accounted_ = device_->position().completed;
+        timing_valid_ = true;
         transition(State::prepared);
         return {};
     }
@@ -565,7 +573,7 @@ private:
     Progress progress_{};
     u64 generation_{}, session_{}, epoch_{}, serial_{}, serial_base_{}, changes_{};
     u64 accounted_{};
-    bool admitted_{}, blocked_{}, quiesced_{}, retry_reset_{};
+    bool admitted_{}, blocked_{}, quiesced_{}, retry_reset_{}, timing_valid_{};
     std::array<Token, periods> slots_{};
     u32 queued_{};
 };
