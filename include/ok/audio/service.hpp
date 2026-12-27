@@ -223,6 +223,7 @@ public:
             return lose();
         }
         serial_base_ = serial_;
+        accounted_ = device_->position().completed;
         transition(State::prepared);
         return {};
     }
@@ -401,6 +402,7 @@ public:
                     slot = {};
                     --queued_;
                     progress_.consume();
+                    accounted_ += period_frames;
                     break;
                 }
             }
@@ -452,9 +454,21 @@ private:
 
     Status stop(State next, bool discard)
     {
-        if (streaming() && !device_->stop(discard))
+        if (streaming())
         {
-            return lose();
+            if (!device_->stop(discard))
+            {
+                return lose();
+            }
+            // The fence covers consumption racing stop, including unreaped periods.
+            const u64 final = device_->position().completed - accounted_;
+            if (final > queued_ * period_frames || (state_ == State::prepared && final)
+                || static_cast<u32>(final) % period_frames)
+            {
+                return lose();
+            }
+            progress_.completed += final;
+            queued_ -= static_cast<u32>(final) / period_frames;
         }
         forget();
         transition(next);
@@ -478,6 +492,7 @@ private:
     Owner owner_{};
     Progress progress_{};
     u64 generation_{}, session_{}, epoch_{}, serial_{}, serial_base_{}, changes_{};
+    u64 accounted_{};
     bool admitted_{}, blocked_{}, quiesced_{};
     std::array<Token, periods> slots_{};
     u32 queued_{};

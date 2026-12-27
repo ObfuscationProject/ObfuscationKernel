@@ -29,6 +29,15 @@ work, recheck after enabling notifications and return without waiting on
 control commands or waking files under a driver lock. Control waits must
 be bounded and independent of user dispatch and worker tasks.
 
+After configure the service samples `position().completed` as a baseline.
+Count frames in whole consumed periods modulo 2^64 from that point.
+On successful stop leave the final value stable until the next configure.
+Include unreaped consumption through the stop fence. For Virtio, account
+for consumption through STOP before RELEASE returns the discarded buffers.
+If final consumption cannot be established, fail stop. The service credits
+only the unreported difference and discards the remainder. An impossible
+delta retires the device.
+
 For a future Virtio driver, negotiate a matching output and use charged
 coherent DMA with the device mask. Convert wire fields explicitly, order DMA
 reads after observing progress, validate descriptor identity, lengths and
@@ -46,8 +55,8 @@ the same acquisition preserves the lease. Configuration admits only the
 fixed tuple before doing arithmetic. Prepare commits it to hardware. Submit
 accepts a full period or nothing. Start requires at least five. Drain closes
 submission and finishes asynchronously at zero with a non-discarding stop.
-Drop stops and discards. Either returns to configured. Release gives up the
-lease, and shutdown resets the device.
+Drop discards only unconsumed frames. Both return to configured. Release
+gives up the lease, and shutdown resets the device.
 
 Stream epochs fence late completions and stale writes. A unique serial names
 each submission. A duplicate cannot return a second credit. Frame counters

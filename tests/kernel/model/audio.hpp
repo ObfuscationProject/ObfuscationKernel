@@ -101,6 +101,10 @@ public:
         {
             return Status::io_error();
         }
+        if (consume_on_stop && !consume())
+        {
+            return Status::io_error();
+        }
         last_discard = discard;
         clear();
         return {};
@@ -129,6 +133,7 @@ public:
 
     Format format{playback_format};
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
+    bool consume_on_stop{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
     u32 head{}, depth{}, pending{}, stops{}, resets{};
     u64 timestamp{}, submitted{}, completed{};

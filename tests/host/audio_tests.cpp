@@ -144,6 +144,34 @@ void transitions()
     assert(s.shutdown() && s.shutdown() && !s.change_session(3, true));
 }
 
+void stop_position()
+{
+    for (bool race : {false, true})
+    {
+        Fixture f;
+        auto& d = f.device;
+        d.completed = ~u64{} - period_frames + 1;
+        f.run();
+        assert(d.consume() && d.consume());
+        d.consume_on_stop = race;
+        assert(f.s.drop(f.owner));
+        const auto p = f.s.progress();
+        assert(p.submitted == 4800 && p.completed == (race ? 2880 : 1920));
+        assert(p.discarded == p.submitted - p.completed && !d.depth);
+
+        d.consume_on_stop = false;
+        assert(f.s.prepare(f.owner) && f.write() && f.s.drop(f.owner));
+        assert(f.s.progress().completed == p.completed && f.s.progress().discarded == p.discarded + period_frames);
+    }
+    for (u64 invalid : {u64{1}, u64{periods * period_frames}, ~u64{}})
+    {
+        Fixture f;
+        f.run();
+        f.device.completed = invalid;
+        assert(!f.s.drop(f.owner) && f.s.state() == State::lost && f.device.resets == 1);
+    }
+}
+
 void terminal_batches()
 {
     for (unsigned fault = 0; fault < 4; ++fault)
@@ -362,6 +390,7 @@ int main()
     p.consume();
     assert(!p.completed);
     transitions();
+    stop_position();
     terminal_batches();
     failures();
     random_model();

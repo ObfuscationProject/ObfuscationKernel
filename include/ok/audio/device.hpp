@@ -49,7 +49,7 @@ struct Completion
 struct Position
 {
     u64 submitted;
-    u64 completed;
+    u64 completed; // Consumed frames in whole periods, modulo 2^64.
     u64 timestamp_ns;
     u32 available;
     u32 latency_frames; // ~0U if unknown.
@@ -69,7 +69,8 @@ public:
     // Report pending loss before XRUN and both before any overflow of the batch.
     virtual Result<u32> reap(std::span<Completion> completions) = 0;
     [[nodiscard]] virtual Position position() const = 0;
-    // Success fences the old stream. Never free reachable storage on failure.
+    // Success fences the old stream and leaves position().completed final until configure.
+    // Count only consumed periods, including any racing stop. Retain storage on failure.
     virtual Status stop(bool discard) = 0;
     virtual Status reset() = 0;
 
