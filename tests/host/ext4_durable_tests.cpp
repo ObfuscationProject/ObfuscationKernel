@@ -623,35 +623,49 @@ void late_mutation(const std::vector<std::byte>& image)
     }
 }
 
-void bounded(const std::vector<std::byte>& image)
+void bounded(const char* path)
 {
-    RecordingDevice disk(image);
-    fs::Ext4FileSystem volume;
-    CHECK_OK(volume.mount(disk, options(true)));
-    auto file = make(*volume.root(), "dense");
-    const auto page = pattern(4096, 8);
-    for (usize i = 0; i < 193; ++i)
+    for (bool stat : {true, false})
     {
-        CHECK_OK(file->write(i * 4096, bytes(page)));
-    }
-    CHECK_OK(volume.sync());
-    const auto before = volume.durable_report().commits;
-    fs::SyncTicket owner{};
-    {
-        const fs::SyncScope scope(file.node, owner);
-        CHECK(file->truncate(0).code() == StatusCode::would_block);
-    }
-    for (usize step = 1; step <= 4; ++step)
-    {
-        CHECK(volume.durable_report().commits == before + step);
-        if (step < 4)
+        RecordingDevice disk(load(path));
+        fs::Ext4FileSystem volume;
+        CHECK_OK(volume.mount(disk, options(true)));
+        auto file = find(*volume.root(), "dense");
+        CHECK(file && file->metadata().size == 100 * 1024 * 1024);
+        CHECK(file->metadata().blocks == 100 * 2048);
+        const auto before = volume.durable_report().commits;
+        fs::SyncTicket owner{};
         {
-            CHECK(owner.mount && !owner.waiting);
-            CHECK(owner.poll().code() == (step == 3 ? StatusCode::ok : StatusCode::would_block));
+            const fs::SyncScope scope(file.node, owner);
+            CHECK(file->truncate(0).code() == StatusCode::would_block);
+        }
+        CHECK(owner.mount && !owner.waiting && volume.durable_report().commits == before + 1);
+        if (stat)
+        {
+            // A plain caller drains the generation but has nowhere to yield.
+            CHECK(volume.root()->query_metadata());
+            const auto helped = volume.durable_report().commits - before - 1;
+            std::printf("100 MiB truncate: commits in stat = %llu\n", static_cast<unsigned long long>(helped));
+            CHECK(helped <= 1);
+            CHECK_OK(owner.poll());
+        }
+        else
+        {
+            // Each 4096-block walk ends at a home barrier, even on a synchronous disk.
+            for (usize step = 2; step <= 7; ++step)
+            {
+                CHECK(owner.mount && !owner.waiting);
+                CHECK(owner.poll().code() == (step == 7 ? StatusCode::ok : StatusCode::would_block));
+                CHECK(volume.durable_report().commits == before + step);
+            }
+        }
+        CHECK(!owner.mount && !file->metadata().blocks && !file->metadata().size);
+        CHECK_OK(volume.sync());
+        if (!stat)
+        {
+            save(path, disk.image());
         }
     }
-    CHECK(!owner.mount && !file->metadata().blocks && !file->metadata().size);
-    CHECK_OK(volume.sync());
 }
 
 void handoff(const std::vector<std::byte>& image)
@@ -2152,7 +2166,7 @@ int main(int argc, char** argv)
     }
     if (mode == "bounded")
     {
-        bounded(load(argv[1]));
+        bounded(argv[1]);
         return 0;
     }
     if (mode == "handoff")

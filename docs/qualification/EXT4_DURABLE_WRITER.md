@@ -127,8 +127,9 @@ and a classic orphan link along with the tail and the first frees. Open
 unlinked files already have a link. Subsequent commits update the tree and
 allocation accounting while leaving the orphan reachable. The final step
 removes the link for a named file or retires the inode on last close.
-A captured shrink limits each walk to 256 frees plus tree unwind and
-yields between walks. It can also suspend between device operations. The mount owns
+A captured shrink limits each walk to 4096 frees plus tree unwind while
+it can yield between walks. A synchronous drain keeps the journal limits
+alone. A captured caller can also suspend between device operations. The mount owns
 the inode number and the frozen transaction until the home flush. A
 helper can then reserve the next step from the committed inode, even if
 the initiating thread is exiting.
@@ -265,8 +266,10 @@ Kept separate; none of them is physical power loss on hardware.
     again after a commit and check the tree, tail and `e2fsck -fn`. Check
     last close behind another orphan, mount cleanup, 100 victims in one
     orphan-file block, a linked orphan-file entry and short-log refusal.
-    Check noatime recovery and refusal of block-mapped orphans without writes. Shrink 9,000 scattered
-    blocks in at most 40 bounded commits on the normal ring and repeat on a
+    Check noatime recovery and refusal of block-mapped orphans without writes.
+    Shrink a contiguous 100 MiB extent in seven yielding commits or with
+    one more commit when stat drains the first parked step. Shrink 9,000 scattered
+    blocks in at most four commits on the normal ring and repeat on a
     116-block ring with smaller steps.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The

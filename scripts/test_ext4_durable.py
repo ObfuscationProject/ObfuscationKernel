@@ -407,6 +407,17 @@ def short_mappings(app, tmp):
     print('PASS short rings, mapping admission and write-through fallback', flush=True)
 
 
+def bounded(app, tmp):
+    image = tmp / 'dense.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '128M')
+    # One contiguous extent, so journal pressure cannot explain a split.
+    debugfs(image, 'write /dev/null dense', write=True)
+    debugfs(image, 'fallocate dense 0 25599', write=True)
+    debugfs(image, 'sif dense size 104857600', write=True)
+    print(run([app, image, 'bounded'], mode='batched').stdout.strip(), flush=True)
+    fsck_clean(image, 'dense truncate')
+
+
 def scattered(app, tmp):
     # A normal ring should reach the free budget on most steps.
     # A short log can run out of journal credits first.
@@ -417,7 +428,7 @@ def scattered(app, tmp):
     short = tmp / 'scattered-short.img'
     shutil.copy(image, short)
     shorten_log(short)
-    for path, commits in ((image, 40), (short, 1000)):
+    for path, commits in ((image, 4), (short, 1000)):
         print(run([app, path, 'gather', commits]).stdout.strip(), flush=True)
         fsck_clean(path, 'scattered truncate')
 
@@ -683,7 +694,6 @@ def main():
     run([app, image, 'reuse'], mode='batched')
     run([app, image, 'prefix'], mode='batched')
     run([app, image, 'late'], mode='batched')
-    run([app, image, 'bounded'], mode='batched')
     run([app, image, 'handoff'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
@@ -693,6 +703,7 @@ def main():
     run([app, image, 'short-log'], mode='batched')
     print('PASS journal pressure and pre-mutation short-log refusal', flush=True)
     short_mappings(app, tmp)
+    bounded(app, tmp)
     scattered(app, tmp)
     for tag, mode in (('large', 'batched'), ('fragmented', 'nocache')):
         crash(app, tmp, '1024', PROFILES['csum-htree'] + ',64bit', '32M', mode, tag)

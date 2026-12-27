@@ -347,7 +347,7 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
 
 // Frees every mapping at or after logical block `keep` and every tree block
 // that becomes empty; an emptied tree returns to an empty inline root.
-Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool captured)
+Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool can_yield)
 {
     std::byte* root = node.data() + 40;
     const u16 block_max = static_cast<u16>((block_size_ - 12) / 12);
@@ -356,8 +356,8 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
     {
         return Status::unsupported("ext4 extent root layout");
     }
-    // Repeated frees in one group consume no extra journal images.
-    u32 remaining = captured ? 256u : ~u32{0};
+    // A synchronous drain would hold the gate across every extra commit.
+    u32 remaining = can_yield ? 4096u : ~u32{0};
     const auto release = [&](u32 block, u32 count) -> Status
     {
         for (u32 i = 0; i < count; ++i)
@@ -506,9 +506,9 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
                 return status;
             }
         }
-        if (captured)
+        if (can_yield || checkpoint_.truncate_ino)
         {
-            // The caller saves this step. Its home barrier starts the next one.
+            // Even a draining checkpoint owns the next commit.
             checkpoint_.truncate_ino = ino;
             return {};
         }
@@ -574,7 +574,7 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
     return Status::success();
 }
 
-Status Ext4FileSystem::continue_truncate()
+Status Ext4FileSystem::continue_truncate(bool can_yield)
 {
     const u32 ino = checkpoint_.truncate_ino;
     auto record = inode(ino);
@@ -584,7 +584,7 @@ Status Ext4FileSystem::continue_truncate()
     }
     const u64 size = le32(record.value().data() + 4);
     const auto keep = static_cast<u32>((size + block_size_ - 1) / block_size_);
-    if (auto status = extent_truncate(ino, record.value(), keep, true); !status)
+    if (auto status = extent_truncate(ino, record.value(), keep, can_yield); !status)
     {
         return status;
     }
