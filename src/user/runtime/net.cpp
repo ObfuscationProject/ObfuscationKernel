@@ -811,15 +811,9 @@ public:
             thread.syscall_pending = false;
             return set_linux_udp_result(process, thread.native_frame, value);
         };
-        return linux_udp_operations().dispatch<lu::configured_native_profile()>(
-            kernel,
-            process,
-            thread,
-            access,
-            begin,
-            publish,
-            runtime_failure.net_sink()
-        );
+        NetworkFailure failure;
+        return linux_udp_operations()
+            .dispatch<lu::configured_native_profile()>(kernel, process, thread, access, begin, publish, failure.status);
     }
 };
 

@@ -230,28 +230,22 @@ void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, 
 void unclaim_quarantine(QuarantinedSpace& saved);
 void set_quarantine_state(QuarantinedSpace& saved, bool table_retired, bool pin_complete);
 [[nodiscard]] bool space_quarantined(const hw::AddressSpace& space);
-// The runtime's failure and started state, written by any CPU (the step and
-// the free syscalls run without the kernel lock since WP6). The wrappers
-// keep the Status and bool interfaces. A failure is stored under
-// runtime_status_lock (rank runtime_status, a leaf) and read without it: a
-// failure is a word that only ever leaves `ok`, and every CPU stops at its
-// next check; `started` is an atomic flag. The one
-// exception is net_sink(): a plain Status reference for the UDP and TCP
-// operation bodies (their original-description guards record release
-// failures into it), whose writes bypass runtime_status_lock; those bodies
-// run under the network service gate (WP7a), one at a time. It is named, not
-// an implicit conversion, so no other write can bypass the lock unnoticed.
+// Status includes a string view. Copy all its words under the leaf lock.
 extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 
 class RuntimeFailure final
 {
 public:
     constexpr RuntimeFailure() = default;
-    RuntimeFailure(const RuntimeFailure&) = default;
+
+    RuntimeFailure(const RuntimeFailure& other)
+        : value_(other.snapshot())
+    {
+    }
 
     RuntimeFailure& operator=(const RuntimeFailure& other)
     {
-        store(other.value_);
+        store(other.snapshot());
         return *this;
     }
 
@@ -275,47 +269,51 @@ public:
         value_ = value;
     }
 
-    // Writes through this reference skip runtime_status_lock (see above):
-    // only the network service gate's holder takes it (its socket operation
-    // bodies record their first failure through it, WP7a); a concurrent
-    // store() of another failure may interleave with it, and either way the
-    // runtime has failed.
-    [[nodiscard]] Status& net_sink()
+    [[nodiscard]] Status snapshot() const
     {
-        net::check_service_gate("runtime_failure net_sink");
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
         return value_;
     }
 
-    operator const Status&() const
+    operator Status() const
     {
-        return value_;
+        return snapshot();
+    }
+
+    void publish_failure(Status status)
+    {
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
+        if (value_ && !status)
+        {
+            value_ = status;
+        }
     }
 
     // `return runtime_failure;` from a Result-returning function.
     template <typename T>
     operator Result<T>() const
     {
-        return Result<T>{value_};
+        return Result<T>{snapshot()};
     }
 
     [[nodiscard]] bool ok() const
     {
-        return value_.ok();
+        return snapshot().ok();
     }
 
     [[nodiscard]] StatusCode code() const
     {
-        return value_.code();
+        return snapshot().code();
     }
 
     [[nodiscard]] std::string_view message() const
     {
-        return value_.message();
+        return snapshot().message();
     }
 
     [[nodiscard]] explicit operator bool() const
     {
-        return value_.ok();
+        return snapshot().ok();
     }
 
 private:
@@ -357,6 +355,21 @@ extern RuntimeFlag started;
 void fail_runtime(const Status& status);
 extern Kernel* runtime_kernel;
 extern RuntimeFailure runtime_failure;
+
+// Outlive the description guard so its final release is published too.
+struct NetworkFailure
+{
+    Status status{};
+
+    ~NetworkFailure()
+    {
+        if (!status)
+        {
+            runtime_failure.publish_failure(status);
+        }
+    }
+};
+
 extern ShutdownOwner original_shutdown_owner;
 extern std::atomic<bool> shutdown_admission_closed;
 extern bool shutdown_retirement_started, shutdown_retirement_completed;
@@ -2233,7 +2246,8 @@ public:
             }
             return AcceptCall::route(snapshot);
         }();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
         const auto operation = [&]() -> Status
         {
             if (!access.live())
@@ -3834,7 +3848,8 @@ public:
             return -5;
         }
         auto& access = admitted.value();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
         const auto fd = wait.fds[0].fd;
         const auto selected = original.acquire(process, fd);
         if (!selected || selected.value() != TcpDescriptionKind::retained_tcp || !access.bind_original(original, fd))

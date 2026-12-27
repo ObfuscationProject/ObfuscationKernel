@@ -477,7 +477,7 @@ Status shutdown_runtime_owner(Kernel& kernel)
     {
         return Status::not_initialized("native shutdown has no original runtime owner");
     }
-    return shutdown_failure ? static_cast<const Status&>(runtime_failure) : shutdown_failure;
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status original_init_state(Kernel& kernel)
@@ -1021,7 +1021,7 @@ Status shutdown_verify_drained(Kernel& kernel)
 
 Status runtime_status()
 {
-    return shutdown_failure ? runtime_failure : shutdown_failure;
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)
