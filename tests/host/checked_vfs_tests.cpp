@@ -1,4 +1,5 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
+#include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
 
 #include <cstdio>
@@ -604,8 +605,158 @@ void ram_listing_storage()
     CHECK(!invalid && invalid.status().code() == StatusCode::invalid_argument);
 }
 
+// A directory whose names change in its own callbacks, where another CPU could
+// change them between two steps of an open.
+struct ChangingNode final : fs::Node
+{
+    fs::NodeType type{fs::NodeType::directory};
+    ChangingNode* child{};
+    bool present{true};
+    usize vanish{}, creations{};
+    std::optional<u16> device{};
+    mutable usize queries_left{};
+    void (*after_queries)(){};
+
+    std::string_view name() const override
+    {
+        return "changing";
+    }
+
+    fs::Metadata metadata() const override
+    {
+        return {.type = type, .mode = fs::mode_for(type, 0777), .link_count = 1};
+    }
+
+    Result<fs::Metadata> query_metadata() const override
+    {
+        const auto result = metadata();
+        if (queries_left && --queries_left == 0)
+        {
+            after_queries();
+        }
+        return result;
+    }
+
+    fs::ModuleDevice module_device() const override
+    {
+        if (!device)
+        {
+            return {};
+        }
+        const auto view = fs::kernel_module_files.node(*device);
+        return {view.major, view.minor, *device, view.generation};
+    }
+
+    fs::Node* lookup(std::string_view name) override
+    {
+        return name == "name" && present ? child : nullptr;
+    }
+
+    // The name appears before each creation, and is gone before the next lookup
+    // until `vanish` runs out.
+    Result<fs::Node*> create_child(std::string_view, const fs::InitialNodeAttributes&) override
+    {
+        ++creations;
+        present = vanish == 0;
+        vanish -= vanish != 0;
+        return Status::already_exists("created meanwhile");
+    }
+
+    Result<fs::FileBuffer> read(usize, usize) const override
+    {
+        return Status::unsupported();
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        return Status::unsupported();
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported();
+    }
+};
+
+struct CountingOperations final : ModuleFileOperations
+{
+    usize opens{};
+
+    Status open(ModuleFile&, const ModuleCall&) override
+    {
+        ++opens;
+        return Status::success();
+    }
+
+    void release(ModuleFile&) override
+    {
+    }
+};
+
+CountingOperations checked_device, other_device;
+ModuleCharRegion *checked_region{}, *other_region{};
+
+void replace_device()
+{
+    auto& table = fs::kernel_module_files;
+    CHECK(table.unregister_region(0, checked_region));
+    other_region = table.register_region(0, 201, 0, 1, "other", other_device, nullptr).value();
+    CHECK(table.add_node(0, other_region, 0, "name", 0600));
+}
+
+void open_uses_the_checked_name()
+{
+    ChangingNode root, file;
+    root.child = &file;
+    file.type = fs::NodeType::regular;
+    sched::Scheduler scheduler;
+    fs::VirtualFileSystem vfs;
+    driver::ConsoleDriver console;
+    posix::PosixService service;
+    CHECK(vfs.mount("/tmp", root) && console.start() && service.initialize(vfs, console, scheduler));
+    auto process = scheduler.create_user_process(
+        "changing-names",
+        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+    );
+    CHECK(process && service.activate(process.value()));
+    // Created by another CPU and removed again, three times: O_CREAT alone
+    // never answers ENOENT for that.
+    root.present = false;
+    root.vanish = 3;
+    auto fd = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_CREAT | posix::o_RDWR);
+    CHECK(fd && root.creations == 4 && service.close(fd.value()));
+    // The device node the access check saw is withdrawn, and its slot names
+    // another device before the open commits.
+    auto& table = fs::kernel_module_files;
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    const auto slot = table.find_node(-1, "name");
+    CHECK(slot);
+    file.type = fs::NodeType::device;
+    file.device = slot;
+    fd = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(fd && checked_device.opens == 1 && service.close(fd.value()));
+    file.queries_left = 2; // The path walk's, then the access check's.
+    file.after_queries = replace_device;
+    const auto refused = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(other_region && table.find_node(-1, "name") == slot);
+    CHECK(refused.status().code() == StatusCode::no_device && other_device.opens == 0);
+    CHECK(table.statistics().files == 0 && table.unregister_region(0, other_region));
+}
+
 int main()
 {
+    open_uses_the_checked_name();
     descriptors();
     path_cleanup();
     directory_descriptors();

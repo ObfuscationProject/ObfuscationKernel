@@ -124,10 +124,12 @@ published device).
 
 `PosixService::openat_limited` asks the node for its module device
 (`Node::module_device()`, beside `terminal_node()` and `display_node()`).
-After the ordinary permission check:
+It does so before the permission check, and passes the node's generation on.
+After the check:
 
 1. the table allocates a file for the region and minor and takes a reference
-   on the region (`ENXIO` if the region is gone or the node withdrawn,
+   on the region (`ENXIO` if the region is gone, or the node withdrawn or
+   replaced by another one in its slot,
    `ENFILE` when the file table is full);
 2. the kernel calls `open(file, call)` with no lock held; a failure frees the
    file and is the open's result;

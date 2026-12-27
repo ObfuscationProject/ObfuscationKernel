@@ -159,37 +159,41 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
     auto open_node = [&]() -> Result<fs::PathReference>
     {
-        auto existing = vfs_->resolve(context.value(), path, policy);
-        if (existing)
+        // Another CPU can create the name after the lookup, and remove it again
+        // before the next one. Bounded, should a provider contradict itself.
+        for (usize attempt = 0;; ++attempt)
         {
-            if (exclusive)
+            auto existing = vfs_->resolve(context.value(), path, policy);
+            if (existing)
             {
-                return Status::already_exists("exclusive open path exists");
+                if (exclusive)
+                {
+                    return Status::already_exists("exclusive open path exists");
+                }
+                return existing;
             }
-            return existing;
+            if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT) || attempt == 16)
+            {
+                return existing.status();
+            }
+            auto fresh = vfs_->create_file(
+                context.value(),
+                path,
+                mode & ~resources().file_mode_mask,
+                euid(),
+                egid(),
+                policy == fs::FinalComponent::follow
+            );
+            if (fresh)
+            {
+                created = true;
+                return fresh;
+            }
+            if (fresh.status().code() != StatusCode::already_exists || exclusive)
+            {
+                return fresh.status();
+            }
         }
-        if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT))
-        {
-            return existing.status();
-        }
-        auto fresh = vfs_->create_file(
-            context.value(),
-            path,
-            mode & ~resources().file_mode_mask,
-            euid(),
-            egid(),
-            policy == fs::FinalComponent::follow
-        );
-        if (fresh)
-        {
-            created = true;
-            return fresh;
-        }
-        if (fresh.status().code() != StatusCode::already_exists || exclusive)
-        {
-            return fresh.status();
-        }
-        return vfs_->resolve(context.value(), path, policy);
     };
     auto resolved = open_node();
     if (!resolved)
@@ -198,6 +202,10 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     }
     auto* node = resolved.value().node();
     const auto mount_id = resolved.value().handle().mount_id;
+    // Before the metadata: a device filesystem uses its nodes again, and the
+    // open below fails unless the node still names what the access check saw.
+    const auto terminal = node->terminal_node();
+    const auto device = node->module_device();
     auto queried = node->query_metadata();
     if (!queried)
     {
@@ -242,7 +250,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     // A terminal node becomes a terminal description through the scheduler,
     // which re-validates it; the description never holds the node. O_TRUNC is
     // ignored and the open-only flags are not kept (Linux do_dentry_open).
-    if (const auto terminal = node->terminal_node(); terminal.kind != fs::TerminalNodeKind::none)
+    if (terminal.kind != fs::TerminalNodeKind::none)
     {
         if (auto status = resolved.value().release(); !status.ok())
         {
@@ -286,7 +294,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     // this description (docs/modules/module-files.md). Recorded at once, so
     // that a failure below releases it with the description.
     sched::ModuleFileHandle module_file{};
-    if (const auto device = node->module_device())
+    if (device)
     {
         const auto identity = user_credentials();
         const ModuleCall call{
@@ -301,7 +309,8 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
                 | ((flags & o_NONBLOCK) ? u32{module_call_nonblock} : 0U),
             0
         };
-        auto opened = fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call);
+        auto opened =
+            fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call, device.generation);
         if (!opened)
         {
             return opened.status();
