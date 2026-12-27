@@ -19,6 +19,8 @@ Implemented baseline syscall groups:
 
 - FD I/O: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `close`,
   `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `ioctl`.
+  Native `close_range` accepts inclusive ordered bounds and zero flags.
+  Numbers beyond the descriptor ceiling are ignored after validation.
 - Paths and metadata: `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`,
   `newfstatat`, `mkdir`, `mkdirat`, `unlink`, `unlinkat`, `chdir`, `fchdir`,
   `getcwd`, `access`, `faccessat`, `faccessat2`, `getdents64`.

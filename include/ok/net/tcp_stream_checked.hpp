@@ -79,7 +79,7 @@ public:
             return Return{Status::denied("TCP process/service is not canonical")};
         }
         const auto* slot = process->fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || !open->references || !open->native_tcp_handle || open->native_shared_file
             || !service_.valid(open->native_tcp_handle))
         {
@@ -191,7 +191,7 @@ public:
             return Status::denied("TCP process/service is not canonical");
         }
         const auto* slot = process->fd_table().entry(listener);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || !slot->installation || !open->references || open->reservation || !open->native_tcp_handle
             || !service_.valid(open->native_tcp_handle) || open->node || open->native_udp_handle
             || open->native_shared_file || open->pipe != sched::invalid_description

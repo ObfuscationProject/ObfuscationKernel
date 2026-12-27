@@ -80,7 +80,23 @@ An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
 readable while one would report; its waits link the channels of everything
 it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
-instance itself, or that would nest more than four deep, is `ELOOP`.
+instance itself is `ELOOP`, and so is one that would make a chain of more than
+four links between instances. The check adds the longest chain above the
+instance to the longest one below the target, so the order in which a chain is
+built does not matter. `poll` of the topmost instance reaches the last one, as
+its `epoll_wait` does.
+
+Registrations live on demand-allocated pages with separate registration
+order, lookup by description and fd, and reverse links for final close.
+An add uses a free resident slot before requesting another page. If a new
+page is needed and unavailable, it returns `ENOMEM` without changing the set.
+The wait scans eight entries at a time, including at each nesting level.
+Each batch continues after the last registration seen in insertion order. A
+batch is read under the table lock with a reference on each target (`EpollWalk`),
+dropped before the next one, so a target closed on another CPU stays valid
+until the scan has passed it.
+Deleting a registration or reusing its slot between batches leaves surviving
+entries in order. New registrations join the tail.
 
 ## epoll_wait
 

@@ -8,6 +8,7 @@
 #include "ok/sched/console_control.hpp"
 #include "ok/sched/console_input.hpp"
 #include "ok/sched/deadline.hpp"
+#include "ok/sched/description_store.hpp"
 #include "ok/sched/descriptor_reservation.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
@@ -756,16 +757,10 @@ using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
 using SchedulerRunQueue = CpuRunQueue<max_thread_slots, SchedulerQueueLock, ThreadHandle>;
 static_assert(RunQueue<SchedulerRunQueue>);
 
-// Wait channels (wait_hash.hpp; spec 4.3): 64 buckets under the wait_hash
-// rank, 1024 entries on the SMP-capable profiles and 256 on the others. A
-// spin lock on every profile for the reason the task locks are.
+// Waits share a paged link pool. One full poll can link both directions.
 using WaitHashLock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
 inline constexpr usize wait_hash_buckets = 64;
-#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
-inline constexpr usize wait_hash_entries = 1024;
-#else
-inline constexpr usize wait_hash_entries = 256;
-#endif
+inline constexpr usize wait_hash_entries = 4096;
 using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock>;
 // The channel entries one wait may hold: a poll links at most two channels
 // (read and write side) per descriptor, so no poll runs out of them.
@@ -776,7 +771,7 @@ inline constexpr usize max_wait_links = 2 * max_process_fds;
 struct WaitLinks
 {
     u16 head{0xffff};
-    u8 count{};
+    u16 count{};
 };
 
 // Deadlines (spec 4.6): one indexed heap over a key per thread slot (its
@@ -820,7 +815,6 @@ struct DeadlineWord
 // with the provider call that depends on them (ok/smp/lock.hpp rank
 // ofd_position). Taken with and without the kernel lock (a free syscall,
 // ok/smp/kernel_work.hpp). No path holds two of them.
-using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
 
 // Holds a description's position lock for a scope; a null lock holds nothing.
 class DescriptionPositionGuard final
@@ -949,12 +943,55 @@ private:
     bool referenced_{};
 };
 
+// The enabled registrations of an epoll description, eight at a time, in
+// order. The walk holds a reference on every target it lists until the next
+// batch: a close on another CPU neither frees the target nor lets its number
+// go to another file meanwhile.
+class EpollWalk final : private NonCopyable
+{
+public:
+    EpollWalk(SchedulerState& owner, u16 epoll) noexcept
+        : owner_(owner)
+        , epoll_(epoll)
+    {
+    }
+
+    ~EpollWalk()
+    {
+        release();
+    }
+
+    // Reads the next batch; false once the walk is over.
+    Result<bool> next();
+
+    [[nodiscard]] std::span<const EpollEntry> entries() const noexcept
+    {
+        return std::span{entries_}.first(count_);
+    }
+
+    // The caller took over the references of this batch.
+    void keep() noexcept
+    {
+        count_ = 0;
+    }
+
+private:
+    void release();
+
+    SchedulerState& owner_;
+    std::array<EpollEntry, 8> entries_{};
+    EpollCursor cursor_{.more = true};
+    usize count_{};
+    u16 epoll_;
+};
+
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
-    // Records the status of a last release it runs when it goes.
+    // Record the status of a last release they run.
     friend class PinnedDescription;
+    friend class EpollWalk;
 
 protected:
     SchedulerState();
@@ -1155,14 +1192,17 @@ public:
     void discard_desktop_object(DesktopHandle handle);
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
-    // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    // The enabled registrations of an epoll description, in order. With
+    // `hold` each listed target gains a reference for the caller (EpollWalk).
+    Result<usize> epoll_registrations(
+        u16 epoll,
+        std::span<EpollEntry> output,
+        EpollCursor* cursor = nullptr,
+        bool hold = false
+    );
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
-    // Whether `target` is, or (four instances deep at most) watches, the
-    // epoll description `epoll`: Linux refuses such an EPOLL_CTL_ADD (ELOOP).
-    [[nodiscard]] bool epoll_reaches(u16 target, u16 epoll) const;
 
     // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
     // nanoseconds, `next` absolute (0 disarms). settime returns the previous
@@ -1390,10 +1430,10 @@ public:
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
-    // Drops one reference of `id` only when it is not the last one (the
-    // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would drop the last external root. The caller then uses
-    // the pin's reset() so queued rights can be collected.
+    // Drops one reference of `id` only when it is not the last one outside the
+    // UNIX queues (the locked phase alone, under ofd_table); false, keeping the
+    // reference, when a release would drop the last external root. The caller
+    // then uses the pin's reset() so queued rights can be collected.
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
@@ -1435,11 +1475,10 @@ public:
     );
     // Gives an unpublished reserved slot back; nothing else changes.
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);
-    // Clears every slot in [first, last] that `select` accepts (close_range,
+    // Clears matching slots in [first, last] (close_range,
     // exec's close-on-exec pass) under the files lock, a batch at a time, and
     // releases each batch's descriptions after dropping the lock (RetireList).
-    template <typename Select>
-    Status close_descriptors(ProcessResources& resources, i32 first, i32 last, Select select);
+    Status close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec);
     Status close_descriptor_range(ProcessResources& resources, i32 first, i32 last);
     Status close_on_exec_descriptors(ProcessResources& resources);
     // Arms the calling thread's pipe read or write wait under the pipe lock
@@ -1462,9 +1501,15 @@ public:
 
     [[nodiscard]] usize open_description_count() const;
 
+    FilePages* file_pages() const
+    {
+        return pipe_pages_;
+    }
+
     void bind_pipe_pages(user::native::NativePagePool& pool)
     {
         pipe_pages_ = &pool;
+        wait_channels_.bind(pool);
     }
 
     Result<usize> pipe_size(u16 pipe, std::optional<u32> requested = {});
@@ -2527,12 +2572,11 @@ private:
     void trim_pipe_pages(PipeBuffer& buffer);
     std::array<PipeBuffer, max_process_pipes> pipes_{};
     mutable std::array<PipeLock, max_process_pipes> pipe_locks_{};
-    std::array<OpenFileDescription, max_open_descriptions> descriptions_{};
-    std::array<DescriptionPositionLock, max_open_descriptions> positions_{};
+    DescriptionStore descriptions_{};
     mutable OfdTableLock ofd_table_{};
     RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.
-    [[nodiscard]] bool epoll_reaches_locked(u16 from, u16 epoll, usize depth) const;
+    [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
 
     [[nodiscard]] static constexpr usize wake_sequence_bucket(ThreadWaitReason reason, u64 key)

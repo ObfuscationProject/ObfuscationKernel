@@ -581,8 +581,8 @@ struct PollWait
     u32 console_epoch{};
     uptr output{};
     usize count{};
-    std::array<ok_pollfd, sched::max_process_fds> fds{};
-    std::array<u16, sched::max_process_fds> descriptions{};
+    sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 8> fds{};
+    sched::FileBuffer<u16, sched::descriptor_ceiling, 8> descriptions{};
     sched::DeadlineWait timeout{};
     PollTimeoutOutput timeout_output{};
     bool big_endian{std::endian::native == std::endian::big};
@@ -597,32 +597,32 @@ struct PollWait
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
 
-    // Keep nested epoll stack usage and the object pool page budget unchanged.
-    struct Reports
+    struct Report
     {
-        std::array<u64, sched::max_process_fds> epoll_data{};
-        std::array<u32, sched::max_process_fds> epoll_events{};
-        // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
-        // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
-        std::array<u64, sched::max_process_fds> epoll_edge{};
-        std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+        u64 data{}, edge{}, stamp_now{};
+        u32 events{};
     };
 
-    union
-    {
-        Reports reports;
-        TcpTransfer transfer;
-    };
+    sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};
+    TcpTransfer transfer{};
 
-    PollWait() noexcept
-        : reports{}
+    bool reserve(usize n)
     {
+        return fds.ensure(&page_pool, n) && descriptions.ensure(&page_pool, n)
+               && (!epoll || reports.ensure(&page_pool, n));
+    }
+
+    void registration(usize i, const sched::EpollEntry& entry)
+    {
+        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
+        descriptions[i] = entry.description;
+        reports[i] = {entry.data, entry.edge_valid ? (u64{1} << 32) | entry.edge_stamp : 0, 0, entry.events};
     }
 
     // An epoll instance's registrations evaluated as a descriptor: depth.
     u8 nesting{};
     SelectSets sets{};
-    std::array<u64, 3> ready_sets{};
+    std::array<SelectMask, 3> ready_sets{};
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel
@@ -2373,7 +2373,7 @@ public:
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
-                        if (const u32 udp = udp_socket(kernel, *current, original_fd))
+                        if (const u32 udp = udp_socket(*current, original_fd))
                         {
                             auto request = decode(saved_frame, access);
                             if (!request)
@@ -3125,14 +3125,14 @@ private:
     }
 
     // The UDP endpoint of a descriptor, or 0.
-    static u32 udp_socket(Kernel& kernel, const sched::ProcessControlBlock& process, i32 fd)
+    static u32 udp_socket(const sched::ProcessControlBlock& process, i32 fd)
     {
         const auto* slot = process.fd_table().entry(fd);
         if (!slot || !slot->used)
         {
             return 0;
         }
-        const auto* description = kernel.scheduler().open_description(slot->description);
+        const auto* description = slot->open;
         return description && description->references ? description->native_udp_handle : 0;
     }
 

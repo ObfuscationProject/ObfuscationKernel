@@ -38,7 +38,7 @@ SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
         return usage;
     };
     return {
-        .descriptions = use(descriptions_, description_use_),
+        .descriptions = {descriptions_.used(), description_use_.peak, description_use_.refused},
         .unix_endpoints = use(unix_endpoints_, endpoint_use_),
         .pipes = use(pipes_, pipe_use_)
     };
@@ -130,40 +130,24 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     }
     if (description.native_shared_file || description.native_tcp_handle)
     {
-        for (const auto& existing : descriptions_)
-        {
-            OK_PATH_COUNT(duplicate_slots);
-            if (description.native_shared_file && existing.used
-                && existing.native_shared_file == description.native_shared_file)
-            {
-                return Status::already_exists("shared file owner already belongs to an open description");
-            }
-            if (description.native_tcp_handle && existing.used
-                && existing.native_tcp_handle == description.native_tcp_handle)
-            {
-                return Status::already_exists("TCP owner already belongs to an open description");
-            }
-        }
+        OK_PATH_COUNT(duplicate_slots);
     }
-    const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-    for (usize i = 3; i < limit; ++i)
+    OK_PATH_COUNT(description_slots);
+    auto id = descriptions_.claim(pipe_pages_, user::is_system_uid(caller_uid()), description);
+    if (!id)
     {
-        OK_PATH_COUNT(description_slots);
-        if (!descriptions_[i].used)
+        if (id.status().code() != StatusCode::already_exists)
         {
-            description_use_.claimed(i);
-            description.used = true;
-            description.references = 0;
-            descriptions_[i] = description;
-            if (description.unix_endpoint)
-            {
-                unix_endpoints_[description.unix_endpoint.slot].description = static_cast<u16>(i);
-            }
-            return static_cast<u16>(i);
+            ++description_use_.refused;
         }
+        return id.status();
     }
-    ++description_use_.refused;
-    return Status::system_file_limit("open file description table full");
+    description_use_.claimed(descriptions_.used() - 1);
+    if (description.unix_endpoint)
+    {
+        unix_endpoints_[description.unix_endpoint.slot].description = id.value();
+    }
+    return id;
 }
 
 namespace
@@ -275,8 +259,12 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
     {
         return Status::denied("scheduler shutdown admission is closed");
     }
+    if (auto status = resources.files.ensure(fd, pipe_pages_, &resources.files_lock); !status)
+    {
+        return status;
+    }
     auto* slot = resources.files.entry(fd);
-    if (slot == nullptr || open_description(description) == nullptr)
+    if (open_description(description) == nullptr)
     {
         return Status::invalid_argument("invalid descriptor binding");
     }
@@ -310,12 +298,16 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
         if (!slot->reservation)
         {
             previous = *slot;
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = close_on_exec,
-                .description = description,
-                .installation = token.value()
-            };
+            resources.files.assign(
+                fd,
+                FileDescriptor{
+                    .used = true,
+                    .close_on_exec = close_on_exec,
+                    .description = description,
+                    .open = open_description(description),
+                    .installation = token.value()
+                }
+            );
         }
         else
         {
@@ -398,7 +390,8 @@ bool SchedulerState::release_unless_last(u16 id)
     // A queue reference cannot keep the description externally reachable.
     const OfdGuard table(ofd_table_);
     auto* open = open_description(id);
-    if (!open || open->references <= 1 || open->references - 1 == open->unix_queue_references)
+    // One that leaves only queued references may leave a cycle to collect.
+    if (!open || open->references <= open->unix_queue_references + 1)
     {
         return false;
     }
@@ -415,7 +408,7 @@ Status SchedulerState::release_description(u16 id)
     // service gate (WP7a).
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
-    bool last{};
+    bool last{}, collect{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
     // flock keys this release unlocked; their waiters are woken below.
     std::array<u64, max_flock_entries> unlocked_keys{};
@@ -431,6 +424,8 @@ Status SchedulerState::release_description(u16 id)
             return Status::bad_descriptor("open description has no reference to release");
         }
         --open->references;
+        // With a reference outside the queues left, everything it reaches stays.
+        collect = open->references <= open->unix_queue_references;
         // Only a last reference changes what the pipes' peers see (their
         // endpoint counts): a pin or a duplicate going wakes nobody.
         if (!open->references)
@@ -457,10 +452,10 @@ Status SchedulerState::release_description(u16 id)
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
             retired = *open;
             last = true;
-            *open = {};
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
-            unlocked = desktop_objects_.purge_description(id, unlocked_keys);
+            unlocked = desktop_objects_.purge_description(id, descriptions_.watches(id), unlocked_keys);
+            descriptions_.retire(id);
             for (usize index = 0; index < unlocked; ++index)
             {
                 owed.owe(static_cast<u8>(ThreadWaitReason::device_read), flock_wait_key(unlocked_keys[index]));
@@ -595,8 +590,10 @@ Status SchedulerState::release_description(u16 id)
     };
     wake_and_retire(pipe);
     wake_and_retire(unix_write_pipe);
-    // The rights collection runs only while rights are in flight (spec 4.13).
-    if (rights_in_flight())
+    // The rights collection walks every open description, so it runs only while
+    // rights are in flight (spec 4.13) and after a release that can strand some.
+    // Whether another collection runs is decided under ofd_table, inside it.
+    if (collect && rights_in_flight())
     {
         const auto collected = collect_unix_rights();
         if (result && !collected)
@@ -733,13 +730,12 @@ Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
             return Status::invalid_argument("bad file descriptor");
         }
         description = slot->description;
-        *slot = {};
+        resources.files.assign(fd, {});
     }
     return retire_closed_slot(resources, fd, description);
 }
 
-template <typename Select>
-Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first, i32 last, Select select)
+Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec)
 {
     if (first < 0)
     {
@@ -755,15 +751,17 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
         RetireList<retire_batch> batch{};
         {
             const FilesGuard files(resources.files_lock.lock());
-            for (; cursor <= last && !batch.full(); ++cursor)
+            while (cursor <= last && !batch.full())
             {
-                auto* slot = resources.files.entry(cursor);
-                if (!slot || !slot->used || !select(*slot))
+                const auto fd = resources.files.next_open(cursor, exec);
+                if (fd < 0 || fd > last)
                 {
-                    continue;
+                    cursor = last + 1;
+                    break;
                 }
-                batch.push(cursor, slot->description);
-                *slot = {};
+                batch.push(fd, resources.files.entry(fd)->description);
+                resources.files.assign(fd, {});
+                cursor = fd + 1;
             }
         }
         for (usize index = 0; index < batch.count; ++index)
@@ -780,17 +778,12 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
 
 Status SchedulerState::close_descriptor_range(ProcessResources& resources, i32 first, i32 last)
 {
-    return close_descriptors(resources, first, last, [](const FileDescriptor&) { return true; });
+    return close_descriptors(resources, first, last, false);
 }
 
 Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
 {
-    return close_descriptors(
-        resources,
-        0,
-        static_cast<i32>(max_process_fds) - 1,
-        [](const FileDescriptor& slot) { return slot.close_on_exec; }
-    );
+    return close_descriptors(resources, 0, static_cast<i32>(max_process_fds) - 1, true);
 }
 
 PinnedDescription SchedulerState::pin_descriptor(
@@ -817,12 +810,12 @@ PinnedDescription SchedulerState::pin_descriptor(
         }
         if (!shared)
         {
-            return PinnedDescription{*this, id, open_description(id), false};
+            return PinnedDescription{*this, id, slot->open, false};
         }
         // ofd_table nests inside files: the slot cannot change before the
         // reference is taken.
         const OfdGuard table(ofd_table_);
-        auto* open = open_description(id);
+        auto* open = slot->open;
         if (!open || !open->references || open->references == ~usize{0})
         {
             return {};
@@ -843,16 +836,27 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
     {
         return token.status();
     }
-    const FilesGuard files(resources.files_lock.lock());
-    for (i32 fd = minimum; fd < resources.limits.descriptors(); ++fd)
+    for (;;)
     {
-        if (!resources.files.contains(fd))
+        i32 fd;
         {
-            resources.files.entry(fd)->reservation = token.value();
-            return DescriptorSlot{fd, token.value()};
+            const FilesGuard files(resources.files_lock.lock());
+            fd = resources.files.lowest_free(minimum, resources.limits.descriptors());
+            if (fd < 0)
+            {
+                return Status::process_file_limit("file descriptor table full");
+            }
+            if (resources.files.entry(fd))
+            {
+                resources.files.assign(fd, {.reservation = token.value()});
+                return DescriptorSlot{fd, token.value()};
+            }
+        }
+        if (auto status = resources.files.ensure(fd, pipe_pages_, &resources.files_lock); !status)
+        {
+            return status;
         }
     }
-    return Status::process_file_limit("file descriptor table full");
 }
 
 Status SchedulerState::install_reserved_descriptor(
@@ -886,12 +890,16 @@ Status SchedulerState::install_reserved_descriptor(
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->used && slot->reservation == reserved.token)
         {
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = close_on_exec,
-                .description = description,
-                .installation = reserved.token
-            };
+            resources.files.assign(
+                reserved.fd,
+                FileDescriptor{
+                    .used = true,
+                    .close_on_exec = close_on_exec,
+                    .description = description,
+                    .open = open_description(description),
+                    .installation = reserved.token
+                }
+            );
             reserved = {};
             return Status::success();
         }
@@ -909,7 +917,7 @@ void SchedulerState::cancel_descriptor_slot(ProcessResources& resources, Descrip
     const FilesGuard files(resources.files_lock.lock());
     if (auto* slot = resources.files.entry(reserved.fd); slot && !slot->used && slot->reservation == reserved.token)
     {
-        *slot = {};
+        resources.files.assign(reserved.fd, {});
     }
     reserved = {};
 }
@@ -971,22 +979,20 @@ Status SchedulerState::consume_resources(ProcessResources& resources)
         return Status::busy("prepared descriptor operation still owns process resources");
     }
     Status result{};
-    for (i32 fd = 0; fd < static_cast<i32>(max_process_fds); ++fd)
+    for (i32 fd = resources.files.next_open(0); fd >= 0; fd = resources.files.next_open(fd + 1))
     {
-        if (resources.files.contains(fd))
+        const auto description = resources.files.entry(fd)->description;
+        const auto* open = open_description(description);
+        const auto mount_id = open ? open->mount_id : 0;
+        count_resource_event(resource_drain_report_.descriptors_consumed);
+        const auto released = close_descriptor(resources, fd);
+        record_resource_failure(released, fd, description, mount_id, false);
+        if (result && !released)
         {
-            const auto description = resources.files.entry(fd)->description;
-            const auto* open = open_description(description);
-            const auto mount_id = open ? open->mount_id : 0;
-            count_resource_event(resource_drain_report_.descriptors_consumed);
-            const auto released = close_descriptor(resources, fd);
-            record_resource_failure(released, fd, description, mount_id, false);
-            if (result && !released)
-            {
-                result = released;
-            }
+            result = released;
         }
     }
+    resources.files.clear();
     resources.memory = {};
     resources.mappings = {};
     const auto cwd = resources.cwd_node;
@@ -1020,19 +1026,21 @@ Status SchedulerState::drain_resources(ProcessResources& resources)
 
 bool SchedulerState::pipe_endpoint_audit(u16 pipe, bool writable) const
 {
-    for (const auto& description : descriptions_)
-    {
-        if (description.used && description.references != 0
-            && (writable ? (description.unix_write_pipe != invalid_description ? description.unix_write_pipe
-                                                                               : description.pipe)
-                         : description.pipe)
-                   == pipe
-            && (writable ? description.writable : description.readable))
+    bool found{};
+    descriptions_.visit(
+        [&](const auto& description)
         {
-            return true;
+            if (description.references != 0
+                && (writable && description.unix_write_pipe != invalid_description ? description.unix_write_pipe
+                                                                                   : description.pipe)
+                       == pipe
+                && (writable ? description.writable : description.readable))
+            {
+                found = true;
+            }
         }
-    }
-    return false;
+    );
+    return found;
 }
 
 // The caller holds the pipe lock.
@@ -1121,9 +1129,9 @@ void SchedulerState::unclaim_pipe(u16 pipe)
 void SchedulerState::discard_description(u16 id)
 {
     const OfdGuard table(ofd_table_);
-    if (auto* open = open_description(id); open && !open->references)
+    if (auto* open = open_description(id); id >= 3 && open && !open->references && !open->reservation)
     {
-        *open = {};
+        descriptions_.retire(id);
     }
 }
 
@@ -1275,16 +1283,20 @@ Status SchedulerState::install_endpoints(
     }
     for (usize i = 0; i < slots.size(); ++i)
     {
-        auto& open = descriptions_[descriptions[i]];
+        auto& open = *open_description(descriptions[i]);
         open.references = 1;
         count_pipe_endpoints(open, +1);
         auto& slot = slots[i];
-        *resources.files.entry(slot.fd) = FileDescriptor{
-            .used = true,
-            .close_on_exec = close_on_exec,
-            .description = descriptions[i],
-            .installation = slot.token
-        };
+        resources.files.assign(
+            slot.fd,
+            FileDescriptor{
+                .used = true,
+                .close_on_exec = close_on_exec,
+                .description = descriptions[i],
+                .open = &open,
+                .installation = slot.token
+            }
+        );
         slot = {};
     }
     return {};
@@ -1307,16 +1319,7 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
     // published until every bounded capacity check succeeds.
     {
         const OfdGuard table(ofd_table_);
-        usize count = 0;
-        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-        for (usize i = 3; i < limit; ++i)
-        {
-            if (!descriptions_[i].used)
-            {
-                ++count;
-            }
-        }
-        if (count < 2)
+        if (descriptions_.available(user::is_system_uid(caller_uid())) < 2)
         {
             return Status::system_file_limit("pipe needs two open descriptions");
         }
@@ -1408,16 +1411,7 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     }
     {
         const OfdGuard table(ofd_table_);
-        usize free_descriptions = 0;
-        const auto limit = claimable(descriptions_.size(), system_open_descriptions);
-        for (usize i = 3; i < limit; ++i)
-        {
-            if (!descriptions_[i].used)
-            {
-                ++free_descriptions;
-            }
-        }
-        if (free_descriptions < 2)
+        if (descriptions_.available(user::is_system_uid(caller_uid())) < 2)
         {
             return Status::system_file_limit("socket pair needs two open descriptions");
         }

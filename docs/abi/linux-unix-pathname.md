@@ -41,7 +41,7 @@ compile kernel source.
 There are 128 endpoint owners. A listener queues as many children as `listen`
 asked for, at least one and at most 16 (`sched::max_unix_backlog`). The
 128 transport buffers, shared with pipes and socket pairs, limit connected pairs
-to 64. The last 32 of each, and the last 64 of the 512 open file descriptions,
+to 64. The last 32 of each, and the last 64 of the 4096 open file descriptions,
 are claimed only by a caller whose effective uid is below 1000: root and the
 system services. An ordinary user's programs therefore get `ENFILE` while the
 greeter can still connect to sessiond. The reserve is shared by all programs of

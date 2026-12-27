@@ -13,7 +13,28 @@ its address-space handle and page ownership list belong to the same process.
 The native runtime must release physical backing and destroy the hardware space
 before reaping. Reaping a process that still owns native pages returns `busy`.
 
-Descriptor slots hold handles into the scheduler's open-file-description pool.
+Each process keeps its first eight descriptor slots inline for early boot.
+Higher numbers use 128-slot leaves allocated before taking the files lock
+and published after a recheck. Leaves survive close and are returned at
+resource teardown. Used, reserved and close-on-exec bitmaps let allocation,
+range close and exec skip whole words. Lowering NOFILE affects new numbers
+only. The ceiling stays at 64. Hosted models can compile all translation
+units with `-DOK_HOSTED_MAX_PROCESS_FDS=1024` to exercise the wider table.
+
+Fork prepares private leaves, then takes one snapshot under the files and
+open-description locks. It increments each installed reference as it copies
+the slot. On overflow it reverses the completed increments while the parent
+still holds those references. Pending installations stay with the parent.
+
+Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
+A bootstrap page holds stdio. Further groups of eight descriptions and their
+position locks use native object frames, returned when the last slot retires.
+Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
+a system caller that finds no frame for an ordinary page takes a reserved slot, so
+ordinary users who hold every object frame cannot refuse it one. Each class has a
+free list.
+UNIX rights tracing keeps marks and a worklist on the description pages. A provider index checks
+exclusive TCP and shared-file ownership under `ofd_table`.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
 keeping descriptor flags and tables independent. Each description has a
 position lock (rank `ofd_position`) held across each offset-dependent read

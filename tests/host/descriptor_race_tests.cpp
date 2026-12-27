@@ -1889,8 +1889,273 @@ void connect_channels()
     expect_clean_checks();
 }
 
+void description_pages()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    alignas(4096) static std::array<std::byte, 8192> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<8> metadata;
+    static FilePages pool;
+    memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
+    scheduler.bind_pipe_pages(pool);
+    for (u16 id = 3; id < 16; ++id)
+    {
+        auto made = scheduler.allocate_description({});
+        CHECK(made && made.value() == id);
+    }
+    CHECK(pool.object_count() == 1);
+    // No frame is left: the kernel's own caller gets a system entry.
+    CHECK(scheduler.allocate_description({}).value() == 4032 && pool.object_count() == 1);
+    scheduler.discard_description(4032);
+    auto* held = scheduler.open_description(8);
+    auto* lock = scheduler.position_lock(held);
+    CHECK(lock && scheduler.retain_description(8));
+    for (u16 id = 9; id < 16; ++id)
+    {
+        scheduler.discard_description(id);
+    }
+    CHECK(scheduler.position_lock(held) == lock && pool.object_count() == 1);
+    CHECK(scheduler.release_description(8));
+    CHECK(!scheduler.open_description(8) && !pool.object_count());
+    auto next = scheduler.allocate_description({});
+    CHECK(next && next.value() == 8 && !scheduler.open_description(8)->references);
+    for (u16 id = 3; id <= 8; ++id)
+    {
+        scheduler.discard_description(id);
+    }
+    CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
+    // An ordinary caller has the last frame: the system entries need none.
+    DescriptionStore store;
+    for (u16 id = 3; id < 16; ++id)
+    {
+        CHECK(store.claim(&pool, false, {}).value() == id);
+    }
+    CHECK(store.claim(&pool, false, {}).status().code() == StatusCode::no_memory);
+    for (u16 id = 4032; id < 4096; ++id)
+    {
+        const auto made = store.claim(&pool, true, {});
+        CHECK(made && made.value() == id);
+    }
+    CHECK(store.claim(&pool, true, {}).status().code() == StatusCode::no_memory);
+    store.retire(4050);
+    CHECK(store.claim(&pool, true, {}).value() == 4050);
+    // A frame comes back: ordinary entries serve everybody again.
+    for (u16 id = 8; id < 16; ++id)
+    {
+        store.retire(id);
+    }
+    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == 8);
+}
+
+void description_capacity()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    CHECK(vfs->create("/held", fs::NodeType::regular));
+    auto* node = vfs->lookup("/held");
+    CHECK(node);
+    Fixture f;
+    auto& s = f.scheduler;
+    for (usize i = 0; i < 10; ++i)
+    {
+        auto& resources = f.resources(f.process());
+        for (i32 fd = 3; fd < 64; ++fd)
+        {
+            auto id = s.allocate_description({.readable = true, .node = node});
+            CHECK(id && s.install_descriptor(resources, fd, id.value()));
+        }
+    }
+    CHECK(s.open_description_count() == 613);
+    CHECK(s.drain_all_resources());
+    CHECK(!s.open_description_count());
+    DescriptionStore slots;
+    for (usize i = 3; i < 4096; ++i)
+    {
+        if (i == 4032)
+        {
+            CHECK(slots.claim(nullptr, false, {}).status().code() == StatusCode::system_file_limit);
+        }
+        CHECK(slots.claim(nullptr, i >= 4032, {}));
+    }
+    CHECK(!slots.claim(nullptr, true, {}));
+    slots.retire(4095);
+    CHECK(!slots.claim(nullptr, false, {}));
+    CHECK(slots.claim(nullptr, true, {}).value() == 4095);
+    slots.retire(4000);
+    CHECK(slots.claim(nullptr, false, {}).value() == 4000);
+}
+
+// A release walks the open descriptions for stranded rights only when it can
+// strand some.
+void rights_collection_cost()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    auto& resources = f.resources(f.process());
+    for (usize i = 0; i < 400; ++i)
+    {
+        CHECK(s.allocate_description({}));
+    }
+    auto pair = s.create_unix_socketpair(resources, false, 0, {1, 0, 0});
+    CHECK(pair);
+    const auto sender = pair.value()[0], receiver = pair.value()[1];
+    const std::byte payload{1};
+    const std::array<i32, 1> rights{receiver};
+    CHECK(s.send_unix_rights(resources, sender, {&payload, 1}, rights, true, {1, 0, 0}));
+    lookup_counts = {};
+    for (usize i = 0; i < 16; ++i)
+    {
+        auto pin = s.pin_descriptor(resources, receiver, true);
+        CHECK(pin && pin.referenced() && pin.reset());
+    }
+    CHECK(lookup_counts.descriptions < 16 * 16);
+    // The queue of the closed receiver holds the receiver: the pin was its
+    // last reference from outside, so dropping it collects the pair's cycle.
+    const auto count = s.open_description_count();
+    auto pin = s.pin_descriptor(resources, receiver, true);
+    CHECK(pin && s.close_descriptor(resources, receiver));
+    CHECK(s.open_description_count() == count);
+    CHECK(!pin.release_unless_last() && pin.reset());
+    CHECK(s.open_description_count() == count - 1);
+}
+
+void descriptor_leaves()
+{
+    static_assert(sizeof(FileDescriptorTable) < 1024);
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.process();
+    auto& r = f.resources(pid);
+    constexpr i32 last = max_process_fds - 1;
+    alignas(4096) static std::array<std::byte, 8192> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<8> metadata;
+    static FilePages pool;
+    memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
+    s.bind_pipe_pages(pool);
+    CHECK(!r.files.entry(last));
+    CHECK(s.install_descriptor(r, last, 1, true));
+    auto* open = s.open_description(1);
+    const auto refs = open->references;
+    CHECK(s.fork_process(pid).status().code() == StatusCode::no_memory);
+    CHECK(open->references == refs && pool.object_count() == 1);
+    CHECK(r.limits.update(r.limits.open_files, {3, max_process_fds}, false) == 0);
+    CHECK(!s.reserve_descriptor_slot(r));
+    for (bool shared : {false, true})
+    {
+        for (i32 fd : {1, last})
+        {
+            LookupCounts total{};
+            for (usize i = 0; i < 10000; ++i)
+            {
+                lookup_counts = {};
+                auto pin = s.pin_descriptor(r, fd, shared);
+                CHECK(pin.get() == open);
+                total.slots += lookup_counts.slots;
+                total.leaves += lookup_counts.leaves;
+                total.descriptions += lookup_counts.descriptions;
+            }
+            CHECK(total.slots == 10000 && total.leaves == (fd == last ? 10000u : 0u) && !total.descriptions);
+            std::printf(
+                "pins=10000 shared=%d fd=%d slots=%zu leaves=%zu ofd_probes=%zu\n",
+                shared,
+                fd,
+                total.slots,
+                total.leaves,
+                total.descriptions
+            );
+        }
+    }
+    CHECK(s.close_on_exec_descriptors(r));
+    CHECK(!r.files.contains(last) && pool.object_count() == 1);
+    CHECK(s.drain_all_resources() && !pool.object_count());
+    expect_clean_checks();
+}
+
+void descriptor_snapshot()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.process();
+    auto& r = f.resources(pid);
+    constexpr i32 last = max_process_fds - 1;
+    auto a = s.reserve_descriptor_slot(r, 31);
+    auto b = s.reserve_descriptor_slot(r, 31);
+    CHECK(a && b && a.value().fd == 31 && b.value().fd == 32);
+    CHECK(s.install_descriptor(r, last, 1, true));
+    auto* open = s.open_description(1);
+    const auto refs = open->references;
+    const auto first = s.open_description(0)->references;
+    open->references = ~usize{0} - 1;
+    CHECK(s.fork_process(pid).status().code() == StatusCode::overflow);
+    CHECK(open->references == ~usize{0} - 1 && s.open_description(0)->references == first);
+    open->references = refs;
+    auto child = s.fork_process(pid);
+    CHECK(child);
+    auto& copy = f.resources(child.value());
+    CHECK(!copy.files.has_reservations() && copy.files.lowest_free(31, last) == 31);
+    CHECK(copy.files.entry(last)->open == open && open->references == refs + 2);
+    CHECK(s.close_descriptor_range(copy, 3, last - 1) && copy.files.contains(last));
+    CHECK(s.close_on_exec_descriptors(copy) && !copy.files.contains(last));
+    CHECK(r.files.contains(last));
+    s.cancel_descriptor_slot(r, a.value());
+    s.cancel_descriptor_slot(r, b.value());
+    for (i32 fd = 3; fd < last; ++fd)
+    {
+        CHECK(r.files.lowest_free(0, max_process_fds) == fd);
+        CHECK(s.install_descriptor(r, fd, 1));
+    }
+    CHECK(r.files.lowest_free(0, max_process_fds) == -1);
+    lookup_counts = {};
+    auto dense = s.fork_process(pid);
+    const auto probes = lookup_counts;
+    // Include child stdio setup and the private leaf rechecks.
+    CHECK(probes.slots <= 4 * max_process_fds + 32);
+    CHECK(probes.descriptions <= max_process_fds + 32);
+    std::printf("fork_fds=%zu slots=%zu ofd_probes=%zu\n", max_process_fds, probes.slots, probes.descriptions);
+    CHECK(dense && f.resources(dense.value()).files.open_count() == max_process_fds);
+    CHECK(s.close_descriptor_range(r, 31, last));
+    CHECK(r.files.open_count() == 31 && r.files.lowest_free(0, max_process_fds) == 31);
+    CHECK(s.drain_all_resources() && !s.open_description_count());
+    expect_clean_checks();
+}
+
+void poll_link_capacity()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    auto armed = scheduler.register_current_wait(ThreadWaitReason::poll, 0);
+    CHECK(armed);
+    for (usize i = 0; i < max_wait_links; ++i)
+    {
+        CHECK(scheduler.watch_channel(armed.value(), ThreadWaitReason::pipe_read, i));
+    }
+    CHECK(scheduler.wait_channels().claimed() == max_wait_links);
+    CHECK(scheduler.complete_wait(armed.value(), WaitCompletion::cancelled));
+    scheduler.release_wait_links(*scheduler.find(pid), f.thread(pid));
+    CHECK(!scheduler.wait_channels().claimed());
+    expect_clean_checks();
+}
+
 int main()
 {
+    descriptor_leaves();
+    descriptor_snapshot();
+    poll_link_capacity();
+    description_capacity();
+    description_pages();
+    rights_collection_cost();
     detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();

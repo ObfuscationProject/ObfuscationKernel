@@ -78,7 +78,7 @@ private:
             return Status::denied("Linux UDP description process is not canonical");
         }
         const auto* slot = process.fd_table().entry(descriptor);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open)
         {
             return DescriptionSelection{DescriptionKind::bad_fd};

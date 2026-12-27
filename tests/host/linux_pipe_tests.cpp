@@ -455,7 +455,10 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     {
         CHECK(kernel.scheduler().release_description(global_descriptions[--held_descriptions]));
     }
-    static std::array<sched::ProcessResources, sched::max_process_pipes / (sched::max_process_fds / 2)> holders;
+    static std::array<
+        sched::ProcessResources,
+        (sched::max_process_pipes + sched::max_process_fds / 2 - 1) / (sched::max_process_fds / 2)>
+        holders;
     holders = {};
     for (usize i = 0; i < sched::max_process_pipes; ++i)
     {
@@ -653,7 +656,20 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
-    CHECK(native::activate_pool(&kernel));
+    // Leave enough object quota to exercise ENFILE before frame exhaustion.
+    const memory::MemoryRegion arena{
+        reinterpret_cast<uptr>(native::physical_pages.data()),
+        sizeof(native::physical_pages),
+        memory::RegionType::usable
+    };
+    CHECK(native::native_frames.initialize({&arena, 1}, hw::page_size, native::native_frame_metadata.bytes));
+    CHECK(
+        native::page_pool.activate(
+            native::native_frames,
+            native::NativePagePool::Source::linker_reserved,
+            native::hosted_page_count - 1
+        )
+    );
     kernel.scheduler().bind_pipe_pages(native::page_pool);
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
     const auto made = kernel.scheduler().create_user_process("pipe-adapter", context);
@@ -665,6 +681,8 @@ int main()
         auto& resources = scheduler.find(pid)->resources();
         const auto pipe_id = [&](i32 fd)
         { return scheduler.open_description(resources.files.entry(fd)->description)->pipe; };
+        // Descriptor leaves remain until teardown. Prime the one used by this workload.
+        CHECK(resources.files.ensure(33, &native::page_pool, &resources.files_lock));
         const auto baseline = native::page_pool.object_count();
         std::array<i32, 33> readers{};
         for (usize i = 0; i < readers.size(); ++i)
@@ -675,7 +693,7 @@ int main()
             CHECK(service.close(ends.value()[1]));
             CHECK(scheduler.pipe_size(pipe_id(readers[i])).value() == (i == 32 ? 4096 : 65536));
         }
-        CHECK(native::page_pool.object_count() == baseline);
+        CHECK(native::page_pool.object_count() == baseline + 4);
         CHECK(scheduler.pipe_size(pipe_id(readers.back()), 8192).status().code() == StatusCode::permission);
         CHECK(service.close(readers[0]));
         CHECK(scheduler.pipe_size(pipe_id(readers.back()), 65536).value() == 65536);

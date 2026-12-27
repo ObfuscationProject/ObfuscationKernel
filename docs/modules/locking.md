@@ -88,7 +88,7 @@ has them all.
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
-| 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 50 | `wait_hash` | A | 64 buckets, one link allocator and one lock per entry stack slot | Bucket links; page free lists of the links; pipe continuation publication. The three kinds are separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -190,6 +190,12 @@ and queues the thread only once. A signal path that already published
 EINTR or restart state finishes retiring its continuation. A path that
 claims first leaves a competing result to the waiter. User copies and
 signal frame publication stay outside the task lock.
+
+**Descriptor tables.** The files lock protects installed pointers, tokens and
+bitmaps. Missing leaves are allocated outside the lock and published after
+a recheck. Only process teardown frees a published leaf. Shared pins acquire
+`ofd_table` inside `files` before taking the reference. Fork uses the same
+order for its snapshot. Close drops both locks before provider callbacks.
 
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin

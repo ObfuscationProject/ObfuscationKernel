@@ -480,6 +480,14 @@ Status Kernel::register_builtin_syscalls(posix::PosixService& posix)
                 "close_range",
                 [](void* context, const syscall::Request& request)
                 {
+                    if (request.args[0] > request.args[1] || request.args[2])
+                    {
+                        return status_response(Status::invalid_argument("invalid close range"));
+                    }
+                    if (request.args[0] >= posix::max_open_files)
+                    {
+                        return status_response(Status{});
+                    }
                     const auto last = request.args[1] >= posix::max_open_files
                                           ? static_cast<posix::Fd>(posix::max_open_files - 1)
                                           : static_cast<posix::Fd>(request.args[1]);

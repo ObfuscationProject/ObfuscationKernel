@@ -3,7 +3,7 @@
 // Wait channels (smp-scaling WP4b, spec 4.3). A wait names the channels that
 // can make it ready, each a (reason, key) pair such as (pipe_read, pipe); a
 // waker making a channel's condition true completes the waits linked there.
-// Entries live in a fixed pool and hash into a fixed number of buckets, each
+// Entries live in stable pages and hash into a fixed number of buckets, each
 // with its own lock, so a wake visits one short list instead of every thread.
 //
 // An entry belongs to the wait that inserted it until that wait's owner
@@ -15,6 +15,7 @@
 
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
+#include "ok/sched/file_pages.hpp"
 #include "ok/sched/run_queue.hpp"
 
 #include <array>
@@ -38,9 +39,7 @@ struct WaitHashTicket
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
-// real lock in the hosted race models. Pool slots are claimed with a word
-// exchange and released with a store, so no lock guards the pool and i386
-// needs no compare-exchange.
+// real lock in the hosted race models. Pool and bucket holds never overlap.
 template <usize Buckets, usize Entries, RunQueueLock Lock>
 class WaitHash final : private NonCopyable
 {
@@ -59,11 +58,38 @@ public:
         u64 cutoff{};
     };
 
-    constexpr WaitHash() = default;
+    WaitHash()
+    {
+        for (usize i = 0; i < pages_.size(); ++i)
+        {
+            pages_[i].next = i + 1 < pages_.size() ? i + 1 : none;
+        }
+        pages_[0].entries = &boot_;
+        initialize(0);
+    }
+
+    ~WaitHash()
+    {
+        for (usize i = 1; i < pages_.size(); ++i)
+        {
+            release_file_page(pages_[i].pool, pages_[i].entries);
+        }
+    }
+
+    void bind(FilePages& pool)
+    {
+        pool_ = &pool;
+    }
 
     [[nodiscard]] static constexpr usize capacity()
     {
         return Entries;
+    }
+
+    // Entries of one page; the first page is part of the table.
+    [[nodiscard]] static constexpr usize block_size()
+    {
+        return width;
     }
 
     [[nodiscard]] static constexpr usize bucket_count()
@@ -91,7 +117,7 @@ public:
             exhausted_.store(exhausted_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return none;
         }
-        auto& entry = entries_[index];
+        auto& entry = at_index(index);
         const auto bucket = static_cast<u8>(bucket_of(reason, key));
         entry.reason = reason;
         entry.key = key;
@@ -106,7 +132,7 @@ public:
         if (list.sequence == ~u64{0})
         {
             list.lock.unlock();
-            entry.claimed.store(0, std::memory_order_release);
+            recycle(index);
             return none; // Use the same timed retry as pool exhaustion.
         }
         if (list.tail == none)
@@ -115,8 +141,9 @@ public:
         }
         else
         {
-            entries_[list.tail].next = index;
+            at_index(list.tail).next = index;
         }
+        entry.previous = list.tail;
         entry.sequence = ++list.sequence;
         list.tail = index;
         entry.linked = true;
@@ -130,31 +157,21 @@ public:
     bool release(u16 index, u16& owner_next)
     {
         owner_next = none;
-        if (index >= Entries || entries_[index].claimed.load(std::memory_order_relaxed) == 0)
+        if (index >= Entries || !pages_[index / width].entries || !at_index(index).claimed)
         {
             return false;
         }
-        auto& entry = entries_[index];
+        auto& entry = at_index(index);
         owner_next = entry.owner_next;
         auto& list = buckets_[bucket_of(entry.reason, entry.key)];
         list.lock.lock();
         const bool linked = entry.linked;
         if (linked)
         {
-            u16 previous = none;
-            u16 at = list.head;
-            while (at != none && at != index)
-            {
-                previous = at;
-                at = entries_[at].next;
-            }
-            if (at == index)
-            {
-                detach(list, previous, index);
-            }
+            detach(list, entry.previous, index);
         }
         list.lock.unlock();
-        entry.claimed.store(0, std::memory_order_release);
+        recycle(index);
         return linked;
     }
 
@@ -178,7 +195,7 @@ public:
         u16 at = list.head;
         while (at != none)
         {
-            auto& entry = entries_[at];
+            auto& entry = at_index(at);
             // Insertions append. Rearms and reused slots belong to a later wake.
             if (entry.sequence > taken.cutoff)
             {
@@ -210,9 +227,9 @@ public:
         auto& list = buckets_[bucket_of(reason, key)];
         usize count = 0;
         list.lock.lock();
-        for (u16 at = list.head; at != none; at = entries_[at].next)
+        for (u16 at = list.head; at != none; at = at_index(at).next)
         {
-            count += entries_[at].reason == reason && entries_[at].key == key;
+            count += at_index(at).reason == reason && at_index(at).key == key;
         }
         list.lock.unlock();
         return count;
@@ -222,12 +239,8 @@ public:
     // have not released them yet.
     [[nodiscard]] usize claimed() const
     {
-        usize count = 0;
-        for (const auto& entry : entries_)
-        {
-            count += entry.claimed.load(std::memory_order_relaxed) != 0;
-        }
-        return count;
+        const typename Lock::Guard guard(allocation_);
+        return used_;
     }
 
     // Inserts refused for want of an entry.
@@ -237,12 +250,12 @@ public:
     }
 
 private:
-    // The pool sits in every scheduler instance.
     struct Entry
     {
         u64 key{};
         u64 sequence{};
-        std::atomic<u32> claimed{};
+        u16 previous{none};
+        bool claimed{};
         u32 thread{}, generation{}, owner{};
         u16 index{};
         u16 next{none};       // Bucket list, under the bucket lock.
@@ -261,34 +274,117 @@ private:
         u16 tail{none};
     };
 
+    static constexpr usize page_entries = FilePages::page_size / sizeof(Entry);
+    static constexpr usize width = Entries < page_entries ? Entries : page_entries;
+    using Block = std::array<Entry, width>;
+
+    struct Page
+    {
+        Block* entries{};
+        FilePages* pool{};
+        u16 free{none}, next{none}, used{};
+    };
+
+    Entry& at_index(u16 index)
+    {
+        return (*pages_[index / width].entries)[index % width];
+    }
+
+    void initialize(usize index)
+    {
+        auto& page = pages_[index];
+        for (usize i = 0; i < width && index * width + i < Entries; ++i)
+        {
+            (*page.entries)[i].owner_next = page.free;
+            page.free = static_cast<u16>(index * width + i);
+        }
+    }
+
     u16 claim()
     {
-        const usize start = cursor_.load(std::memory_order_relaxed) % Entries;
-        for (usize offset = 0; offset < Entries; ++offset)
+        const typename Lock::Guard guard(allocation_);
+        if (first_ == none)
         {
-            const usize index = (start + offset) % Entries;
-            auto& entry = entries_[index];
-            if (entry.claimed.load(std::memory_order_relaxed) == 0
-                && entry.claimed.exchange(1, std::memory_order_acquire) == 0)
+            return none;
+        }
+        // An empty page stays on the list after returning its backing.
+        // Promote a resident page once so subsequent claims stay constant time.
+        if (!pages_[first_].entries)
+        {
+            auto* link = &pages_[first_].next;
+            while (*link != none && !pages_[*link].entries)
             {
-                cursor_.store(static_cast<u32>((index + 1) % Entries), std::memory_order_relaxed);
-                return static_cast<u16>(index);
+                link = &pages_[*link].next;
+            }
+            if (*link != none)
+            {
+                const auto resident = *link;
+                *link = pages_[resident].next;
+                pages_[resident].next = first_;
+                first_ = resident;
             }
         }
-        return none;
+        auto& page = pages_[first_];
+        if (!page.entries)
+        {
+            page.entries = acquire_file_page<Block>(pool_);
+            if (!page.entries)
+            {
+                return none;
+            }
+            page.pool = pool_;
+            initialize(first_);
+        }
+        const auto id = page.free;
+        auto& entry = at_index(id);
+        page.free = entry.owner_next;
+        if (page.free == none)
+        {
+            first_ = page.next;
+        }
+        ++page.used;
+        ++used_;
+        entry.claimed = true;
+        return id;
+    }
+
+    void recycle(u16 index)
+    {
+        const typename Lock::Guard guard(allocation_);
+        auto& page = pages_[index / width];
+        if (page.free == none)
+        {
+            page.next = first_;
+            first_ = index / width;
+        }
+        auto& entry = at_index(index);
+        entry.claimed = false;
+        entry.owner_next = page.free;
+        page.free = index;
+        --used_;
+        if (!--page.used && page.entries != &boot_)
+        {
+            release_file_page(page.pool, page.entries);
+            page.entries = nullptr;
+            page.free = none;
+        }
     }
 
     // Caller holds the bucket lock.
     void detach(Bucket& list, u16 previous, u16 index)
     {
-        auto& entry = entries_[index];
+        auto& entry = at_index(index);
         if (previous == none)
         {
             list.head = entry.next;
         }
         else
         {
-            entries_[previous].next = entry.next;
+            at_index(previous).next = entry.next;
+        }
+        if (entry.next != none)
+        {
+            at_index(entry.next).previous = previous;
         }
         if (list.tail == index)
         {
@@ -299,8 +395,12 @@ private:
     }
 
     std::array<Bucket, Buckets> buckets_{};
-    std::array<Entry, Entries> entries_{};
-    std::atomic<u32> cursor_{};
+    mutable Lock allocation_{};
+    FilePages* pool_{};
+    Block boot_{};
+    std::array<Page, (Entries + width - 1) / width> pages_{};
+    u16 first_{};
+    usize used_{};
     std::atomic<u32> exhausted_{};
 };
 

@@ -172,7 +172,7 @@ Result<Fd> PosixService::openat_limited(
     auto* reserved = scheduler_->open_description(description.value());
     if (auto status = scheduler_->retain_description(description.value()); !status.ok())
     {
-        *reserved = {};
+        scheduler_->discard_description(description.value());
         return status;
     }
     PendingDescription pending(*scheduler_, description.value());
@@ -382,6 +382,7 @@ Result<Fd> PosixService::openat_limited(
     entry.module_file = module_file;
     // Diagnostic only: identity is carried by the retained node and mount.
     static_cast<void>(entry.path.assign(path));
+    entry.slot_id = description.value();
     *reserved = entry;
     const auto number = fd.fd();
     if (truncating && deferred)
@@ -1947,7 +1948,9 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             {
                 return slot->close_on_exec ? fd_CLOEXEC : 0;
             }
-            slot->close_on_exec = (argument & fd_CLOEXEC) != 0;
+            auto changed = *slot;
+            changed.close_on_exec = (argument & fd_CLOEXEC) != 0;
+            owned.files.assign(fd, changed);
             return 0;
         }
         case f_GETFL:

@@ -648,15 +648,29 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -14;
         }
-        std::array<ok_pollfd, sched::max_process_fds> descriptors{};
-        if (!uaccess::copy_from_user(space, descriptors.data(), a[0], a[1] * sizeof(ok_pollfd)))
+        sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> input;
+        if (!input.ensure(&page_pool, a[1]))
         {
-            return -14;
+            return -12;
+        }
+        std::array<ok_pollfd, 16> chunk{};
+        for (usize offset = 0; offset < a[1]; offset += chunk.size())
+        {
+            const auto n = a[1] - offset < chunk.size() ? a[1] - offset : chunk.size();
+            if (!uaccess::copy_from_user(space, chunk.data(), a[0] + offset * sizeof(ok_pollfd), n * sizeof(ok_pollfd)))
+            {
+                return -14;
+            }
+            for (usize i = 0; i < n; ++i)
+            {
+                input[offset + i] = chunk[i];
+            }
         }
         const i32 milliseconds = static_cast<i32>(a[2]);
         PollRequest request{};
         request.output = a[0];
-        request.descriptors = {descriptors.data(), a[1]};
+        request.input = &input;
+        request.input_count = a[1];
         request.immediate = milliseconds == 0;
         request.timed = milliseconds > 0;
         request.timeout = {milliseconds / 1000, (milliseconds % 1000) * 1000000};
@@ -2611,7 +2625,7 @@ void route_fd(
     else
     {
         const auto* slot = process.fd_table().entry(fd);
-        open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        open = slot && slot->used ? slot->open : nullptr;
     }
     // Desktop descriptors (eventfd, epoll) stay under the lock as well.
     route.console =

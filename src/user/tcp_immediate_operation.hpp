@@ -31,7 +31,7 @@ namespace ok::user::native
         return false;
     }
     const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* description = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
+    const auto* description = slot && slot->used ? slot->open : nullptr;
     const auto* service = scheduler.native_tcp_service();
     return description && description->references && description->native_tcp_handle && service
            && service->valid(description->native_tcp_handle) && !description->native_udp_handle
@@ -202,7 +202,7 @@ requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 
                 return D::other;
             }
             const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-            const auto* description = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
+            const auto* description = slot && slot->used ? slot->open : nullptr;
             return description && description->references && description->native_udp_handle ? D::udp : D::other;
         }
     );

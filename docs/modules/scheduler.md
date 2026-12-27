@@ -310,8 +310,11 @@ itself idle.
   through classification. A completed channel can identify a continuation
   but cannot authorize another park. Probes, channel links, deadline arms
   and futex moves require a live process and thread with the exact pending
-  ticket under the task lock. When a poll is ready while its ticket is still
-  pending, the audit distinguishes these cases.
+  ticket under the task lock. A failed readiness probe (including lack of
+  nested epoll scratch space) leaves the ticket pending for a wake or a
+  later probe. Only a successful, nonzero result enters lost-wake accounting.
+  When a poll is ready while its ticket is still pending, the audit
+  distinguishes these cases.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake
@@ -384,7 +387,7 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | Slot allocation, ids, lineage, group enumeration, snapshots, the audit | `task_table` (46) |
 | A process's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
 | One CPU's run queue | its `run_queue` (56) |
-| Wait channels | `wait_hash` (50), 64 buckets |
+| Wait channels | `wait_hash` (50), 64 buckets, 4096 links shared across waits, 128 inline, reuses resident slots before allocating another page |
 | Deadlines | `deadline` (54) |
 | The broken-affinity ring | `affinity_report` (86) |
 | The online mask | an atomic word with one writer, CPU 0 |

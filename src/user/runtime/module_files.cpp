@@ -54,11 +54,13 @@ ModuleTarget module_target(Kernel& kernel, sched::ProcessControlBlock& process, 
         return target;
     }
     // Peek first: only a module file takes the pin's reference.
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* peek = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!peek || !peek->module_file)
     {
-        return target;
+        const sched::FilesLock::Lock::Guard files(process.resources().files_lock.lock());
+        const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
+        if (!slot || !slot->used || !slot->open || !slot->open->module_file)
+        {
+            return target;
+        }
     }
     // A sibling thread may close the slot meanwhile: the pin holds it.
     target.pin.emplace(kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true));

@@ -90,21 +90,100 @@ usize elf_segment_permissions(u32 flags)
 
 } // namespace
 
+void FileDescriptorTable::clear()
+{
+    for (auto& page : pages_)
+    {
+        auto* leaf = page.entries.load(std::memory_order_relaxed);
+        page.entries.store(nullptr, std::memory_order_relaxed);
+        release_file_page(page.pool, leaf);
+        page.pool = nullptr;
+    }
+    small_ = {};
+    used_ = reserved_ = exec_ = {};
+    occupied_words_ = exec_words_ = full_words_ = 0;
+    count_ = 0;
+}
+
+FileDescriptorTable& FileDescriptorTable::operator=(FileDescriptorTable&& other) noexcept
+{
+    if (this == &other)
+    {
+        return *this;
+    }
+    clear();
+    small_ = other.small_;
+    used_ = other.used_;
+    reserved_ = other.reserved_;
+    exec_ = other.exec_;
+    occupied_words_ = other.occupied_words_;
+    exec_words_ = other.exec_words_;
+    full_words_ = other.full_words_;
+    count_ = other.count_;
+    for (usize i = 0; i < pages_.size(); ++i)
+    {
+        auto& source = other.pages_[i];
+        pages_[i].pool = source.pool;
+        pages_[i].entries.store(source.entries.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        source.entries.store(nullptr, std::memory_order_relaxed);
+    }
+    other.clear();
+    return *this;
+}
+
+Status FileDescriptorTable::ensure(i32 fd, FilePages* pool, FilesLock* lock)
+{
+    if (static_cast<usize>(fd) >= max_process_fds)
+    {
+        return Status::invalid_argument("file descriptor out of range");
+    }
+    if (entry(fd))
+    {
+        return {};
+    }
+    auto* fresh = acquire_file_page<Leaf>(pool);
+    {
+        std::optional<FilesLock::Lock::Guard> guard;
+        if (lock)
+        {
+            guard.emplace(lock->lock());
+        }
+        auto& page = pages_[(static_cast<usize>(fd) - local) / width];
+        if (!page.entries.load(std::memory_order_relaxed))
+        {
+            if (!fresh)
+            {
+                return Status::no_memory("descriptor page unavailable");
+            }
+            page.pool = pool;
+            page.entries.store(fresh, std::memory_order_release);
+            return {};
+        }
+    }
+    release_file_page(pool, fresh);
+    return {};
+}
+
 Status FileDescriptorTable::open_slot(FdLike fd)
 {
-    auto* slot = entry(fd);
-    if (slot == nullptr || slot->reservation)
+    if (auto status = ensure(fd, nullptr); !status)
     {
-        return Status::invalid_argument("file descriptor is out of range");
+        return status;
     }
-    slot->used = true;
-    return Status::success();
+    auto slot = *entry(fd);
+    if (slot.reservation)
+    {
+        return Status::invalid_argument("descriptor reserved");
+    }
+    slot.used = true;
+    assign(fd, slot);
+    return {};
 }
 
 Status FileDescriptorTable::close_slot(FdLike fd)
 {
-    auto* slot = entry(fd);
-    if (slot == nullptr || !slot->used)
+    const auto* slot = entry(fd);
+    if (!slot || !slot->used)
     {
         return Status::not_found("file descriptor is not open");
     }
@@ -112,46 +191,40 @@ Status FileDescriptorTable::close_slot(FdLike fd)
     {
         return Status::invalid_argument("managed descriptors must be closed by the scheduler");
     }
-    *slot = {};
-    return Status::success();
+    assign(fd, {});
+    return {};
 }
 
 Status FileDescriptorTable::clone_from(const FileDescriptorTable& source)
 {
     if (this == &source)
     {
-        return Status::success();
+        return {};
     }
-    for (usize i = 0; i < entries_.size(); ++i)
+    bool managed = has_reservations() || source.has_reservations();
+    auto check = [&](i32, const FileDescriptor& slot) { managed |= slot.description != invalid_description; };
+    visit(check);
+    source.visit(check);
+    if (managed)
     {
-        if (entries_[i].reservation || source.entries_[i].reservation
-            || (entries_[i].used && entries_[i].description != invalid_description)
-            || (source.entries_[i].used && source.entries_[i].description != invalid_description))
-        {
-            return Status::invalid_argument("managed descriptors must be cloned by the scheduler");
-        }
+        return Status::invalid_argument("managed descriptors must be cloned by the scheduler");
     }
-    entries_ = source.entries_;
-    return Status::success();
+    FileDescriptorTable copy;
+    for (auto fd = source.next_open(0); fd >= 0; fd = source.next_open(fd + 1))
+    {
+        if (auto status = copy.ensure(fd, nullptr); !status)
+        {
+            return status;
+        }
+        copy.assign(fd, *source.entry(fd));
+    }
+    *this = std::move(copy);
+    return {};
 }
 
 bool FileDescriptorTable::contains(FdLike fd) const
 {
-    const auto* slot = entry(fd);
-    return slot != nullptr && (slot->used || slot->reservation);
-}
-
-usize FileDescriptorTable::open_count() const
-{
-    usize count = 0;
-    for (const auto& slot : entries_)
-    {
-        if (slot.used)
-        {
-            ++count;
-        }
-    }
-    return count;
+    return static_cast<usize>(fd) < max_process_fds && ((used_[fd / 32] | reserved_[fd / 32]) & (1u << (fd % 32)));
 }
 
 Status MemoryMap::add_area(memory::VmArea area)

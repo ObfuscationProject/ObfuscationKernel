@@ -257,12 +257,8 @@ struct Fixture
         {
             return installation;
         }
-        i32 next = 3;
-        while (process.fd_table().entry(next) && process.fd_table().entry(next)->used)
-        {
-            ++next;
-        }
-        if (!process.fd_table().entry(next))
+        const i32 next = process.fd_table().lowest_free(3, process.resources().limits.descriptors());
+        if (next < 0)
         {
             return Status::process_file_limit();
         }

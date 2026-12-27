@@ -1057,8 +1057,7 @@ i64 dispatch(
                 if (request.direct_fd || (path.empty() && request.fd != posix::at_FDCWD))
                 {
                     const auto* slot = process->fd_table().entry(request.fd);
-                    const auto* description =
-                        slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+                    const auto* description = slot && slot->used ? slot->open : nullptr;
                     if (!description || !description->used)
                     {
                         return Status::bad_descriptor("Linux fstat descriptor is not live");
@@ -1425,7 +1424,7 @@ i64 dispatch(
         // request and argument word the same way; the module interprets them.
         if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
         {
-            if (const auto* open = kernel.scheduler().open_description(slot->description);
+            if (const auto* open = slot->open;
                 open
                 && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
             {
@@ -1483,8 +1482,7 @@ i64 dispatch(
         if (const auto request = lu::interface_ioctl(a[1]))
         {
             const auto* slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            const auto* description = slot && slot->used ? slot->open : nullptr;
             // The interface is network service state: the request runs under
             // the network service gate (rank 13, class B: it copies user
             // memory), which a free ioctl does not hold otherwise (its family
@@ -2194,7 +2192,7 @@ i64 dispatch(
                 return failed_select(-14);
             }
             request.sets.interests[set] =
-                Select::mask(std::span<const u8>{bytes}.first(bytes_count)) & Select::valid_bits(request.sets.count);
+                Select::mask(std::span<const u8>{bytes}.first(bytes_count), request.sets.count);
         }
         return native::begin_select(kernel, pid, request, complete);
     }
@@ -2300,19 +2298,31 @@ i64 dispatch(
         {
             return failed_poll(-22);
         }
-        std::array<u8, Poll::record_size * sched::max_process_fds> bytes{};
-        if (!uaccess::copy_from_user(space, bytes.data(), request.output, nfds * Poll::record_size))
+        sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> input;
+        if (!input.ensure(kernel.scheduler().file_pages(), nfds))
         {
-            return failed_poll(-14);
+            return failed_poll(-12);
         }
-        std::array<ok_pollfd, sched::max_process_fds> descriptors{};
-        for (usize i = 0; i < nfds; ++i)
+        constexpr usize chunk = 16;
+        std::array<u8, Poll::record_size * chunk> bytes{};
+        for (usize offset = 0; offset < nfds; offset += chunk)
         {
-            descriptors[i] = Poll::decode(
-                std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
-            );
+            const auto n = nfds - offset < chunk ? nfds - offset : chunk;
+            const auto address = request.output + offset * Poll::record_size;
+            if (address < request.output
+                || !uaccess::copy_from_user(space, bytes.data(), address, n * Poll::record_size))
+            {
+                return failed_poll(-14);
+            }
+            for (usize i = 0; i < n; ++i)
+            {
+                input[offset + i] = Poll::decode(
+                    std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
+                );
+            }
         }
-        request.descriptors = {descriptors.data(), nfds};
+        request.input = &input;
+        request.input_count = nfds;
         return native::begin_poll(kernel, pid, request, complete);
     }
     if ((is(Operation::nanosleep) || is(Operation::nanosleep_time32))
@@ -2399,7 +2409,7 @@ i64 dispatch(
             return -22;
         }
         const auto* slot = process->resources().files.entry(fd);
-        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        const auto* description = slot && slot->used ? slot->open : nullptr;
         if (!description)
         {
             return -9;
@@ -2958,7 +2968,7 @@ i64 dispatch(
     if (is(Operation::close))
     {
         const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        if (!slot || !slot->used || !kernel.scheduler().open_description(slot->description))
+        if (!slot || !slot->used || !slot->open)
         {
             return -9;
         }

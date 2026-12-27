@@ -308,7 +308,7 @@ Status check_runtime_objects()
             break;
         }
         record.pid = static_cast<sched::ProcessId>(count + 1);
-        record.fds.back().fd = static_cast<i32>(count + 117);
+        record.fds[0].fd = static_cast<i32>(count + 117);
     }
     if (result)
     {
@@ -329,8 +329,7 @@ Status check_runtime_objects()
         for (usize i = 0; i < count; ++i)
         {
             auto resolved = poll_objects.resolve(handles[i]);
-            if (!resolved || resolved.value()->pid != i + 1
-                || resolved.value()->fds.back().fd != static_cast<i32>(i + 117))
+            if (!resolved || resolved.value()->pid != i + 1 || resolved.value()->fds[0].fd != static_cast<i32>(i + 117))
             {
                 result = Status::fault("kernel object writes did not survive allocation");
             }

@@ -332,7 +332,7 @@ void path_walks(const Bytes& image, bool mounted)
                 m.parents,
                 m.operations
             );
-            CHECK(!m.duplicate_slots && m.description_slots == 2);
+            CHECK(!m.duplicate_slots && m.description_slots == 1);
             CHECK(m.detached_slots == 128 * m.operations);
             CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;

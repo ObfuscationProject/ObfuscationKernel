@@ -1,11 +1,13 @@
 #pragma once
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/sched/desktop_objects.hpp"
+#include "ok/sched/file_limits.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/smp/gate.hpp"
@@ -29,9 +31,6 @@ inline constexpr usize max_process_children = 64;
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
 // and its guard page; a compositor adds client pools and shared buffers.
 inline constexpr usize max_memory_areas = 128;
-// Descriptors per process. libwayland duplicates the descriptor of every event
-// source, so a compositor holds two per input device and client connection.
-inline constexpr usize max_process_fds = 64;
 inline constexpr usize max_elf_load_segments = 8;
 
 struct SignalState
@@ -53,7 +52,7 @@ struct Session
 // The system-wide tables of open files. The desktop with one terminal, Settings
 // and the lock screen peaks at 66 descriptions, 24 endpoints and 18 stream
 // buffers; every further client adds a connection, two of each.
-inline constexpr usize max_open_descriptions = 512;
+inline constexpr usize max_open_descriptions = 4096;
 inline constexpr u16 invalid_description = 0xffffu;
 
 inline constexpr usize max_unix_endpoints = 128;
@@ -95,12 +94,15 @@ struct UnixSocketReadiness
     u16 incoming{invalid_description}, outgoing{invalid_description};
 };
 
+struct OpenFileDescription;
+
 struct FileDescriptor
 {
     bool used{false};
-    u64 reservation{0}; // Private receive admission; zero is an available or published slot.
     bool close_on_exec{false};
     u16 description{invalid_description};
+    OpenFileDescription* open{}; // The installed reference keeps this page alive.
+    u64 reservation{0};
     u64 installation{0}; // Shared scheduler token; close/reinstall never inherits authority.
 };
 
@@ -166,6 +168,7 @@ private:
 struct OpenFileDescription
 {
     bool used{false};
+    u16 slot_id{invalid_description};
     u64 reservation{0}; // Unpublished canonical description, owned by one prepared operation.
     bool readable{false};
     bool writable{false};
@@ -235,39 +238,209 @@ struct ResourceDrainReport
     bool first_failed_cwd{}, active{};
 };
 
+class FilesLock;
+
+#if defined(OK_HOSTED_LOCK_MODEL)
+struct LookupCounts
+{
+    usize slots{}, leaves{}, descriptions{};
+};
+
+inline thread_local LookupCounts lookup_counts;
+#endif
+
 class FileDescriptorTable final
 {
+    // Stdio and early boot operations precede native frame activation.
+    static constexpr usize local = 8;
+    static constexpr usize width = 128;
+    static constexpr usize words = (max_process_fds + 31) / 32;
+    static_assert(words <= 32);
+    using Map = std::array<u32, words>;
+    using Leaf = std::array<FileDescriptor, width>;
+
+    struct Page
+    {
+        std::atomic<Leaf*> entries{};
+        FilePages* pool{};
+    };
+
+    std::array<FileDescriptor, local> small_{};
+    std::array<Page, (max_process_fds - local + width - 1) / width> pages_{};
+    Map used_{}, reserved_{}, exec_{};
+    u32 occupied_words_{}, exec_words_{}, full_words_{};
+    usize count_{};
+
+    static void set(u32& word, u32 bit, bool on)
+    {
+        if (on)
+        {
+            word |= bit;
+        }
+        else
+        {
+            word &= ~bit;
+        }
+    }
+
+    template <class Bits>
+    static i32 next(i32 start, i32 limit, u32 summary, Bits bits)
+    {
+        if (start < 0 || start >= limit || start >= static_cast<i32>(max_process_fds))
+        {
+            return -1;
+        }
+        auto candidates = summary & (~u32{0} << (start / 32));
+        while (candidates)
+        {
+            const auto word = lowest_bit(candidates);
+            if (word >= static_cast<i32>(words))
+            {
+                break;
+            }
+            auto mask = bits(word);
+            if (word == start / 32)
+            {
+                mask &= ~u32{0} << (start % 32);
+            }
+            if (mask)
+            {
+                const i32 fd = word * 32 + lowest_bit(mask);
+                return fd < limit && fd < static_cast<i32>(max_process_fds) ? fd : -1;
+            }
+            candidates &= candidates - 1;
+        }
+        return -1;
+    }
+
 public:
     using FdLike = i32;
-    // Legacy metadata helpers cannot release or copy scheduler-owned descriptions.
+    FileDescriptorTable() = default;
+    FileDescriptorTable(const FileDescriptorTable&) = delete;
+    FileDescriptorTable& operator=(const FileDescriptorTable&) = delete;
+
+    FileDescriptorTable(FileDescriptorTable&& other) noexcept
+    {
+        *this = std::move(other);
+    }
+
+    FileDescriptorTable& operator=(FileDescriptorTable&& other) noexcept;
+
+    ~FileDescriptorTable()
+    {
+        clear();
+    }
+
+    // Only after all users of the table have quiesced.
+    void clear();
+    Status ensure(i32 fd, FilePages* pool, FilesLock* lock = nullptr);
     Status open_slot(FdLike fd);
     Status close_slot(FdLike fd);
     Status clone_from(const FileDescriptorTable& source);
     [[nodiscard]] bool contains(FdLike fd) const;
-    [[nodiscard]] usize open_count() const;
 
-    [[nodiscard]] FileDescriptor* entry(FdLike fd)
+    [[nodiscard]] usize open_count() const
     {
-        return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
+        return count_;
     }
 
-    [[nodiscard]] const FileDescriptor* entry(FdLike fd) const
+    [[nodiscard]] FileDescriptor* entry(i32 fd)
     {
-        return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
+#if defined(OK_HOSTED_LOCK_MODEL)
+        ++lookup_counts.slots;
+#endif
+        const auto n = static_cast<usize>(fd);
+        if (n < local)
+        {
+            return &small_[n];
+        }
+        if (n >= max_process_fds)
+        {
+            return nullptr;
+        }
+#if defined(OK_HOSTED_LOCK_MODEL)
+        ++lookup_counts.leaves;
+#endif
+        auto* page = pages_[(n - local) / width].entries.load(std::memory_order_acquire);
+        return page ? &(*page)[(n - local) % width] : nullptr;
     }
 
-    [[nodiscard]] auto& entries()
+    [[nodiscard]] const FileDescriptor* entry(i32 fd) const
     {
-        return entries_;
+        return const_cast<FileDescriptorTable&>(*this).entry(fd);
     }
 
-    [[nodiscard]] const auto& entries() const
+    // Under files, or for a private snapshot. The slot and all maps change together.
+    void assign(i32 fd, FileDescriptor value)
     {
-        return entries_;
+        const auto word = fd / 32;
+        const auto bit = 1u << (fd % 32);
+        count_ -= !!(used_[word] & bit);
+        count_ += value.used;
+        *entry(fd) = value;
+        set(used_[word], bit, value.used);
+        set(reserved_[word], bit, value.reservation != 0);
+        set(exec_[word], bit, value.used && value.close_on_exec);
+        set(occupied_words_, 1u << word, used_[word] != 0);
+        set(exec_words_, 1u << word, exec_[word] != 0);
+        set(full_words_, 1u << word, (used_[word] | reserved_[word]) == ~u32{0});
     }
 
-private:
-    std::array<FileDescriptor, max_process_fds> entries_{};
+    [[nodiscard]] i32 lowest_free(i32 start, i32 limit) const
+    {
+        return next(start, limit, ~full_words_, [&](usize word) { return ~(used_[word] | reserved_[word]); });
+    }
+
+    [[nodiscard]] i32 next_open(i32 start, bool exec = false) const
+    {
+        return next(
+            start,
+            max_process_fds,
+            exec ? exec_words_ : occupied_words_,
+            [&](usize word) { return exec ? exec_[word] : used_[word]; }
+        );
+    }
+
+    [[nodiscard]] i32 missing_leaf(const FileDescriptorTable& source) const
+    {
+        for (usize start = local; start < max_process_fds; start += width)
+        {
+            if (!entry(start))
+            {
+                const auto fd = source.next_open(start);
+                if (fd < 0)
+                {
+                    break;
+                }
+                if (static_cast<usize>(fd) < start + width)
+                {
+                    return fd;
+                }
+            }
+        }
+        return -1;
+    }
+
+    [[nodiscard]] bool has_reservations() const
+    {
+        for (auto word : reserved_)
+        {
+            if (word)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <class Visitor>
+    void visit(Visitor&& visit) const
+    {
+        for (i32 fd = next_open(0); fd >= 0; fd = next_open(fd + 1))
+        {
+            visit(fd, *entry(fd));
+        }
+    }
 };
 
 class MemoryMap final
