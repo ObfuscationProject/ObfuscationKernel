@@ -39,6 +39,8 @@
  * only that connection's answer. A failed scene copy requests a new scene
  * without restoring damage. Only a complete, current answer lifts a cover.
  *
+ * Serials skip zero. For CONFIGURE, an older nonzero serial is within
+ * the preceding half of the uint32_t range. Match other tokens exactly.
  * Press serials are local to the desktop. A request that takes the
  * user's attention needs the serial of the newest one, which only the program
  * that received it may use. Switching desktops ends that permission.

@@ -75,6 +75,11 @@ bool valid_type(const char (&source)[OK_WINDOW_TYPE_CAPACITY])
     return size && size < OK_WINDOW_TYPE_CAPACITY && !source[size] && source[size - 1] != ' ' && source[0] != ';';
 }
 
+constexpr u32 next_serial(u32 serial)
+{
+    return serial == ~u32{0} ? 1 : serial + 1;
+}
+
 bool edge(u32 value)
 {
     return value != 0 && value <= OK_WINDOW_MAX_EDGE;
@@ -1284,7 +1289,7 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     if (request.fields & OK_WINDOW_SET_TITLE)
     {
         take_text(request.title, window->title);
-        ++window->title_serial;
+        window->title_serial = next_serial(window->title_serial);
     }
     if (request.fields & OK_WINDOW_SET_CURSOR)
     {
@@ -1571,7 +1576,8 @@ Status Service::present(Connection& connection, const ok_window_present& request
         return Status::invalid_argument("set the layer first");
     }
     auto& buffer = *selected;
-    if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved) || request.serial > window->serial)
+    if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved)
+        || (request.serial && window->serial - request.serial >= (1U << 31)))
     {
         return Status::invalid_argument("present record");
     }
@@ -1886,7 +1892,7 @@ Status Service::take_scene(
         }
         composing_ = window;
     }
-    scene_ = {scene_.serial == ~u32{0} ? 1 : scene_.serial + 1, ScenePhase::copying};
+    scene_ = {next_serial(scene_.serial), ScenePhase::copying};
     // All displays must confirm the same snapshot.
     uncovered_ = exposed_;
     compositor_->scene_unread = false;
@@ -2417,10 +2423,34 @@ void Service::press(u32 code, u32 milliseconds, u32 devices)
     {
         return;
     }
-    if (!++desktop->input_serial)
+    if (desktop->input_serial == ~u32{0})
     {
-        ++desktop->input_serial;
+        // No permission or first-presentation privilege crosses a full turn.
+        for (auto* at = connections_; at; at = at->next)
+        {
+            if (at->desktop == desktop)
+            {
+                at->last_serial = 0;
+            }
+        }
+        for (auto* at : desktop->index->slots)
+        {
+            if (at)
+            {
+                at->born = 0;
+            }
+        }
     }
+    bool held;
+    do
+    {
+        desktop->input_serial = next_serial(desktop->input_serial);
+        held = false;
+        for (const auto& down : pressed_)
+        {
+            held |= down.code && down.desktop == shown_ && down.serial == desktop->input_serial;
+        }
+    } while (held);
     *slot = {code, devices, 0, shown_, desktop->input_serial};
     desktop->caps_lock ^= code == key_caps_lock;
     desktop->num_lock ^= code == key_num_lock;
@@ -3019,7 +3049,7 @@ Status Service::prepare_clipboard(
         return Status::permission("not the user's newest press");
     }
     const u32 current = connection.desktop->clipboard_item;
-    request.item = current == ~u32{0} ? 1 : current + 1;
+    request.item = next_serial(current);
     return Status::success();
 }
 
@@ -3043,6 +3073,16 @@ Status Service::set_clipboard(
     if (desktop.clipboard)
     {
         drop_buffer(*desktop.clipboard, retired);
+    }
+    if (desktop.clipboard_item == ~u32{0})
+    {
+        for (auto* at = connections_; at; at = at->next)
+        {
+            if (at->desktop == &desktop)
+            {
+                at->clipboard_item = 0;
+            }
+        }
     }
     desktop.clipboard = record;
     desktop.clipboard_length = request.length;
@@ -3984,7 +4024,7 @@ void Service::configure(Window& window, u32 width, u32 height)
     }
     window.width = width;
     window.height = height;
-    ++window.serial;
+    window.serial = next_serial(window.serial);
     window.configure_unread = true;
     notify(*window.connection);
 }

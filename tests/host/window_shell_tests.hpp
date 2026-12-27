@@ -1089,6 +1089,37 @@ void stale_popup()
     desk.finish_typing();
 }
 
+void serial_wrap()
+{
+    Desk desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    const auto id = desk.shown(p, 100, 100);
+    auto& w = *p.windows;
+    w.serial = w.title_serial = ~u32{0};
+    auto update = sized<ok_window_set>();
+    update.window = id;
+    update.fields = OK_WINDOW_SET_TITLE;
+    update.title[0] = 'X';
+    CHECK(s.set_window(p, update) && w.title_serial == 1);
+    auto present = show(id, desk.buffer(p, picture(id)).value().buffer);
+    present.serial = 1;
+    CHECK(code(s.present(p, present)) == StatusCode::invalid_argument);
+    CHECK(s.resize(id, 120, 80) && w.serial == 1);
+    present.serial = 1U + (1U << 31);
+    CHECK(!s.present(p, present));
+    present.serial = ~u32{0};
+    CHECK(s.present(p, present));
+    p.desktop->input_serial = 0;
+    desk.press(30);
+    const auto held = p.last_serial;
+    p.desktop->input_serial = ~u32{0};
+    desk.other.last_serial = 2;
+    desk.press(31);
+    CHECK(held == 1 && p.last_serial == 2 && !desk.other.last_serial);
+    desk.finish();
+}
+
 void terminal_frames()
 {
     for (bool engine : {false, true})
@@ -1412,6 +1443,7 @@ void shell_tests()
     exclusive_retirement();
     repeated_notifications();
     short_state_reads();
+    serial_wrap();
     terminal_frames();
     withdraw_pictures();
     stale_popup();

@@ -117,6 +117,29 @@ Ordinary program files without private input retain their usual lifetime.
   cancels the slot and charge.
 - **No log line** carries a title or an application id.
 
+## Names and lifetimes
+
+Use complete native-endian identifiers. Zero means absent unless specified.
+Never infer order from the magnitude of an identifier. Serials advance
+modulo 2^32, skipping zero. For PRESENT, serial zero answers no configure.
+A nonzero answer is current or older when unsigned current minus answer
+is below 2^31. Discard old state before that half-range expires. Other
+matches use equality within the lifetimes below.
+
+| Name | Scope and retirement |
+| --- | --- |
+| Open file, PID, UID | One connection per open until final release. A descriptor number can be reused on close. PID and UID describe the opening process and user, never proof of a live role. Exec, exit or effective UID change retires authority. |
+| Desktop | System number through END_DESKTOP. Numbers are never recycled before reboot. The greeter is a separate desktop. |
+| Shell generation | Nonzero 64-bit counter per desktop, valid for one shell connection. Never wraps. Use the desktop and generation together. |
+| Window, task cursor | System window number valid from publication to destruction, including destruction by an ancestor or teardown. Numbers can recur after wrap. The low byte is a slot, never a handle. Enumeration cursors belong to one walk, restart at zero after changes. |
+| Field | Nonzero system-wide 64-bit generation for one activation, never reused. Bind to the window and authenticated peers. A reset ends it, earlier ordered decisions retain their original tag. |
+| Press | Desktop serial for one physical press through release or cancellation, shared with its offer, decision, repeat stop, dispatch and associated outside dismissal. Only the latest delivered press grants attention, until another press, sync loss or desktop switch. Match the field as well for composition. |
+| Configure, token | Per window. CONFIGURE supersedes the previous geometry. The caller's nonzero reposition token belongs to one outstanding popup request until its reply or termination. |
+| Title, clipboard item | Title revision per window, zero until first change. Clipboard revision per desktop, including clear. Requery on change. Neither a serial nor a timestamp is a permanent cache key. |
+| Buffer, picture, offset | Buffer number local to a connection until detachment. System picture number held through the final buffer reference, including mappings. Map only the exact offset in the corresponding descriptor. Existing mappings keep the old object alive, but a delayed first compositor map can fail after destruction. |
+| Scene | System serial for the compositor's latest capture. Use a successfully delivered scene for display PRESENT and its FRAME_DONE. A new capture, completion or lease loss ends that use. Display flip sequences belong to the display interface. |
+| Output, time | Single output zero, scale one. Input device codes are not press identities. Milliseconds wrap modulo 2^32, including zero. Compare elapsed intervals by unsigned subtraction. Activity uses monotonic nanoseconds. |
+
 ## Input
 
 The compositor's connection is the holder of the seat lease. While it is
