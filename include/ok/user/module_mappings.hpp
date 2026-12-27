@@ -390,6 +390,46 @@ public:
         return last;
     }
 
+    // A step of a first fit: from `begin` on, the place after the areas that leave
+    // less than `size` bytes before or between them. `begin` itself when none is
+    // in the way, otherwise ask again from the answer. Slots are in no order, so
+    // one pass sorts the nearest few: a dense run of n areas takes about n / 32
+    // passes and not one for each area.
+    [[nodiscard]] uptr past(const void* owner, uptr begin, usize size) const
+    {
+        struct Extent
+        {
+            uptr begin;
+            uptr end;
+        };
+
+        std::array<Extent, 32> nearest;
+        usize count = 0;
+        {
+            const Guard guard(lock_);
+            for (usize slot = 0; next_locked(slot, owner); ++slot)
+            {
+                const auto& area = at(slot);
+                if (!area.used || area.end() <= begin
+                    || (count == nearest.size() && area.begin > nearest[count - 1].begin))
+                {
+                    continue;
+                }
+                usize to = count < nearest.size() ? count++ : count - 1;
+                for (; to && nearest[to - 1].begin > area.begin; --to)
+                {
+                    nearest[to] = nearest[to - 1];
+                }
+                nearest[to] = {area.begin, area.end()};
+            }
+        }
+        for (usize i = 0; i < count && (nearest[i].begin <= begin || nearest[i].begin - begin < size); ++i)
+        {
+            begin = nearest[i].end;
+        }
+        return begin;
+    }
+
     // Count whole areas' pages and check permanent restrictions before staging changes.
     Result<usize> admit_protection(const void* owner, uptr begin, uptr end, u8 flags) const
     {

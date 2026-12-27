@@ -1236,10 +1236,9 @@ uptr first_fit(const sched::ProcessResources& resources, usize size)
                 break;
             }
         }
-        if (const auto area_end = module_mappings.occupied(&resources, address, address + size);
-            area_end && *area_end > next)
+        if (const uptr past = module_mappings.past(&resources, address, size); past > address && past > next)
         {
-            next = *area_end;
+            next = past;
         }
         if (address < resources.stack_end && address + size > stack_floor(resources) - stack_gap
             && resources.stack_end > next)

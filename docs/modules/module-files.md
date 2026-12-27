@@ -429,7 +429,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   personality may ask `PROT_EXEC` (not with `PROT_WRITE`). The module's
   `mmap` runs with no table lock held; then the kernel places an area
   (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
-  record and no other area occupies, or the `MAP_FIXED` range after an
+  record and no other area occupies (`past` sorts the 32 nearest areas in each
+  pass, since slots have no order), or the `MAP_FIXED` range after an
   unmap of what was there, under one hold of `mm`. The new area's slot is
   taken before the unmap (`reserve`, `fill`): a few spare slots serve a
   replacement in a full table while a fault keeps the old area's slot.
