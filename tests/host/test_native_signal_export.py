@@ -700,7 +700,7 @@ class NativeSignalProfile(unittest.TestCase):
                     export_sdk.validate_native_process_jobs_profile(headers)
             uapi.write_text(UAPI_HEADER)
             for name, old, new in (("ok/syscall/syscall.hpp", "job_fork = 1038", "job_fork = 1040"),
-                                   ("ok/user/native_process_jobs_profile.hpp", "depth = 8", "depth = 9")):
+                                   ("ok/user/native_process_jobs_profile.hpp", "depth = 1", "depth = 2")):
                 path = headers / name
                 source = path.read_text()
                 path.write_text(source.replace(old, new))

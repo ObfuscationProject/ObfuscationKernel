@@ -4,10 +4,10 @@
 
 namespace ok::sched
 {
-// Zero means no enclosing job. A live member holds its whole ancestor chain.
+// Zero means no job.
 using JobId = u16;
-inline constexpr usize max_process_jobs = 512;
-inline constexpr usize max_job_depth = 8;
+inline constexpr usize max_process_jobs = 64;
+inline constexpr usize max_job_depth = 1;
 inline constexpr usize job_signal_budget = 8;
 inline constexpr u8 job_kill = 9;
 
@@ -23,36 +23,21 @@ struct JobStatus
 // Only the idle hint is sampled without it.
 class ProcessJobs
 {
-    struct Members
+    struct Links
     {
-        std::array<u32, max_processes / 32> words{};
-        u32 summary{};
-
-        void set(usize slot, bool present)
-        {
-            const auto i = slot / 32;
-            const auto bit = u32{1} << (slot % 32);
-            words[i] = present ? words[i] | bit : words[i] & ~bit;
-            summary = words[i] ? summary | (u32{1} << i) : summary & ~(u32{1} << i);
-        }
-
-        usize first() const
-        {
-            const auto i = *SlotIndices{summary};
-            return i * 32 + *SlotIndices{words[i]};
-        }
+        u16 previous, next;
     };
 
     struct Job
     {
-        Members members{}, targets{};
         ProcessId owner{};
-        JobId parent{};
+        u16 head{invalid_process_slot}, cursor{invalid_process_slot};
         u16 live{};
-        u8 depth{}, signal{};
-        bool sealed{}, kill_on_close{}, bound{};
+        u8 signal{};
+        bool kill_on_close{}, bound{};
     };
 
+    std::array<Links, max_processes> links_{};
     std::array<Job, max_process_jobs> jobs_{};
     TaskBits<max_process_jobs> occupied_{}, ready_{};
     usize cursor_{};
@@ -66,13 +51,23 @@ class ProcessJobs
         }
     }
 
+    void advance(usize index)
+    {
+        auto& cursor = jobs_[index].cursor;
+        cursor = links_[cursor].next;
+        if (cursor == invalid_process_slot)
+        {
+            ready_.set(index, false);
+        }
+    }
+
     void post(JobId id, u8 signal)
     {
         auto& job = jobs_[id - 1];
-        job.sealed = signal == job_kill;
         job.signal = signal;
-        job.targets = job.members;
-        ready_.set(id - 1, job.targets.summary != 0);
+        // Later births go ahead of the cursor and miss this broadcast.
+        job.cursor = job.head;
+        ready_.set(id - 1, job.live != 0);
     }
 
 public:
@@ -82,85 +77,75 @@ public:
         u8 signal;
     };
 
-    Result<JobId> create(ProcessId owner, JobId parent, bool kill_on_close)
+    Result<JobId> create(ProcessId owner, bool kill_on_close)
     {
-        const usize depth = parent ? jobs_[parent - 1].depth : 0;
-        if (depth >= max_job_depth)
-        {
-            return Status::would_block("job nesting limit reached");
-        }
         const auto index = occupied_.next_free(0);
         if (!index)
         {
             return Status::would_block("job table full");
         }
         occupied_.reserve(*index, true);
-        jobs_[*index] =
-            Job{.owner = owner,
-                .parent = parent,
-                .depth = static_cast<u8>(depth + 1),
-                .kill_on_close = kill_on_close,
-                .bound = true};
+        jobs_[*index] = Job{.owner = owner, .kill_on_close = kill_on_close, .bound = true};
         return static_cast<JobId>(*index + 1);
     }
 
     // Validate before the fallible child link, then attach before the runnable publication.
     Status admit(ProcessId owner, JobId inherited, JobId selected) const
     {
-        if (selected && (jobs_[selected - 1].owner != owner || jobs_[selected - 1].parent != inherited))
+        if (selected && (inherited || jobs_[selected - 1].owner != owner))
         {
             return Status::bad_descriptor("job belongs to another creator");
         }
-        for (auto id = selected ? selected : inherited; id; id = jobs_[id - 1].parent)
+        const auto id = selected ? selected : inherited;
+        if (id && jobs_[id - 1].signal == job_kill)
         {
-            if (jobs_[id - 1].sealed)
-            {
-                return Status::denied("job has been killed");
-            }
+            return Status::denied("job has been killed");
         }
         return {};
     }
 
-    void attach(JobId id, usize slot)
+    void attach(JobId id, u16 slot)
     {
-        for (; id; id = jobs_[id - 1].parent)
+        auto& job = jobs_[id - 1];
+        links_[slot] = {invalid_process_slot, job.head};
+        if (job.head != invalid_process_slot)
         {
-            auto& job = jobs_[id - 1];
-            job.members.set(slot, true);
-            ++job.live;
+            links_[job.head].previous = slot;
         }
+        job.head = slot;
+        ++job.live;
     }
 
-    template <typename Empty>
-    void depart(JobId id, usize slot, Empty empty)
+    // Returns true on the transition to empty.
+    [[nodiscard]] bool depart(JobId id, u16 slot)
     {
-        while (id)
+        auto& job = jobs_[id - 1];
+        const auto [previous, next] = links_[slot];
+        if (job.cursor == slot)
         {
-            auto& job = jobs_[id - 1];
-            const auto parent = job.parent;
-            job.members.set(slot, false);
-            if (job.targets.summary)
-            {
-                // Never deliver an old snapshot to the next occupant of a slot.
-                job.targets.set(slot, false);
-                if (!job.targets.summary)
-                {
-                    ready_.set(id - 1, false);
-                }
-            }
-            if (!--job.live)
-            {
-                empty(id);
-                reclaim(id);
-            }
-            id = parent;
+            advance(id - 1);
         }
+        if (previous == invalid_process_slot)
+        {
+            job.head = next;
+        }
+        else
+        {
+            links_[previous].next = next;
+        }
+        if (next != invalid_process_slot)
+        {
+            links_[next].previous = previous;
+        }
+        --job.live;
+        reclaim(id);
+        return !job.live;
     }
 
     JobStatus status(JobId id) const
     {
         const auto& job = jobs_[id - 1];
-        return {job.live, job.sealed, job.kill_on_close, job.targets.summary != 0};
+        return {job.live, job.signal == job_kill, job.kill_on_close, job.cursor != invalid_process_slot};
     }
 
     Status signal(ProcessId owner, JobId id, u32 signal)
@@ -174,11 +159,11 @@ public:
             return Status::invalid_argument("expected a standard signal");
         }
         auto& job = jobs_[id - 1];
-        if (job.sealed)
+        if (job.signal == job_kill)
         {
             return signal == job_kill ? Status{} : Status::denied("job has been killed");
         }
-        if (signal != job_kill && job.targets.summary)
+        if (signal != job_kill && job.cursor != invalid_process_slot)
         {
             return Status::busy("another job signal is in progress");
         }
@@ -191,7 +176,7 @@ public:
     {
         auto& job = jobs_[id - 1];
         job.owner = 0;
-        if (job.kill_on_close && !job.sealed)
+        if (job.kill_on_close && job.signal != job_kill)
         {
             post(id, job_kill);
         }
@@ -223,12 +208,8 @@ public:
         const usize index = *available;
         cursor_ = index + 1;
         auto& job = jobs_[index];
-        const auto slot = job.targets.first();
-        job.targets.set(slot, false);
-        if (!job.targets.summary)
-        {
-            ready_.set(index, false);
-        }
+        const auto slot = job.cursor;
+        advance(index);
         return Delivery{slot, job.signal};
     }
 };

@@ -15,52 +15,60 @@ TaskTableLock table;
 
 void capacity()
 {
+    static_assert(max_process_jobs == 64 && max_job_depth == 1);
+    static_assert(sizeof(ProcessJobs) <= 6 * 1024);
     std::array<JobId, max_process_jobs> ids{};
     for (auto& id : ids)
     {
-        auto result = jobs.create(1, 0, false);
+        auto result = jobs.create(1, false);
         assert(result);
         id = result.value();
     }
-    assert(!jobs.create(1, 0, false));
+    assert(!jobs.create(1, false));
     for (auto id : ids)
     {
         jobs.close(id);
         jobs.unbind(id);
     }
-    JobId parent{};
-    for (usize i = 0; i < max_job_depth; ++i)
+}
+
+void snapshot()
+{
+    const auto id = jobs.create(1, false).value();
+    assert(!jobs.admit(2, 0, id) && !jobs.admit(1, id, id));
+    for (u16 slot : {0, 7, 21, 1023})
     {
-        auto result = jobs.create(i + 1, parent, true);
-        assert(result && jobs.admit(i + 1, parent, result.value()));
-        parent = ids[i] = result.value();
-        jobs.attach(parent, i);
+        jobs.attach(id, slot);
     }
-    assert(!jobs.create(9, parent, false));
-    assert(!jobs.admit(1, 0, parent));
-    assert(!jobs.admit(2, 0, ids[0]));
-    jobs.close(ids[0]);
-    assert(!jobs.admit(10, parent, 0));
-    for (usize i = 0; i < max_job_depth; ++i)
+    assert(jobs.signal(1, id, 1));
+    assert(jobs.take()->slot == 1023);
+    // Reuse both the cursor and the tail while the snapshot is active.
+    assert(!jobs.depart(id, 21));
+    jobs.attach(id, 21);
+    assert(!jobs.depart(id, 0));
+    jobs.attach(id, 0);
+    assert(jobs.take()->slot == 7 && !jobs.pending() && !jobs.status(id).sending);
+    assert(jobs.signal(1, id, 15));
+    for (u16 slot : {0, 21, 1023})
     {
-        const auto target = jobs.take();
-        assert(target && target->slot == i && target->signal == job_kill);
-        jobs.depart(ids[i], i, [](JobId) {});
-        jobs.close(ids[i]);
-        jobs.unbind(ids[i]);
+        assert(!jobs.depart(id, slot) && jobs.pending());
     }
-    assert(!jobs.pending());
+    jobs.attach(id, 0);
+    assert(!jobs.depart(id, 7) && !jobs.pending() && !jobs.status(id).sending);
+    assert(jobs.depart(id, 0));
+    jobs.close(id);
+    jobs.unbind(id);
 }
 
 void pressure()
 {
-    auto id = jobs.create(1, 0, true).value();
+    auto id = jobs.create(1, true).value();
     for (usize i = 0; i < 1000; ++i)
     {
         jobs.attach(id, i);
     }
     assert(jobs.signal(1, id, 15) && !jobs.signal(1, id, 1));
-    jobs.depart(id, 9, [](JobId) { std::abort(); });
+    assert(!jobs.depart(id, 9));
     jobs.attach(id, 9);
     usize sent = 0;
     while (auto target = jobs.take())
@@ -77,8 +85,8 @@ void pressure()
     {
         assert(!jobs.admit(2, id, 0));
         const auto target = jobs.take();
-        assert(target && target->slot == i && target->signal == job_kill);
-        jobs.depart(id, i, [&](JobId name) { empty += name == id; });
+        assert(target && target->signal == job_kill);
+        empty += jobs.depart(id, target->slot);
     }
     assert(!jobs.pending() && empty == 1);
 }
@@ -96,7 +104,7 @@ void concurrent_publication()
             {
                 if (cpu == 1)
                 {
-                    id = jobs.create(1, 0, true).value();
+                    id = jobs.create(1, true).value();
                     jobs.attach(id, 0);
                     admitted = 1;
                 }
@@ -128,7 +136,7 @@ void concurrent_publication()
                     {
                         assert(admitted && target->signal == job_kill);
                         --admitted;
-                        jobs.depart(id, target->slot, [](JobId) {});
+                        assert(jobs.depart(id, target->slot) == !admitted);
                     }
                     assert(!admitted);
                     jobs.close(id);
@@ -144,7 +152,8 @@ void concurrent_publication()
 int main()
 {
     capacity();
+    snapshot();
     pressure();
     concurrent_publication();
-    std::puts("PASS process jobs: capacity, snapshots, nesting, 10000 four-CPU publication races (host model)");
+    std::puts("PASS process jobs: capacity, flat snapshots, slot reuse, 10000 four-CPU publication races (host model)");
 }

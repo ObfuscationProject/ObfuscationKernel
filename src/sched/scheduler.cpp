@@ -2792,9 +2792,10 @@ Status SchedulerState::activate_thread(ProcessId pid, ThreadId tid, smp::CpuId c
 Result<i32> SchedulerState::create_job(ProcessId pid, bool kill_on_close)
 {
     auto* creator = find(pid);
-    if (!creator || creator->execution() != ProcessExecution::user_process)
+    if (!creator || creator->execution() != ProcessExecution::user_process || creator->process_job_
+        || !user::is_system_uid(creator->credential_word(ProcessControlBlock::CredentialWord::euid)))
     {
-        return Status::denied("job needs a user process");
+        return Status::denied("job creation requires a system account outside a job");
     }
     auto slot = prepare_descriptor(pid);
     if (!slot)
@@ -2804,7 +2805,7 @@ Result<i32> SchedulerState::create_job(ProcessId pid, bool kill_on_close)
     JobId id{};
     {
         const TableHold table{task_table_};
-        auto result = process_jobs_.create(pid, creator->process_job_, kill_on_close);
+        auto result = process_jobs_.create(pid, kill_on_close);
         if (!result)
         {
             return result.status();
@@ -2871,25 +2872,17 @@ void SchedulerState::release_job_control(JobId id)
 void SchedulerState::leave_process_job(ProcessControlBlock& process)
 {
     OwedWakeBatch owed{owed_wakes_};
-    std::array<JobId, max_job_depth> empty{};
-    usize count{};
+    const auto id = process.process_job_;
     {
         const TableHold table{task_table_};
-        process_jobs_.depart(
-            process.process_job_,
-            process.process_slot(),
-            [&](JobId id)
-            {
-                owed.owe(static_cast<u8>(ThreadWaitReason::job_empty), id);
-                empty[count++] = id;
-            }
-        );
         process.process_job_ = 0;
+        if (!process_jobs_.depart(id, process.process_slot()))
+        {
+            return;
+        }
+        owed.owe(static_cast<u8>(ThreadWaitReason::job_empty), id);
     }
-    for (usize i = 0; i < count; ++i)
-    {
-        wake_waiters(ThreadWaitReason::job_empty, empty[i]);
-    }
+    wake_waiters(ThreadWaitReason::job_empty, id);
 }
 
 std::optional<SchedulerState::JobDelivery> SchedulerState::take_job_signal()

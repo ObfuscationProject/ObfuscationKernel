@@ -36,6 +36,15 @@ void failures()
 {
     auto& resources = scheduler.find(owner)->resources();
     const auto before = scheduler.open_tables_usage().descriptions.used;
+    auto& creator = *scheduler.find(owner);
+    creator.set_credentials({.uid = 0, .euid = user::default_user_uid});
+    assert(scheduler.create_job(owner, true).status().code() == StatusCode::denied);
+    assert(!resources.prepared_descriptor_operations && scheduler.open_tables_usage().descriptions.used == before);
+    creator.set_credentials({.uid = user::default_user_uid, .euid = user::default_user_uid - 1});
+    auto service = scheduler.create_job(owner, false);
+    assert(service && scheduler.close_descriptor(resources, service.value()));
+    creator.set_credentials(user::root_credentials());
+
     auto& limit = resources.limits.open_files.current;
     const auto saved = limit;
     limit = 0;
@@ -92,14 +101,13 @@ void lifetime()
     auto& other = scheduler.find(leader)->resources();
     assert(!scheduler.install_descriptor(other, fd, pin.id()));
     assert(!scheduler.signal_job(leader, fd, 9));
-    auto sub = scheduler.create_job(leader, false).value();
-    auto nested = spawn(leader, sub);
-    auto descendant = scheduler.fork_process(nested).value();
+    assert(scheduler.create_job(leader, false).status().code() == StatusCode::denied);
+    auto child = scheduler.fork_process(leader).value();
+    auto descendant = scheduler.fork_process(child).value();
     assert(scheduler.job_status(owner, fd).value().live == 3);
-    assert(scheduler.job_status(leader, sub).value().live == 2);
-    assert(scheduler.create_session(nested));
+    assert(scheduler.create_session(child));
     assert(scheduler.set_process_group(descendant, 0, 0));
-    assert(scheduler.replace_image(nested, context, {}));
+    assert(scheduler.replace_image(child, context, {}));
     retire(leader);
     assert(scheduler.stop_process(descendant, 19));
     assert(scheduler.job_status(owner, fd).value().live == 2);
@@ -108,19 +116,19 @@ void lifetime()
     assert(scheduler.close_descriptor(resources, fd));
     assert(!scheduler.job_work_pending());
     assert(scheduler.install_descriptor(resources, 44, 1));
-    assert(scheduler.job_work_pending() && !scheduler.fork_process(nested));
+    assert(scheduler.job_work_pending() && !scheduler.fork_process(child));
     assert(!scheduler.install_descriptor(resources, fd, pin.id()));
     assert(scheduler.job_status(*pin.get()).sealed);
     assert(scheduler.close_descriptor(resources, 44));
     usize killed{};
     while (auto next = scheduler.take_job_signal())
     {
-        assert(next->signal == 9 && (next->pid == descendant || next->pid == nested));
+        assert(next->signal == 9 && (next->pid == descendant || next->pid == child));
         assert(scheduler.terminate_process(next->pid, next->signal));
         ++killed;
     }
     assert(killed == 2 && !scheduler.job_status(*pin.get()).live);
-    assert(scheduler.reap_process(descendant) && scheduler.reap_process(nested));
+    assert(scheduler.reap_process(descendant) && scheduler.reap_process(child));
     assert(pin.reset());
 
     // An old launch pin cannot reuse the number of a newly opened job.

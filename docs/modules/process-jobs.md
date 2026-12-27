@@ -3,7 +3,9 @@
 A job owns the lifetime of the process trees launched through one control
 descriptor. Login policy stays in the session service. A job is independent
 of the POSIX session, process group, credentials and controlling terminal.
-The creator remains outside the new job.
+Only a native process outside any job with a system effective UID
+(`is_system_uid`, currently below 1000) can create one. The creator stays
+outside. A process belongs to at most one job.
 
 ## Interface
 
@@ -20,7 +22,7 @@ on fork or exec.
 | `OK_SYS_JOB_QUERY` (1040) | `fd, struct ok_job_info *out, sizeof(*out)` | Zero after copying the snapshot |
 
 The eight-byte record contains two native-endian `uint32_t` fields in order.
-`live` counts processes including descendants in nested jobs. A stopped or
+`live` counts processes including all descendants. A stopped or
 exiting process counts until zombie publication. A zombie never counts,
 regardless of when its parent collects it. `flags` combines
 `OK_JOB_KILL_ON_CLOSE` (1), `OK_JOB_SEALED` (2, this job accepted SIGKILL)
@@ -41,13 +43,13 @@ and `OK_SIGCONT` for job-wide stops and resumes. Generation uses kernel
 sender semantics, normal dispositions and recipient numbering. A concurrent
 ordinary broadcast can return EBUSY until dispatch finishes. A later fork
 inherits membership but no earlier ordinary signal. SIGKILL always supersedes
-pending dispatch, closes admission throughout the subtree and is idempotent.
+pending dispatch, closes admission to the job and is idempotent.
 It cannot be caught or blocked. Wait for zero live members before cleanup.
 
 Wrong descriptors give EBADF. Invalid flags, reserved words, signal numbers
-or record sizes give EINVAL. Bad output memory gives EFAULT. A sealed
-ancestor refuses publication with EACCES. Creation can return EMFILE,
-ENFILE or EAGAIN (job table or nesting limit). Normal fork resource errors
+or record sizes give EINVAL. Bad output memory gives EFAULT. Creation by a member or
+ordinary account and publication into a sealed job fail with EACCES.
+Creation can return EMFILE, ENFILE or EAGAIN (job table full). Normal fork resource errors
 also apply. A failed launch publishes neither child nor membership. If poll
 cannot allocate a wait, retain the fd and retry or query the count directly.
 
@@ -56,22 +58,20 @@ cannot allocate a wait, retain the fd and retry or query the count directly.
 The creator's threads share control. Duplication within its files table is
 allowed. Fork omits every alias. Exec closes every alias even after dup or
 F_SETFD cleared CLOEXEC. UNIX rights transfer rejects the entire message
-with EINVAL. Credentials and SID never confer control. A creator inside a
-job can launch only into that job or a job directly nested under it. The
-child belongs to every enclosing job. A thread clone shares its process's
-membership. No operation removes a live member. A change of image, thread
+with EINVAL. Credentials and SID never confer control. Ordinary fork
+inherits the parent's job. A thread clone shares its process's membership. No operation removes a live member. A change of image, thread
 leader, parent, SID, PGID, credentials or stop state leaves membership
 intact. The kernel currently has no ptrace implementation.
 
-The scheduler holds 512 job slots with a maximum depth of eight. Each
-contains two 1,024-bit process-slot maps with nonempty-word summaries.
-The PCB holds the innermost job index. Fork checks the chain and publishes
-membership under the task table lock, after all fallible setup and before
-the child becomes visible or runnable. SIGKILL seals and snapshots under
-that same lock. A racing publication either contributes its bit or rolls
-back. A dying member clears its bits in both maps before slot reuse. The
-empty transition wakes a dedicated poll channel for each affected job.
-The wait links first and rechecks readiness before parking.
+The scheduler holds 64 jobs. Each PCB names its job and each process slot
+has one pair of links. Fork checks admission and prepends the member under
+the task table lock, after all fallible setup and before publication. A
+broadcast starts at the current head and advances toward older members.
+Removal advances the cursor if it names the departing member, before the
+slot can be reused. SIGKILL seals and restarts at the head under the same
+lock. A racing fork either joins the snapshot or rolls back. The last
+departure marks the empty channel under the lock and wakes after release.
+Poll links first and rechecks readiness before parking.
 
 The last installed alias is detected under the files lock, including on
 dup replacement, range close, exec and process teardown. With kill on close
@@ -83,7 +83,7 @@ description and all live members are gone.
 
 The native calls run under the kernel lock and signal gate. Files and open
 description locks precede the task table. Signal delivery takes a PID from
-the pending job map under the task table and releases it before operating
+the next member under the task table and releases it before operating
 on the target. Housekeeping rotates among ready jobs and handles at most
 eight targets per pass. Pending work keeps the runtime out of idle and a
 post wakes CPU 0. SIGKILL uses the existing group-exit request and CPU kick,
@@ -93,7 +93,7 @@ fork and exit take no extra job lock or allocation.
 
 ## Coverage
 
-`scripts/test_process_jobs.py` runs slot pressure, snapshots, nesting,
+`scripts/test_process_jobs.py` runs slot pressure, snapshots, slot reuse,
 randomized scheduler transitions and host-thread publication races. It
 also checks the count after each exit in a job of 1,000 stopped processes.
 The native job-control and poll fixtures exercise dispatch, Linux vfork,
