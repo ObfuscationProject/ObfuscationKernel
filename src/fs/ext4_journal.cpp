@@ -2,7 +2,7 @@
 // writer, mount-time journal recovery, block-group accounting with
 // metadata_csum and uninitialised groups, and the orphan list.
 //
-// Transaction protocol (one per operation; see EXT4_DURABLE_WRITER.md):
+// Transaction protocol (one per batch; see EXT4_DURABLE_WRITER.md):
 //   1. data blocks are written to their homes as the operation runs;
 //   2. the journal superblock (s_start = this transaction), descriptor and
 //      payload blocks are written, and needs_recovery is set on the home
@@ -962,9 +962,27 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
 
 Status Ext4FileSystem::journal_reserve(usize blocks)
 {
-    if (transaction_count_ + blocks <= transaction_capacity)
+    if (!durable())
     {
-        return Status::success();
+        return {};
+    }
+    // Leave room for the previous log until the new commit is durable.
+    const auto fits = [&](usize count)
+    {
+        const bool v3 = journal_.csum_v3 || journal_.upgrade;
+        const usize tag = v3 ? 16 : (journal_.wide ? 12 : 8);
+        const usize per = (block_size_ - 12 - (v3 ? 4 : 0) - 16) / tag;
+        return count <= transaction_capacity
+               && 2 * (count + (count + per - 1) / per + 1) <= journal_.last - journal_.first;
+    };
+    if (!fits(blocks))
+    {
+        return Status::overflow("ext4 operation exceeds journal capacity");
+    }
+    if (fits(transaction_count_ + blocks)
+        && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
+    {
+        return {};
     }
     return journal_commit();
 }
@@ -1522,6 +1540,10 @@ Status Ext4FileSystem::sync_free_counts()
     if (le32(s + 12) == blocks && le32(s + 16) == inodes)
     {
         return Status::success();
+    }
+    if (auto status = journal_reserve(1); !status)
+    {
+        return status;
     }
     put_le32(s + 12, blocks);
     put_le32(s + 16, inodes);

@@ -60,6 +60,38 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
 provider gate, never from an allocator callback.
 
+## Durable journal reservations
+
+Under the provider gate each mutation reserves its worst case before its
+first change. A reservation can synchronously checkpoint the earlier batch.
+It fails without staging the operation if even an empty transaction is
+too small. The 96 payload slots include forgotten images until commit.
+The usable JBD2 ring must fit two copies of the payload budget with their
+descriptors and commit records. If the 40 undo slots could run out first,
+the writer checkpoints before starting the step.
+
+The following conservative bounds count filesystem blocks. One allocation
+costs a bitmap and descriptor, with the superblock shared across the step.
+A stale allocation hint can also initialize one extra bitmap and descriptor
+before wrapping. One extent insertion costs at most 14 blocks excluding the
+inode, superblock and hint allowance. That covers four allocations (data
+and three tree blocks) and both sides of three splits. A directory insert
+reserves 53 including the parent inode, superblock, hint, four existing
+htree blocks and up to three new directory blocks with their mappings.
+Inline directory expansion fits the same bound. Nested helpers never start
+a checkpoint inside a namespace change.
+
+| Operation | Payload bound |
+| --- | --- |
+| Read or listing with atime, set times, chmod, change mode, chown, mount free-count correction | 1 each |
+| Write-through write or append | 18 per new mapping, 1 per overwrite |
+| Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
+| First write to an inline file | Add 2 for the conversion allocation |
+| Create file, socket, directory or symlink | 59 including the child inode and optional block |
+| Hard link | 54 |
+| Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
+| Unlink or rmdir | 8 before detached-inode cleanup |
+
 ## Durable allocation and ordered data
 
 Until the first block free in a batch, a clear allocation bit cannot have

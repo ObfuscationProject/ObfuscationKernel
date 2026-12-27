@@ -511,6 +511,20 @@ def main():
     for report in tmp.glob('*ext4_extent_tree*.su'):
         check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    image = tmp / 'reservations.img'
+    mkfs(image, '1024', PROFILES['csum-htree'], '8M')
+    run([app, image, 'reservations'], mode='batched')
+    fsck_clean(image, 'journal reservations')
+    # Shorten the usable ring to 56 payload blocks plus descriptor and commit per half.
+    image = tmp / 'short-log.img'
+    mkfs(image, '1024', BASE, '8M')
+    journal = int(debugfs(image, 'bmap <8> 0'))
+    with image.open('r+b') as disk:
+        disk.seek(journal * 1024 + 16)
+        length = int.from_bytes(disk.read(4), 'big')
+        disk.write((length - 116).to_bytes(4, 'big'))
+    run([app, image, 'short-log'], mode='batched')
+    print('PASS journal pressure and pre-mutation short-log refusal', flush=True)
     image = tmp / 'append.img'
     mkfs(image, '4096', PROFILES['csum-htree'], '8M')
     print(run([app, image, 'append'], mode='batched').stdout.strip(), flush=True)

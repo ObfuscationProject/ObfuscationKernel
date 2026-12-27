@@ -223,7 +223,7 @@ Kept separate; none of them is physical power loss on hardware.
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
     in a separate transaction to check quarantine. After sync, 32 one-byte
-    appends within a cached block issue 5 reads, 7 writes and 4 flushes.
+    appends within a cached block issue 4 reads, 7 writes and 4 flushes.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards. With one free block, a

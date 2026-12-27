@@ -760,7 +760,7 @@ void append_batch(const char* path)
         disk.writes() - writes,
         disk.flushes() - flushes
     );
-    CHECK(disk.reads() - reads == 5);
+    CHECK(disk.reads() - reads == 4);
     CHECK(disk.writes() - writes == 7);
     CHECK(disk.flushes() - flushes == 4);
     save(path, disk.image());
@@ -787,6 +787,59 @@ void ordered_failure(const char* path)
     CHECK_OK(recovered.mount(disk, options(true)));
     CHECK(!find(*recovered.root(), "failed"));
     CHECK_OK(recovered.sync());
+    save(path, disk.image());
+}
+
+// One inode per table block, so journal pressure is independent of directory packing.
+constexpr usize pressure_blocks = 52;
+
+void prepare_pressure(fs::Node& root)
+{
+    for (usize i = 0; i < pressure_blocks * 4; ++i)
+    {
+        make(root, entry_name(i));
+    }
+}
+
+void fill_batch(fs::Ext4FileSystem& filesystem, u32 mode)
+{
+    CHECK_OK(filesystem.sync());
+    for (usize i = 0; i < pressure_blocks; ++i)
+    {
+        auto file = find(*filesystem.root(), entry_name(i * 4));
+        CHECK(file);
+        CHECK_OK(file->chmod(mode));
+    }
+    CHECK(filesystem.durable_report().staged_blocks == pressure_blocks);
+}
+
+void reservations(const char* path)
+{
+    RecordingDevice disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    auto config = options(true);
+    config.batch_operations = 256;
+    CHECK_OK(filesystem.mount(disk, config));
+    auto& root = *filesystem.root();
+    CHECK(root.metadata().block_size == 1024);
+    auto file = make(root, "data");
+    prepare_pressure(root);
+    u32 mode = 0600;
+    const auto check = [&](auto operation)
+    {
+        fill_batch(filesystem, mode++);
+        const auto before = filesystem.durable_report();
+        operation();
+        const auto after = filesystem.durable_report();
+        CHECK(after.commits == before.commits + 1 && after.staged_blocks && after.staged_blocks < pressure_blocks);
+    };
+    check([&] { CHECK_OK(file->write(0, bytes(pattern(4096, 83)))); });
+    check([&] { make(root, "dir", fs::NodeType::directory); });
+    check([&] { CHECK_OK(root.create_symlink("long", std::string(900, 't'), 0, 0)); });
+    check([&] { CHECK_OK(root.link("alias", *file.node)); });
+    check([&] { CHECK_OK(root.rename("alias", root, "second")); });
+    CHECK_OK(filesystem.sync());
+    CHECK(read_all(*file.node) == pattern(4096, 83));
     save(path, disk.image());
 }
 
@@ -1326,6 +1379,25 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
+    if (mode == "short-log")
+    {
+        RecordingDevice disk(load(argv[1]));
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(disk, options(true)));
+        auto& root = *filesystem.root();
+        const auto before = disk.writes();
+        auto result = root.create_child_retained("short", {fs::NodeType::directory, 0755, 0, 0});
+        CHECK(!result && result.status().code() == StatusCode::overflow);
+        CHECK(!find(root, "short") && disk.writes() == before);
+        CHECK(!filesystem.durable_report().staged_blocks && !filesystem.durable_report().aborted_operations);
+        CHECK_OK(filesystem.sync());
+        return 0;
+    }
+    if (mode == "reservations")
+    {
+        reservations(argv[1]);
+        return 0;
+    }
     if (mode == "append")
     {
         append_batch(argv[1]);
