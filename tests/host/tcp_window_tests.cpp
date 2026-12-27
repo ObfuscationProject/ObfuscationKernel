@@ -428,6 +428,43 @@ void reassembly()
     CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
 }
 
+void responsive_zero_window()
+{
+    Big c;
+    establish(c, 0);
+    const auto data = pattern(3);
+    CHECK(c.write(data) && !next(c, 101));
+    const auto cwnd = c.snapshot().congestion_window;
+    u64 now = 1101;
+    for (usize i = 0; i < 2 * Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(c, now));
+        CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1);
+        input(c, ack(iss + 1, 0), now + 1);
+        const auto state = c.snapshot();
+        CHECK(state.state == State::established && state.send_buffered == data.size());
+        CHECK(!state.duplicate_acks && !state.retransmissions && state.congestion_window == cwnd);
+        CHECK(!next(c, now + 1));
+        now = state.retransmit_deadline;
+    }
+    input(c, ack(iss + 1, 1), now - 1);
+    auto retry = seen(take(c, now - 1));
+    CHECK(retry.fields.sequence == iss + 1 && retry.payload.size() == 1 && retry.payload[0] == data[0]);
+    input(c, ack(iss + 2), now);
+    CHECK(seen(take(c, now)).payload.size() == 2);
+
+    Big silent;
+    establish(silent, 0);
+    CHECK(silent.write(data) && !next(silent, 101));
+    take(silent, 1101);
+    for (usize i = 0; i < Big::max_retransmissions; ++i)
+    {
+        take(silent, silent.snapshot().retransmit_deadline);
+    }
+    CHECK(silent.tick(silent.snapshot().retransmit_deadline));
+    CHECK(silent.snapshot().failure == Failure::timed_out);
+}
+
 void zero_window_probe()
 {
     Big c;
@@ -899,6 +936,7 @@ int main()
     fast_retransmit_and_recovery();
     timeout_goes_back();
     reassembly();
+    responsive_zero_window();
     zero_window_probe();
     lossy_transfer(1, 0, left, right);
     for (u32 seed = 2; seed < 12; ++seed)

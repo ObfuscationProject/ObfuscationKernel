@@ -794,6 +794,18 @@ private:
             peer_window_ = f.window;
             wl1_ = f.sequence;
             wl2_ = f.acknowledgment;
+            if (!peer_window_)
+            {
+                // An accepted zero-window report answers the probe even at SND.UNA.
+                rtx_.retries = 0;
+                dupacks_ = 0;
+            }
+            else if (!previous_window && rtx_.probe)
+            {
+                // The window reopened without accepting the probe byte.
+                retransmit_head_ = true;
+                rtx_.probe = false;
+            }
         }
         if (peer_window_)
         {
@@ -802,7 +814,7 @@ private:
         }
         // RFC 5681 section 2: a duplicate ACK carries no data, SYN or FIN,
         // repeats SND.UNA with data outstanding and leaves the window alone.
-        if (f.acknowledgment == previous_una && snd_una_ == previous_una && seg.payload.empty()
+        if (peer_window_ && f.acknowledgment == previous_una && snd_una_ == previous_una && seg.payload.empty()
             && !(f.flags & (tcp_syn | tcp_fin)) && f.window == previous_window && after(snd_max_, snd_una_)
             && sent_data())
         {
@@ -1135,6 +1147,7 @@ public:
             time(end, now);
         }
         arm(now);
+        rtx_.probe = sent.kind == Kind::probe;
         persist_deadline_ = 0;
         persist_due_ = false;
         if (sent.kind == Kind::fin && fresh)
@@ -1162,7 +1175,7 @@ private:
         bool active{};
         u64 deadline{};
         u8 retries{};
-        bool due{};
+        bool due{}, probe{};
     };
 
     struct Plan

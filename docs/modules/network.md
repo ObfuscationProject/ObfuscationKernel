@@ -133,6 +133,11 @@ Layers:
   Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
   All transmissions depend on credit. Attempts at the same millisecond
   reuse the connection's timer decisions.
+- A zero-window probe backs off while the window stays closed. Valid
+  replies repeating the cumulative ACK keep the connection alive without
+  triggering fast retransmit. Silence still spends the retry budget.
+  If the window opens without accepting the probe byte, TCP resends it
+  immediately.
 - TCP releases an implicit binding if listen or connect fails before
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`
