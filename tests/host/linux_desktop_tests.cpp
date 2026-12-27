@@ -5,6 +5,7 @@
 // writev), timerfd, signalfd, flock, AF_UNIX send/recv (immediate and
 // blocking) and pathname forms, and memfd creation flags and resizing. mremap and the shared-file growth are in the
 // VM model (native_vm_tests.cpp), which has page tables.
+#define OK_TIMERFD_POLL_MODEL 1
 #include "native_runtime_units.hpp"
 #include "ok/user/linux_bootstrap.hpp"
 
@@ -703,6 +704,30 @@ int main()
         const auto tfd = linux_call(D::timerfd_create, 1 /* MONOTONIC */, D::nonblock | D::cloexec);
         CHECK(tfd >= 3 && process->fd_table().entry(static_cast<i32>(tfd))->close_on_exec);
         CHECK(linux_call(D::timerfd_gettime, tfd, ua(1500)) == 0 && spec_value(1500) == 0 && spec_interval(1500) == 0);
+        const auto nested_timer = linux_call(D::epoll_create1, 0);
+        put_event(0, D::epollin, 0x72);
+        CHECK(linux_call(D::epoll_ctl, nested_timer, D::epoll_ctl_add, tfd, ua(0)) == 0);
+        static const auto timer_id = process->fd_table().entry(static_cast<i32>(tfd))->description;
+        for (auto fd : {tfd, nested_timer})
+        {
+            put<i32>(1200, static_cast<i32>(fd));
+            put<i16>(1204, 1);
+            native::before_poll_links = [](Kernel& k)
+            { CHECK(k.scheduler().timerfd_settime(timer_id, mock::now, mock::now + 1000000, 0)); };
+            CHECK(linux_call(7, ua(1200), 1, 1000) == 0 && !done);
+            native::before_poll_links = nullptr;
+            CHECK(kernel.scheduler().earliest_deadline() == mock::now + 1000000);
+            mock::now += 1000000;
+            std::array<u16, sched::max_processes> due{};
+            CHECK(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
+            CHECK(process->state() != sched::ProcessState::blocked);
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            const auto resumed = native::resume_owned_wait(kernel, *process, process->leader(), complete);
+            CHECK(resumed && *resumed == 1 && complete && get<i16>(1206) == 1);
+            CHECK(linux_call(0, tfd, ua(256), 8) == 8);
+        }
+        CHECK(kernel.posix().close(static_cast<i32>(nested_timer)));
         put_spec(1540, 500000000, 1000000000);
         CHECK(linux_call(D::timerfd_settime, tfd, 0, ua(1540), ua(1580)) == 0 && spec_value(1580) == 0);
         CHECK(linux_call(0, tfd, ua(256), 8) == -11);

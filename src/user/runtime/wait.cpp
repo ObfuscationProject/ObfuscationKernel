@@ -266,7 +266,6 @@ struct ChannelScan
     usize count{};
     bool unwatched{};
     bool unaudited{}; // A module file is watched (module-files.md).
-    u64 deadline{};   // The earliest timerfd expiration a watched descriptor waits for; 0 none.
 };
 
 void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::ThreadWaitReason reason, u64 key)
@@ -356,14 +355,6 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         else if (handle.kind == sched::DesktopKind::timerfd)
         {
             add_channel(channels, count, unwatched, Reason::device_read, sched::timerfd_wait_key(handle));
-            if (auto now = arch::monotonic_nanoseconds(); now)
-            {
-                if (auto ready = scheduler.timerfd_readiness(id, now.value());
-                    ready && ready.value().next && (!scan.deadline || ready.value().next < scan.deadline))
-                {
-                    scan.deadline = ready.value().next;
-                }
-            }
         }
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
@@ -492,6 +483,10 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 constexpr u64 poll_retry_ns = 10'000'000;
 } // namespace
 
+#ifdef OK_TIMERFD_POLL_MODEL
+void (*before_poll_links)(Kernel&){};
+#endif
+
 // Arms a poll's wait (spec 4.3 A3): registers it, links every watched
 // channel, then checks readiness again. A waker sets its condition before it
 // scans its bucket, and the poll linked before it checked: either the check
@@ -552,6 +547,12 @@ Result<usize> arm_poll(
     const usize count = poll_channels(kernel, wait, scan);
     const auto& channels = scan.channels;
     const bool channel_less = scan.unwatched;
+#ifdef OK_TIMERFD_POLL_MODEL
+    if (before_poll_links)
+    {
+        before_poll_links(kernel);
+    }
+#endif
     // A link the exhausted pool refused counts unqueued there.
     bool linked = true;
     for (usize i = 0; i < count; ++i)
@@ -578,21 +579,17 @@ Result<usize> arm_poll(
             );
         }
     }
-    // A timerfd expires on its deadline, not on a wake: re-evaluate then.
-    if (scan.deadline)
+    // A setter may have finished its wake before the links went in.
+    auto ready = poll_ready(kernel, wait);
+    if (wait.timer_deadline)
     {
-        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, scan.deadline, sched::DeadlineAction::retry));
+        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timer_deadline, sched::DeadlineAction::retry));
     }
     if (wait.timeout.armed())
     {
         static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timeout.deadline()));
     }
-    auto ready = poll_ready(kernel, wait);
-    if (!ready)
-    {
-        return ready.status();
-    }
-    return ready.value();
+    return ready;
 }
 
 template <posix::ReadinessPolicy Policy>
@@ -619,11 +616,11 @@ Result<posix::DescriptorReadiness> retained_description_readiness(Kernel& kernel
 
 namespace
 {
-u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id);
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id);
 
 // A desktop descriptor's readiness: an epoll instance by its registrations
 // (nested_epoll_events), the others by desktop.cpp.
-bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events)
+bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events)
 {
     const auto* description = kernel.scheduler().open_description(id);
     if (!description || !description->references || !description->desktop)
@@ -641,6 +638,7 @@ bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 {
+    wait.timer_deadline = 0;
     if (wait.tcp_endpoint.generation && wait.transfer.request.operation != lu::TcpCall::connect)
     {
         const net::ServiceScope net;
@@ -939,7 +937,7 @@ namespace
 // is readable while one of its registrations would report: its
 // registrations are evaluated as an epoll_wait of their own, one level
 // deeper (Linux ep_eventpoll_poll). Past max_epoll_nesting it is not ready.
-u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id)
 {
     if (outer.nesting >= sched::max_epoll_nesting)
     {
@@ -971,6 +969,7 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
         inner.reports.epoll_edge[i] = entries[i].edge_valid ? (u64{1} << 32) | entries[i].edge_stamp : 0;
     }
     auto ready = poll_ready(kernel, inner);
+    outer.watch_timer(inner.timer_deadline);
     return ready && ready.value() ? static_cast<u16>(OK_POLLIN) : u16{0};
 }
 

@@ -55,8 +55,11 @@ and accounts expirations when it is read, polled or set (Linux counts them
 in its hrtimer). It has no interrupt of its own: a parked read arms its
 wait's deadline at the next expiration (`DeadlineAction::retry`), and a poll
 or epoll wait that watches a timerfd arms that deadline too, beside the
-timer's channel, which `timerfd_settime` wakes. A CLOCK_REALTIME timer runs
-on the monotonic clock and takes relative times only.
+timer's channel, which `timerfd_settime` wakes. The final readiness check
+collects the earliest expiration after linking all channels, including
+nested epoll targets. A setting whose wake preceded the link is visible then.
+A CLOCK_REALTIME timer runs on the monotonic clock and takes relative
+times only.
 
 A signalfd stores its mask; reads and readiness consult the reading or
 polling thread's pending signals under the signal gate. No wake channel
