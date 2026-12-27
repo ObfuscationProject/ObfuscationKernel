@@ -697,15 +697,6 @@ public:
                 {
                     continue;
                 }
-                if (now_ >= a.valid_until)
-                {
-                    remove_address(a);
-                    continue;
-                }
-                if (a.state == Ipv6AddressState::preferred && now_ >= a.preferred_until)
-                {
-                    a.state = Ipv6AddressState::deprecated;
-                }
                 if (a.state != Ipv6AddressState::tentative || a.dad_slot != control_capacity || now_ < a.dad_deadline)
                 {
                     continue;
@@ -779,17 +770,11 @@ public:
         {
             solicit(nd[i]);
         }
-        routes4_.expire(now_);
-        routes6_.expire(now_);
         return Status::success();
     }
 
     [[nodiscard]] std::optional<u64> next_deadline() const
     {
-        if (!up())
-        {
-            return {};
-        }
         std::optional<u64> next;
         const auto take = [&next](std::optional<u64> value)
         {
@@ -798,15 +783,18 @@ public:
                 next = value;
             }
         };
-        take(arp_.next_deadline());
-        take(nd_.next_deadline());
+        if (up())
+        {
+            take(arp_.next_deadline());
+            take(nd_.next_deadline());
+        }
         take(routes4_.next_expiry());
         take(routes6_.next_expiry());
         for (const auto& a : addresses_)
         {
             if (a.used)
             {
-                if (a.state == Ipv6AddressState::tentative && a.dad_slot == control_capacity)
+                if (up() && a.state == Ipv6AddressState::tentative && a.dad_slot == control_capacity)
                 {
                     take(a.dad_deadline);
                 }
@@ -820,7 +808,8 @@ public:
                 }
             }
         }
-        if (config_.ipv6 && solicitations_ < router_solicitations && !router_seen_ && solicit_deadline_ != ~u64{0})
+        if (up() && config_.ipv6 && solicitations_ < router_solicitations && !router_seen_
+            && solicit_deadline_ != ~u64{0})
         {
             take(solicit_deadline_);
         }
@@ -944,9 +933,32 @@ private:
 
     void advance(u64 now)
     {
-        if (now > now_)
+        if (now <= now_)
         {
-            now_ = now;
+            return;
+        }
+        // Expire before delivery or renewal, even while the link is down.
+        now_ = now;
+        routes4_.expire(now_);
+        routes6_.expire(now_);
+        if (address_count_)
+        {
+            for (auto& a : addresses_)
+            {
+                if (!a.used)
+                {
+                    continue;
+                }
+                if (now_ >= a.valid_until)
+                {
+                    remove_address(a);
+                    continue;
+                }
+                if (a.state == Ipv6AddressState::preferred && now_ >= a.preferred_until)
+                {
+                    a.state = Ipv6AddressState::deprecated;
+                }
+            }
         }
     }
 

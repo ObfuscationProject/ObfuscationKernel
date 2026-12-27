@@ -17,6 +17,8 @@ Layers:
 - `EthernetInterface` (`interface.hpp`): link filtering, ARP and neighbour
   discovery replies, ICMP echo and port unreachable, IPv6 duplicate address
   detection, router solicitation and SLAAC, routed egress with held packets.
+  Route and address lifetimes advance before ingress and while down.
+  Renewing an expired prefix requires fresh duplicate detection.
   The DAD interval starts at the first clock sample after the driver
   accepts the solicitation. After one second, promotion waits for a
   device pass to drain RX. An idle or budget-limited pass requests

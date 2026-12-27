@@ -491,6 +491,39 @@ void ipv4_delivery_and_errors()
     );
 }
 
+void expiry_before_ingress()
+{
+    for (int first : {0, 1, 2})
+    {
+        net::EthernetInterface nic;
+        bring_up(nic);
+        auto ra = router_advertisement(2, 2, 2);
+        CHECK(nic.receive(ra, 2000).family == net::Delivery::control);
+        CHECK(nic.tick(2000));
+        take(nic);
+        CHECK(nic.tick(3000) && nic.local(global6));
+        if (first == 0)
+        {
+            auto datagram =
+                ip6(self_mac,
+                    router_mac,
+                    [&](std::span<std::byte> o)
+                    { return wire::build_udp<V6>(o, remote6, global6, 5353, 9, 0, 60, payload); });
+            CHECK(nic.receive(datagram, 4000).family == net::Delivery::none);
+        }
+        if (first == 2)
+        {
+            CHECK(nic.set_up(false) && nic.next_deadline() == 4000);
+            CHECK(nic.tick(4000) && nic.routes6().size() == 1 && nic.set_up(true));
+            CHECK(!nic.local(global6));
+        }
+        CHECK(nic.receive(ra, 4000).family == net::Delivery::control);
+        CHECK(!nic.local(global6) && nic.tick(4000));
+        CHECK(nd(icmp6(take(nic))).target == global6);
+        CHECK(nic.tick(5000) && nic.local(global6));
+    }
+}
+
 void ipv6_router_and_slaac()
 {
     net::EthernetInterface nic;
@@ -654,6 +687,7 @@ int main()
     duplicate_address();
     arp_and_routed_output();
     ipv4_delivery_and_errors();
+    expiry_before_ingress();
     ipv6_router_and_slaac();
     filtering();
     std::printf("PASS net interface scope=model checks=%zu\n", checks);
