@@ -4,7 +4,7 @@
 // can make it ready, each a (reason, key) pair such as (pipe_read, pipe); a
 // waker making a channel's condition true completes the waits linked there.
 // Entries live with the owner or in a shared pool and hash into buckets, each
-// with its own lock, so a wake visits one short list instead of every thread.
+// with its own lock and a list of channel FIFOs.
 //
 // An entry belongs to the wait that inserted it until that wait's owner
 // releases it: a waker only detaches it from its bucket (and completes the
@@ -43,9 +43,10 @@ struct WaitHashEntry
 {
     u64 key{}, sequence{};
     WaitHashTicket ticket{};
+    // A FIFO head points back to its tail. The tail links to the next head.
     WaitHashEntry *previous{}, *next{};
     u8 reason{};
-    bool linked{};
+    bool linked{}, first{};
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
@@ -98,16 +99,19 @@ public:
             list.lock.unlock();
             return false;
         }
-        entry = {key, ++list.sequence, ticket, list.tail, nullptr, reason, true};
-        if (list.tail)
+        auto** channel = locate(list, reason, key);
+        if (auto* head = *channel)
         {
-            list.tail->next = &entry;
+            auto* tail = head->previous;
+            entry = {key, ++list.sequence, ticket, tail, tail->next, reason, true, false};
+            tail->next = &entry;
+            head->previous = &entry;
         }
         else
         {
-            list.head = &entry;
+            entry = {key, ++list.sequence, ticket, &entry, nullptr, reason, true, true};
+            *channel = &entry;
         }
-        list.tail = &entry;
         ++list.claims;
         list.lock.unlock();
         return true;
@@ -176,29 +180,31 @@ public:
         Taken taken{};
         list.lock.lock();
         taken.cutoff = cutoff ? cutoff : list.sequence;
-        auto* at = list.head;
-        while (at)
+        auto** channel = locate(list, reason, key);
+        if (auto* at = *channel)
         {
-            auto& entry = *at;
-            // Insertions append. Rearms and reused slots belong to a later wake.
-            if (entry.sequence > taken.cutoff)
+            auto* tail = at->previous;
+            auto* end = tail->next;
+            // Rearms and reused slots belong to a later wake.
+            while (at != end && at->sequence <= taken.cutoff && taken.count < wake_batch)
             {
-                break;
+                out[taken.count++] = at->ticket;
+                at = clear(*at);
             }
-            auto* next = entry.next;
-            if (entry.reason != reason || entry.key != key)
+            *channel = at;
+            if (at != end)
             {
-                at = next;
-                continue;
+                at->previous = tail;
+                at->first = true;
+                taken.more = at->sequence <= taken.cutoff;
+                // Subsequent batches need not walk the other channel heads again.
+                if (taken.more && channel != &list.head)
+                {
+                    *channel = end;
+                    tail->next = list.head;
+                    list.head = at;
+                }
             }
-            if (taken.count == wake_batch)
-            {
-                taken.more = true;
-                break;
-            }
-            out[taken.count++] = entry.ticket;
-            detach(list, entry);
-            at = next;
         }
         list.lock.unlock();
         return taken;
@@ -210,9 +216,12 @@ public:
         auto& list = buckets_[bucket_of(reason, key)];
         usize count = 0;
         list.lock.lock();
-        for (auto* at = list.head; at; at = at->next)
+        if (auto* head = *locate(list, reason, key))
         {
-            count += at->reason == reason && at->key == key;
+            for (auto* at = head; at != head->previous->next; at = at->next)
+            {
+                ++count;
+            }
         }
         list.lock.unlock();
         return count;
@@ -250,7 +259,7 @@ private:
     {
         mutable Lock lock{};
         u64 sequence{};
-        WaitHashEntry *head{}, *tail{};
+        WaitHashEntry* head{};
         usize claims{};
     };
 
@@ -282,27 +291,50 @@ private:
         first_free_ = slot;
     }
 
-    // Caller holds the bucket lock.
+    // Under the bucket lock, skip each unrelated FIFO in one step.
+    static WaitHashEntry** locate(Bucket& list, u8 reason, u64 key)
+    {
+        auto** at = &list.head;
+        while (*at && ((*at)->reason != reason || (*at)->key != key))
+        {
+            at = &(*at)->previous->next;
+        }
+        return at;
+    }
+
+    static WaitHashEntry* clear(WaitHashEntry& entry)
+    {
+        auto* next = entry.next;
+        entry.next = entry.previous = nullptr;
+        entry.linked = entry.first = false;
+        return next;
+    }
+
+    // Owner removal can also take the middle or the tail of a FIFO.
     static void detach(Bucket& list, WaitHashEntry& entry)
     {
-        if (entry.previous)
+        if (entry.first)
         {
+            *locate(list, entry.reason, entry.key) = entry.next;
+            if (entry.previous != &entry)
+            {
+                entry.next->first = true;
+                entry.next->previous = entry.previous;
+            }
+        }
+        else
+        {
+            if (!entry.next || entry.next->first)
+            {
+                (*locate(list, entry.reason, entry.key))->previous = entry.previous;
+            }
+            else
+            {
+                entry.next->previous = entry.previous;
+            }
             entry.previous->next = entry.next;
         }
-        else
-        {
-            list.head = entry.next;
-        }
-        if (entry.next)
-        {
-            entry.next->previous = entry.previous;
-        }
-        else
-        {
-            list.tail = entry.previous;
-        }
-        entry.next = entry.previous = nullptr;
-        entry.linked = false;
+        clear(entry);
     }
 
     std::array<Bucket, Buckets> buckets_{};

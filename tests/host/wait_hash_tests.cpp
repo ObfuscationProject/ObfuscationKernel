@@ -155,6 +155,51 @@ void hash_exhaustion()
     CHECK(hash->claimed() == 0);
 }
 
+void large_collision()
+{
+    auto hash = std::make_unique<WaitChannels>();
+    const auto keys = colliding_keys<WaitChannels>();
+    constexpr usize n = 1000;
+    std::vector<WaitHashEntry> entries(2 * n);
+    for (usize i = 0; i < entries.size(); ++i)
+    {
+        CHECK(hash->link(entries[i], pipe_read, i < n ? keys.first : keys.collides, ticket(i + 1)));
+    }
+    // A take must be able to skip the entire unrelated FIFO at its head.
+    CHECK(entries[0].previous == &entries[n - 1] && entries[n - 1].next == &entries[n]);
+    CHECK(entries[n].previous == &entries[2 * n - 1]);
+    std::array<WaitHashTicket, WaitChannels::wake_batch> out{};
+    usize total = 0;
+    u64 cutoff = 0;
+    do
+    {
+        const auto batch = hash->take(pipe_read, keys.collides, out, cutoff);
+        cutoff = batch.cutoff;
+        CHECK(batch.count);
+        for (usize i = 0; i < batch.count; ++i)
+        {
+            CHECK(out[i] == ticket(n + 1 + total++));
+        }
+        CHECK(batch.more == (total < n));
+        if (batch.more)
+        {
+            CHECK(entries[n + total].previous == &entries[2 * n - 1]);
+            CHECK(entries[2 * n - 1].next == &entries[0] && !entries[n - 1].next);
+        }
+    } while (total < n);
+    CHECK(hash->linked(pipe_read, keys.first) == n);
+    CHECK(hash->unlink(entries[n - 1]) && hash->unlink(entries[n / 2]));
+    CHECK(entries[0].previous == &entries[n - 2] && hash->linked(pipe_read, keys.first) == n - 2);
+    for (usize i = 0; i < entries.size(); ++i)
+    {
+        if (i != n - 1 && i != n / 2)
+        {
+            CHECK(hash->unlink(entries[i]) == (i < n));
+        }
+    }
+    CHECK(!hash->claimed());
+}
+
 // A wake takes at most wake_batch entries per bucket pass and reports more;
 // taking again drains the rest in order.
 void hash_batches()
@@ -709,6 +754,7 @@ int main()
 {
     hash_basics();
     hash_exhaustion();
+    large_collision();
     hash_batches();
     wake_cutoff();
     scheduler_owner_unlink();

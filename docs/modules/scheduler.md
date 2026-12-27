@@ -137,6 +137,11 @@ slots on every return, including early test failures.
   ticket under the task lock. See [locking](locking.md).
 - A pipe or UNIX stream waiter links its ticket before checking the ring
   under the pipe lock. It drops that lock before completing a ready ticket.
+  Each bucket lists one FIFO per channel. A wake looks through FIFO heads
+  and detaches up to 16 tickets from the matching channel. If more remain,
+  it puts that FIFO first for the next batch. The common single-channel
+  wake still takes one lock and needs no allocation. Insertion and owner
+  removal at either end can inspect one head per colliding channel.
   A wake records the bucket's last insertion sequence with its first
   batch. Later batches stop at that cutoff, leaving new and rearmed
   waiters for another wake. Completion runs outside the bucket lock.

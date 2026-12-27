@@ -409,6 +409,9 @@ polling the devices under the BKL. A rescue input poll cannot clear it.
   Wait registration checks that its owner is running without an active
   ticket under the task lock, releases it to unlink stale channels and
   validates again at arm. A busy return preserves the original wait.
+  The bucket lock protects both the channel heads and each FIFO. Removing
+  its oldest entry promotes a successor under the same lock. Only copied
+  tickets and the insertion cutoff pass to the waker after unlock.
 - Each pending wait bitmap has a writer lock. Readers use the published
   words and recheck the owner. A pipe slot lock can enclose a bit update.
 
