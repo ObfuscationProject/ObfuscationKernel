@@ -73,19 +73,22 @@ The scheduler charges time, not ticks: a thread's stretch on a CPU starts
 when the CPU slot is occupied and is added to its process and to the CPU when
 it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
-around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
+(`set_accounting_clock`). The scheduler publishes slot time separately
+under a sequence over 32-bit words (`CpuTimes`). A read adds the running
+stretch. The runtime uses the same user transition timestamps for
+[Linux CPU accounting](process-resources.md#cpu-accounting) and the CPU
+mode counters.
 
 - `PID/stat` still reports the combined slot time in `utime`. The process
   counters exclude the intervals between slots. `cutime` and `cstime` are zero.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
   user entry to trap return. Idle spans only the CPU 0 scheduler halt or
-  the secondary loop's local wait, including an ongoing wait. Tick, device
-  and IPI wake hooks close the interval even when the backend handles the
-  interrupt inside the wait. The wait return covers spurious wakes. The scheduler
-  idle flag merely advertises availability. Polling, device waits inside
-  syscalls, bottom halves, module work and all remaining online time count
+  the secondary loop's local wait, including an ongoing wait. The interrupt
+  entry or the first code after a masked wait closes idle before timer,
+  device or IPI service, including mapping synchronization. The wait
+  return covers spurious wakes. The scheduler idle flag merely advertises
+  availability. Polling, device waits inside syscalls, bottom halves,
+  module work and all remaining online time count
   as system. The scheduler's fair clock still measures slot time alone.
 - CPU 0 starts at boot. Secondaries accumulate online intervals across
   restarts. Each CPU has one mode (offline, system, user or idle), one

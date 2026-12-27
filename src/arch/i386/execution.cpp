@@ -987,6 +987,7 @@ extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
     if (saved->vector >= 32 && saved->vector < 48)
     {
+        ok_interrupt_wake();
         complete_irq(saved->vector, interrupt::TimerWake::idle);
         return;
     }

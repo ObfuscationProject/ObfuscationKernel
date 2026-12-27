@@ -498,7 +498,10 @@ waits. Secondaries step only once the runtime admitted them, each through
 releases the lock around its userland step (`step_from_kernel_loop`). The
 unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
 for a bounded run of completed calls. Each user entry still opens and
-closes its own user window.
+closes its own user window. The [CPU time counters](procfs.md) change
+mode at each entry and trap. On a secondary, returning from WFI or
+taking a kernel interrupt ends idle before local timer or IPI work.
+The guarded close on return from the backend also covers spurious wakes.
 
 A CPU never retires a thread running elsewhere. Exec and exit_group claim
 their group under its `task` lock and quiesce it: the claim freezes the

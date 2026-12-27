@@ -1305,17 +1305,18 @@ extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
     if (platform_vector(vector))
     {
         ok::smp::rcu_resume();
+        ok_interrupt_wake();
         complete_irq(vector, interrupt::TimerWake::idle);
         return;
     }
     if (vector == lapic::timer_vector || vector == lapic::ipi_vector || vector == lapic::spurious_vector)
     {
         ok::smp::rcu_resume();
-        complete_local(vector);
-        if (vector == lapic::timer_vector)
+        if (vector != lapic::spurious_vector)
         {
             ok_interrupt_wake();
         }
+        complete_local(vector);
         return;
     }
     ok_x86_fatal_trap(vector, saved->pc, saved->error);

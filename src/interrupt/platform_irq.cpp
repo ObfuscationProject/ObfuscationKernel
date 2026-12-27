@@ -270,6 +270,13 @@ using arch::riscv::Clint;
 using arch::riscv::mie_meie, arch::riscv::mie_msie, arch::riscv::mie_mtie;
 #endif
 
+void finish_idle_wait()
+{
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+    smp::cpu_time[smp::current_cpu()].end_idle_wait();
+#endif
+}
+
 void halt_until_interrupt()
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
@@ -282,6 +289,7 @@ void halt_until_interrupt()
     // The timer is CPU 0's tick and a secondary CPU's local tick.
     arm_idle_tick();
     asm volatile("dsb sy\nwfi" : : : "memory");
+    finish_idle_wait();
     smp::rcu_resume();
     const u32 acknowledge = PlatformIrqChip::claim();
     const u32 id = acknowledge & 0x3ff;
@@ -327,6 +335,7 @@ void halt_until_interrupt()
     const u64 deadline = Clint::time() + 100000;
     Clint::set_compare(deadline);
     asm volatile("csrw mie, %0\nwfi\ncsrw mie, zero" : : "r"(mie_mtie | mie_meie | mie_msie) : "memory");
+    finish_idle_wait();
     smp::rcu_resume();
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
@@ -375,6 +384,7 @@ void halt_until_interrupt()
     deadline += ticks & ~uptr(3);
     asm volatile("csrwr %0, 0x41" : "+r"(compare) : : "memory");
     asm volatile("dbar 0\nidle 0" : : : "memory");
+    finish_idle_wait();
     uptr estat;
     asm volatile("csrrd %0, 0x5" : "=r"(estat));
     uptr zero = 0, one = 1, timer_only = uptr{1} << 11;
@@ -403,6 +413,7 @@ void halt_until_interrupt()
     // with IE clear; the interrupt itself is claimed here.
     const u32 compare = arch::mips::arm_compare(1000000); // The backend's 10 ms user quantum.
     ok_mips_idle(0x8400);
+    finish_idle_wait();
     u32 cause, now;
     asm volatile("mfc0 %0, $13" : "=r"(cause));
     asm volatile("mfc0 %0, $9" : "=r"(now));
@@ -435,6 +446,7 @@ void halt_until_interrupt()
     const u64 deadline = arch::ppc::arm_decrementer(4000000);
     asm volatile("mtspr 340, %0\n\tisync" : : "r"(die) : "memory");
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
+    finish_idle_wait();
     u32 tsr;
     asm volatile("mfspr %0, 336" : "=r"(tsr));
     asm volatile("mtspr 340, %0\n\tmtspr 336, %1\n\tmtspr 1008, %2\n\tisync"
@@ -757,13 +769,6 @@ void claim_platform_irq()
 
 namespace
 {
-void finish_idle_wait()
-{
-#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
-    smp::cpu_time[smp::current_cpu()].end_idle_wait();
-#endif
-}
-
 // `waits`: the line (waiting_value) or waiting_any a device waiter drains
 // itself, so top halves of it on other CPUs end the wait (wake_waiters); 0
 // for the kernel loop's idle.
@@ -805,8 +810,8 @@ bool wait_here(u32 waits)
         }
 #endif
         halt_until_interrupt();
-        smp::rcu_resume();
         finish_idle_wait(); // Also covers a spurious wake.
+        smp::rcu_resume();
     }
     self.waiting_line.store(0, std::memory_order_relaxed);
     return true;

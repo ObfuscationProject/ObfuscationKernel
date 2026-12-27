@@ -811,8 +811,8 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         {
             cpu_time[cpu].begin_idle_wait();
             ok::arch::smp::wait_local();
-            rcu_resume();
             cpu_time[cpu].end_idle_wait();
+            rcu_resume();
         }
     }
 #else

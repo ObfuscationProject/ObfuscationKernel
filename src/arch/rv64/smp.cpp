@@ -151,6 +151,7 @@ void wait_local() noexcept
                  : "=r"(pending)
                  : "r"(mie_mtie | mie_msie | (devices ? mie_meie : 0))
                  : "memory");
+    ok::smp::local_interrupt_wake();
     ok::smp::rcu_resume();
     Clint::set_compare(~u64{0});
     if (pending & mie_msie)

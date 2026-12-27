@@ -62,6 +62,27 @@ static void check_idle_wake()
     idle_now = 300;
     cpu.end_idle_wait();
     CHECK(cpu.sample([] { return idle_now; }).idle == 100 && idle_reads == 6);
+    smp::detail::ipi_wake = []() noexcept
+    {
+        const auto& record = smp::cpu_record(0);
+        CHECK(!record.ipis_received.load() && !record.local_ticks.load());
+        ok_interrupt_wake();
+    };
+    cpu.begin_idle_wait();
+    idle_now = 325;
+    smp::local_tick();
+    idle_now = 350;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 125 && idle_reads == 8);
+    CHECK(smp::cpu_record(0).local_ticks.exchange(0) == 1);
+    cpu.begin_idle_wait();
+    idle_now = 375;
+    smp::cpu_record(0).ipi_pending.store(smp::ipi_kick);
+    CHECK(smp::receive_ipi() == smp::ipi_kick);
+    idle_now = 400;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 150 && idle_reads == 10);
+    smp::detail::ipi_wake = nullptr;
 }
 
 static void check_cpu_snapshots()
