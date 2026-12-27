@@ -211,7 +211,7 @@ struct ok_window_event
     uint32_t size; /* sizeof(struct ok_window_event) */
     uint32_t type; /* OK_WINDOW_EVENT_* */
     uint32_t window;
-    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON, DISMISSED: of the press */
+    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON: press; DISMISSED: outside press or 0 */
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */

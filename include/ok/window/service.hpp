@@ -537,9 +537,9 @@ private:
     void set_state(Window& toplevel, u32 state);
     void fill_screen(Window& toplevel);
     void keep_reachable(Window& toplevel) const;
-    void dismiss_others(Desktop& desktop, const Window* kept);
+    void dismiss_others(Desktop& desktop, const Window* kept, u32 serial);
     void dismiss_popup(Window& popup);
-    void dismiss_one(Window& popup);
+    void dismiss_one(Window& popup, u32 serial = 0);
     // After any change: who has the focus and what the pointer is over.
     void settle();
     void rehover();

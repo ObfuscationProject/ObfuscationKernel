@@ -1287,11 +1287,11 @@ Status Service::dismiss(u32 number)
     return Status::success();
 }
 
-void Service::dismiss_one(Window& popup)
+void Service::dismiss_one(Window& popup, u32 serial)
 {
     unlink_popup(popup);
     popup.dismissed = true;
-    popup.dismissed_serial = popup.connection->desktop->input_serial;
+    popup.dismissed_serial = serial;
     popup.dismissed_unread = true;
     if (popup.content)
     {
@@ -1946,7 +1946,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         const auto target = hit();
         if (desktop)
         {
-            dismiss_others(*desktop, target.part == Part::content ? target.window : nullptr);
+            dismiss_others(*desktop, target.part == Part::content ? target.window : nullptr, pressed.serial);
         }
         if (!target.window)
         {
@@ -2626,13 +2626,13 @@ void Service::set_state(Window& toplevel, u32 state)
 }
 
 // A press outside a menu closes it: every popup that `kept` is not part of.
-void Service::dismiss_others(Desktop& desktop, const Window* kept)
+void Service::dismiss_others(Desktop& desktop, const Window* kept, u32 serial)
 {
     for (auto* window = desktop.popups; window; window = window->popup_next)
     {
         if (!kept || !within(*kept, *window))
         {
-            dismiss_one(*window);
+            dismiss_one(*window, serial);
         }
     }
 }

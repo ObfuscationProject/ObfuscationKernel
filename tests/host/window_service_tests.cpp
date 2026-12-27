@@ -2270,6 +2270,21 @@ void random_requests(u32 seed)
         desk.release(left_button);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 100, 100);
+        desk.click(110, 110);
+        const auto menu = desk.window(desk.program, popup(top)).value();
+        desk.draw(desk.program, menu, 100, 50);
+        const auto width = 60 + random() % 40;
+        const auto next = desk.window(desk.other, toplevel(width, 40)).value();
+        desk.draw(desk.other, next, width, 40);
+        CHECK(state.focused()->number == next);
+        const auto dismissed = desk.only(desk.program, OK_WINDOW_EVENT_DISMISSED);
+        CHECK(dismissed.size() == 1 && dismissed[0].window == menu && !dismissed[0].serial);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

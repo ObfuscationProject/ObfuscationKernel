@@ -127,8 +127,8 @@ the device that began it is lost, whatever other devices hold.
   in close, maximize, minimize order. While a left or top edge is dragged,
   the opposite edge stays in place whatever size the program's next picture has.
 - **Popups** close when a press lands outside them or their window loses the
-  focus. `DISMISSED` has that press's serial, so a menu's button can tell that the
-  same press closed the menu.
+  focus. `DISMISSED` carries the outside press serial, or zero when no
+  press caused the dismissal.
 - **Clipboard.** One item per desktop, at most 1 MiB, with its media type. The
   kernel keeps a copy, charged to the desktop, so the item outlives its program
   and cannot change under a reader. `SET_CLIPBOARD` needs the newest press, as
