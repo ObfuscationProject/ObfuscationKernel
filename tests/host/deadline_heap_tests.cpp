@@ -5,11 +5,14 @@
 // process keys, batched expiry and expiry racing completion on host threads.
 // Host threads stand in for CPUs; no guest runs (scope=model).
 #include "../../src/user/runtime/deadline_service.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/bringup.hpp"
 #include "race_coverage.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -214,6 +217,77 @@ struct Fixture
         return scheduler.expire_deadlines(now, due);
     }
 };
+
+void remote_deadline()
+{
+    Fixture f;
+    const auto ticket = f.park(f.process());
+    static usize kicks = 0;
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 0);
+        ++kicks;
+    };
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(0, 100);
+    }
+    idle_window.begin();
+    CHECK(idle_window.valid() && f.scheduler.earliest_deadline() == 100 && !kicks);
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 200);
+        CHECK(!kicks);
+        CHECK(f.scheduler.arm_wait_deadline(ticket, 50));
+        f.scheduler.set_process_deadline(1, 40);
+    }
+    CHECK(kicks == 1 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    CHECK(f.scheduler.earliest_deadline() == 40 && idle_window.valid());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 30);
+    }
+    CHECK(kicks == 2 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    f.scheduler.set_process_deadline(1, 20);
+    CHECK(!idle_window.valid() && kicks == 2);
+    idle_window.end();
+
+    // Race publication against the snapshot. A stale admitted target
+    // requires a kick even if the arm finishes after the last check.
+    constexpr usize rounds = 2000;
+    std::barrier phase{2};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                phase.arrive_and_wait();
+                f.scheduler.set_process_deadline(1, 10);
+                phase.arrive_and_wait();
+            }
+        }
+    );
+    for (usize i = 0; i < rounds; ++i)
+    {
+        f.scheduler.set_process_deadline(1, 20);
+        const auto previous = kicks;
+        phase.arrive_and_wait();
+        idle_window.begin();
+        const auto seen = f.scheduler.earliest_deadline();
+        const bool admitted = idle_window.valid();
+        phase.arrive_and_wait();
+        CHECK(seen == 10 || !admitted || kicks == previous + 1);
+        idle_window.end();
+    }
+    writer.join();
+    smp::detail::ipi_sender = nullptr;
+    smp::cpu_record(0).ipi_pending.store(0);
+}
 
 void housekeeping_crosses_deadline()
 {
@@ -495,6 +569,7 @@ int main()
 {
     heap_against_model();
     heap_capacity();
+    remote_deadline();
     housekeeping_crosses_deadline();
     scheduler_wait_deadlines();
     scheduler_actions();

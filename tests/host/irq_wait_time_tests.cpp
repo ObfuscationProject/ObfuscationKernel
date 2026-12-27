@@ -1,8 +1,10 @@
 #include "arch/x86_common/entry_pic.hpp"
 #include "interrupt/console_ring.hpp"
+#include "interrupt/idle_deadline.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
@@ -934,6 +936,33 @@ static void check_calibrated_clock()
     CHECK(clock.monotonic_ns().value() == 1'500'000'125);
     auto deadline = clock.deadline_ticks(250'000'000);
     CHECK(deadline && deadline.value() == source.counter() + 6'000'000);
+    CHECK(clock.deadline_ticks(1).value() == source.counter() + 1);
+    CHECK(clock.deadline_ticks(125).value() == source.counter() + 3);
+    source.advance(~u64{0} - source.counter());
+    CHECK(!clock.deadline_ticks(1));
+    CHECK(time::duration_ticks(1, ~u64{0}).value() == 18446744074ULL);
+    CHECK(!time::duration_ticks(~u64{0}, ~u64{0}));
+    CHECK(!time::duration_ticks(1, 0));
+    using interrupt::IdleDeadline;
+    CHECK(IdleDeadline{10}.ticks(10, 1000, 10) == 0);
+    CHECK(IdleDeadline{9}.ticks(10, 1000, 10) == 0);
+    CHECK(IdleDeadline{11}.ticks(10, 1000, 10) == 1);
+    CHECK(IdleDeadline{51}.ticks(10, 100000000, 1000000, 4) == 8);
+    CHECK(IdleDeadline{~u64{0} - 1}.ticks(0, 10000000, 100000) == 100000);
+    IdleDeadline maintenance{};
+    CHECK(maintenance.ticks(0, 10000000, 100000) == 100000);
+    CHECK(maintenance.ticks(9000000, 10000000, 100000) == 10000);
+    CHECK(maintenance.ticks(10000000, 10000000, 100000) == 0);
+    sched::IdleWindow window;
+    window.clock_changed();
+    window.begin();
+    CHECK(!window.valid());
+    window.end();
+    window.reviewing_clock();
+    window.begin();
+    CHECK(window.valid() && window.interrupt() && !window.valid() && !window.interrupt());
+    window.end();
+    CHECK(!window.interrupt());
     time::ModelClockSource zero(0);
     time::CalibratedClock<time::ModelClockSource> broken(zero);
     CHECK(broken.initialize().code() == StatusCode::invalid_argument);

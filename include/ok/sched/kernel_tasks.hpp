@@ -17,6 +17,7 @@
 // records under its rank in lock-debug builds (WordLock).
 
 #include "ok/core/types.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -792,18 +793,26 @@ public:
     // Arms (or re-arms) `timer` for `deadline`. True when it was armed before.
     bool arm_timer(KernelTimer& timer, u64 deadline, u8 owner)
     {
-        TimerGuard guard(timers_lock_);
-        const bool was = timer.state == TimerState::armed && unlink_timer(timer);
-        timer.deadline = deadline;
-        timer.owner = owner;
-        timer.state = TimerState::armed;
-        auto** link = &timers_;
-        while (*link != nullptr && (*link)->deadline <= deadline)
+        bool earlier, was;
         {
-            link = &(*link)->next;
+            TimerGuard guard(timers_lock_);
+            earlier = !timers_ || deadline < timers_->deadline;
+            was = timer.state == TimerState::armed && unlink_timer(timer);
+            timer.deadline = deadline;
+            timer.owner = owner;
+            timer.state = TimerState::armed;
+            auto** link = &timers_;
+            while (*link != nullptr && (*link)->deadline <= deadline)
+            {
+                link = &(*link)->next;
+            }
+            timer.next = *link;
+            *link = &timer;
         }
-        timer.next = *link;
-        *link = &timer;
+        if (earlier && idle_window.earlier(Platform::cpu() != task_cpu))
+        {
+            Platform::kick(task_cpu);
+        }
         return was;
     }
 

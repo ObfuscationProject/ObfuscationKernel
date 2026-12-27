@@ -7,6 +7,7 @@
 #include "ok/user/native_shared_files.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "resource_drain.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
@@ -3766,36 +3767,52 @@ void SchedulerState::forget_wait_deadline_locked(u16 index)
     }
 }
 
+namespace
+{
+void wake_timer_owner(bool earlier)
+{
+    if (earlier && idle_window.earlier(smp::current_cpu() != 0))
+    {
+        smp::send_ipi(0, smp::ipi_kick);
+    }
+}
+} // namespace
+
 bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, DeadlineAction action)
 {
     if (ticket.index >= deadline_thread_keys)
     {
         return false;
     }
-    auto& slot = slots_[ticket.index / max_threads_per_process];
-    TaskHold hold{slot};
-    const auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
-    if (!thread.wait_registration.pending(ticket))
+    bool earlier;
     {
-        return false;
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        TaskHold hold{slot};
+        const auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
+        if (!thread.wait_registration.pending(ticket))
+        {
+            return false;
+        }
+        const DeadlineLock::Guard guard{deadline_lock_};
+        auto& entry = deadline_waits_[ticket.index];
+        // One wait, one deadline: the earlier of two arms of the same wait.
+        const DeadlineEntry armed{
+            static_cast<u32>(ticket.owner),
+            static_cast<u32>(ticket.thread),
+            static_cast<u32>(ticket.generation),
+            action
+        };
+        if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
+            && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
+        {
+            return true;
+        }
+        entry = armed;
+        earlier = deadline < deadlines_.earliest();
+        deadlines_.set(ticket.index, deadline);
+        publish_earliest_locked();
     }
-    const DeadlineLock::Guard guard{deadline_lock_};
-    auto& entry = deadline_waits_[ticket.index];
-    // One wait, one deadline: the earlier of two arms of the same wait.
-    const DeadlineEntry armed{
-        static_cast<u32>(ticket.owner),
-        static_cast<u32>(ticket.thread),
-        static_cast<u32>(ticket.generation),
-        action
-    };
-    if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
-        && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
-    {
-        return true;
-    }
-    entry = armed;
-    deadlines_.set(ticket.index, deadline);
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
     return true;
 }
 
@@ -3806,16 +3823,21 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
         return;
     }
     const auto key = static_cast<u16>(deadline_thread_keys + process_slot);
-    const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadline == DeadlineHeap<deadline_keys>::never)
+    bool earlier;
     {
-        deadlines_.remove(key);
+        const DeadlineLock::Guard guard{deadline_lock_};
+        earlier = deadline < deadlines_.earliest();
+        if (deadline == DeadlineHeap<deadline_keys>::never)
+        {
+            deadlines_.remove(key);
+        }
+        else
+        {
+            deadlines_.set(key, deadline);
+        }
+        publish_earliest_locked();
     }
-    else
-    {
-        deadlines_.set(key, deadline);
-    }
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
 }
 
 u64 SchedulerState::deadline_of(u16 key)

@@ -179,3 +179,11 @@ them; their signals use the pending-signal queues and rearm on dequeue. See
 Housekeeping samples monotonic time again after device service, immediately
 before expiring the heap. Process timers use that same sample. CPU 0 checks
 again before idle so a deadline crossed during selection gets another pass.
+
+CPU 0 publishes an idle window before reading the scheduler and module
+timer heads. It passes the earlier monotonic deadline to the interrupt
+wait. An earlier remote head cancels the window and sends one kick after
+the queue lock is released. Further arms share that wake. A clock setting
+also forces a new pass for realtime projections. A kick after the final
+check stays pending for the masked wait. Device waits keep their original
+watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.

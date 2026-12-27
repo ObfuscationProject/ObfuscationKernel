@@ -547,6 +547,11 @@ bool ok_userland_idle()
     return user::native::idle();
 }
 
+u64 ok_userland_deadline()
+{
+    return kernel_instance().scheduler().earliest_deadline();
+}
+
 Status ok_userland_status()
 {
     return user::native::runtime_status();

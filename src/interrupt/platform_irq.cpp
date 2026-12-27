@@ -1,6 +1,8 @@
+#include "idle_deadline.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -698,7 +700,7 @@ namespace
 // `waits`: the line (waiting_value) or waiting_any a device waiter drains
 // itself, so top halves of it on other CPUs end the wait (wake_waiters); 0
 // for the kernel loop's idle.
-bool wait_here(u32 waits)
+bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
 {
     auto& self = local_interrupts();
     // Published before the pending check, against a top half on another CPU
@@ -723,6 +725,20 @@ bool wait_here(u32 waits)
     // spurious claim) halts again rather than returning with nothing to do.
     while (!self.woken.load(std::memory_order_relaxed))
     {
+        if (idle && (!sched::idle_window.valid() || router.pending() || events_posted()))
+        {
+            break;
+        }
+#if defined(OK_PLATFORM_IRQ_WAIT)
+        if (idle && idle->target != IdleDeadline::never)
+        {
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now || idle->due(now.value()))
+            {
+                break;
+            }
+        }
+#endif
         halt_until_interrupt();
     }
     self.waiting_line.store(0, std::memory_order_relaxed);
@@ -758,13 +774,14 @@ bool wait_for_line(IrqLine line)
     return wait_device(line < max_irq_lines ? waiting_value(line) : waiting_any);
 }
 
-bool idle_until_interrupt()
+bool idle_until_interrupt(u64 deadline)
 {
     if (!platform_irqs_started() || !platform_irqs_supported())
     {
         return false;
     }
-    return wait_here(0);
+    IdleDeadline idle{deadline};
+    return wait_here(0, &idle);
 }
 
 usize platform_irq_delivered(IrqLine line)

@@ -549,7 +549,15 @@ void timers()
     }
     const u64 base = now();
     CHECK(!tasks.arm_timer(timer[0], base + 6 * ms, 2));
-    CHECK(!tasks.arm_timer(timer[1], base + 2 * ms, 2));
+    const auto kicks = ModelPlatform::kicks.load();
+    idle_window.begin();
+    CHECK(tasks.next_timer_deadline() == base + 6 * ms && idle_window.valid());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(!tasks.arm_timer(timer[1], base + 2 * ms, 2));
+    }
+    CHECK(!idle_window.valid() && ModelPlatform::kicks == kicks + 1);
+    idle_window.end();
     CHECK(!tasks.arm_timer(timer[2], base + 4 * ms, 2));
     CHECK(tasks.next_timer_deadline() == base + 2 * ms);
     CHECK(tasks.armed_timers(2) == 3);
