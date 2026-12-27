@@ -898,15 +898,20 @@ void work_between_queues()
     destroy_queue(state.second);
 }
 
-// Lets the tasks run for a while; a wait that never ends shows as a task that
-// did not exit.
-bool settles(const KernelTask& task)
+// Lets the tasks run for a while: false for what a wait without end holds up.
+template <typename Condition>
+bool reaches(Condition condition)
 {
-    for (unsigned i = 0; i < 1000 && task.state != KernelTaskState::exited; ++i)
+    for (unsigned i = 0; i < 1000 && !condition(); ++i)
     {
         static_cast<void>(tasks.run_pending(1));
     }
-    return task.state == KernelTaskState::exited;
+    return condition();
+}
+
+bool settles(const KernelTask& task)
+{
+    return reaches([&] { return task.state == KernelTaskState::exited; });
 }
 
 // A function that gives its item's storage away while others wait for the
@@ -983,6 +988,66 @@ void work_storage_reused()
     CHECK(tasks.flush(*queue) && state.ran);
     destroy_queue(queue);
     destroy_queue(state.other);
+}
+
+// A work function waits for a queue, or an item, that waits for the function
+// to return: refused, while a wait that can end is served.
+void waits_of_functions()
+{
+    struct State
+    {
+        ModuleWorkQueue* own;
+        ModuleWorkQueue* other;
+        WorkItem item{}, behind{};
+        DelayedWork armed{};
+        unsigned calls{};
+        bool late{};
+    } state{make_queue(WorkQueueKind::ordered, 1), make_queue(WorkQueueKind::ordered, 1)};
+
+    state.item.data = state.behind.data = &state;
+    state.behind.function = state.armed.work.function = [](WorkItem*) {};
+    state.item.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        if (++run.calls != 1)
+        {
+            return;
+        }
+        constexpr auto refused = StatusCode::invalid_argument;
+        CHECK(tasks.queue_work(*run.other, run.behind) && tasks.flush(*run.other)); // Nothing of ours there.
+        CHECK(tasks.queue_work(*run.own, run.behind));
+        CHECK(tasks.flush(*run.own).code() == refused && tasks.flush_work(run.behind).status().code() == refused);
+        CHECK(tasks.cancel_work_sync(run.behind).value());
+        CHECK(tasks.queue_work(*run.other, *work) && tasks.queue_work(*run.other, run.behind));
+        CHECK(tasks.queue_delayed(*run.other, run.armed, 1, 3));
+        CHECK(tasks.flush(*run.other).code() == refused);
+        CHECK(tasks.stop_work_queue(*run.other).code() == refused && !run.other->draining);
+        CHECK(tasks.flush_work(run.behind).status().code() == refused);
+        CHECK(tasks.flush_work(run.armed.work).status().code() == refused);
+        CHECK(tasks.cancel_delayed_sync(run.armed).value());
+    };
+    CHECK(tasks.queue_work(*state.own, state.item));
+    CHECK(reaches([&] { return state.calls == 2; }));
+    CHECK(tasks.flush(*state.own) && tasks.flush(*state.other));
+
+    // A function stops the other queue, whose own function then posts the
+    // item of the first one: that queue would never drain.
+    state.behind.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        while (!run.other->draining)
+        {
+            tasks.yield();
+        }
+        CHECK(!tasks.queue_work(*run.other, run.item));
+        run.late = true;
+    };
+    state.item.function = [](WorkItem* work) { CHECK(tasks.stop_work_queue(*static_cast<State*>(work->data)->other)); };
+    CHECK(tasks.queue_work(*state.other, state.behind) && tasks.queue_work(*state.own, state.item));
+    CHECK(reaches([&] { return state.item.state == WorkState::idle && state.other->stopping; }));
+    CHECK(tasks.flush(*state.own) && state.late);
+    free_queue(state.other);
+    destroy_queue(state.own);
 }
 
 // While a queue drains, one of its functions queues an item that still runs
@@ -1947,6 +2012,7 @@ int main()
     work_between_queues();
     work_freed_under_waiters();
     work_storage_reused();
+    waits_of_functions();
     stop_with_late_item(false);
     stop_with_late_item(true);
     delayed_lifetime();

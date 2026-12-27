@@ -332,7 +332,8 @@ struct ModuleWorkQueue
     u8 owner{0xff};
     bool draining{false}; // Being stopped: takes only items its own workers queue.
     bool stopping{false}; // Takes nothing; the workers leave.
-    usize delayed{0};     // Items whose timer still has to queue them here.
+    const KernelTask* stopper{nullptr};
+    usize delayed{0}; // Items whose timer still has to queue them here.
     // The glue's, under its registry lock: calls that use the queue now.
     usize users{0};
     bool destroying{false};
@@ -1037,6 +1038,10 @@ public:
         WorkWait pending{&queue};
         {
             WorkQueueGuard guard(work_lock_);
+            if (waits_for_caller(queue))
+            {
+                return Status::invalid_argument("the queue waits for the calling work function");
+            }
             pending.serial = work_serial_;
             for (const auto* item = queue.head; item != nullptr; item = item->next)
             {
@@ -1069,6 +1074,10 @@ public:
             }
             if (item.state == WorkState::pending)
             {
+                if (waits_for_caller(item))
+                {
+                    return Status::invalid_argument("the work item waits for the calling work function");
+                }
                 latest.serial = item.sequence;
             }
             else if (run != nullptr)
@@ -1109,15 +1118,16 @@ public:
         }
         {
             WorkQueueGuard guard(work_lock_);
-            if (owns_worker(queue, current_task()))
+            if (waits_for_caller(queue))
             {
-                return Status::invalid_argument("a worker cannot stop its own queue");
+                return Status::invalid_argument("the queue waits for the calling work function");
             }
             if (queue.draining || queue.delayed != 0)
             {
                 return Status::busy("work queue is being stopped or has delayed work");
             }
             queue.draining = true;
+            queue.stopper = current_task();
         }
         auto flushed = flush(queue);
         {
@@ -1491,7 +1501,60 @@ private:
     [[nodiscard]] bool admits(const ModuleWorkQueue& queue, const WorkItem& item, bool delayed = false) const
     {
         const bool open = !queue.draining || (!queue.stopping && !delayed && owns_worker(queue, current_task()));
-        return open && !cancelling(item);
+        return open && !cancelling(item) && !(queue.draining && runs_in(item, queue.stopper));
+    }
+
+    // Whether the item's function is what stops a queue: that queue would wait
+    // for the item, and the item for its function.
+    [[nodiscard]] bool runs_in(const WorkItem& item, const KernelTask* task) const
+    {
+        const auto* run = find_run(item);
+        return run != nullptr && task != nullptr && run->task == task;
+    }
+
+    [[nodiscard]] const WorkRun* caller_run() const
+    {
+        const auto* task = current_task();
+        const auto* run = task != nullptr ? runs_ : nullptr;
+        while (run != nullptr && run->task != task)
+        {
+            run = run->next;
+        }
+        return run;
+    }
+
+    // Whether something `queue` has now ends only after the calling work
+    // function returned: its own run, or the next run of its item.
+    [[nodiscard]] bool waits_for_caller(const ModuleWorkQueue& queue) const
+    {
+        const auto* run = caller_run();
+        return run != nullptr && (run->queue == &queue || run->again == &queue);
+    }
+
+    // The same for one pending item: the caller has the only worker, or an
+    // ordered queue lists the caller's next run ahead of it.
+    [[nodiscard]] bool waits_for_caller(const WorkItem& item) const
+    {
+        const auto* run = caller_run();
+        if (run == nullptr)
+        {
+            return false;
+        }
+        const auto& queue = *item.queue;
+        if (run->queue == &queue && queue.workers == 1)
+        {
+            return true;
+        }
+        if (run->again != &queue || queue.kind != WorkQueueKind::ordered)
+        {
+            return false;
+        }
+        const auto* listed = queue.head;
+        while (listed != nullptr && listed != &item)
+        {
+            listed = listed->next;
+        }
+        return listed == nullptr || run->latest < item.sequence; // Not listed: its timer appends it.
     }
 
     [[nodiscard]] static bool owns_worker(const ModuleWorkQueue& queue, const KernelTask* task)

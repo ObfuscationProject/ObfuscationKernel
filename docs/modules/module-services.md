@@ -460,7 +460,11 @@ queued before has run or was removed.
 `cancel_work_sync` removes a pending item, waits for a running one, and
 refuses to queue the item until it returns: the caller may then free it. Its
 result says whether the item was pending, also when it had to wait as well.
-A function that waits for its own item gets `invalid_argument`. A producer
+A function gets `invalid_argument` when it would wait for its own return: a
+cancel or flush of its own item, a flush or destroy of its own queue or of a
+queue that lists its item for the next run, or a flush of an item an ordered
+queue holds behind that one. Two functions that wait for each other are not
+detected. A producer
 whose item is refused sees the same `false` as for a pending item. Delayed
 work needs `cancel_delayed_work_sync`, which covers the timer too.
 
@@ -471,7 +475,8 @@ the queue stays as it was: the module cancels its delayed work first, and an
 unload that skipped this leaves the module defunct, not its timer on a freed
 queue. Otherwise the queue closes and drains. Until everything queued before
 the call has run, its own work functions may still queue items on it, but arm
-no delayed work; everyone else gets `false`. Then the workers stop. Calls
+no delayed work; everyone else gets `false`, and so does the item whose
+function called destroy. Then the workers stop. Calls
 that found the queue earlier (a flush on another CPU) are counted in `users`,
 and the memory is freed after the last one returned.
 
