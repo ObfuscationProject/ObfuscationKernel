@@ -39,7 +39,13 @@ def main():
             fsck_clean(image, f'mapped files/{block_size}')
             print(f'PASS hosted shared file mappings and e2fsck ({block_size})', flush=True)
             image = work / f'tickets-{block_size}.img'
-            mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+            if block_size == 1024:
+                # Small groups split the shrink. Keep the journal within the run limit.
+                run(['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-g', 256, '-J', 'size=1',
+                     '-I', 256, '-O', BASE + ',dir_index,metadata_csum', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+                     '-m', 0, image, '32M'])
+            else:
+                mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
             subprocess.run([binary, image, 'tickets'], check=True)
             fsck_clean(image, f'mapped checkpoints/{block_size}')
             # 32 groups put the last usable blocks well beyond the first descriptor lookup.

@@ -526,6 +526,14 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             release(scheduler, request);
             return result;
         }
+        if (!sync.retry && (call.kind == Kind::truncate || call.kind == Kind::ftruncate))
+        {
+            // The mount completed the shrink. Only descriptor publication remains.
+            const auto result =
+                call.kind == Kind::truncate ? kernel.posix().publish_truncate(pending) : Result<posix::Fd>{0};
+            release(scheduler, request);
+            return result ? static_cast<i64>(result.value()) : error(result.status());
+        }
         if (sync.retry)
         {
             // The refused chunk moved nothing, and the transfer goes on there.

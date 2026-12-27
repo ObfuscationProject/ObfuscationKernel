@@ -369,6 +369,7 @@ public:
         Truncation* pending = nullptr
     );
     Result<Fd> finish_truncate(Truncation& pending, usize size);
+    Result<Fd> publish_truncate(Truncation& pending);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
     Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
     Result<Fd> unix_socket(u32 flags = 0);

@@ -473,6 +473,39 @@ int main(int argc, char** argv)
         CHECK(native::native_msync(r, addr, size, 4) && !device.pending && writer.poll());
         CHECK(!file->dirty && data[1] == std::byte{44} && data[3] == std::byte{45});
 
+        const bool split = node->metadata().block_size == 1024;
+        if (split)
+        {
+            const std::string payload(10 * 1024 * 1024, 't');
+            CHECK(node->write(4 * size, {reinterpret_cast<const std::byte*>(payload.data()), payload.size()}));
+            CHECK(node->sync());
+        }
+        const auto commits = volume.durable_report().commits;
+        const auto tail = base + 2 * size;
+        put(tail + 2, 91);
+        fs::SyncTicket owner{};
+        {
+            const fs::SyncScope scope(node, owner);
+            device.starting = true;
+            CHECK(node->truncate(size + 4).code() == StatusCode::would_block);
+            device.starting = false;
+        }
+        CHECK(owner.waiting && !owner.retry && !fs::mapped::gate.held());
+        CHECK(!record(tail) && !file->dirty && file->size == size + 4);
+        CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::bus_error);
+        if (split)
+        {
+            while (volume.durable_report().commits == commits)
+            {
+                CHECK(owner.poll().code() == StatusCode::would_block);
+            }
+            CHECK(device.pending && !record(tail) && !file->dirty && file->size == size + 4);
+        }
+        CHECK(owner.poll(true) && !device.pending);
+        CHECK(volume.durable_report().commits >= commits + (split ? 2 : 1));
+        CHECK(node->truncate(size * 2 + 7));
+        CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::resolved);
+        CHECK(reinterpret_cast<std::byte*>(record(tail)->physical_address)[2] == std::byte{});
         writer = park(47);
         CHECK(node->truncate(size + 4) && !device.pending && writer.poll());
         put(addr + 1, 48);

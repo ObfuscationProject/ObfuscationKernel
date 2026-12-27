@@ -1,4 +1,5 @@
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
@@ -15,6 +16,7 @@ namespace ok::fs
 namespace
 {
 using ext4_detail::MetadataCache;
+namespace credits = ext4_detail::credits;
 
 u16 r16(const std::byte* p)
 {
@@ -255,7 +257,7 @@ Status Ext4FileSystem::drain_detached()
         Status status{};
         if (durable())
         {
-            status = journal_reserve(operation_reserve);
+            status = journal_reserve(credits::truncate);
         }
         if (status)
         {
@@ -551,8 +553,18 @@ Status Ext4Node::truncate(usize size)
             return status;
         }
     }
-    auto result = fs_->operation(this, [&] { return truncate_active(size); });
-    if (result && cache_.bound() && mapped::operations)
+    if (auto status = fs_->begin_operation(this); !status)
+    {
+        return status;
+    }
+    auto* ticket = SyncScope::current(this);
+    auto result = truncate_active(size);
+    if (auto status = fs_->finish_operation(result.ok(), result ? ticket : nullptr); !status && result)
+    {
+        result = status;
+    }
+    // A parked owner has already changed the size. Peers may finish its checkpoint.
+    if ((result || (ticket && ticket->mount && !ticket->retry)) && cache_.bound() && mapped::operations)
     {
         mapped::operations->resized(*this, size);
     }
@@ -771,6 +783,10 @@ Status Ext4Node::set_times_active(TimestampChange access, TimestampChange modifi
         {
             return status;
         }
+    }
+    if (auto status = fs_->journal_reserve(1); !status)
+    {
+        return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, true);
     if (auto status = fs_->save_inode(ino_, data.value()); !status)
@@ -1355,6 +1371,10 @@ Status Ext4FileSystem::access_event(u32 ino, Inode& record)
     TimestampEvent event;
     const TimestampTarget target{&record, Ext4TimestampFields::access};
     if (auto status = prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = journal_reserve(1); !status)
     {
         return status;
     }
@@ -3014,7 +3034,7 @@ Status Ext4FileSystem::zero_tail(const Inode& node)
 
 // Storage-only helper: public truncate stages its event; orphan reclamation
 // must not acquire another clock or invent a truncation event.
-Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
+Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size, SyncTicket* ticket)
 {
     if (auto status = writable(node); !status.ok())
     {
@@ -3025,6 +3045,15 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         return Status::overflow("ext4 file too large");
     }
     const auto old = file_size(node.data());
+    const auto growth = is_inline(node) ? 4 + credits::hint : 1;
+    if (auto status = journal_reserve(size < old ? credits::truncate : growth); !status)
+    {
+        return status;
+    }
+    if (auto status = inline_expand(ino, node); !status)
+    {
+        return status;
+    }
     Ext4Node* cached = nullptr;
     if (write_back())
     {
@@ -3059,15 +3088,7 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
             return status;
         }
     }
-    if (size < old && durable())
-    {
-        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
-        if (auto status = extent_truncate(ino, node, keep); !status)
-        {
-            return status;
-        }
-    }
-    else if (size < old)
+    if (size < old && !durable())
     {
         const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
         auto* header = node.data() + 40;
@@ -3133,12 +3154,20 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         }
     }
     w32(node.data() + 4, static_cast<u32>(size));
+    if (size < old && durable())
+    {
+        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
+        if (auto status = extent_truncate(ino, node, keep, ticket != nullptr); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = save_inode(ino, node); !status)
     {
         return status;
     }
     // Retire the staged block before a later append can overwrite it.
-    return staged_tail ? journal_commit() : Status::success();
+    return staged_tail || checkpoint_.truncate_ino ? journal_commit(ticket) : Status::success();
 }
 
 Status Ext4FileSystem::destroy(u32 ino)
@@ -3183,7 +3212,7 @@ Status Ext4FileSystem::destroy(u32 ino)
     {
         // Unwritten pages of a released inode are discarded, not written.
         cache_drop(*victim);
-        // Leaves the orphan list, frees the tree and inode in one transaction.
+        // The orphan stays reachable until its last mappings are gone.
         if (auto status = release_inode(ino, data.value()); !status.ok())
         {
             return status;
@@ -3574,13 +3603,6 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     {
         return status;
     }
-    if (!input.empty())
-    {
-        if (auto status = fs_->inline_expand(ino_, node); !status)
-        {
-            return status;
-        }
-    }
     if (offset > 0xffffffffu || input.size() > 0xffffffffu - offset)
     {
         return Status::overflow("ext4 file too large");
@@ -3588,6 +3610,16 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     if (input.empty())
     {
         return Status::success();
+    }
+    const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
+    const auto conversion = fs_->is_inline(node) ? 2u : 0u;
+    if (auto status = fs_->journal_reserve(credits::write(first_blocks) + conversion); !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->inline_expand(ino_, node); !status)
+    {
+        return status;
     }
     if (fs_->maintained() && !fs_->durable())
     {
@@ -3683,14 +3715,13 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         }
         auto physical = mapped.value();
         Ext4FileSystem::Block buffer{};
+        // Only a complete block and its inode may cross a checkpoint.
+        if (auto status = fs_->journal_reserve(physical ? 1 : credits::write(1)); !status)
+        {
+            return status;
+        }
         if (!physical && fs_->durable())
         {
-            // Each block boundary is a consistent state: a long write may
-            // commit its prefix rather than overflow one transaction.
-            if (auto status = fs_->journal_reserve(16); !status)
-            {
-                return status;
-            }
             if (auto status = fs_->reserve_blocks(8); !status)
             {
                 return status;
@@ -3810,10 +3841,6 @@ Status Ext4Node::truncate_active(usize size)
     {
         return status;
     }
-    if (auto status = fs_->inline_expand(ino_, data.value()); !status)
-    {
-        return status;
-    }
     if (size > 0xffffffffu)
     {
         return Status::overflow("ext4 file too large");
@@ -3828,7 +3855,7 @@ Status Ext4Node::truncate_active(usize size)
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
-    if (auto status = fs_->resize(ino_, data.value(), size); !status)
+    if (auto status = fs_->resize(ino_, data.value(), size, SyncScope::current(this)); !status)
     {
         return status;
     }
@@ -4287,6 +4314,10 @@ Result<Node*> Ext4Node::create_active(std::string_view name, const InitialNodeAt
         return status;
     }
 
+    if (auto status = fs_->journal_reserve(credits::create); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     const auto storage_status = [](Status status)
     { return status.code() == StatusCode::no_memory ? Status::no_space(status.message()) : status; };
@@ -4587,6 +4618,10 @@ Status Ext4Node::create_symlink_active(std::string_view name, std::string_view t
         {&data, Ext4TimestampFields::all, true}
     };
     if (auto status = fs_->prepare_event(event, times); !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->journal_reserve(credits::create); !status)
     {
         return status;
     }
@@ -5026,6 +5061,10 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     {
         return status;
     }
+    if (auto status = fs_->journal_reserve(credits::link); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     if (auto status = fs_->insert(ino_, parent.value(), name, source.ino_, fs_->metadata(data.value()).type);
         !status.ok())
@@ -5246,6 +5285,10 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
     {
         to.value() = from.value();
     }
+    if (auto status = fs_->journal_reserve(credits::rename); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     if (target_number)
     {
@@ -5429,6 +5472,10 @@ Status Ext4Node::remove_active(std::string_view name, bool directory)
     {
         return status;
     }
+    if (auto status = fs_->journal_reserve(credits::remove); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
     if (fs_->durable())
     {
@@ -5481,6 +5528,10 @@ Status Ext4FileSystem::apply_mode(u32 ino, Inode& record, u32 mode)
     TimestampEvent event;
     const TimestampTarget target{&record, Ext4TimestampFields::change};
     if (auto status = prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = journal_reserve(1); !status)
     {
         return status;
     }
@@ -5579,6 +5630,10 @@ Status Ext4Node::chown_active(u32 uid, u32 gid, bool clear_set_id)
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget target{&data.value(), Ext4TimestampFields::change};
     if (auto status = fs_->prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->journal_reserve(1); !status)
     {
         return status;
     }

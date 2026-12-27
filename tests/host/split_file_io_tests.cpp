@@ -1562,8 +1562,17 @@ void passed_by(Kernel& kernel, const std::vector<std::byte>& image)
 void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
 {
     auto& s = kernel.scheduler();
-    for (bool opening : {false, true})
+    enum class Case
     {
+        descriptor,
+        path,
+        opening,
+        killed
+    };
+    for (auto scenario : {Case::descriptor, Case::path, Case::opening, Case::killed})
+    {
+        const bool path = scenario == Case::path;
+        const bool opening = scenario == Case::opening || scenario == Case::killed;
         Disk disk(image);
         auto volume = std::make_unique<fs::Ext4FileSystem>();
         CHECK(volume->mount(
@@ -1579,7 +1588,9 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
         auto& p = *s.find(pid);
         auto& t = p.leader();
         activate(kernel, pid, pid);
-        auto id = s.allocate_description({.writable = true, .node = target});
+        CHECK(target->retain());
+        auto id =
+            path ? Result<u16>{sched::invalid_description} : s.allocate_description({.writable = true, .node = target});
         CHECK(id);
         fs::SyncTicket writer{};
         {
@@ -1589,7 +1600,24 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
         }
         t.syscall_pending = true;
         bool complete = true;
-        if (opening)
+        if (path)
+        {
+            CHECK(
+                io::FileCalls::prepare(
+                    kernel,
+                    p,
+                    0,
+                    complete,
+                    [&](io::Request& request) -> i64
+                    {
+                        request.truncation.node = target;
+                        return -11;
+                    }
+                )
+                == 0
+            );
+        }
+        else if (opening)
         {
             // Model the open after path resolution, before descriptor publication.
             auto slot = s.reserve_descriptor_slot(p.resources(), 4);
@@ -1624,12 +1652,42 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
             CHECK(native::step(kernel));
         }
         CHECK(p.job_control().stopped && t.syscall_pending && !io::owners && !request.owns);
-        CHECK(writer.poll() && target->metadata().size == page && s.open_description(id.value()));
+        CHECK(writer.poll() && target->metadata().size == page && (path || s.open_description(id.value())));
         CHECK(!opening || request.truncation.slot);
+        // Keep the submission pending through the wait registration poll.
+        disk.delay = 4;
         static_cast<void>(native::private_generate_signal(kernel, p, {{18, 0, 1, 0}}));
-        CHECK(!p.job_control().stopped && native::step(kernel) && !t.syscall_pending);
+        CHECK(!p.job_control().stopped && native::step(kernel) && t.syscall_pending);
+        CHECK(request.sync.waiting && !request.sync.retry && disk.active);
+        CHECK(!opening || request.truncation.slot);
+        const auto commits = volume->durable_report().commits;
+        if (scenario == Case::killed)
+        {
+            static_cast<void>(s.request_group_exit(pid, {0, 9}));
+        }
+        for (usize turn = 0; request.caller.tid && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!request.caller.tid && !disk.active && volume->durable_report().commits == commits + 1);
+        if (scenario == Case::killed)
+        {
+            CHECK(!io::owners && !io::polling && !target->metadata().size);
+            CHECK(!p.fd_table().entry(4)->used && !p.fd_table().entry(4)->reservation);
+            CHECK(!s.open_description(id.value()));
+            release(kernel, pid);
+            continue;
+        }
+        CHECK(!t.syscall_pending);
         CHECK(t.native_frame.registers[14] == (opening ? 4u : 0u) && !target->metadata().size);
-        CHECK(opening ? p.fd_table().entry(4)->description == id.value() : !s.open_description(id.value()));
+        if (path)
+        {
+            CHECK(kernel.posix().publish_truncate(request.truncation).status().code() == StatusCode::bad_descriptor);
+        }
+        else
+        {
+            CHECK(opening ? p.fd_table().entry(4)->description == id.value() : !s.open_description(id.value()));
+        }
         release(kernel, pid);
     }
 }

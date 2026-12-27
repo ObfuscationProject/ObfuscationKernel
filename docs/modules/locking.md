@@ -335,8 +335,10 @@ writes, truncate, mapping admission and write-back across mounts. This
 also serializes unrelated cached file data operations. VM calls into a
 provider reuse the hold. A provider still owns its own gate for each
 operation. A counted write publishes its accepted bytes to the mapped
-frame before giving up either gate. Both gates drop before a scheduler
-wait. Poll and resume need only `fs_provider` because the checkpoint
+frame before giving up either gate. Truncate holds `mapped_file` from
+revocation through publication of the new mapped size, including when
+the mount must finish freeing blocks later. Both gates drop before a
+scheduler wait. Poll and resume need only `fs_provider` because the checkpoint
 borrows no VM frames. Never call a provider under `shm_gate`, `mm` or `page_cache`.
 
 A write fault holds mm and takes `page_cache` only to queue its page.

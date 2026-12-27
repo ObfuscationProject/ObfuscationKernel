@@ -62,6 +62,91 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
 provider gate, never from an allocator callback.
 
+## Durable journal reservations
+
+Under the provider gate each mutation reserves its worst case before its
+first change. A reservation can synchronously checkpoint the earlier batch.
+It fails without staging the operation if even an empty transaction is
+too small. The 96 payload slots include forgotten images until commit.
+The usable JBD2 ring must fit two copies of the payload budget with their
+descriptors and commit records. If the 40 undo slots could run out first,
+the writer checkpoints before starting the step.
+
+The following conservative bounds count filesystem blocks. One allocation
+costs a bitmap and descriptor, with the superblock shared across the step.
+A stale allocation hint can also initialize one extra bitmap and descriptor
+before wrapping. One extent insertion costs at most 14 blocks excluding the
+inode, superblock and hint allowance. That covers four allocations (data
+and three tree blocks) and both sides of three splits. A directory insert
+reserves 53 including the parent inode, superblock, hint, four existing
+htree blocks and up to three new directory blocks with their mappings.
+Inline directory expansion fits the same bound. Nested helpers never start
+a checkpoint inside a namespace change. In isolation, inline conversion
+costs at most six images for regular data and seven for a directory,
+whose contents are themselves journalled.
+
+| Operation | Payload bound |
+| --- | --- |
+| Read or listing with atime, set times, chmod, change mode, chown, mount free-count correction | 1 each |
+| Write-through write or append | 18 for the first block or a new mapping, 1 for a later overwrite |
+| Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
+| First write to an inline file | Add 2 for the conversion allocation |
+| Create file, socket, directory or symlink | 59 including the child inode and optional block |
+| Hard link | 54 |
+| Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
+| Unlink or rmdir | 8 before detached-inode cleanup |
+| Truncate to the same size or grow | 1, or 6 with inline conversion |
+| Shrink, last close, immediate reclamation after removal or replacement, classic orphan or orphan-file recovery | 56 per step |
+| Clear the orphan-file feature marker after cleanup | 1 |
+
+The old write-back reservation was 24 per page. Write-through asked for
+16 only when allocating. Namespace and single-inode changes relied on
+batch headroom or an inner conversion check. Free-count correction,
+orphan cleanup on mount and resize had no operation-wide reservation.
+Last close used the same 40 slots as the batch pressure threshold.
+
+For a single shrink, let G count the groups containing freed data or tree
+blocks and D the descriptor blocks covering them. A single transaction
+could need G + D + 6 slots including the superblock, inode, up to three
+surviving tree blocks and a partial tail. Deleting the whole inode could
+need G + D + 8 including the inode bitmap and descriptor, attribute
+release, chain predecessor or orphan-file slot. G can reach 1024 and D
+can reach 64. The old 40-block batch headroom did not bound either case.
+
+The right-to-left walk stops starting new groups or subtrees after adding
+32 slots. Starting at 31 it can still charge three for the last group,
+six for unwinding three tree levels and six for collapsing the root.
+Ten more cover the inode, superblock, tail, predecessor, orphan-file slot,
+attribute and inode allocation metadata with one slot spare. Reserving 56
+leaves at most 40 earlier slots to undo, even if many freed blocks have
+staged images to forget. Writable admission checks that one such step fits.
+After the first commit the truncate has the transaction to itself, so later
+steps stop at 72 slots unless the log is too short for 96. Neighbouring
+blocks of a scattered file otherwise reach 32 slots after a few blocks each
+time. Each step runs under the provider gate. A captured truncate can
+park at a commit barrier or home write. The mount keeps one checkpoint
+generation across the steps, so no other operation can use the batch
+between them. After each home flush the finisher reads the saved inode,
+reserves the next step and walks the remaining tree from the right.
+The last commit retires the generation. Direct truncation, recovery and
+last close run their internal commits synchronously.
+
+The first split publishes the target size, any zeroed tail, the shortened
+tree and a classic orphan link in one transaction. A file unlinked while
+open stays at its existing place on the chain. Each step saves the updated
+tree, checksums, block counts and allocation state before checkpointing.
+After replay, writable mount resumes a linked regular file at its recorded
+size and frees an unlinked inode completely. Inode flags that refuse writes
+(chattr +A) do not stop it. A linked file without a plain extent tree keeps
+its blocks and only leaves the list. Only the final step retires
+the marker. A cut during recovery can repeat this process. Truncates that
+fit one step need no new orphan link.
+
+An orphan-file block holds up to 254, 510 or 1022 entries. Recovery
+checkpoints one victim and its cleared, checksummed slot together before
+processing another. Clearing `orphan_present` takes one superblock image
+after all slots are empty.
+
 ## Durable allocation and ordered data
 
 Until the first block free in a batch, a clear allocation bit cannot have
@@ -126,8 +211,8 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the
 durable profile adds the first three). Unsupported feature bits are rejected
-before any write. The default modern `mke2fs -t ext4` feature set (`64bit`,
-`orphan_file`) is not writable by either profile. ObfuscationOS `tools/mkext4.py` produces the supported
+before any write. The durable profile accepts `64bit` and `orphan_file` within its geometry
+limits. The legacy profile rejects both. ObfuscationOS `tools/mkext4.py` produces the supported
 format explicitly, with initialized inode tables and no journal.
 
 ## Symbolic links
@@ -256,6 +341,10 @@ Captured file sync, truncate and periodic write-back join an older
 checkpoint before changing permissions or taking the dirty list. A
 joining file call retries admission after the checkpoint. The mapping
 gate excludes another split writer between admission and page transfer.
+An admitted truncate revokes whole pages, discards their dirty entries
+and zeros the mapped tail under the same hold before it can sleep.
+A helper or exiting owner finishes the storage work without touching
+the aliases again. A refusal before admission leaves the old size intact.
 Calls without a ticket, including msync, detach and shutdown, drain
 outstanding work synchronously before the provider copies page data.
 
@@ -346,7 +435,10 @@ Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
 These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
 block images. Delayed requests exercise mapped stores during a parked
 write, joined sync and shrink, transfer errors, detach, shutdown and
-read-back after remount. The tests bound descriptor reads during retries
+read-back after remount. A 10 MiB write on small groups forces a second
+shrink step. The model checks that a revoked dirty page stays detached
+through the first commit and reads as zero after draining and regrowth.
+The tests bound descriptor reads during retries
 on nearly full 32-group volumes. The 4 KiB cases also exercise unsupported mappings,
 open and unlink races, orphan release, loss before a refused freeze,
 device failure and recovery by the kernel and e2fsck after shutdown.
@@ -355,7 +447,7 @@ These checks do not exercise guest faults or disk transports.
 ## Split checkpoints on a durable mount
 
 A captured write that closes a batch waits for the checkpoint before it
-reports the accepted bytes. The same mount cursor serves file `fsync`,
+reports the accepted bytes. The same mount cursor serves truncate, file `fsync`,
 `fdatasync`, native persistent sync and the periodic age check. Direct
 kernel calls without a `SyncScope`, pressure commits inside mutations,
 recovery and the shutdown seal run to completion.
@@ -424,8 +516,9 @@ An error stops shutdown. The driver's deadline for each request is the only
 time limit, so a slow disk delays a shutdown and does not fail it.
 PREPARE and refused COMMIT leave housekeeping running.
 
-Group exit drains a captured write or sync before releasing its original
-description and claims. A successful pending sequential write publishes
+Group exit drains a captured write, truncate or sync before releasing its
+original references and claims. Cancellation drops an unpublished open
+slot even when the truncate itself committed. A successful pending sequential write publishes
 its resolved end offset even if the caller exits. Failure of the chunk's
 own commit leaves it out of both the count and position.
 
@@ -492,6 +585,8 @@ write and flush traces and final images, injects failed barriers and
 exercises an arriving writer with a two-page cache. It also checks report
 visibility during a flush, automatic commits, wait races, concurrent pollers,
 competing calls, cancellation and draining a periodic checkpoint before sealing.
+The truncate cases cover stop during admission, completion by path or
+descriptor and group exit during an unpublished `O_TRUNC` open.
 After a shrink inside a block, a captured append spans the retained block
 and a fresh block. A cut with the overwrite pending must recover the cleared
 tail and the new bytes in the fresh block.
@@ -499,6 +594,9 @@ tail and the new bytes in the fresh block.
 `python3 scripts/test_ext4_durable.py` compares synchronous and
 submitted traces and images, injects faults at each request in a small
 growth transaction and includes a submitted batch in the recovery matrix.
+The large and fragmented shrink matrices use delayed submissions under
+journal pressure. They also check recovery after another cut during
+cleanup and last release while a detached file's shrink is pending.
 These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,

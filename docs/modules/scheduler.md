@@ -246,6 +246,12 @@ participate in stop admission without claiming a file position or excluding
 writers. A stop waits for an active checkpoint to finish even on a mount
 without housekeeping. Any caller can still help the mount finish it.
 
+A captured truncate that starts its own checkpoint keeps the writer claim
+until the mount finishes all steps. On success, path truncate releases its
+node and `O_TRUNC` publishes its reserved descriptor. Neither repeats the
+size change. Group exit drains the checkpoint and cancels an unpublished
+slot before dropping the description.
+
 When a provider arms an ordinary wait before moving any bytes, the request releases
 its claims. On wake it rechecks admission and reacquires the claims.
 A `writev` that staged input before this wait retries from byte zero of

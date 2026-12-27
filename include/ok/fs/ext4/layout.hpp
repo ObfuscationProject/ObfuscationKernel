@@ -607,6 +607,7 @@ private:
         HomeBitmap bitmap{};
         Block data{};
         u32 head{};
+        u32 truncate_ino{};
         usize home{}, count{};
         std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
         u64 serial{};
@@ -692,7 +693,8 @@ private:
     void seal_extent_block(u32 ino, const Inode& owner, Block& block) const;
     Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical);
     Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position);
-    Status extent_truncate(u32 ino, Inode& inode, u32 keep);
+    Status extent_truncate(u32 ino, Inode& inode, u32 keep, bool captured = false);
+    Status continue_truncate();
     Status orphan_add(u32 ino, Inode& record);
     Status orphan_remove(u32 ino);
     Status release_inode(u32 ino, Inode& record);
@@ -762,7 +764,7 @@ private:
     Result<u32> symlink_block(const Inode& inode) const;
     Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
     Status zero_tail(const Inode& inode);
-    Status resize(u32 ino, Inode& inode, usize size);
+    Status resize(u32 ino, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);

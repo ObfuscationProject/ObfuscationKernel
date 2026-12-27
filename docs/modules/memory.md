@@ -323,7 +323,9 @@ directory clone and one translation update per affected owner. It checks
 pins before calling the provider. A refusal leaves the old size
 and bytes available for fault recovery. Successful shrink clears the cut
 bytes and drops dirty entries for whole pages beyond EOF so that regrowth
-keeps those holes sparse. Growth clears the old partial tail again and
+keeps those holes sparse. A captured shrink publishes these changes
+before its first wait. Completing later ext4 steps needs no VM frames.
+Growth clears the old partial tail again and
 makes the retained frames recoverable on a user or kernel fault.
 Revocation can fail under
 directory allocation pressure or with EBUSY on a pin.

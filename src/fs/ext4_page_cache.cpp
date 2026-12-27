@@ -18,6 +18,7 @@
 // every later one fail, unwritten dirty data is lost, and the last committed
 // transaction stays consistent on disk.
 
+#include "ext4/credits.hpp"
 #include "mapped_file.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
@@ -206,7 +207,7 @@ Status Ext4FileSystem::cache_write(
         }
         // A commit here exposes nothing of this page yet: reserve room for
         // all of its allocations before the first one.
-        if (auto status = journal_reserve(24); !status)
+        if (auto status = journal_reserve(ext4_detail::credits::write(page_bytes / block_size_)); !status)
         {
             return status;
         }

@@ -88,12 +88,13 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
 ## Transaction protocol
 
 Metadata writes go to a bounded in-memory transaction (96 blocks); reads see
-it. The transaction spans operations (a batch). A failed operation is undone
-inside the batch: the first time it changes a block staged by an earlier
-operation, the block's image is saved (40 at most; past that a failure
-quarantines the mount instead), and on failure those images return and the
-blocks it added are dropped. A write keeps the pages it completed before a
-failing page (a short write). When a batch is due (see D10) it commits:
+it. The transaction spans operations (a batch). Each operation or consistent
+step reserves its [worst-case payload](../modules/ext4-storage.md#durable-journal-reservations)
+before staging. Admission accounts for descriptors, the commit record and
+the 40 undo images, checkpointing the preceding batch if necessary. Failure
+within a step restores earlier staged images and drops the blocks it added.
+A write keeps the pages it completed before a failing page (a short write).
+When a batch is due (see D10) it commits:
 
 1. Write newly allocated data home, then write the journal superblock
    (`s_start` = this transaction, `s_sequence`). Set and flush `needs_recovery`
@@ -117,6 +118,18 @@ bytes in a journal image of that block and commits it with the shorter inode.
 This keeps the old bytes intact until commit. The checkpoint completes before
 another write can reuse the block, so an append at the new end needs no
 extra I/O. A hole at the new end needs no block.
+
+Shrinks and detached-inode cleanup reserve 56 slots initially and up to
+96 on later steps when the ring can hold two such transactions. If the
+right-to-left walk must stop, the first commit records the shorter size
+and a classic orphan link along with the tail and the first frees. Open
+unlinked files already have a link. Subsequent commits update the tree and
+allocation accounting while leaving the orphan reachable. The final step
+removes the link for a named file or retires the inode on last close.
+A captured shrink can suspend between device operations. The mount owns
+the inode number and the frozen transaction until the home flush. A
+helper can then reserve the next step from the committed inode, even if
+the initiating thread is exiting.
 
 ## File data: write-back and ordering
 
@@ -171,9 +184,9 @@ or fsync of any file (the whole batch), on `freeze_clean()`, after
 `batch_operations` mutating operations, on age or on pressure. The age
 check starts a commit once the batch reaches `batch_seconds` on the
 housekeeping clock. Without a housekeeping driver only size, pressure
-and sync commit. A crash loses at most
-the uncommitted batch, and recovery always lands on an operation boundary that
-ended a batch. `batch_operations = 1` restores one transaction per operation.
+and sync commit. A crash can lose the uncommitted batch. Recovery finishes
+an interrupted shrink at its committed target size. `batch_operations = 1`
+commits each mutation before return, including all steps of a large shrink.
 
 `sync` (and `fsync`) writes pages home, commits and writes `s_start = 0`.
 It clears `needs_recovery` unless shutdown has already recorded mapped
@@ -189,7 +202,10 @@ space or an unsupported write, ext4 flushes `needs_recovery` before the
 pages are dropped. The shutdown seal leaves that flag set
 ([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
-orphan list, each orphan in its own transaction.
+classic chain and orphan file. Each entry remains discoverable through all
+cleanup commits. Linked regular files retain their prefix through the last
+partial block. Unlinked inodes lose all mappings and their inode allocation.
+An orphan-file slot is cleared and resealed in its victim's final transaction.
 
 Assumption: like Linux ext4, the in-place update of the 1 KiB primary
 superblock (setting/clearing `needs_recovery`) is treated as atomic. Every other
@@ -234,6 +250,17 @@ Kept separate; none of them is physical power loss on hardware.
     replay against the reference tree and with `e2fsck -fn`. It also syncs
     an unaligned shrink and appends zeros at exactly that end. Even a cut
     between the append commit and overwrite must hide the discarded bytes.
+  - With 52 inode table blocks staged, shrink a 26 MiB file to 100 bytes
+    and a fragmented 16 MiB file to a block boundary on 256-block groups.
+    Delay submissions, finish one shrink through a joining ticket and
+    drain the other on cancellation. Recover every barrier and seeded
+    samples between them, cut recovery
+    again after a commit and check the tree, tail and `e2fsck -fn`. Check
+    last close behind another orphan, mount cleanup, 100 victims in one
+    orphan-file block, a linked orphan-file entry and short-log refusal.
+    Check linked noatime and block-mapped orphans. Shrink 9,000 scattered
+    blocks in at most two commits on the normal ring and repeat on a
+    116-block ring with smaller steps.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure

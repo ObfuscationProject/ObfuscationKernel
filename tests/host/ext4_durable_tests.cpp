@@ -975,6 +975,131 @@ void ordered_failure(const char* path)
     save(path, disk.image());
 }
 
+// One inode per table block, so journal pressure is independent of directory packing.
+constexpr usize pressure_blocks = 52;
+
+void prepare_pressure(fs::Node& root)
+{
+    for (usize i = 0; i < pressure_blocks * 4; ++i)
+    {
+        make(root, entry_name(i));
+    }
+}
+
+void fill_batch(fs::Ext4FileSystem& filesystem, u32 mode)
+{
+    CHECK_OK(filesystem.sync());
+    for (usize i = 0; i < pressure_blocks; ++i)
+    {
+        auto file = find(*filesystem.root(), entry_name(i * 4));
+        CHECK(file);
+        CHECK_OK(file->chmod(mode));
+    }
+    CHECK(filesystem.durable_report().staged_blocks == pressure_blocks);
+}
+
+void reservations(const char* path)
+{
+    RecordingDevice disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    auto config = options(true);
+    config.batch_operations = 256;
+    CHECK_OK(filesystem.mount(disk, config));
+    auto& root = *filesystem.root();
+    CHECK(root.metadata().block_size == 1024);
+    auto file = make(root, "data");
+    prepare_pressure(root);
+    u32 mode = 0600;
+    const auto check = [&](auto operation)
+    {
+        fill_batch(filesystem, mode++);
+        const auto before = filesystem.durable_report();
+        operation();
+        const auto after = filesystem.durable_report();
+        CHECK(after.commits == before.commits + 1 && after.staged_blocks && after.staged_blocks < pressure_blocks);
+    };
+    check([&] { CHECK_OK(file->write(0, bytes(pattern(4096, 83)))); });
+    check([&] { make(root, "dir", fs::NodeType::directory); });
+    check([&] { CHECK_OK(root.create_symlink("long", std::string(900, 't'), 0, 0)); });
+    check([&] { CHECK_OK(root.link("alias", *file.node)); });
+    check([&] { CHECK_OK(root.rename("alias", root, "second")); });
+    CHECK_OK(filesystem.sync());
+    CHECK(read_all(*file.node) == pattern(4096, 83));
+    save(path, disk.image());
+}
+
+// Neighbouring file blocks in different groups, about 40 groups in all.
+constexpr usize scattered_blocks = 9000;
+
+void scatter(const char* path)
+{
+    RecordingDevice disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto file = make(*filesystem.root(), "scattered");
+    const usize block = filesystem.root()->metadata().block_size;
+    const auto data = pattern(block, 29);
+    // Blocks are allocated in write order.
+    for (usize i = 0; i < scattered_blocks; ++i)
+    {
+        CHECK_OK(file->write(i * 2377 % scattered_blocks * block, bytes(data)));
+    }
+    CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
+void captured_shrink(fs::Node& file, usize size, bool drain)
+{
+    fs::SyncTicket ticket{};
+    {
+        const fs::SyncScope scope(&file, ticket);
+        CHECK(file.truncate(size).code() == StatusCode::would_block);
+    }
+    CHECK(ticket.waiting && !ticket.retry);
+    const auto serial = ticket.serial;
+    fs::SyncTicket peer{};
+    {
+        const fs::SyncScope scope(&file, peer);
+        CHECK(file.query_metadata().status().code() == StatusCode::would_block);
+    }
+    CHECK(peer.retry && peer.serial == serial);
+    // A killed owner drains its own work. A peer can also finish the generation.
+    if (drain)
+    {
+        CHECK_OK(ticket.poll(true));
+    }
+    while (peer.mount)
+    {
+        auto status = peer.poll();
+        CHECK(status || status.code() == StatusCode::would_block);
+        CHECK(peer.serial == serial);
+    }
+    if (!drain)
+    {
+        CHECK_OK(ticket.poll());
+    }
+    CHECK(!ticket.mount && file.metadata().size == size);
+}
+
+void gather(const char* path, usize commits)
+{
+    DelayedDisk disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    auto config = options(true);
+    config.submission = &disk;
+    CHECK_OK(filesystem.mount(disk, config));
+    auto file = find(*filesystem.root(), "scattered");
+    CHECK(file);
+    const auto before = filesystem.durable_report().commits;
+    captured_shrink(*file.node, 0, false);
+    CHECK(!disk.pending && disk.submitted);
+    const auto used = filesystem.durable_report().commits - before;
+    std::printf("scattered truncate: %llu commits\n", static_cast<unsigned long long>(used));
+    CHECK(used && used <= commits);
+    CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
 // ---- power-cut matrix ----------------------------------------------------
 
 // The reference tree records step boundaries. Several steps may commit together.
@@ -1190,9 +1315,167 @@ std::vector<std::function<void(fs::Ext4FileSystem&)>> mixed_steps(u32 b)
     return steps;
 }
 
-int crash_matrix(const char* image_path, const char* outdir, bool mixed)
+// Small groups let a 32 MiB image cover more bitmaps than a transaction.
+void prepare_large(std::vector<std::byte>& base, bool fragmented)
 {
+    RecordingDevice disk(std::move(base));
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto& root = *filesystem.root();
+    CHECK(root.metadata().block_size == 1024);
+    prepare_pressure(root);
+    auto file = make(root, "large");
+    const auto data = pattern(4096, 71);
+    usize offset = 0;
+    if (fragmented)
+    {
+        for (; offset < 1024 * 1024; offset += 2048)
+        {
+            CHECK_OK(file->write(offset, bytes(data).first(1024)));
+        }
+    }
+    for (; offset < (fragmented ? 16u : 26u) * 1024 * 1024; offset += data.size())
+    {
+        CHECK_OK(file->write(offset, bytes(data)));
+    }
+    CHECK_OK(filesystem.sync());
+    base = std::move(disk.image());
+}
+
+// The large victim is behind another orphan, both on last close and after a cut.
+void large_release(const std::vector<std::byte>& base, const std::string& directory)
+{
+    RecordingDevice disk(base);
+    fs::Ext4FileSystem filesystem;
+    auto config = options(true);
+    config.batch_operations = 256;
+    CHECK_OK(filesystem.mount(disk, config));
+    auto& root = *filesystem.root();
+    auto victim = find(root, "large");
+    auto head = make(root, "head");
+    CHECK_OK(root.remove("large", false));
+    CHECK_OK(root.remove("head", false));
+    fill_batch(filesystem, 0600);
+    const auto before = root.filesystem_statistics();
+    CHECK(before);
+    RecordingDevice cut(disk.image());
+    CHECK_OK(victim.node->release());
+    victim.node = nullptr;
+    CHECK_OK(head.node->release());
+    head.node = nullptr;
+    CHECK_OK(filesystem.sync());
+    const auto after = root.filesystem_statistics();
+    CHECK(after && after.value().free_blocks >= before.value().free_blocks + 26 * 1024);
+    save((directory + "/close.img").c_str(), disk.image());
+
+    fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(cut, options(true)));
+    CHECK(recovered.durable_report().reclaimed_orphans == 2);
+    CHECK_OK(recovered.sync());
+    const auto replay = recovered.root()->filesystem_statistics();
+    CHECK(replay && replay.value().free_blocks == after.value().free_blocks);
+    save((directory + "/reclaim.img").c_str(), cut.image());
+}
+
+// Last release can arrive after the first step, before its home writes.
+void parked_release(const std::vector<std::byte>& base)
+{
+    DelayedDisk disk(base);
+    fs::Ext4FileSystem filesystem;
+    auto config = options(true);
+    config.submission = &disk;
+    CHECK_OK(filesystem.mount(disk, config));
+    auto& root = *filesystem.root();
+    auto victim = find(root, "large");
+    CHECK_OK(root.remove("large", false));
+    CHECK_OK(filesystem.sync());
+    const auto before = root.filesystem_statistics();
+    CHECK(before);
+    fs::SyncTicket ticket{};
+    {
+        const fs::SyncScope scope(victim.node, ticket);
+        CHECK(victim->truncate(100).code() == StatusCode::would_block);
+    }
+    CHECK(ticket.waiting && !ticket.retry);
+    CHECK_OK(victim.node->release());
+    victim.node = nullptr;
+    CHECK(disk.pending && ticket.poll().code() == StatusCode::would_block);
+    RecordingDevice cut(disk.image());
+    CHECK_OK(ticket.poll(true));
+    CHECK(!disk.pending && !ticket.mount);
+    CHECK_OK(filesystem.sync());
+    const auto after = root.filesystem_statistics();
+    CHECK(after && after.value().free_blocks >= before.value().free_blocks + 26 * 1024);
+
+    fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(cut, options(true)));
+    CHECK(recovered.durable_report().reclaimed_orphans == 1);
+    CHECK_OK(recovered.sync());
+    const auto replay = recovered.root()->filesystem_statistics();
+    CHECK(replay && replay.value().free_blocks == after.value().free_blocks);
+}
+
+std::vector<std::function<void(fs::Ext4FileSystem&)>> shrink_steps(bool fragmented)
+{
+    return {
+        [](fs::Ext4FileSystem& f) { fill_batch(f, 0600); },
+        [fragmented](fs::Ext4FileSystem& f)
+        {
+            auto file = find(*f.root(), "large");
+            const usize size = fragmented ? 386 * 1024 : 100;
+            const auto before = f.durable_report();
+            CHECK(before.staged_blocks == pressure_blocks);
+            captured_shrink(*file.node, size, fragmented);
+            CHECK(f.durable_report().commits >= before.commits + 2);
+            CHECK(read_all(*file.node).substr(0, 100) == pattern(100, 71));
+        },
+        [](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); }
+    };
+}
+
+// e2fsck -fn leaves the scratch image unchanged between survivors.
+void save_survivor(const char* path, const std::vector<std::byte>& image, const std::vector<std::byte>& previous)
+{
+    if (previous.empty())
+    {
+        save(path, image);
+        return;
+    }
+    CHECK(previous.size() == image.size());
+    auto* file = std::fopen(path, "r+b");
+    CHECK(file);
+    for (usize at = 0; at < image.size(); at += 4096)
+    {
+        const auto size = std::min<usize>(4096, image.size() - at);
+        if (std::memcmp(image.data() + at, previous.data() + at, size))
+        {
+            CHECK(!std::fseek(file, static_cast<long>(at), SEEK_SET));
+            CHECK(std::fwrite(image.data() + at, 1, size, file) == size);
+        }
+    }
+    CHECK(!std::fclose(file));
+}
+
+bool commit_record(const RecordingDevice::Operation& op)
+{
+    return op.data.size() >= 8 && !std::memcmp(op.data.data(), "\xc0\x3b\x39\x98\0\0\0\2", 8);
+}
+
+int crash_matrix(const char* image_path, const char* outdir, std::string_view workload)
+{
+    const bool mixed = workload == "mixed";
+    const bool fragmented = workload == "fragmented";
+    const bool shrink = fragmented || workload == "large";
     auto base = load(image_path);
+    if (shrink)
+    {
+        prepare_large(base, fragmented);
+        if (!fragmented)
+        {
+            large_release(base, outdir);
+            parked_release(base);
+        }
+    }
     if (mixed)
     {
         prepare_mixed(base);
@@ -1206,13 +1489,19 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
         fs::Ext4FileSystem filesystem;
         auto config = options(true);
         config.submission = &recorder;
+        if (shrink)
+        {
+            config.batch_operations = 256;
+        }
         CHECK_OK(filesystem.mount(recorder, config));
         CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
         block_size = filesystem.root()->metadata().block_size;
         states.push_back(tree(filesystem));
         completed.push_back(recorder.log().size());
         settled.push_back(true);
-        for (const auto& step : mixed ? mixed_steps(block_size) : crash_steps(block_size))
+        for (const auto& step : shrink  ? shrink_steps(fragmented)
+                                : mixed ? mixed_steps(block_size)
+                                        : crash_steps(block_size))
         {
             step(filesystem);
             states.push_back(tree(filesystem));
@@ -1245,6 +1534,7 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
     std::printf("crash matrix: %zu device operations, %zu steps\n", log.size(), completed.size() - 1);
     const std::string scratch = std::string(outdir) + "/cut.img";
     usize checked = 0, fsck_runs = 0;
+    std::vector<std::byte> previous;
 
     enum Policy
     {
@@ -1256,8 +1546,18 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
     };
 
     const char* policy_names[] = {"flushed", "issued", "subset", "torn"};
+    u32 random = fragmented ? 0xe87d6312u : 0x94a533efu;
+    usize resumed = 0;
     for (usize cut = 0; cut <= log.size(); ++cut)
     {
+        // For large images keep every barrier and sample cuts inside the write runs.
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        if (shrink && cut && !log[cut - 1].flush && random % 19)
+        {
+            continue;
+        }
         usize last_flush = 0;
         for (usize i = 0; i < cut; ++i)
         {
@@ -1271,6 +1571,10 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
             if (policy != flushed && last_flush == cut)
             {
                 continue; // Nothing volatile: identical to `flushed`.
+            }
+            if (shrink && last_flush != cut && policy != int((random >> 8) % policies))
+            {
+                continue;
             }
             auto image = base;
             usize last_write = cut;
@@ -1327,7 +1631,12 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
                     hi = s;
                 }
             }
-            RecordingDevice disk(std::move(image));
+            std::vector<std::byte> restart;
+            if (shrink && !resumed)
+            {
+                restart = image;
+            }
+            RecordingDevice disk(std::move(image), !restart.empty());
             std::vector<std::string> recovered;
             {
                 fs::Ext4FileSystem filesystem;
@@ -1345,8 +1654,28 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
                     );
                     return 1;
                 }
+                resumed += filesystem.durable_report().reclaimed_orphans;
                 recovered = tree(filesystem);
                 CHECK_OK(filesystem.sync());
+            }
+            if (resumed && !restart.empty())
+            {
+                // Cut the first recovery itself after its first commit barrier.
+                bool committed = false;
+                for (const auto& op : disk.log())
+                {
+                    if (op.flush)
+                    {
+                        if (committed)
+                        {
+                            save((std::string(outdir) + "/restart.img").c_str(), restart);
+                            break;
+                        }
+                        continue;
+                    }
+                    std::memcpy(restart.data() + op.sector * 512, op.data.data(), op.data.size());
+                    committed = commit_record(op);
+                }
             }
             bool matched = false;
             for (usize s = lo; s <= hi && !matched; ++s)
@@ -1404,9 +1733,10 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
             }
             ++checked;
             // Check every mixed survivor, plus flushed, torn and sampled other cuts.
-            if (mixed || policy == flushed || policy == torn || cut % 8 == 0)
+            if (shrink || mixed || policy == flushed || policy == torn || cut % 8 == 0)
             {
-                save(scratch.c_str(), disk.image());
+                save_survivor(scratch.c_str(), disk.image(), previous);
+                previous = std::move(disk.image());
                 const std::string command = "e2fsck -fn " + scratch + " >" + scratch + ".log 2>&1";
                 if (std::system(command.c_str()) != 0)
                 {
@@ -1423,8 +1753,13 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
             }
         }
     }
+    CHECK(!shrink || resumed);
+    if (shrink)
+    {
+        std::printf("sampled shrink: %zu recoveries resumed orphan cleanup\n", resumed);
+    }
     std::printf(
-        "PASS power-cut matrix: %zu cuts x policies, %zu recoveries matched a step boundary, %zu e2fsck -fn clean\n",
+        "PASS power-cut matrix: %zu possible cuts, %zu recoveries matched a step boundary, %zu e2fsck -fn clean\n",
         log.size() + 1,
         checked,
         fsck_runs
@@ -1458,13 +1793,7 @@ int commit_cuts(const char* image_path, const char* outdir, usize stride)
         const auto& op = log[i];
         if (!op.flush)
         {
-            const auto* d = op.data.data();
-            const auto be = [&](usize at)
-            {
-                return (std::to_integer<u32>(d[at]) << 24) | (std::to_integer<u32>(d[at + 1]) << 16)
-                       | (std::to_integer<u32>(d[at + 2]) << 8) | std::to_integer<u32>(d[at + 3]);
-            };
-            commit_pending = be(0) == 0xc03b3998u && be(4) == 2;
+            commit_pending = commit_record(op);
             continue;
         }
         if (!commit_pending)
@@ -1533,16 +1862,46 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
+    if (mode == "short-log")
+    {
+        RecordingDevice disk(load(argv[1]));
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(disk, options(true)));
+        auto& root = *filesystem.root();
+        const auto before = disk.writes();
+        auto result = root.create_child_retained("short", {fs::NodeType::directory, 0755, 0, 0});
+        CHECK(!result && result.status().code() == StatusCode::overflow);
+        CHECK(!find(root, "short") && disk.writes() == before);
+        CHECK(!filesystem.durable_report().staged_blocks && !filesystem.durable_report().aborted_operations);
+        CHECK_OK(filesystem.sync());
+        return 0;
+    }
+    if (mode == "reservations")
+    {
+        reservations(argv[1]);
+        return 0;
+    }
+    if (mode == "scatter")
+    {
+        scatter(argv[1]);
+        return 0;
+    }
+    if (mode == "gather")
+    {
+        CHECK(argc == 4);
+        gather(argv[1], std::strtoul(argv[3], nullptr, 10));
+        return 0;
+    }
     if (mode == "append")
     {
         append_batch(argv[1]);
         ordered_failure(argv[1]);
         return 0;
     }
-    if (mode == "crash" || mode == "mixed")
+    if (mode == "crash" || mode == "mixed" || mode == "large" || mode == "fragmented")
     {
         CHECK(argc == 4);
-        return crash_matrix(argv[1], argv[3], mode == "mixed");
+        return crash_matrix(argv[1], argv[3], mode);
     }
     if (mode == "commit-cuts")
     {

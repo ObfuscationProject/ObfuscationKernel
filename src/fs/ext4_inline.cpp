@@ -365,10 +365,6 @@ Status Ext4FileSystem::inline_expand(u32 ino, Inode& record)
     }
     if (used)
     {
-        if (auto status = journal_reserve(16); !status)
-        {
-            return status;
-        }
         auto block = allocate(false);
         if (!block)
         {

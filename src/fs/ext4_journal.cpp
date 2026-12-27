@@ -12,6 +12,7 @@
 // reallocated until it commits.
 
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
 #include "ok/arch/realtime.hpp"
@@ -376,7 +377,8 @@ Status Ext4FileSystem::load_journal()
     // writer does so with its first transaction, when the log is empty.
     journal_.upgrade = metadata_csum_ && !journal_.csum_v3;
     journal_.recover_on_disk = true;
-    return Status::success();
+    // A last release must always be able to finish a published unlink.
+    return writable_ ? journal_reserve(credits::truncate) : Status::success();
 }
 
 // Replays every committed transaction from s_start in three passes: find the
@@ -968,9 +970,27 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
 
 Status Ext4FileSystem::journal_reserve(usize blocks)
 {
-    if (transaction_count_ + blocks <= transaction_capacity)
+    if (!durable())
     {
-        return Status::success();
+        return {};
+    }
+    // Leave room for the previous log until the new commit is durable.
+    const auto fits = [&](usize count)
+    {
+        const bool v3 = journal_.csum_v3 || journal_.upgrade;
+        const usize tag = v3 ? 16 : (journal_.wide ? 12 : 8);
+        const usize per = (block_size_ - 12 - (v3 ? 4 : 0) - 16) / tag;
+        return count <= transaction_capacity
+               && 2 * (count + (count + per - 1) / per + 1) <= journal_.last - journal_.first;
+    };
+    if (!fits(blocks))
+    {
+        return Status::overflow("ext4 operation exceeds journal capacity");
+    }
+    if (fits(transaction_count_ + blocks)
+        && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
+    {
+        return {};
     }
     return journal_commit();
 }
@@ -1294,6 +1314,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
     const auto fail = [&](Status status)
     {
         state.phase = Phase::idle;
+        state.truncate_ino = 0;
         state.request.submitted = false;
         journal_abort();
         return io_status(status);
@@ -1468,6 +1489,19 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 batch_pending_ = 0;
                 batch_clock_ = false;
                 batch_freed_ = 0;
+                if (state.truncate_ino)
+                {
+                    // Keep the generation frozen until the orphan retirement is durable.
+                    undo_begin();
+                    if (auto status = continue_truncate(); !status)
+                    {
+                        return fail(status);
+                    }
+                    state.home = 0;
+                    state.bitmap.group = ~u32{0};
+                    state.phase = Phase::ordered;
+                    break;
+                }
                 state.phase = state.quiesce ? Phase::empty_log : Phase::idle;
                 break;
             case Phase::empty_flush:
@@ -1605,6 +1639,10 @@ Status Ext4FileSystem::sync_free_counts()
     if (le32(s + 12) == blocks && le32(s + 16) == inodes)
     {
         return Status::success();
+    }
+    if (auto status = journal_reserve(1); !status)
+    {
+        return status;
     }
     put_le32(s + 12, blocks);
     put_le32(s + 16, inodes);
@@ -1785,11 +1823,31 @@ Status Ext4FileSystem::orphan_remove(u32 ino)
 
 Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
 {
-    if (auto status = orphan_remove(ino); !status)
-    {
-        return status;
-    }
     const auto type = le16(record.data()) & mode_type_mask;
+    if (le16(record.data() + 26))
+    {
+        // Resume a linked truncate from the committed size without a new timestamp.
+        // Linux shrinks files whose flags this writer refuses (chattr +A) and
+        // block-mapped ones. Neither may stop the mount: flags do not matter
+        // here, and a file without a plain extent tree only leaves the list.
+        constexpr u32 huge_file_flag = 0x40000; // i_blocks counts filesystem blocks.
+        if (const u32 flags = le32(record.data() + 32);
+            type == mode_regular && !is_inline(record) && (flags & (extents_flag | huge_file_flag)) == extents_flag)
+        {
+            const u64 size = le32(record.data() + 4);
+            if (auto status = extent_truncate(ino, record, static_cast<u32>((size + block_size_ - 1) / block_size_));
+                !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = orphan_remove(ino); !status)
+        {
+            return status;
+        }
+        put_le32(record.data() + 20, 0);
+        return save_inode(ino, record);
+    }
     const bool directory = type == mode_directory;
     if (type == mode_symlink)
     {
@@ -1824,6 +1882,10 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
                 return status;
             }
         }
+    }
+    if (auto status = orphan_remove(ino); !status)
+    {
+        return status;
     }
     if (const u32 attribute = le32(record.data() + 104))
     {
@@ -1919,7 +1981,6 @@ Status Ext4FileSystem::reclaim_orphan_file()
         {
             return io_status(Status::io_error("ext4 orphan file block is corrupt"));
         }
-        bool changed = false;
         for (u32 slot = 0; slot < per; ++slot)
         {
             const u32 ino = le32(data.data() + slot * 4);
@@ -1931,38 +1992,34 @@ Status Ext4FileSystem::reclaim_orphan_file()
             {
                 return io_status(Status::io_error("ext4 orphan file entry leaves the inode table"));
             }
+            if (auto status = journal_reserve(credits::truncate); !status)
+            {
+                return status;
+            }
             auto victim = inode(ino);
             if (!victim)
             {
                 return victim.status();
             }
-            // Unlinked: release it; linked (an interrupted truncate): keep it.
-            if (!le16(victim.value().data() + 26))
+            if (auto status = release_inode(ino, victim.value()); !status)
             {
-                if (auto status = release_inode(ino, victim.value()); !status)
-                {
-                    return status;
-                }
+                return status;
             }
             put_le32(data.data() + slot * 4, 0);
-            changed = true;
+            // Retire this slot atomically with its victim before starting another.
+            if (metadata_csum_)
+            {
+                put_le32(data.data() + block_size_ - 4, checksum());
+            }
+            if (auto status = write_block(physical.value(), data); !status)
+            {
+                return status;
+            }
+            if (auto status = journal_commit(); !status)
+            {
+                return status;
+            }
             ++report_.reclaimed_orphans;
-        }
-        if (!changed)
-        {
-            continue;
-        }
-        if (metadata_csum_)
-        {
-            put_le32(data.data() + block_size_ - 4, checksum());
-        }
-        if (auto status = write_block(physical.value(), data); !status.ok())
-        {
-            return status;
-        }
-        if (auto status = journal_commit(); !status)
-        {
-            return status;
         }
     }
     Block super{};
@@ -1973,6 +2030,10 @@ Status Ext4FileSystem::reclaim_orphan_file()
     auto* s = super.data() + 1024 % block_size_;
     if (le32(s + 100) & ro_orphan_present)
     {
+        if (auto status = journal_reserve(1); !status)
+        {
+            return status;
+        }
         put_le32(s + 100, le32(s + 100) & ~ro_orphan_present);
         if (auto status = write_block(1024 / block_size_, super); !status.ok())
         {
@@ -2010,27 +2071,13 @@ Status Ext4FileSystem::reclaim_orphans()
         {
             return record.status();
         }
-        if (!le16(record.value().data() + 26))
+        if (auto status = journal_reserve(credits::truncate); !status)
         {
-            if (auto status = release_inode(head, record.value()); !status)
-            {
-                return status;
-            }
+            return status;
         }
-        else
+        if (auto status = release_inode(head, record.value()); !status)
         {
-            // A linked inode on the list (an interrupted truncate on Linux)
-            // keeps its data; it only leaves the chain.
-            put_le32(s + 232, le32(record.value().data() + 20));
-            put_le32(record.value().data() + 20, 0);
-            if (auto status = save_inode(head, record.value()); !status.ok())
-            {
-                return status;
-            }
-            if (auto status = write_block(1024 / block_size_, super); !status.ok())
-            {
-                return status;
-            }
+            return status;
         }
         ++report_.reclaimed_orphans;
         if (auto status = journal_commit(); !status)
