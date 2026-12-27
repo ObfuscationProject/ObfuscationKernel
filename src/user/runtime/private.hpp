@@ -593,7 +593,8 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
-    u16 epoll_description{};
+    u16 epoll_description{sched::invalid_description};
+    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
 

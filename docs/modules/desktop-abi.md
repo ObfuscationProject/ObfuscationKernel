@@ -94,10 +94,15 @@ instance itself, or that would nest more than four deep, is `ELOOP`.
 
 ## epoll_wait
 
-`epoll_wait` reads the instance's enabled registrations and runs the common
-readiness wait (`begin_poll`) with an `EpollOutput`: the wait retains each
-registered open description by ID (not through the caller's table), reports
-ready registrations as `epoll_event` records in registration order, at most
+`epoll_wait` pins its instance and takes references to its enabled targets
+under the description lock. Every poll links the instance change channel,
+even for an empty set, and links nested instances too. A successful ADD,
+MOD or DEL wakes that channel after dropping the lock. The owner refreshes
+the snapshot on a generation change and rebuilds the links if it sleeps
+again. A change during linking forces another pass even for a quiet target.
+
+The common readiness wait (`begin_poll`) reports ready registrations
+as `epoll_event` records in registration order, at most
 `maxevents`, and returns how many it wrote. Events are poll's bits plus
 `EPOLLRDHUP` on a hangup; `EPOLLONESHOT` disables a registration once
 reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:
@@ -182,6 +187,11 @@ and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
 grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
 89 had raised it from 16 to 64). No new bump:
 both branches merge as 90. UAPI stays 0.17.0.
+
+The idle-deadline worktree moves registration snapshots out of
+`EpollOutput`. It now describes only the instance and output layout.
+The scheduler owns the readiness generation and the retained snapshot
+operation. These header changes join the worktree's merge-time ABI bump.
 
 ## Advisory file locks
 

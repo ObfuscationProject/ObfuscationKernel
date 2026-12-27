@@ -450,7 +450,12 @@ private:
 };
 
 // Wait channel keys (ThreadWaitReason::device_read; display nodes use keys
-// below 2^16): an eventfd's readers and pollers, and a flock key's waiters.
+// below 2^16). A control operation wakes even an empty epoll instance.
+[[nodiscard]] constexpr u64 epoll_wait_key(DesktopHandle handle)
+{
+    return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
+}
+
 [[nodiscard]] constexpr u64 eventfd_wait_key(DesktopHandle handle)
 {
     return 0x4500000000000000ULL | (u64{handle.generation} << 16) | handle.slot;

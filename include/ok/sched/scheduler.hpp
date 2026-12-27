@@ -1149,7 +1149,8 @@ public:
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    // A parked owner takes a reference per entry and its matching revision.
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, u32* retained_revision = nullptr);
     [[nodiscard]] u32 epoll_revision(u16 epoll) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps the stamp of the reported readiness sample.

@@ -348,6 +348,63 @@ int main()
         "close purge"
     );
 
+    // A different owner edits the instance while epoll_wait is asleep.
+    {
+        const auto counter = linux_call(D::eventfd2, 1, D::nonblock);
+        const auto target = process->fd_table().entry(static_cast<i32>(counter))->description;
+        const auto resume = [&](bool ready)
+        {
+            CHECK(process->state() != sched::ProcessState::blocked);
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            const auto result = native::resume_owned_wait(kernel, *process, process->leader(), complete);
+            CHECK(result && *result == (ready ? 1 : 0) && complete == ready);
+        };
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, -1) == 0 && !done);
+        const auto handle = kernel.scheduler().open_description(epoll_id)->desktop;
+        const auto key = sched::record_wait_key((u64{handle.generation} << 16) | handle.slot);
+        kernel.scheduler().wake_waiters(sched::ThreadWaitReason::device_read, key);
+        CHECK(process->state() == sched::ProcessState::blocked);
+        CHECK(kernel.scheduler().epoll_control(epoll_id, 1, target, counter, D::epollin, 81));
+        resume(true);
+        CHECK(get<u64>(1028) == 81);
+        CHECK(linux_call(0, counter, ua(256), 8) == 8);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, -1) == 0 && !done);
+        CHECK(kernel.scheduler().epoll_control(epoll_id, 2, target, counter, 0, 0));
+        resume(false);
+        CHECK(kernel.scheduler().open_description(target)->references == 1);
+        CHECK(kernel.scheduler().epoll_control(epoll_id, 1, target, counter, D::epollin, 82));
+        resume(false);
+        CHECK(kernel.scheduler().eventfd_write(target, 1, false));
+        resume(true);
+        CHECK(get<u64>(1028) == 82);
+        const auto outer = linux_call(D::epoll_create1, 0);
+        put_event(0, D::epollin | D::epollet, 83);
+        CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, epfd, ua(0)) == 0);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, -1) == 0 && !done);
+        CHECK(kernel.scheduler().epoll_control(epoll_id, 3, target, counter, D::epollin, 84));
+        resume(true);
+        CHECK(get<u64>(1028) == 83 && linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 0);
+        CHECK(kernel.posix().close(static_cast<i32>(outer)));
+        CHECK(linux_call(0, counter, ua(256), 8) == 8);
+        CHECK(kernel.scheduler().epoll_control(epoll_id, 2, target, counter, 0, 0));
+        // An ADD whose wake preceded the link still needs a link to the new file.
+        static const auto instance_id = epoll_id;
+        static const auto counter_id = target;
+        static const auto counter_fd = counter;
+        native::before_poll_links = [](Kernel& k)
+        { CHECK(k.scheduler().epoll_control(instance_id, 1, counter_id, counter_fd, D::epollin, 85)); };
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, -1) == 0 && !done);
+        native::before_poll_links = nullptr;
+        resume(false);
+        CHECK(kernel.scheduler().eventfd_write(target, 1, false));
+        resume(true);
+        CHECK(get<u64>(1028) == 85);
+        CHECK(kernel.posix().close(static_cast<i32>(counter)));
+        CHECK(kernel.scheduler().open_description(epoll_id)->references == 1);
+    }
+
     // eventfd.
     CHECK(linux_call(D::eventfd2, 0, 0x7fff) == -22);
     const auto efd = linux_call(D::eventfd2, 3, D::nonblock);

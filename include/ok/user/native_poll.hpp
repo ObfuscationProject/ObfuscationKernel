@@ -31,23 +31,13 @@ struct PollTimeoutOutput
     PollTimeoutFormat format{PollTimeoutFormat::timespec};
 };
 
-// epoll_wait output (docs/modules/desktop-abi.md): the wait reports ready
-// registrations as struct epoll_event records instead of revents. With it,
-// `descriptions` names each descriptor's registered open description (the
-// wait retains it by ID, not through the caller's table), `data` its
-// epoll_data and `events` its Linux EPOLL* request.
+// The wait pins this instance and follows its enabled registrations.
 struct EpollOutput
 {
     u16 epoll{0xffffu};
     u32 capacity{};
     u8 record_bytes{};
     u8 data_offset{};
-    std::span<const u16> descriptions{};
-    std::span<const u64> data{};
-    std::span<const u32> events{};
-    // EPOLLET state per registration: bit 63 valid, low 63 bits the stamp of
-    // its last report (empty: none valid).
-    std::span<const u64> edges{};
 };
 
 struct PollRequest
