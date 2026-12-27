@@ -699,7 +699,11 @@ int main()
     };
     const auto limit = "/work/" + std::string(31, 'n');
     put_path(limit);
+    fs::path_metrics = {};
     CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == 3 && kernel.posix().close(3));
+    CHECK(!fs::path_metrics.output_bytes);
+    CHECK(invoke(syscall::Number::stat, {path_address, hw::user_begin + 512}) == 0);
+    CHECK(fs::path_metrics.output_bytes == sizeof(ok_stat));
     put_path(limit + "n");
     CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == -36);
     put_path(std::string(255 - limit.size(), '/') + limit);

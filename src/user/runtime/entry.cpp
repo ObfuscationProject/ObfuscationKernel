@@ -1,4 +1,5 @@
 // Native start/step loop, user entry and syscall dispatch.
+#include "../../fs/path_metrics.hpp"
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
 #include "ok/fs/page_cache.hpp"
@@ -1363,7 +1364,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     {
         request.args[1] = static_cast<u64>(static_cast<__INTPTR_TYPE__>(a[1]));
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> buffer;
     FixedString<256> path;
     int path_arg = -1, output_arg = -1, input_arg = -1;
     usize output_size = 0, input_size = 0;
@@ -1594,6 +1595,16 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -14;
         }
+        // Clear only the admitted output, including any ABI padding.
+        if (output_size > buffer.size())
+        {
+            return -14;
+        }
+        for (usize i = 0; i < output_size; ++i)
+        {
+            OK_PATH_COUNT(output_bytes);
+            buffer[i] = std::byte{};
+        }
         request.args[output_arg] = reinterpret_cast<uptr>(buffer.data());
     }
     // A free call takes only a builtin direct handler; any other number runs
@@ -1631,9 +1642,13 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     {
         if (variable_output)
         {
+            if (result.value < 0 || static_cast<u64>(result.value) > output_size)
+            {
+                return -14;
+            }
             output_size = static_cast<usize>(result.value);
         }
-        if (output_size > buffer.size() || !uaccess::copy_to_user(space, a[output_arg], buffer.data(), output_size))
+        if (!uaccess::copy_to_user(space, a[output_arg], buffer.data(), output_size))
         {
             return -14;
         }

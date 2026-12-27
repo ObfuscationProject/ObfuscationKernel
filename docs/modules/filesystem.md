@@ -39,7 +39,9 @@ remaining 256-byte capacity. A refused range is retried in smaller pieces.
 A copy may include bytes beyond the terminator on the same page. A NUL
 ends the walk before the next page. Both pathname boundaries report
 ENAMETOOLONG if no NUL appears in the first 256 bytes. Other native strings
-retain their overflow status.
+retain their overflow status. Native dispatch clears only the admitted
+output range. An open has no output buffer to clear, and stat clears
+the size of its ABI record.
 
 Symlink creation returns the provider's publication status without looking
 up the new name again. A concurrent unlink cannot turn that success into
