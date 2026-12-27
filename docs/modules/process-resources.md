@@ -80,7 +80,10 @@ table, which no request may exceed). Fork copies them and exec keeps them.
 
 A new descriptor takes a number below the soft open-file limit, whichever call
 makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
-Lowering the limit closes nothing. Native mappings are eager, so the process's
+It is the lowest free number, 0 to 2 included. Lowering the limit closes
+nothing, and what needs no new number still works at it: `dup2` of a descriptor
+to itself, `truncate` of a path. Linux `poll` takes at most as many records as
+the soft limit. Native mappings are eager, so the process's
 charge is its mapped user page count: `native_mmap` (and therefore brk), growth
 of the main stack, and the replacement image at exec, are admitted only while
 the result fits the soft address-space limit and the backend's per-space mapping
@@ -90,14 +93,16 @@ leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
 
 The main stack starts with the 16 pages exec gives it and grows down when a
-thread, or a kernel copy for one, touches an address below it. One step adds at
-least 16 pages. The stack may reach `RLIMIT_STACK` below its end, and at most an
+thread, or a kernel copy for one, touches an address below it. One step adds 16
+pages, or only what the touch needs where a limit has no room for more. The stack may reach `RLIMIT_STACK` below its end, and at most an
 eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free
 between it and the next mapping below. `mmap` without a fixed address and the
 program break stay out of that room. A touch the stack cannot grow to is the
 ordinary fault (`SIGSEGV`, or `EFAULT` from a system call), and so is one below
 a stack whose lowest page lost its access. The stack never shrinks. Stacks a
-program maps for its own threads do not grow.
+program maps for its own threads do not grow. As on Linux, exec takes argument
+and environment strings with their pointers up to a quarter of the soft stack
+limit, 128 KiB at least and 256 KiB of strings at most (`E2BIG`).
 
 Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
 resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,
@@ -107,9 +112,11 @@ Other resources keep the static service values and remain read-only.
 
 Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
 `setrlimit` on every profile that has the call, over the same limits and rules
-(`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently, and the
-word calls saturate). Resources nothing enforces read as unlimited, or as 0 for
+(`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently; the 32-bit
+profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
+on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). Resources nothing enforces read as unlimited, or as 0 for
 `RLIMIT_CORE`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`; a request may keep the soft
 value and gets `EINVAL` for another one, so no program is told of a bound that
-does not exist. Another process's pid is `ESRCH`.
+does not exist. The pid of `prlimit64` is 0, the caller's, or
+one of its threads'; another process's is `ESRCH`.
 

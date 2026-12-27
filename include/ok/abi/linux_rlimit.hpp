@@ -10,7 +10,9 @@ namespace ok::abi::linux_user
 // RLIMIT_* numbers and struct rlimit of one Linux profile. The numbers 5 to 9
 // differ on MIPS (arch/mips/include/uapi/asm/resource.h). prlimit64 has two
 // 64-bit words on every profile; getrlimit, ugetrlimit and setrlimit have two
-// words of the profile, where a value that does not fit reads as unlimited.
+// words of the profile. A 32-bit Linux keeps limits in its word: a wide value
+// from 0xffffffff on is unlimited there, and the word calls name unlimited with
+// the profile's own number.
 template <Profile Selected>
 struct ResourceLimitCodec
 {
@@ -40,18 +42,21 @@ struct ResourceLimitCodec
         return static_cast<u32>(resource);
     }
 
-    // RLIM_INFINITY of the profile's word calls; the old getrlimit of the
-    // 32-bit profiles saturates at 2 GiB (Linux COMPAT/__ARCH_WANT_SYS_OLD_GETRLIMIT).
-    [[nodiscard]] static constexpr u64 unlimited(bool old)
+    enum class Call : u8
     {
-        return word == 8 ? ~u64{0} : (old || mips) ? u64{0x7fffffff} : u64{0xffffffff};
-    }
+        wide,
+        word,
+        old_word, // getrlimit where the profile also has ugetrlimit: at most 2 GiB
+    };
 
-    static constexpr void encode(std::span<u8> bytes, sched::ResourceLimit limit, u64 most)
+    // RLIM_INFINITY of the profile's word calls.
+    static constexpr u64 unlimited = word == 8 ? ~u64{0} : mips ? u64{0x7fffffff} : u64{0xffffffff};
+
+    static constexpr void encode(std::span<u8> bytes, sched::ResourceLimit limit, Call call)
     {
         const usize width = bytes.size() / 2;
-        store(bytes.first(width), limit.current > most ? most : limit.current);
-        store(bytes.subspan(width), limit.maximum > most ? most : limit.maximum);
+        store(bytes.first(width), narrow(limit.current, call));
+        store(bytes.subspan(width), narrow(limit.maximum, call));
     }
 
     [[nodiscard]] static constexpr sched::ResourceLimit decode(std::span<const u8> bytes)
@@ -63,7 +68,18 @@ struct ResourceLimitCodec
 private:
     [[nodiscard]] static constexpr u64 widen(u64 value, usize width)
     {
-        return width == 4 && value >= unlimited(false) ? ~u64{0} : value;
+        const bool none = value == unlimited || (word == 4 && width == 8 && value >= 0xffffffff);
+        return none ? ~u64{0} : value;
+    }
+
+    [[nodiscard]] static constexpr u64 narrow(u64 value, Call call)
+    {
+        if (call == Call::wide || word == 8)
+        {
+            return value;
+        }
+        const u64 fitting = value > 0xffffffff ? unlimited : value;
+        return call == Call::old_word && fitting > 0x7fffffff ? 0x7fffffff : fitting;
     }
 
     static constexpr void store(std::span<u8> bytes, u64 value)

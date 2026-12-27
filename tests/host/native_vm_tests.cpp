@@ -702,7 +702,12 @@ void check_stack_growth()
     CHECK(!touch(r.stack_begin - 1));
     mock::fail_update = false;
     r.limits.address_space.current = (pages + 10) * hw::page_size;
-    CHECK(!touch(r.stack_begin - 1) && native::runtime_failure);
+    CHECK(!touch(r.stack_begin - 12 * hw::page_size + 1) && native::runtime_failure);
+    // Room for less than a batch: only the page of the access.
+    const auto held = r.stack_begin;
+    CHECK(touch(held - 1) && r.stack_begin == held - hw::page_size);
+    CHECK(native::native_munmap(r, r.stack_begin, hw::page_size));
+    r.stack_begin = held;
     r.limits.address_space.current = ~u64{0};
     CHECK(r.native_pages.size() == pages && mock::used_frames() == frames);
     CHECK(r.stack_begin == top - 60 * hw::page_size);

@@ -1542,10 +1542,17 @@ Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
     {
         return usize{0};
     }
+    // The pages this access needs; more only while the limits leave room.
     uptr target = address & ~(hw::page_size - 1);
-    if (begin - target < batch)
+    const auto fits = [&](uptr from)
     {
-        target = begin - lowest < batch ? lowest : begin - batch;
+        const usize added = (begin - from) / hw::page_size;
+        return added <= Pages::capacity - pages.size()
+               && resources.limits.admit(pages.size() + added, hw::page_size).ok();
+    };
+    if (const uptr more = begin - lowest < batch ? lowest : begin - batch; more < target && fits(more))
+    {
+        target = more;
     }
     const usize size = begin - target;
     if (size / hw::page_size > Pages::capacity - pages.size())

@@ -907,10 +907,6 @@ Result<Fd> PosixService::duplicate(Fd fd, Fd minimum, u32 flags)
 
 Result<Fd> PosixService::duplicate_to(Fd fd, Fd target, u32 flags)
 {
-    if (target < 0 || target >= resources().limits.descriptors())
-    {
-        return Status::invalid_argument("target file descriptor out of range");
-    }
     {
         const auto pinned = pin(fd);
         if (!pinned || !pinned->used)
@@ -920,7 +916,11 @@ Result<Fd> PosixService::duplicate_to(Fd fd, Fd target, u32 flags)
     }
     if (fd == target)
     {
-        return target;
+        return target; // Takes no number, so a limit lowered below it is no matter.
+    }
+    if (target < 0 || target >= resources().limits.descriptors())
+    {
+        return Status::invalid_argument("target file descriptor out of range");
     }
     if (auto status = copy_descriptor(fd, target, flags); !status.ok())
     {
@@ -1211,14 +1211,46 @@ Status PosixService::ftruncate(Fd fd, usize size)
 
 Status PosixService::truncate(std::string_view path, usize size)
 {
-    auto fd = open(path, o_WRONLY);
-    if (!fd)
+    // On the node: a program at its open files limit can still truncate.
+    if (!initialized_ || vfs_ == nullptr)
     {
-        return fd.status();
+        return Status::not_initialized("POSIX service not initialized");
     }
-    const auto status = ftruncate(fd.value(), size);
-    const auto closed = close(fd.value());
-    return status ? closed : status;
+    auto context = path_context(at_FDCWD, path);
+    if (!context)
+    {
+        return context.status();
+    }
+    auto resolved = vfs_->resolve(context.value(), path, fs::FinalComponent::follow);
+    if (!resolved)
+    {
+        return resolved.status();
+    }
+    auto* node = resolved.value().node();
+    const auto metadata = node->query_metadata();
+    if (!metadata)
+    {
+        return metadata.status();
+    }
+    if (metadata.value().type == fs::NodeType::directory)
+    {
+        return Status::is_directory("directory cannot be truncated");
+    }
+    if (metadata.value().type != fs::NodeType::regular)
+    {
+        return Status::invalid_argument("only a regular file can be truncated");
+    }
+    if (auto status = fs::require_access(metadata.value(), credentials(), fs::access_write); !status.ok())
+    {
+        return status;
+    }
+    if (node->control_node().kind == fs::ControlNodeKind::attribute)
+    {
+        return Status::denied("kernel attribute is read-only");
+    }
+    const auto status = node->truncate(size);
+    const auto released = resolved.value().release();
+    return status ? released : status;
 }
 
 Result<usize> PosixService::pread(Fd fd, std::span<std::byte> out, usize offset)

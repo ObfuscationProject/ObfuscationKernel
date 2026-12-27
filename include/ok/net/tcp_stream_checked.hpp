@@ -360,11 +360,11 @@ private:
                    : nullptr;
     }
 
-    // The lowest free slot from 3, reserved under the files lock before the
+    // The lowest free slot, reserved under the files lock before the
     // stream exists (spec 4.13), so a sibling's open cannot take it meanwhile.
     Result<sched::SchedulerState::DescriptorSlot> reserve(sched::ProcessControlBlock& process)
     {
-        auto slot = scheduler_.reserve_descriptor_slot(process.resources(), 3);
+        auto slot = scheduler_.reserve_descriptor_slot(process.resources());
         if (!slot && slot.status().code() == StatusCode::process_file_limit)
         {
             return Status::process_file_limit("TCP process descriptor table is full");

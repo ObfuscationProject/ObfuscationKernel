@@ -338,6 +338,16 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     CHECK(raw(O::dup, {held, 0, 0, 0}) == -24 && raw(O::dup3, {held, 6, 0, 0}) == -9);
     const auto control = Codec::syscall_number(O::fcntl64) ? O::fcntl64 : O::fcntl;
     CHECK(raw(control, {held, 0, 6, 0}) == -22 && raw(control, {held, 0, 5, 0}) == -24);
+    // What needs no new number works at the limit: the same descriptor, a path.
+    if (Codec::syscall_number(O::dup2))
+    {
+        CHECK(set(files, 1, 64) == 0 && held >= 1);
+        CHECK(raw(O::dup2, {held, held, 0, 0}) == static_cast<i64>(held) && raw(O::dup2, {held, 6, 0, 0}) == -9);
+        CHECK(raw(O::dup3, {held, held, 0, 0}) == -22 && set(files, 6, 64) == 0);
+    }
+    CHECK(!kernel.posix().open("/", posix::o_RDONLY | posix::o_DIRECTORY));
+    CHECK(kernel.posix().truncate("/", 0).code() == StatusCode::is_directory);
+    CHECK(kernel.posix().truncate("/absent", 0).code() == StatusCode::not_found);
     CHECK(set(files, 7, 7) == 0 && raw(O::dup, {held, 0, 0, 0}) == 6 && set(files, 7, 64) == 0);
     CHECK(kernel.posix().exit(pid, 3) && kernel.posix().activate(parent));
     pid = parent;
@@ -361,7 +371,29 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
         put(word, 1u << 20, fits);
         CHECK(raw(O::setrlimit, {3, in, 0, 0}) == 0 && get(3, 1u << 20, most));
         CHECK(raw(O::setrlimit, {3, 0, 0, 0}) == -14);
+        // MIPS names unlimited 0x7fffffff; the numbers above it are limits.
+        put(word, 1u << 20, fits - 1);
+        CHECK(raw(O::setrlimit, {2, in, 0, 0}) == 0 && get(2, 1u << 20, fits - 1) && set(2, most, most) == 0);
+        if (mips && word == 4)
+        {
+            put(word, 0x80000000, 0xffffffff);
+            CHECK(raw(O::setrlimit, {2, in, 0, 0}) == 0 && get(2, 0x80000000, 0xffffffff));
+            CHECK(raw(O::getrlimit, {2, out, 0, 0}) == 0 && got(word, false) == 0x80000000);
+            CHECK(set(2, most, most) == 0);
+        }
     }
+    // A 32-bit Linux keeps a limit in its word.
+    for (const u64 value : {u64{0xfffffffe}, u64{0xffffffff}, u64{0x100000000}})
+    {
+        const u64 kept = word == 4 && value >= 0xffffffff ? most : value;
+        CHECK(set(2, value, value) == 0 && get(2, kept, kept) && set(2, most, most) == 0);
+    }
+    // A thread names its process's limits by its own number.
+    auto& scheduler = kernel.scheduler();
+    auto sibling = scheduler.create_thread(pid, {});
+    CHECK(sibling && sibling.value() != pid);
+    CHECK(raw(O::prlimit64, {sibling.value(), files, 0, out}) == 0 && got(8, false) == 64);
+    CHECK(raw(O::prlimit64, {~u64{0}, files, 0, out}) == -3);
     CHECK(set(3, 8u << 20, most) == 0);
     std::printf("PASS Linux resource limits %s: numbers, layouts, rules, open files, fork\n", Codec::profile.name);
 }

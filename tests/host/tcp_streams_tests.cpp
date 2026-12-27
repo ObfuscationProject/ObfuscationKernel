@@ -343,6 +343,11 @@ void capacity_and_publication()
     auto failed = f.operations.open(f.pid);
     CHECK(!failed && failed.status().code() == StatusCode::process_file_limit);
     CHECK(f.service.active_streams() == before);
+    // A closed standard descriptor's number is as good as any.
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), 0));
+    CHECK(f.operations.open(f.pid).value() == 0);
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), 0));
+    CHECK(f.scheduler.install_descriptor(f.process().resources(), 0, 1));
     CHECK(f.scheduler.close_descriptor(f.process().resources(), 3));
     for (usize i = f.scheduler.open_description_count(); i < sched::max_open_descriptions; ++i)
     {

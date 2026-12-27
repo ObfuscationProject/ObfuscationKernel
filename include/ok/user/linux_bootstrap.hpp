@@ -154,6 +154,7 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 // priority may be raised) and a request may only keep the soft value.
 template <lu::Profile Profile>
 i64 linux_resource_limit(
+    Kernel& kernel,
     sched::ProcessControlBlock& process,
     const hw::AddressSpace& space,
     lu::Operation operation,
@@ -178,9 +179,10 @@ i64 linux_resource_limit(
         }
         requested = Limits::decode(record);
     }
-    if (wide && caller && static_cast<u64>(caller) != process.pid())
+    if (wide && caller && static_cast<u64>(caller) != process.pid()
+        && (caller < 0 || !kernel.scheduler().find_thread(process.pid(), static_cast<sched::ThreadId>(caller))))
     {
-        return -3; // Only the caller's own limits.
+        return -3; // Only the caller's own limits, by the number of any of its threads.
     }
     if (!resource)
     {
@@ -207,7 +209,11 @@ i64 linux_resource_limit(
     }
     if (output || !(wide || input))
     {
-        Limits::encode(record, saved, wide ? ~u64{0} : Limits::unlimited(operation == Operation::getrlimit));
+        // Where both word calls exist, getrlimit is the old one.
+        const bool old =
+            operation == Operation::getrlimit && lu::Codec<Profile>::syscall_number(Operation::ugetrlimit).has_value();
+        using Call = typename Limits::Call;
+        Limits::encode(record, saved, wide ? Call::wide : old ? Call::old_word : Call::word);
         if (!uaccess::copy_to_user(space, output, record.data(), record.size()))
         {
             return -14;
@@ -2147,7 +2153,7 @@ i64 dispatch(
         };
         // The Linux syscall takes unsigned int even where musl nfds_t is long.
         const auto nfds = static_cast<u32>(a[1]);
-        if (nfds > sched::max_process_fds)
+        if (nfds > static_cast<u32>(process->resources().limits.descriptors()))
         {
             return failed_poll(-22);
         }
@@ -2267,7 +2273,7 @@ i64 dispatch(
         }
         if (is(Operation::dup2) || is(Operation::dup3))
         {
-            if (static_cast<u32>(target) >= capacity)
+            if (static_cast<u32>(target) >= capacity && target != fd)
             {
                 return -9;
             }
@@ -2395,7 +2401,7 @@ i64 dispatch(
     {
         if (is(operation))
         {
-            return linux_resource_limit<Profile>(*process, space, operation, a);
+            return linux_resource_limit<Profile>(kernel, *process, space, operation, a);
         }
     }
     if (is(Operation::vfork))

@@ -1037,6 +1037,9 @@ void test_open_admission_and_errors()
     CHECK(f.posix.stat("/blocked-by-fd").status().code() == StatusCode::not_found);
     CHECK(f.posix.open("/data", posix::o_WRONLY | posix::o_TRUNC).status().code() == StatusCode::process_file_limit);
     CHECK(f.posix.stat("/data").value().size == 10);
+    // Truncation by path takes no descriptor.
+    CHECK(f.posix.truncate("/data", 12) && f.posix.stat("/data").value().size == 12);
+    CHECK(f.posix.truncate("/data", 10) && f.posix.stat("/data").value().size == 10);
     for (usize i = 3; i < sched::max_process_fds; ++i)
     {
         CHECK(f.posix.close(static_cast<i32>(i)));

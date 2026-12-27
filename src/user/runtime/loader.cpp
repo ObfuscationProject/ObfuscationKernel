@@ -315,6 +315,15 @@ public:
         return view(entries(false)[index]);
     }
 
+    // As on Linux the strings and their pointers get a quarter of the stack
+    // limit, but never less than 128 KiB.
+    [[nodiscard]] bool fit(u64 stack_limit) const
+    {
+        constexpr u64 least = 128 * 1024;
+        const u64 budget = stack_limit / 4 > least ? stack_limit / 4 : least;
+        return string_bytes() + (argc_ + envc_) * sizeof(uptr) <= budget;
+    }
+
     // The strings in order with their NULs, cut at `out`: /proc/PID/cmdline.
     [[nodiscard]] std::string_view command_line(std::span<char> out) const
     {
@@ -1933,6 +1942,10 @@ i64 exec_image(
     if (auto status = resolve_scripts(kernel, path, arguments); !status.ok())
     {
         return error(status);
+    }
+    if (!arguments.fit(process->resources().limits.stack.current))
+    {
+        return error(Status::argument_list_too_long("exec arguments exceed the stack limit's share"));
     }
     auto previous_image_retirement = ImageRetirementReservation::reserve();
     if (!previous_image_retirement)
