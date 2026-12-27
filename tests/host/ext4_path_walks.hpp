@@ -332,6 +332,7 @@ void path_walks(const Bytes& image, bool mounted)
                 m.parents,
                 m.operations
             );
+            CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;
             std::printf(
                 "metadata=%u hits=%u evictions=%u crc=%u pages=%u\n",

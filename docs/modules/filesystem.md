@@ -53,6 +53,10 @@ payload buffers of 4096 bytes, with at most 64 children per directory. A
 directory entry is a list record embedded in its node. Only a further hard
 link takes one of 64 pooled records. The boot mount at /dev/shm uses separate
 storage for regular files.
+Allocation tries the last released unlinked RAM node index first and wraps once
+through the pool. This hint owns no reference. A reusable node can keep
+its payload slot for the next writable file. Configuration clears it once
+before publication, including when it came from another node.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most
 `max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot

@@ -14,6 +14,9 @@ namespace ok::fs
 
 namespace
 {
+// An index carries no identity, even when another VFS updates it.
+constinit std::atomic<usize> ram_reuse_hint{};
+
 Status preserve_operation(Status operation, Status cleanup)
 {
     return operation.ok() ? cleanup : operation;
@@ -174,6 +177,7 @@ Status RamNode::configure_locked(std::string_view name, NodeType type, FileBuffe
     readonly_data_ = {};
     if (data_ != nullptr)
     {
+        OK_PATH_COUNT(clears);
         *data_ = {};
     }
     child_count_ = 0;
@@ -356,6 +360,10 @@ Status RamNode::release()
             return Status::invalid_argument("RAM node reference count is zero");
         }
         --references_;
+        if (owner && !references_ && !metadata_.link_count && !borrowed_identity_exposed_)
+        {
+            ram_reuse_hint.store(static_cast<usize>(this - owner->nodes_.data()), std::memory_order_relaxed);
+        }
         handle = take_backing_locked();
     }
     return handle ? owner->storage_.release(*owner->storage_.owner, handle) : Status{};
@@ -4000,8 +4008,12 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
     {
         return nullptr;
     }
-    for (auto& node : nodes_)
+    const auto start = root_ ? ram_reuse_hint.load(std::memory_order_relaxed) : 0;
+    for (usize n = 0; n < nodes_.size(); ++n)
     {
+        const auto index = (start + n) % nodes_.size();
+        auto& node = nodes_[index];
+        OK_PATH_COUNT(nodes);
         if (!node.reusable())
         {
             continue;
@@ -4011,13 +4023,22 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
         {
             return nullptr;
         }
-        release_file_buffer(node.data_);
+        auto* buffer = node.data_;
         node.data_ = nullptr;
-        auto* buffer = readonly || backed ? nullptr : allocate_file_buffer(type);
-        if (!readonly && !backed && type != NodeType::directory && type != NodeType::socket && !buffer)
+        if (readonly || backed || type == NodeType::directory || type == NodeType::socket)
         {
-            return nullptr;
+            release_file_buffer(buffer);
+            buffer = nullptr;
         }
+        else if (!buffer)
+        {
+            buffer = allocate_file_buffer(type);
+            if (!buffer)
+            {
+                return nullptr;
+            }
+        }
+        // configure_locked clears the private buffer once before publication.
         if (!node.configure(name, type, buffer).ok())
         {
             release_file_buffer(buffer);
@@ -4041,10 +4062,10 @@ FileBuffer* VirtualFileSystem::allocate_file_buffer(NodeType type)
     }
     for (usize i = 0; i < file_buffers_.size(); ++i)
     {
+        OK_PATH_COUNT(buffers);
         if (!file_buffer_used_[i])
         {
             file_buffer_used_[i] = true;
-            file_buffers_[i] = {};
             return &file_buffers_[i];
         }
     }
@@ -4056,7 +4077,6 @@ FileBuffer* VirtualFileSystem::allocate_file_buffer(NodeType type)
         {
             auto* buffer = node.data_;
             node.data_ = nullptr;
-            *buffer = {};
             return buffer; // Its pool slot remains allocated to the new inode.
         }
     }
@@ -4073,7 +4093,6 @@ void VirtualFileSystem::release_file_buffer(FileBuffer* buffer)
     {
         if (&file_buffers_[i] == buffer)
         {
-            file_buffers_[i] = {};
             file_buffer_used_[i] = false;
             return;
         }

@@ -7,6 +7,7 @@ namespace ok::fs
 struct PathMetrics
 {
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
+    unsigned clears{}, nodes{}, buffers{};
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
 };
 
