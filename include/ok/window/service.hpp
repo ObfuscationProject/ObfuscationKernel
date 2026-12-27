@@ -144,7 +144,8 @@ struct Window
     Buffer* content{}; // Null until the first PRESENT and once dismissed.
     // What changed in the picture since the compositor last looked.
     std::array<ok_window_rectangle, OK_WINDOW_MAX_DAMAGE> damage{};
-    u32 damage_count{};
+    u16 damage_count{};
+    u16 close_after{};     // Earlier ordered events still unread.
     bool frame_wanted{};   // Presented, and in no scene yet.
     bool frame_composed{}; // In a scene that is not on the screen yet.
     bool dismissed{};
@@ -344,6 +345,7 @@ struct Connection
 
     u32 queue_head{};
     u32 queue_count{};
+    u8 closes{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
     u8 recovery_modifiers{};
     // Modifier snapshots recorded since the most recent loss of sync.

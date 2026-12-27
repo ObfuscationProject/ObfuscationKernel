@@ -1587,8 +1587,20 @@ Status Service::ask_close(u32 number)
     {
         return Status::invalid_argument("a popup is dismissed");
     }
-    window->dismissed_serial = 0;
-    window->close_unread = true;
+    if (window->kind != OK_WINDOW_KIND_TOPLEVEL)
+    {
+        if (!window->close_unread)
+        {
+            window->dismissed_serial = 0;
+            window->close_unread = true;
+        }
+    }
+    else if (!window->close_unread)
+    {
+        window->close_unread = true;
+        window->close_after = window->connection->queue_count;
+        ++window->connection->closes;
+    }
     notify(*window->connection);
     return Status::success();
 }
@@ -3194,6 +3206,21 @@ void Service::rehover()
     }
 }
 
+// A close has its own slot even when the input queue is full.
+static void remove_ordered(Connection& connection, u32 position)
+{
+    if (connection.closes)
+    {
+        for (auto* at = connection.windows; at; at = at->next)
+        {
+            if (at->close_after > position)
+            {
+                --at->close_after;
+            }
+        }
+    }
+}
+
 // The window's record goes away.
 void Service::forget(const Window& window)
 {
@@ -3208,6 +3235,10 @@ void Service::forget(const Window& window)
         pass.window = window.next;
         pass.field = 0;
     }
+    if (window.kind == OK_WINDOW_KIND_TOPLEVEL && window.close_unread)
+    {
+        --connection.closes;
+    }
     const auto queued = pass.queued;
     u32 kept = 0;
     for (u32 i = 0; i < connection.queue_count; ++i)
@@ -3217,9 +3248,10 @@ void Service::forget(const Window& window)
         {
             connection.queue[(connection.queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = event;
         }
-        else if (i < queued)
+        else
         {
-            --pass.queued;
+            remove_ordered(connection, kept);
+            pass.queued -= i < queued;
         }
     }
     connection.queue_count = kept;
@@ -3375,9 +3407,12 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
                 auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
                 frame.milliseconds = window->frame_time;
                 emit(window->frame_unread, frame);
-                auto close = event_of(OK_WINDOW_EVENT_CLOSE, window->number);
-                close.serial = window->dismissed_serial;
-                emit(window->close_unread, close);
+                if (window->kind != OK_WINDOW_KIND_TOPLEVEL)
+                {
+                    auto close = event_of(OK_WINDOW_EVENT_CLOSE, window->number);
+                    close.serial = window->dismissed_serial;
+                    emit(window->close_unread, close);
+                }
                 auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
                 dismissed.serial = window->dismissed_serial;
                 emit(window->dismissed_unread, dismissed);
@@ -3428,8 +3463,24 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
             continue;
         }
         const auto before = connection.queue_count;
-        while (pass.queued && count < out.size())
+        while (count < out.size())
         {
+            if (connection.closes)
+            {
+                for (auto* at = connection.windows; at && count < out.size(); at = at->next)
+                {
+                    if (at->kind == OK_WINDOW_KIND_TOPLEVEL && at->close_unread && !at->close_after)
+                    {
+                        put(at->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, at->number));
+                        --connection.closes;
+                    }
+                }
+            }
+            if (!pass.queued || count == out.size())
+            {
+                break;
+            }
+            remove_ordered(connection, 0);
             const auto& queued = connection.queue[connection.queue_head];
             connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;
             --connection.queue_count;

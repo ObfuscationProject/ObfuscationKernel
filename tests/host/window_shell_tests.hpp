@@ -858,8 +858,53 @@ void publication_and_cancellation()
     desk.finish_typing();
 }
 
+void ordered_close()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    const auto window = desk.field.window;
+    for (const bool composing : {false, true})
+    {
+        if (composing)
+        {
+            desk.enable();
+        }
+        desk.press(30);
+        u32 serial{};
+        if (composing)
+        {
+            serial = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front().serial;
+            CHECK(desk.answer(serial, OK_WINDOW_KEY_CONSUME));
+        }
+        const ok_window_task close{sizeof(close), window, OK_WINDOW_TASK_CLOSE, 0};
+        CHECK(s.task(desk.shell, close));
+        desk.release(30);
+        CHECK(s.ask_close(window));
+        const auto events = desk.events(p);
+        CHECK(events.size() == (composing ? 2 : 3));
+        CHECK(events[0].type == (composing ? OK_WINDOW_EVENT_KEY_CONSUMED : OK_WINDOW_EVENT_KEY));
+        CHECK(events[1].type == OK_WINDOW_EVENT_CLOSE && events[1].window == window && !events[1].serial);
+        if (composing)
+        {
+            CHECK(desk.dispatched(serial) && desk.operation(p, OK_WINDOW_FIELD_END));
+            desk.events(p);
+        }
+    }
+    for (u32 i = 0; i < OK_WINDOW_MAX_QUEUED / 2; ++i)
+    {
+        desk.press(30);
+        desk.release(30);
+    }
+    CHECK(s.ask_close(window));
+    const auto events = desk.events(p);
+    CHECK(events.size() == OK_WINDOW_MAX_QUEUED + 1 && events.back().type == OK_WINDOW_EVENT_CLOSE);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    ordered_close();
     publication_and_cancellation();
     field_admission();
     candidate_fit();

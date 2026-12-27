@@ -72,6 +72,9 @@ the opening PID. Even with the same PID a new image needs a fresh open.
   buttons and the focus are a history: they wait in a queue of 256 per connection, in
   their order. Short reads resume a pass through window state, the history
   present at its start, the clipboard, then pointer and wheel updates.
+  A toplevel CLOSE follows the input and confirmed edits already queued
+  at its first request, even with a full queue. Repeated requests coalesce.
+  An overlay outside CLOSE still precedes its click.
   A refilled field waits for the next pass. Each pass preserves focus before
   press, dismissal before its click and queued history before `SYNC_LOST`.
   History queued meanwhile starts the next pass at once, so no pointer place
