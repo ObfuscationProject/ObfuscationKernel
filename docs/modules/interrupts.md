@@ -94,7 +94,11 @@ lock while it waits. An x86_64 boot left on the 8259 fallback polls there. The b
 `idle_until_interrupt()`, which top halves on other CPUs do not end: a
 secondary CPU drains the lines it took in its next runtime step (before the
 runtime admits it, whenever the kernel lock is free), and the event posts of
-those bottom halves reach CPU 0 as IPIs.
+those bottom halves reach CPU 0 as IPIs. While seat0 has a lease and input
+devices, a nonempty drain also posts a separate seat wake. The first remote
+post of a burst sends a device IPI. CPU 0 checks for pending seat work before
+halting and consumes it at the next seat service pass
+([display and input](display-input.md)).
 
 `count_device_wait()` records how a driver waited for its device (on its
 bound line, rechecking only after its own interrupt, or polled), and `record_timer_latency()` how

@@ -1949,14 +1949,37 @@ using StepLock = BasicStepLock<ServingAcquire>;
 // when a deadline is due, and only when the lock and the token are free: on
 // contention it skips and CPU 0's next pass runs them (HousekeepingTurn).
 // False when the runtime stopped.
-bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
+bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64& now)
 {
-    const bool due = cpu == 0 || kernel.scheduler().earliest_deadline() <= now;
-    if (!due)
+    auto sample = [&]
     {
+        const auto clock = arch::monotonic_nanoseconds();
+        if (!clock)
+        {
+            fail_runtime(clock.status());
+            emit("OK_TEST_FAIL native-clock=unavailable\n");
+            return false;
+        }
+        now = clock.value();
         return true;
+    };
+    if (cpu != 0)
+    {
+        if (!sample())
+        {
+            return false;
+        }
+        if (kernel.scheduler().earliest_deadline() > now)
+        {
+            return true;
+        }
     }
     const HousekeepingTurn turn{lock, cpu == 0};
+    // A previous pass may have advanced seat time while we waited.
+    if ((turn || cpu == 0) && !sample())
+    {
+        return false;
+    }
     if (!turn)
     {
         return true;
@@ -3107,14 +3130,8 @@ bool step(Kernel& kernel)
     {
         return false;
     }
-    auto now = arch::monotonic_nanoseconds();
-    if (!now)
-    {
-        fail_runtime(now.status());
-        emit("OK_TEST_FAIL native-clock=unavailable\n");
-        return false;
-    }
-    if (!housekeeping(kernel, lock, cpu, now.value()))
+    u64 now{};
+    if (!housekeeping(kernel, lock, cpu, now))
     {
         return false;
     }
@@ -3196,8 +3213,7 @@ bool step(Kernel& kernel)
             audit_probed_poll(kernel, chosen);
         }
         const SignalHold signals;
-        if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value());
-            settled != InterruptedWait::proceed)
+        if (const auto settled = resume_interrupted_wait(kernel, chosen, now); settled != InterruptedWait::proceed)
         {
             put_prev();
             return settled == InterruptedWait::stay ? runtime_failure.ok() : false;

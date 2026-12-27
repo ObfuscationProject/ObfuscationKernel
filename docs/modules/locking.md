@@ -290,6 +290,12 @@ CPU executes user code. A commit holds the gate while the CPU halts for the
 disk; `ext4-storage.md` "A commit keeps the CPU" says why that wait is no
 sleep and what would make it one.
 
+**Seat wake.** The BKL holder publishes whether seat input is active.
+After dropping `irq_router`, a CPU that drained handlers can post work
+through an atomic exchange and send CPU 0 a device IPI without touching
+the seat or taking the BKL. CPU 0 consumes the mark by exchange before
+polling the devices under the BKL. A rescue input poll cannot clear it.
+
 **Unranked.** These are outside the order and the lock-debug record:
 
 - The try-only tokens `hotplug_turn` and `housekeeping` (an atomic flag and an

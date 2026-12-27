@@ -5,6 +5,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "seat_wake.hpp"
 #include "shutdown.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
@@ -536,6 +537,13 @@ usize drain_platform_irqs()
     const usize serviced = router.drain();
     if (serviced != 0)
     {
+        // A module handler can stage input without posting a rescue event.
+        // Publish after the handlers so the next seat pass sees that input.
+        if (seat_input_active.load(std::memory_order_acquire)
+            && !seat_work_pending.exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+        {
+            smp::send_ipi(event_consumer, smp::ipi_device);
+        }
         bump(local_interrupts().serviced, serviced);
         smp::bkl_mark_work();
     }
@@ -739,7 +747,8 @@ bool wait_here(u32 waits)
     }
     // A device waiter does not halt while another CPU runs a bottom half: the
     // completion that handler raises sends no interrupt to end the halt.
-    if (router.pending() || (waits != 0 && router.running()))
+    if (router.pending() || (waits != 0 && router.running())
+        || (!waits && smp::current_cpu() == event_consumer && seat_work_pending.load(std::memory_order_acquire)))
     {
         self.waiting_line.store(0, std::memory_order_relaxed);
         return true;
@@ -980,6 +989,10 @@ bool event_driven(EventSource source)
 
 bool events_posted()
 {
+    if (seat_work_pending.load(std::memory_order_acquire))
+    {
+        return true;
+    }
     for (usize index = 0; index < event_source_count; ++index)
     {
         if (posted[index].load(std::memory_order_acquire))

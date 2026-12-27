@@ -89,10 +89,15 @@ holder and generation with the last sweep. Without a holder and with no
 change, the pass updates the readiness clock and skips node wakes, even
 while a revocation event remains readable. A mode change wakes from its
 ioctl. A woken read re-dispatches.
-Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
-kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
-while a lease is held CPU 0's step keeps its pass going, for polled
-controllers (xHCI) and display events, which are due on the clock.
+
+A lease with input devices arms a seat wake. Module handlers can stage input
+without posting the rescue console's input event. After a nonempty IRQ drain
+the kernel therefore marks seat work pending. A remote drain that sets the
+mark sends CPU 0 a device IPI. This may also wake the seat for an unrelated
+device. CPU 0 checks the mark before idling and clears it before polling, so
+a handler racing the poll leaves work for another pass. Housekeeping samples
+the service clock after taking its turn and keeps the readiness time
+monotonic. Idle ticks still serve polled controllers and software vblank.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel

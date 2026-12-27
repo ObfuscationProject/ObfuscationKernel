@@ -1,6 +1,7 @@
 // Display, input and seat descriptors (docs/modules/display-input.md): ioctl,
 // read and mmap on /dev/displayN, /dev/input/eventN and /dev/seat0 for native
 // programs, dumb buffer storage and the seat0 retirement of an exiting process.
+#include "../../interrupt/seat_wake.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/owed_wakes.hpp"
@@ -144,6 +145,8 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
         return -OK_EINVAL;
     }
     const bool held = seat.holds(process.pid());
+    // Arm before the first poll can bind the input line.
+    interrupt::seat_input_active.store(seat.input_count() != 0, std::memory_order_release);
     auto generation = seat.acquire(process.pid(), [&](display::SeatPid pid) { return alive(kernel, pid); });
     display::reclaim_rescue_console(); // A dead holder's displays, if any.
     if (!generation)
@@ -394,6 +397,7 @@ void wake_nodes(Kernel& kernel)
     static constinit display::SeatPid last_holder{};
     static constinit u64 last_generation{};
     const auto& seat = display::seat();
+    interrupt::seat_input_active.store(seat.holder() && seat.input_count(), std::memory_order_release);
     const bool all = last_holder != seat.holder() || last_generation != seat.generation();
     if (!all && !seat.holder())
     {
@@ -442,13 +446,20 @@ bool display_service(Kernel& kernel, u64 now)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
+    // A handler racing the poll must leave work for another pass.
+    if (smp::current_cpu() == interrupt::event_consumer)
+    {
+        interrupt::seat_work_pending.exchange(false, std::memory_order_acq_rel);
+    }
+    if (now < serviced_ns)
+    {
+        now = serviced_ns;
+    }
     seat.service(now);
     serviced_ns = now;
     report_revocation(seat.take_revocation());
     wake_nodes(kernel);
-    // A lease holder's readers wait for input from polled controllers
-    // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
-    // its pass going while one is held.
+    // Polled controllers and vblank still need periodic service.
     const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
     return due;
@@ -745,6 +756,10 @@ Status retire_display_owner(sched::ProcessId pid)
 {
     smp::check_bkl("display.retire");
     const auto status = display::seat().retire(pid, release_storage);
+    if (!display::seat().holder())
+    {
+        interrupt::seat_input_active.store(false, std::memory_order_release);
+    }
     display::reclaim_rescue_console();
     return status;
 }

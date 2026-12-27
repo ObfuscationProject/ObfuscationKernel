@@ -172,6 +172,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     struct Keyboard final : display::InputDevice
     {
         bool rescue{};
+        bool key_ready{};
 
         u32 capabilities() const override
         {
@@ -180,6 +181,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 
         usize poll(std::span<display::InputRecord> events) override
         {
+            if (key_ready)
+            {
+                key_ready = false;
+                events[0] = {OK_INPUT_TYPE_KEY, 30, 1};
+                return 1;
+            }
             if (!rescue)
             {
                 return 0;
@@ -245,7 +252,48 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
     }
     CHECK(native::display_service(kernel, 2) && sequence() == wakes);
+    CHECK(interrupt::start_platform_irqs());
+    const auto handler = +[](void* context, interrupt::IrqLine) { static_cast<Keyboard*>(context)->key_ready = true; };
+    CHECK(interrupt::bind_platform_irq(5, interrupt::IrqTrigger::level, handler, &keyboard));
+    static usize kicks{};
+    smp::detail::online.store(3);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 0 && keyboard.key_ready);
+        ++kicks;
+    };
+    const auto deliver = []
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        ok_interrupt_top_half(5);
+        CHECK(interrupt::drain_platform_irqs() == 1);
+    };
+    read_input();
+    CHECK(!complete && process.leader().wait_registration.active());
+    deliver();
+    deliver();
+    CHECK(kicks == 1 && interrupt::events_posted());
+    CHECK(smp::cpu_record(0).ipi_pending.exchange(0) & smp::ipi_device);
+    CHECK(native::display_service(kernel, 1) && sequence() == ++wakes);
+    CHECK(!interrupt::events_posted() && !keyboard.key_ready);
+    CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(kernel.posix().activate(process.pid()));
+    read_input();
+    CHECK(complete && result == sizeof(ok_input_event));
+    ok_input_event event{};
+    std::memcpy(&event, mock::memory.data(), sizeof(event));
+    CHECK(event.code == 30 && event.timestamp_ns == 2);
+    deliver();
+    CHECK(kicks == 2 && interrupt::events_posted());
+    CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    CHECK(!interrupt::events_posted());
     control(OK_SEAT_IOC_RELEASE);
+    deliver();
+    CHECK(kicks == 2 && !interrupt::events_posted());
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(1);
+    smp::cpu_record(0).ipi_pending.store(0);
+    CHECK(interrupt::unbind_platform_irq(5, handler, &keyboard));
     CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     read_input();
