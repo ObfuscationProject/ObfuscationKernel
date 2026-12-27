@@ -685,20 +685,23 @@ void device_nodes(FakeScanout& scanout, FakeInput& input)
 
 static bool rescue_post{};
 
-extern "C" usize ok_platform_input_handoff(bool lent)
+extern "C" void ok_platform_ps2_handoff(bool lent, display::Ps2Framing& framing)
 {
     CHECK(display::rescue_input_lent());
     rescue_post = !lent;
-    return 4;
+    framing.packet_size = 4;
 }
 
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
     CHECK(!display::rescue_input_lent());
-    CHECK(display::lend_rescue_input(true) == 4 && !rescue_post);
+    display::Ps2Framing framing{};
+    static_assert(!std::is_invocable_v<decltype(display::lend_rescue_input), bool>);
+    display::lend_rescue_input(true, framing);
+    CHECK(framing.packet_size == 4 && !rescue_post);
     CHECK(display::rescue_input_lent());
-    display::lend_rescue_input(false);
+    display::lend_rescue_input(false, framing);
     CHECK(rescue_post && !display::rescue_input_lent());
     display::Seat seat;
     FakeScanout scanout(100, 40, 448); // Pitch wider than the row: rows are placed by pitch.

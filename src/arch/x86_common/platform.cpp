@@ -602,7 +602,7 @@ extern "C" int ok_platform_console_poll()
 }
 
 // Preserve the boot protocol. A command reply or a flush could eat a new key.
-extern "C" ok::usize ok_platform_input_handoff(bool lent)
+extern "C" void ok_platform_ps2_handoff(bool lent, ok::display::Ps2Framing& framing)
 {
     if (!lent)
     {
@@ -612,7 +612,7 @@ extern "C" ok::usize ok_platform_input_handoff(bool lent)
         pending_input_cursor = pending_input_size = 0;
         ok::interrupt::post_event(ok::interrupt::EventSource::input);
     }
-    return ps2_mouse_packet_size;
+    framing.packet_size = ps2_mouse_packet_size;
 }
 
 // Runs when the loop serves the input source; posts it again until the

@@ -130,7 +130,12 @@ protected:
 // driver module while a lease holder reads it: the kernel rescue console then
 // leaves the controller alone. Under the BKL, serialize with the driver's
 // pump and preserve the returned mouse packet size and controller settings.
-usize lend_rescue_input(bool lent);
+struct Ps2Framing
+{
+    usize packet_size{};
+};
+
+void lend_rescue_input(bool lent, Ps2Framing& framing);
 [[nodiscard]] bool rescue_input_lent();
 
 } // namespace ok::display
