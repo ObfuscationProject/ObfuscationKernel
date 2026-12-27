@@ -340,6 +340,25 @@ void mappings()
     CHECK(table.remove(other, base + page, base + 2 * page, pending, cursor).status().code() == StatusCode::no_memory);
     CHECK(table.copy(other, child, pending, cursor).status().code() == StatusCode::no_memory);
     CHECK(table.statistics().areas == user::module_mapping_capacity);
+    // A replacement has room in a full table, also while a fault keeps the
+    // slot of the area that goes; a range without a whole area has none.
+    CHECK(table.reserve(other, 0x70000000, 0x70000000 + page).status().code() == StatusCode::no_memory);
+    CHECK(table.reserve(other, base + page, base + 2 * page).status().code() == StatusCode::no_memory);
+    for (u32 round = 0; round < 2; ++round)
+    {
+        const auto ticket = round ? table.prepare(other, base) : std::nullopt;
+        const auto slot = table.reserve(other, base, base + 3 * page);
+        CHECK(slot);
+        CHECK(table.drain([&](Table::Pending& calls, usize& at)
+                          { return table.remove(other, base, base + 3 * page, calls, at); }));
+        take();
+        table.fill(slot.value(), other, base, 3, &file, &object, 0, 1, false);
+        CHECK(table.statistics().areas == user::module_mapping_capacity);
+        take();
+        CHECK(table.add(other, 0x70000000, 1, &file, &object, 0, 1).status().code() == StatusCode::no_memory);
+        CHECK(table.backend().put(&file));
+        CHECK(!ticket || table.finish(*ticket));
+    }
     // Exit drains far more areas than one pending batch holds.
     const auto closes_before = buffer.closes.load();
     CHECK(table.detach(other));

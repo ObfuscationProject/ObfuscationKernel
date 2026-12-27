@@ -36,6 +36,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
+sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
 
 namespace ok::arch
@@ -80,6 +81,10 @@ Status initialize()
 
 Result<AddressSpace> create_space(MappingView)
 {
+    if (mock::fork_parent)
+    {
+        return AddressSpace{1, 0, 1};
+    }
     return Status::unsupported();
 }
 
@@ -90,6 +95,11 @@ Status update_space(const AddressSpace&, MappingView, MappingView)
 
 Status destroy_space(AddressSpace& space)
 {
+    if (mock::fork_parent)
+    {
+        CHECK(!mock::fork_parent->owned_by_current_cpu());
+        mock::fork_parent = nullptr;
+    }
     space = {};
     return Status::success();
 }
@@ -263,6 +273,30 @@ struct Anonymous final : ModuleFileOperations
         return module_poll_in;
     }
 } anonymous;
+
+void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    auto& parent = process.resources();
+    CHECK(native::allocate(parent.native_pages, hw::user_begin, hw::page_read));
+    Anonymous operations;
+    auto file = fs::kernel_module_files.create_anonymous(0, operations, nullptr, OK_O_RDWR, "fork");
+    CHECK(file);
+    auto& mappings = native::module_mappings;
+    constexpr usize count = user::module_mapping_capacity / 2 + 1;
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(!i || mappings.backend().reference(file.value()));
+        CHECK(
+            mappings.add(&parent, hw::user_begin + (i + 1) * hw::page_size, 1, file.value(), nullptr, i, hw::page_read)
+        );
+    }
+    mock::fork_parent = &parent.mm;
+    bool complete = true;
+    CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
+    CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
+    CHECK(mappings.detach(&parent) && operations.releases == 1);
+    native::release(parent.native_space, parent.native_pages);
+}
 
 u32 token_storage = anon_token;
 
@@ -462,6 +496,8 @@ int main()
     process->resources().personality = sched::UserPersonality::linux;
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    check_failed_fork(kernel, *process);
     auto& table = fs::kernel_module_files;
 
     // Row 12: regions and nodes.

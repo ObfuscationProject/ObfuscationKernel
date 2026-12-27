@@ -38,6 +38,9 @@ namespace ok::user
 namespace hw = arch::execution;
 
 inline constexpr usize module_mapping_capacity = 256;
+// Slots that only a replacement of an area takes, while a fault still keeps the
+// slot of the old one.
+inline constexpr usize module_mapping_spares = 8;
 
 // What the table needs from the kernel. A process is named by an opaque
 // owner pointer (its sched::ProcessResources in the kernel).
@@ -272,7 +275,7 @@ public:
         {
             return Status::already_exists("module mapping areas overlap");
         }
-        auto* area = free_locked();
+        auto* area = available_locked() ? free_locked() : nullptr;
         if (!area)
         {
             return Status::no_memory("module mapping table is full");
@@ -280,6 +283,50 @@ public:
         *area = {owner, begin, pages, file, object, first_page, next_generation(), 0, 1, flags, true, read_only};
         ++statistics_.made;
         return static_cast<u32>(area - areas_.data());
+    }
+
+    // MAP_FIXED: takes the slot of the area that will replace [begin, end)
+    // before anything is removed. A full table has room when an area goes for
+    // it. fill() or cancel() must follow under the same hold of the owner's mm.
+    Result<u32> reserve(const void* owner, uptr begin, uptr end)
+    {
+        const Guard guard(lock_);
+        bool room = available_locked() != 0;
+        for (const auto& area : areas_)
+        {
+            room |= area.used && area.owner == owner && area.begin >= begin && area.end() <= end;
+        }
+        auto* area = room ? free_locked() : nullptr;
+        if (!area)
+        {
+            return Status::no_memory("module mapping table is full");
+        }
+        area->pins = 1;
+        return static_cast<u32>(area - areas_.data());
+    }
+
+    void cancel(u32 slot)
+    {
+        const Guard guard(lock_);
+        areas_[slot] = {};
+    }
+
+    // Like add(), in a reserved slot and a range that the caller has emptied.
+    void fill(
+        u32 slot,
+        const void* owner,
+        uptr begin,
+        usize pages,
+        ModuleFile* file,
+        void* object,
+        u64 first_page,
+        u8 flags,
+        bool read_only
+    )
+    {
+        const Guard guard(lock_);
+        areas_[slot] = {owner, begin, pages, file, object, first_page, next_generation(), 0, 1, flags, true, read_only};
+        ++statistics_.made;
     }
 
     // Whether any area of `owner` meets [begin, end), and the highest end of
@@ -435,13 +482,12 @@ public:
         if (cursor == 0)
         {
             // A split needs a free slot: check first, so a refusal changes nothing.
-            usize splits = 0, free = 0;
+            usize splits = 0;
             for (const auto& area : areas_)
             {
                 splits += area.used && area.owner == owner && area.begin < begin && area.end() > end;
-                free += !area.pins;
             }
-            if (splits > free)
+            if (splits > available_locked())
             {
                 return Status::no_memory("module mapping table is full");
             }
@@ -518,13 +564,12 @@ public:
         const Guard guard(lock_);
         if (cursor == 0)
         {
-            usize needed = 0, free = 0;
+            usize needed = 0;
             for (const auto& area : areas_)
             {
                 needed += area.used && area.owner == parent;
-                free += !area.pins;
             }
-            if (needed > free)
+            if (needed > available_locked())
             {
                 return Status::no_memory("module mapping table is full");
             }
@@ -700,6 +745,17 @@ private:
         return false;
     }
 
+    // Slots that new areas may take: the spares are not among them.
+    [[nodiscard]] usize available_locked() const
+    {
+        usize taken = 0;
+        for (const auto& area : areas_)
+        {
+            taken += area.pins != 0;
+        }
+        return taken < module_mapping_capacity ? module_mapping_capacity - taken : 0;
+    }
+
     Area* free_locked()
     {
         for (auto& area : areas_)
@@ -732,7 +788,7 @@ private:
     }
 
     mutable Lock lock_{};
-    std::array<Area, module_mapping_capacity> areas_{};
+    std::array<Area, module_mapping_capacity + module_mapping_spares> areas_{};
     u32 generation_{};
     Statistics statistics_{};
     Backend backend_{};

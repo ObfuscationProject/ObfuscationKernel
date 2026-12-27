@@ -416,7 +416,9 @@ the module keeps a frame it answered until it zapped it or the object's last
   `mmap` runs with no table lock held; then the kernel places an area
   (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
   record and no other area occupies, or the `MAP_FIXED` range after an
-  unmap of what was there. An area is not records: nothing is staged, the
+  unmap of what was there, under one hold of `mm`. The new area's slot is
+  taken before the unmap (`reserve`, `fill`): a few spare slots serve a
+  replacement in a full table while a fault keeps the old area's slot. An area is not records: nothing is staged, the
   memory account charges nothing, and no page is translated. A success of
   the module's `mmap` is always balanced by one `map_close`, even when the
   area cannot be placed. `mmap` of a file runs under the kernel lock, like
@@ -475,6 +477,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   mapping makes both `PROT_WRITE` and `PROT_READ | PROT_WRITE` fail with
   `EACCES` before the general rejection of write-only module mappings
   (`ENOSYS` on Linux). `brk` and `mremap` never grow into an area.
+  A range that also holds native pages changes those first, for only they
+  can run out of memory: a refused `munmap`, `mprotect` or `MAP_FIXED` of a
+  module file changes nothing. `MAP_FIXED` of memory over an area removes
+  the area last before the page tables change; when that update itself runs
+  out of memory the range is left unmapped.
   These operations hold the process's `mm` and batch up to sixteen calls
   (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
 - **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the

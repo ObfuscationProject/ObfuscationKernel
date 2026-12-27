@@ -2355,6 +2355,80 @@ void check_exec_closes_module_mappings()
     native::runtime_failure = Status::success();
 }
 
+// A range with module mappings beside native pages: a refusal, which only the
+// native part can give, leaves both as they were.
+void check_mixed_ranges_change_together()
+{
+    Fixture fixture;
+    auto& resources = fixture.resources;
+
+    struct Operations final : ModuleFileOperations
+    {
+        void release(ModuleFile&) override
+        {
+        }
+    } operations;
+
+    ModuleFile file{};
+    file.operations = &operations;
+    constexpr uptr step = hw::page_size;
+    const uptr address = hw::user_begin + 0x2000000;
+    auto& areas = native::module_mappings;
+    CHECK(fixture.map(step, address, 1).value() == address);
+    const auto slot = areas.add(&resources, address + step, 1, &file, &file, 0, hw::page_read);
+    CHECK(slot);
+    const auto unchanged = [&]
+    {
+        const auto area = areas.area(slot.value());
+        const auto* page = mock::page(resources.native_space, address);
+        return area && area->flags == hw::page_read && area->begin == address + step && page
+               && !(page->flags & hw::page_write);
+    };
+    mock::fail_update = true;
+    CHECK(native::native_mprotect(resources, address, 2 * step, 3).code() == StatusCode::no_memory && unchanged());
+    CHECK(native::native_munmap(resources, address, 2 * step).code() == StatusCode::no_memory && unchanged());
+    CHECK(
+        native::native_mmap_module(resources, address, 2 * step, true, &file, &file, 8, hw::page_read, false)
+            .status()
+            .code()
+        == StatusCode::no_memory
+    );
+    CHECK(unchanged() && areas.areas_of(&resources) == 1);
+    mock::fail_update = false;
+    CHECK(native::native_mprotect(resources, address, 2 * step, 3));
+    CHECK(areas.area(slot.value())->flags & hw::page_write);
+    CHECK(mock::page(resources.native_space, address)->flags & hw::page_write);
+    // The file is no open one of the table, so giving its reference back is all
+    // that fails here.
+    CHECK(!native::native_munmap(resources, address, 2 * step));
+    CHECK(!areas.areas_of(&resources) && !mock::page(resources.native_space, address));
+}
+
+// MAP_FIXED over module mappings removes them only once nothing but the page
+// tables can refuse.
+void check_fixed_map_keeps_modules_on_refusal()
+{
+    Fixture fixture;
+    auto& resources = fixture.resources;
+
+    struct Operations final : ModuleFileOperations
+    {
+        void release(ModuleFile&) override
+        {
+        }
+    } operations;
+
+    ModuleFile file{};
+    file.operations = &operations;
+    const uptr address = hw::user_begin + 0x2000000;
+    auto& areas = native::module_mappings;
+    CHECK(areas.add(&resources, address, 1, &file, &file, 0, hw::page_read));
+    resources.limits.address_space.current = 0;
+    CHECK(!native::native_mmap(resources, address, hw::page_size, 3, 0x32, ~uptr{0}, 0));
+    CHECK(areas.areas_of(&resources) == 1);
+    CHECK(!areas.detach(&resources) && !areas.areas_of(&resources));
+}
+
 struct ForkOwner
 {
     sched::ProcessResources* value;
@@ -2870,6 +2944,8 @@ int main(int argc, char**)
     check_resizable_unsealed_shared_file();
 #ifdef OK_NATIVE_COW_FORK
     check_exec_closes_module_mappings();
+    check_mixed_ranges_change_together();
+    check_fixed_map_keeps_modules_on_refusal();
     check_copy_on_write_fork();
     check_withheld_range_is_bounded();
     check_fault_resume_after_change();
