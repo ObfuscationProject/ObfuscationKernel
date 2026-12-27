@@ -18,9 +18,18 @@ ordered-mode transactions, mount-time recovery and the orphan list,
 `metadata_csum`, extent tree growth, htree directories, `flex_bg`,
 `resize_inode` and uninitialised groups. Its admission rules, transaction
 protocol, slice plan and evidence are in
-[EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). The rest of
-this page describes the **legacy** profile, which a volume without a journal
-keeps unchanged.
+[EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). A volume
+without a journal keeps the **legacy** profile described below.
+
+## Durable allocation and ordered data
+
+Until the first block free in a batch, a clear allocation bit cannot have
+a committed owner. Allocations only set bits. A group marked
+`BLOCK_UNINIT` has no committed file blocks, and initialization reserves
+metadata and padding and checks the free count before publishing its bitmap.
+After a free, candidates in staged bitmaps still require the home descriptor
+and, for initialized groups, the home bitmap. Undo restores staging and can
+only overcount frees. Whole-batch abort discards staging with the count.
 
 ## Supported on-disk format (legacy profile)
 

@@ -102,7 +102,8 @@ failing page (a short write). When a batch is due (see D10) it commits:
 Because the checkpoint completes before the next transaction starts, and every
 commit first moves `s_start` to itself, at most the newest committed
 transaction is replayable. A block freed by the batch is not reallocated until
-the batch is on disk (the allocator checks the committed bitmap); a block both
+the batch is on disk. Only after a free does the allocator need to consult
+committed ownership for a staged bitmap. A block both
 allocated and freed inside the batch may be reused at once, and its staged
 image is dropped so it never reaches the home block again. Revoke records are
 never needed for this writer's own log. When only blocks freed by the batch
@@ -202,7 +203,10 @@ Kept separate; none of them is physical power loss on hardware.
     older than the last batch that had committed, and pass `e2fsck -fn`. It
     runs batched with write-back, batched written through, and per operation;
     the workload includes syncs, an fsync, an overwrite and a truncate followed
-    by an extension past the partial block.
+    by an extension past the partial block. A second batched trace fills a
+    nearly full volume with a stream of appends, an overwrite and a truncate,
+    exercises ENOSPC, undo and reuse, and checks every surviving image after
+    replay against the reference tree and with `e2fsck -fn`.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards.

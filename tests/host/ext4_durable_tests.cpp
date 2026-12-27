@@ -152,6 +152,7 @@ public:
         {
             return Status::fault("read");
         }
+        ++reads_;
         std::memcpy(out.data(), image_.data() + first * 512, out.size());
         return Status::success();
     }
@@ -191,6 +192,11 @@ public:
         return log_;
     }
 
+    usize reads() const
+    {
+        return reads_;
+    }
+
     usize writes() const
     {
         return writes_;
@@ -212,7 +218,7 @@ private:
     bool record_{};
     bool writable_{true};
     bool fail_reads_{};
-    usize writes_{}, flushes_{};
+    usize reads_{}, writes_{}, flushes_{};
 };
 
 std::span<const std::byte> bytes(std::string_view text)
@@ -657,10 +663,54 @@ void verify(fs::Ext4FileSystem& filesystem, u32 block_size)
     }
 }
 
+void append_batch(const char* path)
+{
+    RecordingDevice disk(load(path), true);
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto file = make(*filesystem.root(), "append");
+    constexpr usize block = 4096;
+    const auto contents = pattern(block, 45);
+    usize offset = 0;
+    const auto append = [&]()
+    {
+        CHECK_OK(file->write(offset, bytes(contents)));
+        offset += block;
+    };
+    // Creation and the recovery marker belong to the warm-up batch.
+    for (usize i = 0; i < 31; ++i)
+    {
+        append();
+    }
+    for (usize batch = 0; batch < 2; ++batch)
+    {
+        const auto before = filesystem.durable_report();
+        CHECK(!before.staged_blocks && !before.dirty_pages && before.commits);
+        const auto reads = disk.reads(), writes = disk.writes(), flushes = disk.flushes();
+        for (usize i = 0; i < 32; ++i)
+        {
+            append();
+        }
+        const auto after = filesystem.durable_report();
+        CHECK(after.commits == before.commits + 1 && !after.staged_blocks && !after.dirty_pages);
+        CHECK(after.written_back_pages == before.written_back_pages + 32);
+        std::printf(
+            "append 32 blocks: %zu reads, %zu writes, %zu flushes\n",
+            disk.reads() - reads,
+            disk.writes() - writes,
+            disk.flushes() - flushes
+        );
+        CHECK(disk.reads() - reads == 71);
+        CHECK(disk.writes() - writes == 75);
+        CHECK(disk.flushes() - flushes == 3);
+    }
+    CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
 // ---- power-cut matrix ----------------------------------------------------
 
-// Every step is one VFS operation, hence one transaction: a cut inside a
-// step leaves either the state before it or the state after it.
+// The reference tree records step boundaries. Several steps may commit together.
 Held crash_keep;
 
 std::vector<std::function<void(fs::Ext4FileSystem&)>> crash_steps(u32 b)
@@ -776,9 +826,81 @@ std::vector<std::function<void(fs::Ext4FileSystem&)>> crash_steps(u32 b)
     return steps;
 }
 
-int crash_matrix(const char* image_path, const char* outdir)
+// Leave a low committed owner and 38 free blocks beyond the filler.
+// Filling the disk is setup, outside the power-cut trace.
+void prepare_mixed(std::vector<std::byte>& base)
 {
-    const auto base = load(image_path);
+    RecordingDevice disk(std::move(base));
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto& root = *filesystem.root();
+    const usize block = root.metadata().block_size;
+    auto victim = make(root, "victim");
+    auto file = make(root, "stream");
+    auto filler = make(root, "filler");
+    write_all(*victim.node, 0, pattern(block, 2));
+    write_all(*file.node, 0, pattern(block, 3));
+    const auto stats = root.filesystem_statistics();
+    CHECK(stats && stats.value().free_blocks > 38);
+    write_all(*filler.node, 0, pattern((stats.value().free_blocks - 38) * block, 4));
+    CHECK_OK(filesystem.sync());
+    base = std::move(disk.image());
+}
+
+std::vector<std::function<void(fs::Ext4FileSystem&)>> mixed_steps(u32 b)
+{
+    std::vector<std::function<void(fs::Ext4FileSystem&)>> steps;
+    steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(find(*f.root(), "victim")->truncate(0)); });
+    const auto append = [b, &steps](u32 index)
+    {
+        steps.push_back(
+            [b, index](fs::Ext4FileSystem& f)
+            {
+                auto file = find(*f.root(), "stream");
+                CHECK_OK(file->write(index * b, bytes(pattern(b, 100 + index))));
+            }
+        );
+    };
+    for (u32 i = 1; i <= 30; ++i)
+    {
+        append(i);
+    }
+    // Keep the overwrite in one sector and last in the batch. A cut after
+    // commit but before its write may still see the preceding step.
+    steps.push_back(
+        [](fs::Ext4FileSystem& f)
+        {
+            CHECK_OK(find(*f.root(), "stream")->write(7, bytes("overwrite")));
+            CHECK(f.durable_report().commits == 1);
+        }
+    );
+    for (u32 i = 31; i <= 39; ++i)
+    {
+        append(i);
+    }
+    steps.push_back(
+        [b](fs::Ext4FileSystem& f)
+        {
+            auto file = find(*f.root(), "stream");
+            CHECK(file->write(40 * b, bytes("full")).code() == StatusCode::no_space);
+            CHECK(!f.root()->create_symlink("undo", std::string(b - 1, 's'), 0, 0));
+            CHECK(f.durable_report().aborted_operations && !find(*f.root(), "undo"));
+        }
+    );
+    steps.push_back([b](fs::Ext4FileSystem& f) { CHECK_OK(find(*f.root(), "stream")->truncate(b)); });
+    steps.push_back([b](fs::Ext4FileSystem& f)
+                    { CHECK_OK(find(*f.root(), "victim")->write(0, bytes(pattern(b, 9)))); });
+    steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); });
+    return steps;
+}
+
+int crash_matrix(const char* image_path, const char* outdir, bool mixed)
+{
+    auto base = load(image_path);
+    if (mixed)
+    {
+        prepare_mixed(base);
+    }
     u32 block_size = 0;
     std::vector<std::vector<std::string>> states;
     std::vector<usize> completed; // Device-log length when step i returned.
@@ -792,7 +914,7 @@ int crash_matrix(const char* image_path, const char* outdir)
         states.push_back(tree(filesystem));
         completed.push_back(recorder.log().size());
         settled.push_back(true);
-        for (const auto& step : crash_steps(block_size))
+        for (const auto& step : mixed ? mixed_steps(block_size) : crash_steps(block_size))
         {
             step(filesystem);
             states.push_back(tree(filesystem));
@@ -983,9 +1105,8 @@ int crash_matrix(const char* image_path, const char* outdir)
                 return 1;
             }
             ++checked;
-            // Offline consistency after recovery: e2fsck on every flushed and
-            // torn cut, and on every eighth of the others.
-            if (policy == flushed || policy == torn || cut % 8 == 0)
+            // Check every mixed survivor, plus flushed, torn and sampled other cuts.
+            if (mixed || policy == flushed || policy == torn || cut % 8 == 0)
             {
                 save(scratch.c_str(), disk.image());
                 const std::string command = "e2fsck -fn " + scratch + " >" + scratch + ".log 2>&1";
@@ -1112,10 +1233,15 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
-    if (mode == "crash")
+    if (mode == "append")
+    {
+        append_batch(argv[1]);
+        return 0;
+    }
+    if (mode == "crash" || mode == "mixed")
     {
         CHECK(argc == 4);
-        return crash_matrix(argv[1], argv[3]);
+        return crash_matrix(argv[1], argv[3], mode == "mixed");
     }
     if (mode == "commit-cuts")
     {

@@ -21,6 +21,8 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
    point with four survival policies (flushed only, all issued, a reordered
    subset, a torn newest write); each recovery must match a step boundary no
    older than the last batch committed before the cut, and pass e2fsck -fn.
+   A separate batched trace mixes appends with truncation, overwrite,
+   reallocation and ENOSPC. Check every survivor of this trace with e2fsck.
    Policies (OK_EXT4_MODE): batched with page-cache write-back (the default),
    batched write-through, and one transaction per operation.
 5. Refusals: 64bit/orphan_file default ext4 and a bad superblock checksum are
@@ -197,7 +199,8 @@ def crash(app, tmp, block_size, features, size, mode, tag=''):
     mkfs(image, block_size, features, size)
     work = tmp / f'crash-{block_size}-{mode}{tag}'
     work.mkdir()
-    out = run([app, image, 'crash', work], mode=mode).stdout.strip().splitlines()
+    workload = 'mixed' if tag == 'mixed' else 'crash'
+    out = run([app, image, workload, work], mode=mode).stdout.strip().splitlines()
     print(f'{out[-1]} [{block_size}-byte blocks{" " + tag if tag else ""}; {out[0]}; {out[1]}]', flush=True)
 
 
@@ -490,8 +493,13 @@ def main():
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
     run([args.cxx, *flags, *(ROOT / s for s in SOURCES), '-o', app])
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    image = tmp / 'append.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, image, 'append'], mode='batched').stdout.strip(), flush=True)
+    fsck_clean(image, 'append batches')
     sizes = ['1024', '4096'] if args.quick else ['1024', '2048', '4096']
     for block_size in sizes:
+        crash(app, tmp, block_size, PROFILES['csum-htree'], '8M', 'batched', 'mixed')
         for profile, features in PROFILES.items():
             if args.quick and profile == 'plain-journal' and block_size != '1024':
                 continue

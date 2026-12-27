@@ -1600,6 +1600,11 @@ Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)
 
 Result<bool> Ext4FileSystem::committed_free(u32 group, u32 bit)
 {
+    // Without a free, no committed owner can have lost its bit, even after undo.
+    if (!batch_freed_)
+    {
+        return true;
+    }
     const auto bitmap = group_layout_[group].block_bitmap;
     if (transaction_slot(bitmap) >= transaction_count_)
     {
