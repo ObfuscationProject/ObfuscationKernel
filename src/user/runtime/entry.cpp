@@ -2194,9 +2194,8 @@ struct SyscallRoute
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
-    // The descriptor names the console or a seat0 node (route_io keeps it
-    // under the lock).
-    bool console{};
+    // The descriptor needs the kernel lock even for a single caller.
+    bool locked_descriptor{};
 };
 
 // What a descriptor names, for a call of the file_io rows: free on a regular
@@ -2261,7 +2260,7 @@ void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 f
     if (description->pty_endpoint || description->console || description->input_console)
     {
         route.family = F::tty;
-        route.console = description->console || description->input_console;
+        route.locked_descriptor = description->console || description->input_console;
         return;
     }
     if (description->native_udp_handle || description->native_tcp_handle)
@@ -2464,14 +2463,16 @@ void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool 
         open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
     }
     // Desktop descriptors (eventfd, epoll) stay under the lock as well.
-    route.console = open
-                    && (open->console || open->input_console || open->desktop
-                        || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none));
+    route.locked_descriptor = open
+                              && (open->console || open->input_console || open->desktop
+                                  || (open->node
+                                      && (open->node->display_node().kind != fs::DisplayNodeKind::none
+                                          || (vectored && !open->node->concurrent_io()))));
 }
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
 {
-    route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
+    route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.locked_descriptor;
     route.bail_out = !route.free;
 }
 

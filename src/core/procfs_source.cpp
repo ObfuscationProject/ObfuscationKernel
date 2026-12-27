@@ -1,7 +1,7 @@
 // The kernel's side of procfs (ok/fs/procfs.hpp). Reads hold the kernel lock
 // (Node::concurrent_io is false), but path walks, stat and directory listings
 // run without it. The table protects lineage, task protects thread state
-// and mm protects the mapping count.
+// and mm protects the command and mapping count.
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"

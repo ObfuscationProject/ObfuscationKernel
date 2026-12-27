@@ -49,12 +49,14 @@ another process's memory.
 PIDs are not reused, so a node is bound to a PID. The provider keeps 80
 process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
-and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
+and its `fstat` is ENOENT; it never shows another process. Scalar and vectored reads
+run under the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
 directory listings run without it. The provider's gate (rank `fs_provider`)
 protects the PID a node names.
 
-A process description pins the slot before taking `mm` for the page count.
+A process description pins the slot before taking `mm` for the page count,
+command name and argument bytes. Exec publishes the command under the same
+gate as the new image.
 It then rechecks visibility under the task table, which protects lineage.
 The process's task lock protects the thread count, scheduling state and
 CPU accounting. The system running count also takes each process's task

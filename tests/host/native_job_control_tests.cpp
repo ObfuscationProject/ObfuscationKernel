@@ -740,9 +740,16 @@ void proc_readers(Kernel& kernel)
     const auto source = kernel_proc_source(kernel);
     fs::ProcProcess snapshot;
     const auto before = smp::lock_stat_total(smp::LockStat::mm, false);
-    expect(source.process(source.context, pid, snapshot));
-    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    kernel.scheduler().find(pid)->set_command("/bin/reader", std::string_view("reader\0arg\0", 11));
     expect(smp::lock_stat_total(smp::LockStat::mm, false) > before);
+    const auto published = smp::lock_stat_total(smp::LockStat::mm, false);
+    expect(source.process(source.context, pid, snapshot));
+    expect(
+        snapshot.name.view() == "reader" && snapshot.command_line_size == 11
+        && !std::memcmp(snapshot.command_line.data(), "reader\0arg\0", 11)
+    );
+    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    expect(smp::lock_stat_total(smp::LockStat::mm, false) > published);
     under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
     CHECK(kernel.scheduler().stop_process(pid, 19));
     expect(source.process(source.context, pid, snapshot) && snapshot.state == 'T');

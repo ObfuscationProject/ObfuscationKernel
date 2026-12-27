@@ -651,6 +651,12 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     na.concurrent = false;
     model.bails(model.frame(O::read, {fa, output, 1}));
     model.bails(model.frame(O::fsync, {fa}));
+    for (auto op : {O::readv, O::writev})
+    {
+        auto route = model.route(model.frame(op, {fa, record, 1}));
+        CHECK(route.pinned && route.pinned->get() == description(a.value()) && !route.free && route.bail_out);
+        native::drop_route_pin(route);
+    }
     na.concurrent = true;
     // Identity through the kernel-lock path (the free path runs the same
     // dispatcher for it).
