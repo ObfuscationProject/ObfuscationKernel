@@ -793,7 +793,12 @@ void test_queue_path_two_cpus()
         f.run(pid, 0, 1);
     }
     auto held = f.scheduler.pin(pid);
-    CHECK(held && f.scheduler.exit_process(pid, 0) && !f.scheduler.cpu_slot(1).occupied());
+    CHECK(held && f.scheduler.exit_process(pid, 0).code() == StatusCode::busy);
+    CHECK(f.scheduler.cpu_slot(1).occupied() && !f.scheduler.frozen(pid));
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(f.scheduler.exit_process(pid, 0) && !f.scheduler.cpu_slot(1).occupied());
+    }
     CHECK(f.scheduler.reap_process(pid) && !f.scheduler.find(pid) && f.scheduler.slot_of(pid));
     held.release();
     CHECK(!f.scheduler.slot_of(pid));

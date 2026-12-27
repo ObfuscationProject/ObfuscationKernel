@@ -273,6 +273,52 @@ void native_adoption_versus_pick()
     expect_clean_checks();
 }
 
+// CPU 1 keeps changing its own binding while CPU 0 collects unrelated children.
+void exit_versus_remote_dispatch()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto parent = s.create_process("parent", f.context);
+    CHECK(parent && s.set_runnable(parent.value()) && s.activate(parent.value()));
+    const auto other = f.process();
+    std::atomic<bool> done{}, ran{};
+    std::thread runner(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            do
+            {
+                const auto pick = s.pick(1);
+                CHECK(pick && pick->ref.pid == other);
+                ran.store(true, std::memory_order_relaxed);
+                s.put_prev(1);
+            } while (!done.load(std::memory_order_relaxed));
+        }
+    );
+    while (!ran.load(std::memory_order_relaxed))
+    {
+        std::this_thread::yield();
+    }
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        const auto child = s.fork_process(parent.value());
+        CHECK(child && s.exit_process(child.value(), 0));
+        if (i % 2)
+        {
+            CHECK(s.detach_completed_child_to_reaper(parent.value(), child.value()));
+            CHECK(s.reap_process(child.value()));
+        }
+        else
+        {
+            CHECK(s.wait_process(parent.value(), child.value()));
+        }
+    }
+    done.store(true, std::memory_order_relaxed);
+    runner.join();
+    CHECK(s.current_pid() == parent.value() && f.entries(other, other) == 1);
+    expect_clean_checks();
+}
+
 Scheduler* frozen_scheduler{};
 
 bool model_frozen(u64 pid) noexcept
@@ -1353,8 +1399,9 @@ void stop_continue_versus_wake()
 // those, for repeating one under a pinned or loaded host.
 int main(int argc, char** argv)
 {
-    constexpr std::array<std::pair<std::string_view, void (*)()>, 9> models{{
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 10> models{{
         {"native_adoption_versus_pick", native_adoption_versus_pick},
+        {"exit_versus_remote_dispatch", exit_versus_remote_dispatch},
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
         {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},
         {"housekeeping_token_exclusion", housekeeping_token_exclusion},

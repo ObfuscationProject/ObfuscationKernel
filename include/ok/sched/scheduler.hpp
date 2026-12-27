@@ -2393,8 +2393,7 @@ private:
     void release_resources(ProcessResources& resources);
     Status consume_resources(ProcessResources& resources);
     void record_resource_failure(Status status, i32 fd, u16 description, usize mount_id, bool cwd);
-    void clear_current(ProcessId pid);
-    Status reparent_children_on_exit(ProcessId pid);
+    Status begin_process_exit(ProcessId pid);
     Status finish_process(ProcessId pid, i32 code, u8 signal);
     void wake_job_waiters(const ProcessControlBlock& process);
     [[nodiscard]] ProcessControlBlock* console_caller();

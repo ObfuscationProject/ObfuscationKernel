@@ -572,7 +572,7 @@ Status SchedulerState::kill_process(ProcessId pid)
     {
         return Status::not_found("process not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         if (auto status = exit_process(pid, -1); !status.ok())
         {
@@ -2584,17 +2584,6 @@ usize SchedulerState::open_description_count() const
     return count;
 }
 
-void SchedulerState::clear_current(ProcessId pid)
-{
-    for (usize cpu = 0; cpu < cpu_slots_.size(); ++cpu)
-    {
-        if (cpu_slots_[cpu].pid == pid)
-        {
-            vacate_cpu_slot(cpu);
-        }
-    }
-}
-
 Status SchedulerState::activate(ProcessId pid, smp::CpuId cpu)
 {
     if (cpu >= cpu_count_)
@@ -3049,9 +3038,13 @@ Status SchedulerState::preflight_replace_image(ProcessId pid, const arch::CpuCon
     {
         return Status::busy("prepared UNIX receive must finish before exec");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
     {
         return Status::invalid_argument("cannot exec an exited process");
+    }
+    if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+    {
+        return Status::busy("cannot exec while another CPU runs the process");
     }
     if (process->record_count() == 0)
     {
@@ -3175,10 +3168,6 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         }
     }
     notify_cpu(placed);
-    if (!on_this_cpu || !in_table(*process))
-    {
-        clear_current(pid);
-    }
     return Status::success();
 }
 
@@ -3210,7 +3199,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     {
         return Status::busy("prepared descriptor operation must finish before exit");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
     {
         return Status::already_exists("process has already exited");
     }
@@ -3222,7 +3211,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         }
     }
     // Adoption is validated before the completion becomes observable.
-    if (auto status = reparent_children_on_exit(pid); !status)
+    if (auto status = begin_process_exit(pid); !status)
     {
         return status;
     }
@@ -3268,12 +3257,15 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         set_process_deadline(index, DeadlineHeap<deadline_keys>::never);
     }
     release_resources(process->resources());
-    clear_current(pid);
+    if (own_slot(pid))
+    {
+        put_prev(smp::current_cpu());
+    }
     wake_job_waiters(*process);
     return Status::success();
 }
 
-Status SchedulerState::reparent_children_on_exit(ProcessId pid)
+Status SchedulerState::begin_process_exit(ProcessId pid)
 {
     auto* source = find(pid);
     if (!source)
@@ -3315,6 +3307,16 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
         return Status::overflow("init child table full");
     }
     const TableHold table{task_table_};
+    {
+        // Administrative exit has no native claim. Exclude a pick after the placement check.
+        auto& slot = task_slot(*source);
+        TaskGuard guard{slot};
+        if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+        {
+            return Status::busy("process is still selected on another CPU");
+        }
+        slot.set_flag(RunFlag::frozen, true);
+    }
     for (const auto child_pid : source->children())
     {
         auto* child = find(child_pid);
@@ -3354,7 +3356,7 @@ Result<i32> SchedulerState::wait_process(ProcessId parent, ProcessId child)
     {
         return Status::not_found("wait child not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         if (current_pid() == parent)
         {
@@ -3429,9 +3431,13 @@ Status SchedulerState::reap_process(ProcessId pid)
     {
         return Status::not_found("process not found");
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         return Status::invalid_argument("process is not a zombie");
+    }
+    if (!group_quiesced(pid, 0))
+    {
+        return Status::busy("process is still selected on a CPU");
     }
     for (const auto& thread : process->thread_records())
     {
@@ -3461,7 +3467,6 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     static_cast<void>(reparent_children(pid, 0));
     release_resources(process->resources());
-    clear_current(pid);
     for (auto& thread : process->thread_records())
     {
         forget_queued(*process, thread);
@@ -3489,7 +3494,7 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
     {
         return Status::not_found("completed child relationship not found");
     }
-    if (owner->state() == ProcessState::zombie || owner->state() == ProcessState::exited)
+    if (owner->departed())
     {
         return Status::invalid_argument("completed child parent has exited");
     }
@@ -3519,7 +3524,7 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
             }
         }
     }
-    if (process->state() != ProcessState::zombie && process->state() != ProcessState::exited)
+    if (!process->departed())
     {
         return Status::invalid_argument("child completion has not been published");
     }
@@ -3536,12 +3541,9 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
             return Status::busy("completed child threads must be retired first");
         }
     }
-    for (smp::CpuId cpu = 0; cpu < cpu_count_; ++cpu)
+    if (!group_quiesced(child, 0))
     {
-        if (cpu_slots_[cpu].pid == child)
-        {
-            return Status::busy("completed child is still selected on a CPU");
-        }
+        return Status::busy("completed child is still selected on a CPU");
     }
     const auto& resources = process->resources();
     if (resources.native_space.root || !resources.native_pages.empty() || resources.files.open_count()
@@ -3578,8 +3580,7 @@ Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
             continue;
         }
         const auto& process = slot.pcb;
-        if (process.pid() == user_init_pid || process.parent_pid() != 0
-            || (process.state() != ProcessState::zombie && process.state() != ProcessState::exited))
+        if (process.pid() == user_init_pid || process.parent_pid() != 0 || !process.departed())
         {
             continue;
         }
@@ -3607,8 +3608,7 @@ usize SchedulerState::reap_orphans()
             continue;
         }
         const auto& process = slot.pcb;
-        if (process.pid() != user_init_pid && process.parent_pid() == 0
-            && (process.state() == ProcessState::zombie || process.state() == ProcessState::exited)
+        if (process.pid() != user_init_pid && process.parent_pid() == 0 && process.departed()
             && reap_process(process.pid()).ok())
         {
             ++reaped;

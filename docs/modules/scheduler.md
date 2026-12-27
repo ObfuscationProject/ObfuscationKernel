@@ -134,7 +134,12 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   ticket under the task lock. See [locking](locking.md).
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
-  pin on the process slot that vacating it drops. The POSIX service reads
+  pin on the process slot that vacating it drops. Exit vacates only the
+  calling CPU's binding. Before changing lineage it checks the group's
+  placement mirrors and freezes dispatch under the task lock. A remote
+  selection makes administrative exit or exec return busy. Reap and
+  automatic detachment require all mirrors to read `no_cpu`.
+  The POSIX service reads
   its caller from there (or from an explicit per-CPU binding,
   `bind_cpu_caller`), never by searching the table.
 
@@ -180,8 +185,8 @@ Every thread transition runs under its process slot's `task` lock (rank 52),
 with or without the big kernel lock; the queue lock nests above it. Each TCB's
 `on_cpu` and `queued_cpu` have atomic mirrors in its process slot, and the slot
 mirrors the stop flag (`run_flags`) and the process affinity mask; they are
-stored with the TCB field under the task lock and loaded without it only by
-stealing. A write without the task lock counts `queue_asserts`.
+stored with the TCB field under the task lock. Stealing and group
+quiescence checks can read the mirrors without that lock. A write without the task lock counts `queue_asserts`.
 
 A process stores only its lifecycle (created, live, zombie, exited);
 `state()` is `derived_state()`: running, runnable or blocked as its live
