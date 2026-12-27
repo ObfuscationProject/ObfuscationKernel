@@ -265,6 +265,9 @@ itself idle.
     listener, the PTY transfers, a slave open, the outbox drain and a lost
     console authority. Wakes issued while still holding the tty lock (console
     input, termios changes, flushes) have no window and need no mark.
+    For [child events](process-resources.md#native-child-events), exit holds
+    the kernel lock through adoption and the any-child wake. The poll audit
+    takes the same lock, so it cannot observe a pending wake in between.
 - Completed waits are counted per CPU and per source (`wakes()` sums them).
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
   `clear_on_cpu` remain for the hosted models; they take the same task

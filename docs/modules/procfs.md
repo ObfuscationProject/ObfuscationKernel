@@ -59,6 +59,27 @@ under the task table, and which PID a node names under the provider's gate
 A directory read continues by position. A process that ends between two
 `getdents64` calls of one listing can hide another from that listing.
 
+## Native shutdown enumeration
+
+With procfs mounted, PID 1 can enumerate shutdown targets without forking or
+scanning up to the highest PID ever issued.
+
+1. Open `/proc` with `OK_SYS_OPEN` and `OK_O_RDONLY | OK_O_DIRECTORY`.
+   Call `OK_SYS_GETDENTS64` (217) with the fd, a 4096-byte buffer and its
+   size until it returns zero. Each positive result is a byte count. Advance
+   by the native-endian uint16 length at offset 16 of each record. The
+   NUL-terminated name starts at offset 19. Check both fit in the returned
+   bytes. Parse only all-decimal names as positive PIDs and skip PID 1.
+2. Open and read `/proc/PID/status`. Use the first letter after `State:`
+   and whitespace. R, S and T are live targets, including stopped processes.
+   Skip I (kernel) and Z (already exited). `PPid:` identifies direct and
+   adopted children if needed. Close each file and the directory after use.
+3. Allow for disappearance between listing, reading and signalling. Check
+   the absolute shutdown deadline during each sweep. Drain wait4 separately
+   and repeat from a fresh directory open while needed and within budget.
+   A sweep can miss a concurrent fork or removal. An enumeration error does
+   not establish an empty system.
+
 ## CPU time
 
 The scheduler charges time, not ticks: a thread's stretch on a CPU starts

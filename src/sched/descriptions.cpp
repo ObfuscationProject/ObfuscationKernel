@@ -43,6 +43,16 @@ SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
     };
 }
 
+Result<i32> SchedulerState::create_child_events(ProcessId pid)
+{
+    auto slot = prepare_descriptor(pid);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    return slot.value().publish_checked({.child_events = true}, true);
+}
+
 Result<u16> SchedulerState::allocate_description(OpenFileDescription description)
 {
     // The table under ofd_table, the providers under their own locks (WP7a:
@@ -782,7 +792,12 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
         resources,
         0,
         static_cast<i32>(max_process_fds) - 1,
-        [](const FileDescriptor& slot) { return slot.close_on_exec; }
+        [this](const FileDescriptor& slot)
+        {
+            // Process-local watches also close after dup or F_SETFD.
+            const auto* open = open_description(slot.description);
+            return slot.close_on_exec || (open && open->child_events);
+        }
     );
 }
 

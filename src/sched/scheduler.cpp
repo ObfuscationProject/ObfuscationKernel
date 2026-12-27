@@ -2649,6 +2649,10 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
             {
                 return Status::bad_descriptor("fork found a stale open description");
             }
+            if (open->child_events)
+            {
+                continue;
+            }
             usize increment{};
             for (const auto& other : source->fd_table().entries())
             {
@@ -2700,12 +2704,17 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
         const OfdTableLock::Guard table(ofd_table_);
         child_resources.files = parent_resources.files;
-        for (const auto& slot : child_resources.files.entries())
+        for (auto& slot : child_resources.files.entries())
         {
             if (slot.used)
             {
                 if (auto* description = open_description(slot.description))
                 {
+                    if (description->child_events)
+                    {
+                        slot = {};
+                        continue;
+                    }
                     ++description->references;
                 }
             }

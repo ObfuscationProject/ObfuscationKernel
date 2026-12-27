@@ -472,6 +472,7 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
          {N::fork,
           N::execve,
           N::wait4,
+          N::child_events,
           N::clock_settime,
           N::console_claim,
           N::load_module,
@@ -488,6 +489,7 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
         && policy::native_family(static_cast<u64>(N::dup3)) == smp::KernelFamily::fd
         && policy::native_family(static_cast<u64>(N::pty_pair)) == smp::KernelFamily::tty
     );
+    check(policy::native_family(static_cast<u64>(N::child_events)) == smp::KernelFamily::wait);
     check(policy::native_bkl_required(u64{1} << 40));
     // A Linux number names its unlocked operation, or nothing.
     constexpr auto profile = static_cast<abi::linux_user::Profile>(0);

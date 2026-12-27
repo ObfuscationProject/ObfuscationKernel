@@ -19,7 +19,7 @@ Each module exposes a `ModuleManifest` with:
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 100 with public UAPI 0.20.0 and SDK manifest
+The current contract is module ABI 100 with public UAPI 0.21.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations

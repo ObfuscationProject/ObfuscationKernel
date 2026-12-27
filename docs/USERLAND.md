@@ -1,9 +1,7 @@
 # Userland Development
 
-This document defines the current downstream user-space contract for the
-`0.1.x` line. The contract is intentionally small: it is suitable for tiny
-freestanding static programs and ABI tests, not for unmodified Linux
-distributions or dynamically linked libc workloads.
+This document describes the native C UAPI 0.21.0 for freestanding programs
+and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI
 
@@ -16,8 +14,7 @@ Downstream code should include:
 This header is C-compatible and exposes:
 
 - `OK_UAPI_VERSION_*` version macros;
-- `OK_SYS_*` syscall numbers matching the Linux x86_64 table where the kernel
-  has a handler;
+- `OK_SYS_*` syscall numbers, including native-only calls from 1024 upward;
 - `OK_E*` errno values returned as negative syscall results;
 - file, access, memory-map, fcntl, seek, `arch_prctl`, futex, and file-mode
   constants;
@@ -82,10 +79,10 @@ programs; internal model support does not imply native syscall support:
   `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `exit`, `exit_group`, and
   `umask`.
 
-The native runtime implements `fork`, `execve`, `wait4` and `pipe` against the
-canonical scheduler resources. `clone`, `kill`, `select` and `poll` remain
-unsupported at the user boundary. The internal trusted-buffer table retains
-its separate model handlers.
+The native runtime implements `fork`, `execve`, `wait4`, `pipe` and `poll` against
+the canonical scheduler resources. Native parents can poll a process-local
+[child event descriptor](modules/process-resources.md#native-child-events).
+The internal trusted-buffer table retains its separate model handlers.
 
 ## Native ABI Notes
 

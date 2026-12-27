@@ -2,11 +2,14 @@
 // Actual runtime wait registration with a hosted user-copy backend; no CPU traps.
 #include "native_runtime_units.hpp"
 #include "ok/fs/devfs.hpp"
+#include "ok/fs/procfs.hpp"
+#include "ok/uapi/job_control.h"
 #include "ok/user/linux_bootstrap.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 using namespace ok;
 namespace native = ok::user::native;
@@ -25,6 +28,9 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 bool writable = true;
+u64 now = 3000000042;
+sched::SchedulerState* exit_scheduler{};
+sched::ProcessId exit_child{};
 } // namespace mock
 
 namespace ok::arch
@@ -36,7 +42,12 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return u64{3000000042};
+    if (mock::exit_child)
+    {
+        const auto child = std::exchange(mock::exit_child, 0);
+        CHECK(mock::exit_scheduler->exit_process(child, 0));
+    }
+    return mock::now;
 }
 
 u64 clock_resolution_ns()
@@ -277,6 +288,265 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(kernel.posix().close(input.value()) && kernel.posix().close(seat.value()));
 }
 
+void child_events(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    auto& posix = kernel.posix();
+    const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
+    const auto init = scheduler.create_init_process(context);
+    CHECK(init && posix.activate(init.value()));
+    const auto pid = init.value();
+    auto& owner = *scheduler.find(pid);
+    auto& thread = owner.leader();
+    thread.native_active = true;
+    auto call = [&](hw::Syscall request)
+    {
+        bool complete = true;
+        const auto result = native::dispatch(kernel, pid, request, complete);
+        CHECK(complete);
+        return result;
+    };
+    auto collect = [&] { return call({OK_SYS_WAIT4, {~uptr{0}, 0, OK_WNOHANG}}); };
+    auto fork_child = [&](sched::ProcessId parent)
+    {
+        const auto child = scheduler.fork_process(parent);
+        CHECK(child);
+        return child.value();
+    };
+
+    owner.resources().personality = sched::UserPersonality::linux;
+    CHECK(call({OK_SYS_CHILD_EVENTS, {}}) == -OK_ENOSYS);
+    owner.resources().personality = sched::UserPersonality::native;
+    for (usize i = 0; i < 6; ++i)
+    {
+        hw::Syscall bad{OK_SYS_CHILD_EVENTS, {}};
+        bad.arguments[i] = ~uptr{0};
+        CHECK(call(bad) == -OK_EINVAL);
+    }
+    const auto before = scheduler.open_tables_usage().descriptions.used;
+    auto& limit = owner.resources().limits.open_files;
+    const auto saved = limit.current;
+    limit.current = 0;
+    CHECK(call({OK_SYS_CHILD_EVENTS, {}}) == -24);
+    CHECK(scheduler.open_tables_usage().descriptions.used == before);
+    limit.current = saved;
+    const auto fd = static_cast<i32>(call({OK_SYS_CHILD_EVENTS, {}}));
+    const auto other = static_cast<i32>(call({OK_SYS_CHILD_EVENTS, {}}));
+    CHECK(fd >= 0 && other >= 0 && fd != other && owner.fd_table().entry(fd)->close_on_exec);
+    const auto id = owner.fd_table().entry(fd)->description;
+    const auto copy = posix.duplicate(fd);
+    CHECK(copy && scheduler.open_description(id)->references == 2);
+    const auto sockets = posix.unix_socketpair(0);
+    CHECK(sockets);
+    const std::array<i32, 2> rights{sockets.value()[1], copy.value()};
+    const std::byte byte{42};
+    CHECK(posix.send_unix_rights(sockets.value()[0], {&byte, 1}, rights).status().code() == StatusCode::unsupported);
+    CHECK(!scheduler.open_description(id)->unix_queue_references);
+    CHECK(posix.close(sockets.value()[0]) && posix.close(sockets.value()[1]));
+
+    std::array<ok_pollfd, 3> fds{{{fd, OK_POLLIN, 99}, {other, OK_POLLIN, 99}, {copy.value(), OK_POLLOUT, 99}}};
+    auto output = [&] { std::memcpy(fds.data(), mock::memory.data(), sizeof(fds)); };
+    auto poll = [&](i32 ms, i64 expected, bool block = false)
+    {
+        std::memcpy(mock::memory.data(), fds.data(), sizeof(fds));
+        bool complete = true;
+        const auto result =
+            native::dispatch(kernel, pid, {OK_SYS_POLL, {hw::user_begin, fds.size(), static_cast<uptr>(ms)}}, complete);
+        CHECK(result == expected && complete != block);
+        if (block)
+        {
+            CHECK(thread.wait_registration.active());
+            auto wait = native::poll_objects.resolve(native::poll_object(pid, thread.tid));
+            CHECK(wait && !wait.value()->unwatched);
+            scheduler.put_prev(0);
+        }
+        else
+        {
+            CHECK(!native::poll_object(pid, thread.tid).pool && !thread.wait_registration.active());
+            CHECK(scheduler.resume_current(0));
+            output();
+        }
+    };
+    auto resume = [&](i64 expected, bool rearm = false)
+    {
+        const auto ticket = thread.wait_registration.ticket();
+        CHECK(!thread.wait_registration.active() && posix.activate(pid));
+        scheduler.settle_wait_links(0);
+        bool complete = true;
+        auto result = native::resume_owned_wait(kernel, owner, thread, complete);
+        CHECK(result && *result == expected && complete != rearm);
+        CHECK(!scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+        if (rearm)
+        {
+            CHECK(thread.wait_registration.active() && thread.wait_registration.ticket() != ticket);
+            scheduler.put_prev(0);
+        }
+        else
+        {
+            CHECK(!native::poll_object(pid, thread.tid).pool);
+            output();
+        }
+    };
+
+    CHECK(collect() == -10);
+    poll(0, 0);
+    CHECK(!fds[0].revents && !fds[1].revents && !fds[2].revents);
+    const auto child = fork_child(pid);
+    const auto& inherited = scheduler.find(child)->fd_table();
+    CHECK(!inherited.contains(fd) && !inherited.contains(other) && !inherited.contains(copy.value()));
+    CHECK(scheduler.open_description(id)->references == 2);
+    CHECK(collect() == 0);
+    const auto allocations = native::poll_objects.accounting().allocations;
+    std::memcpy(mock::memory.data(), fds.data(), sizeof(fds));
+    bool complete = true;
+    smp::set_cpu_mode(0, smp::mode_kernel_free);
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_POLL, {hw::user_begin, fds.size(), 0}}, complete, true) == 0);
+    smp::clear_cpu_mode(0, smp::mode_kernel_free);
+    CHECK(smp::take_locked_retry() && native::poll_objects.accounting().allocations == allocations);
+
+    // The timeout clock is sampled after the first probe and before any link.
+    mock::exit_scheduler = &scheduler;
+    mock::exit_child = child;
+    poll(100, 2);
+    CHECK(!mock::exit_child && fds[0].revents == OK_POLLIN && fds[1].revents == OK_POLLIN && !fds[2].revents);
+    CHECK(call({OK_SYS_READ, {static_cast<uptr>(fd), hw::user_begin, 1}}) == -OK_EINVAL);
+    poll(0, 2);
+    const auto second = fork_child(pid);
+    CHECK(scheduler.terminate_process(second, 9));
+    CHECK(collect() == static_cast<i64>(child));
+    poll(0, 2);
+    CHECK(collect() == static_cast<i64>(second) && collect() == -10);
+    poll(0, 0);
+
+    // Neither the unrelated parent nor its dead child belongs to init yet.
+    const auto parent = scheduler.create_user_process("parent", context);
+    CHECK(parent && scheduler.set_runnable(parent.value()));
+    const auto dead = fork_child(parent.value());
+    const auto live = fork_child(parent.value());
+    CHECK(scheduler.exit_process(dead, 7));
+    CHECK(posix.activate(parent.value()));
+    bool done = true;
+    const auto local = native::dispatch(kernel, parent.value(), {OK_SYS_CHILD_EVENTS, {}}, done);
+    CHECK(done && local >= 0);
+    const ok_pollfd watching{static_cast<i32>(local), OK_POLLIN, 0};
+    std::memcpy(mock::memory.data(), &watching, sizeof(watching));
+    CHECK(native::dispatch(kernel, parent.value(), {OK_SYS_POLL, {hw::user_begin, 1, 0}}, done) == 1 && done);
+    CHECK(posix.activate(pid));
+    poll(-1, 0, true);
+    CHECK(scheduler.exit_process(parent.value(), 0));
+    resume(2);
+    CHECK(collect() == static_cast<i64>(dead) && collect() == 0);
+    CHECK(scheduler.reap_process(parent.value()));
+
+    auto pipe = posix.pipe(posix::o_NONBLOCK);
+    CHECK(pipe);
+    fds[2] = {pipe.value()[0], OK_POLLIN, 0};
+    poll(200, 0, true);
+    const auto deadline = mock::now + 200'000'000;
+    CHECK(scheduler.earliest_deadline() == deadline);
+    mock::now += 50'000'000;
+    CHECK(scheduler.stop_process(live, OK_SIGSTOP));
+    resume(0, true);
+    CHECK(scheduler.continue_process(live));
+    resume(0, true);
+    CHECK(scheduler.earliest_deadline() == deadline);
+    std::array<u16, sched::max_processes> expired{};
+    mock::now = deadline;
+    scheduler.expire_deadlines(mock::now, expired);
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::timeout);
+    resume(0);
+    CHECK(!fds[0].revents && !fds[1].revents && !fds[2].revents && collect() == 0);
+    // Native shutdown discovery needs no fork.
+    CHECK(kernel.vfs().create("/proc", fs::NodeType::directory));
+    kernel_procfs.attach(kernel_proc_source(kernel));
+    CHECK(kernel.vfs().mount("/proc", kernel_procfs.root()));
+    std::memcpy(mock::memory.data(), "/proc", 6);
+    const auto directory = call({OK_SYS_OPEN, {hw::user_begin, OK_O_DIRECTORY}});
+    CHECK(directory >= 0);
+    const auto bytes = call({OK_SYS_GETDENTS64, {static_cast<uptr>(directory), hw::user_begin, mock::memory.size()}});
+    CHECK(bytes > 0 && posix.close(static_cast<i32>(directory)));
+    char name[16]{};
+    std::snprintf(name, sizeof(name), "%llu", static_cast<unsigned long long>(live));
+    bool listed = false;
+    for (i64 offset = 0; offset < bytes;)
+    {
+        u16 length{};
+        CHECK(bytes - offset >= 20);
+        std::memcpy(&length, mock::memory.data() + offset + 16, sizeof(length));
+        CHECK(length >= 20 && length <= bytes - offset);
+        listed |=
+            std::strncmp(reinterpret_cast<const char*>(mock::memory.data() + offset + 19), name, length - 19) == 0;
+        offset += length;
+    }
+    CHECK(listed);
+    std::snprintf(reinterpret_cast<char*>(mock::memory.data()), mock::memory.size(), "/proc/%s/status", name);
+    const auto status = call({OK_SYS_OPEN, {hw::user_begin, OK_O_RDONLY}});
+    CHECK(status >= 0);
+    const auto size = call({OK_SYS_READ, {static_cast<uptr>(status), hw::user_begin, mock::memory.size()}});
+    CHECK(size > 0 && posix.close(static_cast<i32>(status)));
+    const std::string_view info{reinterpret_cast<const char*>(mock::memory.data()), static_cast<usize>(size)};
+    CHECK(info.contains("\nPPid:\t1\n") && info.contains("\nState:\tR "));
+
+    const auto writer = owner.fd_table().entry(pipe.value()[1])->description;
+    auto write_pipe = [&] { CHECK(scheduler.write_pipe(scheduler.open_description(writer)->pipe, {&byte, 1})); };
+    poll(-1, 0, true);
+    write_pipe();
+    resume(1);
+    CHECK(!fds[0].revents && !fds[1].revents && fds[2].revents == OK_POLLIN);
+    std::byte read{};
+    CHECK(posix.read(pipe.value()[0], {&read, 1}));
+    poll(100, 0, true);
+    CHECK(scheduler.exit_process(live, 3));
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    write_pipe();
+    mock::now += 100'000'000;
+    scheduler.expire_deadlines(mock::now, expired);
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    resume(3);
+    CHECK(collect() == static_cast<i64>(live));
+    CHECK(posix.close(pipe.value()[0]) && posix.close(pipe.value()[1]));
+    fds[2].fd = -1;
+
+    // A competing collector can take the status before the poll owner runs.
+    const auto lost = fork_child(pid);
+    const auto winner = fork_child(pid);
+    poll(-1, 0, true);
+    CHECK(scheduler.exit_process(lost, 1) && scheduler.wait_process(pid, lost));
+    resume(0, true);
+    CHECK(scheduler.exit_process(winner, 2));
+    resume(2);
+    CHECK(collect() == static_cast<i64>(winner));
+
+    auto& channels = scheduler.wait_channels();
+    std::array<u16, sched::WaitChannels::capacity()> held{};
+    for (auto& entry : held)
+    {
+        entry = channels.insert(0, 0, {});
+        CHECK(entry != sched::WaitChannels::none);
+    }
+    poll(-1, -OK_ENOMEM);
+    for (auto entry : held)
+    {
+        CHECK(channels.release(entry));
+    }
+    CHECK(posix.fcntl(fd, posix::f_SETFD, 0));
+    CHECK(scheduler.replace_image(pid, context, {}));
+    CHECK(
+        !owner.fd_table().contains(fd) && !owner.fd_table().contains(other) && !owner.fd_table().contains(copy.value())
+    );
+    CHECK(!scheduler.open_description(id) && scheduler.open_tables_usage().descriptions.used == before);
+    CHECK(posix.activate(pid));
+    thread.native_active = true;
+    fds[0].fd = static_cast<i32>(call({OK_SYS_CHILD_EVENTS, {}}));
+    CHECK(fds[0].fd >= 0);
+    fds[1].fd = -1;
+    poll(-1, 0, true);
+    native::release_process(kernel, pid);
+    CHECK(scheduler.exit_process(pid, 0));
+    CHECK(!native::poll_objects.accounting().live_objects && scheduler.open_tables_usage().descriptions.used == before);
+    std::puts("PASS hosted child events: ownership, level, adoption, check/link race, mixed waits and deadlines");
+}
+
 int main()
 {
     static Kernel kernel;
@@ -388,6 +658,7 @@ int main()
     CHECK(kernel.scheduler().terminate_process(pid, 9));
     CHECK(kernel.scheduler().open_description(writer) == nullptr);
     CHECK(native::poll_waits[0].pid == 0);
+    child_events(kernel);
     std::puts("PASS hosted native poll: frozen request, duplicate pins, fd reuse, copy fault, teardown and peer error");
     std::puts("PASS hosted Linux bootstrap adapter: shared close, x86 TLS, i386 user_desc, MIPS time64/errno");
 }

@@ -458,10 +458,25 @@ Status verify_userland_smoke(Kernel& kernel, std::span<const std::byte> elf, sch
     {
         return status;
     }
+    auto events = processes.scheduler().create_child_events(exec_smoke.value());
+    if (!events)
+    {
+        return events.status();
+    }
     auto fork_smoke = processes.fork(exec_smoke.value());
     if (!fork_smoke)
     {
         return fork_smoke.status();
+    }
+    if (processes.find(fork_smoke.value())->fd_table().contains(events.value()))
+    {
+        return Status::fault("fork inherited a child event descriptor");
+    }
+    if (auto status =
+            processes.scheduler().close_descriptor(processes.find(exec_smoke.value())->resources(), events.value());
+        !status)
+    {
+        return status;
     }
     if (auto status = processes.exit(fork_smoke.value(), 0); !status.ok())
     {

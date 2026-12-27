@@ -171,7 +171,8 @@ struct OpenFileDescription
     bool writable{false};
     bool console{false};
     bool input_console{false};
-    bool large_file{false}; // Size policy admitted when opening the description.
+    bool large_file{false};   // Size policy admitted when opening the description.
+    bool child_events{false}; // Process-local poll of waitable exits.
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};

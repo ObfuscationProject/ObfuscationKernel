@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OK_UAPI_VERSION_MAJOR 0
-#define OK_UAPI_VERSION_MINOR 20
+#define OK_UAPI_VERSION_MINOR 21
 #define OK_UAPI_VERSION_PATCH 0
 
 #define OK_UAPI_X86_64_SYSCALL 1
@@ -196,6 +196,11 @@
 #define OK_NATIVE_PTY_PAIR_VERSION 1U
 #define OK_NATIVE_PTY_NONBLOCK 0x0800U
 #define OK_NATIVE_PTY_CLOEXEC 0x080000U
+/* Native only, six zero words. Returns a process-local, poll-only fd.
+ * POLLIN while wait4(-1, 0, WNOHANG, 0) would return a PID. Use wait4 to
+ * collect. Fork omits it, exec closes it and UNIX rights cannot pass it. */
+#define OK_SYS_CHILD_EVENTS 1036ULL
+#define OK_NATIVE_CHILD_EVENTS_VERSION 1U
 
 // Native only. Argument 0 is a nonnegative fd; arguments 1..5 must be zero.
 // Success is zero after the live retained provider completes its journal work

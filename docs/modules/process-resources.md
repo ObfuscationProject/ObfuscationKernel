@@ -15,7 +15,8 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
-keeping descriptor flags and tables independent. Each description has a
+keeping descriptor flags and tables independent. Fork skips process-local
+[child event descriptors](#native-child-events). Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,
 write, seek and directory read together with its provider call, and around
 `F_SETFL` to serialize append changes. `DescriptionFlags` holds one atomic
@@ -27,7 +28,7 @@ A file transfer pins its description once. Close or replacement can
 remove the slot while the transfer finishes on the original description.
 The last reference releases it. [Locking](locking.md) describes how
 writes also serialize across independent opens.
-`exec` closes only CLOEXEC descriptors and preserves cwd/identity.
+`exec` closes CLOEXEC and child event descriptors and preserves cwd/identity.
 For native exec the thread that claimed the group closes them after retiring
 the old image's robust lists and clear-TID words. A file release callback can
 therefore observe the completed updates even if entry-stack release later fails.
@@ -40,28 +41,66 @@ Normal exit codes and termination signals are stored separately. `wait_status()`
 encodes the low eight bits of a normal exit code, including negative input, or
 the terminating signal without interpreting a negative exit as a signal.
 
-Exit immediately reparents children to the kernel service reaper (parent zero).
-Live orphans continue running. At native-loop service boundaries,
-`reap_orphans()` removes exited parent-zero processes after their native backing
-has been released. It never consumes children whose parent is still alive, and
-it runs outside dispatch while no PCB/TCB pointers will be reused after removal.
-This bounded policy reports `getppid() == 0` for orphans; it does not implement
-init adoption or subreapers.
+On user process exit the live designated user PID 1 adopts both live and
+already exited user children before the exit wake. They become waitable by
+PID 1 under the same rules as its own children. Without an eligible adopter
+the kernel service reaper (parent zero) collects exited orphans once their
+native backing is released. See [init adoption](../qualification/NATIVE_INIT_ADOPTION.md).
 
 `PosixService::activate(pid)` selects the executing resource context;
 `activate(0)` returns to kernel services. The runtime uses `fork`, `exec`, `exit`
 and `wait` on that same service. Kernel diagnostics explicitly use context zero
 so a shell identity switch cannot rewrite the scheduler's last selected daemon.
 GUI input, extension callbacks and post-scheduling refresh use the same service
-context. The native loop also returns to it when no native task is runnable;
-current native bridges pin their process to CPU 0 until AP execution exists.
+context. The native loop also returns to it when no native task is runnable.
 
 Pipes use bounded shared buffers. Empty reads block while writers exist and
 return EOF after the last writer closes; full writes block, and writes with no
 reader return `broken_pipe`. Read/write/close wake the matching blocked threads.
-Wait blocks the caller until child exit. A native runtime retries the saved
-syscall once its canonical thread becomes runnable; it does not allocate a
-second waiting-task table.
+A blocking child wait saves its request and rechecks eligibility on wake.
+
+## Native child events
+
+On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, UAPI 0.21.0,
+`ok/uapi/syscall.h`) takes six zero words and returns a nonnegative fd.
+Nonzero arguments give EINVAL. Linux callers have no such operation (ENOSYS).
+Creation uses one ordinary descriptor slot and one open description, with
+EMFILE and ENFILE for the respective limits. It works before the first fork.
+
+Request `OK_POLLIN` with `OK_SYS_POLL`. The bit is set exactly when the
+calling process's `OK_SYS_WAIT4(-1, 0, OK_WNOHANG, 0)` would return a positive
+PID. Zero and ECHILD both mean quiet. Normal and signal exits count.
+Stops and continues require separate wait options and never count here.
+Neither a writable bit nor a hangup reports child state. A read with a valid
+buffer fails with EINVAL. Polling never collects a status or reserves it for
+a thread. Drain with nonblocking wait4 until zero or ECHILD, allowing for a
+competing collector. Native parents receive no SIGCHLD. See
+`ok/uapi/job_control.h` for the wait flags.
+
+Threads share the process's descriptor table. Separate opens and duplicates
+observe the same level. Each ready poll entry counts once. Closing one leaves
+the others intact. An armed poll pins its original descriptions across close
+and fd reuse. Fork omits all copies, UNIX rights transfer is refused, and
+successful exec closes all copies even if dup or F_SETFD cleared CLOEXEC.
+Owner teardown cancels pending polls and drops their pins and descriptors.
+
+The native poll path retries under the kernel lock before reading the child
+list. Creation, exit, adoption, collection and poll resumption also run under
+that lock. The poll links the existing any-child channel (child, key 0) once
+and probes again before parking. Exit needs no new allocation, scan or wake.
+The ordinary ticket admits only one completion across an exit, another fd
+and a deadline. On resumption poll samples all entries again. An unrelated
+exit, a job-control wake or a competing reap can leave none ready. Poll then
+rearms against the original monotonic deadline. Zero milliseconds probes
+once, a negative timeout waits indefinitely, and expiry returns zero if
+nothing is ready.
+
+Poll can return ENOMEM, including when its object pool is full or the child
+channel cannot be linked. No status is consumed on failure. A supervisor can
+drain again and retry after a short delay capped by its remaining budget.
+Use [procfs](procfs.md#native-shutdown-enumeration) for live shutdown targets.
+
+## Hosted coverage
 
 Host regressions exercise ownership identity, resource separation, shared
 open-file offsets, descriptor retention, exec rollback, CLOEXEC, single reaping,
@@ -69,6 +108,7 @@ pipe EOF and wakeup, repeated orphan reaping, exit/signal status and malformed E
 rejection:
 
 ```sh
+python3 scripts/test_native_poll.py
 python3 scripts/test_process_resources.py
 python3 scripts/test_static_dispatch.py
 python3 scripts/test_archive.py
