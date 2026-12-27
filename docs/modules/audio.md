@@ -116,7 +116,8 @@ The optional node starts after window service registration and before native
 userland. An absent device costs no file-table slot. Registration failure
 leaves the desktop bootable and the device pinned. CPU 0 attempts one
 completion batch per outer pass after draining interrupts and before network
-and storage work. A busy gate defers the batch. There is no worker, timer
+and storage work when polled or posted. A busy gate retains a retry and
+keeps CPU 0 from entering idle. There is no worker, timer
 task or scheduler guarantee. File wakes use normal scheduler channels.
 
 The window service also closes admission on a change of visible desktop
@@ -133,3 +134,16 @@ producer stop phase. Failed quiescence prevents a clean shutdown claim.
 The runtime part of `scripts/test_module_files.py` drives the actual dispatch,
 poll channels, window service, SCM_RIGHTS and process cleanup with a hosted
 copy backend and a fake device.
+
+
+## Completion notification
+
+Use the polling default on profiles without reliable interrupt delivery.
+A driver with a bound completion line can call
+`interrupt::drive_events(interrupt::EventSource::audio)` at boot. Recheck
+the queue after arming notifications. The serialized line bottom half posts
+`interrupt::EventSource::audio` after dropping its ring lock. This wakes
+CPU 0 even when a secondary CPU drains the line. Reap returns zero for an
+empty batch, signals loss on transport failure and must arrange another
+post if completions remain. Each actual file wake comes from normal service
+context. The hosted IRQ event test checks coalescing and the model IPI.

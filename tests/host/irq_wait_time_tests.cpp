@@ -840,6 +840,17 @@ static void check_event_consumer_ipi()
         CHECK(model_ipis[0] == 2);
     }
     CHECK(interrupt::take_event(EventSource::console));
+    CHECK(interrupt::take_event(EventSource::audio));
+    interrupt::drive_events(EventSource::audio);
+    CHECK(!interrupt::take_event(EventSource::audio));
+    {
+        smp::ScopedHostedCpu secondary(1);
+        interrupt::post_event(EventSource::audio);
+        interrupt::post_event(EventSource::audio);
+    }
+    CHECK(model_ipis[0] == 3 && !interrupt::take_event(EventSource::network));
+    CHECK(interrupt::events_posted() && interrupt::take_event(EventSource::audio));
+    CHECK(!interrupt::events_posted() && !interrupt::take_event(EventSource::audio));
     smp::detail::ipi_sender = nullptr;
     smp::detail::online.store(1);
     smp::cpu_record(0).ipi_pending.store(0);

@@ -64,10 +64,14 @@ void report_interrupt_lines()
         emit_number(interrupt::platform_irq_delivered(id));
     }
     emit("\nOK_IRQ_EVENTS scope=hardware");
-    constexpr std::string_view sources[interrupt::event_source_count]{"console", "input", "network"};
+    constexpr std::string_view sources[interrupt::event_source_count]{"console", "input", "network", "audio"};
     for (usize source = 0; source < interrupt::event_source_count; ++source)
     {
         const auto events = interrupt::event_statistics(static_cast<interrupt::EventSource>(source));
+        if (source == static_cast<usize>(interrupt::EventSource::audio) && !events.driven && !events.polled)
+        {
+            continue;
+        }
         emit(" ");
         emit(sources[source]);
         emit("=");

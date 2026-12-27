@@ -6,7 +6,8 @@ namespace ok::audio
 {
 // Start after optional driver attachment, before the first user program.
 Status start_service();
-void poll_device();
+// False retains the completion indication across a busy gate.
+bool poll_device();
 void retire_process(u32 pid);
 void revoke();
 Status shutdown();
@@ -17,6 +18,11 @@ struct Lifecycle
     void (*exit)(u32){};
     void (*revoke)(){};
     Status (*shutdown)(){};
+
+    explicit operator bool() const
+    {
+        return shutdown != nullptr;
+    }
 };
 
 inline constinit Lifecycle lifecycle{};

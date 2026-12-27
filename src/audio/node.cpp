@@ -522,13 +522,9 @@ Status start_service()
     return status;
 }
 
-void poll_device()
+bool poll_device()
 {
-    // The attachment name is immutable once boot hands off to this loop.
-    if (!playback().name().empty())
-    {
-        static_cast<void>(run([] { return playback().service(); }, true));
-    }
+    return run([] { return playback().service(); }, true).code() != StatusCode::would_block;
 }
 
 void retire_process(u32 pid)

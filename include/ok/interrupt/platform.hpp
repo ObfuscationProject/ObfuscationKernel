@@ -9,9 +9,9 @@ namespace ok::interrupt
 
 // Platform interrupt service over the profile's PlatformIrqChip. Top halves
 // arrive from the architecture trap paths of the CPU a line is routed to,
-// with interrupts disabled. Bottom halves run under the kernel lock on any CPU
-// that drains: the boot CPU's kernel loop, a secondary CPU's runtime step and
-// a driver waiting inside a syscall. The boot CPU's loop consumes the event
+// with interrupts disabled. Bottom halves can run with or without the kernel
+// lock on any draining CPU. Drivers can also drain during a syscall.
+// The boot CPU's loop consumes the event
 // sources and idles in idle_until_interrupt() when nothing is runnable. Every
 // call is made with interrupts disabled.
 //
@@ -39,8 +39,8 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
-// Runs pending bottom halves; the caller holds the kernel lock. Inside a
-// kernel section it runs nothing (and bind_platform_irq refuses).
+// One CPU at a time runs each line. Drivers synchronize their own rings.
+// Bottom halves may take only ranks from device up.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim
 // the line itself (Malta): claims the controller's pending line and runs its
@@ -110,8 +110,9 @@ enum class EventSource : u8
     console,
     input,
     network,
+    audio,
 };
-inline constexpr usize event_source_count = 3;
+inline constexpr usize event_source_count = 4;
 
 struct EventStatistics
 {

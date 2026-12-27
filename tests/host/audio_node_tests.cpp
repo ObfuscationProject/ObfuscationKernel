@@ -3,6 +3,7 @@
 #include "hosted_race.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/uapi/audio.h"
 #include "ok/uapi/syscall.h"
 
@@ -332,6 +333,18 @@ void race()
         assert((seen || woken) && wakes == start + 1 && a.poll() == module_poll_out);
         assert(a.write() == period_bytes && a.write() == period_bytes);
     }
+    // A device post racing a gate holder needs another pass without a new IRQ.
+    assert(f.device.consume());
+    smp::detail::hosted_gate_leaving = [](smp::LockRank rank)
+    {
+        if (rank == smp::LockRank::audio)
+        {
+            assert(!poll_device());
+        }
+    };
+    assert(a.status(lease).queued_periods == target);
+    smp::detail::hosted_gate_leaving = nullptr;
+    assert(poll_device() && a.status(lease).queued_periods == target - 1);
     // The pinned wake survives a simultaneous last descriptor close.
     during_wake = [&] { a.close(); };
     revoke();

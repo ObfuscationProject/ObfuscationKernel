@@ -120,6 +120,7 @@ namespace ok::detail
     // vectors, so the native runtime starts the interrupt service before it
     // mounts the root.
     ok::u64 ui_tick_counter = 0;
+    bool audio_pending = false;
     for (;;)
     {
         shutdown_boundary();
@@ -138,7 +139,17 @@ namespace ok::detail
             ok::smp::bkl_unlock();
         }
         static_cast<void>(ok::interrupt::drain_platform_irqs());
-        ok::audio::poll_device();
+        if (ok::audio::lifecycle)
+        {
+            if (ok::interrupt::take_event(ok::interrupt::EventSource::audio) || audio_pending)
+            {
+                audio_pending = !ok::audio::poll_device();
+            }
+        }
+        else
+        {
+            ok::interrupt::discard_event(ok::interrupt::EventSource::audio);
+        }
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
         // Storage housekeeping: the root provider's batch commits by age. The
@@ -184,7 +195,7 @@ namespace ok::detail
             ok_platform_debug_exit(0x11u);
             halt_forever();
         }
-        bool did_work = tasks_worked || ok::sched::kernel_tasks_pending();
+        bool did_work = audio_pending || tasks_worked || ok::sched::kernel_tasks_pending();
         // A driven source is read only after its interrupt posted it; the
         // platform posts it again while bytes remain.
         using ok::interrupt::EventSource;
