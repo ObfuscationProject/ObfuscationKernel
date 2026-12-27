@@ -2711,7 +2711,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                         smp::ScopedSpinLock guard(node->lock_);
                         node->metadata_.link_count = 0;
                     }
-                    return preserve_operation(Result<PathReference>{status}, held.release());
+                    return preserve_operation(status, held.release());
                 }
                 if (socket_reference)
                 {
