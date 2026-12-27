@@ -582,7 +582,7 @@ onto 85.
 - Scheduler. `ok/sched/scheduler.hpp` changes its layout throughout: the new
   `ok/sched/task_table.hpp` (fixed process slots with `task` locks, pins,
   `ThreadHandle`), `wait_hash.hpp` and `group_quiesce.hpp`, and the indexed
-  deadline heap in `deadline.hpp`;
+  deadline tree in `active_tree.hpp`;
   per-CPU `CpuSlot`s, run queues with closed flags and count mirrors,
   per-thread affinity, the broken-affinity ring and an atomic online mask.
   `ok/sched/resources.hpp` adds the `files` and `mm` locks and the address

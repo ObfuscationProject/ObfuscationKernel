@@ -507,3 +507,17 @@ separately, including an exited leader until exec or reap.
 
 Ordinary syscall routing checks the caller's lease for PTY, poll, child,
 UDP and VFS state. Linux UDP membership follows that same lease slot.
+
+## Active queues and deadlines
+
+Each queued thread supplies its own AVL node. The tree preserves insertion
+order and tracks the minimum virtual position in each subtree. Local picks
+take the oldest thread within the fairness granule in logarithmic time.
+Steals consider only queued work and apply the destination's affinity rules.
+Wait link heads and deadline nodes belong to their TCB. Channel entries use
+a free list and retain the bounded pool's timed retry on exhaustion.
+
+Deadline service snapshots the active count and detaches at most 32 records
+per lock hold. All due process keys fit in one service pass before timer
+rearm, including when more than 256 timers remain continuously due. The
+signal gate serializes process timer reviews, indexed by nonempty words.

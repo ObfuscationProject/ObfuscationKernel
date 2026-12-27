@@ -136,8 +136,45 @@ struct CpuUsage
     }
 };
 
+// A thread slot's channel entries: the head of its chain through them
+// (WaitHash keeps the links) and how many there are. The owner's alone.
+struct WaitLinks
+{
+    u16 head{0xffff};
+    u8 count{};
+};
+
+// Deadlines (spec 4.6): one active tree over a key per thread slot (its
+// active wait's deadline) and one per process slot (its earliest timer).
+inline constexpr usize deadline_thread_keys = max_thread_slots;
+inline constexpr usize deadline_keys = max_thread_slots + max_processes;
+static_assert(deadline_keys < ~u32{});
+using DeadlineLock = smp::RankedSpinLock<smp::LockRank::deadline>;
+// What a thread key does when it expires: complete the wait as timed out,
+// complete it as ready so that its owner re-evaluates (a wait without a
+// channel entry), or probe it so that its owner re-checks (a signal wait).
+enum class DeadlineAction : u8
+{
+    timeout,
+    retry,
+    probe,
+};
+
+struct DeadlineEntry
+{
+    u32 key{}, owner{}, thread{};
+    u64 generation{};
+    DeadlineAction action{};
+};
+
+using DeadlineTree = ActiveTree<DeadlineEntry, u64>;
+
 struct ThreadControlBlock
 {
+    RunTree::Node queue_node{};
+    WaitLinks wait_links{};
+    DeadlineTree::Node wait_deadline{};
+
     ThreadId tid{0};
     ProcessId owner{0};
     ProcessState state{ProcessState::created};
@@ -770,7 +807,7 @@ public:
 // The queue lock is a spin lock on every profile, not a FineLock, for the
 // reason the task locks are (task_table.hpp): one exported layout.
 using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
-using SchedulerRunQueue = CpuRunQueue<max_thread_slots, SchedulerQueueLock, ThreadHandle>;
+using SchedulerRunQueue = ActiveRunQueue<max_thread_slots, SchedulerQueueLock>;
 static_assert(RunQueue<SchedulerRunQueue>);
 
 // Wait channels (wait_hash.hpp; spec 4.3): 64 buckets under the wait_hash
@@ -788,30 +825,7 @@ using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock
 // (read and write side) per descriptor, so no poll runs out of them.
 inline constexpr usize max_wait_links = 2 * max_process_fds;
 
-// A thread slot's channel entries: the head of its chain through them
-// (WaitHash keeps the links) and how many there are. The owner's alone.
-struct WaitLinks
-{
-    u16 head{0xffff};
-    u8 count{};
-};
-
-// Deadlines (spec 4.6): one indexed heap over a key per thread slot (its
-// active wait's deadline) and one per process slot (its earliest timer).
-inline constexpr usize deadline_thread_keys = max_thread_slots;
-inline constexpr usize deadline_keys = max_thread_slots + max_processes;
-static_assert(deadline_keys < ~u32{});
-using DeadlineLock = smp::RankedSpinLock<smp::LockRank::deadline>;
-// What a thread key does when it expires: complete the wait as timed out,
-// complete it as ready so that its owner re-evaluates (a wait without a
-// channel entry), or probe it so that its owner re-checks (a signal wait).
-enum class DeadlineAction : u8
-{
-    timeout,
-    retry,
-    probe,
-};
-// The heap's earliest deadline, read without the lock: an atomic word on the
+// The tree's earliest deadline, read without the lock: an atomic word on the
 // 64-bit profiles; a plain one on the 32-bit ones, which run one CPU and have
 // no 64-bit atomics.
 #if defined(__LP64__) || defined(_LP64)
@@ -2678,24 +2692,24 @@ private:
     // (written by the owner, or by the quiescer of a thread it retires).
     WaitChannels wait_channels_{};
     OwedWakes owed_wakes_{};
-    std::array<WaitLinks, max_thread_slots> wait_links_{};
+
     std::atomic<u32> unqueued_waits_{};
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};
-    DeadlineHeap<deadline_keys> deadlines_{};
+    DeadlineTree deadlines_{};
+    std::array<DeadlineTree::Node, max_processes> timers_{};
 
-    // The wait a thread key belongs to (its pid, tid and the low 32 bits of its
-    // generation; the slot is the key) and what its expiry does.
-    struct DeadlineEntry
+    u64 first_deadline() const
     {
-        u32 owner{};
-        u32 thread{};
-        u32 generation{};
-        DeadlineAction action{};
-    };
+        return deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
+    }
 
-    std::array<DeadlineEntry, deadline_thread_keys> deadline_waits_{};
+    ThreadControlBlock& indexed_thread(u32 index)
+    {
+        return slots_[index / max_threads_per_process].pcb.thread_slot(index % max_threads_per_process);
+    }
+
     DeadlineWord earliest_{~u64{0}};
     // The latest `now` an expiry pass saw (under the deadline lock): the base
     // of a retry deadline, so the scheduler reads no clock itself.

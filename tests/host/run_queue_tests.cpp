@@ -1155,8 +1155,113 @@ void test_time_fairness(usize cpus)
     }
 }
 
+static void active_model()
+{
+    static_assert(sizeof(SchedulerRunQueue) < 256);
+    SchedulerRunQueue queue;
+    constexpr usize capacity = 400;
+    std::array<RunTree::Node, capacity> nodes{};
+    std::vector<u32> fifo;
+    std::array<i64, capacity> position{};
+    u32 seed = 2027;
+    auto random = [&] { return seed = seed * 1664525 + 1013904223; };
+    i64 clock = 0;
+    for (usize i = 0; i < 50000; ++i)
+    {
+        const u32 index = random() % capacity;
+        if (!nodes[index].height)
+        {
+            const i64 lag = static_cast<i64>(random() % 25000000) - 5000000;
+            CHECK(queue.push(nodes[index], {index, index + 1}, lag));
+            position[index] = clock + lag;
+            fifo.push_back(index);
+        }
+        else if (random() % 3 == 0)
+        {
+            CHECK(queue.remove(nodes[index], {index, index + 1}));
+            fifo.erase(std::find(fifo.begin(), fifo.end(), index));
+        }
+        else
+        {
+            auto min = position
+                [*std::min_element(fifo.begin(), fifo.end(), [&](u32 a, u32 b) { return position[a] < position[b]; })];
+            auto it =
+                std::find_if(fifo.begin(), fifo.end(), [&](u32 k) { return position[k] <= min + fair_granule_ns; });
+            auto entry = queue.pop();
+            CHECK(entry && entry->index == *it);
+            clock = std::max(clock, position[*it]);
+            fifo.erase(it);
+        }
+        CHECK(queue.size() == fifo.size());
+    }
+    DeadlineTree deadlines;
+    std::array<DeadlineTree::Node, capacity> timers{};
+    for (u32 i = 0; i < capacity; ++i)
+    {
+        deadlines.set(timers[i], {i}, 0);
+    }
+    for (u32 round = 0; round < 3; ++round)
+    {
+        for (u32 i = 0; i < capacity; ++i)
+        {
+            auto* due = deadlines.first(0);
+            CHECK(due && due->value.key == i && deadlines.remove(*due));
+        }
+        for (u32 i = 0; i < capacity; ++i)
+        {
+            deadlines.set(timers[i], {i}, 0);
+        }
+    }
+
+    // Moving a deadline keeps its FIFO position. Reinsertion moves it to the end.
+    std::array<u64, capacity> due{};
+    fifo.clear();
+    for (u32 i = 0; i < capacity; ++i)
+    {
+        fifo.push_back(i);
+    }
+    for (usize turn = 0; turn < 50000; ++turn)
+    {
+        const auto i = static_cast<u32>((random() >> 8) % capacity);
+        auto it = std::find(fifo.begin(), fifo.end(), i);
+        if ((random() >> 12) % 3 == 0)
+        {
+            CHECK(deadlines.remove(timers[i]) == (it != fifo.end()));
+            if (it != fifo.end())
+            {
+                fifo.erase(it);
+            }
+        }
+        else
+        {
+            if (it == fifo.end())
+            {
+                fifo.push_back(i);
+            }
+            due[i] = (random() >> 16) % 97;
+            deadlines.set(timers[i], {i}, due[i]);
+        }
+        CHECK(deadlines.size() == fifo.size());
+        const auto next = std::min_element(fifo.begin(), fifo.end(), [&](auto a, auto b) { return due[a] < due[b]; });
+        if (next == fifo.end())
+        {
+            CHECK(!deadlines.first(~u64{}));
+        }
+        else
+        {
+            CHECK(deadlines.root()->minimum == due[*next]);
+            CHECK(deadlines.first(due[*next]) == &timers[*next]);
+            if (due[*next])
+            {
+                CHECK(!deadlines.first(due[*next] - 1));
+            }
+        }
+    }
+}
+
 int main()
 {
+    active_model();
     test_queue_fifo_overflow_and_removal();
     test_online_mask();
     test_placement();

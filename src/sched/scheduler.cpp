@@ -819,7 +819,7 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
-        if (run_queues_.get(cpu).push(handle, thread.fair_lag_ns))
+        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
             return cpu;
@@ -1684,7 +1684,7 @@ void SchedulerState::forget_queued(const ProcessControlBlock& process, ThreadCon
     {
         if (thread.queued_cpu < smp::max_cpus)
         {
-            static_cast<void>(run_queues_.get(thread.queued_cpu).remove(handle_of(process, thread)));
+            static_cast<void>(run_queues_.get(thread.queued_cpu).remove(thread.queue_node, handle_of(process, thread)));
         }
         thread.queued_cpu = no_cpu;
         return;
@@ -1702,7 +1702,7 @@ void SchedulerState::forget_queued_locked(ProcessSlot& slot, ThreadControlBlock&
     }
     if (thread.queued_cpu < smp::max_cpus)
     {
-        static_cast<void>(run_queues_.get(thread.queued_cpu).remove(handle_of(slot.pcb, thread)));
+        static_cast<void>(run_queues_.get(thread.queued_cpu).remove(thread.queue_node, handle_of(slot.pcb, thread)));
     }
     set_queued_locked(slot, thread, no_cpu);
 }
@@ -3809,7 +3809,7 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     {
         key = child_channel(ticket.owner, key);
     }
-    auto& links = wait_links_[ticket.index];
+    auto& links = indexed_thread(ticket.index).wait_links;
     u16 entry = WaitChannels::none;
     if (links.count < max_wait_links)
     {
@@ -3885,7 +3885,7 @@ void SchedulerState::release_wait_links(u32 index)
     {
         return;
     }
-    auto& links = wait_links_[index];
+    auto& links = indexed_thread(index).wait_links;
     WaitLinks taken{};
     {
         auto& slot = slots_[index / max_threads_per_process];
@@ -3944,7 +3944,7 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
         return;
     }
     const auto index = current.process->thread_index(*current.thread);
-    if (index >= max_thread_slots || wait_links_[index].count == 0)
+    if (index >= max_thread_slots || indexed_thread(index).wait_links.count == 0)
     {
         return;
     }
@@ -3960,7 +3960,7 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
 
 void SchedulerState::publish_earliest_locked()
 {
-    earliest_.store(deadlines_.earliest(), std::memory_order_release);
+    earliest_.store(first_deadline(), std::memory_order_release);
 }
 
 void SchedulerState::forget_wait_deadline_locked(u32 index)
@@ -3970,9 +3970,8 @@ void SchedulerState::forget_wait_deadline_locked(u32 index)
         return;
     }
     const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadlines_.remove(index))
+    if (deadlines_.remove(indexed_thread(index).wait_deadline))
     {
-        deadline_waits_[index] = {};
         publish_earliest_locked();
     }
 }
@@ -4003,22 +4002,24 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
             return false;
         }
         const DeadlineLock::Guard guard{deadline_lock_};
-        auto& entry = deadline_waits_[ticket.index];
+        auto& node = indexed_thread(ticket.index).wait_deadline;
+        const auto& entry = node.value;
         // One wait, one deadline: the earlier of two arms of the same wait.
         const DeadlineEntry armed{
+            ticket.index,
             static_cast<u32>(ticket.owner),
             static_cast<u32>(ticket.thread),
-            static_cast<u32>(ticket.generation),
+            ticket.generation,
             action
         };
-        if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
-            && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
+        if (node.height && entry.owner == armed.owner && entry.thread == armed.thread
+            && entry.generation == armed.generation && node.key <= deadline)
         {
             return true;
         }
-        entry = armed;
-        earlier = deadline < deadlines_.earliest();
-        deadlines_.set(ticket.index, deadline);
+
+        earlier = deadline < first_deadline();
+        deadlines_.set(node, armed, deadline);
         publish_earliest_locked();
     }
     wake_timer_owner(earlier);
@@ -4035,14 +4036,14 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
     bool earlier;
     {
         const DeadlineLock::Guard guard{deadline_lock_};
-        earlier = deadline < deadlines_.earliest();
+        earlier = deadline < first_deadline();
         if (deadline == DeadlineHeap<deadline_keys>::never)
         {
-            deadlines_.remove(key);
+            deadlines_.remove(timers_[process_slot]);
         }
         else
         {
-            deadlines_.set(key, deadline);
+            deadlines_.set(timers_[process_slot], {key}, deadline);
         }
         publish_earliest_locked();
     }
@@ -4052,7 +4053,13 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
 u64 SchedulerState::deadline_of(u32 key)
 {
     const DeadlineLock::Guard guard{deadline_lock_};
-    return deadlines_.when(key);
+    if (key >= deadline_keys)
+    {
+        return ~u64{};
+    }
+    const auto& node =
+        key < deadline_thread_keys ? indexed_thread(key).wait_deadline : timers_[key - deadline_thread_keys];
+    return node.height ? node.key : ~u64{};
 }
 
 usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> processes)
@@ -4062,7 +4069,16 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
     static_assert(deadline_keys - deadline_thread_keys == max_processes);
     usize written = 0;
     // Bounded batches: pop under the lock, act after releasing it.
-    for (usize pass = 0; pass < 8; ++pass)
+    usize budget;
+    {
+        const DeadlineLock::Guard guard{deadline_lock_};
+        budget = deadlines_.size();
+        if (now > deadline_clock_)
+        {
+            deadline_clock_ = now;
+        }
+    }
+    while (budget)
     {
         struct Due
         {
@@ -4075,18 +4091,14 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
         u64 late = 0;
         {
             const DeadlineLock::Guard guard{deadline_lock_};
-            if (now > deadline_clock_)
+            while (budget && count < due.size())
             {
-                deadline_clock_ = now;
-            }
-            while (count < due.size())
-            {
-                if (deadlines_.earliest() > now)
+                if (first_deadline() > now)
                 {
                     break;
                 }
-                const auto when = deadlines_.earliest();
-                const auto key = deadlines_.pop_due(now);
+                const auto when = first_deadline();
+                auto* key = deadlines_.first(when);
                 if (!key)
                 {
                     break;
@@ -4095,12 +4107,9 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
                 {
                     late = now - when;
                 }
-                due[count].key = *key;
-                if (*key < deadline_thread_keys)
-                {
-                    due[count].entry = deadline_waits_[*key];
-                    deadline_waits_[*key] = {};
-                }
+                due[count] = {key->value.key, key->value};
+                deadlines_.remove(*key);
+                --budget;
                 ++count;
             }
             publish_earliest_locked();
@@ -4118,13 +4127,17 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
             const auto& item = due[i];
             if (item.key >= deadline_thread_keys)
             {
-                processes[written++] = static_cast<u16>(item.key - deadline_thread_keys);
+                if (written < processes.size())
+                {
+                    processes[written++] = static_cast<u16>(item.key - deadline_thread_keys);
+                }
                 continue;
             }
             // Only the wait the key was armed for: one that completed or
             // re-armed meanwhile does not match.
-            const auto ticket = pending_ticket(item.key, item.entry.owner, item.entry.thread, item.entry.generation);
-            if (!ticket)
+            const auto ticket =
+                pending_ticket(item.key, item.entry.owner, item.entry.thread, static_cast<u32>(item.entry.generation));
+            if (!ticket || ticket->generation != item.entry.generation)
             {
                 continue;
             }

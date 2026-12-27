@@ -343,8 +343,7 @@ void service_posix(Kernel& kernel, sched::ProcessControlBlock& process, PosixTim
 
 // The signal lock protects both the records and this per-pass work set.
 // A pending signal must not hide another timer's hardware deadline.
-static_assert(sched::max_processes <= 64);
-constinit u64 timer_reviews{};
+constinit sched::TaskBits<sched::max_processes> timer_reviews{};
 // Secondary CPUs decide whether to try housekeeping outside the signal gate.
 constinit std::atomic<bool> review_pending{};
 
@@ -390,7 +389,7 @@ u64 timers_next(const ProcessTimers& timers, bool& review)
 }
 
 // Publishes the entry's next service time as its process key: the entry at
-// index i is key 512 + i (an entry sits at its process's slot).
+// index i is key deadline_thread_keys + i (an entry sits at its process's slot).
 void schedule_timers(const ProcessTimers& timers)
 {
     if (!runtime_kernel)
@@ -400,9 +399,9 @@ void schedule_timers(const ProcessTimers& timers)
     const auto index = static_cast<usize>(&timers - process_timers.data());
     bool review = false;
     const auto deadline = timers_next(timers, review);
-    const u64 bit = u64{1} << index;
-    timer_reviews = review ? timer_reviews | bit : timer_reviews & ~bit;
-    review_pending.store(timer_reviews != 0, std::memory_order_release);
+    timer_reviews.set(index, review);
+    const auto reviews = timer_reviews.indices();
+    review_pending.store(reviews != reviews.end(), std::memory_order_release);
     runtime_kernel->scheduler().set_process_deadline(index, deadline);
 }
 
@@ -922,20 +921,20 @@ bool private_timer_service(Kernel& kernel, u64 now)
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    u64 pending = timer_reviews;
+    sched::TaskBits<sched::max_processes> pending;
+    for (auto slot : timer_reviews.indices())
+    {
+        pending.set(slot, true);
+    }
     for (const auto slot : slots)
     {
         if (slot < process_timers.size())
         {
-            pending |= u64{1} << slot;
+            pending.set(slot, true);
         }
     }
-    for (usize slot = 0; pending; ++slot, pending >>= 1)
+    for (auto slot : pending.indices())
     {
-        if (!(pending & 1))
-        {
-            continue;
-        }
         auto& timers = process_timers[slot];
         if (!timers.pid)
         {

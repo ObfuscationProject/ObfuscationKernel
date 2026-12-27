@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/sched/active_tree.hpp"
 #include "ok/smp/smp.hpp"
 
 #include <array>
@@ -69,9 +70,9 @@ struct AnyThreadRef
 // stealing edge: it never spins on a contended victim.
 template <typename Q>
 concept RunQueue = requires(Q& queue, const Q& view, typename Q::Entry ref, AnyThreadRef any) {
-    { queue.push(ref) } -> std::same_as<Status>;
+    requires requires { queue.push(ref); } || requires(typename Q::Node& node) { queue.push(node, ref); };
     { queue.pop() } -> std::same_as<std::optional<typename Q::Entry>>;
-    { queue.remove(ref) } -> std::same_as<bool>;
+    requires requires { queue.remove(ref); } || requires(typename Q::Node& node) { queue.remove(node, ref); };
     { queue.try_take_first(any) } -> std::same_as<std::optional<typename Q::Entry>>;
     { view.contains(ref) } -> std::same_as<bool>;
     { view.size() } -> std::same_as<usize>;
@@ -362,6 +363,177 @@ private:
     i64 clock_{};
     u64 served_{};
     std::array<i64, Capacity> positions_{};
+};
+
+using RunTree = ActiveTree<ThreadHandle, i64>;
+
+template <usize Capacity, RunQueueLock Lock>
+class ActiveRunQueue
+{
+public:
+    using Node = RunTree::Node;
+    using Entry = ThreadHandle;
+
+    static constexpr usize capacity()
+    {
+        return Capacity;
+    }
+
+    Status push(Node& node, Entry ref, i64 lag = 0)
+    {
+        const typename Lock::Guard guard(lock_);
+        if (closed_.load(std::memory_order_relaxed))
+        {
+            return Status::denied("CPU run queue is closed");
+        }
+        if (node.height || tree_.size() == Capacity)
+        {
+            return Status::overflow("duplicate or full run queue");
+        }
+        tree_.set(node, ref, clock_ + bounded_lag(lag));
+        count_.store(tree_.size(), std::memory_order_relaxed);
+        return {};
+    }
+
+    bool remove(Node& node, Entry ref)
+    {
+        const typename Lock::Guard guard(lock_);
+        if (node.value != ref || !tree_.remove(node))
+        {
+            return false;
+        }
+        count_.store(tree_.size(), std::memory_order_relaxed);
+        return true;
+    }
+
+    std::optional<Entry> pop(i64* lag = nullptr, u64 served = 0)
+    {
+        const typename Lock::Guard guard(lock_);
+        if (served > served_)
+        {
+            auto ran = served - served_;
+            served_ = served;
+            clock_ += static_cast<u32>(ran < static_cast<u64>(fair_debt_ns) ? ran : fair_debt_ns)
+                      / static_cast<u32>(tree_.size() + 1);
+        }
+        if (!tree_.root())
+        {
+            return {};
+        }
+        auto* node = tree_.first(tree_.root()->minimum + fair_granule_ns);
+        if (node->key > clock_)
+        {
+            clock_ = node->key;
+        }
+        return take(node, lag);
+    }
+
+    template <class Eligible>
+    std::optional<Entry> try_take_first(Eligible eligible, i64* lag = nullptr)
+    {
+        if (!lock_.try_lock())
+        {
+            return {};
+        }
+        Node* chosen = nullptr;
+        if (auto* root = tree_.root())
+        {
+            auto* first = tree_.first(root->minimum + fair_granule_ns);
+            if (eligible(first->value) && first == RunTree::leftmost(root))
+            {
+                chosen = first;
+            }
+            else
+            {
+                // Affinity can exclude the global minimum.
+                Node* best = nullptr;
+                for (auto* n = RunTree::leftmost(root); n; n = RunTree::next(n))
+                {
+                    if ((!best || n->key < best->key) && eligible(n->value))
+                    {
+                        best = n;
+                    }
+                }
+                if (best)
+                {
+                    for (auto* n = RunTree::leftmost(root); n; n = RunTree::next(n))
+                    {
+                        if (n->key <= best->key + fair_granule_ns && eligible(n->value))
+                        {
+                            chosen = n;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::optional<Entry> result;
+        if (chosen)
+        {
+            result = take(chosen, lag);
+        }
+        lock_.unlock();
+        return result;
+    }
+
+    bool any(auto eligible) const
+    {
+        const typename Lock::Guard guard(lock_);
+        for (auto* n = RunTree::leftmost(tree_.root()); n; n = RunTree::next(n))
+        {
+            if (eligible(n->value))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool contains(Entry ref) const
+    {
+        return any([&](Entry other) { return ref == other; });
+    }
+
+    usize size() const
+    {
+        return count_.load(std::memory_order_relaxed);
+    }
+
+    bool empty() const
+    {
+        return !size();
+    }
+
+    void set_closed(bool closed)
+    {
+        const typename Lock::Guard guard(lock_);
+        closed_.store(closed, std::memory_order_relaxed);
+    }
+
+    bool closed() const
+    {
+        return closed_.load(std::memory_order_relaxed);
+    }
+
+private:
+    Entry take(Node* n, i64* lag)
+    {
+        auto value = n->value;
+        if (lag)
+        {
+            *lag = n->key - clock_;
+        }
+        tree_.remove(*n);
+        count_.store(tree_.size(), std::memory_order_relaxed);
+        return value;
+    }
+
+    RunTree tree_{};
+    mutable Lock lock_{};
+    std::atomic<usize> count_{};
+    std::atomic<bool> closed_{};
+    i64 clock_{};
+    u64 served_{};
 };
 
 } // namespace ok::sched

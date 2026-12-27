@@ -38,9 +38,7 @@ struct WaitHashTicket
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
-// real lock in the hosted race models. Pool slots are claimed with a byte
-// exchange and released with a store, so no lock guards the pool and i386
-// needs no compare-exchange.
+// real lock in the hosted race models. The free list lock never nests with a bucket.
 template <usize Buckets, usize Entries, RunQueueLock Lock>
 class WaitHash final : private NonCopyable
 {
@@ -106,7 +104,7 @@ public:
         if (list.sequence == ~u64{0})
         {
             list.lock.unlock();
-            entry.claimed.store(0, std::memory_order_release);
+            recycle(index);
             return none; // Use the same timed retry as pool exhaustion.
         }
         if (list.tail == none)
@@ -154,7 +152,7 @@ public:
             }
         }
         list.lock.unlock();
-        entry.claimed.store(0, std::memory_order_release);
+        recycle(index);
         return linked;
     }
 
@@ -263,19 +261,30 @@ private:
 
     u16 claim()
     {
-        const usize start = cursor_.load(std::memory_order_relaxed) % Entries;
-        for (usize offset = 0; offset < Entries; ++offset)
+        const smp::ScopedSpinLock guard(pool_);
+        auto slot = first_free_;
+        if (slot == none)
         {
-            const usize index = (start + offset) % Entries;
-            auto& entry = entries_[index];
-            if (entry.claimed.load(std::memory_order_relaxed) == 0
-                && entry.claimed.exchange(1, std::memory_order_acquire) == 0)
+            if (unused_ == Entries)
             {
-                cursor_.store(static_cast<u32>((index + 1) % Entries), std::memory_order_relaxed);
-                return static_cast<u16>(index);
+                return none;
             }
+            slot = unused_++;
         }
-        return none;
+        else
+        {
+            first_free_ = entries_[slot].owner_next;
+        }
+        entries_[slot].claimed.store(1, std::memory_order_relaxed);
+        return slot;
+    }
+
+    void recycle(u16 slot)
+    {
+        const smp::ScopedSpinLock guard(pool_);
+        entries_[slot].claimed.store(0, std::memory_order_relaxed);
+        entries_[slot].owner_next = first_free_;
+        first_free_ = slot;
     }
 
     // Caller holds the bucket lock.
@@ -300,7 +309,8 @@ private:
 
     std::array<Bucket, Buckets> buckets_{};
     std::array<Entry, Entries> entries_{};
-    std::atomic<u32> cursor_{};
+    smp::SpinLock pool_{};
+    u16 first_free_{none}, unused_{};
     std::atomic<u32> exhausted_{};
 };
 

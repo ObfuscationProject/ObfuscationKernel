@@ -353,7 +353,7 @@ password.
   positive value, a short read starts an interbyte timer if input is buffered
   and otherwise waits for the first byte. The timer belongs to the read: a
   caught signal interrupts the wait (§9.9). The running timer is the waiting
-  thread's key in the scheduler's deadline heap (smp-scaling WP4b), whose
+  thread's key in the scheduler's deadline tree (smp-scaling WP4b), whose
   expiry completes the wait as timed out; the read then retries with the
   timer expired. For VMIN 0 the first blocking decision fixes the deadline.
   A ready indication at the first link or a later retry reserves no input.
