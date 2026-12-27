@@ -334,3 +334,11 @@ fork, clone, exec, exit and wait still dispatch under the lock:
 Their lineage writes also hold the task table, so the free readers
 (getppid, getpgid, getsid, kill's lookups) see a consistent tree.
 
+### Child wait channels
+
+The scheduler hashes the parent's PID together with the child selector
+(specific PID, any child or process group). Exit, stop and continue wake
+matching waiters of that parent. Adoption of an already reportable child
+also notifies init. The waiting thread retains its original selector for
+restart and status checks. A second waiter in the same parent can still
+need to recheck after a sibling consumes the report.

@@ -263,6 +263,67 @@ void test_pipe_writer_peer_exit()
     CHECK(!broken && broken.status().code() == StatusCode::broken_pipe);
 }
 
+void test_parent_channels()
+{
+    for (usize count : {1, 4, 16})
+    {
+        for (bool grouped : {false, true})
+        {
+            Fixture f;
+            auto& scheduler = f.scheduler;
+            const auto root = f.create();
+            const auto group = scheduler.find(root)->process_group_id();
+            std::array<WaitTicket, 16> waits{};
+            ProcessId exiting{};
+            for (usize i = 0; i < count; ++i)
+            {
+                CHECK(scheduler.activate(root));
+                auto parent = scheduler.fork_process(root);
+                CHECK(parent && scheduler.activate(parent.value()));
+                auto child = scheduler.fork_process(parent.value());
+                CHECK(child && scheduler.find(child.value())->process_group_id() == group);
+                if (!i)
+                {
+                    exiting = child.value();
+                }
+                waits[i] = f.wait(
+                    parent.value(),
+                    ThreadWaitReason::child,
+                    grouped ? SchedulerState::child_group_wait_key(group) : 0
+                );
+            }
+            const auto before = scheduler.wakes(WakeSource::thread);
+            CHECK(scheduler.exit_process(exiting, 23));
+            const auto wakes = scheduler.wakes(WakeSource::thread) - before;
+            CHECK(wakes == 1);
+            for (usize i = 1; i < count; ++i)
+            {
+                CHECK(scheduler.find(waits[i].owner)->leader().wait_registration.pending(waits[i]));
+            }
+            auto status = scheduler.wait_process(waits[0].owner, exiting);
+            CHECK(status && status.value() == 23);
+        }
+    }
+}
+
+void test_adopted_report()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    const arch::CpuContext context{.mode = arch::PrivilegeMode::user};
+    auto init = scheduler.create_init_process(context);
+    auto parent = scheduler.create_user_process("parent", context);
+    CHECK(init && parent && scheduler.set_runnable(init.value()) && scheduler.set_runnable(parent.value()));
+    CHECK(scheduler.activate(parent.value()));
+    auto child = scheduler.fork_process(parent.value());
+    CHECK(child && scheduler.exit_process(child.value(), 42));
+    auto ticket = f.wait(init.value(), ThreadWaitReason::child, 0);
+    CHECK(scheduler.exit_process(parent.value(), 0));
+    CHECK(!scheduler.find(init.value())->leader().wait_registration.pending(ticket));
+    auto status = scheduler.wait_process(init.value(), child.value());
+    CHECK(status && status.value() == 42);
+}
+
 void test_child_exit_wake()
 {
     Fixture f;
@@ -739,6 +800,8 @@ int main()
     test_current_thread_exec_and_fork();
     test_pipe_readiness_and_peer_exit();
     test_pipe_writer_peer_exit();
+    test_parent_channels();
+    test_adopted_report();
     test_child_exit_wake();
     test_finite_wait_capacity();
     std::printf("PASS scheduler wait integration checks=%zu guest=0 smp=0\n", checks);

@@ -4,11 +4,16 @@
 // The stop flag is mirrored in the slot's run flags under its task lock.
 // Signal generation calls both under the task table (spec 4.7); each takes
 // the process's task lock and wakes waiters after releasing it.
-void SchedulerState::wake_job_waiters(const ProcessControlBlock &process)
+void SchedulerState::wake_job_waiters(const ProcessControlBlock& process)
 {
-    wake_waiters(ThreadWaitReason::child, process.pid());
-    wake_waiters(ThreadWaitReason::child, 0);
-    wake_waiters(ThreadWaitReason::child, child_group_wait_key(process.process_group_id()));
+    const auto parent = process.parent_pid();
+    if (!parent)
+    {
+        return;
+    }
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, process.pid()));
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, 0));
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(process.process_group_id())));
 }
 Status SchedulerState::stop_process(ProcessId pid, u8 signal)
 {

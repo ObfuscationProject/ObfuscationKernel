@@ -17,6 +17,12 @@ namespace ok::sched
 {
 namespace
 {
+// The selector uses bits 0..32. The TCB keeps it unchanged for restarts.
+constexpr u64 child_channel(ProcessId parent, u64 selector)
+{
+    static_assert(max_task_id < (u64{1} << 31));
+    return (parent << 33) | selector;
+}
 
 bool process_has_runnable_thread(const ProcessControlBlock& process)
 {
@@ -3159,9 +3165,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     }
     release_resources(process->resources());
     clear_current(pid);
-    wake_waiters(ThreadWaitReason::child, pid);
-    wake_waiters(ThreadWaitReason::child, 0);
-    wake_waiters(ThreadWaitReason::child, child_group_wait_key(process->process_group_id()));
+    wake_job_waiters(*process);
     return Status::success();
 }
 
@@ -3215,6 +3219,10 @@ Status SchedulerState::reparent_children_on_exit(ProcessId pid)
         if (to_init)
         {
             static_cast<void>(init->add_child(child_pid));
+            if (child->state() == ProcessState::zombie || child->job_.stop_report || child->job_.continue_report)
+            {
+                wake_job_waiters(*child);
+            }
         }
     }
     source->children().clear();
@@ -3596,6 +3604,10 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     if (ticket.index >= max_thread_slots)
     {
         return false;
+    }
+    if (reason == ThreadWaitReason::child)
+    {
+        key = child_channel(ticket.owner, key);
     }
     auto& links = wait_links_[ticket.index];
     u16 entry = WaitChannels::none;
