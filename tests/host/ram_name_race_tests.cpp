@@ -320,6 +320,75 @@ void rename_changes_the_checked_nodes()
     CHECK(rename("/tmp/c", "/tmp/d").code() == StatusCode::not_found);
 }
 
+void fifth_attempt_excludes_changes()
+{
+    enum class Call
+    {
+        remove,
+        rename,
+        direct
+    };
+    for (auto call : {Call::remove, Call::rename, Call::direct})
+    {
+        Fixture f;
+        auto parent = f.vfs.resolve({}, "/tmp");
+        CHECK(parent);
+        auto& directory = *parent.value().node();
+        auto* commit = call == Call::remove ? ADDRESS(RamNode::detach_child) : ADDRESS(RamNode::move_child);
+        auto source = f.make("/tmp/a");
+        for (usize i = 0; i < 4; ++i)
+        {
+            at(commit,
+               false,
+               [&]
+               {
+                   CHECK(f.vfs.unlink("/tmp/a"));
+                   source = f.make("/tmp/a");
+               });
+        }
+        const auto next = f.make("/tmp/next");
+        std::atomic<bool> done{};
+        std::thread writer;
+        stops.push_back(
+            {commit,
+             false,
+             [&]
+             {
+                 spins[2] = 0;
+                 writer = std::thread(
+                     [&]
+                     {
+                         const smp::ScopedHostedCpu cpu{2};
+                         CHECK(f.vfs.rename("/tmp/next", "/tmp/a"));
+                         done = true;
+                     }
+                 );
+                 wait_for([&] { return done || spins[2] > 0; }, "competing rename did not reach the gate");
+                 CHECK(!done);
+             }}
+        );
+        if (call == Call::remove)
+        {
+            CHECK(f.vfs.unlink("/tmp/a"));
+        }
+        else if (call == Call::rename)
+        {
+            CHECK(f.vfs.rename("/tmp/a", "/tmp/b"));
+        }
+        else
+        {
+            CHECK(directory.rename("a", directory, "b"));
+        }
+        CHECK(writer.joinable());
+        writer.join();
+        CHECK(f.inode("/tmp/a") == next && f.vfs.unlink("/tmp/a"));
+        if (call != Call::remove)
+        {
+            CHECK(f.inode("/tmp/b") == source && f.vfs.unlink("/tmp/b"));
+        }
+    }
+}
+
 // Finding 7: P is enumerated while a rename moves an entry of P into its
 // subdirectory C, whose lock comes first in address order.
 void enumeration_and_rename_finish()
@@ -1000,6 +1069,7 @@ int main(int argc, char** argv)
         {"created", created_file_is_held},
         {"removal", removal_changes_the_checked_node},
         {"rename", rename_changes_the_checked_nodes},
+        {"retries", fifth_attempt_excludes_changes},
         {"enumeration", enumeration_and_rename_finish},
         {"parent", nothing_is_created_in_a_removed_directory},
         {"rollback", a_failed_creation_takes_the_lock}

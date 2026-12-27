@@ -54,7 +54,8 @@ has them all.
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
-| 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
+| 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
+| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM name commits, exclusive for the final attempt after four conflicts |
 | 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -161,9 +162,16 @@ across waits. Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
-**Names in the RAM file systems.** Path walks and checks run with no lock held
-between their steps, so the operation that commits a change decides again,
-under `ram_topology` and the locks of the directories it changes:
+**Names in the RAM file systems.** A path walk drops the topology and node
+locks between steps. Each attach, detach, move or hard link takes `ram_names`
+shared before `ram_topology` and the directory locks. After four changes of
+the checked entries, removal or rename takes `ram_names` exclusive before
+looking up the names a fifth time. The commit uses that hold. The same gate
+covers direct RAM renames and trees mounted through another VFS. Waiting
+writers hold off new readers and waiters serve interrupts. The bound is on
+attempts, not on waiting time.
+
+Under `ram_topology` and the locks of the directories being changed:
 
 - `attach_child` refuses a removed parent and a name that exists. The creator
   holds a reference on the node before it has a name. Without one, another CPU

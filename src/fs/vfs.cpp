@@ -222,6 +222,54 @@ Status ram_component(std::string_view name, const char* invalid)
 
 namespace
 {
+// A RAM tree can also be reached through another VFS's mount.
+constinit smp::SharedGate<smp::LockRank::ram_names> ram_names;
+
+class NameCommit final
+{
+public:
+    NameCommit() = default;
+    NameCommit(const NameCommit&) = delete;
+    NameCommit& operator=(const NameCommit&) = delete;
+
+    ~NameCommit()
+    {
+        if (shared_ && status)
+        {
+            ram_names.leave_shared();
+        }
+    }
+
+private:
+    const bool shared_ = !ram_names.owned_exclusive_by_current_cpu();
+
+public:
+    const Status status = shared_ ? ram_names.enter_shared() : Status::success();
+};
+
+template <typename Operation>
+Status retry_name(Operation attempt)
+{
+    for (usize i = 0; i < 4; ++i)
+    {
+        bool changed = false;
+        const auto status = attempt(changed);
+        if (!status || !changed)
+        {
+            return status;
+        }
+    }
+    // Exclude other commits from the next lookup through the change.
+    if (auto status = ram_names.enter_exclusive(); !status)
+    {
+        return status;
+    }
+    bool changed = false;
+    const auto status = attempt(changed);
+    ram_names.leave_exclusive();
+    return status && changed ? Status::fault("RAM name changed under exclusive gate") : status;
+}
+
 // The owning VFS's ram_topology lock for a scope (spec 4.13): taken before
 // any RAM node lock by every entry change and by every lookup step that
 // retains a child. A node no VFS configured (a hosted fixture's) has none.
@@ -399,6 +447,11 @@ Status RamNode::expose_borrowed_identity()
 
 Status RamNode::attach_child(RamNode& child, std::string_view name)
 {
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -446,6 +499,11 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
 Result<bool> RamNode::detach_child(std::string_view name, const Node& expected)
 {
     UnlinkedFile removed{owner_ ? &owner_->storage_ : nullptr};
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -494,6 +552,11 @@ Status RamNode::link(std::string_view name, Node& target)
     if (auto status = ram_component(name, "invalid hard link name"); !status)
     {
         return status;
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
     }
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
@@ -549,6 +612,11 @@ Result<bool> RamNode::move_child(
         return status;
     }
     UnlinkedFile removed{&owner_->storage_};
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     // One ram_topology hold makes the rename atomic against every lookup and
     // entry change of this filesystem. Keep both directory locks ordered for
     // readers while the directory entries change together.
@@ -666,32 +734,32 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
     {
         return Status::cross_device("rename crosses filesystems");
     }
-    for (;;)
-    {
-        auto source = lookup_child_retained(old_name);
-        if (!source)
+    return retry_name(
+        [&](bool& changed) -> Status
         {
-            return source.status();
-        }
-        auto target = destination.lookup_child_retained(new_name);
-        Result<bool> moved{target.status()};
-        if (target || target.status().code() == StatusCode::not_found)
-        {
-            moved = move_child(
-                old_name,
-                *source.value(),
-                static_cast<RamNode&>(destination),
-                new_name,
-                target ? target.value() : nullptr
-            );
-        }
-        const auto target_cleanup = target ? target.value()->release() : Status::success();
-        const auto cleanup = preserve_operation(target_cleanup, source.value()->release());
-        if (!moved || moved.value() || !cleanup)
-        {
+            auto source = lookup_child_retained(old_name);
+            if (!source)
+            {
+                return source.status();
+            }
+            auto target = destination.lookup_child_retained(new_name);
+            Result<bool> moved{target.status()};
+            if (target || target.status().code() == StatusCode::not_found)
+            {
+                moved = move_child(
+                    old_name,
+                    *source.value(),
+                    static_cast<RamNode&>(destination),
+                    new_name,
+                    target ? target.value() : nullptr
+                );
+            }
+            const auto target_cleanup = target ? target.value()->release() : Status::success();
+            const auto cleanup = preserve_operation(target_cleanup, source.value()->release());
+            changed = moved && !moved.value();
             return preserve_operation(moved.status(), cleanup);
         }
-    }
+    );
 }
 
 Metadata RamNode::metadata() const
@@ -2975,15 +3043,8 @@ Status VirtualFileSystem::rename(
     {
         return operation.status();
     }
-    for (;;)
-    {
-        bool changed = false;
-        const auto status = rename_unlocked(source_context, oldpath, target_context, newpath, changed);
-        if (!changed || !status)
-        {
-            return status;
-        }
-    }
+    return retry_name([&](bool& changed)
+                      { return rename_unlocked(source_context, oldpath, target_context, newpath, changed); });
 }
 
 Status VirtualFileSystem::rename_unlocked(
@@ -3127,15 +3188,7 @@ Status VirtualFileSystem::remove(const ResolveContext& context, std::string_view
     {
         return operation.status();
     }
-    for (;;)
-    {
-        bool changed = false;
-        const auto status = remove_unlocked(context, path, directory, changed);
-        if (!changed || !status)
-        {
-            return status;
-        }
-    }
+    return retry_name([&](bool& changed) { return remove_unlocked(context, path, directory, changed); });
 }
 
 Status VirtualFileSystem::remove_unlocked(

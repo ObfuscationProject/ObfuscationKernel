@@ -31,6 +31,8 @@ CONTROLS = (
     ('rename', (
         ('if (source != &expected || target != expected_target)',
          'if (static_cast<void>(expected), static_cast<void>(expected_target), !source)'),)),
+    ('retries', (
+        ('for (usize i = 0; i < 4; ++i)', 'for (usize i = 0; i < 5; ++i)'),)),
     ('enumeration', (
         ('const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);\n'
          '    std::optional<smp::ScopedSpinLock> guard;\n    if (!owner_)',

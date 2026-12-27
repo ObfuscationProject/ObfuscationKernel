@@ -26,6 +26,7 @@ enum class LockRank : u8
     signal = 12,        // The runtime's signal state (WP7b): one gate, above the kernel lock.
     net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
     vfs_namespace = 14, // Mount table and mount crossing (shared gate).
+    ram_names = 15,     // RAM name commits and the last attempt after contention.
     ofd_position = 16,  // One open description's offset and flags across one I/O.
     fs_provider = 18,   // A filesystem's operation gate (a hold recorded by the gate).
     block_request = 20, // One in-flight block device request (OS drivers).
