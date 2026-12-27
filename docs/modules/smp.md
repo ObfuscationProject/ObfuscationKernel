@@ -318,7 +318,9 @@ syscall on a secondary CPU halts there until its line, an IPI or the local
 tick arrives; a free syscall's driver that polls with interrupts masked calls
 `smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
-protocol and `OK_SMP_IRQS`.
+protocol and `OK_SMP_IRQS`. A drain that gives a pending line back to
+a running handler or leaves it pending at the pass limit posts CPU 0
+again, even when it ran no handlers.
 
 ## The kernel lock and free kernel work
 

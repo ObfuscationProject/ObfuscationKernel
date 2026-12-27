@@ -47,10 +47,11 @@ the PLIC enable words and thresholds, the 8259 mask shadow, the I/O APIC's
 index/data register pair) under one
 `irq_router` lock, taken with interrupts masked and never held while a
 handler runs. A drain claims a line's pending flag by atomic exchange, so one
-CPU at a time runs that line's handlers, and the line stays masked from its
-top half until they returned. Bottom halves still run under the kernel lock:
-the boot CPU's loop, a secondary CPU's runtime step and a driver waiting
-inside a syscall drain them. The boot CPU alone consumes the event sources;
+CPU at a time runs that line's handlers. Masked lines stay masked until
+the handlers return. A drain that finds the line running restores the
+pending flag and posts CPU 0. The boot CPU's loop, a secondary CPU's
+runtime step and a driver waiting inside a syscall can drain bottom
+halves without the kernel lock. The boot CPU alone consumes the event sources;
 a post made on another CPU that finds its source idle sends CPU 0 an IPI
 (`ipi_device`), so its idle wait ends.
 
@@ -152,8 +153,9 @@ CPU; a secondary's local timer in a kernel wait ends that wait.
 The I/O APIC drops an edge that arrives while its entry is masked, so the
 router leaves edge-triggered lines unmasked in the top half on this chip
 (`loses_masked_edges()`): an edge during the bottom half makes the line
-pending again and its handlers run once more. Level-triggered lines are
-masked as on the other chips.
+pending again and its handlers run once more. At the two-pass limit a
+drain leaves a further edge pending and posts CPU 0 again. Level-triggered
+lines are masked as on the other chips.
 
 ## Device event sources
 

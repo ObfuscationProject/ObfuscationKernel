@@ -135,6 +135,9 @@ Result<hw::Trap> enter_unlocked(
     u64
 )
 {
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(backend);
+#endif
     if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
     {
         return Status::denied("user entry inside an RCU reader");
@@ -145,14 +148,26 @@ Result<hw::Trap> enter_unlocked(
     // holder may wait for a device line routed to this CPU, and the step
     // asks the frozen check after its capture (smp::bkl_thread_frozen).
     const bool held = smp::kernel_lock.owned_by_current_cpu();
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(account);
+#endif
     runtime_kernel->scheduler().account_user_mode(true);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(space);
+#endif
     smp::begin_user(space.root);
     if (held)
     {
         smp::bkl_unlock();
     }
     // Trap handlers can resume earlier. Always close failed entries here.
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(rcu);
+#endif
     const bool entered = smp::rcu_enter(smp::RcuMode::user);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(enter);
+#endif
     auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
     if (entered)
     {

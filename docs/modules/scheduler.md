@@ -216,19 +216,21 @@ polling, storage, tasks, RCU, housekeeping and input within the usual
 `smp::return_work[cpu]` is a coalescing word. Only CPU 0 currently uses
 it to repeat. It resets once before checking step admission, housekeeping
 and pick. The first repeat also looks for pre-existing peers, pending
-signals, events, bottom halves, hotplug, display service, ready tasks and RCU work, and
-samples the module timer. Subsequent decisions use the time and entry
-bounds and a final word load. The word neither consumes the source nor
-replaces its lock, notification or wake IPI.
+signals, events, bottom halves, hotplug, display service, ready tasks
+and RCU work. It samples the module timer. An active display lease
+requires a pass between entries so poll sees serviced vblank events.
+Subsequent decisions use time and entry bounds and a final word load.
+The word neither consumes the source nor replaces its lock, notification
+or wake IPI.
 
 - Producers publish state first. Queue placement posts to the destination.
   A remote entry that CPU 0 can steal also posts to CPU 0 after both the
   queue and off-CPU mirrors are visible. Continuing a stopped process
   posts even if its entries never left their queues. Terminal outbox
   appends post before the signal drain. Affinity changes, earlier deadlines,
-  signal generation, deferred stops, display lease acquisition, IRQs,
-  events, timers, ready tasks,
-  RCU requests, hotplug and shutdown invalidate CPU 0's decision.
+  signal generation, deferred stops, display lease acquisition, IRQs
+  (including a drain restoring pending work), events, timers, ready
+  tasks, RCU requests, hotplug and shutdown invalidate CPU 0's decision.
 - Stop, exit and freeze publish run flags and inspect owners under the
   same task lock as pick and vacate. A new owner sees the flag at pick,
   or the writer sees its owner and posts. A signal queued before reset
@@ -256,6 +258,14 @@ replaces its lock, notification or wake IPI.
   Each pair rules out two stale reads. An IPI arriving before the halt
   remains pending. The address-space entry and shootdown handshake also
   runs on every entry.
+
+The hosted loop model (`scripts/test_loop_cost.py`) injects one producer
+at a time before the final load and at the handoffs from admission to
+the mock backend. It checks that an earlier post vetoes admission and
+a later one survives stack activation, capture, user accounting, space
+publication and RCU entry. The latter allows the committed entry only.
+The model uses separate scheduler, task and shutdown records where a
+producer needs its own owner. It does not exercise hardware delivery.
 
 See [the line-by-line audit and hosted counts](../qualification/ASTRA_LOOP_COST.md).
 

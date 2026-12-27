@@ -3264,6 +3264,9 @@ struct ReturnBudget
             }
         }
         const auto now = arch::monotonic_nanoseconds();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(checking);
+#endif
         return now && now.value() - start < static_cast<u64>(sched::fair_granule_ns) && now.value() < deadline
                && !smp::return_work[0].pending();
     }
@@ -3582,6 +3585,9 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         running->syscall_delay_slot = false;
     }
 user_entry:
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(resume);
+#endif
     bool completed = false;
     if (!running->syscall_pending)
     {
@@ -3613,12 +3619,18 @@ user_entry:
         // User code runs without the lock (enter_unlocked releases a lock the
         // caller holds, the smp_unlocked=n arm).
         lock.release();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(owner);
+#endif
         if (running->owner != chosen.pid || running->tid != chosen.tid)
         {
             runtime_failure = Status::denied("entry stack owner disagrees with selected thread");
             started = false;
             return false;
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(lease);
+#endif
         auto active =
             entry_stacks.activate_entry(running->entry_stack, {chosen.pid, chosen.tid}, cpu, running->kernel_stack_top);
         if (!active)
@@ -3627,6 +3639,9 @@ user_entry:
             started = false;
             return false;
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(abi);
+#endif
         const auto view = active.value();
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
         if (!private_n64_begin(*process, *running, view))
@@ -3655,8 +3670,14 @@ user_entry:
             return false;
         }
 #endif
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(translations);
+#endif
         // Before the entry: a fault on a translation changed meanwhile resumes.
         const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(capture);
+#endif
         auto trap =
             shared_capture.enter(syscall_origins, vfs_continuations, process, running, view, kernel.scheduler());
         const auto capture = trap ? trap.value().kernel_stack_pointer : 0;
@@ -4344,6 +4365,9 @@ user_entry:
         lock.release();
         if (budget.available(kernel, *process, *running))
         {
+#ifdef OK_RETURN_POINT
+            OK_RETURN_POINT(admitted);
+#endif
             trapped_this_step = false;
             owned_settled = false;
             goto user_entry;

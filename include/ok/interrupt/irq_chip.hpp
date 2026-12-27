@@ -5,6 +5,7 @@
 #include "ok/core/types.hpp"
 #include "ok/interrupt/interrupt.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -498,7 +499,7 @@ public:
             {
                 if (pass == drain_passes)
                 {
-                    any_pending_.store(true, std::memory_order_seq_cst);
+                    republish();
                     break;
                 }
                 if (!entry.pending.exchange(false, std::memory_order_acq_rel))
@@ -516,7 +517,7 @@ public:
                         // Another CPU (or this one, from inside a handler)
                         // runs the line: it serves the flag at its recheck.
                         entry.pending.store(true, std::memory_order_relaxed);
-                        any_pending_.store(true, std::memory_order_seq_cst);
+                        republish();
                         break;
                     }
                     entry.running.store(self, std::memory_order_relaxed);
@@ -585,6 +586,13 @@ public:
     }
 
 private:
+    // CPU 0 may have checked while a drain owned the pending bit.
+    void republish()
+    {
+        any_pending_.store(true, std::memory_order_seq_cst);
+        smp::return_work[0].post();
+    }
+
     using Guard = smp::RankedSpinGuard<smp::LockRank::irq_router>;
 
     struct Handler

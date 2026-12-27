@@ -38,11 +38,17 @@ public:
         {
             return restart_stage.status();
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(restart);
+#endif
         auto vfs_stage = vfs.stage_capture(*process, *thread, view, scheduler);
         if (!vfs_stage)
         {
             return vfs_stage.status();
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(vfs);
+#endif
         // Held from the return from user mode until both observers ran
         // (BackendCapture::SpaceHold).
         BackendCapture::SpaceHold space_hold;

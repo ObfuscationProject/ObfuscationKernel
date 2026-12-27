@@ -684,10 +684,12 @@ static void check_irq_unbind_waits_for_running()
     {
         std::this_thread::yield();
     }
+    smp::return_work[0].begin();
     {
         smp::ScopedHostedCpu hosted(2);
         CHECK(router.drain() == 0 && router.pending());
     }
+    CHECK(smp::return_work[0].pending());
     edge.release.store(true);
     runner.join();
     CHECK(first.load() == 2 && edge.calls.load() == 2 && router.serviced(6) == 2 && !router.running(6));
@@ -753,7 +755,9 @@ static void check_irq_flood_bounded()
     CHECK(router.bind(8, interrupt::IrqTrigger::edge, flooding_service, &state).ok());
     smp::ScopedHostedCpu hosted(1);
     CHECK(router.top_half(8));
+    smp::return_work[0].begin();
     CHECK(router.drain() == 2 && state.calls == 2 && router.pending() && !router.running(8));
+    CHECK(smp::return_work[0].pending());
     CHECK(router.drain() == 2 && state.calls == 4 && router.pending());
     CHECK(router.serviced(8) == 4 && !chip.masked(8));
     CHECK(router.unbind(8, flooding_service, &state).ok());
