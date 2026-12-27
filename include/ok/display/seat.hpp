@@ -21,6 +21,7 @@
 #include <atomic>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace ok::display
 {
@@ -334,30 +335,25 @@ public:
         static_cast<void>(end_lease());
         revocation_ = pid;
         // At most one record per process, returned on retirement or last read.
-        auto* record = revocation_for(pid);
-        if (!record)
-        {
-            record = revocation_for(0);
-        }
+        const auto index = revocation_for(pid);
         const auto count = scanout_count();
-        if (record && count)
+        if (index < revocations_.size() && count)
         {
+            if (index == revocation_count_)
+            {
+                ++revocation_count_;
+            }
+            revocations_[index] = {pid, now_ns};
             // Attachment numbers are contiguous and slots are never detached.
-            *record = {pid, now_ns, static_cast<u32>((u64{1} << count) - 1)};
+            revoked_displays_[index] = static_cast<DisplayMask>((u64{1} << count) - 1);
         }
         return pid;
     }
 
     [[nodiscard]] bool revocation_pending(SeatPid pid, u32 display) const
     {
-        for (const auto& record : revocations_)
-        {
-            if (record.pid == pid && display < max_scanouts && (record.pending & (1U << display)))
-            {
-                return true;
-            }
-        }
-        return false;
+        const auto index = revocation_for(pid);
+        return index < revocation_count_ && display < max_scanouts && (revoked_displays_[index] & (1U << display));
     }
 
     // The pid a revocation took the lease from since the last call, or 0.
@@ -545,9 +541,9 @@ public:
     )
     {
         Status result{};
-        if (auto* record = revocation_for(pid))
+        if (const auto index = revocation_for(pid); index < revocation_count_)
         {
-            *record = {};
+            forget_revocation(index);
         }
         if (pid && holder_ == pid)
         {
@@ -882,13 +878,14 @@ public:
         {
             return Status::no_device("display has no attached device");
         }
-        if (auto* record = revocation_for(pid); record && (record->pending & (1U << display)) && !out.empty())
+        if (const auto index = revocation_for(pid);
+            index < revocation_count_ && (revoked_displays_[index] & (1U << display)) && !out.empty())
         {
-            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, record->at, 0, 0};
-            record->pending &= ~(1U << display);
-            if (!record->pending)
+            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, revocations_[index].at, 0, 0};
+            revoked_displays_[index] &= ~(1U << display);
+            if (!revoked_displays_[index])
             {
-                *record = {};
+                forget_revocation(index);
             }
             return usize{1};
         }
@@ -1124,19 +1121,29 @@ private:
     {
         SeatPid pid{};
         u64 at{};
-        u32 pending{};
     };
 
-    Revocation* revocation_for(SeatPid pid)
+    // Separate masks avoid alignment padding in every process slot.
+    using DisplayMask = std::conditional_t<(max_scanouts <= 8), u8, u32>;
+
+    [[nodiscard]] usize revocation_for(SeatPid pid) const
     {
-        for (auto& record : revocations_)
+        for (usize index = 0; index < revocation_count_; ++index)
         {
-            if (record.pid == pid)
+            if (revocations_[index].pid == pid)
             {
-                return &record;
+                return index;
             }
         }
-        return nullptr;
+        return revocation_count_;
+    }
+
+    // Keep poll proportional to the number of readers still owed an event.
+    void forget_revocation(usize index)
+    {
+        --revocation_count_;
+        revocations_[index] = revocations_[revocation_count_];
+        revoked_displays_[index] = revoked_displays_[revocation_count_];
     }
 
     enum class ScanoutState : u8
@@ -1459,6 +1466,8 @@ private:
     bool reclaim_{false};
     SeatPid revocation_{0};
     std::array<Revocation, sched::max_processes> revocations_{};
+    std::array<DisplayMask, sched::max_processes> revoked_displays_{};
+    usize revocation_count_{};
 };
 
 // The kernel's seat0 (src/driver/display_seat.cpp).

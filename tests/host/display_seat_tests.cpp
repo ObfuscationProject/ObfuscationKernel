@@ -667,6 +667,32 @@ void successive_revocations()
     CHECK(seat.read_display_events(2, 1, 300, {&event, 1}) && event.timestamp_ns == 200);
     CHECK(seat.release(3) && seat.acquire(2, alive) && seat.display_readable(2, 0, 300));
     CHECK(seat.read_display_events(2, 0, 300, {&event, 1}) && !seat.display_readable(2, 0, 300));
+    CHECK(seat.release(2));
+
+    // Fill every process slot, then retire a reader while the last has one display left.
+    constexpr display::SeatPid base = u64{1} << 40;
+    constexpr auto last = base + sched::max_processes;
+    constexpr auto middle = base + sched::max_processes / 2;
+    for (auto pid = base + 1; pid <= last; ++pid)
+    {
+        CHECK(seat.acquire(pid, alive) && seat.revoke(pid + 1) == pid);
+    }
+    CHECK(seat.read_display_events(last, 1, last + 2, {&event, 1}) && event.timestamp_ns == last + 1);
+    CHECK(seat.retire(middle, release));
+    CHECK(!seat.revocation_pending(middle, 0) && !seat.revocation_pending(last, 1));
+    CHECK(seat.acquire(middle, alive) && seat.revoke(last + 3) == middle);
+    CHECK(seat.acquire(middle, alive) && seat.revoke(last + 4) == middle);
+    for (auto pid = base + 1; pid <= last; ++pid)
+    {
+        const auto at = pid == middle ? last + 4 : pid + 1;
+        CHECK(seat.read_display_events(pid, 0, last + 5, {&event, 1}) && event.timestamp_ns == at);
+        if (pid != last)
+        {
+            CHECK(seat.read_display_events(pid, 1, last + 5, {&event, 1}) && event.timestamp_ns == at);
+        }
+        CHECK(!seat.revocation_pending(pid, 0) && !seat.revocation_pending(pid, 1));
+    }
+    CHECK(sizeof(display::Seat) <= 23 * 4096);
 }
 
 void successive_leases()

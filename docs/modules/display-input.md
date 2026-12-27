@@ -211,6 +211,11 @@ never races a reader on another CPU: every reader of the lease and the queues
 holds the same lock. Devices attach only through the module loader
 (`acquire_device`, `check_bkl("module.*")`).
 
+Revocation lookup visits only holders still owed an event. The 1,024 slots
+keep the full PID and timestamp together and store the four display bits in
+a separate byte per slot. A final read or process exit moves the last live
+record and its mask into the freed slot under the same kernel lock.
+
 The poll audit reads the last published readiness time (spec 4.10).
 A vblank deadline alone never makes a parked poll ready without a wake.
 An owed-wake mark covers each wake until `wake_waiters` returns.
