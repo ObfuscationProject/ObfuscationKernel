@@ -830,11 +830,12 @@ Status Kernel::poll_network()
     {
         return Status::busy("Ethernet poll is not reentrant");
     }
+    bool backlog{};
     {
         // Frames a send could not hand to the NIC go first, in order; what
         // the ring still refuses is offered again after this pass reaped it.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        static_cast<void>(flush_transmit_backlog_locked());
+        backlog = !flush_transmit_backlog_locked();
     }
 
     struct PollScope
@@ -942,13 +943,13 @@ Status Kernel::poll_network()
         return native_tcp_waits_.poll();
     }
 
-    // Once the NIC driver bound its line, its interrupt posts the network
-    // source and only those passes touch the TX ledger and RX queue; a pass
-    // that stopped at its receive budget posts it again.
+    // A lost completion interrupt must not strand a queued datagram.
+    // Retry TX on ordinary passes without posting work or polling RX.
     using interrupt::EventSource;
     const net::LinkPass pass{
         interrupt::take_event(EventSource::network),
-        interrupt::event_wake_source(EventSource::network)
+        interrupt::event_wake_source(EventSource::network),
+        backlog
     };
     const auto result =
         native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
@@ -2421,10 +2422,17 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
     Status status{};
     if (active && (native_udp_.configured() || !empty))
     {
+        Status submission{};
         constexpr usize samples = 65536;
         for (usize left = samples; left; --left)
         {
             status = active->shutdown_transmit_idle(*this, pending);
+            if (!submission)
+            {
+                // Count owners accepted before the failed submission.
+                status = submission;
+                break;
+            }
             if (!status && status.code() != StatusCode::would_block)
             {
                 break;
@@ -2443,7 +2451,21 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
             }
             {
                 const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-                empty = flush_transmit_backlog_locked();
+                empty = transmit_backlog_.flush(
+                    [&](std::span<const std::byte> frame)
+                    {
+                        if (!submission)
+                        {
+                            return submission;
+                        }
+                        const auto sent = active->network_try_transmit(*this, frame);
+                        if (!sent && sent.code() != StatusCode::would_block)
+                        {
+                            submission = sent;
+                        }
+                        return sent;
+                    }
+                );
             }
             smp::serve_while_spinning();
             arch::ArchOperations::spin_pause();
@@ -2494,7 +2516,7 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     }
     {
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        if (!transmit_backlog_.empty())
+        if (!transmit_backlog_.empty() && (revalidating || !native_udp_.configured() || !extension()))
         {
             return Status::busy("accepted datagrams still wait for the NIC");
         }

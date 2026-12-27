@@ -101,14 +101,23 @@ Layers:
   a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
+- A datagram blocked by a full NIC ring waits in a four-frame FIFO.
+  A full FIFO refuses another frame with ENOBUFS. A queued send posts the
+  network source. While the FIFO remains blocked, each ordinary link pass
+  samples TX completions even without a post, then retries the FIFO. This
+  recovers a missed completion interrupt without keeping the CPU awake.
+  The driver must allow `network_poll_transmit` without an IRQ and report
+  current credit after reaping at most the requested budget.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an
   activated observer, the network clock and idle UDP sockets, open or closed,
   do not refuse a halt. COMMIT stops new link polls under the service gate; native
   retirement and the resource drain close the sockets, and the drained check
-  refuses a UDP endpoint that outlived them. In-flight work refuses PREPARE:
-  the poller's own pass and datagrams still queued for the NIC (EBUSY), any
-  TCP owner and a retired link (EOPNOTSUPP). The distribution answers for its
-  NIC in its own `shutdown_preflight`. One hold of the service gate covers the
+  refuses a UDP endpoint that outlived them. PREPARE admits a backlog on
+  a configured link whose owner passes `shutdown_capability`, even if the
+  hardware queue is full. It leaves the frames in place. The poller's own
+  pass still refuses with EBUSY, TCP owners and retired links with EOPNOTSUPP.
+  Final revalidation requires an empty FIFO and a successful distribution
+  `shutdown_preflight`. One hold of the service gate covers the
   owner checks and the module and extension inspection. PREPARE only tries the
   gate for a moment (EBUSY), because a holder may wait for entropy longer than
   PID 1's deadline. After a failed first try, the bounded wait counts one
@@ -116,14 +125,19 @@ Layers:
   and retries. The drained inspection waits for the gate. COMMIT validates
   ownership under the BKL before taking `net_service` (see locking.md).
   The gate covers publication of pending and up to 65536 TX-only samples.
-  Each reaps completions and reports the outstanding count.
-  Only would_block is transient. Offer accepted frames
-  oldest first between samples. Count residual software frames as dropped
-  and unconfirmed submissions as abandoned. A device error prevents a clean
-  seal. Frames the device still holds at the bound do not (a NIC without a
-  peer never takes any). The distribution's final `shutdown_preflight` admits
-  them and `shutdown_stop_producers` resets the NIC. The reset must be
-  acknowledged before storage is sealed, as for the posted receive buffers.
+  On the committing CPU, `shutdown_transmit_idle` reaps TX and reports
+  outstanding owners even on error. Between samples the kernel retries
+  accepted frames oldest first through `network_try_transmit`. The last
+  sample accounts for all submissions. Only `would_block` is transient.
+  A hard error from either call prevents a clean seal.
+  The kernel drops residual FIFO entries and counts them and unconfirmed
+  hardware owners as abandoned. Neither loss alone prevents a clean seal.
+  Final preflight must validate late completions without releasing DMA
+  storage. During `shutdown_stop_producers` the driver must detach the IRQ,
+  obtain reset acknowledgement, then order and validate the retained used
+  ring against the ownership ledger before clearing the queues. A malformed
+  completion or failed reset must fail producer stop and prevent the seal.
+  A valid late completion leaves the COMMIT count unchanged.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
 labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window

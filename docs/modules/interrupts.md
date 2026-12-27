@@ -182,7 +182,9 @@ masked as on the other chips.
 `EventSource` names what the kernel loop serves for devices: the console, the
 kernel's input devices and the network link. A driver whose line is bound
 calls `drive_events()` once; its bottom half then posts the source and the
-loop serves it only after a post. A consumer that stops before the source is
+loop consumes device input only after a post. A blocked network transmit
+backlog also triggers a TX completion check on an ordinary pass. This
+check neither consumes RX nor counts as a device event. A consumer that stops before the source is
 empty (a one-byte console step, the Ethernet receive budget) posts it again.
 An undriven source, before the service starts or without a bound line, is
 polled on every pass. The UART receive rings are one

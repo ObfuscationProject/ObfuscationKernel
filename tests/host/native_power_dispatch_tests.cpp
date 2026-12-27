@@ -143,6 +143,11 @@ public:
 
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize) override
     {
+        ++reaps;
+        if (release_credit)
+        {
+            transmit = {};
+        }
         if (poll_failure != StatusCode::ok)
         {
             return Status{poll_failure, "hosted NIC failure"};
@@ -152,6 +157,7 @@ public:
 
     Result<usize> network_receive(Kernel& kernel, std::span<std::byte>) override
     {
+        ++receives;
         // The poller is active here: its own pass is never shutdown-qualified.
         if (probe_during_poll)
         {
@@ -160,13 +166,13 @@ public:
         return Status::would_block();
     }
 
-    usize tx_samples{}, busy_samples{};
+    usize tx_samples{}, busy_samples{}, owners{2}, reaps{}, receives{};
     bool tx_fault{};
 
     Status shutdown_transmit_idle(Kernel&, usize& pending) override
     {
         CHECK(native_shutdown_pending() && net::service_gate.owned_by_current_cpu());
-        pending = ++tx_samples <= busy_samples ? 2 : 0;
+        pending = ++tx_samples <= busy_samples ? owners : 0;
         if (tx_fault)
         {
             return Status::fault("TX ownership fault");
@@ -190,7 +196,7 @@ public:
         CHECK(net::service_gate.owned_by_current_cpu());
         extension_cpu = smp::current_cpu();
         ++preflights;
-        return {};
+        return capability;
     }
 
     Status shutdown_stop_producers(Kernel&) override
@@ -200,7 +206,7 @@ public:
     }
 
     usize links{}, submissions{}, preflights{}, revalidations{}, stops{};
-    Status transmit{}, during_poll{};
+    Status transmit{}, during_poll{}, capability{};
     StatusCode poll_failure{StatusCode::ok};
     bool probe_during_poll{}, release_credit{};
 };
@@ -1152,25 +1158,31 @@ void udp_gate(Kernel& kernel)
     CHECK(witness.inspected > 1);
 }
 
-// Accepted frames the NIC has not taken yet, and the poller's own pass, are
-// in-flight work: PREPARE is refused (EBUSY) until the backlog drained.
+// Lose the completion interrupt after consuming the sender's post.
 void udp_inflight(Kernel& kernel)
 {
     const auto fd = udp_socket(kernel);
     network.probe_during_poll = true;
     CHECK(kernel.poll_network() && network.during_poll.code() == StatusCode::busy);
     network.probe_during_poll = false;
+    interrupt::drive_events(interrupt::EventSource::network);
     network.transmit = Status::would_block("hosted NIC ring is full");
     const std::array<std::byte, 64> frame{};
     CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().size() == 1);
     const auto queued = kernel.network_statistics();
     CHECK(queued.pending == 1 && queued.queued == 1 && !queued.flushed);
     CHECK(kernel.posix().close(fd));
-    CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::busy);
-    CHECK(prepare(kernel) == -16 && commit(kernel) == -22);
+    CHECK(kernel.shutdown_preflight_producers(true).code() == StatusCode::busy);
+    network.capability = Status::unsupported("hosted NIC needs reset");
+    CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
     unchanged(kernel, 0);
-    network.transmit = {};
+    network.capability = {};
+    CHECK(kernel.poll_network() && kernel.transmit_backlog().size() == 1);
+    const auto reaps = network.reaps, receives = network.receives;
+    network.release_credit = true;
     CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    CHECK(network.reaps == reaps + 1 && network.receives == receives);
+    CHECK(kernel.poll_network() && network.reaps == reaps + 1 && network.receives == receives);
     const auto drained = kernel.network_statistics();
     CHECK(!drained.pending && drained.flushed == 1 && queued.pending == 1);
     CHECK(!net::service_gate.owned_by_current_cpu());
@@ -1417,24 +1429,50 @@ int main(int argc, char** argv)
     }
     else if (mode == "udp-stuck")
     {
-        static_cast<void>(udp_socket(kernel));
+        const auto fd = udp_socket(kernel);
         network.busy_samples = ~usize{};
-        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        network.owners = 8;
+        const std::array<std::byte, 64> frame{};
+        for (usize i = 0; i < network.owners; ++i)
+        {
+            CHECK(kernel.transmit_datagram(frame));
+        }
+        network.transmit = Status::would_block();
+        for (usize i = 0; i < 4; ++i)
+        {
+            CHECK(kernel.transmit_datagram(frame));
+        }
+        CHECK(kernel.posix().close(fd));
+        CHECK(prepare(kernel) == 1 && kernel.transmit_backlog().size() == 4 && !network.tx_samples);
+        CHECK(commit(kernel) == 0 && kernel.transmit_backlog().empty());
+        CHECK(kernel.transmit_backlog().dropped() == 4);
         advance(kernel);
         // A cable nobody listens on costs its frames, not the clean storage.
         CHECK(boundary_status && network.tx_samples == 65536 && network.revalidations == 1);
         CHECK(network.stops == 1 && storage_seals == 1 && boundary_action == SystemPowerAction::halt);
-        CHECK(native_shutdown_loss().frames == 2 && !native_shutdown_loss().stages);
+        CHECK(native_shutdown_loss().frames == 12 && !native_shutdown_loss().stages);
+    }
+    else if (mode == "udp-submit-fault")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1);
+        network.transmit = Status::would_block();
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame));
+        network.transmit = Status::fault("hosted submission failure");
+        CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 1);
+        advance(kernel);
+        CHECK(boundary_status.code() == StatusCode::fault && !storage_seals);
     }
     else if (mode == "udp-late" || mode == "udp-giveup")
     {
         static_cast<void>(udp_socket(kernel));
-        CHECK(prepare(kernel) == 1);
         network.transmit = Status::would_block();
         network.release_credit = mode == "udp-late";
         network.busy_samples = 2;
         const std::array<std::byte, 64> frame{};
         CHECK(kernel.transmit_datagram(frame) && kernel.transmit_datagram(frame));
+        CHECK(prepare(kernel) == 1 && kernel.transmit_backlog().size() == 2);
         CHECK(commit(kernel) == 0 && !kernel.transmit_datagram(frame));
         const auto samples = network.tx_samples;
         CHECK(commit(kernel) == 0 && network.tx_samples == samples);
