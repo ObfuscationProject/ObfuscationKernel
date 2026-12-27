@@ -1,3 +1,4 @@
+#include "ok/audio/node.hpp"
 #include "ok/sched/run_queue.hpp"
 #include "ok/sched/scheduler.hpp"
 
@@ -1035,6 +1036,26 @@ struct TimeModel
     }
 };
 
+void test_refill_turn()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    TimeModel model(1);
+    const auto work = [] { return TimeModel::Turn{us, 0}; };
+    const auto first = model.add(work).pid;
+    const auto writer = model.add(work).pid;
+    audio::refill_tid.store(static_cast<u32>(writer));
+    auto picked = model.scheduler.pick(0);
+    CHECK(picked && picked->ref.pid == writer && !audio::refill_tid.load());
+    model.scheduler.put_prev(0);
+    picked = model.scheduler.pick(0);
+    CHECK(picked && picked->ref.pid == first);
+    model.scheduler.put_prev(0);
+
+    CpuRunQueue<2, ObservedLock, ThreadHandle> queue;
+    CHECK(queue.push({0, 1}) && queue.push({1, 2}, fair_granule_ns + 1));
+    CHECK(queue.pop(nullptr, 0, 2)->tid == 1);
+}
+
 void test_time_fairness(usize cpus)
 {
     using Turn = TimeModel::Turn;
@@ -1152,6 +1173,7 @@ int main()
     test_thread_affinity();
     test_kernel_tick();
     test_contention();
+    test_refill_turn();
     test_time_fairness(1);
     test_time_fairness(2);
     std::printf("OK_RUN_QUEUES scope=model checks=%zu model_cpus=4 host_threads=4 guest=0 hardware_smp=0\n", checks);

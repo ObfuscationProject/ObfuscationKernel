@@ -1,9 +1,15 @@
 #pragma once
 
+#include "ok/core/kernel_state.hpp"
 #include "ok/core/types.hpp"
+
+#include <atomic>
 
 namespace ok::audio
 {
+// Advisory for one local pick. Tids are never reused.
+OK_KERNEL_STATE std::atomic<u32> refill_tid OK_KERNEL_STATE_INIT({});
+
 // Start after optional driver attachment, before the first user program.
 Status start_service();
 // False retains the completion indication across a busy gate.
@@ -25,7 +31,7 @@ struct Lifecycle
     }
 };
 
-inline constinit Lifecycle lifecycle{};
+OK_KERNEL_STATE Lifecycle lifecycle OK_KERNEL_STATE_INIT({});
 
 inline void revoke_session()
 {

@@ -10,6 +10,8 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
   declarations under ten profile selections, counted attachment, fake
   completions, file lifetime, copy faults, poll races and randomized
   stream and file histories. Profile selection alone uses the host ABI.
+  `scripts/test_run_queues.py` checks the one-turn refill preference and
+  its fairness bound.
 - `scripts/test_devfs_terminals.py` covers checked device ownership.
   `scripts/test_module_files.py` includes runtime dispatch, poll, epoll,
   inherited and passed files, exit, desktop transitions and shutdown.

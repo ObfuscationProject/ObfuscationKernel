@@ -310,7 +310,7 @@ void race()
         assert(d.consume());
         const auto start = wakes.load();
         poll_device();
-        assert(!a.poll() && wakes == start);
+        assert(!a.poll() && wakes == start && !refill_tid.load());
         assert(d.consume());
         watching = false;
         woken = false;
@@ -331,7 +331,14 @@ void race()
             }
         );
         assert((seen || woken) && wakes == start + 1 && a.poll() == module_poll_out);
+        assert(refill_tid.load() == mixer.tid);
+        if (i == 0)
+        {
+            refill_tid.store(0);
+            assert(poll_device() && !refill_tid.load());
+        }
         assert(a.write() == period_bytes && a.write() == period_bytes);
+        assert(!refill_tid.load());
     }
     // A device post racing a gate holder needs another pass without a new IRQ.
     assert(f.device.consume());
@@ -345,10 +352,11 @@ void race()
     assert(a.status(lease).queued_periods == target);
     smp::detail::hosted_gate_leaving = nullptr;
     assert(poll_device() && a.status(lease).queued_periods == target - 1);
+    assert(f.device.consume() && poll_device() && refill_tid.load() == mixer.tid);
     // The pinned wake survives a simultaneous last descriptor close.
     during_wake = [&] { a.close(); };
     revoke();
-    assert(!a.file && !f.device.depth && !f.service.owner().file);
+    assert(!a.file && !f.device.depth && !f.service.owner().file && !refill_tid.load());
     assert(!test::lock_violations());
 }
 

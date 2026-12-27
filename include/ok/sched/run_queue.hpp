@@ -161,7 +161,7 @@ public:
 
     // `lag`: receives the entry's lag. `served`: all CPU time this queue's CPU
     // has given to threads (monotonic); the clock advances by what is new.
-    std::optional<Entry> pop(i64* lag, u64 served = 0)
+    std::optional<Entry> pop(i64* lag, u64 served = 0, u32 preferred_tid = 0)
     {
         Guard guard{lock_};
         const auto count = count_.load(std::memory_order_relaxed);
@@ -172,7 +172,7 @@ public:
             const auto share = static_cast<u32>(ran < static_cast<u64>(fair_debt_ns) ? ran : fair_debt_ns);
             clock_ += share / static_cast<u32>(count + 1);
         }
-        const auto index = next([](Entry) { return true; });
+        const auto index = next([](Entry) { return true; }, preferred_tid);
         if (index == Capacity)
         {
             return std::nullopt;
@@ -296,10 +296,10 @@ private:
         return Capacity;
     }
 
-    // The oldest eligible entry within the granule of the one furthest behind.
+    // A local preference breaks ties only within the normal fair granule.
     // Caller holds the lock.
     template <typename Predicate>
-    [[nodiscard]] usize next(Predicate&& eligible) const
+    [[nodiscard]] usize next(Predicate&& eligible, u32 preferred_tid = 0) const
     {
         const auto count = count_.load(std::memory_order_relaxed);
         usize best = Capacity;
@@ -316,6 +316,21 @@ private:
             return Capacity;
         }
         const i64 limit = positions_[slot(best)] + fair_granule_ns;
+        if constexpr (std::same_as<Entry, ThreadHandle>)
+        {
+            if (preferred_tid)
+            {
+                for (usize index = 0; index < count; ++index)
+                {
+                    const auto offset = slot(index);
+                    if (entries_[offset].tid == preferred_tid && positions_[offset] <= limit
+                        && eligible(entries_[offset]))
+                    {
+                        return index;
+                    }
+                }
+            }
+        }
         for (usize index = 0; index < best; ++index)
         {
             if (positions_[slot(index)] <= limit && eligible(entries_[slot(index)]))

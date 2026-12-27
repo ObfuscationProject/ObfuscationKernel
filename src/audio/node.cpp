@@ -73,6 +73,8 @@ struct Open
 // Each live kernel file can consume at most one record. Last put unlinks it.
 constinit std::array<Open, fs::ModuleFileTable::kernel_file_capacity> records{};
 constinit Open* opens{};
+// Start requires fresh writes by the current owner.
+constinit u32 writer_tid{};
 
 Open& opened(ModuleFile& file)
 {
@@ -85,12 +87,21 @@ void publish_and_leave()
 {
     std::array<ModuleFile*, records.size()> wakes;
     usize count = 0;
+    const bool pending = playback().state() == State::running && playback().writable();
+    if (!pending && refill_tid.load(std::memory_order_relaxed))
+    {
+        refill_tid.store(0, std::memory_order_relaxed);
+    }
     for (auto* entry = opens; entry; entry = entry->next)
     {
         const auto mask = entry->mask();
         const auto old = entry->ready.load(std::memory_order_relaxed);
         if (mask != old)
         {
+            if (pending && ((mask & ~old) & module_poll_out))
+            {
+                refill_tid.store(writer_tid, std::memory_order_relaxed);
+            }
             entry->ready.store(mask, std::memory_order_release);
             if ((mask & ~old) && fs::kernel_module_files.reference(entry->file))
             {
@@ -482,7 +493,17 @@ public:
         {
             return result(status);
         }
-        const auto status = run([&] { return s.write(owner, epoch, pcm); });
+        const auto status = run(
+            [&]
+            {
+                auto submitted = s.write(owner, epoch, pcm);
+                if (submitted)
+                {
+                    writer_tid = call.tid;
+                }
+                return submitted;
+            }
+        );
         return status ? static_cast<i64>(count) : result(status);
     }
 

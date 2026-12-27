@@ -1,6 +1,7 @@
 // clang-format off: the order of these includes matters
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/net/native_tcp_stream.hpp"
@@ -1186,6 +1187,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     usize budget = own.size() + 1;
     u32 tried = 1u << cpu;
     const u64 served = cpu_slots_[cpu].times.read().busy_ns;
+    const u32 preferred = audio::refill_tid.load(std::memory_order_relaxed);
     for (;;)
     {
         std::optional<ThreadHandle> handle{};
@@ -1194,7 +1196,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
         if (budget != 0)
         {
             --budget;
-            handle = own.pop(&lag, served);
+            handle = own.pop(&lag, served, preferred);
             if (!handle)
             {
                 budget = 0;
@@ -1283,6 +1285,10 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
         notify_cpu(placed);
         if (picked)
         {
+            if (preferred == handle->tid)
+            {
+                audio::refill_tid.store(0, std::memory_order_relaxed);
+            }
             if (source != cpu)
             {
                 smp::detail::owner_add(smp::evidence_cpus[cpu].steals);
