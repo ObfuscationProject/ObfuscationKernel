@@ -767,6 +767,7 @@ private:
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
+    Ext4Node* node_locked(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
     Status writable(const Inode& inode) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or

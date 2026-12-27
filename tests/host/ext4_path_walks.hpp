@@ -92,7 +92,10 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
         CHECK(!volume.durable_report().staged_blocks && !vfs.lookup("/bad"));
     }
     CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
+    fs::path_metrics = {};
     CHECK(root->remove("bad", true) && volume.sync());
+    // The durable erase locates the entry again after possible inline expansion.
+    CHECK(fs::path_metrics.directory_searches == 2);
 
     CHECK(vfs.create("/sparse", fs::NodeType::regular));
     auto sparse = vfs.resolve({}, "/sparse");
@@ -379,6 +382,7 @@ void path_walks(const Bytes& image, bool mounted)
         CHECK(file && service.close(file.value()));
         auto deep = count();
         CHECK(!fs::path_metrics.detached_slots);
+        CHECK(fs::path_metrics.node_locks == 6 && fs::path_metrics.directory_searches == 6);
         disk.arm();
         start_reads(service);
         auto start = count();

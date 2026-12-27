@@ -2582,6 +2582,7 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
 
 Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode& directory, std::string_view name) const
 {
+    OK_PATH_COUNT(directory_searches);
     if ((r16(directory.data()) & mode_type_mask) != mode_directory)
     {
         return Status::invalid_argument("not a directory");
@@ -3165,7 +3166,13 @@ Ext4Node* Ext4FileSystem::evict_locked()
 
 Ext4Node* Ext4FileSystem::node(u32 ino, std::string_view name)
 {
+    OK_PATH_COUNT(node_locks);
     smp::ScopedSpinLock guard(identity_lock_);
+    return node_locked(ino, name);
+}
+
+Ext4Node* Ext4FileSystem::node_locked(u32 ino, std::string_view name)
+{
     if (!ino || ino > inodes_)
     {
         if (!failed_)
@@ -3817,26 +3824,25 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     {
         return fs_->io_status(corrupt());
     }
-    auto* node = fs_->node(found.value(), name);
+    OK_PATH_COUNT(node_locks);
+    smp::ScopedSpinLock guard(fs_->identity_lock_);
+    auto* node = fs_->node_locked(found.value(), name);
     if (!node)
     {
         return Status::no_memory("ext4 node cache capacity exceeded");
     }
+    if (retained)
     {
-        smp::ScopedSpinLock guard(fs_->identity_lock_);
-        if (retained)
+        if (auto status = node->retain_locked(); !status)
         {
-            if (auto status = node->retain_locked(); !status)
-            {
-                return status;
-            }
+            return status;
         }
-        if (exposed)
+    }
+    if (exposed)
+    {
+        if (auto status = node->expose_locked(); !status)
         {
-            if (auto status = node->expose_locked(); !status)
-            {
-                return status;
-            }
+            return status;
         }
     }
     return static_cast<Node*>(node);
@@ -5216,12 +5222,16 @@ Status Ext4Node::remove_active(
     {
         return location.status();
     }
-    auto found_victim = lookup_active(name, false, false);
-    if (!found_victim)
+    const auto number = location.value().inode;
+    if (!number || number > fs_->inodes_)
     {
-        return found_victim.status();
+        return fs_->io_status(corrupt());
     }
-    auto* victim = static_cast<Ext4Node*>(found_victim.value());
+    auto* victim = fs_->node(number, name);
+    if (!victim)
+    {
+        return Status::no_memory("ext4 node cache capacity exceeded");
+    }
     if (check && &check->victim != victim)
     {
         return check->conflict();
@@ -5261,10 +5271,13 @@ Status Ext4Node::remove_active(
     {
         return fs_->io_status(corrupt());
     }
-    Ext4FileSystem::Block block{};
-    if (auto status = fs_->read_block(location.value().block, block); !status.ok())
+    Ext4FileSystem::Block block;
+    if (!fs_->durable())
     {
-        return status;
+        if (auto status = fs_->read_block(location.value().block, block); !status)
+        {
+            return status;
+        }
     }
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget times[]{

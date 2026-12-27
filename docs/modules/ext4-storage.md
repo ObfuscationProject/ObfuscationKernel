@@ -194,6 +194,11 @@ gate before admitting any name change, including direct calls. The fifth
 attempt holds it exclusively from lookup through commit. Admission and
 cleanup failures remain errors.
 
+The block writer finds the canonical node and retains or exposes it under
+one identity lock. Removal uses the inode number from the initial search.
+Durable erase locates the record again after possible inline expansion.
+Only the legacy writer reads the original block for an in-place edit.
+
 For VFS removal both providers compare the current entry with the retained
 victim before preparing a write. A replacement makes the VFS restart the
 walk, including type and mount protection checks.
