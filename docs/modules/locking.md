@@ -182,7 +182,9 @@ under `ram_topology` and the locks of the directories it changes:
 
 `openat` applies the same rule to device nodes whose slot is used again (ptys
 and module nodes): it takes the node's generation before the access check, and
-the open is refused when the slot has another one.
+the open is refused when the slot has another one. For module nodes the
+answers on both sides of the metadata query must agree. A withdrawn module
+slot has generation zero, which cannot be used for a checked open.
 
 **Named shared memory.** A retained RAM node keeps its backing handle
 stable. RAM nodes release their leaf locks before entering the store,

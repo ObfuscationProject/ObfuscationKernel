@@ -124,7 +124,10 @@ published device).
 
 `PosixService::openat_limited` asks the node for its module device
 (`Node::module_device()`, beside `terminal_node()` and `display_node()`).
-It does so before the permission check, and passes the node's generation on.
+It compares the answers before and after reading metadata. A change, even
+from an empty slot to a device, fails with `ENXIO`. A withdrawn devfs slot
+still identifies a module node. Its zero generation also fails with `ENXIO`
+if metadata succeeded. Only a checked, nonzero generation reaches the table.
 After the check:
 
 1. the table allocates a file for the region and minor and takes a reference

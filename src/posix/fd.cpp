@@ -211,6 +211,11 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     {
         return queried.status();
     }
+    // An empty slot can acquire a module device during the metadata query.
+    if (node->module_device() != device || (device && !device.generation))
+    {
+        return Status::no_device("module node changed during open");
+    }
     auto metadata = queried.value();
     if (metadata.type == fs::NodeType::socket)
     {

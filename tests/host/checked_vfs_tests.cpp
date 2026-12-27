@@ -614,6 +614,9 @@ struct ChangingNode final : fs::Node
     bool present{true};
     usize vanish{}, creations{};
     std::optional<u16> device{};
+    mutable usize withdrawals_left{};
+    bool identify_withdrawn{};
+    void (*on_withdrawn)(){};
     mutable usize queries_left{};
     void (*after_queries)(){};
 
@@ -644,6 +647,14 @@ struct ChangingNode final : fs::Node
             return {};
         }
         const auto view = fs::kernel_module_files.node(*device);
+        if (!view.used && withdrawals_left && --withdrawals_left == 0)
+        {
+            on_withdrawn();
+        }
+        if (!view.used && !identify_withdrawn)
+        {
+            return {};
+        }
         return {view.major, view.minor, *device, view.generation};
     }
 
@@ -706,10 +717,14 @@ struct CountingOperations final : ModuleFileOperations
 CountingOperations checked_device, other_device;
 ModuleCharRegion *checked_region{}, *other_region{};
 
-void replace_device()
+void withdraw_device()
+{
+    CHECK(fs::kernel_module_files.unregister_region(0, checked_region));
+}
+
+void reuse_slot()
 {
     auto& table = fs::kernel_module_files;
-    CHECK(table.unregister_region(0, checked_region));
     other_region = table.register_region(0, 201, 0, 1, "other", other_device, nullptr).value();
     CHECK(table.add_node(0, other_region, 0, "name", 0600));
 }
@@ -747,11 +762,32 @@ void open_uses_the_checked_name()
     fd = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
     CHECK(fd && checked_device.opens == 1 && service.close(fd.value()));
     file.queries_left = 2; // The path walk's, then the access check's.
-    file.after_queries = replace_device;
+    file.after_queries = []
+    {
+        withdraw_device();
+        reuse_slot();
+    };
     const auto refused = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
     CHECK(other_region && table.find_node(-1, "name") == slot);
     CHECK(refused.status().code() == StatusCode::no_device && other_device.opens == 0);
     CHECK(table.statistics().files == 0 && table.unregister_region(0, other_region));
+    // The first module_device sees an empty slot, but metadata sees its next user.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    file.queries_left = 1;
+    file.after_queries = withdraw_device;
+    file.withdrawals_left = 1;
+    file.on_withdrawn = reuse_slot;
+    const auto reused = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(table.find_node(-1, "name") == slot);
+    CHECK(reused.status().code() == StatusCode::no_device && other_device.opens == 0);
+    CHECK(table.statistics().files == 0 && table.unregister_region(0, other_region));
+    // A withdrawn slot on both sides must never pass generation zero to open_node.
+    file.withdrawals_left = 2;
+    file.identify_withdrawn = true;
+    CHECK(service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(!file.withdrawals_left && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
 }
 
 int main()
