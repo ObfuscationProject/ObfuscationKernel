@@ -11,7 +11,11 @@ grace periods with callbacks, barriers and a CPU that holds a period open
 until it reports or idles. A second build defines OK_HOSTED_LOCK_MODEL and
 OK_LOCK_DEBUG and races host threads standing in for CPUs: they complete
 what a task waits for, contend for its mutex and read an RCU-protected object
-the task replaces and poisons after each grace period. scope=model: no kernel
+the task replaces and poisons after each grace period. That build also runs
+work items at random, first one call at a time against a prediction, then
+from three threads at once: queue, queue again from the function, on two
+queues, delayed work, cancel, flush, destroy and a module that unloads.
+--tsan runs the race build under the thread sanitizer. scope=model: no kernel
 stack switch, timer interrupt or IPI runs; the in-guest module-tasks test
 point is the execution check.
 """
@@ -27,19 +31,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--tsan", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="ok-kernel-tasks-") as directory:
         flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []
-        for name, defines in (("kernel-tasks", []),
-                              ("kernel-tasks-race", ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG"])):
+        launcher = []
+        builds = [("kernel-tasks", []), ("kernel-tasks-race", ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG"])]
+        if args.tsan:
+            flags = ["-fsanitize=thread", "-Wno-tsan", "-fno-omit-frame-pointer"]
+            launcher = ["setarch", "-R"]
+            builds = builds[1:]
+        for name, defines in builds:
             output = Path(directory) / name
             subprocess.run([
                 *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-fno-exceptions", "-pthread", *flags, *defines, f"-I{root / 'include'}",
                 str(root / "tests/host/kernel_tasks_tests.cpp"), "-o", str(output)],
                 check=True)
-            subprocess.run([str(output)], check=True)
+            subprocess.run([*launcher, str(output)], check=True)
 
 
 if __name__ == "__main__":

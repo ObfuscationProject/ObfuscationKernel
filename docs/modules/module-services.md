@@ -530,6 +530,10 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
   that moves between queues while it runs, one that frees itself, delayed
   work after its delay, cancel and modify, a stop that is refused under
   delayed work and one that drains a chain, queues another CPU destroys;
+- work items at random on four CPUs, on an ordered and an unbound queue in a
+  module that unloads: one call at a time against a prediction of every item,
+  then from three threads while items and timers run on CPU 0 (`--tsan` runs
+  this under the thread sanitizer);
 - RCU callbacks after a period, barriers, synchronize in and outside a task,
   a second online CPU that holds a period open until it reports or idles, a
   read-side section that refuses to block.

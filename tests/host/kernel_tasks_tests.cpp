@@ -22,6 +22,9 @@
 #include <vector>
 
 #include <ucontext.h>
+#if defined(__SANITIZE_THREAD__)
+#include <sanitizer/tsan_interface.h>
+#endif
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
 #endif
@@ -44,16 +47,31 @@ namespace
 
 constexpr usize stack_size = 256 * 1024;
 
-// A context is a ucontext_t the TaskContext's sp points to.
+// A context is a HostedContext the TaskContext's sp points to. The thread
+// sanitizer follows a stack switch only when it is told of it.
+struct HostedContext : ucontext_t
+{
+    void* fiber{nullptr};
+};
+
 struct HostedSwitch
 {
-    static ucontext_t* context_of(TaskContext& context)
+    static HostedContext* context_of(TaskContext& context)
     {
         if (context.sp == 0)
         {
-            context.sp = reinterpret_cast<uptr>(new ucontext_t{});
+            context.sp = reinterpret_cast<uptr>(new HostedContext{});
         }
-        return reinterpret_cast<ucontext_t*>(context.sp);
+        return reinterpret_cast<HostedContext*>(context.sp);
+    }
+
+    static void free(TaskContext& context)
+    {
+        auto* hosted = reinterpret_cast<HostedContext*>(context.sp);
+#if defined(__SANITIZE_THREAD__)
+        __tsan_destroy_fiber(hosted->fiber);
+#endif
+        delete hosted;
     }
 
     static void entry(unsigned high, unsigned low, unsigned fhigh, unsigned flow)
@@ -67,6 +85,9 @@ struct HostedSwitch
     static void prepare(TaskContext& to, uptr top, void (*start)(void*), void* argument)
     {
         auto* context = context_of(to);
+#if defined(__SANITIZE_THREAD__)
+        context->fiber = __tsan_create_fiber(0);
+#endif
         CHECK(getcontext(context) == 0);
         context->uc_stack.ss_sp = reinterpret_cast<void*>(top - stack_size + 64);
         context->uc_stack.ss_size = stack_size - 64;
@@ -86,7 +107,12 @@ struct HostedSwitch
 
     static void switch_to(TaskContext& from, TaskContext& to)
     {
-        CHECK(swapcontext(context_of(from), context_of(to)) == 0);
+        auto *leaving = context_of(from), *entering = context_of(to);
+#if defined(__SANITIZE_THREAD__)
+        leaving->fiber = __tsan_get_current_fiber();
+        __tsan_switch_to_fiber(entering->fiber, 0);
+#endif
+        CHECK(swapcontext(leaving, entering) == 0);
     }
 };
 
@@ -184,7 +210,7 @@ int finish(KernelTask& task)
     CHECK(code);
     CHECK(tasks.release(task));
     auto* owned = static_cast<Owned*>(task.storage);
-    delete reinterpret_cast<ucontext_t*>(task.context.sp);
+    HostedSwitch::free(task.context);
     std::free(owned->stack);
     delete owned;
     return code.value();
@@ -618,19 +644,24 @@ ModuleWorkQueue* make_queue(WorkQueueKind kind, usize workers)
     return queue;
 }
 
-void destroy_queue(ModuleWorkQueue* queue)
+void free_queue(ModuleWorkQueue* queue)
 {
-    CHECK(tasks.stop_work_queue(*queue));
     for (usize i = 0; i < queue->workers; ++i)
     {
         CHECK(tasks.release(*queue->worker[i]));
         auto* owned = static_cast<Owned*>(queue->worker[i]->storage);
         delete static_cast<Worker*>(owned->task.argument);
-        delete reinterpret_cast<ucontext_t*>(owned->task.context.sp);
+        HostedSwitch::free(owned->task.context);
         std::free(owned->stack);
         delete owned;
     }
     delete queue;
+}
+
+void destroy_queue(ModuleWorkQueue* queue)
+{
+    CHECK(tasks.stop_work_queue(*queue));
+    free_queue(queue);
 }
 
 std::vector<int> ran_items;
@@ -937,6 +968,437 @@ void remote_destroy()
 }
 #endif
 
+#if defined(OK_HOSTED_LOCK_MODEL)
+// ---- Work items at random -----------------------------------------------------------------
+
+constexpr u8 model_module = 3; // The slot that arms the delayed work.
+
+// One operation at a time, on a random CPU, against a prediction of every
+// item. An ordered and an unbound queue share the items, which live in the
+// memory of a module that unloads now and then.
+struct WorkModel
+{
+    struct Queue;
+
+    struct Item
+    {
+        WorkModel* model{};
+        DelayedWork work{};
+        Queue* queue{};     // Of the pending occurrence.
+        unsigned pending{}; // Its number, 0 when there is none.
+        unsigned running{}; // The number of the running one.
+        bool timer{};       // Pending, but still with its timer.
+    };
+
+    struct Queue
+    {
+        ModuleWorkQueue* work{};
+        unsigned last{}; // The number an ordered queue ran last.
+        bool closing{};
+    };
+
+    static constexpr usize item_count = 8;
+    test::Sequence random{0x9ab764d1};
+    std::array<Queue, 2> queues{};
+    Item* items{};
+    unsigned serial{}, requeues{}, moved{}, chained{}, destroyed{}, refused{}, fired{}, unloads{};
+
+    unsigned pick(unsigned count)
+    {
+        return random.next() % count;
+    }
+
+    static void run_item(WorkItem* work)
+    {
+        auto& item = *static_cast<Item*>(work->data);
+        auto& model = *item.model;
+        CHECK(!item.running && item.pending && !item.timer);
+        auto& queue = *item.queue;
+        if (queue.work->kind == WorkQueueKind::ordered)
+        {
+            CHECK(item.pending > queue.last);
+            queue.last = item.pending;
+        }
+        item.running = item.pending;
+        item.pending = 0;
+        if (item.running % 3 == 0)
+        {
+            auto& next = model.queues[model.pick(2)];
+            const bool queued = next.work != nullptr && tasks.queue_work(*next.work, *work);
+            // A draining queue takes it from its own workers for a while.
+            CHECK(queued || next.work == nullptr || next.closing);
+            CHECK(!queued || !next.closing || &next == &queue);
+            if (queued)
+            {
+                item.pending = ++model.serial;
+                item.queue = &next;
+                ++model.requeues;
+                model.moved += &next != &queue;
+                model.chained += next.closing;
+            }
+        }
+        for (unsigned turns = model.pick(3); turns != 0; --turns)
+        {
+            tasks.yield();
+        }
+        item.running = 0;
+    }
+
+    [[nodiscard]] usize timers(const Queue* queue = nullptr) const
+    {
+        usize count = 0;
+        for (usize i = 0; i < item_count; ++i)
+        {
+            count += items[i].timer && (queue == nullptr || items[i].queue == queue);
+        }
+        return count;
+    }
+
+    void verify() const
+    {
+        CHECK(tasks.armed_timers(model_module) == timers());
+        for (usize i = 0; i < item_count; ++i)
+        {
+            const auto& item = items[i];
+            CHECK((item.work.work.state == WorkState::pending) == (item.pending != 0));
+            CHECK(item.work.target == (item.timer ? item.queue->work : nullptr));
+        }
+        for (const auto& queue : queues)
+        {
+            CHECK(queue.work == nullptr || queue.work->delayed == timers(&queue));
+        }
+    }
+
+    void load()
+    {
+        items = new Item[item_count]{};
+        for (usize i = 0; i < item_count; ++i)
+        {
+            items[i].model = this;
+            items[i].work.work.data = &items[i];
+            items[i].work.work.function = run_item;
+        }
+    }
+
+    void submit(Item& item, Queue& queue, bool delayed, bool replace)
+    {
+        const bool pending = item.pending != 0;
+        const u64 delay = delayed ? wait_forever : 0;
+        if (replace)
+        {
+            CHECK(tasks.modify_delayed(*queue.work, item.work, delay, model_module) == pending);
+        }
+        else
+        {
+            const bool queued = delayed ? tasks.queue_delayed(*queue.work, item.work, delay, model_module)
+                                        : tasks.queue_work(*queue.work, item.work.work);
+            CHECK(queued == !pending);
+            if (!queued)
+            {
+                return;
+            }
+        }
+        item.pending = ++serial;
+        item.queue = &queue;
+        item.timer = delayed;
+    }
+
+    void cancel(Item& item, bool sync, smp::CpuId cpu)
+    {
+        const bool pending = item.pending != 0;
+        // This thread is every CPU: it drives a running function as CPU 0.
+        const smp::ScopedHostedCpu here(item.running != 0 && sync ? smp::CpuId{0} : cpu);
+        item.pending = 0; // Before a wait runs other items.
+        item.timer = false;
+        if (sync)
+        {
+            auto was = tasks.cancel_delayed_sync(item.work);
+            CHECK(was && was.value() == pending && !item.running && !item.pending);
+        }
+        else
+        {
+            CHECK(tasks.cancel_delayed(item.work) == pending);
+        }
+    }
+
+    void expire(Item& item)
+    {
+        CHECK(tasks.modify_delayed(*item.queue->work, item.work, 1, model_module));
+        item.timer = false;
+        item.pending = ++serial;
+        while (item.work.target != nullptr)
+        {
+            static_cast<void>(tasks.run_pending(0));
+        }
+        ++fired;
+    }
+
+    void flush(Queue& queue)
+    {
+        const auto target = serial;
+        CHECK(tasks.flush(*queue.work));
+        for (usize i = 0; i < item_count; ++i)
+        {
+            const auto& item = items[i];
+            CHECK(item.queue != &queue || item.timer || item.pending == 0 || item.pending > target);
+        }
+    }
+
+    void destroy(Queue& queue)
+    {
+        queue.closing = true;
+        destroy_queue(queue.work);
+        for (usize i = 0; i < item_count; ++i)
+        {
+            CHECK(!items[i].pending || items[i].queue != &queue);
+        }
+        queue = {};
+        ++destroyed;
+    }
+
+    // The exit of the module, and what its loader asks before it frees it.
+    void unload()
+    {
+        for (usize i = 0; i < item_count; ++i)
+        {
+            cancel(items[i], true, 0);
+        }
+        for (auto& queue : queues)
+        {
+            if (queue.work != nullptr)
+            {
+                destroy(queue);
+            }
+        }
+        CHECK(tasks.armed_timers(model_module) == 0 && tasks.statistics().live == 0);
+        delete[] items;
+        ++unloads;
+    }
+
+    void run(unsigned steps)
+    {
+        load();
+        for (unsigned step = 0; step < steps; ++step)
+        {
+            auto& queue = queues[pick(2)];
+            if (queue.work == nullptr)
+            {
+                const bool ordered = &queue == &queues[0];
+                queue.work = make_queue(ordered ? WorkQueueKind::ordered : WorkQueueKind::unbound, ordered ? 1 : 3);
+            }
+            auto& item = items[pick(item_count)];
+            const auto cpu = static_cast<smp::CpuId>(pick(4));
+            switch (pick(14))
+            {
+                case 0:
+                case 1:
+                case 2:
+                case 3:
+                {
+                    const smp::ScopedHostedCpu here(cpu);
+                    const bool delayed = pick(2) != 0;
+                    submit(item, queue, delayed, pick(2) != 0);
+                    break;
+                }
+                case 4:
+                    cancel(item, false, cpu);
+                    break;
+                case 5:
+                    cancel(item, true, cpu);
+                    break;
+                case 6:
+                    if (item.timer)
+                    {
+                        expire(item);
+                    }
+                    break;
+                case 7:
+                    if (!item.timer)
+                    {
+                        const bool active = item.pending || item.running;
+                        auto flushed = tasks.flush_work(item.work.work);
+                        CHECK(flushed && flushed.value() == active && !item.running && !item.pending);
+                    }
+                    break;
+                case 8:
+                    flush(queue);
+                    break;
+                case 9:
+                    if (timers(&queue) != 0)
+                    {
+                        const smp::ScopedHostedCpu here(cpu);
+                        CHECK(tasks.stop_work_queue(*queue.work).code() == StatusCode::busy);
+                        ++refused;
+                    }
+                    else
+                    {
+                        destroy(queue);
+                    }
+                    break;
+                case 10:
+                    if (pick(8) == 0)
+                    {
+                        unload();
+                        load();
+                    }
+                    break;
+                default:
+                    static_cast<void>(tasks.run_pending(1));
+            }
+            verify();
+        }
+        unload();
+        CHECK(destroyed && refused && fired && requeues && moved && chained && unloads > 1);
+        CHECK(!test::lock_violations());
+        std::printf(
+            "work model: steps=%u requeues=%u moved=%u chained=%u expiries=%u destroyed=%u busy=%u unloads=%u\n",
+            steps,
+            requeues,
+            moved,
+            chained,
+            fired,
+            destroyed,
+            refused,
+            unloads
+        );
+    }
+};
+
+// The same calls from three host threads while timers expire and items run
+// on CPU 0. Each item has one CPU that queues it, so a synchronous cancel
+// there ends every use until that CPU queues it again. In the end one CPU
+// unloads the module while the others go on.
+void concurrent_work(unsigned rounds)
+{
+    struct Item
+    {
+        DelayedWork work{};
+        std::array<ModuleWorkQueue*, 2> queues{};
+        bool running{};
+        unsigned calls{};
+    };
+
+    constexpr unsigned cpus = 3;
+
+    struct Module
+    {
+        std::array<Item, 2 * cpus> items{};
+        std::atomic<bool> stopped{false};
+    };
+
+    const auto function = [](WorkItem* work)
+    {
+        auto& self = *static_cast<Item*>(work->data);
+        CHECK(!self.running);
+        self.running = true;
+        const auto call = ++self.calls;
+        if (call % 2 != 0)
+        {
+            tasks.queue_delayed(*self.queues[call / 2 % 2], self.work, call % 4 / 2, model_module);
+        }
+        tasks.yield();
+        self.running = false;
+    };
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> joined{0};
+    const auto round = [&](unsigned seed)
+    {
+        auto* module = new Module{};
+        const std::array queues{make_queue(WorkQueueKind::unbound, 3), make_queue(WorkQueueKind::ordered, 1)};
+        for (auto& item : module->items)
+        {
+            item.queues = queues;
+            item.work.work.data = &item;
+            item.work.work.function = function;
+        }
+        const auto body = [&](unsigned cpu)
+        {
+            test::Sequence random{seed * 977 + cpu * 31337};
+            for (unsigned i = 0; i < 400 || (cpu != 1 && !module->stopped.load()); ++i)
+            {
+                auto& own = module->items[cpu - 1 + cpus * (random.next() % 2)];
+                auto& any = module->items[random.next() % module->items.size()];
+                auto& queue = *queues[random.next() % 2];
+                switch (random.next() % 8)
+                {
+                    case 0:
+                        tasks.queue_work(queue, own.work.work);
+                        break;
+                    case 1:
+                        tasks.modify_delayed(queue, own.work, random.next() % 20000, model_module);
+                        break;
+                    case 2:
+                        tasks.queue_delayed(queue, own.work, 1, model_module);
+                        break;
+                    case 3:
+                        tasks.cancel_delayed(any.work);
+                        break;
+                    case 4:
+                        CHECK(tasks.cancel_delayed_sync(any.work));
+                        break;
+                    case 5:
+                        CHECK(tasks.cancel_delayed_sync(own.work));
+                        CHECK(!own.running); // Read without a lock: nothing runs it now.
+                        ++own.calls;
+                        joined.fetch_add(1);
+                        break;
+                    case 6:
+                        CHECK(tasks.flush(queue));
+                        break;
+                    default:
+                        CHECK(tasks.flush_work(any.work.work));
+                }
+            }
+            if (cpu != 1)
+            {
+                return;
+            }
+            for (auto* queue : queues)
+            {
+                for (;;)
+                {
+                    auto status = tasks.stop_work_queue(*queue);
+                    if (status)
+                    {
+                        break;
+                    }
+                    CHECK(status.code() == StatusCode::busy);
+                    for (auto& item : module->items)
+                    {
+                        CHECK(tasks.cancel_delayed_sync(item.work));
+                    }
+                }
+            }
+            module->stopped = true;
+        };
+        test::race(cpus, body);
+        for (auto& item : module->items)
+        {
+            CHECK(item.work.work.state == WorkState::idle && !item.running && item.work.target == nullptr);
+        }
+        CHECK(tasks.armed_timers(model_module) == 0);
+        free_queue(queues[0]);
+        free_queue(queues[1]);
+        delete module;
+    };
+    std::thread callers(
+        [&]
+        {
+            const smp::ScopedHostedCpu here(1);
+            for (unsigned i = 0; i < rounds; ++i)
+            {
+                round(i);
+            }
+            done = true;
+        }
+    );
+    drive([&] { return done.load(); });
+    callers.join();
+    CHECK(tasks.statistics().live == 0 && !test::lock_violations());
+    std::printf("work race: rounds=%u joined=%u\n", rounds, joined.load());
+}
+#endif
+
 // ---- RCU ---------------------------------------------------------------------------------
 
 void rcu()
@@ -1099,7 +1561,7 @@ void rcu()
     }
     CHECK(!tasks.known(&unstarted) && tasks.statistics().live == live);
     auto* owned = static_cast<Owned*>(unstarted.storage);
-    delete reinterpret_cast<ucontext_t*>(unstarted.context.sp);
+    HostedSwitch::free(unstarted.context);
     std::free(owned->stack);
     delete owned;
 #if defined(OK_LOCK_DEBUG)
@@ -1215,7 +1677,7 @@ void interrupted_race()
     );
 }
 
-void concurrent()
+[[maybe_unused]] void concurrent()
 {
     for (smp::CpuId cpu = 1; cpu < 4; ++cpu)
     {
@@ -1348,7 +1810,11 @@ int main()
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)
     remote_destroy();
+    WorkModel{}.run(40000);
+    concurrent_work(20);
+#if !defined(__SANITIZE_THREAD__) // It looks at a task's state without the lock.
     concurrent();
+#endif
     std::puts("kernel tasks race model: pass");
 #else
     std::puts("kernel tasks model: pass");
