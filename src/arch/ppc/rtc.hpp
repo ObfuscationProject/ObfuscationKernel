@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../boot/fdt_rtc.hpp"
 #include "ok/time/epoch.hpp"
 
 namespace ok::arch::ppc
@@ -9,6 +10,11 @@ struct Ds1338Registers
 {
     u8 bytes[8]{};
     bool operator==(const Ds1338Registers&) const = default;
+
+    bool stopped() const
+    {
+        return (bytes[0] & 0x80) || (bytes[7] & 0x20); // CH or OSF
+    }
 };
 
 template <typename Bus>
@@ -24,7 +30,7 @@ template <MpcI2cBus Bus>
     constexpr u32 control = 0x08, status = 0x0c, data = 0x10;
     constexpr u8 enable = 0x80, master = 0x20, transmit = 0x10, nack = 0x08, restart = 0x04;
     constexpr u8 complete = 0x80, busy = 0x20, lost = 0x10, pending = 0x02, unacknowledged = 0x01;
-    constexpr u8 address = 0x68 << 1;
+    constexpr u8 address = boot::ds1338_address << 1;
     if (bus.read(status) & busy)
     {
         return Status::unsupported("MPC I2C controller unavailable or busy");
@@ -93,7 +99,7 @@ template <MpcI2cBus Bus>
 [[nodiscard]] inline Result<time::EpochReading> decode_ds1338(const Ds1338Registers& snapshot)
 {
     const auto& [seconds, minutes, hours, weekday, day, month, year, control] = snapshot.bytes;
-    if ((seconds & 0x80) || (control & 0x20))
+    if (snapshot.stopped())
     {
         return Status::io_error("DS1338 oscillator halted or lost time");
     }
@@ -148,7 +154,8 @@ template <MpcI2cBus Bus>
         {
             return status;
         }
-        if (attempt && previous == current)
+        // Never retry past an oscillator failure, even at rollover.
+        if (current.stopped() || (attempt && previous == current))
         {
             return decode_ds1338(current);
         }

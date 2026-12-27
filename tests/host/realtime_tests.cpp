@@ -92,7 +92,7 @@ struct Toy
 {
     Calendar now{2024, 2, 29, 12, 34, 56};
     u32 control{}, writes{}, reads{}, tick_at{};
-    bool absent{}, stop{}, tear{};
+    bool absent{}, stop{}, tear{}, stop_first_pair{};
 
     void write(u32 offset, u32 value)
     {
@@ -109,7 +109,7 @@ struct Toy
     {
         if (offset == 0x40)
         {
-            return stop && reads ? control & ~0x100u : control;
+            return (stop && reads) || (stop_first_pair && reads == 4) ? control & ~0x100u : control;
         }
         ++reads;
         assert((control & 0x900) == 0x900 && reads <= 256);
@@ -137,6 +137,10 @@ void check_source(Result<EpochReading> value, EpochSource source, i64 seconds)
     assert(clock.boot_info().source == source);
     const auto later = clock.read({1000000002, 1});
     assert(later && later.value().origin == RealtimeOrigin::boot_rtc && later.value().value.seconds == seconds + 1);
+    assert(clock.set({1893456000, 250000000}, {1000000002, 1}, 1));
+    const auto adjusted = clock.read({2000000002, 1});
+    assert(adjusted && adjusted.value().origin == RealtimeOrigin::administrator_software);
+    assert((adjusted.value().value == EpochTime{1893456001, 250000000}) && clock.boot_info().source == source);
     const auto legacy = native_time_seconds<4>(value.value().time);
     if (seconds > 2147483647)
     {
@@ -164,6 +168,8 @@ void toy_registers()
     assert(!read_ls7a(floating) && !floating.writes && !floating.reads);
     Toy stopped{.stop = true};
     assert(!read_ls7a(stopped));
+    Toy interrupted{.tick_at = 2, .stop_first_pair = true};
+    assert(read_ls7a(interrupted).status().code() == StatusCode::io_error && interrupted.reads == 4);
     Toy unstable{.tear = true};
     assert(read_ls7a(unstable).status().code() == StatusCode::io_error && unstable.reads == 256);
     for (u32 tick = 1; tick <= 4; ++tick)
@@ -178,6 +184,8 @@ void toy_registers()
     }
     Toy overflow{.now = {1899, 1, 1}};
     assert(read_ls7a(overflow).status().code() == StatusCode::overflow);
+    Toy too_late{.now = {10000, 1, 1}};
+    assert(read_ls7a(too_late).status().code() == StatusCode::overflow);
 }
 
 // Byte transfers at the MPC controller, including the dummy read and STOP.
@@ -188,6 +196,8 @@ struct Mpc
     u8 status{0x81}, control{}, data{}, fault{};
     unsigned fail_at{}, tick_at{}, bytes{}, starts{}, stops{}, received{}, polls{};
     bool unstable{}, delay{};
+    bool latch{};
+    std::array<u8, 8> captured{};
 
     void transfer()
     {
@@ -234,6 +244,10 @@ struct Mpc
         constexpr u8 sent[]{0xd0, 0, 0xd1};
         assert(offset == 0x10 && bytes < 3 && value == sent[bytes]);
         assert(control == (bytes == 2 ? 0xb4 : 0xb0));
+        if (bytes == 2)
+        {
+            captured = rtc;
+        }
         transfer();
     }
 
@@ -262,11 +276,39 @@ struct Mpc
         {
             rtc = {0, 0, 0, 2, 1, 1, 0x24, 0};
         }
-        data = unstable && bytes == 3 ? starts : rtc[bytes - 3];
+        data = unstable && bytes == 3 ? starts : (latch ? captured : rtc)[bytes - 3];
         transfer();
         return result;
     }
 };
+
+void diagnostic_reading()
+{
+    using arch::ppc::read_ds1338;
+    for (bool busy : {false, true})
+    {
+        Mpc bus{.status = static_cast<u8>(busy ? 0x20 : 0x81)};
+        RealtimeClock clock;
+        const auto diagnostic = read_ds1338(bus);
+        assert(diagnostic.ok() != busy && clock.boot_info().state == AnchorState::uninitialized);
+        std::printf("RTC_ANCHOR available=%d skipped uninitialized\n", diagnostic.ok());
+
+        bus.status = busy ? 0x81 : 0x20;
+        const auto reading = read_ds1338(bus);
+        if (busy)
+        {
+            assert(reading && clock.initialize_boot(reading.value(), {1, 1}, {2, 1}, 1));
+            assert(clock.boot_info().state == AnchorState::ready);
+            std::puts("RTC_ANCHOR available=0 idle ready");
+        }
+        else
+        {
+            assert(!reading && !clock.reject_boot(reading.status()));
+            assert(clock.boot_info().state == AnchorState::unavailable);
+            std::puts("RTC_ANCHOR available=1 busy unavailable");
+        }
+    }
+}
 
 void ds1338_registers()
 {
@@ -336,6 +378,19 @@ void ds1338_registers()
         Mpc roll{.rtc = {0x59, 0x59, 0x23, 1, 0x31, 0x12, 0x23, 0}, .tick_at = tick};
         check_source(read_ds1338(roll), EpochSource::ds1338, 1704067200);
         assert(roll.starts == roll.stops);
+    }
+    for (unsigned tick = 1; tick <= 8; ++tick)
+    {
+        Mpc roll{.rtc = {0x59, 0x59, 0x23, 1, 0x31, 0x12, 0x23, 0}, .tick_at = tick, .latch = true};
+        check_source(read_ds1338(roll), EpochSource::ds1338, 1704067200);
+        assert(roll.starts == 3 && roll.stops == 3);
+    }
+    // A later good pair cannot restore confidence after a reported stop.
+    for (unsigned field : {0u, 7u})
+    {
+        Mpc interrupted{.tick_at = 5, .latch = true};
+        interrupted.rtc[field] |= field == 0 ? 0x80 : 0x20;
+        assert(read_ds1338(interrupted).status().code() == StatusCode::io_error && interrupted.stops == 1);
     }
     Mpc unstable{.unstable = true};
     assert(!read_ds1338(unstable) && unstable.starts == 8 && unstable.stops == 8);
@@ -695,6 +750,7 @@ int main()
 {
     registers();
     toy_registers();
+    diagnostic_reading();
     ds1338_registers();
     time32_boundary();
     cmos_registers();

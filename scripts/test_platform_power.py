@@ -8,7 +8,7 @@ ACPI tables. For boot::parse_fdt_power:
 
 Synthetic device trees cover PSCI conduits, syscon power nodes behind a
 translated bus, reg-io-width, masks, the Freescale GPIO power-off line and
-GUTS, disabled nodes, and the refusals (an unknown phandle, a bus without
+GUTS, LS7A and ppce500 RTC mappings, disabled nodes, and the refusals (an unknown phandle, a bus without
 ranges, a register outside its bus, a pin outside the block); a refused tree
 must leave the output unchanged. With --toolchain-root, the device trees of
 the SysToolchain QEMU 10.2 boards the kernel runs on (virt for aarch64,
@@ -110,7 +110,7 @@ CASES = {
         ('bus', [('#address-cells', cells(1)), ('#size-cells', cells(1)), ('ranges', cells(0, 0, 0x1000, 0x10))],
          [('dev@100', [('reg', cells(0x100, 4)), ('phandle', cells(3))], [])]),
         ('reboot', [('compatible', text('syscon-reboot')), ('regmap', cells(3)), ('value', cells(1))], [])),
-        'status=FDT power register lies outside its bus ranges unchanged=1'),
+        'status=FDT register lies outside its bus ranges unchanged=1'),
     # The ppce500 shape: CCSR soc with a 36-bit parent address.
     'e500': (root(
         ('soc@fe0000000', [('#address-cells', cells(1)), ('#size-cells', cells(1)),
@@ -130,6 +130,154 @@ CASES = {
                       'status=ok psci=none poweroff=none reboot=none gpio=none guts=none'),
 }
 
+
+def toy(*, address=0x100d0100, size=0x100, high=0, status='okay'):
+    return (f'rtc@{address:x}', [('compatible', text('vendor,revision', 'loongson,ls7a-rtc')),
+                                ('reg', cells(high, address, 0, size)), ('status', text(status))], [])
+
+
+def e500_rtc(*, offset=0x3000, size=0x14, slave=0x68, controller='fsl-i2c', status='okay',
+             ranges=(0, 0xf, 0xe0000000, 0x100000), slave_status='okay', address_cells=1):
+    rtc = (f'rtc@{slave:x}', [('compatible', text('pericom,pt7c4338')), ('reg', cells(slave)),
+                             ('status', text(slave_status))], [])
+    i2c = (f'i2c@{offset:x}', [('compatible', text(controller)), ('reg', cells(offset, size)),
+                              ('#address-cells', cells(address_cells)), ('#size-cells', cells(0))], [rtc])
+    return ('soc', [('#address-cells', cells(1)), ('#size-cells', cells(1)),
+                    ('ranges', cells(*ranges)), ('status', text(status))], [i2c])
+
+
+NO_POWER = 'status=ok psci=none poweroff=none reboot=none gpio=none guts=none'
+CASES.update({
+    'toy': (root(toy()), NO_POWER + ' ls7a=0x100d0100'),
+    'toy-moved': (root(toy(address=0x100d0200)), NO_POWER + ' ls7a=0x100d0200'),
+    'toy-disabled': (root(toy(status='disabled')), NO_POWER),
+    'toy-duplicate': (root(toy(), toy(address=0x100d0200)), NO_POWER),
+    'toy-short': (root(toy(size=0x43)), NO_POWER),
+    'toy-unaligned': (root(toy(address=0x100d0101)), NO_POWER),
+    'toy-ram': (root(toy(address=0x90000000)), NO_POWER),
+    'toy-straddles-ram': (root(toy(address=0x7fffff80)), NO_POWER),
+    'toy-high': (root(toy(high=1)), NO_POWER),
+    'toy-wrap': (root(toy(high=0xffffffff, address=0xffffffc0)), NO_POWER),
+    'toy-truncated': (root(('rtc', [('compatible', text('loongson,ls7a-rtc')),
+                                    ('reg', cells(0, 0x100d0100))], [])), NO_POWER),
+    'ds1338': (root(e500_rtc()), NO_POWER + ' ds1338=0xe0003000'),
+    'ds1338-moved': (root(e500_rtc(offset=0x5100, ranges=(0x1000, 0xf, 0xe0000200, 0x10000))),
+                     NO_POWER + ' ds1338=0xe0004300'),
+    'ds1338-disabled': (root(e500_rtc(slave_status='disabled')), NO_POWER),
+    'ds1338-disabled-soc': (root(e500_rtc(status='disabled')), NO_POWER),
+    'ds1338-parent': (root(e500_rtc(controller='other')), NO_POWER),
+    'ds1338-slave': (root(e500_rtc(slave=0x69)), NO_POWER),
+    'ds1338-cells': (root(e500_rtc(address_cells=2)), NO_POWER),
+    'ds1338-short': (root(e500_rtc(size=0x10)), NO_POWER),
+    'ds1338-outside-ccsr': (root(e500_rtc(ranges=(0, 0, 0xe0000000, 0x100000))), NO_POWER),
+    'ds1338-straddles-ccsr': (root(e500_rtc(offset=0xffff0, ranges=(0, 0xf, 0xe0000000, 0x200000))), NO_POWER),
+    'ds1338-overlong': (root(e500_rtc(offset=0xfff00, size=0x200, ranges=(0, 0xf, 0xe0000000, 0x200000))), NO_POWER),
+    'ds1338-straddles-range': (root(e500_rtc(ranges=(0, 0xf, 0xe0000000, 0x3010))), NO_POWER),
+    'ds1338-bad-range': (root(e500_rtc(ranges=(0, 0xf, 0xe0000000))), NO_POWER),
+    'ds1338-wrap': (root(e500_rtc(ranges=(0, 0xffffffff, 0xfffff000, 0x10000))), NO_POWER),
+})
+
+CCSR = (0, 0xf, 0xe0000000, 0x10000)
+for name, window in {
+    'full': (0, 0xf, 0xe0001000, 0x10000),
+    'first-byte': (0x2fff, 0xf, 0xe0001000, 2),
+    'last-byte': (0x3013, 0xf, 0xe0005000, 8),
+    'interior': (0x3008, 0xf, 0xe0001000, 1),
+}.items():
+    for order, ranges in enumerate((CCSR + window, window + CCSR)):
+        CASES[f'ds1338-conflict-{name}-{order}'] = (root(e500_rtc(ranges=ranges)), NO_POWER)
+
+CASES.update({
+    'ds1338-consistent': (root(e500_rtc(ranges=(0x3008, 0xf, 0xe0003008, 1) + CCSR + CCSR)),
+                          NO_POWER + ' ds1338=0xe0003000'),
+    'ds1338-adjacent': (root(e500_rtc(ranges=CCSR + (0x3014, 0xf, 0xe0001000, 1))),
+                        NO_POWER + ' ds1338=0xe0003000'),
+    'ds1338-split': (root(e500_rtc(ranges=(0, 0xf, 0xe0000000, 0x3010, 0x3010, 0xf, 0xe0003010, 4))), NO_POWER),
+    'toy-conflict': (root(('bus', [('#address-cells', cells(2)), ('#size-cells', cells(2)),
+                                   ('ranges', cells(0, 0, 0, 0, 0, 0x20000000,
+                                                    0, 0x100d01ff, 0, 0x100d0000, 0, 1))], [toy()])), NO_POWER),
+})
+
+
+def bus(child, ranges, address=1, size=1):
+    return ('bus', [('#address-cells', cells(address)), ('#size-cells', cells(size)),
+                    ('ranges', cells(*ranges))], [child])
+
+
+def ls7a(*reg):
+    return ('rtc', [('compatible', text('loongson,ls7a-rtc')), ('reg', cells(*reg))], [])
+
+
+TOY = NO_POWER + ' ls7a=0x100d0100'
+CASES.update({
+    'ds1338-reg-wrap32': (root(e500_rtc(offset=0xfffffff0, ranges=(0xfffffff0, 0xf, 0xe0003000, 0x100))), NO_POWER),
+    'ds1338-child-wrap32': (root(e500_rtc(offset=0xffffff00, ranges=(0xffffff00, 0xf, 0xe0003000, 0x101))), NO_POWER),
+    'ds1338-child-end32': (root(e500_rtc(offset=0xffffffec, ranges=(0xffffffec, 0xf, 0xe0003000, 0x14))),
+                           NO_POWER + ' ds1338=0xe0003000'),
+    'toy-two-size-cells': (root(bus(ls7a(0, 0, 0x100), (0, 0, 0x100d0100, 1, 1), size=2)), NO_POWER),
+    'toy-end64': (root(bus(ls7a(0xffffffff, 0xffffff00, 0x100),
+                           (0xffffffff, 0xffffff00, 0, 0x100d0100, 0x100), address=2)), TOY),
+    'toy-parent-wrap32': (root(bus(bus(ls7a(0, 0x100), (0, 0xffffff00, 0x101)),
+                                   (0xffffff00, 0, 0x100d0100, 0x100))), NO_POWER),
+    'toy-parent-end32': (root(bus(bus(ls7a(0, 0x100), (0, 0xffffff00, 0x100)),
+                                  (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
+    'toy-identity-narrow': (root(bus(bus(ls7a(1, 0, 0x100), (), address=2),
+                                     (0, 0, 0x100d0100, 1, 0x100), size=2)), NO_POWER),
+    'toy-identity-end32': (root(bus(bus(ls7a(0, 0xffffff00, 0x100), (), address=2),
+                                    (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
+})
+
+
+def peer(*reg, status='okay'):
+    return ('other', [('reg', cells(*reg)), ('status', text(status))], [])
+
+
+serial = peer(0x4500, 0x100)
+soc = e500_rtc(offset=0x44f8)
+soc[2].append(serial)
+family = toy()
+family[1].extend([('#address-cells', cells(1)), ('#size-cells', cells(1)), ('ranges', b'')])
+family[2].append(bus(peer(0x100d0100, 4), ()))
+container = bus(family, (), address=2, size=2)
+container[1].append(('reg', cells(0, 0x100d0000, 0, 0x1000)))
+disabled = bus(peer(0, 1), (0, 0, 0x100d0100, 1))
+disabled[1].append(('status', text('disabled')))
+CASES.update({
+    'ds1338-serial': (root(soc), NO_POWER),
+    'ds1338-root-peer': (root(peer(0xf, 0xe0003013, 0, 1), e500_rtc()), NO_POWER),
+    'ds1338-adjacent-peer': (root(e500_rtc(), peer(0xf, 0xe0003014, 0, 1)), NO_POWER + ' ds1338=0xe0003000'),
+    'toy-peer-first-byte': (root(peer(0, 0x100d00ff, 0, 2), toy()), NO_POWER),
+    'toy-peer-second-block': (root(toy(), peer(0, 0x100d0000, 0, 4, 0, 0x100d01ff, 0, 1)), NO_POWER),
+    'toy-peer-other-bus': (root(toy(), bus(peer(0x20, 4), (0, 0, 0x100d0100, 0x100))), NO_POWER),
+    'toy-peer-disabled': (root(toy(), peer(0, 0x100d0108, 0, 4, status='disabled'), disabled), TOY),
+    'toy-peer-unmapped': (root(toy(), bus(peer(0x100d0100, 4), (0, 0, 0, 4))), TOY),
+    'toy-family': (root(container), TOY),
+})
+
+
+def power_case(device, expected, **widths):
+    off = ('poweroff', [('compatible', text('syscon-poweroff')), ('regmap', cells(7)), ('value', cells(1))], [])
+    return (root(device, off, **widths),
+            f'status=ok psci=none poweroff={expected:#x}:0x1:0xffffffff:4 reboot=none gpio=none guts=none')
+
+
+def syscon(*reg):
+    return ('syscon', [('reg', cells(*reg)), ('phandle', cells(7))], [])
+
+
+CASES.update({
+    'power-last-child-byte': power_case(bus(syscon(0xffffffff, 0xfffff000, 4),
+                                            (0xffffffff, 0xfffff000, 0, 0x100000, 0x1000), address=2), 0x100000),
+    'power-last-parent-byte': power_case(bus(syscon(0x10, 4), (0, 0xffffffff, 0xfffff000, 0x1000)),
+                                         0xfffffffffffff010),
+    'power-first-match': power_case(bus(syscon(4), (0, 0, 0x1000, 8, 0, 0, 0x2000, 8)), 0x1004),
+    'power-address-only': power_case(bus(syscon(0xffffffff, 0x100), (0xfffffffe, 0, 0x1000, 8)), 0x1001),
+    'power-window-past-top': power_case(bus(syscon(4), (0, 0xffffffff, 0xfffffff0, 0x100)), 0xfffffffffffffff4),
+    'power-identity-unused-widths': power_case(bus(syscon(0x4000), (), size=3), 0x4000, address=3),
+    'power-narrow-identity': power_case(bus(syscon(1, 4), (), address=2), 0x100000004, address=1),
+})
+
+
 BOARDS = {
     'aarch64': ('aarch64-elf', 'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'cortex-a57', '-m', '512M'],
                 'psci=hvc poweroff=none reboot=none gpio=none guts=none'),
@@ -141,9 +289,9 @@ BOARDS = {
              'psci=none poweroff=0x100000:0x5555:0xffffffff:4 reboot=0x100000:0x7777:0xffffffff:4 gpio=none guts=none'),
     'loongarch64': ('loongarch64-elf', 'qemu-system-loongarch64', ['-M', 'virt', '-m', '2G'],
                     'psci=none poweroff=0x100e001c:0x34:0xffffffff:1 reboot=0x100e001e:0x42:0xffffffff:1 gpio=none '
-                    'guts=none'),
+                    'guts=none ls7a=0x100d0100'),
     'ppc': ('powerpc-eabi', 'qemu-system-ppc', ['-M', 'ppce500', '-cpu', 'e500v2', '-m', '512M'],
-            'psci=none poweroff=none reboot=none gpio=0xfe00ff000:0:0 guts=0xfe00e0000'),
+            'psci=none poweroff=none reboot=none gpio=0xfe00ff000:0:0 guts=0xfe00e0000 ds1338=0xe0003000'),
 }
 
 
@@ -161,6 +309,7 @@ def main():
                         *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
                         '-I', str(ROOT / 'include'), str(ROOT / 'tests/host/fdt_power_tests.cpp'),
                         str(ROOT / 'src/boot/fdt.cpp'), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
         files, expected = [], {}
         for case, (tree, want) in CASES.items():
             path = work / f'{case}.dtb'
@@ -190,7 +339,7 @@ def main():
         if failures:
             raise SystemExit('FAIL\n' + '\n'.join(failures))
     boards = f', {len(BOARDS)} QEMU board trees' if args.toolchain_root else ''
-    print(f'PASS hosted FDT power controls: {len(CASES)} synthetic trees{boards}; no register written')
+    print(f'PASS hosted FDT power controls and clocks: {len(CASES)} synthetic trees{boards}; no register written')
 
 
 if __name__ == '__main__':

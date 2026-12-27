@@ -76,13 +76,13 @@ template <RtcReadBus Bus>
         const auto calendar = bus.read(0x2c) & ~u32{15};
         const auto checked_year = bus.read(0x30);
         const auto checked_calendar = bus.read(0x2c) & ~u32{15};
-        if (year != checked_year || calendar != checked_calendar)
-        {
-            continue;
-        }
         if (!running(bus.read(0x40)))
         {
             return Status::io_error("LS7A TOY oscillator stopped during read");
+        }
+        if (year != checked_year || calendar != checked_calendar)
+        {
+            continue;
         }
         if (year > 8099)
         {

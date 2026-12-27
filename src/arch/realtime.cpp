@@ -4,6 +4,10 @@
 #include "ok/smp/lock.hpp"
 #include "ok/time/rtc.hpp"
 
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+#include "platform_rtc.hpp"
+#endif
+
 #if defined(OK_ARCH_TARGET_PPC)
 #include "ppc/rtc.hpp"
 #endif
@@ -19,6 +23,10 @@ namespace
 time::RealtimeClock clock{};
 constinit smp::RankedSpinLock<smp::LockRank::realtime_clock> realtime_lock{};
 using RealtimeGuard = smp::RankedSpinLock<smp::LockRank::realtime_clock>::Guard;
+
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+constinit uptr rtc_base{};
+#endif
 
 #if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32) || defined(OK_ARCH_TARGET_RV32)                   \
     || defined(OK_ARCH_TARGET_RV64) || defined(OK_ARCH_TARGET_LOONGARCH64)
@@ -60,8 +68,7 @@ struct DeviceBus
 #if defined(OK_ARCH_TARGET_PPC)
 struct MpcI2c
 {
-    // boot.S maps the CCSR window at 0xe0000000. Registers are byte-wide.
-    static constexpr uptr base = 0xe0003000;
+    uptr base;
 
     u8 read(u32 offset)
     {
@@ -107,6 +114,13 @@ struct CmosBus
 
 } // namespace
 
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+void install_fdt_clock(uptr base) noexcept
+{
+    rtc_base = base;
+}
+#endif
+
 void install_cmos_clock([[maybe_unused]] CmosClock found) noexcept
 {
 #ifdef OK_ARCH_CMOS_CLOCK
@@ -123,7 +137,11 @@ Result<time::EpochReading> read_epoch_source()
     DeviceBus bus{0x00101000};
     return time::read_goldfish(bus);
 #elif defined(OK_ARCH_TARGET_LOONGARCH64)
-    DeviceBus bus{0x100d0100};
+    if (!rtc_base)
+    {
+        return Status::unsupported("no LS7A clock in device tree");
+    }
+    DeviceBus bus{rtc_base};
     return time::read_ls7a(bus);
 #elif defined(OK_ARCH_CMOS_CLOCK)
     if (!cmos_clock.present)
@@ -133,7 +151,11 @@ Result<time::EpochReading> read_epoch_source()
     CmosBus bus{};
     return time::read_mc146818(bus, cmos_clock.century_index);
 #elif defined(OK_ARCH_TARGET_PPC)
-    MpcI2c bus{};
+    if (!rtc_base)
+    {
+        return Status::unsupported("no ppce500 clock in device tree");
+    }
+    MpcI2c bus{rtc_base};
     return ppc::read_ds1338(bus);
 #else
 #error "An epoch capability decision is required for every retained profile"
