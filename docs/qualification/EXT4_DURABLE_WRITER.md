@@ -201,8 +201,8 @@ directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last
 FLUSH. A read-only durable mount and the non-journalled writer refuse it with
 EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
-never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
-held and then refuses writes. If shutdown gives up mapped data for lack of
+never turned into persistent-storage admission). `freeze_clean()` does the same once no root lease or
+detached inode reference remains and then refuses writes. If shutdown gives up mapped data for lack of
 space or an unsupported write, ext4 flushes `needs_recovery` before the
 pages are dropped. The shutdown seal leaves that flag set
 ([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
@@ -281,8 +281,9 @@ Kept separate; none of them is physical power loss on hardware.
     forced commit; `e2fsck -fn` clean afterwards. With one free block, a
     fifth disjoint extent fails with `no_space` when tree growth needs
     another block. The data block remains available for reuse.
-  - Clean seal: `freeze_clean()` refused while a root reference is held, then a
-    clean volume (journal start 0, no needs_recovery) and refused writes.
+  - A root reference or an open unlinked inode prevents `freeze_clean()`.
+    After last close the journal is empty, the recovery marker is clear
+    and the sealed mount refuses writes.
   - Age (D12): through the housekeeping hook, an idle batch stays staged
     before 5 s and commits after; an overwrite with nothing staged goes home;
     a failing hook is reported once and dropped.

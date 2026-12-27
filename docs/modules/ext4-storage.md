@@ -436,6 +436,9 @@ example after space is freed and write-back succeeds.
 
 Detach and freeze_clean refuse live mappings, pins and unwritten pages
 while the system runs. The caller can free space and try again.
+Before closing root admission, the clean seal drains ready orphans and
+returns busy if an unlinked file still has a reference. Last close can
+then reclaim the inode before the caller retries the seal.
 
 After userland retires, shutdown first releases unlinked files with no
 other references so their blocks can satisfy the final retry. It gives

@@ -1204,7 +1204,18 @@ Status Ext4FileSystem::freeze_clean()
             {
                 return sync_active();
             }
-            const auto admission = root_retention_.begin_drain();
+            if (auto status = drain_detached(); !status)
+            {
+                return status;
+            }
+            bool held{};
+            {
+                smp::ScopedSpinLock guard(identity_lock_);
+                held = detached_ != 0;
+            }
+            // Last close still needs writable admission. Leave root leases retryable.
+            const auto admission =
+                held ? Status::busy("ext4 detached inode still held") : root_retention_.begin_drain();
             auto barrier = sync_active();
             if (barrier && admission && report_.data_lost)
             {

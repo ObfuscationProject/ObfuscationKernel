@@ -2774,6 +2774,16 @@ int main(int argc, char** argv)
         }
         CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
         CHECK_OK(reference.value().release());
+        auto orphan = make(*root, "open");
+        CHECK_OK(orphan->write(0, bytes(pattern(4096, 29))));
+        CHECK_OK(root->remove("open", false));
+        CHECK_OK(orphan->truncate(100));
+        CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
+        CHECK(!filesystem.durable_report().frozen);
+        auto retry = filesystem.retain_root();
+        CHECK(retry && retry.value().release());
+        CHECK_OK(orphan.node->release());
+        orphan.node = nullptr;
         CHECK_OK(filesystem.freeze_clean());
         const auto report = filesystem.durable_report();
         CHECK(report.frozen && !report.staged_blocks && !report.dirty_pages);
