@@ -55,7 +55,7 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
-| 16 | `ofd_position` | B | per description | Offset and flags across one offset-dependent I/O with its provider call |
+| 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
@@ -125,6 +125,20 @@ recheck readiness. Dispatch drops both gates before sleeping. The owner
 checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
+
+**Signal interruption.** Under the waiter's `task` lock, `signal_wait`
+checks the ticket and either wins, observes a completed matching ticket,
+or rejects a stale ticket. A competing completion keeps its wake source
+and queues the thread only once. A signal path that already published
+EINTR or restart state finishes retiring its continuation. A path that
+claims first leaves a competing result to the waiter. User copies and
+signal frame publication stay outside the task lock.
+
+**File locks.** A record grant checks the pinned description under `files`
+and holds it through the `ofd_table` update. The runtime keeps the pin
+across waits. Whole-file locks use the pinned description directly.
+Status flags use one atomic word, so a pipe caller takes no position
+lock into wait registration.
 
 **File writes.** The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and

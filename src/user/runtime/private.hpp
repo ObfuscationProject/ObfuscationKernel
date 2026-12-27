@@ -781,6 +781,26 @@ using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::fu
 extern FutexBucketTable futex_buckets;
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
 
+// One per thread slot. A ready wake retries the saved request, never the guest registers.
+struct LockWait
+{
+    sched::WaitTicket ticket{};
+    sched::RecordLock request{};
+    i32 fd{};
+    u16 description{sched::invalid_description};
+    u32 flock{};
+};
+
+extern std::array<LockWait, sched::max_thread_slots> lock_waits;
+void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
+void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid);
+std::optional<i64> resume_lock(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
+
 // A blocking read owns the original request and open description. A
 // descriptor number is only a name in a mutable shared table, not ownership.
 struct PipeReadWait
@@ -1136,7 +1156,6 @@ i64 begin_pipe_read(
 );
 
 // Signal policy uses the ordinary serialized native signal service.
-void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
 // The SIGPIPE a free call owes its own thread (queue_pipe_sigpipe), per CPU;
 // the step takes it once the call returned and queues it under the lock.
 inline constinit std::array<std::atomic<u32>, smp::max_cpus> free_sigpipes{};
@@ -1975,7 +1994,6 @@ Status private_exit_commit(
     const PrivateChildExit::Adoption& adoption
 );
 #endif
-void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
 // Completes one queued futex wait as a WAKE would (the peer fixture's
 // control completion); its owner produces the result when it resumes.
 bool wake_futex_object(Kernel& kernel, memory::ObjectHandle object);
@@ -2012,7 +2030,7 @@ FutexInterrupt interrupt_futex_wait(Kernel& kernel, FutexWait& wait, Publish&& p
     auto outcome = FutexInterrupt::completed;
     if (wait.timeout.armed())
     {
-        if (kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+        if (kernel.scheduler().signal_wait(wait.ticket) == sched::SchedulerState::WaitClaim::won)
         {
             outcome = std::forward<Publish>(publish)() ? FutexInterrupt::interrupted : FutexInterrupt::failed;
         }
@@ -2020,7 +2038,7 @@ FutexInterrupt interrupt_futex_wait(Kernel& kernel, FutexWait& wait, Publish&& p
     else if (kernel.scheduler().wait_pending(wait.ticket))
     {
         outcome = std::forward<Publish>(publish)()
-                          && kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted)
+                          && kernel.scheduler().signal_wait(wait.ticket) != sched::SchedulerState::WaitClaim::stale
                       ? FutexInterrupt::interrupted
                       : FutexInterrupt::failed;
     }

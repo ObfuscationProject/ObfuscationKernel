@@ -16,11 +16,12 @@
 namespace ok::sched
 {
 
-bool SchedulerState::claims_reserved_slots() const
+u32 SchedulerState::caller_uid() const
 {
     const auto& current = cpu_slots_[smp::current_cpu()];
-    return !current.occupied() || !current.process
-           || user::is_system_uid(current.process->credential_word(ProcessControlBlock::CredentialWord::euid));
+    return current.occupied() && current.process
+               ? current.process->credential_word(ProcessControlBlock::CredentialWord::euid)
+               : user::root_uid;
 }
 
 SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
@@ -599,13 +600,33 @@ Status SchedulerState::release_description(u16 id)
     return result;
 }
 
-Status SchedulerState::record_lock(RecordLock& request, bool query, bool park)
+Status SchedulerState::record_lock(
+    RecordLock& request,
+    bool query,
+    bool park,
+    ProcessResources* files,
+    i32 fd,
+    u16 description
+)
 {
     OwedWakeBatch owed{owed_wakes_};
     const auto channel = record_wait_key(request.key);
     constexpr auto reason = ThreadWaitReason::device_read;
     {
+        // Close and dup2 must not detach the name between validation and grant.
+        std::optional<FilesGuard> guard;
+        if (files)
+        {
+            guard.emplace(files->files_lock.lock());
+            const auto* slot = files->files.entry(fd);
+            if (!slot || !slot->used || slot->description != description)
+            {
+                return Status::bad_descriptor("record lock descriptor changed");
+            }
+        }
         const OfdGuard table(ofd_table_);
+        u32 uid{};
+        const auto capacity = claimable(RecordLocks::limit, RecordLocks::reserved, &uid);
         if (request.type != 2)
         {
             const auto conflict = record_locks_.conflict(request);
@@ -623,15 +644,16 @@ Status SchedulerState::record_lock(RecordLock& request, bool query, bool park)
                         return Status::busy("record lock deadlock");
                     }
                     RecordLocks::Wait* slot = nullptr;
-                    for (auto& entry : record_locks_.waits)
+                    usize charged{};
+                    for (auto& entry : std::span{record_locks_.waits}.first(capacity))
                     {
-                        if (!entry.request.owner)
+                        if (!entry.request.owner && !slot)
                         {
                             slot = &entry;
-                            break;
                         }
+                        charged += entry.request.owner && entry.request.uid == uid;
                     }
-                    if (!slot)
+                    if (!slot || (uid && charged >= locks_per_uid))
                     {
                         return Status::no_memory("record wait table full");
                     }
@@ -641,12 +663,13 @@ Status SchedulerState::record_lock(RecordLock& request, bool query, bool park)
                         return ticket.status();
                     }
                     *slot = {ticket.value(), request};
+                    slot->request.uid = uid;
                 }
                 return Status::would_block("conflicting record lock");
             }
         }
         owed.owe(static_cast<u8>(reason), channel);
-        if (!record_locks_.replace(request))
+        if (!record_locks_.replace(request, capacity, uid))
         {
             return Status::no_memory("record lock table full");
         }

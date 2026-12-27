@@ -18,6 +18,10 @@ search permissions, umask, and inherited setgid group. Connect checks resolver
 search permissions and write permission on the socket node. Unsupported provider
 socket creation is rejected before any provider create callback.
 
+Pathname bind reserves the endpoint under `ofd_table` before creating the
+node. A competing bind, autobind or connect cannot use the reserved
+endpoint. Failure releases the reservation.
+
 The scheduler binding owns a move-only token that retains the socket node and
 pins its mount attachment. It does not repurpose the transport open description's
 node field. Unlink removes the name while existing connected streams continue;
@@ -43,10 +47,12 @@ system services. An ordinary user's programs therefore get `ENFILE` while the
 greeter can still connect to sessiond. The reserve is shared by all programs of
 uid 0, an administrator's session included. After a refusal the next process
 exit prints `OK_NATIVE_OPEN_TABLES` with each table's used/peak/refused counts.
-Each connection
-creates a canonical server open description before accept. The listening queue
-owns that child, so the client may send payload and SCM_RIGHTS before accept and
-then close its endpoint. Existing rights ownership and graph collection include
+Each connection creates a canonical server open description before accept.
+After allocation, connect rechecks the listener generation and its live
+description under `ofd_table` before inheriting options or queuing the
+child. A retired listener yields ECONNREFUSED even if its description
+slot has been reused. The listening queue owns that child, so the client
+may send payload and SCM_RIGHTS before accept and then close its endpoint. Existing rights ownership and graph collection include
 listener-to-child queue edges and child-to-queued-rights edges. Listener teardown
 removes those classifications before callbacks and releases pending payload and
 rights. Repeated queue and rights cycles must return ownership to baseline.
@@ -78,7 +84,14 @@ stops at a change of sender. Short control buffers set MSG_CTRUNC.
 SHUT_WR stops sends with EPIPE and gives the peer EOF after queued data.
 SHUT_RD does the same in the reverse direction. SHUT_RDWR closes both
 directions. The calls wake parked readers and writers and preserve queued
-rights and endpoint references until consumption or close.
+rights and endpoint references until consumption or close. A listener with
+read shutdown drains its queue, then accept returns EINVAL. Committing
+the last prepared child wakes other acceptors to observe that result.
+Poll reports read shutdown as readable and full shutdown as hangup.
+A Linux stream with a closed send direction reports writable even with
+a full buffer, since a send can return EPIPE immediately. Nonempty Linux
+sends that return EPIPE generate SIGPIPE unless MSG_NOSIGNAL is set.
+This includes flagged sendto and sendmsg.
 
 The marshaller retains the original canonical open description before copied
 input or output and rechecks the PID and descriptor installation after callbacks.

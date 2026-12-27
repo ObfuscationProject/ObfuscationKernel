@@ -372,8 +372,10 @@ its own lock ([locking](locking.md)); among them:
 - **Description position lock.** Each open description has an
   `ofd_position` lock, held across every offset-dependent read, write, seek
   and directory read together with its provider call, and around
-  `F_GETFL`/`F_SETFL`. File reads and writes, including vectored calls,
-  hold it across 4 KiB chunks and the copies between them. Each read
+  `F_SETFL` for append changes. All status flag readers and writers use
+  the atomic word in `DescriptionFlags`. File reads and writes, including
+  vectored calls, hold the position lock across 4 KiB chunks and the
+  copies between them. Each read
   advances the offset only after copying out the entire chunk. The
   transfer uses the original pin even if another thread replaces the fd.
   No path holds two position locks.

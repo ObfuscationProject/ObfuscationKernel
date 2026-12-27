@@ -371,7 +371,9 @@ Status SchedulerState::flock(u64 key, u16 owner, u32 operation, bool park)
         }
         // Owed before any change a waiter could observe (spec 4.10).
         owed.owe(static_cast<u8>(desktop_wait), flock_wait_key(key));
-        status = desktop_objects_.flock(key, owner, operation, released);
+        u32 uid{};
+        const auto capacity = claimable(max_flock_entries, system_flock_entries, &uid);
+        status = desktop_objects_.flock(key, owner, operation, released, capacity, uid);
         if (status.code() == StatusCode::would_block && park)
         {
             if (auto ticket = register_current_wait(desktop_wait, flock_wait_key(key)); !ticket)

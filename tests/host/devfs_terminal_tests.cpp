@@ -208,6 +208,53 @@ struct Fixture
     posix::PosixService posix;
 };
 
+void shm_mount_admission()
+{
+    // A different VFS owns the selected namespace, even if it is writable.
+    for (bool root : {false, true})
+    {
+        auto provider = std::make_unique<fs::VirtualFileSystem>();
+        auto vfs = std::make_unique<fs::VirtualFileSystem>();
+        const auto path = root ? "/" : "/dev";
+        CHECK(vfs->mount(path, *provider->lookup(path)));
+        CHECK(vfs->mount_shm() && !vfs->shm_mounted());
+        CHECK(!provider->stat("/dev/shm") && !vfs->stat("/dev/shm"));
+        CHECK(vfs->detach_shm());
+        CHECK(provider->create("/dev/shm", fs::NodeType::directory));
+        CHECK(vfs->mount_shm() && vfs->shm_mounted());
+        CHECK(vfs->detach_shm() && provider->stat("/dev/shm"));
+    }
+    {
+        auto full = std::make_unique<fs::VirtualFileSystem>();
+        CHECK(full->create("/run", fs::NodeType::directory));
+        for (usize i = 1; i < fs::mount_snapshot_capacity; ++i)
+        {
+            auto mounted = full->mount_ram_owned("/run");
+            CHECK(mounted && full->detach(mounted.value()));
+        }
+        CHECK(full->mount_shm().code() == StatusCode::no_memory);
+        CHECK(!full->stat("/dev/shm"));
+    }
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    auto* root = vfs->lookup("/");
+    for (usize i = 0; root->filesystem_statistics().value().free_files > 1; ++i)
+    {
+        char name[32];
+        const auto directory = i / fs::max_child_nodes;
+        if (i % fs::max_child_nodes == 0)
+        {
+            std::snprintf(name, sizeof(name), "/d%zu", directory);
+            CHECK(vfs->create(name, fs::NodeType::directory));
+            continue;
+        }
+        std::snprintf(name, sizeof(name), "/d%zu/n%zu", directory, i % fs::max_child_nodes);
+        CHECK(vfs->create(name, fs::NodeType::directory));
+    }
+    // The mount point fits, its RAM root does not.
+    CHECK(vfs->mount_shm().code() == StatusCode::no_space);
+    CHECK(!vfs->stat("/dev/shm") && root->filesystem_statistics().value().free_files == 1);
+}
+
 bool mounted()
 {
     auto f = std::make_unique<Fixture>();
@@ -290,6 +337,7 @@ int main()
     const bool alone = unattached();
     bool strict = false;
     const bool locked = attached_listing(strict);
+    shm_mount_admission();
     const bool vfs = mounted();
     CHECK(alone && vfs);
     std::printf(

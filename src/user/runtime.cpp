@@ -386,9 +386,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         {
             return status;
         }
-        cancel_pipe_read(kernel, pid);
-        cancel_pipe_write(kernel, pid);
-        cancel_pty_waits(kernel, pid);
+        cancel_descriptor_waits(kernel, pid);
         cancel_child_wait(kernel, pid);
         retire_native_udp_receives(kernel, pid);
         const auto linux_udp_retired =
@@ -796,6 +794,10 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     };
     members(poll_waits);
     members(futex_waits);
+    for (const auto& wait : lock_waits)
+    {
+        result.wait_members += wait.description != sched::invalid_description;
+    }
     members(pipe_read_waits);
     members(pipe_write_waits);
     members(pty_waits);
@@ -1098,9 +1100,7 @@ void release_process(Kernel& kernel, u64 pid)
     {
         return;
     }
-    cancel_pipe_read(kernel, pid);
-    cancel_pipe_write(kernel, pid);
-    cancel_pty_waits(kernel, pid);
+    cancel_descriptor_waits(kernel, pid);
     cancel_child_wait(kernel, pid);
     retire_native_udp_receives(kernel, pid);
     const auto linux_udp_retired = retire_linux_udp_receives(kernel, pid, {}, LinuxUdpReceiveRetirement::process_exit);

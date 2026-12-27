@@ -81,22 +81,32 @@ void test_identity_rearm_and_completion_order()
     CHECK(thread->wait_key == 0 && !thread->wait_registration.pending(ticket));
     CHECK(!f.scheduler.complete_wait(ticket, WaitCompletion::timeout));
     CHECK(!f.scheduler.complete_wait(ticket, WaitCompletion::cancelled));
+    using Claim = SchedulerState::WaitClaim;
+    CHECK(f.scheduler.signal_wait(ticket) == Claim::completed);
+    CHECK(thread->wait_registration.completion() == WaitCompletion::ready);
     auto previous = ticket;
     for (usize iteration = 0; iteration < 64; ++iteration)
     {
         const auto next = f.wait(owner);
         CHECK(next.generation > previous.generation);
+        CHECK(f.scheduler.signal_wait(previous) == Claim::stale);
         CHECK(!f.scheduler.complete_wait(previous, WaitCompletion::ready));
         CHECK(!f.scheduler.complete_wait(previous, WaitCompletion::timeout));
         const auto first = iteration % 2 ? WaitCompletion::timeout : WaitCompletion::ready;
         const auto second = iteration % 2 ? WaitCompletion::ready : WaitCompletion::timeout;
         CHECK(f.scheduler.complete_wait(next, first));
         CHECK(!f.scheduler.complete_wait(next, second));
+        CHECK(f.scheduler.signal_wait(next) == Claim::completed);
+        CHECK(thread->wait_registration.completion() == first);
         previous = next;
     }
+    const auto interrupted = f.wait(owner, ThreadWaitReason::device_read);
+    CHECK(f.scheduler.signal_wait(interrupted) == Claim::won);
+    CHECK(!f.scheduler.complete_wait(interrupted, WaitCompletion::ready));
     const auto cancelled = f.wait(owner);
     CHECK(f.scheduler.complete_wait(cancelled, WaitCompletion::cancelled));
     CHECK(!f.scheduler.complete_wait(cancelled, WaitCompletion::ready));
+    CHECK(f.scheduler.signal_wait(cancelled) == Claim::completed);
     const auto administrative = f.wait(owner);
     CHECK(f.scheduler.set_runnable(owner));
     CHECK(!f.scheduler.complete_wait(administrative, WaitCompletion::timeout));
@@ -272,6 +282,90 @@ void test_child_exit_wake()
     CHECK(result && result.value() == 23);
     CHECK(!f.scheduler.find(child.value()));
     CHECK(!f.scheduler.complete_wait(ticket, WaitCompletion::ready));
+}
+
+void test_lock_admission()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto owner = f.create();
+    CHECK(s.activate(owner));
+    auto& resources = s.find(owner)->resources();
+    constexpr usize ordinary = RecordLocks::limit - RecordLocks::reserved;
+    constexpr usize flocks = max_flock_entries - system_flock_entries;
+    auto account = [&](ProcessId pid, u32 uid) { CHECK(s.set_credentials(pid, {.uid = uid, .euid = uid})); };
+    std::array<u16, flocks + 1> ids{};
+    for (usize n = 0; n < ids.size(); ++n)
+    {
+        auto id = s.allocate_description({.readable = true});
+        CHECK(id && s.install_descriptor(resources, static_cast<i32>(n + 3), id.value()));
+        ids[n] = id.value();
+    }
+    for (usize n = 0; n < ordinary; ++n)
+    {
+        const auto uid = static_cast<u32>(1000 + n / locks_per_uid);
+        account(owner, uid);
+        const auto first = static_cast<i64>(4 * n);
+        RecordLock request{1, owner, &resources, first, first + 2, 1};
+        CHECK(s.record_lock(request, false, false));
+        if (n < flocks)
+        {
+            CHECK(s.flock(n + 1, ids[n], 2, false));
+        }
+        if (n + 1 == locks_per_uid)
+        {
+            CHECK(s.flock(n + 2, ids[n + 1], 2, false).code() == StatusCode::no_memory);
+            RecordLock split{1, owner, &resources, 1, 1, 2};
+            CHECK(s.record_lock(split, false, false).code() == StatusCode::no_memory);
+        }
+    }
+    account(owner, 2000);
+    RecordLock extra{2, owner, &resources, 0, 1, 1};
+    CHECK(s.record_lock(extra, false, false).code() == StatusCode::no_memory);
+    CHECK(s.flock(100, ids.back(), 2, false).code() == StatusCode::no_memory);
+    account(owner, 72);
+    CHECK(s.record_lock(extra, false, false));
+    CHECK(s.flock(100, ids.back(), 2, false));
+    account(owner, 1000);
+    CHECK(s.flock(1, ids[0], 1, false));
+    CHECK(s.flock(1, ids[0], 8, false));
+    RecordLock shrink{1, owner, &resources, 0, 6, 2};
+    CHECK(s.record_lock(shrink, false, false));
+
+    // Different processes with the same UID share the wait budget.
+    auto park = [&](ProcessId pid)
+    {
+        CHECK(s.activate(pid));
+        RecordLock request{2, pid, &s.find(pid)->resources(), 0, 1, 1};
+        return s.record_lock(request, false, true).code();
+    };
+    for (usize n = 0; n < ordinary; n += max_threads_per_process)
+    {
+        const auto pid = f.create();
+        account(pid, static_cast<u32>(1000 + n / locks_per_uid));
+        for (usize i = 1; i < max_threads_per_process; ++i)
+        {
+            CHECK(s.create_thread(pid, f.context));
+        }
+        for (usize i = 0; i < max_threads_per_process; ++i)
+        {
+            CHECK(park(pid) == StatusCode::would_block);
+        }
+        if (n + max_threads_per_process == locks_per_uid)
+        {
+            const auto another = f.create();
+            account(another, 1000);
+            CHECK(park(another) == StatusCode::no_memory);
+        }
+    }
+    const auto last = f.create();
+    account(last, 2000);
+    CHECK(park(last) == StatusCode::no_memory);
+    account(last, 72);
+    CHECK(park(last) == StatusCode::would_block);
+    extra.type = 2;
+    CHECK(s.record_lock(extra, false, false));
+    CHECK(s.drain_all_resources());
 }
 
 void test_finite_wait_capacity()
@@ -545,10 +639,12 @@ void test_queue_path_two_cpus()
 }
 
 // Exec from a sibling while the leader is parked, or after it exited: the
-// leader carries the new image but is on no CPU, so exec itself queues it.
+// leader takes the worker's CPU slot, including the running slice.
 void test_queue_path_exec_from_sibling()
 {
     QueueFixture f;
+    static u64 clock = 1;
+    f.scheduler.set_accounting_clock([]() noexcept { return clock; });
     const auto user = arch::configured_arch_operations().make_user_context({0x40'0000, 0x80'0000});
     const auto repairs = smp::check_total(smp::KernelCheck::audit_repairs);
     for (const bool leader_exited : {false, true})
@@ -565,6 +661,7 @@ void test_queue_path_exec_from_sibling()
         );
         CHECK(sibling);
         f.run(pid);
+        clock += 17;
         if (leader_exited)
         {
             CHECK(f.scheduler.exit_thread(pid, pid, 0));
@@ -576,7 +673,20 @@ void test_queue_path_exec_from_sibling()
         }
         CHECK(f.thread(pid).on_cpu == no_cpu && f.thread(pid).queued_cpu == no_cpu);
         f.run(pid, sibling.value());
+        auto& process = *f.scheduler.find(pid);
+        f.scheduler.account_user_mode(true);
+        clock += 45;
+        f.scheduler.account_user_mode(false);
+        clock += 52;
+        f.scheduler.put_prev(0);
+        f.run(pid, sibling.value());
+        clock += 40;
+        const auto before = f.scheduler.process_cpu_ns(process);
+        CHECK(before == 154);
         CHECK(f.scheduler.replace_image(pid, user, {}));
+        const auto usage = f.scheduler.cpu_usage(process, 1);
+        CHECK(usage.user == 45 && usage.system == 92);
+        CHECK(f.scheduler.process_cpu_ns(process) == before);
         // The leader takes the caller's CPU slot; the step's put_prev queues
         // it, so no lock-free pick elsewhere starts it while exec finishes.
         CHECK(f.scheduler.find(pid)->record_count() == 1 && f.scheduler.cpu_slot(0).occupied());
@@ -590,6 +700,8 @@ void test_queue_path_exec_from_sibling()
         // The loader's install gives the new image its native context.
         f.thread(pid).native_active = true;
         f.run(pid);
+        CHECK(f.scheduler.process_cpu_ns(process) == before);
+        CHECK(f.scheduler.cpu_usage(process, 1).system == 92);
         f.scheduler.put_prev(0);
         CHECK(f.scheduler.exit_process(pid, 0) && f.scheduler.reap_process(pid));
     }
@@ -597,8 +709,27 @@ void test_queue_path_exec_from_sibling()
     CHECK(smp::check_total(smp::KernelCheck::audit_repairs) == repairs);
 }
 
+void test_exiting_slice()
+{
+    Fixture f;
+    static u64 now = 10;
+    f.scheduler.set_accounting_clock([]() noexcept { return now; });
+    const auto pid = f.create();
+    CHECK(f.scheduler.activate(pid));
+    auto& process = *f.scheduler.find(pid);
+    now = 100;
+    CHECK(f.scheduler.process_cpu_ns(process) == 90);
+    // Between exit_thread's task unlock and vacate_cpu_slot.
+    process.leader().slot_state = ThreadSlotState::exited;
+    CHECK(f.scheduler.process_cpu_ns(process) == 90);
+    f.scheduler.put_prev(0);
+    CHECK(f.scheduler.process_cpu_ns(process) == 90);
+}
+
 int main()
 {
+    test_exiting_slice();
+    test_lock_admission();
     test_queue_path_transitions();
     test_queue_path_two_cpus();
     test_queue_path_exec_from_sibling();

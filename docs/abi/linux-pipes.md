@@ -29,7 +29,9 @@ of two from 4096 through 65536. A shrink below occupancy fails with
 at most PIPE_BUF (4096) reserves space for the whole request before
 publishing any byte. Larger writes can commit a prefix. FIONREAD copies
 the unread byte count to a target int. FIONBIO changes O_NONBLOCK on
-the open description, including its duplicates.
+the open description, including its duplicates and inherited descriptors.
+It updates only that bit in the shared atomic status word. F_GETFL decodes
+one snapshot, and pipe I/O checks the same word before parking.
 
 Both ends report the same FIFO inode, mode 0600 and creator UID/GID.
 The Linux adapter encodes this metadata through statx and the existing

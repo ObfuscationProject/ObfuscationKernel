@@ -188,6 +188,23 @@ Splits and replacements commit together under `ofd_table`. Closing any
 descriptor for that file releases the process's record locks, including on
 dup replacement, exec close and exit. Fork does not copy record locks.
 
-Both blocking lock calls use the descriptor wait restart binding for EINTR
-and SA_RESTART. The guest must exercise handler delivery and retry. See
+Both blocking calls retain the original open description in one per-thread
+continuation. A wake retries the saved operation. F_SETLKW uses the original
+absolute range even if the guest changes its request, file position or size.
+The descriptor must still name the pinned description at grant or the call
+returns EBADF. Flock stays with the pinned description across replacement.
+A UNIX socket keeps its lock identity across connect. Interruption, exec
+and exit drop the continuation. A caught signal uses the descriptor restart
+binding for EINTR or a new syscall under SA_RESTART.
+
+The last 32 ranges, 32 record waits and 16 flock slots are reserved for
+system accounts (effective UID below 1000) and the kernel. Each ordinary
+effective UID can hold up to 32 entries in each table across processes.
+Only growth requires space. A split that would exceed a limit fails with
+ENOLCK and preserves the original range.
+
+On MIPS O32, legacy fcntl locks copy all 36 bytes, preserving the system ID
+and padding on F_GETLK. The wide commands have their own layout.
+
+The guest must exercise handler delivery and retry. See
 [UNIX streams](../abi/linux-unix-pathname.md) for socket options and shutdown.

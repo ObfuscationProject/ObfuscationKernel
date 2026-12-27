@@ -1677,9 +1677,7 @@ struct ExecRetirement
     void consume(Kernel& kernel, sched::ProcessControlBlock& process)
     {
         syscall_origins.revoke_process(process.pid());
-        cancel_pipe_read(kernel, process.pid());
-        cancel_pipe_write(kernel, process.pid());
-        cancel_pty_waits(kernel, process.pid());
+        cancel_descriptor_waits(kernel, process.pid());
         cancel_child_wait(kernel, process.pid());
         // Scheduler collapse is committed, but the process still owns its old
         // VM. No user can observe this boundary until all retirement is done.

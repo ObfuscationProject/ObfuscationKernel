@@ -52,6 +52,12 @@ SchedulerState::UnixEndpoint* SchedulerState::unix_endpoint(u16 description)
 
 bool SchedulerState::is_unix_socket(u16 description) const
 {
+    const OfdGuard table(ofd_table_);
+    return unix_socket_locked(description);
+}
+
+bool SchedulerState::unix_socket_locked(u16 description) const
+{
     const auto* open = open_description(description);
     if (!open || !open->references || !open->readable || !open->writable || open->node || open->native_udp_handle
         || open->native_tcp_handle || open->native_shared_file || open->desktop || open->console || open->input_console)
@@ -169,7 +175,7 @@ Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool
 Status SchedulerState::validate_unix_bind(u16 description) const
 {
     const auto* endpoint = unix_endpoint(description);
-    if (!is_unix_socket(description) || !endpoint)
+    if (!unix_socket_locked(description) || !endpoint)
     {
         return Status::bad_descriptor("bind requires a pathname UNIX socket");
     }
@@ -178,17 +184,42 @@ Status SchedulerState::validate_unix_bind(u16 description) const
                : Status::invalid_argument("UNIX socket is already bound or connected");
 }
 
-Status SchedulerState::bind_unix_socket(u16 description, fs::SocketPathReference&& binding, std::string_view name)
+Status SchedulerState::reserve_unix_bind(u16 description, std::string_view name)
 {
+    if (name.size() > 108)
+    {
+        return Status::overflow("UNIX socket name too long");
+    }
+    const OfdGuard table(ofd_table_);
     if (auto status = validate_unix_bind(description); !status)
     {
         return status;
     }
+    unix_endpoint(description)->state = UnixEndpointState::binding;
+    return {};
+}
+
+void SchedulerState::cancel_unix_bind(u16 description)
+{
+    const OfdGuard table(ofd_table_);
+    if (auto* endpoint = unix_endpoint(description); endpoint && endpoint->state == UnixEndpointState::binding)
+    {
+        endpoint->state = UnixEndpointState::unbound;
+    }
+}
+
+Status SchedulerState::bind_unix_socket(u16 description, fs::SocketPathReference&& binding, std::string_view name)
+{
     if (!binding.valid())
     {
         return Status::invalid_argument("UNIX bind has no retained socket identity");
     }
     const OfdGuard table(ofd_table_);
+    auto* endpoint = unix_endpoint(description);
+    if (!endpoint || endpoint->state != UnixEndpointState::binding)
+    {
+        return Status::invalid_argument("UNIX pathname bind has no reservation");
+    }
     for (const auto& existing : unix_endpoints_)
     {
         if (existing.used && existing.binding && existing.binding->same_identity(binding))
@@ -196,7 +227,6 @@ Status SchedulerState::bind_unix_socket(u16 description, fs::SocketPathReference
             return Status::already_exists("socket node already has a live UNIX endpoint");
         }
     }
-    auto* endpoint = unix_endpoint(description);
     if (auto status = endpoint->local_name.assign(name); !status)
     {
         return status;
@@ -275,7 +305,7 @@ Status SchedulerState::bind_unix_abstract(u16 description, std::string_view name
 Result<UnixName> SchedulerState::unix_name(u16 description, bool peer) const
 {
     const OfdGuard table(ofd_table_);
-    if (!is_unix_socket(description))
+    if (!unix_socket_locked(description))
     {
         return Status::bad_descriptor("invalid UNIX socket");
     }
@@ -299,7 +329,7 @@ Result<UnixOptions> SchedulerState::unix_options(
 )
 {
     const OfdGuard table(ofd_table_);
-    if (!is_unix_socket(description))
+    if (!unix_socket_locked(description))
     {
         return Status::bad_descriptor("invalid UNIX socket");
     }
@@ -330,7 +360,7 @@ Status SchedulerState::shutdown_unix(u16 description, u32 how)
     bool listener = false;
     {
         const OfdGuard table(ofd_table_);
-        if (!is_unix_socket(description))
+        if (!unix_socket_locked(description))
         {
             return Status::bad_descriptor("invalid UNIX socket");
         }
@@ -338,7 +368,7 @@ Status SchedulerState::shutdown_unix(u16 description, u32 how)
         const auto mask = how + 1;
         open->shutdown_mask |= mask;
         const auto* endpoint = unix_endpoint(description);
-        listener = endpoint && endpoint->state == UnixEndpointState::listening && (mask & 1);
+        listener = endpoint && endpoint->state == UnixEndpointState::listening && (open->shutdown_mask & 1);
         if (listener)
         {
             owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), unix_listener_wait_key(description));
@@ -379,7 +409,7 @@ Status SchedulerState::listen_unix_socket(u16 description, usize backlog, UnixPe
 {
     const OfdGuard table(ofd_table_);
     auto* endpoint = unix_endpoint(description);
-    if (!is_unix_socket(description) || !endpoint)
+    if (!unix_socket_locked(description) || !endpoint)
     {
         return Status::bad_descriptor("listen requires a pathname UNIX socket");
     }
@@ -411,6 +441,15 @@ std::optional<u64> SchedulerState::unix_connect_wait(u16 description) const
     return unix_connect_wait_key(endpoint->full_listener);
 }
 
+// Last close clears the description before retiring its endpoint.
+const OpenFileDescription* SchedulerState::listener_description_locked(const UnixEndpoint& queue) const
+{
+    const auto* open = open_description(queue.description);
+    return open && open->references && unix_endpoint(queue.description) == &queue && !(open->shutdown_mask & 1)
+               ? open
+               : nullptr;
+}
+
 Status SchedulerState::connect_unix_socket(
     u16 description,
     const fs::SocketPathReference& target,
@@ -435,7 +474,7 @@ Status SchedulerState::connect_unix_socket(
     {
         const OfdGuard table(ofd_table_);
         client = unix_endpoint(description);
-        if (!is_unix_socket(description) || !client)
+        if (!unix_socket_locked(description) || !client)
         {
             return Status::bad_descriptor("connect requires a pathname UNIX socket");
         }
@@ -443,9 +482,9 @@ Status SchedulerState::connect_unix_socket(
         {
             return Status::busy("UNIX socket is already connected");
         }
-        if (client->state == UnixEndpointState::listening)
+        if (client->state == UnixEndpointState::binding || client->state == UnixEndpointState::listening)
         {
-            return Status::invalid_argument("UNIX listener cannot connect");
+            return Status::invalid_argument("UNIX socket cannot connect during bind or listen");
         }
         if (!credentials.pid || credentials.pid > static_cast<u64>(__INT32_MAX__))
         {
@@ -468,13 +507,13 @@ Status SchedulerState::connect_unix_socket(
             if (endpoint.used && endpoint.state == UnixEndpointState::listening
                 && (target ? endpoint.binding && endpoint.binding->same_identity(*target)
                            : endpoint.owns_abstract && endpoint.local_name.view() == abstract)
-                && is_unix_socket(endpoint.description))
+                && listener_description_locked(endpoint))
             {
                 listener = &endpoint;
                 break;
             }
         }
-        if (!listener || (open_description(listener->description)->shutdown_mask & 1))
+        if (!listener)
         {
             return Status::not_found("socket node has no live UNIX listener");
         }
@@ -518,7 +557,7 @@ Status SchedulerState::connect_unix_socket(
         return child.status();
     }
     u16 listener_description = invalid_description;
-    bool filled = false;
+    bool filled = false, refused = false;
     OwedWakeBatch owed{owed_wakes_};
     {
         // All fallible admission has completed. Queue ownership is published with
@@ -527,9 +566,14 @@ Status SchedulerState::connect_unix_socket(
         const OfdGuard table(ofd_table_);
         auto& queue = unix_endpoints_[listener_slot];
         client = unix_endpoint(description);
-        if (!client || (client->state != UnixEndpointState::unbound && client->state != UnixEndpointState::bound)
-            || !queue.used || queue.generation != listener_generation || queue.state != UnixEndpointState::listening
-            || (open_description(queue.description)->shutdown_mask & 1))
+        const auto* listening = listener_description_locked(queue);
+        if (!queue.used || queue.generation != listener_generation || queue.state != UnixEndpointState::listening
+            || !listening)
+        {
+            refused = true;
+            listener = nullptr;
+        }
+        else if (!client || (client->state != UnixEndpointState::unbound && client->state != UnixEndpointState::bound))
         {
             listener = nullptr;
         }
@@ -560,12 +604,11 @@ Status SchedulerState::connect_unix_socket(
             server_endpoint->local_name = listener->local_name;
             server_endpoint->peer_name = client->local_name;
             auto* server_open = open_description(child.value());
-            server_open->unix_options = open_description(queue.description)->unix_options;
+            server_open->unix_options = listening->unix_options;
             server_open->references = 1;
             server_open->unix_queue_references = 1;
             count_pipe_endpoints(*server_open, +1);
-            // Owed before the queue count moves: readiness reads the count
-            // without ofd_table (OwedWakes::owe).
+            // Publish the wake before the queue count changes.
             owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), unix_listener_wait_key(listener->description));
             listener->pending[listener->pending_count++] = child.value();
             listener_description = listener->description;
@@ -576,6 +619,10 @@ Status SchedulerState::connect_unix_socket(
         discard_description(child.value());
         static_cast<void>(release_unix_endpoint(server.value()));
         undo_pipes();
+        if (refused)
+        {
+            return Status::not_found("UNIX listener retired during connect");
+        }
         if (filled)
         {
             return Status::would_block("UNIX listener backlog is full");
@@ -590,7 +637,7 @@ Status SchedulerState::connect_unix_socket(
 Result<UnixPeerCredentials> SchedulerState::unix_peer_credentials(u16 description) const
 {
     const OfdGuard table(ofd_table_);
-    if (!is_unix_socket(description))
+    if (!unix_socket_locked(description))
     {
         return Status::bad_descriptor("peer credentials require a UNIX socket");
     }
@@ -606,16 +653,22 @@ Result<UnixPeerCredentials> SchedulerState::unix_peer_credentials(u16 descriptio
     return endpoint->peer_credentials;
 }
 
-Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 description) const
+Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 description, bool linux_stream) const
 {
-    if (!is_unix_socket(description))
+    const OfdGuard table(ofd_table_);
+    if (!unix_socket_locked(description))
     {
         return Status::bad_descriptor("readiness requires a UNIX socket");
     }
     const auto* endpoint = unix_endpoint(description);
     if (endpoint && endpoint->state == UnixEndpointState::listening)
     {
-        return UnixSocketReadiness{.listening = true, .readable = endpoint->pending_count != 0};
+        const auto mask = open_description(description)->shutdown_mask;
+        return UnixSocketReadiness{
+            .listening = true,
+            .readable = endpoint->pending_count != 0 || (mask & 1),
+            .hangup = mask == 3
+        };
     }
     if (endpoint && endpoint->state != UnixEndpointState::connected)
     {
@@ -634,8 +687,11 @@ Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 descriptio
     }
     return UnixSocketReadiness{
         .readable = incoming.value().buffered || !incoming.value().writers,
-        .writable = outgoing.value().available && outgoing.value().readers,
-        .hangup = !incoming.value().writers && !outgoing.value().readers
+        .writable = outgoing.value().readers ? outgoing.value().available != 0 : linux_stream,
+        .hangup = !incoming.value().writers && !outgoing.value().readers,
+        .error = !linux_stream && !outgoing.value().readers,
+        .incoming = open->pipe,
+        .outgoing = open->unix_write_pipe
     };
 }
 
@@ -657,7 +713,7 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(
     const FilesGuard files(resources.files_lock.lock());
     const OfdGuard table(ofd_table_);
     auto* endpoint = unix_endpoint(description);
-    if (!is_unix_socket(description) || !endpoint || endpoint->state != UnixEndpointState::listening)
+    if (!unix_socket_locked(description) || !endpoint || endpoint->state != UnixEndpointState::listening)
     {
         return Status::invalid_argument("UNIX accept requires a live listener");
     }
@@ -670,7 +726,7 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(
         return Status::would_block("UNIX listener queue is empty");
     }
     // Another thread is taking the first child; its commit or cancellation
-    // wakes the listener's channel if a child remains.
+    // wakes the channel for another child or terminal shutdown.
     if (endpoint->accept_token)
     {
         return Status::would_block("UNIX listener child already has a prepared accept");
@@ -748,7 +804,7 @@ void SchedulerState::cancel_unix_accept(UnixAccept& operation)
             && endpoint->accept_token == operation.token_)
         {
             endpoint->accept_token = 0;
-            remaining = endpoint->pending_count != 0;
+            remaining = endpoint->pending_count != 0 || (open_description(listener)->shutdown_mask & 1);
         }
         --resources.unix_receive_operations;
         --active_unix_receives_;
@@ -800,7 +856,7 @@ Result<i32> SchedulerState::commit_unix_accept(UnixAccept& operation)
             }
             endpoint->pending[--endpoint->pending_count] = invalid_description;
             endpoint->accept_token = 0;
-            remaining = endpoint->pending_count != 0;
+            remaining = endpoint->pending_count != 0 || (open_description(listener)->shutdown_mask & 1);
             --open->unix_queue_references;
             --operation.resources_->unix_receive_operations;
             --active_unix_receives_;
@@ -814,7 +870,7 @@ Result<i32> SchedulerState::commit_unix_accept(UnixAccept& operation)
     operation.owner_ = nullptr;
     operation.resources_ = nullptr;
     // The queue has room for a waiting connect, and a second accept that met
-    // this one's token has its child.
+    // this one's token can see a child or the final shutdown.
     wake_waiters(ThreadWaitReason::pipe_write, unix_connect_wait_key(listener));
     if (remaining)
     {

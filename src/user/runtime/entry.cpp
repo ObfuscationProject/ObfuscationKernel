@@ -852,6 +852,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     cancel_pipe_write(kernel, entry.object);
                 }
             }
+            cancel_lock_waits(kernel, pid, calling_tid);
             cancel_pty_waits(kernel, pid, calling_tid);
             for (const auto& entry : child_waits)
             {
@@ -1651,6 +1652,10 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     if (auto status = kernel.vfs().mount_shm(); !status)
     {
         return status;
+    }
+    if (!kernel.vfs().shm_mounted())
+    {
+        emit("OK_SHM skipped: selected filesystem has no /dev/shm mount point\n");
     }
     if (ok_boot_entropy != nullptr)
     {
@@ -3723,6 +3728,10 @@ bool step(Kernel& kernel)
                 else if (const auto object = pipe_write_object(chosen.pid, chosen.tid); object.pool)
                 {
                     result = resume_pipe_write(kernel, *process, object, complete);
+                }
+                else if (const auto lock_result = resume_lock(kernel, *process, *running, complete))
+                {
+                    result = *lock_result;
                 }
                 // Only a re-dispatch: a newly trapped syscall never takes a stored result.
                 else if (

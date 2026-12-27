@@ -429,7 +429,8 @@ int main()
     CHECK(process->state() != sched::ProcessState::blocked);
     process->leader().state = sched::ProcessState::running; // the scheduler would run it again
     CHECK(kernel.scheduler().flock_count() == 0);
-    CHECK(linux_call(D::flock, end0, D::lock_sh) == 0 && done);
+    done = true;
+    CHECK(native::resume_lock(kernel, *process, process->leader(), done) == 0 && done);
     CHECK(kernel.posix().close(end0));
     CHECK(kernel.scheduler().flock_count() == 0);
     std::puts("PASS hosted Linux flock: shared, exclusive, conversion, EWOULDBLOCK, park, release on close");
@@ -458,7 +459,8 @@ int main()
         CHECK(kernel.scheduler().record_lock(held, false, false));
         CHECK(process->state() != sched::ProcessState::blocked);
         process->leader().state = sched::ProcessState::running;
-        CHECK(linux_call(72, fd, 7, ua(1600)) == 0 && done);
+        done = true;
+        CHECK(native::resume_lock(kernel, *process, process->leader(), done) == 0 && done);
         own = {key, pid, &process->resources(), 50, 60, 2};
         CHECK(kernel.scheduler().record_lock(own, false, false));
         reverse = {key, pid + 1, &other, 51, 59, 1};

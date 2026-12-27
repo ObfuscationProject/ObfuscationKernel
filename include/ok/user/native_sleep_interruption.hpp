@@ -105,8 +105,8 @@ struct LinuxSleepInterruption
         out.request = decode(thread.native_frame).value();
         out.deadline = thread.native_deadline.deadline();
         const bool expired = now >= out.deadline;
-        if (!scheduler
-                 .complete_wait(ticket, expired ? sched::WaitCompletion::timeout : sched::WaitCompletion::interrupted))
+        if (scheduler.signal_wait(ticket, expired ? sched::WaitCompletion::timeout : sched::WaitCompletion::interrupted)
+            != sched::SchedulerState::WaitClaim::won)
         {
             return {};
         }

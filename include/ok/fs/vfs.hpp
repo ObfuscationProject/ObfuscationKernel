@@ -781,6 +781,12 @@ public:
         u32 gid = default_gid
     );
     Status mount_shm();
+
+    [[nodiscard]] bool shm_mounted() const
+    {
+        return shm_mount_.valid();
+    }
+
     Status detach_shm();
     // Check the exact attached owner inventory without callbacks or effects.
     // This snapshot grants no admission barrier, owner drain or seal proof;
@@ -1051,6 +1057,7 @@ private:
         std::optional<PathReference> retained{};
     };
 
+    Result<VfsMountHandle> mount_ram_unlocked(std::string_view path, u32 mode, u32 uid, u32 gid);
     Result<PathReference> create_unlocked(
         const ResolveContext& context,
         std::string_view path,

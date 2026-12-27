@@ -1339,7 +1339,8 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     u64 total = selected ? selected->cpu_ns : process.cpu_ns_;
     u64 user = selected ? selected->user_ns : process.user_ns_;
     const auto now = accounting_now();
-    for (const auto& thread : process.live_threads())
+    // Exit marks a record before vacate_cpu_slot folds its last slice.
+    for (const auto& thread : process.thread_records())
     {
         if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
         {
@@ -2162,8 +2163,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     }
     // A free slot keeps no channel entry and no deadline (spec 3.3).
     release_wait_links(process, thread);
-    // The placement mirrors follow the reset (exec frees its caller while
-    // the caller's CPU slot still names it; that put_prev then skips it).
+    // The placement mirrors follow the reset.
     auto& slot = task_slot(process);
     TaskHold hold{slot};
     forget_wait_deadline_locked(process.thread_index(thread));
@@ -2963,6 +2963,26 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     process->resources().program_break = process->resources().program_break_base;
     process->resources().next_mapping_address = 0x2000'0000;
     process->signals() = {};
+    const auto cpu = smp::current_cpu();
+    const bool on_this_cpu = cpu < cpu_count_ && cpu_slots_[cpu].occupied() && cpu_slots_[cpu].pid == pid
+                             && cpu_slots_[cpu].process == process;
+    auto& thread = process->leader();
+    if (on_this_cpu && in_table(*process) && cpu_slots_[cpu].thread != &thread)
+    {
+        auto& slot = task_slot(*process);
+        TaskHold hold{slot};
+        auto& current = cpu_slots_[cpu];
+        auto& caller = *current.thread;
+        // Move the running slice with its owner before freeing the worker.
+        thread.cpu_ns = caller.cpu_ns;
+        thread.user_ns = caller.user_ns;
+        thread.user_since_ns = caller.user_since_ns;
+        forget_queued_locked(slot, thread);
+        set_on_cpu_locked(slot, caller, no_cpu);
+        set_on_cpu_locked(slot, thread, cpu);
+        current.tid = thread.tid;
+        current.thread = &thread;
+    }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
     for (usize index = 1; index < max_threads_per_process; ++index)
@@ -2972,7 +2992,6 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
             free_thread_slot(*process, process->thread_slot(index));
         }
     }
-    auto& thread = process->leader();
     thread.context = context;
     thread.tls = {};
     thread.native_deadline.cancel();
@@ -2995,9 +3014,6 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     // another CPU while this exec still finishes with its records. A leader
     // that was parked or had exited is queued only when no CPU of this
     // process runs the exec (a kernel claimer).
-    const auto cpu = smp::current_cpu();
-    const bool on_this_cpu = cpu < cpu_count_ && cpu_slots_[cpu].occupied() && cpu_slots_[cpu].pid == pid
-                             && cpu_slots_[cpu].process == process;
     smp::CpuId placed = no_cpu;
     if (in_table(*process))
     {
@@ -3012,15 +3028,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
             slot.transition_tid = 0;
             slot.set_flag(RunFlag::frozen, false);
         }
-        if (on_this_cpu && (thread.on_cpu == no_cpu || thread.on_cpu == cpu))
-        {
-            forget_queued_locked(slot, thread);
-            set_on_cpu_locked(slot, thread, cpu);
-            auto& current = cpu_slots_[cpu];
-            current.tid = thread.tid;
-            current.thread = &thread;
-        }
-        else if (thread.on_cpu == no_cpu)
+        if (thread.on_cpu == no_cpu)
         {
             placed = enqueue_locked(slot, thread);
         }
@@ -3938,6 +3946,28 @@ void SchedulerState::settle_waits(const ProcessControlBlock& process) const
 
 bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion, WakeSource source, u32& kicks)
 {
+    return claim_wait(ticket, completion, source, kicks) == WaitClaim::won;
+}
+
+SchedulerState::WaitClaim SchedulerState::signal_wait(WaitTicket ticket, WaitCompletion cause, WaitCompletion* winner)
+{
+    u32 kicks{};
+    const auto claim = claim_wait(ticket, cause, WakeSource::thread, kicks);
+    if (winner && claim != WaitClaim::stale)
+    {
+        *winner = cause;
+    }
+    notify_cpus(kicks);
+    return claim;
+}
+
+SchedulerState::WaitClaim SchedulerState::claim_wait(
+    WaitTicket ticket,
+    WaitCompletion& completion,
+    WakeSource source,
+    u32& kicks
+)
+{
     // O(1): the ticket names the waiter's slot; a reused slot holds another
     // tid, and the task lock alone decides (spec 4.2). A registration armed
     // outside register_current_wait has no slot: it is found under the
@@ -3948,7 +3978,7 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
     {
         if (ticket.index >= max_thread_slots)
         {
-            return false;
+            return WaitClaim::stale;
         }
         slot = &slots_[ticket.index / max_threads_per_process];
         thread = &slot->pcb.threads_[ticket.index % max_threads_per_process];
@@ -3961,7 +3991,7 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
     }
     if (!slot || !thread)
     {
-        return false;
+        return WaitClaim::stale;
     }
     smp::CpuId placed = no_cpu;
     {
@@ -3970,10 +4000,18 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
         if (thread->slot_state == ThreadSlotState::free || thread->tid != ticket.thread || thread->owner != ticket.owner
             || process.pid() != ticket.owner || !lifecycle_visible(slot->state())
             || process.state_ == ProcessState::zombie || process.state_ == ProcessState::exited
-            || thread->state != ProcessState::blocked
-            || !thread->wait_registration.complete(ticket, completion, source))
+            || thread->wait_registration.ticket() != ticket)
         {
-            return false;
+            return WaitClaim::stale;
+        }
+        if (thread->wait_registration.completion() != WaitCompletion::none)
+        {
+            completion = thread->wait_registration.completion();
+            return WaitClaim::completed;
+        }
+        if (thread->state != ProcessState::blocked || !thread->wait_registration.complete(ticket, completion, source))
+        {
+            return WaitClaim::stale;
         }
         if (completion == WaitCompletion::ready || completion == WaitCompletion::timeout)
         {
@@ -3996,7 +4034,7 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
     {
         kicks |= u32{1} << placed;
     }
-    return true;
+    return WaitClaim::won;
 }
 
 void SchedulerState::count_wake(WakeSource source)

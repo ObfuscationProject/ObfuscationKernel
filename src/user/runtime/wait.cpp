@@ -390,9 +390,24 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
             unwatched = true; // A signalfd, or nesting past the limit.
         }
     }
-    else if (scheduler.is_unix_socket(id) && description->pipe == sched::invalid_description)
+    else if (description->unix_endpoint)
     {
-        add_channel(channels, count, unwatched, Reason::pipe_read, sched::SchedulerState::unix_listener_wait_key(id));
+        const auto state = scheduler.unix_socket_readiness(id);
+        if (state && state.value().incoming != sched::invalid_description)
+        {
+            add_channel(channels, count, unwatched, Reason::pipe_read, state.value().incoming);
+            add_channel(channels, count, unwatched, Reason::pipe_write, state.value().outgoing);
+        }
+        else
+        {
+            add_channel(
+                channels,
+                count,
+                unwatched,
+                Reason::pipe_read,
+                sched::SchedulerState::unix_listener_wait_key(id)
+            );
+        }
     }
     else if (description->pipe != sched::invalid_description)
     {

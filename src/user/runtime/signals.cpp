@@ -1766,8 +1766,7 @@ bool private_pipe_signal_complete(
     }
     // No scheduler or user boundary occurs from selection through handler setup.
     // An already-ready ticket needs no second completion, but its pin still does.
-    if (thread.wait_registration.active()
-        && !kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+    if (kernel.scheduler().signal_wait(wait.ticket) == sched::SchedulerState::WaitClaim::stale)
     {
         runtime_failure = Status::fault("pipe signal lost current wait");
         started = false;
@@ -2008,8 +2007,7 @@ bool private_pipe_write_signal_complete(
     }
     // No scheduler or user boundary occurs from selection through handler setup.
     // An already-ready ticket needs no second completion, but its pin still does.
-    if (thread.wait_registration.active()
-        && !kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+    if (kernel.scheduler().signal_wait(wait.ticket) == sched::SchedulerState::WaitClaim::stale)
     {
         runtime_failure = Status::fault("pipe write signal lost current wait");
         started = false;
@@ -2261,8 +2259,7 @@ bool private_child_signal_complete(
     }
     // No scheduler or user boundary occurs from selection through handler setup.
     // An already-ready ticket needs no second completion, but its owned request still does.
-    if (thread.wait_registration.active()
-        && !kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+    if (kernel.scheduler().signal_wait(wait.ticket) == sched::SchedulerState::WaitClaim::stale)
     {
         runtime_failure = Status::fault("child wait signal lost current wait");
         started = false;
@@ -2704,7 +2701,7 @@ bool private_poll_signal_complete(
     const auto ticket = wait.ticket;
     const auto deadline = wait.timeout.deadline();
     const bool select_sets = wait.select_sets;
-    if (!kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::interrupted))
+    if (kernel.scheduler().signal_wait(ticket) != sched::SchedulerState::WaitClaim::won)
     {
         return false;
     }
@@ -3031,7 +3028,8 @@ bool private_signal_wait_complete(
     const auto cause = selected.outcome == Outcome::received  ? sched::WaitCompletion::ready
                        : selected.outcome == Outcome::timeout ? sched::WaitCompletion::timeout
                                                               : sched::WaitCompletion::interrupted;
-    if (selected.outcome != Outcome::cancelled && !kernel.scheduler().complete_wait(record.ticket, cause))
+    if (selected.outcome != Outcome::cancelled
+        && kernel.scheduler().signal_wait(record.ticket, cause) != sched::SchedulerState::WaitClaim::won)
     {
         return false;
     }
@@ -4715,8 +4713,7 @@ bool private_linux_udp_signal_complete(
     {
         static_cast<void>(linux_udp_receive_invariant(published));
     }
-    if (thread.wait_registration.active()
-        && !kernel.scheduler().complete_wait(selected.binding.ticket, sched::WaitCompletion::interrupted))
+    if (kernel.scheduler().signal_wait(selected.binding.ticket) == sched::SchedulerState::WaitClaim::stale)
     {
         const auto failed_ticket = Status::fault("Linux UDP signal lost its exact current ticket");
         if (published)

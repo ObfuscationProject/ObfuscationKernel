@@ -92,6 +92,7 @@ struct UnixOptions
 struct UnixSocketReadiness
 {
     bool listening{}, readable{}, writable{}, hangup{}, error{};
+    u16 incoming{invalid_description}, outgoing{invalid_description};
 };
 
 struct FileDescriptor
@@ -103,6 +104,59 @@ struct FileDescriptor
     u64 installation{0}; // Shared scheduler token; close/reinstall never inherits authority.
 };
 
+// One word shared across fork. Readers need a coherent value, including
+// where the position lock cannot nest (pipe, terminal and network paths).
+class DescriptionFlags
+{
+public:
+    constexpr DescriptionFlags(u32 value = 0)
+        : value_(value)
+    {
+    }
+
+    DescriptionFlags(const DescriptionFlags& other)
+        : DescriptionFlags(other.snapshot())
+    {
+    }
+
+    DescriptionFlags& operator=(const DescriptionFlags& other)
+    {
+        value_.store(other.snapshot(), std::memory_order_relaxed);
+        return *this;
+    }
+
+    [[nodiscard]] u32 snapshot() const
+    {
+        return value_.load(std::memory_order_relaxed);
+    }
+
+    operator u32() const
+    {
+        return snapshot();
+    }
+
+    void update(u32 mask, u32 bits)
+    {
+        auto old = snapshot();
+        while (!value_.compare_exchange_weak(old, (old & ~mask) | (bits & mask), std::memory_order_relaxed))
+        {
+        }
+    }
+
+    void operator|=(u32 bits)
+    {
+        update(bits, bits);
+    }
+
+    void operator&=(u32 bits)
+    {
+        update(~bits, 0);
+    }
+
+private:
+    std::atomic<u32> value_;
+};
+
 struct OpenFileDescription
 {
     bool used{false};
@@ -112,7 +166,7 @@ struct OpenFileDescription
     bool console{false};
     bool input_console{false};
     bool large_file{false}; // Size policy admitted when opening the description.
-    u32 flags{0};
+    DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
     usize unix_queue_references{0}; // Included in references, but never an external collection root.
@@ -154,7 +208,9 @@ inline u64 lock_file_key(u16 id, const OpenFileDescription& description)
         return 0x2000000000000000ULL | (description.native_shared_file.generation << 16)
                | description.native_shared_file.slot;
     }
-    if (description.pipe != sched::invalid_description)
+    // A UNIX socket can acquire transport pipes after a lock was taken.
+    if (!description.unix_endpoint && description.unix_write_pipe == invalid_description
+        && description.pipe != sched::invalid_description)
     {
         return 0x3000000000000000ULL | description.pipe;
     }

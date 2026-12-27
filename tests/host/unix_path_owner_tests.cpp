@@ -6,8 +6,6 @@
 #include <type_traits>
 using namespace ok;
 
-namespace
-{
 usize checks{};
 #define CHECK(value)                                                                                                   \
     do                                                                                                                 \
@@ -19,6 +17,30 @@ usize checks{};
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
+namespace ok::sched
+{
+struct SchedulerIdentityTestAccess
+{
+    static void listener_retirement(SchedulerState& s, u16 listener, u16 replacement)
+    {
+        const auto* queue = s.unix_endpoint(listener);
+        auto& slot = *s.open_description(listener);
+        const auto saved = slot;
+        CHECK(s.listener_description_locked(*queue) == &slot);
+        slot.references = 0;
+        CHECK(!s.listener_description_locked(*queue));
+        slot = {};
+        CHECK(!s.listener_description_locked(*queue));
+        slot = *s.open_description(replacement);
+        CHECK(!s.listener_description_locked(*queue));
+        slot = saved;
+    }
+};
+} // namespace ok::sched
+
+namespace
+{
 static_assert(!std::is_copy_constructible_v<sched::UnixAccept>);
 static_assert(!std::is_copy_assignable_v<sched::UnixAccept>);
 static_assert(std::is_nothrow_move_constructible_v<sched::UnixAccept>);
@@ -70,10 +92,10 @@ struct Fixture
     i32 listener(std::string_view path, usize backlog = 4)
     {
         const auto fd = socket(true);
-        CHECK(scheduler.validate_unix_bind(id(fd)));
+        CHECK(scheduler.reserve_unix_bind(id(fd), path));
         auto node = vfs.create_socket(context, path, 0700);
         CHECK(node);
-        CHECK(scheduler.bind_unix_socket(id(fd), std::move(node.value())));
+        CHECK(scheduler.bind_unix_socket(id(fd), std::move(node.value()), path));
         CHECK(!node.value().valid());
         CHECK(scheduler.listen_unix_socket(id(fd), backlog, server_credential));
         return fd;
@@ -96,6 +118,81 @@ void run(Function function)
     auto& fixture = *::new (storage.data()) Fixture;
     function(fixture);
     fixture.~Fixture();
+}
+
+void bind_and_listener_races()
+{
+    run(
+        [](Fixture& f)
+        {
+            constexpr auto path = "/tmp/race.sock";
+            const auto listener = f.listener(path);
+            const auto client = f.socket();
+            auto& s = f.scheduler;
+            const auto id = f.id(client), server = f.id(listener);
+            sched::SchedulerIdentityTestAccess::listener_retirement(s, server, id);
+            // The first caller has reserved the endpoint and is inside the VFS.
+            CHECK(s.reserve_unix_bind(id, "/tmp/local.sock"));
+            CHECK(!s.bind_unix_abstract(id, {"\0name", 5}));
+            CHECK(!s.bind_unix_abstract(id, {}));
+            CHECK(!f.posix.bind_unix_description(id, "/tmp/other.sock"));
+            CHECK(!f.vfs.stat("/tmp/other.sock"));
+            auto target = f.vfs.resolve_socket(f.context, path);
+            CHECK(target && !s.connect_unix_socket(id, target.value(), client_credential));
+            s.cancel_unix_bind(id);
+            CHECK(!f.posix.bind_unix_description(id, path));
+            CHECK(s.bind_unix_abstract(id, {}));
+            CHECK(!f.posix.bind_unix_description(id, "/tmp/other.sock") && !f.vfs.stat("/tmp/other.sock"));
+
+            const auto key = sched::lock_file_key(id, *s.open_description(id));
+            sched::RecordLock lock{key, 1, &f.resources(), 0, 8, 1};
+            CHECK(s.record_lock(lock, false, false));
+            CHECK(s.flock(key, id, 2, false));
+            f.connect(client, path);
+            const auto connected = sched::lock_file_key(id, *s.open_description(id));
+            CHECK(connected == key);
+            CHECK(s.flock(connected, id, 8, false) && !s.flock_count());
+            auto prepared = s.prepare_unix_accept(f.resources(), server);
+            CHECK(prepared);
+            CHECK(s.shutdown_unix(server, 0));
+            CHECK(s.prepare_unix_accept(f.resources(), server).status().code() == StatusCode::would_block);
+            const auto channel = s.unix_listener_wait_key(server);
+            const auto context = arch::configured_arch_operations().make_user_context({1, 2, 0});
+            auto waiter = s.create_user_process("blocked-accept", context);
+            CHECK(waiter && s.activate(waiter.value()));
+            const auto ticket = s.register_current_wait(sched::ThreadWaitReason::pipe_read, channel);
+            CHECK(ticket && s.wait_pending(ticket.value()));
+            CHECK(s.activate(0));
+            auto accepted = prepared.value().commit();
+            CHECK(accepted && !s.wait_pending(ticket.value()));
+            CHECK(s.find(waiter.value())->leader().wait_registration.completion() == sched::WaitCompletion::ready);
+            CHECK(s.exit_process(waiter.value(), 0) && s.reap_process(waiter.value()));
+            CHECK(s.prepare_unix_accept(f.resources(), server).status().code() == StatusCode::invalid_argument);
+            using Events = posix::ReadyEvents;
+            auto poll = [&](u16 description, Events events)
+            {
+                auto state = f.posix.poll_description<posix::ReadinessPolicy::linux>(description, events);
+                CHECK(state);
+                return state.value().events;
+            };
+            CHECK(poll(server, Events::readable) == Events::readable);
+            CHECK(s.shutdown_unix(server, 1));
+            CHECK(poll(server, Events::none) == Events::hangup);
+            std::array<std::byte, sched::pipe_capacity> full{};
+            CHECK(f.posix.write(client, full).value() == full.size());
+            CHECK(poll(id, Events::writable) == Events::none);
+            CHECK(s.shutdown_unix(f.id(accepted.value()), 0));
+            CHECK(poll(id, Events::writable) == Events::writable);
+            CHECK(f.posix.write(client, bytes("x")).status().code() == StatusCode::broken_pipe);
+            CHECK(f.posix.close(client));
+            static sched::ProcessResources other;
+            sched::RecordLock check{key, 2, &other, 0, 8, 1};
+            CHECK(s.record_lock(check, true, false) && !check.owner);
+            CHECK(f.posix.close(accepted.value()) && f.posix.close(listener));
+            CHECK(target.value().release());
+            CHECK(f.vfs.unlink(path));
+        }
+    );
 }
 
 void queued_data_rights_and_accept_cancellation()
@@ -605,6 +702,7 @@ void system_slots_survive_an_ordinary_user()
 
 int main()
 {
+    bind_and_listener_races();
     queued_data_rights_and_accept_cancellation();
     listener_close_drops_pending_payload_and_rights();
     unlink_rebind_and_listener_retirement();

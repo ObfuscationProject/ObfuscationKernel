@@ -11,6 +11,7 @@ struct RecordLock
     const ProcessResources* owner{};
     i64 first{}, last{};
     u16 type{2};
+    u32 uid{};
 
     bool conflicts(const RecordLock& other) const
     {
@@ -30,6 +31,7 @@ class RecordLocks
 {
 public:
     static constexpr usize limit = 128;
+    static constexpr usize reserved = limit / 4;
 
     struct Wait
     {
@@ -50,15 +52,17 @@ public:
         return result;
     }
 
-    bool replace(RecordLock request)
+    bool replace(RecordLock request, usize capacity = limit, u32 uid = 0)
     {
-        usize n{};
+        usize n{}, charged{};
+        request.uid = uid;
         auto add = [&](RecordLock value)
         {
             if (n == limit)
             {
                 return false;
             }
+            charged += value.uid == uid;
             scratch_[n++] = value;
             return true;
         };
@@ -104,6 +108,11 @@ public:
             }
             if (held.last > request.last)
             {
+                if (held.first < request.first)
+                {
+                    // The extra half of a split belongs to the caller's budget.
+                    held.uid = uid;
+                }
                 held.first = request.last + 1;
                 if (!add(held))
                 {
@@ -112,6 +121,10 @@ public:
             }
         }
         if (request.type != 2 && !add(request))
+        {
+            return false;
+        }
+        if (n > count_ && (n > capacity || (uid && charged > locks_per_uid)))
         {
             return false;
         }

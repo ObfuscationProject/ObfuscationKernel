@@ -400,27 +400,35 @@ Status PosixService::bind_unix_description(u16 description, std::string_view pat
     {
         return Status::not_initialized("UNIX binding owner is unavailable");
     }
-    if (auto admitted = scheduler_->validate_unix_bind(description); !admitted)
-    {
-        return admitted;
-    }
     if (!path.empty() && !path.front())
     {
         return scheduler_->bind_unix_abstract(description, path);
     }
-    auto context = path_context(at_FDCWD, path);
-    if (!context)
+    // The caller pins the description across filesystem callbacks.
+    if (auto admitted = scheduler_->reserve_unix_bind(description, path); !admitted)
     {
-        return context.status();
+        return admitted;
     }
-    auto node = vfs_->create_socket(context.value(), path, 0777u & ~resources().file_mode_mask);
-    if (!node)
+    auto bind = [&]() -> Status
     {
-        return node.status();
+        auto context = path_context(at_FDCWD, path);
+        if (!context)
+        {
+            return context.status();
+        }
+        auto node = vfs_->create_socket(context.value(), path, 0777u & ~resources().file_mode_mask);
+        if (!node)
+        {
+            return node.status();
+        }
+        return scheduler_->bind_unix_socket(description, std::move(node.value()), path);
+    };
+    auto result = bind();
+    if (!result)
+    {
+        scheduler_->cancel_unix_bind(description);
     }
-    // RAM creation has no provider callbacks. Admission above guarantees the
-    // binding transfer performs no allocation or fallible post-publication work.
-    return scheduler_->bind_unix_socket(description, std::move(node.value()), path);
+    return result;
 }
 
 Status PosixService::listen_unix_description(u16 description, usize backlog)
@@ -792,9 +800,9 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
         ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
         return ready;
     }
-    if (scheduler_->is_unix_socket(id) && entry->pipe == sched::invalid_description)
+    if (entry->unix_endpoint || entry->unix_write_pipe != sched::invalid_description)
     {
-        auto state = scheduler_->unix_socket_readiness(id);
+        auto state = scheduler_->unix_socket_readiness(id, Policy == ReadinessPolicy::linux);
         if (!state)
         {
             return state.status();
@@ -811,6 +819,10 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
         {
             ready.events |= ReadyEvents::hangup;
         }
+        if (state.value().error)
+        {
+            ready.events |= ReadyEvents::error;
+        }
         return ready;
     }
     if (entry->pipe != sched::invalid_description)
@@ -820,35 +832,25 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
         {
             return incoming.status();
         }
-        auto outgoing = entry->unix_write_pipe != sched::invalid_description
-                            ? scheduler_->pipe_readiness(entry->unix_write_pipe)
-                            : incoming;
-        if (!outgoing)
-        {
-            return outgoing.status();
-        }
         const auto state = incoming.value();
-        const auto write_state = outgoing.value();
-        const bool unix_stream = entry->unix_write_pipe != sched::invalid_description;
         if (entry->readable)
         {
-            if (state.buffered || ((Policy == ReadinessPolicy::native || unix_stream) && !state.writers))
+            if (state.buffered || (Policy == ReadinessPolicy::native && !state.writers))
             {
                 ready.events |= requested & ReadyEvents::readable;
             }
-            if (!state.writers && (!unix_stream || !write_state.readers))
+            if (!state.writers)
             {
                 ready.events |= ReadyEvents::hangup;
             }
         }
         if (entry->writable)
         {
-            if (write_state.available && (Policy == ReadinessPolicy::linux || write_state.readers))
+            if (state.available && (Policy == ReadinessPolicy::linux || state.readers))
             {
                 ready.events |= requested & ReadyEvents::writable;
             }
-            // A clean AF_UNIX peer close is EOF/HUP, not the pipe POLLERR condition.
-            if (!write_state.readers && (Policy == ReadinessPolicy::native || !unix_stream))
+            if (!state.readers)
             {
                 ready.events |= ReadyEvents::error;
             }
@@ -1854,8 +1856,7 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
         }
         case f_GETFL:
         {
-            const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-            return static_cast<i64>(entry->flags);
+            return entry->flags.snapshot();
         }
         case f_SETFL:
         {
@@ -1863,11 +1864,9 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             {
                 return Status::unsupported("native UDP does not support append status");
             }
-            // Only F_SETFL writes the flags, under the description's position
-            // lock, so a write that read them under that lock saw either value.
+            // Keep append changes serialized with position-dependent writes.
             const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-            entry->flags =
-                (entry->flags & ~(o_APPEND | o_NONBLOCK)) | (static_cast<u32>(argument) & (o_APPEND | o_NONBLOCK));
+            entry->flags.update(o_APPEND | o_NONBLOCK, static_cast<u32>(argument));
             return 0;
         }
         default:
@@ -1958,7 +1957,11 @@ FileStatus PosixService::terminal_file_status(const sched::TerminalStatus& termi
 Result<FileStatus> PosixService::fstat(Fd fd) const
 {
     // Pinned across the provider and service queries below.
-    const auto pinned = pin(fd);
+    return fstat(pin(fd));
+}
+
+Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) const
+{
     const auto* entry = pinned.get();
     if (entry == nullptr || !entry->used)
     {

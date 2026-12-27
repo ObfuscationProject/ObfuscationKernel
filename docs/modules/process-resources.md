@@ -18,8 +18,11 @@ Descriptor slots hold handles into the scheduler's open-file-description pool.
 keeping descriptor flags and tables independent. Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,
 write, seek and directory read together with its provider call, and around
-`F_GETFL`/`F_SETFL`. Staged reads of nodes and memfds hold it across all
-chunks and advance the offset only for chunks copied to the caller.
+`F_SETFL` to serialize append changes. `DescriptionFlags` holds one atomic
+word shared by all aliases. `F_GETFL` takes one snapshot. `FIONBIO` and
+`F_SETFL` update only their mutable bits. Staged reads of nodes and memfds hold
+the position lock across all chunks and advance the offset only for chunks
+copied to the caller.
 A file transfer pins its description once. Close or replacement can
 remove the slot while the transfer finishes on the original description.
 The last reference releases it. [Locking](locking.md) describes how
@@ -138,5 +141,9 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Parked time is excluded.
+A process clock includes the last slice of an exiting thread until the
+scheduler adds it to the process total. On exec the executing thread keeps
+its own CPU time, including when it takes the leader's identity. The process
+keeps the work of all its threads.
 The hosted model advances an injected clock through real scheduler switches.
 Trap timing and concurrent CPU readings need guest checks.

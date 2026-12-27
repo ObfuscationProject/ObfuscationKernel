@@ -434,6 +434,12 @@ void waiter_completion_controls()
     CHECK(f.scheduler.open_description(id)->references == 1);
     CHECK(f.waits.finish(ticket));
     ticket = f.wait(fd);
+    CHECK(f.scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+    CHECK(f.waits.cancel(ticket, sched::WaitCompletion::interrupted));
+    CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::ready);
+    CHECK(f.waits.observe(ticket).value().owns_description);
+    CHECK(f.waits.finish(ticket));
+    ticket = f.wait(fd);
     CHECK(f.waits.cancel(ticket, sched::WaitCompletion::interrupted));
     CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::interrupted);
     CHECK(f.scheduler.open_description(id)->references == 1);

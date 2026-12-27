@@ -4,6 +4,7 @@
 // ofd_table); epoll_wait runs the common readiness wait (wait.cpp) over an
 // instance's registrations.
 #include "ok/user/linux_desktop.hpp"
+#include "ok/user/linux_record_lock.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -307,6 +308,63 @@ i64 desktop_vector_io(
     }
     return result;
 }
+
+constinit std::array<LockWait, sched::max_thread_slots> lock_waits{};
+
+void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
+{
+    cancel_lock_waits(kernel, pid);
+    cancel_pipe_read(kernel, pid);
+    cancel_pipe_write(kernel, pid);
+    cancel_pty_waits(kernel, pid);
+}
+
+static sched::PinnedDescription take_lock_pin(sched::SchedulerState& scheduler, u16 id)
+{
+    return {scheduler, id, scheduler.open_description(id), true};
+}
+
+void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(pid);
+    if (!process)
+    {
+        return;
+    }
+    for (auto& slot :
+         std::span{lock_waits}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
+    {
+        if (slot.ticket.owner == pid && (!tid || slot.ticket.thread == tid))
+        {
+            const auto wait = std::exchange(slot, {});
+            static_cast<void>(scheduler.complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
+            const auto pin = take_lock_pin(scheduler, wait.description);
+        }
+    }
+}
+
+std::optional<i64> resume_lock(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+)
+{
+    const auto index = process.thread_index(thread);
+    if (index >= lock_waits.size() || lock_waits[index].ticket.thread != thread.tid)
+    {
+        return std::nullopt;
+    }
+    const auto wait = std::exchange(lock_waits[index], {});
+    auto pin = take_lock_pin(kernel.scheduler(), wait.description);
+    if (thread.wait_registration.ticket() != wait.ticket
+        || thread.wait_registration.completion() != sched::WaitCompletion::ready)
+    {
+        return -125;
+    }
+    return blocking_lock(kernel.scheduler(), process, pin, wait.fd, wait.request, wait.flock, complete);
+}
 } // namespace runtime_detail
 
 i64 desktop_epoll_create(Kernel& kernel, sched::ProcessId pid, bool close_on_exec)
@@ -480,15 +538,51 @@ i64 desktop_eventfd(
     return fd ? static_cast<i64>(fd.value()) : error(fd.status());
 }
 
+i64 blocking_lock(
+    sched::SchedulerState& scheduler,
+    sched::ProcessControlBlock& process,
+    sched::PinnedDescription& pin,
+    i32 fd,
+    sched::RecordLock request,
+    u32 flock,
+    bool& complete
+)
+{
+    auto* thread = scheduler.current_thread();
+    if (!thread || thread->owner != process.pid())
+    {
+        return -3;
+    }
+    const auto status = flock ? scheduler.flock(request.key, pin.id(), flock, true)
+                              : scheduler.record_lock(request, false, true, &process.resources(), fd, pin.id());
+    if (status.code() == StatusCode::would_block)
+    {
+        const auto ticket = thread->wait_registration.ticket();
+        lock_waits[ticket.index] = {ticket, request, fd, pin.take_reference(), flock};
+        complete = false;
+        return -11;
+    }
+    if (status.code() == StatusCode::busy)
+    {
+        return -35;
+    }
+    if (status.code() == StatusCode::no_memory)
+    {
+        return -37;
+    }
+    return status ? 0 : error(status);
+}
+
 i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, bool nonblocking, bool& complete)
 {
-    auto* process = kernel.scheduler().find(pid);
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(pid);
     if (!process)
     {
         return -3;
     }
-    const auto target = desktop_target(kernel, *process, fd);
-    if (!target.description)
+    auto pin = scheduler.pin_descriptor(process->resources(), fd, true);
+    if (!pin)
     {
         return -9;
     }
@@ -496,17 +590,12 @@ i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, b
     {
         return -22;
     }
-    const bool park = !nonblocking && operation != 8;
-    const auto status =
-        kernel.scheduler().flock(sched::lock_file_key(target.id, *target.description), target.id, operation, park);
-    if (status.code() == StatusCode::would_block)
+    const auto key = sched::lock_file_key(pin.id(), *pin.get());
+    if (!nonblocking && operation != 8)
     {
-        if (park)
-        {
-            complete = false; // Re-dispatched when a holder unlocks.
-        }
-        return -11; // EWOULDBLOCK
+        return blocking_lock(scheduler, *process, pin, fd, {.key = key}, operation, complete);
     }
+    const auto status = scheduler.flock(key, pin.id(), operation, false);
     if (status.code() == StatusCode::no_memory)
     {
         return -37;

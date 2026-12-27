@@ -1605,25 +1605,81 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
 // Boot selects the root and covers /dev before installing this mount.
 Status VirtualFileSystem::mount_shm()
 {
+    OperationGuard operation(*this, nullptr, OperationMode::exclusive);
+    if (!operation)
+    {
+        return operation.status();
+    }
     if (shm_mount_.valid())
     {
         return Status::busy("shared memory is already mounted");
     }
-    auto point = stat("/dev/shm");
-    if (!point)
+    constexpr std::string_view path = "/dev/shm";
+    RamNode* created_under = nullptr;
+    auto point = resolve_unlocked({}, path, FinalComponent::no_symlinks);
+    if (point)
+    {
+        if (auto status = point.value().retained->release(); !status)
+        {
+            return status;
+        }
+    }
+    else
     {
         if (point.status().code() != StatusCode::not_found)
         {
             return point.status();
         }
-        if (auto status = create("/dev/shm", NodeType::directory); !status)
+        // Never create a persistent directory on the selected root or a covered /dev.
+        if (root_handle().mount_id)
+        {
+            return {};
+        }
+        auto parent = resolve_unlocked({}, "/dev", FinalComponent::no_symlinks);
+        if (!parent)
+        {
+            return parent.status();
+        }
+        const auto handle = parent.value().object;
+        if (auto status = parent.value().retained->release(); !status)
+        {
+            return status;
+        }
+        created_under = handle.mount_id ? nullptr : ram_node(handle.node);
+        if (!created_under)
+        {
+            return {};
+        }
+        // The exclusive namespace gate keeps the free slot reserved through attach.
+        usize index{};
+        while (index < mounts_.size() && mounts_[index].phase != MountPhase::unused)
+        {
+            ++index;
+        }
+        if (index == mounts_.size())
+        {
+            return Status::no_memory("mount table full");
+        }
+        auto created = create_unlocked({}, path, NodeType::directory, 0755u, default_uid, default_gid, {}, false);
+        if (!created)
+        {
+            return created.status();
+        }
+        if (auto status = created.value().release(); !status)
         {
             return status;
         }
     }
-    auto mounted = mount_ram_owned("/dev/shm", 01777, 0, 0);
+    auto mounted = mount_ram_unlocked(path, 01777, 0, 0);
     if (!mounted)
     {
+        if (created_under)
+        {
+            if (auto status = created_under->detach_child("shm"); !status)
+            {
+                return status;
+            }
+        }
         return mounted.status();
     }
     shm_mount_ = mounted.value();
@@ -1652,6 +1708,11 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_owned(std::string_view path,
     {
         return operation.status();
     }
+    return mount_ram_unlocked(path, mode, uid, gid);
+}
+
+Result<VfsMountHandle> VirtualFileSystem::mount_ram_unlocked(std::string_view path, u32 mode, u32 uid, u32 gid)
+{
     if (path.empty() || path.front() != '/' || (path.size() > 1 && path.back() == '/')
         || path.find("//") != std::string_view::npos || (mode & ~mode_permission_mask))
     {

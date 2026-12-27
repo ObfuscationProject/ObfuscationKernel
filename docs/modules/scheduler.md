@@ -78,7 +78,10 @@ Linux [CPU accounting](process-resources.md#cpu-accounting) uses the
 monotonic clock at CPU slot occupation and release. User entry and trap
 return delimit the user portion. The remainder is system time, including
 work spent in the kernel while the thread still occupies the CPU. A read
-includes running stretches under the process task lock.
+includes running stretches under the process task lock. An exited record
+still on a CPU contributes its slice until the slot is vacated. A worker
+executing a new image transfers its thread counters and running slice to
+the surviving leader slot under the same lock.
 
 `python3 scripts/test_static_dispatch.py` runs host model tests under all ten
 architecture profile macros. It exercises the default policy and an independent
@@ -121,6 +124,8 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
+  Signal interruption distinguishes a matching completion from a stale
+  ticket under the task lock. See [locking](locking.md).
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
   pin on the process slot that vacating it drops. The POSIX service reads

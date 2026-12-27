@@ -476,7 +476,15 @@ private:
         if (record.completion == sched::WaitCompletion::none)
         {
             auto* thread = scheduler_.find_thread(record.ticket.owner, record.ticket.thread);
-            if (thread && thread->wait_registration.pending(record.ticket))
+            if (completion == sched::WaitCompletion::interrupted)
+            {
+                if (scheduler_.signal_wait(record.ticket, completion, &completion)
+                    == sched::SchedulerState::WaitClaim::stale)
+                {
+                    remember(Status::fault("TCP interruption lost its exact scheduler ticket"));
+                }
+            }
+            else if (thread && thread->wait_registration.pending(record.ticket))
             {
                 if (!scheduler_.complete_wait(record.ticket, completion, source))
                 {

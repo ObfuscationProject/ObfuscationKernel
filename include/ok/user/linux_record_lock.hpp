@@ -6,6 +6,17 @@
 
 namespace ok::user::native
 {
+// A nonzero flock operation selects whole-file locking.
+i64 blocking_lock(
+    sched::SchedulerState& scheduler,
+    sched::ProcessControlBlock& process,
+    sched::PinnedDescription& pin,
+    i32 fd,
+    sched::RecordLock request,
+    u32 flock,
+    bool& complete
+);
+
 template <abi::linux_user::Profile Profile>
 struct RecordLockCodec
 {
@@ -43,8 +54,8 @@ struct RecordLockCodec
         const usize width = narrow && !wide_command(command) ? 4 : 8;
         const usize start = width == 4 || Profile == P::i386 ? 4 : 8;
         const usize pid = start + width * 2;
-        const usize size = start == 8 ? 32 : pid + 4;
-        std::array<u8, 32> data{};
+        const usize size = Profile == P::mips && width == 4 ? 36 : start == 8 ? 32 : pid + 4;
+        std::array<u8, 36> data{};
         if (!read(std::span<u8>{data}.first(size)))
         {
             return -14;
@@ -77,7 +88,7 @@ struct RecordLockCodec
         {
             return -22;
         }
-        const auto pin = scheduler.pin_descriptor(process.resources(), fd, true);
+        auto pin = scheduler.pin_descriptor(process.resources(), fd, true);
         if (!pin)
         {
             return -9;
@@ -94,7 +105,7 @@ struct RecordLockCodec
         }
         else if (whence == 2)
         {
-            const auto info = posix.fstat(fd);
+            const auto info = posix.fstat(pin);
             if (!info)
             {
                 return -syscall::ErrnoMapper::errno_for(info.status());
@@ -126,7 +137,11 @@ struct RecordLockCodec
         }
         sched::RecordLock
             request{sched::lock_file_key(pin.id(), *pin.get()), process.pid(), &process.resources(), first, last, type};
-        const auto result = scheduler.record_lock(request, query, wait);
+        if (wait)
+        {
+            return blocking_lock(scheduler, process, pin, fd, request, 0, complete);
+        }
+        const auto result = scheduler.record_lock(request, query, false, &process.resources(), fd, pin.id());
         if (!result)
         {
             if (result.code() == StatusCode::busy)
@@ -136,10 +151,6 @@ struct RecordLockCodec
             if (result.code() == StatusCode::no_memory)
             {
                 return -37;
-            }
-            if (wait && result.code() == StatusCode::would_block)
-            {
-                complete = false;
             }
             return -syscall::ErrnoMapper::errno_for(result);
         }

@@ -51,6 +51,14 @@
 #include <array>
 #include <utility>
 
+namespace ok::user::native
+{
+inline namespace runtime_detail
+{
+void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
+} // namespace runtime_detail
+} // namespace ok::user::native
+
 namespace ok::user::linux_bootstrap
 {
 namespace lu = abi::linux_user;
@@ -517,6 +525,14 @@ i64 dispatch(
         return -3;
     }
     auto& space = process->resources().native_space;
+    auto send_result = [&](i64 result, u64 flags)
+    {
+        if (result == -32 && !(flags & lu::UnixMessageCodec<Profile>::nosignal))
+        {
+            native::queue_pipe_sigpipe(kernel, *process, kernel.scheduler().current_tid(smp::current_cpu()));
+        }
+        return result;
+    };
     const auto unix_operation = native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process);
     if (unix_operation != lu::UnixPathCall::none)
     {
@@ -599,7 +615,7 @@ i64 dispatch(
                 { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
             );
         };
-        return native::run_unix_path_call(
+        const auto result = native::run_unix_path_call(
             kernel.scheduler(),
             *process,
             unix_operation,
@@ -608,6 +624,7 @@ i64 dispatch(
             complete,
             run
         );
+        return unix_operation == lu::UnixPathCall::sendto ? send_result(result, first.value().arguments[3]) : result;
     }
     const auto snapshot = Bridge::snapshot(frame);
     const u64 number = snapshot.integer[Codec::profile.number_register];
@@ -1438,15 +1455,10 @@ i64 dispatch(
                     {
                         return -14;
                     }
-                    const sched::DescriptionPositionGuard position(kernel.scheduler().position_lock(open));
-                    if (lu::UnixPathCodec<Profile>::load(bytes))
-                    {
-                        open->flags |= posix::o_NONBLOCK;
-                    }
-                    else
-                    {
-                        open->flags &= ~posix::o_NONBLOCK;
-                    }
+                    open->flags.update(
+                        posix::o_NONBLOCK,
+                        lu::UnixPathCodec<Profile>::load(bytes) ? posix::o_NONBLOCK : 0
+                    );
                     return 0;
                 }
                 const auto info = kernel.scheduler().pipe_readiness(open->pipe);
@@ -1556,7 +1568,7 @@ i64 dispatch(
                 arguments[index] = a[index];
             }
         }
-        return native::unix_message<Profile>(
+        const auto result = native::unix_message<Profile>(
             kernel.posix(),
             receive,
             arguments[0],
@@ -1569,6 +1581,7 @@ i64 dispatch(
             [&](u64 address, usize length)
             { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
         );
+        return receive ? result : send_result(result, arguments[2]);
     }
     if (memfd_create)
     {

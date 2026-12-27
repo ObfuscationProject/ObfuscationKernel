@@ -888,6 +888,19 @@ public:
         return referenced_;
     }
 
+    // Transfer a counted reference to a blocking continuation.
+    [[nodiscard]] u16 take_reference()
+    {
+        if (!referenced_)
+        {
+            return invalid_description;
+        }
+        referenced_ = false;
+        owner_ = nullptr;
+        open_ = nullptr;
+        return std::exchange(id_, invalid_description);
+    }
+
     // Drops the pin now; its release status (for a last release) is returned.
     Status reset();
     // Drops the pin unless its reference is the description's last (a sibling
@@ -1158,7 +1171,14 @@ public:
     [[nodiscard]] Result<EventfdReadiness> eventfd_readiness(u16 description) const;
     // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
     // would_block on a conflict; with `park` the caller waits for its key.
-    Status record_lock(RecordLock& request, bool query, bool park);
+    Status record_lock(
+        RecordLock& request,
+        bool query,
+        bool park,
+        ProcessResources* files = nullptr,
+        i32 fd = -1,
+        u16 description = invalid_description
+    );
     Status flock(u64 key, u16 owner, u32 operation, bool park);
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
@@ -1421,7 +1441,8 @@ public:
     // supplied by the checked POSIX service, never inferred from a later accept.
     Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
     [[nodiscard]] bool is_unix_socket(u16 description) const;
-    [[nodiscard]] Status validate_unix_bind(u16 description) const;
+    Status reserve_unix_bind(u16 description, std::string_view name);
+    void cancel_unix_bind(u16 description);
     Status bind_unix_socket(u16 description, fs::SocketPathReference&& binding, std::string_view name = {});
     Status bind_unix_abstract(u16 description, std::string_view name);
     Result<UnixName> unix_name(u16 description, bool peer) const;
@@ -1447,7 +1468,7 @@ public:
         u32 status_flags = 0
     );
     [[nodiscard]] Result<UnixPeerCredentials> unix_peer_credentials(u16 description) const;
-    [[nodiscard]] Result<UnixSocketReadiness> unix_socket_readiness(u16 description) const;
+    [[nodiscard]] Result<UnixSocketReadiness> unix_socket_readiness(u16 description, bool linux_stream = false) const;
     [[nodiscard]] usize unix_endpoint_count() const;
     // Read-only COMMIT/final-drain proof; stdio/cwd remain valid until retirement.
     [[nodiscard]] Status shutdown_endpoint_status() const;
@@ -1562,6 +1583,18 @@ public:
     // (a futex bucket): the CPU a completed waiter was queued on joins
     // `kicks` instead of being woken; notify_cpus wakes them after unlocking.
     bool complete_wait(WaitTicket ticket, WaitCompletion completion, WakeSource source, u32& kicks);
+    // Signal publication may have finished while another CPU completed this ticket.
+    enum class WaitClaim : u8
+    {
+        won,
+        completed,
+        stale
+    };
+    [[nodiscard]] WaitClaim signal_wait(
+        WaitTicket ticket,
+        WaitCompletion cause = WaitCompletion::interrupted,
+        WaitCompletion* winner = nullptr
+    );
     void notify_cpus(u32 kicks);
     // Whether `ticket` is its thread's pending wait, read under its task lock.
     [[nodiscard]] bool wait_pending(WaitTicket ticket);
@@ -2278,6 +2311,7 @@ private:
     enum class UnixEndpointState : u8
     {
         unbound,
+        binding,
         bound,
         listening,
         connected
@@ -2301,19 +2335,28 @@ private:
 
     [[nodiscard]] UnixEndpoint* unix_endpoint(u16 description);
     [[nodiscard]] const UnixEndpoint* unix_endpoint(u16 description) const;
+    [[nodiscard]] bool unix_socket_locked(u16 description) const;
+    [[nodiscard]] Status validate_unix_bind(u16 description) const;
+    [[nodiscard]] const OpenFileDescription* listener_description_locked(const UnixEndpoint& queue) const;
     Result<UnixEndpointHandle> reserve_unix_endpoint();
     Status release_unix_endpoint(UnixEndpointHandle handle);
     Status release_unix_pending(u16 child);
     Result<i32> commit_unix_accept(UnixAccept& operation);
     void cancel_unix_accept(UnixAccept& operation);
-    // Whether the calling CPU's process may claim the reserved last slots of
-    // the open-file tables; without a process it is the kernel.
-    [[nodiscard]] bool claims_reserved_slots() const;
+    // Without a process the caller is the kernel.
+    [[nodiscard]] u32 caller_uid() const;
+    WaitClaim claim_wait(WaitTicket ticket, WaitCompletion& completion, WakeSource source, u32& kicks);
 
     // The slots of a table that caller may claim, the lowest free one first.
-    [[nodiscard]] usize claimable(usize capacity, usize reserved) const
+    [[nodiscard]] usize claimable(usize capacity, usize reserved, u32* charge = nullptr) const
     {
-        return claims_reserved_slots() ? capacity : capacity - reserved;
+        const auto uid = caller_uid();
+        const bool system = user::is_system_uid(uid);
+        if (charge)
+        {
+            *charge = system ? 0 : uid;
+        }
+        return system ? capacity : capacity - reserved;
     }
 
     // Under ofd_table. Claims take the lowest free slot, so a claimed slot's

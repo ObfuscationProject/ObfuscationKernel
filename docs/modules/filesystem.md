@@ -157,10 +157,16 @@ device; inode traversal and writable VFS nodes are implemented by
 
 ## Shared memory directory
 
-After the boot filesystem selects the root, the kernel mounts an owned RAM
-filesystem at `/dev/shm`, mode 01777, owned by root. Devfs provides an
-empty mount point. A bare RAM root creates the directory on demand. The
-kernel detaches the mount after draining process resources on shutdown.
+After root selection the kernel mounts a root-owned RAM filesystem at
+`/dev/shm` with mode 01777. Devfs provides the empty mount point.
+ObfuscationOS must supply that directory when it supplies its own
+`/dev`. If a foreign namespace lacks the mount point, boot continues
+without the mount and logs one `OK_SHM skipped` line.
+
+Only the kernel's bare RAM root with its own uncovered `/dev` creates
+a missing directory. The exclusive namespace gate protects the free mount
+slot through creation and attachment. A failed attachment removes the new
+directory. Shutdown detaches the mount after draining process resources.
 
 The mount can use 16 of the 48 RAM payload buffers, each 4096 bytes.
 Metadata reports a fixed epoch, as devfs does.

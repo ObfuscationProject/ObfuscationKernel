@@ -46,22 +46,23 @@ public:
         return Codec<Selected>::profile.word_bytes == 8 || request.large_file ? ~u64{0} : 0x7fff'ffffu;
     }
 
-    static constexpr u32 status_flags(const sched::OpenFileDescription& description)
+    static u32 status_flags(const sched::OpenFileDescription& description)
     {
-        u32 flags = description.flags & 3;
-        if (description.flags & posix::o_APPEND)
+        const auto snapshot = description.flags.snapshot();
+        u32 flags = snapshot & 3;
+        if (snapshot & posix::o_APPEND)
         {
             flags |= append;
         }
-        if (description.flags & posix::o_NONBLOCK)
+        if (snapshot & posix::o_NONBLOCK)
         {
             flags |= nonblock;
         }
-        if (description.flags & posix::o_DIRECTORY)
+        if (snapshot & posix::o_DIRECTORY)
         {
             flags |= directory;
         }
-        if (description.flags & posix::o_NOFOLLOW)
+        if (snapshot & posix::o_NOFOLLOW)
         {
             flags |= nofollow;
         }

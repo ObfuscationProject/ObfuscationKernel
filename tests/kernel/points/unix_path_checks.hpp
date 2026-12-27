@@ -34,12 +34,21 @@ inline Status check_unix_path_ownership_model()
             return listener.status();
         }
         const auto listener_id = resources.files.entry(listener.value())->description;
-        auto path = fixture.vfs.create_socket(context, "/tmp/point.sock", 0700);
-        if (!path)
+        auto bind = [&](u16 description, std::string_view path) -> Status
         {
-            return path.status();
-        }
-        if (auto status = scheduler.bind_unix_socket(listener_id, std::move(path.value())); !status)
+            if (auto status = scheduler.reserve_unix_bind(description, path); !status)
+            {
+                return status;
+            }
+            auto node = fixture.vfs.create_socket(context, path, 0700);
+            auto status = node ? scheduler.bind_unix_socket(description, std::move(node.value()), path) : node.status();
+            if (!status)
+            {
+                scheduler.cancel_unix_bind(description);
+            }
+            return status;
+        };
+        if (auto status = bind(listener_id, "/tmp/point.sock"); !status)
         {
             return status;
         }
@@ -151,12 +160,7 @@ inline Status check_unix_path_ownership_model()
                 return listening.status();
             }
             const auto id = resources.files.entry(listening.value())->description;
-            auto bound = fixture.vfs.create_socket(context, "/tmp/cycle-point.sock", 0700);
-            if (!bound)
-            {
-                return bound.status();
-            }
-            if (auto status = scheduler.bind_unix_socket(id, std::move(bound.value())); !status)
+            if (auto status = bind(id, "/tmp/cycle-point.sock"); !status)
             {
                 return status;
             }

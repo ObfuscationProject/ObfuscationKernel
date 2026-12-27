@@ -41,6 +41,8 @@ inline constexpr usize max_epoll_objects = 16;
 inline constexpr usize max_epoll_entries = 64; // max_process_fds: one registration per descriptor.
 inline constexpr usize max_eventfd_objects = 32;
 inline constexpr usize max_flock_entries = 64;
+inline constexpr usize system_flock_entries = max_flock_entries / 4;
+inline constexpr usize locks_per_uid = 32;
 inline constexpr usize max_timerfd_objects = 64; // One per window: a client repeats keys with it.
 inline constexpr usize max_signalfd_objects = 16;
 inline constexpr u64 eventfd_counter_max = 0xfffffffffffffffeULL;
@@ -124,6 +126,7 @@ struct FlockEntry
     u64 key{}; // The locked file's identity.
     u16 owner{0xffffu};
     bool exclusive{};
+    u32 uid{};
 };
 
 class DesktopObjects final
@@ -299,12 +302,14 @@ public:
 
     // flock: `operation` 1 shared, 2 exclusive, 8 unlock. A conflicting lock
     // of another owner is would_block; the caller parks or reports EAGAIN.
-    Status flock(u64 key, u16 owner, u32 operation, bool& released)
+    Status flock(u64 key, u16 owner, u32 operation, bool& released, usize capacity = max_flock_entries, u32 uid = 0)
     {
         released = false;
+        usize charged{};
         FlockEntry* own = nullptr;
         for (auto& entry : flocks_)
         {
+            charged += entry.owner != 0xffffu && entry.uid == uid;
             if (entry.owner == owner && entry.key == key && owner != 0xffffu)
             {
                 own = &entry;
@@ -339,11 +344,16 @@ public:
             own->exclusive = exclusive;
             return {};
         }
-        for (auto& entry : flocks_)
+        if (uid && charged >= locks_per_uid)
         {
+            return Status::no_memory("flock user limit");
+        }
+        for (usize i = 0; i < capacity; ++i)
+        {
+            auto& entry = flocks_[i];
             if (entry.owner == 0xffffu)
             {
-                entry = {key, owner, exclusive};
+                entry = {key, owner, exclusive, uid};
                 return {};
             }
         }

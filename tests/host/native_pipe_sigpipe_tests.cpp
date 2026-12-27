@@ -294,6 +294,39 @@ void terminal(Kernel& kernel, bool vector, bool deferred, unsigned disposition, 
     retire(kernel, g);
 }
 
+void unix_shutdown(Kernel& kernel, bool message, bool suppress)
+{
+    auto g = create(kernel);
+    auto pair = kernel.posix().unix_socketpair(0);
+    CHECK(pair);
+    auto* process = kernel.scheduler().find(g.pid);
+    CHECK(kernel.scheduler().shutdown_unix(process->fd_table().entry(pair.value()[1])->description, 0));
+    action(kernel, g, 0, true, false);
+    frame(kernel, g, false, 1, pair.value()[0]);
+    auto& regs = kernel.scheduler().find_thread(g.pid, g.writer)->native_frame.registers;
+    const u64 flags = 0x40 | (suppress ? 0x4000 : 0);
+    if (message)
+    {
+        const std::array<u64, 7> header{0, 0, array_address + 64, 1, 0, 0, 0};
+        const std::array<u64, 2> vector{data, 1};
+        auto* start = mock::memory.data() + array_address - hw::user_begin;
+        std::memcpy(start, header.data(), sizeof(header));
+        std::memcpy(start + 64, vector.data(), sizeof(vector));
+        regs[14] = 46;
+        regs[10] = array_address;
+        regs[11] = flags;
+    }
+    else
+    {
+        regs[14] = 44;
+        regs[5] = flags;
+    }
+    run(kernel, g);
+    expect(result(kernel, g) == -32);
+    pending(kernel, g, !suppress);
+    retire(kernel, g);
+}
+
 void coalescing(Kernel& kernel, bool vector, bool deferred)
 {
     auto g = create(kernel);
@@ -404,6 +437,11 @@ int main()
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
 #ifdef OK_SIGPIPE_PRIVATE_TEST
+    for (bool message : {false, true})
+    {
+        unix_shutdown(kernel, message, true);
+        unix_shutdown(kernel, message, false);
+    }
     for (bool vector : {false, true})
     {
         for (bool deferred : {false, true})

@@ -1277,7 +1277,7 @@ struct PtyWaitAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return selection.wait.writing ? visit(pty_write_origin_binding(selection.object, selection.wait))
                                       : visit(pty_read_origin_binding(selection.object, selection.wait));
@@ -1338,7 +1338,7 @@ struct ConsoleReadAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
@@ -1394,7 +1394,7 @@ struct JobControlAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
@@ -1452,14 +1452,15 @@ struct ModuleCallAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
 
-    static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
+    static void retire(Kernel& kernel, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
         syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        cancel_lock_waits(kernel, thread.owner, thread.tid);
     }
 };
 
@@ -1520,6 +1521,7 @@ struct TerminalSignalFamily
             return false;
         }
         constexpr u64 sa_restart = 0x10000000;
+        const auto ticket = Access::with_binding(selected.wait, [](const auto& binding) { return binding.ticket; });
         const bool restart = Access::restartable(selected.wait) && (selected.action.flags & sa_restart) != 0;
         const i64 result = Access::interrupted_result(selected.wait);
         const bool published = restart
@@ -1536,9 +1538,7 @@ struct TerminalSignalFamily
             return false;
         }
         // No scheduler or user boundary occurs from selection through handler setup.
-        const auto ticket = thread.wait_registration.ticket();
-        if (thread.wait_registration.active()
-            && !kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::interrupted))
+        if (kernel.scheduler().signal_wait(ticket) == sched::SchedulerState::WaitClaim::stale)
         {
             runtime_failure = Status::fault("terminal signal lost current wait");
             started = false;

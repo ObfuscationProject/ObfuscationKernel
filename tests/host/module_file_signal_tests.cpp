@@ -273,8 +273,26 @@ void parked_lock(Kernel& kernel, bool record, bool restart)
     caught(kernel, pid, 10, restart);
     enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 1, record ? read_at : 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    const auto target = process.fd_table().entry(fd)->description;
+    expect(kernel.scheduler().open_description(target)->references == 2);
     enqueue(kernel, pid, pid, 10);
     expect(native::private_terminal_signal_ready(kernel, process, thread));
+    if (!restart)
+    {
+        // The unlock wins after signal selection, before signal completion.
+        const auto ticket = thread.wait_registration.ticket();
+        if (record)
+        {
+            blocker.type = 2;
+            CHECK(kernel.scheduler().record_lock(blocker, false, false));
+        }
+        else
+        {
+            CHECK(kernel.scheduler().flock(key, id, 8, false));
+        }
+        expect(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+        expect(kernel.scheduler().signal_wait(ticket) == sched::SchedulerState::WaitClaim::completed);
+    }
     if (restart)
     {
         resume(kernel, pid, pid);
@@ -286,12 +304,119 @@ void parked_lock(Kernel& kernel, bool record, bool restart)
         expect(!thread.syscall_pending && thread.native_frame.pc == site + 2 && result_of(kernel, pid, pid) == -4);
         expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
     }
+    expect(kernel.scheduler().open_description(target)->references == 1);
     if (record)
     {
         blocker.type = 2;
         expect(kernel.scheduler().record_lock(blocker, false, false).ok());
     }
     release(kernel, pid);
+}
+
+// A sibling can replace the descriptor or change the shared offset while the caller sleeps.
+void resume_parked_lock(Kernel& kernel, bool record, bool replace)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& process = *s.find(pid);
+    auto& thread = process.leader();
+    auto pair = kernel.posix().pipe();
+    auto other = kernel.posix().pipe();
+    CHECK(pair && other);
+    const auto fd = pair.value()[1];
+    const auto id = process.fd_table().entry(fd)->description;
+    const auto reader = process.fd_table().entry(pair.value()[0])->description;
+    const auto replacement = process.fd_table().entry(other.value()[1])->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    static sched::ProcessResources holder;
+    sched::RecordLock conflict{key, pid + 1, &holder, 0, 99, 1};
+    auto alias = kernel.posix().duplicate(fd);
+    CHECK(alias);
+    if (record)
+    {
+        CHECK(s.record_lock(conflict, false, false));
+        s.open_description(id)->offset = 23;
+        std::memset(user(read_at), 0, 32);
+        *user(read_at) = std::byte{1};
+        *user(read_at + 2) = std::byte{1}; // SEEK_CUR
+        *user(read_at + 8) = std::byte{2};
+        *user(read_at + 16) = std::byte{5};
+    }
+    else
+    {
+        CHECK(s.flock(key, reader, 2, false));
+    }
+    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 2, record ? read_at : 0);
+    expect(thread.syscall_pending && bound(kernel, pid));
+    if (replace)
+    {
+        CHECK(s.install_descriptor(process.resources(), fd, replacement));
+    }
+    if (record)
+    {
+        s.open_description(id)->offset = 250;
+        std::memset(user(read_at), 0xff, 32);
+        if (!replace)
+        {
+            // A wake that loses the race for the lock has to rearm.
+            s.wake_waiters(sched::ThreadWaitReason::device_read, sched::record_wait_key(key));
+            resume(kernel, pid, pid);
+            expect(thread.syscall_pending && bound(kernel, pid));
+        }
+        conflict.type = 2;
+        CHECK(s.record_lock(conflict, false, false));
+    }
+    else
+    {
+        CHECK(s.flock(key, reader, 8, false));
+    }
+    resume(kernel, pid, pid);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == (record && replace ? -9 : 0));
+    expect(s.open_description(id)->references == (replace ? 1u : 2u));
+    if (record)
+    {
+        conflict.type = 1;
+        CHECK(s.record_lock(conflict, true, false));
+        expect(
+            replace ? !conflict.owner
+                    : conflict.owner == &process.resources() && conflict.first == 25 && conflict.last == 29
+        );
+    }
+    else
+    {
+        expect(s.flock(key, reader, 2, false).code() == StatusCode::would_block);
+        CHECK(s.flock(key, id, 8, false));
+        expect(s.flock_count() == 0);
+    }
+    release(kernel, pid);
+}
+
+void retire_parked_lock(Kernel& kernel, bool exec)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& process = *s.find(pid);
+    auto pair = kernel.posix().pipe();
+    CHECK(pair);
+    const auto fd = pair.value()[1];
+    const auto id = process.fd_table().entry(fd)->description;
+    const auto reader = process.fd_table().entry(pair.value()[0])->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    CHECK(s.flock(key, reader, 2, false));
+    enter(kernel, pid, pid, 73, fd, 2, 0);
+    CHECK(bound(kernel, pid));
+    CHECK(s.close_descriptor(process.resources(), fd));
+    CHECK(s.open_description(id) && s.open_description(id)->references == 1);
+    if (exec)
+    {
+        native::ExecRetirement retirement(process, pid);
+        retirement.consume(kernel, process);
+        CHECK(!s.open_description(id));
+    }
+    release(kernel, pid);
+    CHECK(!s.open_description(id));
 }
 
 // A blocking read parks; a caught signal interrupts it. Without SA_RESTART
@@ -547,7 +672,11 @@ int main()
     {
         parked_lock(kernel, record, false);
         parked_lock(kernel, record, true);
+        resume_parked_lock(kernel, record, true);
+        resume_parked_lock(kernel, record, false);
     }
+    retire_parked_lock(kernel, true);
+    retire_parked_lock(kernel, false);
     parked_read(kernel, false);
     parked_read(kernel, true);
     wake_and_signal(kernel);

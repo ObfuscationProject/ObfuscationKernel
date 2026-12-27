@@ -25,7 +25,7 @@ namespace mock
 alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
-usize outputs{};
+usize outputs{}, output_bytes{};
 bool fail_output{};
 usize fail_output_at{};
 } // namespace mock
@@ -148,6 +148,7 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
 Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
     ++mock::outputs;
+    mock::output_bytes = size;
     if (mock::fail_output || (mock::fail_output_at && mock::outputs == mock::fail_output_at)
         || !user_range(s, address, size, true))
     {
@@ -283,6 +284,21 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         lu::UnixPathCodec<P>::store(std::span<u8>{flock}.subspan(offset, width), value);
         std::memcpy(mock::memory.data() + 256, flock.data(), flock.size());
     };
+    if constexpr (P == lu::Profile::mips)
+    {
+        // O32 legacy locks have a system ID and four untouched padding words.
+        std::memset(mock::memory.data() + 256, 0, 36);
+        std::memset(mock::memory.data() + 272, 0x5a, 20);
+        mock::forbidden = data + 16;
+        CHECK(call(fcntl, {4, 6, data}) == -14);
+        CHECK(call(fcntl, {4, Lock::get, data}) == -14);
+        mock::forbidden = 0;
+        CHECK(call(fcntl, {4, Lock::get, data}) == 0 && mock::output_bytes == 36);
+        for (usize i = 16; i < 36; ++i)
+        {
+            CHECK(mock::memory[256 + i] == std::byte{0x5a});
+        }
+    }
     lockfield(0, 2, 1);
     lockfield(start, 8, 15);
     lockfield(start + 8, 8, static_cast<u64>(-5));
@@ -311,8 +327,20 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     std::memset(mock::memory.data() + 256, 0, 4);
     CHECK(call(lu::Operation::ioctl, {3, Pipe::fionbio, data}) == 0);
     CHECK(call(fcntl, {3, 3}) == 0);
-    mock::memory[256] = std::byte{1};
-    CHECK(call(lu::Operation::ioctl, {3, Pipe::fionbio, data}) == 0);
+    {
+        auto alias = kernel.posix().duplicate(3);
+        CHECK(alias);
+        const auto shared = kernel.scheduler().pin_descriptor(resources, alias.value(), true);
+        CHECK(shared && shared->flags.snapshot() == 0);
+        CHECK(call(fcntl, {3, 4, Flags::append}) == 0);
+        mock::memory[256] = std::byte{1};
+        CHECK(call(lu::Operation::ioctl, {static_cast<u64>(alias.value()), Pipe::fionbio, data}) == 0);
+        CHECK(shared->flags.snapshot() == (posix::o_APPEND | posix::o_NONBLOCK));
+        CHECK(call(fcntl, {3, 3}) == (Flags::append | Flags::nonblock));
+        CHECK(call(fcntl, {3, 4, Flags::nonblock}) == 0);
+        CHECK(shared->flags.snapshot() == posix::o_NONBLOCK);
+        CHECK(kernel.posix().close(alias.value()));
+    }
     const auto info = kernel.posix().fstat(3);
     CHECK(info && info.value().attributes.inode == kernel.posix().fstat(4).value().attributes.inode);
     std::array<u8, 256> stat{};
