@@ -3034,8 +3034,9 @@ Status Ext4FileSystem::zero_tail(const Inode& node)
 
 // Storage-only helper: public truncate stages its event; orphan reclamation
 // must not acquire another clock or invent a truncation event.
-Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size, SyncTicket* ticket)
+Status Ext4FileSystem::resize(Ext4Node& owner, Inode& node, usize size, SyncTicket* ticket)
 {
+    const u32 ino = owner.ino_;
     if (auto status = writable(node); !status.ok())
     {
         return status;
@@ -3054,24 +3055,11 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size, SyncTicket* tick
     {
         return status;
     }
-    Ext4Node* cached = nullptr;
-    if (write_back())
-    {
-        smp::ScopedSpinLock guard(identity_lock_);
-        for (auto& candidate : nodes_)
-        {
-            if (candidate.ino_ == ino && candidate.phase_ != Ext4Node::Phase::vacant)
-            {
-                cached = &candidate;
-                break;
-            }
-        }
-    }
     if (size > old)
     {
-        if (cached)
+        if (write_back())
         {
-            if (auto status = cache_zero_tail(*cached, ino, node); !status.ok())
+            if (auto status = cache_zero_tail(owner, ino, node); !status.ok())
             {
                 return status;
             }
@@ -3081,9 +3069,9 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size, SyncTicket* tick
             return status;
         }
     }
-    if (size < old && cached)
+    if (size < old && write_back())
     {
-        if (auto status = cache_truncate(*cached, ino, node, size); !status.ok())
+        if (auto status = cache_truncate(owner, ino, node, size); !status.ok())
         {
             return status;
         }
@@ -3253,7 +3241,7 @@ Status Ext4FileSystem::destroy(u32 ino)
     }
     else if ((r16(data.value().data()) & mode_type_mask) != mode_socket)
     {
-        if (auto status = resize(ino, data.value(), 0); !status.ok())
+        if (auto status = resize(*victim, data.value(), 0); !status.ok())
         {
             return status;
         }
@@ -3855,7 +3843,7 @@ Status Ext4Node::truncate_active(usize size)
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
-    if (auto status = fs_->resize(ino_, data.value(), size, SyncScope::current(this)); !status)
+    if (auto status = fs_->resize(*this, data.value(), size, SyncScope::current(this)); !status)
     {
         return status;
     }

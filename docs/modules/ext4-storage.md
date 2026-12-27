@@ -258,6 +258,9 @@ released. Rename handles files, directories, replacement, same-inode no-ops and
 cross-parent `..` updates. VFS rejects cross-mount moves and mount-point changes;
 directory moves reject cycles and non-empty replacement targets.
 
+Truncate invalidates the admitted node’s cache, including after unlink. A
+retired borrowed node can still carry the same inode number after reuse.
+
 Every node operation passes one per-filesystem operation gate. It covers
 synchronous I/O, checkpoint transitions and the drain of detached inodes.
 A checkpoint may release it between steps as described below. The gate records its owning CPU:

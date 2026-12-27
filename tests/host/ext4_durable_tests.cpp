@@ -460,6 +460,42 @@ void recovery_reads(const std::vector<std::byte>& image)
     }
 }
 
+void reuse(const std::vector<std::byte>& image)
+{
+    RecordingDevice disk(image);
+    fs::Ext4FileSystem volume;
+    CHECK_OK(volume.mount(disk, options(true)));
+    auto& root = *volume.root();
+    std::mt19937 rng(0x746f6d62);
+    for (usize round = 0; round < 16; ++round)
+    {
+        auto old = make(root, "reuse");
+        const auto ino = old->metadata().attributes.inode;
+        auto* borrowed = root.lookup("reuse");
+        CHECK(borrowed == old.node);
+        CHECK_OK(root.remove("reuse", false));
+        old = {};
+        auto live = make(root, "reuse");
+        CHECK(live.node != borrowed && live->metadata().attributes.inode == ino);
+        const auto data = pattern(4096, rng());
+        CHECK_OK(live->write(0, bytes(data)));
+        CHECK_OK(live->sync());
+        const usize keep = round ? rng() % 4096 : 0;
+        if (rng() & 1)
+        {
+            CHECK_OK(root.remove("reuse", false));
+        }
+        CHECK_OK(live->truncate(keep));
+        CHECK_OK(live->truncate(4096));
+        auto chunk = live->read(keep, 1);
+        CHECK(chunk && chunk.value().size == 1 && chunk.value().data[0] == std::byte{});
+        if (live->metadata().link_count)
+        {
+            CHECK_OK(root.remove("reuse", false));
+        }
+    }
+}
+
 void automatic(const std::vector<std::byte>& image)
 {
     const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
@@ -1906,6 +1942,11 @@ int main(int argc, char** argv)
     if (mode == "recovery-reads")
     {
         recovery_reads(load(argv[1]));
+        return 0;
+    }
+    if (mode == "reuse")
+    {
+        reuse(load(argv[1]));
         return 0;
     }
     if (mode == "short-log")

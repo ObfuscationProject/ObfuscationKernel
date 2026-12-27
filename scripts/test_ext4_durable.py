@@ -624,6 +624,7 @@ def main():
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
     image = tmp / 'reservations.img'
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
+    run([app, image, 'reuse'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
     image = tmp / 'short-log.img'

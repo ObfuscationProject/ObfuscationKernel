@@ -764,7 +764,7 @@ private:
     Result<u32> symlink_block(const Inode& inode) const;
     Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
     Status zero_tail(const Inode& inode);
-    Status resize(u32 ino, Inode& inode, usize size, SyncTicket* ticket = nullptr);
+    Status resize(Ext4Node& owner, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
