@@ -150,6 +150,34 @@ Node* child(Node& root, std::string_view name)
     return found.value();
 }
 
+void image_read(const Bytes& image)
+{
+    namespace clock = testing::ext4_clock;
+    clock::set({{1700000000, 123456789}, {12345678, 7}, 3, time::RealtimeOrigin::administrator_software});
+    Disk disk(image);
+    auto fs = std::make_unique<Ext4FileSystem>();
+    CHECK(fs->mount(disk, {true, Ext4TimestampPolicy::maintained}));
+    auto* root = fs->root();
+    CHECK(root->create("image", NodeType::regular));
+    auto* file = child(*root, "image");
+    Bytes data(8192, std::byte{0x5a});
+    data.back() = std::byte{0x33};
+    CHECK(file->write(0, data));
+    Bytes a(4095), b(4096);
+    std::span<std::byte> parts[]{a, b};
+    const auto before = clock::calls();
+    CHECK(file->read(1, a.size()) && file->read(4096, b.size()));
+    CHECK(clock::calls() == before + 2);
+    CHECK(file->read_image(1, parts));
+    CHECK(clock::calls() == before + 3);
+    CHECK(!std::memcmp(a.data(), data.data() + 1, a.size()) && !std::memcmp(b.data(), data.data() + 4096, b.size()));
+    CHECK(!file->read_image(2, parts));
+    clock::fail();
+    CHECK(!file->read_image(1, parts));
+    CHECK(file->release());
+    clock::reset();
+}
+
 void wait_for(const std::atomic<bool>& flag)
 {
     while (!flag.load())
@@ -403,6 +431,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2);
     testing::ext4_clock::reset();
     const auto image = load(argv[1]);
+    image_read(image);
     concurrent_io(image);
     owner_and_waiter(image);
     deferred_release(image);

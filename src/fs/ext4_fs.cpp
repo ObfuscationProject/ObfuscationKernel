@@ -3034,82 +3034,15 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     }
     const auto size = file_size(data.value().data());
     FileBuffer out{};
-    if (fs_->is_inline(data.value()))
+    const auto limit = count < out.data.size() ? count : out.data.size();
+    out.size = offset >= size ? 0 : (limit < size - offset ? limit : size - offset);
+    if (auto status =
+            fs_->read_regular(*const_cast<Ext4Node*>(this), data.value(), offset, std::span{out.data}.first(out.size));
+        !status)
     {
-        std::array<std::byte, 512> bytes{};
-        auto total = fs_->inline_bytes(data.value(), bytes);
-        if (!total)
-        {
-            return total.status();
-        }
-        if (size > total.value())
-        {
-            return fs_->io_status(corrupt());
-        }
-        const bool touched = count != 0;
-        count = offset >= size ? 0 : (count < size - offset ? count : size - offset);
-        count = count < out.data.size() ? count : out.data.size();
-        for (usize i = 0; i < count; ++i)
-        {
-            out.data[i] = bytes[offset + i];
-        }
-        out.size = count;
-        if (touched)
-        {
-            if (auto status = fs_->access_event(ino_, data.value()); !status)
-            {
-                return status;
-            }
-        }
-        return out;
+        return status;
     }
-    const bool accessed = count != 0;
-    count = offset >= size ? 0 : (count < size - offset ? count : size - offset);
-    count = count < out.data.size() ? count : out.data.size();
-    if (fs_->write_back() && count)
-    {
-        if (auto status = fs_->cache_read(
-                *const_cast<Ext4Node*>(this),
-                ino_,
-                data.value(),
-                offset,
-                std::span<std::byte>(out.data.data(), count)
-            );
-            !status)
-        {
-            return status;
-        }
-        out.size = count;
-    }
-    while (out.size < count)
-    {
-        const auto position = offset + out.size;
-        auto physical = fs_->map(data.value(), static_cast<u32>(position / fs_->block_size_), ino_);
-        if (!physical)
-        {
-            return physical.status();
-        }
-        Ext4FileSystem::Block buffer{};
-        if (physical.value())
-        {
-            if (auto status = fs_->read_block(physical.value(), buffer); !status.ok())
-            {
-                return status;
-            }
-        }
-        const auto within = position % fs_->block_size_;
-        auto length = fs_->block_size_ - within;
-        if (length > count - out.size)
-        {
-            length = count - out.size;
-        }
-        for (usize i = 0; i < length; ++i)
-        {
-            out.data[out.size + i] = buffer[within + i];
-        }
-        out.size += length;
-    }
-    if (accessed)
+    if (count)
     {
         if (auto status = fs_->access_event(ino_, data.value()); !status)
         {
@@ -3117,6 +3050,105 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
         }
     }
     return out;
+}
+
+Status Ext4Node::read_image(usize offset, ImageBuffers buffers) const
+{
+    if (!fs_)
+    {
+        return Status::not_found("ext4 node has no owner");
+    }
+    return fs_->operation(
+        this,
+        [&]() -> Status
+        {
+            if (!ino_)
+            {
+                return Status::not_found("ext4 node was removed");
+            }
+            auto data = fs_->inode(ino_);
+            if (!data)
+            {
+                return data.status();
+            }
+            if ((r16(data.value().data()) & mode_type_mask) != mode_regular)
+            {
+                return Status::invalid_argument("not a regular file");
+            }
+            const auto size = file_size(data.value().data());
+            const auto begin = offset;
+            for (auto buffer : buffers)
+            {
+                if (offset > size || buffer.size() > size - offset)
+                {
+                    return Status::invalid_argument("truncated executable");
+                }
+                if (auto status = fs_->read_regular(*const_cast<Ext4Node*>(this), data.value(), offset, buffer);
+                    !status)
+                {
+                    return status;
+                }
+                offset += buffer.size();
+            }
+            return offset == begin ? Status{} : fs_->access_event(ino_, data.value());
+        }
+    );
+}
+
+Status Ext4FileSystem::read_regular(Ext4Node& node, const Inode& record, usize offset, std::span<std::byte> out)
+{
+    if (is_inline(record))
+    {
+        std::array<std::byte, 512> bytes{};
+        auto total = inline_bytes(record, bytes);
+        if (!total)
+        {
+            return total.status();
+        }
+        if (file_size(record.data()) > total.value())
+        {
+            return io_status(corrupt());
+        }
+        for (usize i = 0; i < out.size(); ++i)
+        {
+            out[i] = bytes[offset + i];
+        }
+        return {};
+    }
+    if (write_back() && !out.empty())
+    {
+        return cache_read(node, node.ino_, record, offset, out);
+    }
+    usize done = 0;
+    while (done < out.size())
+    {
+        const auto position = offset + done;
+        auto physical = map(record, static_cast<u32>(position / block_size_), node.ino_);
+        if (!physical)
+        {
+            return physical.status();
+        }
+        Ext4FileSystem::Block buffer{};
+        if (physical.value())
+        {
+            if (auto status = read_block(physical.value(), buffer); !status.ok())
+            {
+                return status;
+            }
+        }
+        const auto within = position % block_size_;
+        auto length = block_size_ - within;
+        if (length > out.size() - done)
+        {
+            length = out.size() - done;
+        }
+        for (usize i = 0; i < length; ++i)
+        {
+            out[done + i] = buffer[within + i];
+        }
+        done += length;
+    }
+    return {};
 }
 
 Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)

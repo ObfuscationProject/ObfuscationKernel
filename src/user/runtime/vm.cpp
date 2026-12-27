@@ -1038,7 +1038,7 @@ void release_process_memory(sched::ProcessControlBlock& process)
     }
 }
 
-Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
+Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std::byte>* unpublished)
 {
     for (const auto& page : pages)
     {
@@ -1062,10 +1062,13 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
     {
         return frame.status();
     }
-    auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
-    for (usize i = 0; i < hw::page_size; ++i)
+    std::span bytes{reinterpret_cast<std::byte*>(frame.value().address), hw::page_size};
+    if (!unpublished || shared)
     {
-        bytes[i] = std::byte{};
+        for (auto& byte : bytes)
+        {
+            byte = std::byte{};
+        }
     }
     if (shared)
     {
@@ -1079,6 +1082,10 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
     if (!status)
     {
         static_cast<void>(page_pool.release_reference(frame.value()));
+    }
+    else if (unpublished)
+    {
+        *unpublished = bytes;
     }
     return status;
 }

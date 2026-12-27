@@ -286,6 +286,7 @@ public:
     Result<Node*> lookup_child(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
@@ -495,6 +496,7 @@ private:
     Status apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const;
     Status apply_mode(u32 ino, Inode& record, u32 mode);
     Status access_event(u32 ino, Inode& record);
+    Status read_regular(Ext4Node& node, const Inode& record, usize offset, std::span<std::byte> out);
     Result<u32> available_number(bool inode, u32 after = 0) const;
     Result<u32> preflight_insert(const Inode& directory, std::string_view name, u32 after = 0);
     Status preflight_write(const Inode& record, usize offset, usize count);

@@ -20,6 +20,8 @@ constexpr usize elf_buffer_bytes = 512 * 1024;
 #else
 constexpr usize elf_buffer_bytes = 128 * 1024;
 #endif
+constexpr usize image_batch_pages = 16;
+
 struct ElfBuffer
 {
     std::atomic_flag claimed{};
@@ -91,31 +93,32 @@ public:
                     return status;
                 }
                 const usize pages = (size + hw::page_size - 1) / hw::page_size;
-                auto run = page_pool.allocate_object_run(pages);
+                auto run = page_pool.allocate_object_run(pages, hw::page_size, false);
                 if (!run)
                 {
                     return run.status();
                 }
+                const auto saved = size_;
+                if (saved)
+                {
+                    copy_bytes(reinterpret_cast<void*>(run.value()), data(), saved);
+                }
                 release();
                 run_ = run.value();
                 pages_ = pages;
+                size_ = saved;
             }
         }
-        for (usize offset = 0; offset < size;)
+        while (size_ < size)
         {
-            auto bytes = node.read(offset, size - offset);
-            if (!bytes)
+            constexpr usize limit = image_batch_pages * hw::page_size;
+            std::span part{data() + size_, size - size_ < limit ? size - size_ : limit};
+            if (auto status = node.read_image(size_, {&part, 1}); !status)
             {
-                return bytes.status();
+                return status;
             }
-            if (bytes.value().size == 0 || bytes.value().size > size - offset)
-            {
-                return Status::invalid_argument("truncated executable");
-            }
-            copy_bytes(data() + offset, bytes.value().data.data(), bytes.value().size);
-            offset += bytes.value().size;
+            size_ += part.size();
         }
-        size_ = size;
         return Status::success();
     }
 
@@ -694,30 +697,117 @@ struct Image
 
 namespace
 {
-Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
+struct Executable
 {
-    auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
-    if (!resolved)
-    {
-        return resolved.status();
-    }
-    auto* node = resolved.value().node();
-    auto queried = node->query_metadata();
-    if (!queried)
-    {
-        return queried.status();
-    }
-    const auto metadata = queried.value();
-    if (metadata.type != fs::NodeType::regular || (metadata.mode & 0111u) == 0)
-    {
-        return Status::denied("file is not executable");
-    }
-    if (auto status = fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
-        !status.ok())
-    {
-        return status;
-    }
+    std::optional<fs::PathReference> reference;
+    fs::Metadata metadata{};
     ElfPrefix prefix;
+
+    Status open(Kernel& kernel, std::string_view path)
+    {
+        auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
+        if (!resolved)
+        {
+            return resolved.status();
+        }
+        auto queried = resolved.value().node()->query_metadata();
+        if (!queried)
+        {
+            return queried.status();
+        }
+        metadata = queried.value();
+        if (metadata.type != fs::NodeType::regular || (metadata.mode & 0111u) == 0)
+        {
+            return Status::denied("file is not executable");
+        }
+        if (auto status =
+                fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
+            !status)
+        {
+            return status;
+        }
+        reference.emplace(std::move(resolved.value()));
+        return {};
+    }
+};
+
+// Only the unpublished image owns these frames. A failed batch cannot reach create_space.
+Status populate_segment(
+    Pages& pages,
+    fs::Node& source,
+    std::span<const std::byte> prefix,
+    uptr begin,
+    uptr end,
+    uptr address,
+    usize offset,
+    usize file_size,
+    u8 flags
+)
+{
+    std::array<std::span<std::byte>, image_batch_pages> batch;
+    usize count = 0;
+    usize next = offset;
+    for (uptr page = begin; page < end; page += hw::page_size)
+    {
+        std::span<std::byte> bytes;
+        if (auto status = allocate(pages, page, flags, false, &bytes); !status)
+        {
+            return status;
+        }
+        const usize first = page < address ? address - page : 0;
+        const usize available = hw::page_size - first;
+        const usize take = file_size < available ? file_size : available;
+        for (auto& byte : bytes.first(first))
+        {
+            byte = {};
+        }
+        for (auto& byte : bytes.subspan(first + take))
+        {
+            byte = {};
+        }
+        auto target = bytes.subspan(first, take);
+        if (offset < prefix.size() && take)
+        {
+            const auto left = prefix.size() - offset;
+            const auto cached = left < take ? left : take;
+            copy_bytes(target.data(), prefix.data() + offset, cached);
+            target = target.subspan(cached);
+        }
+        offset += take;
+        file_size -= take;
+        if (!target.empty())
+        {
+            if (!count)
+            {
+                next = offset - target.size();
+            }
+            batch[count++] = target;
+        }
+        if (count && (count == batch.size() || !file_size))
+        {
+            auto parts = std::span{batch}.first(count);
+            if (auto status = source.read_image(next, parts); !status)
+            {
+                for (auto part : parts)
+                {
+                    for (auto& byte : part)
+                    {
+                        byte = {};
+                    }
+                }
+                return status;
+            }
+            count = 0;
+        }
+    }
+    return {};
+}
+
+Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args, Executable& input)
+{
+    auto* node = input.reference->node();
+    const auto& metadata = input.metadata;
+    auto& prefix = input.prefix;
     if (auto status =
             prefix.read(*node, metadata.size < ElfPrefix::initial_bytes ? metadata.size : ElfPrefix::initial_bytes);
         !status.ok())
@@ -880,8 +970,12 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
     const usize stack_size =
         16 * hw::page_size
         + (argument_bytes > 4 * hw::page_size ? (argument_bytes + hw::page_size - 1) & ~(hw::page_size - 1) : 0);
-    auto map_loaded =
-        [&](const sched::LoadedElf& loaded, fs::Node* source, usize file_size, uptr bias, bool main_program) -> Status
+    auto map_loaded = [&](const sched::LoadedElf& loaded,
+                          fs::Node* source,
+                          std::span<const std::byte> head,
+                          usize file_size,
+                          uptr bias,
+                          bool main_program) -> Status
     {
         bool entry_executable = false;
         const uptr load_limit = stack_top - stack_size - hw::page_size;
@@ -933,74 +1027,44 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             {
                 return status;
             }
-            for (uptr page = begin; page < end; page += hw::page_size)
+            if (auto status = populate_segment(
+                    image.pages,
+                    *source,
+                    head,
+                    begin,
+                    end,
+                    address,
+                    segment.file_offset,
+                    segment.file_size,
+                    flags
+                );
+                !status)
             {
-                if (auto status = allocate(image.pages, page, flags); !status.ok())
-                {
-                    return status;
-                }
-            }
-            // Source identity stays retained until all unpublished pages are populated.
-            usize copied = 0;
-            while (copied < segment.file_size)
-            {
-                auto bytes = source->read(segment.file_offset + copied, segment.file_size - copied);
-                if (!bytes)
-                {
-                    return bytes.status();
-                }
-                if (bytes.value().size == 0 || bytes.value().size > segment.file_size - copied)
-                {
-                    return Status::invalid_argument("truncated ELF load segment");
-                }
-                if (auto status = store(image.pages, address + copied, bytes.value().data.data(), bytes.value().size);
-                    !status.ok())
-                {
-                    return status;
-                }
-                copied += bytes.value().size;
+                return status;
             }
         }
         return entry_executable ? Status::success() : Status::invalid_argument("ELF entry is not executable");
     };
-    if (auto status = map_loaded(elf.value(), node, metadata.size, main_bias, true); !status.ok())
+    if (auto status = map_loaded(elf.value(), node, prefix.bytes(), metadata.size, main_bias, true); !status.ok())
     {
         return fail(status);
     }
     if (dynamic)
     {
-        auto interpreter = kernel.posix().resolve_node(posix::at_FDCWD, interpreter_path.view());
-        if (!interpreter)
-        {
-            return fail(interpreter.status());
-        }
-        auto* interpreter_node = interpreter.value().node();
-        auto interpreter_query = interpreter_node->query_metadata();
-        if (!interpreter_query)
-        {
-            return fail(interpreter_query.status());
-        }
-        const auto interpreter_metadata = interpreter_query.value();
-        if (interpreter_metadata.type != fs::NodeType::regular || (interpreter_metadata.mode & 0111u) == 0)
-        {
-            return fail(Status::denied("musl interpreter is not executable"));
-        }
-        if (auto status = fs::require_access(
-                interpreter_metadata,
-                {kernel.posix().euid(), kernel.posix().egid()},
-                fs::access_execute
-            );
-            !status.ok())
+        Executable interpreter;
+        if (auto status = interpreter.open(kernel, interpreter_path.view()); !status)
         {
             return fail(status);
         }
+        auto* interpreter_node = interpreter.reference->node();
+        const auto& interpreter_metadata = interpreter.metadata;
         const usize interpreter_prefix = interpreter_metadata.size < LinuxDynamicExec::max_prefix_bytes
                                              ? interpreter_metadata.size
                                              : LinuxDynamicExec::max_prefix_bytes;
         // The image's own prefix is read no more; its storage (usually the
         // static buffer) takes the interpreter's.
         prefix.release();
-        ElfPrefix interpreter_bytes;
+        auto& interpreter_bytes = interpreter.prefix;
         if (auto status = interpreter_bytes.read(*interpreter_node, interpreter_prefix); !status.ok())
         {
             return fail(
@@ -1046,6 +1110,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         if (auto status = map_loaded(
                 inspected.value().loaded,
                 interpreter_node,
+                interpreter_bytes.bytes(),
                 interpreter_metadata.size,
                 interpreter_bias,
                 false
@@ -1056,13 +1121,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         }
         interpreter_entry = interpreter_bias + inspected.value().loaded.entry;
         linux_metadata.interpreter_base = interpreter_bias;
-        if (auto status = interpreter.value().release(); !status.ok())
+        if (auto status = interpreter.reference->release(); !status.ok())
         {
             return fail(status);
         }
     }
     // Neither source identity is released until both unpublished images are complete.
-    if (auto status = resolved.value().release(); !status.ok())
+    if (auto status = input.reference->release(); !status.ok())
     {
         return fail(status);
     }
@@ -1249,6 +1314,16 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
     image.space = space.value();
     image.frame = hw::initial_frame(dynamic ? interpreter_entry : elf.value().entry, sp);
     return image;
+}
+
+Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
+{
+    Executable input;
+    if (auto status = input.open(kernel, path); !status)
+    {
+        return status;
+    }
+    return load(kernel, path, args, input);
 }
 } // namespace
 
@@ -1707,125 +1782,95 @@ struct Script
     bool has_argument{};
 };
 
-Result<bool> script_interpreter(Kernel& kernel, std::string_view path, Script& out)
+Result<bool> script_interpreter(std::span<const std::byte> bytes, Script& out)
 {
-    auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
-    if (!resolved)
+    if (bytes.size() < 2 || bytes[0] != std::byte{'#'} || bytes[1] != std::byte{'!'})
     {
-        return resolved.status();
+        return false;
     }
-    auto* node = resolved.value().node();
-    auto queried = node->query_metadata();
     Result<bool> result{false};
-    if (!queried)
+    const auto* line = reinterpret_cast<const char*>(bytes.data());
+    usize end = 2;
+    while (end < bytes.size() && line[end] != '\n')
     {
-        result = queried.status();
+        ++end;
     }
-    else if (queried.value().type == fs::NodeType::regular && queried.value().size >= 2)
+    if (end == bytes.size() && bytes.size() == 256)
     {
-        auto bytes = node->read(0, 256);
-        if (!bytes)
-        {
-            result = bytes.status();
-        }
-        else if (
-            bytes.value().size >= 2 && bytes.value().data[0] == std::byte{'#'}
-            && bytes.value().data[1] == std::byte{'!'}
-        )
-        {
-            // As for ELF images, even root needs one execute bit.
-            if ((queried.value().mode & 0111u) == 0)
-            {
-                result = Status::denied("script is not executable");
-            }
-            else if (
-                auto status = fs::require_access(
-                    queried.value(),
-                    {kernel.posix().euid(), kernel.posix().egid()},
-                    fs::access_execute
-                );
-                !status.ok()
-            )
-            {
-                result = status;
-            }
-            else
-            {
-                const auto* line = reinterpret_cast<const char*>(bytes.value().data.data());
-                usize end = 2;
-                while (end < bytes.value().size && line[end] != '\n')
-                {
-                    ++end;
-                }
-                if (end == bytes.value().size && bytes.value().size == 256)
-                {
-                    result = Status::exec_format("script interpreter line exceeds 256 bytes");
-                }
-                else
-                {
-                    auto blank = [](char c) { return c == ' ' || c == '\t'; };
-                    usize at = 2;
-                    while (at < end && blank(line[at]))
-                    {
-                        ++at;
-                    }
-                    const usize name = at;
-                    while (at < end && !blank(line[at]) && line[at])
-                    {
-                        ++at;
-                    }
-                    usize tail = end;
-                    while (tail > at && (blank(line[tail - 1]) || !line[tail - 1]))
-                    {
-                        --tail;
-                    }
-                    usize argument = at;
-                    while (argument < tail && blank(line[argument]))
-                    {
-                        ++argument;
-                    }
-                    if (at == name)
-                    {
-                        result = Status::exec_format("script names no interpreter");
-                    }
-                    else if (auto status = out.interpreter.assign({line + name, at - name}); !status.ok())
-                    {
-                        result = status;
-                    }
-                    else if (auto status = out.argument.assign({line + argument, tail - argument}); !status.ok())
-                    {
-                        result = status;
-                    }
-                    else
-                    {
-                        out.has_argument = argument < tail;
-                        result = true;
-                    }
-                }
-            }
-        }
+        result = Status::exec_format("script interpreter line exceeds 256 bytes");
     }
-    if (auto status = resolved.value().release(); !status.ok())
+    else
     {
-        return status;
+        auto blank = [](char c) { return c == ' ' || c == '\t'; };
+        usize at = 2;
+        while (at < end && blank(line[at]))
+        {
+            ++at;
+        }
+        const usize name = at;
+        while (at < end && !blank(line[at]) && line[at])
+        {
+            ++at;
+        }
+        usize tail = end;
+        while (tail > at && (blank(line[tail - 1]) || !line[tail - 1]))
+        {
+            --tail;
+        }
+        usize argument = at;
+        while (argument < tail && blank(line[argument]))
+        {
+            ++argument;
+        }
+        if (at == name)
+        {
+            result = Status::exec_format("script names no interpreter");
+        }
+        else if (auto status = out.interpreter.assign({line + name, at - name}); !status.ok())
+        {
+            result = status;
+        }
+        else if (auto status = out.argument.assign({line + argument, tail - argument}); !status.ok())
+        {
+            result = status;
+        }
+        else
+        {
+            out.has_argument = argument < tail;
+            result = true;
+        }
     }
     return result;
 }
 
 // Rewrites `path` and `arguments` through at most four nested interpreters.
-Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& arguments)
+Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& arguments, Executable& input)
 {
     for (usize depth = 0;; ++depth)
     {
+        if (auto status = input.open(kernel, path.view()); !status)
+        {
+            return status;
+        }
+        const auto size = input.metadata.size;
+        if (auto status = input.prefix.read(*input.reference->node(), size < 256 ? size : 256); !status)
+        {
+            return status;
+        }
         Script script;
-        auto found = script_interpreter(kernel, path.view(), script);
+        auto found = script_interpreter(input.prefix.bytes(), script);
+        if (found && !found.value())
+        {
+            return {};
+        }
+        input.prefix.release();
+        if (auto status = input.reference->release(); !status)
+        {
+            return status;
+        }
         if (!found)
         {
             return found.status();
-        }
-        if (!found.value())
-        {
-            return Status::success();
         }
         if (depth == 4)
         {
@@ -1937,7 +1982,8 @@ i64 exec_image(
         return error(status);
     }
     const auto command = path; // A script keeps its own name (Linux comm).
-    if (auto status = resolve_scripts(kernel, path, arguments); !status.ok())
+    Executable input;
+    if (auto status = resolve_scripts(kernel, path, arguments, input); !status.ok())
     {
         return error(status);
     }
@@ -1950,7 +1996,8 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, path.view(), arguments);
+    auto image = load(kernel, path.view(), arguments, input);
+    input.prefix.release();
     if (!image)
     {
         return error(image.status());

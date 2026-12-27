@@ -23,3 +23,18 @@ that are stable before the architecture-specific trap-return paths are ready.
 The current gateway still simulates user entry, so a real user ELF loader,
 crt0/sysroot, page-table isolation, and return-from-trap implementation remain
 release blockers for running arbitrary user binaries as isolated programs.
+
+## Native exec image construction
+
+The native loader checks execute permission and retains each resolved file.
+It carries the final script probe into ELF admission, extends the prefix from
+its previous end and reuses those bytes for loadable segments. The dynamic
+interpreter has its own retained identity and prefix. Script hops release
+their references before following the next name.
+
+Archive RAM files and Ext4Node fill private destinations in batches of up to
+16 pages. Other providers can use the bounded FileBuffer fallback. Each
+segment page has its leading gap, BSS and final padding cleared. File bytes
+come directly from the prefix or the provider. A failed transfer discards
+the image before creating a user address space. A retained identity does
+not freeze concurrent file contents.
